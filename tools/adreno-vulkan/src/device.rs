@@ -3290,6 +3290,14 @@ type SelectedAdapter = (
     bool,
 );
 
+fn is_adreno_6xx_device_name(name: &str) -> bool {
+    name.contains("Adreno (TM) 6") || name.contains("Adreno(TM) 6") || name.contains("Adreno 6")
+}
+
+const fn effective_integer_dot_product(is_adreno_6xx: bool, reported: bool) -> bool {
+    reported && !is_adreno_6xx
+}
+
 #[cfg(windows)]
 fn select_native_adreno(
     entry: &ash::Entry,
@@ -3385,6 +3393,15 @@ fn inspect_adreno_candidate(
     };
 
     let (mem_properties, memory_heaps) = query_memory_heaps(instance, phys, &ext_set);
+    let is_adreno_6xx = is_adreno_6xx_device_name(&device_name);
+    let integer_dot_product = effective_integer_dot_product(
+        is_adreno_6xx,
+        sdot_feats.shader_integer_dot_product == vk::TRUE,
+    );
+    let integer_dot_4x8_packed_signed_accelerated = effective_integer_dot_product(
+        is_adreno_6xx,
+        sdot_props.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE,
+    );
     let family = AdrenoFamily::from_device_name(&device_name);
     let mut caps = VulkanDeviceCapabilities {
         device_name,
@@ -3396,10 +3413,8 @@ fn inspect_adreno_candidate(
         subgroup_size: subgroup.subgroup_size,
         wave64_subgroup_shuffle,
         shader_float16: f16_feats.shader_float16 == vk::TRUE,
-        shader_integer_dot_product: sdot_feats.shader_integer_dot_product == vk::TRUE,
-        integer_dot_4x8_packed_signed_accelerated: sdot_props
-            .integer_dot_product4x8_bit_packed_signed_accelerated
-            == vk::TRUE,
+        shader_integer_dot_product: integer_dot_product,
+        integer_dot_4x8_packed_signed_accelerated,
         cooperative_matrix_shapes: coop_shapes,
         qcom_cooperative_matrix_conversion: ext_set
             .contains("VK_QCOM_cooperative_matrix_conversion"),
@@ -3414,7 +3429,7 @@ fn inspect_adreno_candidate(
         memory_heaps,
         identity_sha256: String::new(),
     };
-    let sdot_acc_sat_supported = sdot_feats.shader_integer_dot_product == vk::TRUE
+    let sdot_acc_sat_supported = integer_dot_product
         && sdot_props.integer_dot_product_accumulating_saturating4x8_bit_packed_signed_accelerated
             == vk::TRUE;
 
@@ -4006,5 +4021,41 @@ mod tests {
         let reopened = AdrenoVulkanDevice::open_with_pipeline_cache_data(Some(&blob), shader_sha)?;
         assert_eq!(reopened.capabilities().vendor_id, QUALCOMM_VENDOR_ID);
         Ok(())
+    }
+
+    #[test]
+    fn adreno_6xx_erratum_disables_integer_dot_product_only_for_6xx() {
+        for name in [
+            "Qualcomm(R) Adreno(TM) 622",
+            "Adreno (TM) 622",
+            "Adreno(TM) 650",
+            "Adreno 640",
+        ] {
+            assert!(is_adreno_6xx_device_name(name), "expected 6xx for {name}");
+            assert!(!effective_integer_dot_product(
+                is_adreno_6xx_device_name(name),
+                true
+            ));
+        }
+
+        for name in [
+            "Qualcomm(R) Adreno(TM) X1-85 GPU",
+            "Qualcomm(R) Adreno(TM) X2-90 GPU",
+            "Adreno (TM) 740",
+            "Adreno (TM) 830",
+        ] {
+            assert!(
+                !is_adreno_6xx_device_name(name),
+                "unexpected 6xx match for {name}"
+            );
+            assert!(effective_integer_dot_product(
+                is_adreno_6xx_device_name(name),
+                true
+            ));
+            assert!(!effective_integer_dot_product(
+                is_adreno_6xx_device_name(name),
+                false
+            ));
+        }
     }
 }

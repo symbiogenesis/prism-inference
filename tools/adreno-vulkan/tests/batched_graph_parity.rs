@@ -796,6 +796,54 @@ fn spirv_layer_and_helper_modules_pass_structural_validation() {
             "q8_0_q8_0_16tok_false",
             spirv::q8_0_q8_0_gemm_16tok_coalesced(false),
         ),
+        (
+            "pq2_q8k_gate_up_swiglu_gemv_portable_unpinned",
+            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(false, false, false, false),
+        ),
+        (
+            "pq2_q8k_gate_up_swiglu_gemv_portable_pinned",
+            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(false, false, true, true),
+        ),
+        (
+            "pq2_q8k_gate_up_swiglu_4tok_portable_unpinned",
+            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(false, false, false, false),
+        ),
+        (
+            "pq2_q8k_gate_up_swiglu_4tok_portable_pinned",
+            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(false, false, true, true),
+        ),
+        (
+            "pq2_q8_0_gate_up_swiglu_gemv_portable_source",
+            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(false, false, false),
+        ),
+        (
+            "pq2_q8_0_gate_up_swiglu_gemv_portable_pinned",
+            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(false, false, true),
+        ),
+        (
+            "pq2_q8_0_gate_up_swiglu_4tok_portable_source",
+            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(false, false, false),
+        ),
+        (
+            "pq2_q8_0_gate_up_swiglu_4tok_portable_pinned",
+            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(false, false, true),
+        ),
+        (
+            "ptq1_q8_0_gate_up_swiglu_gemv_portable_source",
+            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(false, false, false, false),
+        ),
+        (
+            "ptq1_q8_0_gate_up_swiglu_gemv_portable_pinned",
+            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(false, false, true, true),
+        ),
+        (
+            "ptq1_q8_0_gate_up_swiglu_4tok_portable_source",
+            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(false, false, false, false),
+        ),
+        (
+            "ptq1_q8_0_gate_up_swiglu_4tok_portable_pinned",
+            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(false, false, true, true),
+        ),
     ];
     for (name, words) in portable_modules {
         assert_eq!(
@@ -849,6 +897,102 @@ fn spirv_layer_and_helper_modules_pass_structural_validation() {
         (
             "q8_0_q8_0_16tok_sdot",
             spirv::q8_0_q8_0_gemm_16tok_coalesced(true),
+        ),
+        (
+            "pq2_q8k_gate_up_swiglu_gemv_sdot_unpinned",
+            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, false, false, false),
+        ),
+        (
+            "pq2_q8k_gate_up_swiglu_gemv_sdot_pinned",
+            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, false, true, true),
+        ),
+        (
+            "pq2_q8k_gate_up_swiglu_gemv_accsat_unpinned",
+            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, true, false, false),
+        ),
+        (
+            "pq2_q8k_gate_up_swiglu_gemv_accsat_pinned",
+            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, true, true, true),
+        ),
+        (
+            "pq2_q8k_gate_up_swiglu_4tok_sdot_unpinned",
+            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, false, false, false),
+        ),
+        (
+            "pq2_q8k_gate_up_swiglu_4tok_sdot_pinned",
+            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, false, true, true),
+        ),
+        (
+            "pq2_q8k_gate_up_swiglu_4tok_accsat_unpinned",
+            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, true, false, false),
+        ),
+        (
+            "pq2_q8k_gate_up_swiglu_4tok_accsat_pinned",
+            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, true, true, true),
+        ),
+        (
+            "pq2_q8_0_gate_up_swiglu_gemv_sdot_source",
+            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, false, false),
+        ),
+        (
+            "pq2_q8_0_gate_up_swiglu_gemv_sdot_pinned",
+            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, false, true),
+        ),
+        (
+            "pq2_q8_0_gate_up_swiglu_gemv_accsat_source",
+            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, true, false),
+        ),
+        (
+            "pq2_q8_0_gate_up_swiglu_gemv_accsat_pinned",
+            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, true, true),
+        ),
+        (
+            "pq2_q8_0_gate_up_swiglu_4tok_sdot_source",
+            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, false, false),
+        ),
+        (
+            "pq2_q8_0_gate_up_swiglu_4tok_sdot_pinned",
+            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, false, true),
+        ),
+        (
+            "pq2_q8_0_gate_up_swiglu_4tok_accsat_source",
+            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, true, false),
+        ),
+        (
+            "pq2_q8_0_gate_up_swiglu_4tok_accsat_pinned",
+            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, true, true),
+        ),
+        (
+            "ptq1_q8_0_gate_up_swiglu_gemv_sdot_source",
+            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, false, false, false),
+        ),
+        (
+            "ptq1_q8_0_gate_up_swiglu_gemv_sdot_pinned",
+            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, false, true, true),
+        ),
+        (
+            "ptq1_q8_0_gate_up_swiglu_gemv_accsat_source",
+            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, true, false, false),
+        ),
+        (
+            "ptq1_q8_0_gate_up_swiglu_gemv_accsat_pinned",
+            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, true, true, true),
+        ),
+        (
+            "ptq1_q8_0_gate_up_swiglu_4tok_sdot_source",
+            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, false, false, false),
+        ),
+        (
+            "ptq1_q8_0_gate_up_swiglu_4tok_sdot_pinned",
+            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, false, true, true),
+        ),
+        (
+            "ptq1_q8_0_gate_up_swiglu_4tok_accsat_source",
+            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, true, false, false),
+        ),
+        (
+            "ptq1_q8_0_gate_up_swiglu_4tok_accsat_pinned",
+            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, true, true, true),
         ),
     ] {
         assert_eq!(
@@ -3577,6 +3721,104 @@ fn live_add_rms_norm_hadamard1024_decode_with_lora_parity() -> TestResult {
         5e-3,
         1e-2,
         "fused add_rms_norm_hadamard1024 with LoRA",
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires physical Qualcomm Adreno Vulkan Windows ARM64 hardware"]
+fn live_fused_ffn_gate_up_swiglu_decode_and_4tok_parity() -> TestResult {
+    // Case 1: Hadamard1024 PQ2 FFN with 4-token verify (4tok fused) + 1-token decode (GEMV fused).
+    let pq2_h1024 = synthetic_hadamard1024_hybrid_model("fused-ffn-pq2-h1024")?;
+    let mut cpu_pq2 = Qwen35::with_adapters_and_kv(
+        clone_model(&pq2_h1024),
+        64,
+        64 * 1024 * 1024,
+        MatvecBackend::Auto,
+        None,
+        KvCachePolicy::F16,
+    )?;
+    let mut gpu_pq2 = VulkanBatchedGraphExecutor::open(&pq2_h1024, VulkanBatchedConfig::default())?;
+    for tok in [1_u32, 3, 5, 7] {
+        cpu_pq2.ingest(tok)?;
+    }
+    let cpu_pq2_logits = cpu_pq2.evaluate(9)?;
+    gpu_pq2.ingest_tokens_batched(&[1, 3, 5, 7])?;
+    let gpu_pq2_logits = gpu_pq2.evaluate_token(9)?;
+    assert_close_rel(
+        &gpu_pq2_logits,
+        &cpu_pq2_logits,
+        5e-3,
+        1e-2,
+        "fused PQ2 gate+up+SwiGLU 4tok+decode parity",
+    );
+
+    // Case 2: PTQ1 FFN weights (256-wide non-Hadamard1024) for 4-token + 1-token decode parity.
+    let mut ptq1_model = synthetic_hybrid_qwen35_model("fused-ffn-ptq1")?;
+    for layer in 0..3 {
+        for (idx, suffix) in ["ffn_gate.weight", "ffn_up.weight"].into_iter().enumerate() {
+            let name = format!("blk.{layer}.{suffix}");
+            ptq1_model
+                .tensors
+                .insert(name.clone(), build_ptq1_tensor(&name, 256, 256, 30 + layer * 2 + idx)?);
+        }
+    }
+    let mut cpu_ptq1 = Qwen35::with_adapters_and_kv(
+        clone_model(&ptq1_model),
+        32,
+        64 * 1024 * 1024,
+        MatvecBackend::Auto,
+        None,
+        KvCachePolicy::F16,
+    )?;
+    let mut gpu_ptq1 =
+        VulkanBatchedGraphExecutor::open(&ptq1_model, VulkanBatchedConfig::default())?;
+    for tok in [2_u32, 4, 6, 8] {
+        cpu_ptq1.ingest(tok)?;
+    }
+    let cpu_ptq1_logits = cpu_ptq1.evaluate(10)?;
+    gpu_ptq1.ingest_tokens_batched(&[2, 4, 6, 8])?;
+    let gpu_ptq1_logits = gpu_ptq1.evaluate_token(10)?;
+    assert_close_rel(
+        &gpu_ptq1_logits,
+        &cpu_ptq1_logits,
+        5e-3,
+        1e-2,
+        "fused PTQ1 gate+up+SwiGLU 4tok+decode parity",
+    );
+
+    // Case 3: Active LoRA fallback parity when ffn_gate/ffn_up carry non-zero LoRA adapters.
+    let mr_model = synthetic_multi_rank_adapter(&ptq1_model, "mr-fused-ffn-fallback", 2.0, 4, 1)?;
+    let cpu_mr = MultiRankAdapter::from_model(&ptq1_model, &mr_model, MultiRankPolicy::AnyLinear)?;
+    let mut cpu_lora = Qwen35::with_adapters_and_kv(
+        clone_model(&ptq1_model),
+        32,
+        64 * 1024 * 1024,
+        MatvecBackend::Auto,
+        Some((cpu_mr, 1.0)),
+        KvCachePolicy::F16,
+    )?;
+    let mut gpu_lora = VulkanBatchedGraphExecutor::open_with_adapters(
+        &ptq1_model,
+        VulkanBatchedConfig::default(),
+        VulkanBatchedAdapters {
+            multi_rank: Some(VulkanMultiRankAdapterSpec {
+                adapter: &mr_model,
+                policy: MultiRankPolicy::AnyLinear,
+                scale: 1.0,
+            }),
+        },
+    )?;
+    cpu_lora.ingest(1)?;
+    let cpu_lora_logits = cpu_lora.evaluate(3)?;
+    gpu_lora.ingest_token(1)?;
+    let gpu_lora_logits = gpu_lora.evaluate_token(3)?;
+    assert_close_rel(
+        &gpu_lora_logits,
+        &cpu_lora_logits,
+        5e-3,
+        1e-2,
+        "fused FFN fallback with active LoRA",
     );
     Ok(())
 }

@@ -706,6 +706,46 @@ fn spirv_layer_and_helper_modules_pass_structural_validation() {
             spirv::fused_basis_hadamard1024_q8_0(true, true),
         ),
         (
+            "add_rms_norm_hadamard1024_q8k_unpinned",
+            spirv::add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(false, false),
+        ),
+        (
+            "add_rms_norm_hadamard1024_q8k_unpinned_sub",
+            spirv::add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(false, true),
+        ),
+        (
+            "add_rms_norm_hadamard1024_q8k_pinned",
+            spirv::add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(true, false),
+        ),
+        (
+            "add_rms_norm_hadamard1024_q8k_pinned_sub",
+            spirv::add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(true, true),
+        ),
+        (
+            "add_rms_norm_hadamard1024_q8_0_src",
+            spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(false, false, false),
+        ),
+        (
+            "add_rms_norm_hadamard1024_q8_0_src_sub",
+            spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(false, false, true),
+        ),
+        (
+            "add_rms_norm_hadamard1024_q8_0_pinned",
+            spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(true, false, false),
+        ),
+        (
+            "add_rms_norm_hadamard1024_q8_0_pinned_sub",
+            spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(true, false, true),
+        ),
+        (
+            "add_rms_norm_hadamard1024_q8_0_native",
+            spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(true, true, false),
+        ),
+        (
+            "add_rms_norm_hadamard1024_q8_0_native_sub",
+            spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(true, true, true),
+        ),
+        (
             "pq2_q8k_4tok_false",
             spirv::pq2_q8k_gemm_4tok_coalesced(false, false, false),
         ),
@@ -819,6 +859,18 @@ fn spirv_layer_and_helper_modules_pass_structural_validation() {
     }
     assert_eq!(
         spirv::extract_local_size(&spirv::fused_basis_hadamard1024_q8k_4plane(true)),
+        Ok([256, 1, 1])
+    );
+    assert_eq!(
+        spirv::extract_local_size(&spirv::add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(
+            true, false
+        )),
+        Ok([256, 1, 1])
+    );
+    assert_eq!(
+        spirv::extract_local_size(&spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(
+            true, true, true
+        )),
         Ok([256, 1, 1])
     );
     assert_eq!(
@@ -3482,5 +3534,49 @@ fn live_gpu_vocab_argmax_matches_cpu_greedy_and_rejects_nonfinite() -> TestResul
     assert!(bad_exec.evaluate_argmax(0).is_err());
     assert!(bad_exec.evaluate_argmax(0).is_err());
 
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires physical Qualcomm Adreno Vulkan Windows ARM64 hardware"]
+fn live_add_rms_norm_hadamard1024_decode_with_lora_parity() -> TestResult {
+    let base_model = synthetic_hadamard1024_hybrid_model("h1024-fused-norm-lora")?;
+    let mr_model = synthetic_multi_rank_adapter(&base_model, "mr-h1024-id", 2.0, 4, 1)?;
+    let cpu_mr = MultiRankAdapter::from_model(&base_model, &mr_model, MultiRankPolicy::AnyLinear)?;
+    let mut cpu = Qwen35::with_adapters_and_kv(
+        clone_model(&base_model),
+        64,
+        64 * 1024 * 1024,
+        MatvecBackend::Auto,
+        Some((cpu_mr, 1.25)),
+        KvCachePolicy::F16,
+    )?;
+    let mut gpu = VulkanBatchedGraphExecutor::open_with_adapters(
+        &base_model,
+        VulkanBatchedConfig::default(),
+        VulkanBatchedAdapters {
+            multi_rank: Some(VulkanMultiRankAdapterSpec {
+                adapter: &mr_model,
+                policy: MultiRankPolicy::AnyLinear,
+                scale: 1.25,
+            }),
+        },
+    )?;
+
+    // Exercise both single-token decode (tokens=1) and 3-token verify (tokens=3) via fused norm+FWHT+quant.
+    cpu.ingest(2)?;
+    cpu.ingest(5)?;
+    cpu.ingest(8)?;
+    let cpu_logits = cpu.evaluate(11)?;
+
+    gpu.ingest_tokens_batched(&[2, 5, 8])?;
+    let gpu_logits = gpu.evaluate_token(11)?;
+    assert_close_rel(
+        &gpu_logits,
+        &cpu_logits,
+        5e-3,
+        1e-2,
+        "fused add_rms_norm_hadamard1024 with LoRA",
+    );
     Ok(())
 }

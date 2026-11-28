@@ -335,6 +335,11 @@ pub struct VulkanLayerPipelines {
     fused_hadamard1024_q8_0_source: PipelineId,
     fused_hadamard1024_q8_0_pinned: PipelineId,
     fused_hadamard1024_q8_0_pinned_native: PipelineId,
+    add_rms_norm_hadamard1024_q8k_pinned: PipelineId,
+    add_rms_norm_hadamard1024_q8k_unpinned: PipelineId,
+    add_rms_norm_hadamard1024_q8_0_source: PipelineId,
+    add_rms_norm_hadamard1024_q8_0_pinned: PipelineId,
+    add_rms_norm_hadamard1024_q8_0_pinned_native: PipelineId,
     hadamard_batched: PipelineId,
     f32_matvec: PipelineId,
     f32_matvec_vec4: PipelineId,
@@ -372,7 +377,7 @@ struct PreparedLayerShaders {
     use_sdot_acc_sat: bool,
     use_wave64: bool,
     proj: PreparedProjectionShaders,
-    modules: [PreparedShaderSpec; 81],
+    modules: [PreparedShaderSpec; 86],
     shader_digests_sha256: String,
 }
 
@@ -749,6 +754,47 @@ impl VulkanLayerPipelines {
                 7,
             )?,
             make_spec(
+                b"add_rms_norm_hadamard1024_q8k_pinned",
+                spirv::add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(true, use_wave64_shuffle),
+                6,
+                5,
+            )?,
+            make_spec(
+                b"add_rms_norm_hadamard1024_q8k_unpinned",
+                spirv::add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(
+                    false,
+                    use_wave64_shuffle,
+                ),
+                6,
+                5,
+            )?,
+            make_spec(
+                b"add_rms_norm_hadamard1024_q8_0_source",
+                spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(
+                    false,
+                    false,
+                    use_wave64_shuffle,
+                ),
+                6,
+                5,
+            )?,
+            make_spec(
+                b"add_rms_norm_hadamard1024_q8_0_pinned",
+                spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(
+                    true,
+                    false,
+                    use_wave64_shuffle,
+                ),
+                6,
+                5,
+            )?,
+            make_spec(
+                b"add_rms_norm_hadamard1024_q8_0_pinned_native",
+                spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(true, true, use_wave64_shuffle),
+                6,
+                5,
+            )?,
+            make_spec(
                 b"ffn_hadamard_batched_f32",
                 spirv::ffn_hadamard_batched_f32(),
                 2,
@@ -956,6 +1002,11 @@ impl VulkanLayerPipelines {
             fused_hadamard1024_q8_0_source,
             fused_hadamard1024_q8_0_pinned,
             fused_hadamard1024_q8_0_pinned_native,
+            add_rms_norm_hadamard1024_q8k_pinned,
+            add_rms_norm_hadamard1024_q8k_unpinned,
+            add_rms_norm_hadamard1024_q8_0_source,
+            add_rms_norm_hadamard1024_q8_0_pinned,
+            add_rms_norm_hadamard1024_q8_0_pinned_native,
             hadamard_batched,
             f32_matvec,
             f32_matvec_vec4,
@@ -975,7 +1026,7 @@ impl VulkanLayerPipelines {
             copy_slice_offset,
             vocab_argmax_stage1,
             vocab_argmax_stage2,
-        ]: [PipelineId; 81] = ids
+        ]: [PipelineId; 86] = ids
             .try_into()
             .map_err(|_| Error::InvalidInput("layer pipeline count mismatch".to_owned()))?;
 
@@ -1043,6 +1094,11 @@ impl VulkanLayerPipelines {
             fused_hadamard1024_q8_0_source,
             fused_hadamard1024_q8_0_pinned,
             fused_hadamard1024_q8_0_pinned_native,
+            add_rms_norm_hadamard1024_q8k_pinned,
+            add_rms_norm_hadamard1024_q8k_unpinned,
+            add_rms_norm_hadamard1024_q8_0_source,
+            add_rms_norm_hadamard1024_q8_0_pinned,
+            add_rms_norm_hadamard1024_q8_0_pinned_native,
             hadamard_batched,
             f32_matvec,
             f32_matvec_vec4,
@@ -1318,6 +1374,12 @@ struct ProjectionGroupSync {
     used_perm_tmp: bool,
     used_sign_tmp: bool,
     used_transformed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreQuantizedBasis {
+    Q8k,
+    Q8_0,
 }
 
 const MAX_READ_PIPELINE_CACHE_FILE_BYTES: u64 = 64 * 1024 * 1024 + 4096;
@@ -3701,19 +3763,16 @@ impl VulkanBatchedGraphExecutor {
         )
     }
 
-    fn record_layer_tokens(
+    fn prepare_layer_attention_norm(
         &mut self,
         layer_idx: usize,
+        attn_norm_w: BufferId,
         tokens: usize,
         mode: FinalLayerMode,
-        min_align: usize,
-    ) -> Result<(), Error> {
+        eps_bits: u32,
+    ) -> Result<Option<PreQuantizedBasis>, Error> {
         let tokens_u32 = u32::try_from(tokens)
             .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
-        let eps_bits = self.geometry.epsilon.to_bits();
-        let attn_norm_w = self.layers[layer_idx].attn_norm_w;
-        let post_norm_w = self.layers[layer_idx].post_norm_w;
-
         if layer_idx == 0 {
             self.push_rms_norm_barrier(
                 BufferSpan::whole(self.scratch.hidden),
@@ -3723,7 +3782,59 @@ impl VulkanBatchedGraphExecutor {
                 tokens_u32,
                 eps_bits,
             )?;
-        } else {
+            return Ok(None);
+        }
+        let prequantized = match &self.layers[layer_idx].attention {
+            GpuLayerAttention::Recurrent {
+                qkv,
+                gate,
+                beta,
+                alpha,
+                ..
+            } => {
+                let targets_all = [
+                    (*qkv, self.scratch.proj_a),
+                    (*gate, self.scratch.proj_b),
+                    (*beta, self.scratch.proj_c),
+                    (*alpha, self.scratch.proj_d),
+                ];
+                let targets_slice = if mode == FinalLayerMode::FullAllTokens {
+                    &targets_all[..]
+                } else {
+                    &[targets_all[0], targets_all[2], targets_all[3]][..]
+                };
+                self.try_push_fused_add_rms_norm_hadamard1024(
+                    attn_norm_w,
+                    targets_slice,
+                    true,
+                    tokens,
+                    eps_bits,
+                )?
+            }
+            GpuLayerAttention::Full {
+                query, key, value, ..
+            } => {
+                let targets_all = [
+                    (*query, self.scratch.proj_a),
+                    (*key, self.scratch.proj_b),
+                    (*value, self.scratch.proj_c),
+                ];
+                let allow_skip = mode == FinalLayerMode::FullAllTokens;
+                let targets_slice = if allow_skip {
+                    &targets_all[..]
+                } else {
+                    &targets_all[1..]
+                };
+                self.try_push_fused_add_rms_norm_hadamard1024(
+                    attn_norm_w,
+                    targets_slice,
+                    allow_skip,
+                    tokens,
+                    eps_bits,
+                )?
+            }
+        };
+        if prequantized.is_none() {
             self.push_add_rms_norm_barrier(
                 BufferSpan::whole(self.scratch.hidden),
                 BufferSpan::whole(self.scratch.delta),
@@ -3734,15 +3845,43 @@ impl VulkanBatchedGraphExecutor {
                 eps_bits,
             )?;
         }
+        Ok(prequantized)
+    }
+
+    fn record_layer_tokens(
+        &mut self,
+        layer_idx: usize,
+        tokens: usize,
+        mode: FinalLayerMode,
+        min_align: usize,
+    ) -> Result<(), Error> {
+        let eps_bits = self.geometry.epsilon.to_bits();
+        let attn_norm_w = self.layers[layer_idx].attn_norm_w;
+        let post_norm_w = self.layers[layer_idx].post_norm_w;
 
         let is_recurrent = matches!(
             self.layers[layer_idx].attention,
             GpuLayerAttention::Recurrent { .. }
         );
+        let attn_prequantized =
+            self.prepare_layer_attention_norm(layer_idx, attn_norm_w, tokens, mode, eps_bits)?;
+
         if is_recurrent {
-            self.record_recurrent_attention_tokens(layer_idx, tokens, mode, min_align)?;
+            self.record_recurrent_attention_tokens(
+                layer_idx,
+                tokens,
+                mode,
+                min_align,
+                attn_prequantized,
+            )?;
         } else {
-            self.record_full_attention_tokens(layer_idx, tokens, mode, min_align)?;
+            self.record_full_attention_tokens(
+                layer_idx,
+                tokens,
+                mode,
+                min_align,
+                attn_prequantized,
+            )?;
         }
 
         if mode == FinalLayerMode::IngestOnly {
@@ -3756,17 +3895,30 @@ impl VulkanBatchedGraphExecutor {
         };
         let post_tokens_u32 = u32::try_from(post_tokens)
             .map_err(|_| Error::ResourceLimit("post_tokens exceed u32".to_owned()))?;
-        self.push_add_rms_norm_barrier(
-            BufferSpan::whole(self.scratch.hidden),
-            BufferSpan::whole(self.scratch.delta),
-            BufferSpan::whole(post_norm_w),
-            BufferSpan::whole(self.scratch.norm),
-            self.geometry.embedding,
-            post_tokens_u32,
+        let ffn_targets = [
+            (self.layers[layer_idx].ffn_gate, self.scratch.proj_a),
+            (self.layers[layer_idx].ffn_up, self.scratch.proj_b),
+        ];
+        let ffn_prequantized = self.try_push_fused_add_rms_norm_hadamard1024(
+            post_norm_w,
+            &ffn_targets,
+            true,
+            post_tokens,
             eps_bits,
         )?;
+        if ffn_prequantized.is_none() {
+            self.push_add_rms_norm_barrier(
+                BufferSpan::whole(self.scratch.hidden),
+                BufferSpan::whole(self.scratch.delta),
+                BufferSpan::whole(post_norm_w),
+                BufferSpan::whole(self.scratch.norm),
+                self.geometry.embedding,
+                post_tokens_u32,
+                eps_bits,
+            )?;
+        }
 
-        self.record_ffn_tokens(layer_idx, post_tokens)
+        self.record_ffn_tokens(layer_idx, post_tokens, ffn_prequantized)
     }
 
     #[expect(
@@ -3779,6 +3931,7 @@ impl VulkanBatchedGraphExecutor {
         tokens: usize,
         mode: FinalLayerMode,
         min_align: usize,
+        prequantized: Option<PreQuantizedBasis>,
     ) -> Result<(), Error> {
         let (
             qkv,
@@ -3833,7 +3986,7 @@ impl VulkanBatchedGraphExecutor {
         let proj_alpha_buf = self.scratch.proj_d;
 
         if mode == FinalLayerMode::FullAllTokens {
-            self.record_projection_group_tokens(
+            self.record_projection_group_tokens_with_prequantized(
                 self.scratch.norm,
                 &[
                     (qkv, proj_qkv_buf),
@@ -3842,9 +3995,10 @@ impl VulkanBatchedGraphExecutor {
                     (alpha, proj_alpha_buf),
                 ],
                 tokens,
+                prequantized,
             )?;
         } else {
-            self.record_projection_group_tokens(
+            self.record_projection_group_tokens_with_prequantized(
                 self.scratch.norm,
                 &[
                     (qkv, proj_qkv_buf),
@@ -3852,6 +4006,7 @@ impl VulkanBatchedGraphExecutor {
                     (alpha, proj_alpha_buf),
                 ],
                 tokens,
+                prequantized,
             )?;
         }
 
@@ -4230,6 +4385,7 @@ impl VulkanBatchedGraphExecutor {
         tokens: usize,
         mode: FinalLayerMode,
         min_align: usize,
+        prequantized: Option<PreQuantizedBasis>,
     ) -> Result<(), Error> {
         let (query_w, key_w, value_w, output_w, query_norm_w, key_norm_w, k_cache, v_cache) =
             match &self.layers[layer_idx].attention {
@@ -4277,20 +4433,22 @@ impl VulkanBatchedGraphExecutor {
             .map_err(|_| Error::ResourceLimit("q_width exceeds u32".to_owned()))?;
 
         let (q_tokens, q_past_offset) = if mode == FinalLayerMode::FullAllTokens {
-            self.record_projection_group_tokens(
+            self.record_projection_group_tokens_with_prequantized(
                 self.scratch.norm,
                 &[(query_w, q_gate_buf), (key_w, key_buf), (value_w, val_buf)],
                 tokens,
+                prequantized,
             )?;
             self.record_full_attention_kv_tokens(
                 key_buf, val_buf, key_norm_w, k_cache, v_cache, tokens,
             )?;
             (tokens, 0)
         } else {
-            self.record_projection_group_tokens(
+            self.record_projection_group_tokens_with_prequantized(
                 self.scratch.norm,
                 &[(key_w, key_buf), (value_w, val_buf)],
                 tokens,
+                prequantized,
             )?;
             self.record_full_attention_kv_tokens(
                 key_buf, val_buf, key_norm_w, k_cache, v_cache, tokens,
@@ -5092,7 +5250,12 @@ impl VulkanBatchedGraphExecutor {
         }
     }
 
-    fn record_ffn_tokens(&mut self, layer_idx: usize, tokens: usize) -> Result<(), Error> {
+    fn record_ffn_tokens(
+        &mut self,
+        layer_idx: usize,
+        tokens: usize,
+        prequantized: Option<PreQuantizedBasis>,
+    ) -> Result<(), Error> {
         let ffn_gate = self.layers[layer_idx].ffn_gate;
         let ffn_up = self.layers[layer_idx].ffn_up;
         let ffn_down = self.layers[layer_idx].ffn_down;
@@ -5101,10 +5264,11 @@ impl VulkanBatchedGraphExecutor {
         let up_out_buf = self.scratch.proj_b;
         let mid_buf = self.scratch.proj_c;
 
-        self.record_projection_group_tokens(
+        self.record_projection_group_tokens_with_prequantized(
             self.scratch.norm,
             &[(ffn_gate, gate_out_buf), (ffn_up, up_out_buf)],
             tokens,
+            prequantized,
         )?;
 
         let can_fuse_swiglu_h1024 = matches!(
@@ -5188,7 +5352,7 @@ impl VulkanBatchedGraphExecutor {
     fn record_final_logits(&mut self, tile_tokens: usize, argmax: bool) -> Result<(), Error> {
         let embed_u32 = u32::try_from(self.geometry.embedding)
             .map_err(|_| Error::ResourceLimit("embedding exceeds u32".to_owned()))?;
-        if self.layers.is_empty() {
+        let final_prequantized = if self.layers.is_empty() {
             let hidden_src = if tile_tokens > 1 {
                 let last_off =
                     u32::try_from((tile_tokens - 1) * self.geometry.embedding).map_err(|_| {
@@ -5213,21 +5377,34 @@ impl VulkanBatchedGraphExecutor {
                 1,
                 self.geometry.epsilon.to_bits(),
             )?;
+            None
         } else {
-            self.push_add_rms_norm_barrier(
-                BufferSpan::whole(self.scratch.hidden),
-                BufferSpan::whole(self.scratch.delta),
-                BufferSpan::whole(self.output_norm_w),
-                BufferSpan::whole(self.scratch.norm),
-                self.geometry.embedding,
+            let eps_bits = self.geometry.epsilon.to_bits();
+            let prequantized = self.try_push_fused_add_rms_norm_hadamard1024(
+                self.output_norm_w,
+                &[(self.output_weight, self.scratch.logits)],
+                true,
                 1,
-                self.geometry.epsilon.to_bits(),
+                eps_bits,
             )?;
-        }
-        self.record_projection_group_tokens(
+            if prequantized.is_none() {
+                self.push_add_rms_norm_barrier(
+                    BufferSpan::whole(self.scratch.hidden),
+                    BufferSpan::whole(self.scratch.delta),
+                    BufferSpan::whole(self.output_norm_w),
+                    BufferSpan::whole(self.scratch.norm),
+                    self.geometry.embedding,
+                    1,
+                    eps_bits,
+                )?;
+            }
+            prequantized
+        };
+        self.record_projection_group_tokens_with_prequantized(
             self.scratch.norm,
             &[(self.output_weight, self.scratch.logits)],
             1,
+            final_prequantized,
         )?;
         if argmax {
             let vocab_u32 = u32::try_from(self.geometry.vocabulary)
@@ -5318,11 +5495,131 @@ where
 }
 
 impl VulkanBatchedGraphExecutor {
+    fn try_push_fused_add_rms_norm_hadamard1024(
+        &mut self,
+        norm_w: BufferId,
+        targets: &[(GpuMatrixWeight, BufferId)],
+        allow_skip_norm_out: bool,
+        tokens: usize,
+        eps_bits: u32,
+    ) -> Result<Option<PreQuantizedBasis>, Error> {
+        let dim = self.geometry.embedding;
+        if tokens == 0
+            || tokens > 4
+            || self.transforms.block != 1024
+            || dim == 0
+            || !dim.is_multiple_of(1024)
+            || dim > spirv::MAX_RMS_NORM_VEC4_DIM
+        {
+            return Ok(None);
+        }
+
+        let mut has_rot_target = false;
+        let mut needs_q8k = false;
+        let mut needs_q8_0_non_ptq1 = false;
+        let mut needs_ptq1 = false;
+        let mut other_basis_uses_q8k = false;
+        let mut other_basis_uses_q8_0 = false;
+
+        for &(w, _) in targets {
+            if w.basis() == (true, false) {
+                has_rot_target = true;
+                match w.encoding {
+                    WeightEncoding::Pq2Q8k => needs_q8k = true,
+                    WeightEncoding::Pq2Q8_0 | WeightEncoding::Q8_0 => needs_q8_0_non_ptq1 = true,
+                    WeightEncoding::Ptq1Q8_0 => needs_ptq1 = true,
+                    WeightEncoding::F32 => return Ok(None),
+                }
+            } else {
+                match w.encoding {
+                    WeightEncoding::Pq2Q8k => other_basis_uses_q8k = true,
+                    WeightEncoding::Pq2Q8_0 | WeightEncoding::Ptq1Q8_0 | WeightEncoding::Q8_0 => {
+                        other_basis_uses_q8_0 = true;
+                    }
+                    WeightEncoding::F32 => {}
+                }
+            }
+        }
+
+        let needs_q8_0 = needs_q8_0_non_ptq1 || needs_ptq1;
+        let split_pinned_ptq1 =
+            needs_q8_0_non_ptq1 && needs_ptq1 && self.resolved_pinned_arithmetic;
+        if !has_rot_target || !(needs_q8k ^ needs_q8_0) || split_pinned_ptq1 {
+            return Ok(None);
+        }
+        if (needs_q8k && other_basis_uses_q8k) || (needs_q8_0 && other_basis_uses_q8_0) {
+            return Ok(None);
+        }
+
+        let dim_u32 = u32::try_from(dim)
+            .map_err(|_| Error::ResourceLimit("add_rms_norm dim exceeds u32".to_owned()))?;
+        let tokens_u32 = u32::try_from(tokens)
+            .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
+        let (sign_buf, has_signs) = if let Some(&sb) = self.transforms.sign_buffers.get(&dim) {
+            (sb, 1_u32)
+        } else {
+            (self.scratch.dummy_state, 0_u32)
+        };
+        let has_active_lora = self.multi_rank_scale.is_some_and(|s| s != 0.0);
+        let needs_norm_out = !allow_skip_norm_out
+            || targets
+                .iter()
+                .any(|(w, _)| !w.rotated || w.grouped_ssm || (w.multi_rank.is_some() && has_active_lora));
+        let write_norm = u32::from(needs_norm_out);
+
+        let (pipe, act_buf, basis_kind) = if needs_q8k {
+            let pipe = if self.resolved_pinned_arithmetic {
+                self.pipelines.add_rms_norm_hadamard1024_q8k_pinned
+            } else {
+                self.pipelines.add_rms_norm_hadamard1024_q8k_unpinned
+            };
+            (pipe, self.scratch.act_q8k, PreQuantizedBasis::Q8k)
+        } else {
+            let pipe = match (self.resolved_pinned_arithmetic, needs_ptq1) {
+                (false, _) => self.pipelines.add_rms_norm_hadamard1024_q8_0_source,
+                (true, true) => self.pipelines.add_rms_norm_hadamard1024_q8_0_pinned_native,
+                (true, false) => self.pipelines.add_rms_norm_hadamard1024_q8_0_pinned,
+            };
+            (pipe, self.scratch.act_q8_0, PreQuantizedBasis::Q8_0)
+        };
+
+        self.batch_recorder.push_barrier(
+            pipe,
+            &[
+                BufferSpan::whole(self.scratch.hidden),
+                BufferSpan::whole(self.scratch.delta),
+                BufferSpan::whole(norm_w),
+                BufferSpan::whole(self.scratch.norm),
+                BufferSpan::whole(sign_buf),
+                BufferSpan::whole(act_buf),
+            ],
+            &[
+                dim_u32,
+                eps_bits,
+                hadamard_norm_bits(1024),
+                has_signs,
+                write_norm,
+            ],
+            checked_grid(&self.device, [1, tokens_u32, 1])?,
+        );
+        Ok(Some(basis_kind))
+    }
+
     fn record_projection_group_tokens(
         &mut self,
         src_buf: BufferId,
         targets: &[(GpuMatrixWeight, BufferId)],
         tokens: usize,
+    ) -> Result<(), Error> {
+        self.record_projection_group_tokens_with_prequantized(src_buf, targets, tokens, None)
+    }
+
+    fn record_projection_group_tokens_with_prequantized(
+        &mut self,
+        src_buf: BufferId,
+        targets: &[(GpuMatrixWeight, BufferId)],
+        tokens: usize,
+        prequantized: Option<PreQuantizedBasis>,
     ) -> Result<(), Error> {
         if targets.is_empty() {
             return Ok(());
@@ -5349,7 +5646,12 @@ impl VulkanBatchedGraphExecutor {
                 |(w, _)| w.basis() == basis,
                 |group| {
                     self.record_basis_projection_subgroup_tokens(
-                        src_buf, basis, group, tokens, &mut sync,
+                        src_buf,
+                        basis,
+                        group,
+                        tokens,
+                        &mut sync,
+                        prequantized,
                     )
                 },
             )?;
@@ -5596,15 +5898,10 @@ impl VulkanBatchedGraphExecutor {
         group: &[(GpuMatrixWeight, BufferId)],
         tokens: usize,
         sync: &mut ProjectionGroupSync,
+        prequantized: Option<PreQuantizedBasis>,
     ) -> Result<(), Error> {
         let cols = group[0].0.cols;
         let fused_h1024 = self.can_fuse_hadamard_1024(basis, cols, group);
-        let act_buf = if fused_h1024 {
-            src_buf
-        } else {
-            self.apply_forward_basis_transform_tokens(src_buf, cols, basis, tokens, sync)?
-        };
-
         let needs_q8k = group
             .iter()
             .any(|(w, _)| w.encoding == WeightEncoding::Pq2Q8k);
@@ -5614,6 +5911,39 @@ impl VulkanBatchedGraphExecutor {
         let needs_ptq1_q8_0 = group
             .iter()
             .any(|(w, _)| w.encoding == WeightEncoding::Ptq1Q8_0);
+
+        if basis == (true, false)
+            && cols == self.geometry.embedding
+            && !group.iter().any(|(w, _)| w.encoding == WeightEncoding::F32)
+        {
+            let matched = match prequantized {
+                Some(PreQuantizedBasis::Q8k) => {
+                    needs_q8k && !needs_q8_0_source_or_pinned && !needs_ptq1_q8_0
+                }
+                Some(PreQuantizedBasis::Q8_0) => {
+                    !needs_q8k
+                        && (needs_q8_0_source_or_pinned || needs_ptq1_q8_0)
+                        && !(needs_q8_0_source_or_pinned
+                            && needs_ptq1_q8_0
+                            && self.resolved_pinned_arithmetic)
+                }
+                None => false,
+            };
+            if matched {
+                if prequantized == Some(PreQuantizedBasis::Q8k) {
+                    sync.used_q8k = true;
+                } else {
+                    sync.used_q8_0 = true;
+                }
+                return self.dispatch_projection_weights(src_buf, cols, group, tokens);
+            }
+        }
+
+        let act_buf = if fused_h1024 {
+            src_buf
+        } else {
+            self.apply_forward_basis_transform_tokens(src_buf, cols, basis, tokens, sync)?
+        };
 
         if fused_h1024 {
             return self.dispatch_fused_hadamard1024_projection_group(
@@ -9685,8 +10015,8 @@ mod tests {
         let p_wave = VulkanLayerPipelines::prepare(false, false, true)?;
         let p_both = VulkanLayerPipelines::prepare(true, true, true)?;
 
-        assert_eq!(p_base.modules.len(), 81);
-        assert_eq!(p_both.modules.len(), 81);
+        assert_eq!(p_base.modules.len(), 86);
+        assert_eq!(p_both.modules.len(), 86);
         assert_eq!(
             p_both.shader_digests_sha256,
             VulkanLayerPipelines::prepare(true, true, true)?.shader_digests_sha256
@@ -9718,6 +10048,11 @@ mod tests {
             b"swiglu_hadamard1024_q8_0_source".as_slice(),
             b"swiglu_hadamard1024_q8_0_pinned".as_slice(),
             b"swiglu_hadamard1024_q8_0_pinned_native".as_slice(),
+            b"add_rms_norm_hadamard1024_q8k_pinned".as_slice(),
+            b"add_rms_norm_hadamard1024_q8k_unpinned".as_slice(),
+            b"add_rms_norm_hadamard1024_q8_0_source".as_slice(),
+            b"add_rms_norm_hadamard1024_q8_0_pinned".as_slice(),
+            b"add_rms_norm_hadamard1024_q8_0_pinned_native".as_slice(),
             b"vocab_argmax_stage1".as_slice(),
             b"vocab_argmax_stage2".as_slice(),
         ] {

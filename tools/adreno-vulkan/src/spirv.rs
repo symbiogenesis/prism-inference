@@ -10855,9 +10855,9 @@ fn emit_wg_reduce_256_sum(b: &mut ShaderBuilder, wg_reduce: u32, lid: u32, val: 
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Shares multi-wave vec4 RMSNorm emission across standalone and fused residual kernels."
+    reason = "Shares multi-wave vec4 RMSNorm emission across standalone and fused residual+Hadamard kernels."
 )]
-fn emit_rms_norm_vec4_workgroup_body(
+fn emit_rms_norm_vec4_workgroup_body_with<F>(
     b: &mut ShaderBuilder,
     in_buf: u32,
     res_update: Option<(u32, u32)>,
@@ -10866,7 +10866,11 @@ fn emit_rms_norm_vec4_workgroup_body(
     wg_reduce: u32,
     dim: u32,
     eps_bits: u32,
-) {
+    require_block1024: bool,
+    emit_normed: F,
+) where
+    F: FnOnce(&mut ShaderBuilder, u32, u32, u32, &[u32; MAX_RMS_NORM_VEC4_CHUNKS], u32),
+{
     let lid_vec = b.local_invocation_id();
     let wid_vec = b.workgroup_id();
     let lid = b.load_input_component(lid_vec, 0);
@@ -10874,15 +10878,15 @@ fn emit_rms_norm_vec4_workgroup_body(
 
     let c0 = b.const_u32(0);
     let c2 = b.const_u32(2);
-    let c3 = b.const_u32(3);
+    let align_mask = b.const_u32(if require_block1024 { 1023 } else { 3 });
     let max_dim_c = b.const_u32(u32::try_from(MAX_RMS_NORM_VEC4_DIM).unwrap_or(8192));
     let f_zero = b.const_f32(0.0);
     let f_one = b.const_f32(1.0);
     let eps = b.bitcast(b.f32_t, eps_bits);
 
     let dim_nz = b.u_ne(dim, c0);
-    let dim_mod4 = b.uand(dim, c3);
-    let dim_aligned = b.u_eq(dim_mod4, c0);
+    let dim_mod = b.uand(dim, align_mask);
+    let dim_aligned = b.u_eq(dim_mod, c0);
     let dim_bounded = b.u_ge(max_dim_c, dim);
     let dim_ok0 = b.logical_and(dim_nz, dim_aligned);
     let dim_ok = b.logical_and(dim_ok0, dim_bounded);
@@ -10952,25 +10956,57 @@ fn emit_rms_norm_vec4_workgroup_body(
         let scale = b.fdiv(f_one, denom);
         let scale_vec = b.composite_construct(b.vec4f32_t, &[scale, scale, scale, scale]);
 
-        for (chunk, &cache_var) in cached_vars.iter().enumerate() {
-            let chunk_off = u32::try_from(chunk).unwrap_or(0) * RMS_NORM_VEC4_WG_X;
-            let vi = if chunk_off == 0 {
-                lid
-            } else {
-                let off_c = b.const_u32(chunk_off);
-                b.uadd(lid, off_c)
-            };
-            let in_range = b.u_lt(vi, vec_dim);
-            b.emit_if(in_range, |b| {
-                let v_vec = b.load_var_vec4(cache_var);
-                let w_vec = b.load_sb_vec4(w_buf, vi);
-                let scaled = b.fmul_vec4_nc(v_vec, scale_vec);
-                let normed = b.fmul_vec4_nc(scaled, w_vec);
-                let idx = b.uadd(row_vec_base, vi);
-                b.store_sb_vec4(out_buf, idx, normed);
-            });
-        }
+        emit_normed(b, lid, row, vec_dim, &cached_vars, scale_vec);
+        let _ = (w_buf, out_buf);
     });
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shares multi-wave vec4 RMSNorm emission across standalone and fused residual kernels."
+)]
+fn emit_rms_norm_vec4_workgroup_body(
+    b: &mut ShaderBuilder,
+    in_buf: u32,
+    res_update: Option<(u32, u32)>,
+    w_buf: u32,
+    out_buf: u32,
+    wg_reduce: u32,
+    dim: u32,
+    eps_bits: u32,
+) {
+    emit_rms_norm_vec4_workgroup_body_with(
+        b,
+        in_buf,
+        res_update,
+        w_buf,
+        out_buf,
+        wg_reduce,
+        dim,
+        eps_bits,
+        false,
+        |b, lid, row, vec_dim, cached_vars, scale_vec| {
+            let row_vec_base = b.umul(row, vec_dim);
+            for (chunk, &cache_var) in cached_vars.iter().enumerate() {
+                let chunk_off = u32::try_from(chunk).unwrap_or(0) * RMS_NORM_VEC4_WG_X;
+                let vi = if chunk_off == 0 {
+                    lid
+                } else {
+                    let off_c = b.const_u32(chunk_off);
+                    b.uadd(lid, off_c)
+                };
+                let in_range = b.u_lt(vi, vec_dim);
+                b.emit_if(in_range, |b| {
+                    let v_vec = b.load_var_vec4(cache_var);
+                    let w_vec = b.load_sb_vec4(w_buf, vi);
+                    let scaled = b.fmul_vec4_nc(v_vec, scale_vec);
+                    let normed = b.fmul_vec4_nc(scaled, w_vec);
+                    let idx = b.uadd(row_vec_base, vi);
+                    b.store_sb_vec4(out_buf, idx, normed);
+                });
+            }
+        },
+    );
 }
 
 /// Emits multi-wave `vec4` GPU `RMSNorm` SPIR-V 1.6 words (`256` threads = 4 wave64s).
@@ -11049,6 +11085,173 @@ pub fn add_rms_norm_vec4_f32_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u3
     );
 
     b.finish_with_local_size([RMS_NORM_VEC4_WG_X, 1, 1])
+}
+
+#[derive(Clone, Copy)]
+enum FusedNormHadamardQuant {
+    Q8k { pinned: bool },
+    Q8_0 { pinned: bool, native_scale: bool },
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits single-dispatch ADD + RMSNorm + optional norm_out + MulSign + Hadamard(1024) + Q8K/Q8_0 quantization."
+)]
+fn emit_add_rms_norm_hadamard1024_module(
+    quant: FusedNormHadamardQuant,
+    use_subgroup_shuffle: bool,
+) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 5);
+    let push_var = push_var.unwrap_or(0);
+    let res_buf = b.storage_buffer(0, ElemType::Vec4, AccessMode::ReadWrite);
+    let delta_buf = b.storage_buffer(1, ElemType::Vec4, AccessMode::ReadOnly);
+    let w_buf = b.storage_buffer(2, ElemType::Vec4, AccessMode::ReadOnly);
+    let out_buf = b.storage_buffer(3, ElemType::Vec4, AccessMode::ReadWrite);
+    let sign_buf = b.storage_buffer(4, ElemType::F32, AccessMode::ReadOnly);
+    let act_q8_buf = b.storage_buffer(5, ElemType::U32, AccessMode::ReadWrite);
+    let wg_reduce = if use_subgroup_shuffle {
+        b.workgroup_f32_array(4)
+    } else {
+        b.workgroup_f32_array(RMS_NORM_VEC4_WG_X)
+    };
+    let smem = b.workgroup_u32_array(1024);
+
+    let dim = b.load_push(push_var, 0);
+    let eps_bits = b.load_push(push_var, 1);
+    let norm_bits = b.load_push(push_var, 2);
+    let has_signs = b.load_push(push_var, 3);
+    let write_norm = b.load_push(push_var, 4);
+
+    let norm = b.bitcast(b.f32_t, norm_bits);
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c1024 = b.const_u32(1024);
+    let signs_active = b.u_ne(has_signs, c0);
+    let write_norm_active = b.u_ne(write_norm, c0);
+    let val_var = b.local_f32_var();
+
+    emit_rms_norm_vec4_workgroup_body_with(
+        &mut b,
+        res_buf,
+        Some((res_buf, delta_buf)),
+        w_buf,
+        out_buf,
+        wg_reduce,
+        dim,
+        eps_bits,
+        true,
+        |b, lid, row, vec_dim, cached_vars, scale_vec| {
+            let row_vec_base = b.umul(row, vec_dim);
+            let elem_base = b.ushl(lid, c2);
+            for (chunk, &cache_var) in cached_vars.iter().enumerate() {
+                let chunk_off = u32::try_from(chunk).unwrap_or(0) * RMS_NORM_VEC4_WG_X;
+                let chunk_off_c = b.const_u32(chunk_off);
+                let chunk_active = b.u_lt(chunk_off_c, vec_dim);
+                b.emit_if(chunk_active, |b| {
+                    let vi = if chunk_off == 0 {
+                        lid
+                    } else {
+                        b.uadd(lid, chunk_off_c)
+                    };
+                    let v_vec = b.load_var_vec4(cache_var);
+                    let w_vec = b.load_sb_vec4(w_buf, vi);
+                    let scaled = b.fmul_vec4_nc(v_vec, scale_vec);
+                    let normed = b.fmul_vec4_nc(scaled, w_vec);
+                    let idx = b.uadd(row_vec_base, vi);
+                    b.emit_if(write_norm_active, |b| {
+                        b.store_sb_vec4(out_buf, idx, normed);
+                    });
+
+                    let blk1024_c = b.const_u32(u32::try_from(chunk).unwrap_or(0));
+                    let blk1024_base = b.umul(blk1024_c, c1024);
+                    for lane in 0_u32..4 {
+                        let lane_c = b.const_u32(lane);
+                        let local_pos = b.uadd(elem_base, lane_c);
+                        let scalar_v = b.composite_extract(b.f32_t, normed, lane);
+                        b.store_var(val_var, scalar_v);
+                        b.emit_if(signs_active, |b| {
+                            let dst_pos = b.uadd(blk1024_base, local_pos);
+                            let sign_v = b.load_sb_f32(sign_buf, dst_pos);
+                            let cur_v = b.load_var_f32(val_var);
+                            let scaled_v = b.fmul_nc(cur_v, sign_v);
+                            b.store_var(val_var, scaled_v);
+                        });
+                        let final_v = b.load_var_f32(val_var);
+                        let v_u32 = b.bitcast(b.u32_t, final_v);
+                        b.store_wg_u32(smem, local_pos, v_u32);
+                    }
+                    b.workgroup_barrier();
+                    emit_hadamard1024_smem_stages(b, smem, lid, c1);
+                    match quant {
+                        FusedNormHadamardQuant::Q8k { pinned } => emit_fused_q8k_quant_phase(
+                            b, smem, act_q8_buf, lid, blk1024_c, row, dim, norm, pinned,
+                        ),
+                        FusedNormHadamardQuant::Q8_0 {
+                            pinned,
+                            native_scale,
+                        } => emit_fused_q8_0_quant_phase(
+                            b,
+                            smem,
+                            act_q8_buf,
+                            lid,
+                            blk1024_c,
+                            row,
+                            dim,
+                            norm,
+                            pinned,
+                            native_scale,
+                        ),
+                    }
+                    b.workgroup_barrier();
+                });
+            }
+        },
+    );
+
+    b.finish_with_local_size([RMS_NORM_VEC4_WG_X, 1, 1])
+}
+
+/// Emits fused `ADD + RMSNorm + [Optional write norm_out] + MulSign + Hadamard(1024) + QuantQ8K_4plane` SPIR-V 1.6 words.
+///
+/// Requires `dim > 0`, `dim % 1024 == 0`, and `dim <= MAX_RMS_NORM_VEC4_DIM`.
+/// Bindings: `0` read-write `residual_inout` (`vec4`), `1` read-only `delta` (`vec4`),
+/// `2` read-only `weight` (`vec4`), `3` read-write `norm_out` (`vec4`),
+/// `4` read-only `sign_f32` (`f32`), `5` read-write `q8k_4plane` (`u32`).
+/// Push constants (`5 × u32`): `[dim, eps_bits, norm_bits, has_signs, write_norm]`.
+/// Dispatch: `(1, tokens, 1)`.
+#[must_use]
+pub fn add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(
+    pinned: bool,
+    use_subgroup_shuffle: bool,
+) -> Vec<u32> {
+    emit_add_rms_norm_hadamard1024_module(
+        FusedNormHadamardQuant::Q8k { pinned },
+        use_subgroup_shuffle,
+    )
+}
+
+/// Emits fused `ADD + RMSNorm + [Optional write norm_out] + MulSign + Hadamard(1024) + QuantQ8_0` SPIR-V 1.6 words.
+///
+/// Requires `dim > 0`, `dim % 1024 == 0`, and `dim <= MAX_RMS_NORM_VEC4_DIM`.
+/// Bindings: `0` read-write `residual_inout` (`vec4`), `1` read-only `delta` (`vec4`),
+/// `2` read-only `weight` (`vec4`), `3` read-write `norm_out` (`vec4`),
+/// `4` read-only `sign_f32` (`f32`), `5` read-write `out_q8` (`u32`).
+/// Push constants (`5 × u32`): `[dim, eps_bits, norm_bits, has_signs, write_norm]`.
+/// Dispatch: `(1, tokens, 1)`.
+#[must_use]
+pub fn add_rms_norm_hadamard1024_q8_0_with_subgroup(
+    pinned: bool,
+    native_scale: bool,
+    use_subgroup_shuffle: bool,
+) -> Vec<u32> {
+    emit_add_rms_norm_hadamard1024_module(
+        FusedNormHadamardQuant::Q8_0 {
+            pinned,
+            native_scale,
+        },
+        use_subgroup_shuffle,
+    )
 }
 
 /// Emits elementwise in-place residual addition SPIR-V 1.6 words (`residual_inout[i] += delta[i]`).

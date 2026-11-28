@@ -1584,6 +1584,111 @@ struct GpuGraphScratch {
     argmax_out: BufferId,
 }
 
+impl GpuGraphScratch {
+    const fn all_buffer_ids(&self) -> [BufferId; 31] {
+        [
+            self.hidden,
+            self.hidden_staging[0],
+            self.hidden_staging[1],
+            self.norm,
+            self.delta,
+            self.transformed,
+            self.perm_tmp,
+            self.sign_tmp,
+            self.act_q8k,
+            self.act_q8_0,
+            self.proj_a,
+            self.proj_b,
+            self.proj_c,
+            self.proj_d,
+            self.proj_e,
+            self.gdn_k,
+            self.gdn_v,
+            self.rope_freqs,
+            self.rope_freqs_staging[0],
+            self.rope_freqs_staging[1],
+            self.lora_ranks,
+            self.lora_ranks_staging[0],
+            self.lora_ranks_staging[1],
+            self.lora_ranks_staging[2],
+            self.attn_scores,
+            self.attn_probs,
+            self.flash_decode_partials,
+            self.logits,
+            self.dummy_state,
+            self.decode_params,
+            self.argmax_partials,
+        ]
+    }
+
+    const fn argmax_out_id(&self) -> BufferId {
+        self.argmax_out
+    }
+}
+
+fn validate_state_and_scratch_isolation(
+    layers: &[GpuLayer],
+    scratch: &GpuGraphScratch,
+) -> Result<(), Error> {
+    let mut scratch_ids = BTreeSet::new();
+    for id in scratch.all_buffer_ids() {
+        scratch_ids.insert(id.index());
+    }
+    scratch_ids.insert(scratch.argmax_out_id().index());
+
+    let mut seen_state = BTreeSet::new();
+    for (layer_idx, layer) in layers.iter().enumerate() {
+        match &layer.attention {
+            GpuLayerAttention::Recurrent {
+                conv_state,
+                conv_state_elems,
+                matrix_state,
+                ..
+            } => {
+                if scratch_ids.contains(&matrix_state.index()) {
+                    return Err(Error::InvalidInput(format!(
+                        "layer {layer_idx} recurrent matrix_state aliases scratch buffer"
+                    )));
+                }
+                if !seen_state.insert(matrix_state.index()) {
+                    return Err(Error::InvalidInput(format!(
+                        "layer {layer_idx} recurrent matrix_state aliases another persistent state buffer"
+                    )));
+                }
+                if *conv_state_elems > 0 {
+                    if scratch_ids.contains(&conv_state.index()) {
+                        return Err(Error::InvalidInput(format!(
+                            "layer {layer_idx} recurrent conv_state aliases scratch buffer"
+                        )));
+                    }
+                    if !seen_state.insert(conv_state.index()) {
+                        return Err(Error::InvalidInput(format!(
+                            "layer {layer_idx} recurrent conv_state aliases another persistent state buffer"
+                        )));
+                    }
+                }
+            }
+            GpuLayerAttention::Full {
+                k_cache, v_cache, ..
+            } => {
+                for (label, buf) in [("k_cache", *k_cache), ("v_cache", *v_cache)] {
+                    if scratch_ids.contains(&buf.index()) {
+                        return Err(Error::InvalidInput(format!(
+                            "layer {layer_idx} {label} aliases scratch buffer"
+                        )));
+                    }
+                    if !seen_state.insert(buf.index()) {
+                        return Err(Error::InvalidInput(format!(
+                            "layer {layer_idx} {label} aliases another persistent state buffer"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 enum LogitOutputMode {
     None,
@@ -2050,6 +2155,7 @@ impl VulkanBatchedGraphExecutor {
             compute_executor_identity(&base_provenance_sha256, uploaded_adapters.multi_rank_scale)?;
 
         let _ = min_align;
+        validate_state_and_scratch_isolation(&layers, &scratch)?;
         let alloc_tile = scratch.allocated_tile_tokens;
         let host_rope_freqs = vec![0.0_f32; alloc_tile * geometry.rope];
         let host_embed_tile_scratch = Vec::with_capacity(alloc_tile * geometry.embedding);
@@ -10157,5 +10263,131 @@ mod tests {
         // Even the failing layer's chunks remain recorded so outer error handler frees all of them.
         let freed: Vec<u32> = recorded_layers.into_iter().flatten().collect();
         assert_eq!(freed, vec![10, 11, 20, 21]);
+    }
+
+    fn dummy_test_scratch() -> GpuGraphScratch {
+        GpuGraphScratch {
+            hidden: BufferId(100),
+            hidden_staging: [BufferId(101), BufferId(102)],
+            norm: BufferId(103),
+            delta: BufferId(104),
+            transformed: BufferId(105),
+            perm_tmp: BufferId(106),
+            sign_tmp: BufferId(107),
+            act_q8k: BufferId(108),
+            act_q8_0: BufferId(109),
+            proj_a: BufferId(110),
+            proj_b: BufferId(111),
+            proj_c: BufferId(112),
+            proj_d: BufferId(113),
+            proj_e: BufferId(114),
+            gdn_k: BufferId(115),
+            gdn_v: BufferId(116),
+            rope_freqs: BufferId(117),
+            rope_freqs_staging: [BufferId(118), BufferId(119)],
+            lora_ranks: BufferId(120),
+            lora_ranks_staging: [BufferId(121), BufferId(122), BufferId(123)],
+            attn_scores: BufferId(124),
+            attn_probs: BufferId(125),
+            flash_decode_partials: BufferId(126),
+            attn_score_bytes: 64,
+            allocated_tile_tokens: 1,
+            logits: BufferId(127),
+            dummy_state: BufferId(128),
+            decode_params: BufferId(129),
+            argmax_partials: BufferId(130),
+            argmax_out: BufferId(131),
+        }
+    }
+
+    #[test]
+    fn state_and_scratch_buffer_isolation_rejects_aliased_gdn_and_kv_buffers() {
+        let scratch = dummy_test_scratch();
+        let dummy_w = GpuMatrixWeight {
+            span: BufferSpan::whole(BufferId(1)),
+            rows: 16,
+            cols: 16,
+            encoding: WeightEncoding::F32,
+            rotated: false,
+            grouped_ssm: false,
+            multi_rank: None,
+        };
+        let make_recurrent = |conv_state: BufferId, matrix_state: BufferId| GpuLayer {
+            attn_norm_w: BufferId(2),
+            post_norm_w: BufferId(3),
+            attention: GpuLayerAttention::Recurrent {
+                qkv: dummy_w,
+                gate: dummy_w,
+                beta: dummy_w,
+                alpha: dummy_w,
+                convolution_w: BufferId(4),
+                time_bias: BufferId(5),
+                ssm_a: BufferId(6),
+                norm_w: BufferId(7),
+                output: dummy_w,
+                conv_state,
+                conv_state_elems: 64,
+                matrix_state,
+                matrix_state_elems: 256,
+            },
+            ffn_gate: dummy_w,
+            ffn_up: dummy_w,
+            ffn_down: dummy_w,
+        };
+        let make_full = |k_cache: BufferId, v_cache: BufferId| GpuLayer {
+            attn_norm_w: BufferId(2),
+            post_norm_w: BufferId(3),
+            attention: GpuLayerAttention::Full {
+                query: dummy_w,
+                key: dummy_w,
+                value: dummy_w,
+                output: dummy_w,
+                query_norm_w: BufferId(8),
+                key_norm_w: BufferId(9),
+                k_cache,
+                v_cache,
+            },
+            ffn_gate: dummy_w,
+            ffn_up: dummy_w,
+            ffn_down: dummy_w,
+        };
+
+        assert!(
+            validate_state_and_scratch_isolation(
+                &[
+                    make_recurrent(BufferId(200), BufferId(201)),
+                    make_full(BufferId(202), BufferId(203)),
+                ],
+                &scratch
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_state_and_scratch_isolation(
+                &[make_recurrent(BufferId(200), scratch.proj_a)],
+                &scratch
+            )
+            .is_err()
+        );
+        assert!(
+            validate_state_and_scratch_isolation(
+                &[
+                    make_recurrent(BufferId(200), BufferId(201)),
+                    make_recurrent(BufferId(204), BufferId(201)),
+                ],
+                &scratch
+            )
+            .is_err()
+        );
+        assert!(
+            validate_state_and_scratch_isolation(
+                &[
+                    make_recurrent(BufferId(200), BufferId(201)),
+                    make_full(BufferId(200), BufferId(203)),
+                ],
+                &scratch
+            )
+            .is_err()
+        );
     }
 }

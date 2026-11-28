@@ -1096,3 +1096,82 @@ fn flash_attn_ext_honors_f32_value_accumulation_under_cancellation() -> Result<(
     );
     Ok(())
 }
+
+fn run_hadamard_ne3_broadcast_case(
+    n: usize,
+    m: usize,
+    heads: usize,
+    ne3: usize,
+    src1_kind: i32,
+) -> Result<()> {
+    let mut backend = CpuBackend::new();
+    let inv_sqrt = 1.0_f32 / f32::from(u16::try_from(n)?).sqrt();
+    let mut h = Vec::with_capacity(n * n);
+    for row in 0..n {
+        for col in 0..n {
+            let sign = if (row & col).count_ones().is_multiple_of(2) {
+                1.0_f32
+            } else {
+                -1.0_f32
+            };
+            h.push(sign * inv_sqrt);
+        }
+    }
+    let src0 = backend.tensor(1, 0, [n, n, 1, 1])?;
+    backend.set_values(src0, &h)?;
+
+    let src1_len = n * m * heads * ne3;
+    let mut x = Vec::with_capacity(src1_len);
+    for idx in 0..src1_len {
+        let centered = i16::try_from((idx * 5 + 3) % 7)? - 3;
+        x.push(f32::from(centered));
+    }
+    let src1 = backend.tensor(1, src1_kind, [n, m, heads, ne3])?;
+    backend.set_values(src1, &x)?;
+
+    let out = result_tensor(&backend.call(
+        "ggml_mul_mat",
+        &[
+            Argument::Context(1),
+            Argument::Tensor(src0),
+            Argument::Tensor(src1),
+        ],
+    )?)?;
+    // GGML_HINT_SRC0_IS_HADAMARD = 1
+    backend.call(
+        "ggml_mul_mat_set_hint",
+        &[Argument::Tensor(out), Argument::Integer(1)],
+    )?;
+    assert_eq!(backend.info(out)?.shape, [n, m, heads, ne3]);
+    evaluate(&mut backend, out)?;
+
+    let actual = backend.values(out)?;
+    for b in 0..ne3 {
+        for head in 0..heads {
+            for col in 0..m {
+                let x_off = n * (col + m * (head + heads * b));
+                for row in 0..n {
+                    let mut expected = 0.0_f64;
+                    for k in 0..n {
+                        expected += f64::from(h[row * n + k]) * f64::from(x[x_off + k]);
+                    }
+                    let got = f64::from(actual[x_off + row]);
+                    assert!(
+                        (got - expected).abs() < 1e-4,
+                        "n={n} m={m} heads={heads} ne3={ne3} kind={src1_kind} at [{row},{col},{head},{b}]: got {got}, expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mul_mat_hadamard_hint_supports_4d_ne3_broadcast() -> Result<()> {
+    // Q-like, V-like, and K-like F16 4-D src1 shapes broadcast over ne[3] against 2-D Hadamard src0.
+    run_hadamard_ne3_broadcast_case(256, 1, 4, 4, 0)?;
+    run_hadamard_ne3_broadcast_case(64, 4, 4, 5, 0)?;
+    run_hadamard_ne3_broadcast_case(32, 1, 4, 8, 1)?;
+    Ok(())
+}

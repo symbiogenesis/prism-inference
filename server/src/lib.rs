@@ -297,6 +297,7 @@ impl AuthorizedHead {
                 .and_then(|Object(kwargs)| kwargs.preserve_thinking)
                 .unwrap_or(true),
             reasoning_budget: chat.reasoning_budget,
+            speculative_n_max: chat.speculative.as_ref().map(|Object(spec)| spec.n_max),
             dry_multiplier: chat.dry_multiplier,
             dry_base: chat.dry_base,
             dry_allowed_length: chat.dry_allowed_length,
@@ -326,6 +327,17 @@ struct ClientTemplateKwargs<'a> {
     #[serde(borrow)]
     reasoning_effort: Option<Cow<'a, str>>,
     preserve_thinking: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClientSpeculative {
+    pub(crate) n_max: u8,
+}
+
+#[derive(Serialize)]
+struct BackendSpeculative {
+    n_max: u8,
 }
 
 #[derive(Deserialize)]
@@ -369,6 +381,14 @@ struct ClientChat<'a> {
     top_logprobs: Option<u8>,
     #[serde(default, borrow)]
     chat_template_kwargs: Option<Object<ClientTemplateKwargs<'a>>>,
+    #[serde(default, deserialize_with = "present_object")]
+    speculative: Option<Object<ClientSpeculative>>,
+}
+
+pub(crate) fn present_object<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Object<T>>, D::Error> {
+    Object::<T>::deserialize(deserializer).map(Some)
 }
 
 const fn default_cap() -> u32 {
@@ -869,6 +889,8 @@ struct BackendChat<'a, 'b> {
     logprobs: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_logprobs: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speculative: Option<BackendSpeculative>,
     chat_template_kwargs: ChatTemplateKwargs,
 }
 
@@ -892,6 +914,7 @@ struct CognitiveControlInput<'a> {
     reasoning_effort: &'a str,
     preserve_thinking: bool,
     reasoning_budget: Option<u32>,
+    speculative_n_max: Option<u8>,
     dry_multiplier: Option<f32>,
     dry_base: Option<f32>,
     dry_allowed_length: Option<u32>,
@@ -911,6 +934,7 @@ struct ValidatedCognitiveControls {
     enable_thinking: bool,
     reasoning_effort: &'static str,
     reasoning_budget: Option<u32>,
+    speculative_n_max: Option<u8>,
     dry_multiplier: Option<f32>,
     dry_base: Option<f32>,
     dry_allowed_length: Option<u32>,
@@ -948,6 +972,10 @@ impl ValidatedCognitiveControls {
             dry_penalty_last_n: self.dry_penalty_last_n,
             logprobs: self.logprobs,
             top_logprobs: self.top_logprobs,
+            speculative: match self.speculative_n_max {
+                Some(n_max) => Some(BackendSpeculative { n_max }),
+                None => None,
+            },
             chat_template_kwargs: ChatTemplateKwargs {
                 enable_thinking: self.enable_thinking,
                 reasoning_effort: self.reasoning_effort,
@@ -1003,6 +1031,9 @@ fn validate_cognitive_controls(
             .reasoning_budget
             .is_none_or(|budget| (1..=262_144).contains(&budget))
         && input
+            .speculative_n_max
+            .is_none_or(|n_max| usize::from(n_max) <= 8)
+        && input
             .dry_multiplier
             .is_none_or(|mult| is_non_neg_zero_finite(mult) && (0.0..=4.0).contains(&mult))
         && input
@@ -1034,6 +1065,7 @@ fn validate_cognitive_controls(
         enable_thinking: input.enable_thinking,
         reasoning_effort: effort,
         reasoning_budget: input.reasoning_budget,
+        speculative_n_max: input.speculative_n_max,
         dry_multiplier: input.dry_multiplier,
         dry_base: input.dry_base,
         dry_allowed_length: input.dry_allowed_length,
@@ -1227,6 +1259,53 @@ mod tests {
             }],
             false
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn speculative_n_max_round_trips_or_omits_when_absent_and_rejects_invalid() -> Result<(), Rejection> {
+        let plain = br#"{"messages":[{"role":"user","content":"hi"}]}"#;
+        let plain_pending = super::AuthorizedHead {
+            length: plain.len(),
+            vision: false,
+        }
+        .prepare(plain)?;
+        let plain_json: serde_json::Value =
+            serde_json::from_slice(&plain_pending.body).map_err(|_| Rejection::ChatSchema)?;
+        assert!(plain_json.get("speculative").is_none());
+
+        for n_max in [0_u64, 3, 8] {
+            let body = format!(
+                r#"{{"messages":[{{"role":"user","content":"hi"}}],"speculative":{{"n_max":{n_max}}}}}"#
+            );
+            let pending = super::AuthorizedHead {
+                length: body.len(),
+                vision: false,
+            }
+            .prepare(body.as_bytes())?;
+            let backend_json: serde_json::Value =
+                serde_json::from_slice(&pending.body).map_err(|_| Rejection::ChatSchema)?;
+            assert_eq!(backend_json["speculative"]["n_max"], n_max);
+        }
+
+        for invalid in [
+            br#"{"messages":[{"role":"user","content":"hi"}],"speculative":null}"#.as_slice(),
+            br#"{"messages":[{"role":"user","content":"hi"}],"speculative":{}}"#,
+            br#"{"messages":[{"role":"user","content":"hi"}],"speculative":{"n_max":9}}"#,
+            br#"{"messages":[{"role":"user","content":"hi"}],"speculative":{"n_max":-1}}"#,
+            br#"{"messages":[{"role":"user","content":"hi"}],"speculative":{"n_max":"0"}}"#,
+            br#"{"messages":[{"role":"user","content":"hi"}],"speculative":{"n_max":0,"extra":1}}"#,
+        ] {
+            assert_eq!(
+                super::AuthorizedHead {
+                    length: invalid.len(),
+                    vision: false,
+                }
+                .prepare(invalid)
+                .err(),
+                Some(Rejection::ChatSchema)
+            );
+        }
         Ok(())
     }
 }

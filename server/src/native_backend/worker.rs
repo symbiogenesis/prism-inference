@@ -185,7 +185,11 @@ impl Engine for SwiftSession {
             emit(event)
         };
         let mut timings = GenerationTimings::default();
-        let measured = self.cpu_speculation().is_none();
+        let measured = self
+            .effective_suffix_config(prepared.prompt())
+            .ok()
+            .flatten()
+            .is_none();
         let result = if measured {
             crate::native_swift::complete_rich_with_timings(
                 self,

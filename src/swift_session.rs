@@ -21,7 +21,9 @@ use crate::{
         PromptReuse, Runtime,
     },
     sampling::{ReasoningBudgetSequences, SwiftSampler, SwiftSamplerConfig, TokenConfidence},
-    speculative::{SpeculativeStats, SuffixDraftConfig},
+    speculative::{
+        MAX_SPECULATIVE_DRAFT_TOKENS, MAX_SUFFIX_MATCH_TOKENS, SpeculativeStats, SuffixDraftConfig,
+    },
     swift_chat::{
         ContentPart, ImageChunkPlan, MultimodalContent, MultimodalMessage, ReasoningEffort,
         SwiftChatSession,
@@ -336,7 +338,7 @@ impl CpuSpeculation {
         verification_scratch_bytes: usize,
         checkpoint_bytes: usize,
     ) -> Result<Self> {
-        if !(1..=crate::speculative::MAX_SPECULATIVE_DRAFT_TOKENS).contains(&tokens)
+        if !(1..=MAX_SPECULATIVE_DRAFT_TOKENS).contains(&tokens)
             || verification_scratch_bytes == 0
             || checkpoint_bytes == 0
             || verification_scratch_bytes
@@ -371,7 +373,7 @@ impl CpuSpeculation {
     }
 
     fn suffix_config(self) -> Result<SuffixDraftConfig> {
-        SuffixDraftConfig::new(2, crate::speculative::MAX_SUFFIX_MATCH_TOKENS, self.tokens)
+        SuffixDraftConfig::new(2, MAX_SUFFIX_MATCH_TOKENS, self.tokens)
     }
 }
 
@@ -835,6 +837,10 @@ pub struct SwiftRequestOptions {
     pub reasoning_effort: ReasoningEffort,
     /// Optional secondary multi-rank `LoRA` adapter correction scale.
     pub multi_rank_scale: Option<f32>,
+    /// Optional per-request speculative draft cap (`0` disables speculation for
+    /// this request; `1..=8` caps against the session's configured draft
+    /// ceiling; `None` inherits the session configuration).
+    pub speculative_max_draft: Option<usize>,
     /// Per-request sampler, penalty, DRY, reasoning-budget, and logprob settings.
     pub sampler: SwiftSamplerConfig,
 }
@@ -845,6 +851,7 @@ impl Default for SwiftRequestOptions {
             enable_thinking: true,
             reasoning_effort: ReasoningEffort::XHigh,
             multi_rank_scale: None,
+            speculative_max_draft: None,
             sampler: SwiftSamplerConfig::default(),
         }
     }
@@ -854,6 +861,7 @@ impl Default for SwiftRequestOptions {
 pub struct PreparedChat {
     owner: Arc<()>,
     multi_rank_scale: Option<f32>,
+    speculative_max_draft: Option<usize>,
     tokens: Vec<u32>,
     media_chunks: Vec<PreparedMediaChunk>,
     output_tokens: usize,
@@ -867,6 +875,12 @@ impl PreparedChat {
     #[must_use]
     pub const fn multi_rank_scale(&self) -> Option<f32> {
         self.multi_rank_scale
+    }
+
+    /// Optional per-request speculative draft cap (`0` opts out; `None` uses session policy).
+    #[must_use]
+    pub const fn speculative_max_draft(&self) -> Option<usize> {
+        self.speculative_max_draft
     }
 
     /// Exact number of tokens in the complete rendered prompt.
@@ -1495,6 +1509,20 @@ impl SwiftSession {
         self.runtime.limits().checkpoints > 0
     }
 
+    /// Resolve the effective suffix-drafting configuration for `prompt`, honoring
+    /// per-request `speculative.n_max` opt-out (`0`) or bounded draft cap (`1..=8`).
+    ///
+    /// # Errors
+    /// Rejects invalid speculative bounds above [`MAX_SPECULATIVE_DRAFT_TOKENS`].
+    pub fn effective_suffix_config(&self, prompt: &PreparedChat) -> Result<Option<SuffixDraftConfig>> {
+        resolve_effective_suffix_config(
+            self.cpu_speculation,
+            prompt.speculative_max_draft,
+            !prompt.media_chunks.is_empty(),
+            prompt.sampler.top_logprobs.is_some(),
+        )
+    }
+
     /// Pre-ingest a text prompt prefix into a reusable checkpoint without
     /// evaluating terminal output logits.
     ///
@@ -1730,6 +1758,7 @@ impl SwiftSession {
             enable_thinking,
             reasoning_effort: ReasoningEffort::XHigh,
             multi_rank_scale,
+            speculative_max_draft: None,
             sampler: SwiftSamplerConfig::default(),
         };
         self.prepare_with_options(messages, output_tokens, &options)
@@ -1748,6 +1777,7 @@ impl SwiftSession {
         options: &SwiftRequestOptions,
     ) -> Result<PreparedChat> {
         options.sampler.validate()?;
+        validate_speculative_max_draft(options.speculative_max_draft)?;
         if messages_have_array_content(messages) {
             return self.prepare_multimodal_with_options(messages, output_tokens, options);
         }
@@ -1769,6 +1799,7 @@ impl SwiftSession {
             multi_rank_scale: options
                 .multi_rank_scale
                 .map(MultiRankAdapter::normalize_scale),
+            speculative_max_draft: options.speculative_max_draft,
             tokens: prompt.tokenization.token_ids,
             media_chunks: Vec::new(),
             output_tokens,
@@ -1794,6 +1825,7 @@ impl SwiftSession {
             enable_thinking,
             reasoning_effort: ReasoningEffort::XHigh,
             multi_rank_scale,
+            speculative_max_draft: None,
             sampler: SwiftSamplerConfig::default(),
         };
         self.prepare_multimodal_with_options(messages, output_tokens, &options)
@@ -1806,6 +1838,7 @@ impl SwiftSession {
         options: &SwiftRequestOptions,
     ) -> Result<PreparedChat> {
         options.sampler.validate()?;
+        validate_speculative_max_draft(options.speculative_max_draft)?;
         validate_multi_rank_scale(
             self.secondary_adapter_identity.is_some(),
             options.multi_rank_scale,
@@ -1879,6 +1912,7 @@ impl SwiftSession {
             multi_rank_scale: options
                 .multi_rank_scale
                 .map(MultiRankAdapter::normalize_scale),
+            speculative_max_draft: options.speculative_max_draft,
             tokens: prepared.tokenization.token_ids,
             media_chunks,
             output_tokens,
@@ -2212,21 +2246,13 @@ impl SwiftSession {
         timings: Option<&mut GenerationTimings>,
         mut emit: impl FnMut(RichTextEvent<'_>) -> Result<()>,
     ) -> Result<Completion> {
-        let is_multimodal = !prompt.media_chunks.is_empty();
-        let use_speculation = self.cpu_speculation.is_some()
-            && !is_multimodal
-            && prompt.sampler.top_logprobs.is_none();
-        if timings.is_some() && use_speculation {
+        let suffix_config = self.effective_suffix_config(prompt)?;
+        if timings.is_some() && suffix_config.is_some() {
             return Err(invalid(
                 "runtime phase timings are unavailable for CPU speculation",
             ));
         }
         let options = self.chat.generation(prompt.output_tokens)?;
-        let suffix_config = if use_speculation && let Some(speculation) = self.cpu_speculation {
-            Some(speculation.suffix_config()?)
-        } else {
-            None
-        };
         self.prepare_completion_prompt(prompt, cancellation, deadline)?;
         self.last_speculative_stats = None;
         let mut display = Utf8Output::new();
@@ -2257,6 +2283,34 @@ impl SwiftSession {
         self.delivery_fault = false;
         self.last_speculative_stats = recorded_stats;
         Ok(completion)
+    }
+}
+
+fn validate_speculative_max_draft(max_draft: Option<usize>) -> Result<()> {
+    if max_draft.is_some_and(|n| n > MAX_SPECULATIVE_DRAFT_TOKENS) {
+        return Err(invalid("per-request speculative max draft exceeds bound"));
+    }
+    Ok(())
+}
+
+fn resolve_effective_suffix_config(
+    cpu_speculation: Option<CpuSpeculation>,
+    speculative_max_draft: Option<usize>,
+    is_multimodal: bool,
+    has_top_logprobs: bool,
+) -> Result<Option<SuffixDraftConfig>> {
+    validate_speculative_max_draft(speculative_max_draft)?;
+    if is_multimodal || has_top_logprobs {
+        return Ok(None);
+    }
+    match (cpu_speculation, speculative_max_draft) {
+        (None, _) | (Some(_), Some(0)) => Ok(None),
+        (Some(spec), Some(n)) => Ok(Some(SuffixDraftConfig::new(
+            2,
+            MAX_SUFFIX_MATCH_TOKENS,
+            n.min(spec.tokens()),
+        )?)),
+        (Some(spec), None) => Ok(Some(spec.suffix_config()?)),
     }
 }
 
@@ -2860,6 +2914,7 @@ mod tests {
         let prompt = PreparedChat {
             owner: owner.clone(),
             multi_rank_scale: Some(0.5),
+            speculative_max_draft: None,
             tokens: vec![1, 2],
             media_chunks: Vec::new(),
             output_tokens: 3,
@@ -3571,6 +3626,52 @@ mod tests {
             return Err(crate::invalid("cancelled request must fail"));
         };
         assert!(cancelled.to_string().contains("cancelled"));
+        Ok(())
+    }
+
+    #[test]
+    fn per_request_speculative_max_draft_honors_opt_out_and_caps() -> Result<()> {
+        let session_spec = CpuSpeculation::new(4, 1024, 1024)?;
+        assert_eq!(
+            super::resolve_effective_suffix_config(None, None, false, false)?,
+            None
+        );
+        assert_eq!(
+            super::resolve_effective_suffix_config(None, Some(0), false, false)?,
+            None
+        );
+        assert_eq!(
+            super::resolve_effective_suffix_config(None, Some(3), false, false)?,
+            None
+        );
+        assert_eq!(
+            super::resolve_effective_suffix_config(Some(session_spec), Some(0), false, false)?,
+            None
+        );
+        assert_eq!(
+            super::resolve_effective_suffix_config(Some(session_spec), Some(2), false, false)?
+                .map(|c| c.max_draft_tokens),
+            Some(2)
+        );
+        assert_eq!(
+            super::resolve_effective_suffix_config(Some(session_spec), Some(8), false, false)?
+                .map(|c| c.max_draft_tokens),
+            Some(4)
+        );
+        assert_eq!(
+            super::resolve_effective_suffix_config(Some(session_spec), None, false, false)?
+                .map(|c| c.max_draft_tokens),
+            Some(4)
+        );
+        assert_eq!(
+            super::resolve_effective_suffix_config(Some(session_spec), Some(2), true, false)?,
+            None
+        );
+        assert_eq!(
+            super::resolve_effective_suffix_config(Some(session_spec), Some(2), false, true)?,
+            None
+        );
+        assert!(super::resolve_effective_suffix_config(Some(session_spec), Some(9), false, false).is_err());
         Ok(())
     }
 }

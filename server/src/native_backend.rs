@@ -13,8 +13,8 @@ mod vulkan_session;
 mod worker;
 
 use crate::{
-    BackendChat, CognitiveControlInput, MAX_BODY_BYTES, MAX_COMPLETION_TOKENS, MAX_HEADER_BYTES,
-    MAX_HEADERS, Message, Object, PendingChat, Rejection, RequestPolicy,
+    BackendChat, ClientSpeculative, CognitiveControlInput, MAX_BODY_BYTES, MAX_COMPLETION_TOKENS,
+    MAX_HEADER_BYTES, MAX_HEADERS, Message, Object, PendingChat, Rejection, RequestPolicy,
     native_response::NativeResponse,
     reception::{HEADER_TIMEOUT, INTAKE_TIMEOUT},
     response::{CLIENT_WRITE_TIMEOUT, ResponseError},
@@ -872,6 +872,8 @@ struct FixedBody<'a> {
     logprobs: Option<bool>,
     #[serde(default)]
     top_logprobs: Option<u8>,
+    #[serde(default, deserialize_with = "crate::present_object")]
+    speculative: Option<Object<ClientSpeculative>>,
     #[serde(borrow)]
     chat_template_kwargs: Object<FixedTemplate<'a>>,
     #[serde(default, deserialize_with = "optional_lora")]
@@ -972,6 +974,7 @@ fn canonical_for_profile(
         reasoning_effort: body.chat_template_kwargs.0.reasoning_effort.as_ref(),
         preserve_thinking: body.chat_template_kwargs.0.preserve_thinking,
         reasoning_budget: body.reasoning_budget,
+        speculative_n_max: body.speculative.as_ref().map(|Object(spec)| spec.n_max),
         dry_multiplier: body.dry_multiplier,
         dry_base: body.dry_base,
         dry_allowed_length: body.dry_allowed_length,

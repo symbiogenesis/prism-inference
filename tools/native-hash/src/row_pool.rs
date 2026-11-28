@@ -43,6 +43,7 @@ struct Job {
     invoke: TaskInvoke,
     ctx: *const (),
     task_count: usize,
+    active_workers: usize,
 }
 
 // SAFETY: `Job` carries a `Sync` closure pointer whose target lives for the
@@ -206,8 +207,9 @@ impl<T> DisjointSlice<T> {
         }
         // SAFETY: `index < self.len`, so `base + index` stays within the caller's slice.
         let elem = unsafe { self.base.as_ptr().add(index) };
-        // SAFETY: Each `index` is claimed by at most one worker from `next_task`,
-        // `T: Send`, and `ScopeGuard` ensures `slice` outlives every worker access.
+        // SAFETY: Each `index` is claimed by at most one worker (via static initial
+        // assignment or `next_task`), `T: Send`, and `ScopeGuard` ensures `slice`
+        // outlives every worker access.
         let slot = unsafe { &mut *elem };
         visit(slot);
     }
@@ -317,15 +319,28 @@ impl NativeRowPool {
         &self,
         task_count: usize,
         task: F,
+        on_wait: W,
+    ) {
+        self.dispatch_with_max_workers_and_wait(task_count, self.worker_count(), task, on_wait);
+    }
+
+    /// Executes `task(0..task_count)` across at most `max_workers` threads
+    /// (clamped to `1..=self.worker_count()`), invoking `on_wait` between
+    /// caller tasks and while waiting for background workers.
+    pub fn dispatch_with_max_workers_and_wait<F: Fn(usize) + Sync, W: FnMut()>(
+        &self,
+        task_count: usize,
+        max_workers: usize,
+        task: F,
         mut on_wait: W,
     ) {
         if task_count == 0 {
             return;
         }
 
-        let worker_count = self.worker_count();
-        let bg_workers = self.workers.len();
-        let needed_bg = bg_workers.min(task_count.saturating_sub(1));
+        let effective_workers = max_workers.clamp(1, self.worker_count());
+        let needed_bg = (effective_workers - 1).min(task_count.saturating_sub(1));
+        let active_workers = needed_bg + 1;
         if needed_bg == 0 {
             on_wait();
             for index in 0..task_count {
@@ -347,13 +362,16 @@ impl NativeRowPool {
                 invoke: invoke_task::<F>,
                 ctx: ptr::from_ref(&task).cast::<()>(),
                 task_count,
+                active_workers,
             };
             // SAFETY: `dispatch_lock` guarantees the previous generation exited
             // completely (`pending_workers == 0`), so no worker reads `job` until
             // `dispatch_state` advances below with `SeqCst` release semantics.
             unsafe { *self.shared.job.0.0.get() = Some(job) };
-            if task_count > worker_count {
-                self.shared.next_task.store(0, Ordering::Release);
+            if task_count > active_workers {
+                self.shared
+                    .next_task
+                    .store(active_workers, Ordering::Release);
             }
             self.shared
                 .pending_workers
@@ -382,10 +400,12 @@ impl NativeRowPool {
 
             let result = catch_unwind(AssertUnwindSafe(|| {
                 on_wait();
-                if task_count <= worker_count {
+                if task_count <= active_workers {
                     task(task_count - 1);
                     on_wait();
                 } else {
+                    task(needed_bg);
+                    on_wait();
                     loop {
                         let index = self.shared.next_task.fetch_add(1, Ordering::Relaxed);
                         if index >= task_count {
@@ -424,13 +444,31 @@ impl NativeRowPool {
         task: F,
         on_wait: W,
     ) {
+        self.dispatch_mut_with_max_workers_and_wait(slots, self.worker_count(), task, on_wait);
+    }
+
+    /// Executes `task(index, slot)` over every element of `slots` across at most
+    /// `max_workers` threads (clamped to `1..=self.worker_count()`) with zero
+    /// heap allocation, invoking `on_wait` while waiting for workers.
+    pub fn dispatch_mut_with_max_workers_and_wait<
+        T: Send,
+        F: Fn(usize, &mut T) + Sync,
+        W: FnMut(),
+    >(
+        &self,
+        slots: &mut [T],
+        max_workers: usize,
+        task: F,
+        on_wait: W,
+    ) {
         let count = slots.len();
         if count == 0 {
             return;
         }
         let slice = DisjointSlice::new(slots);
-        self.dispatch_with_wait(
+        self.dispatch_with_max_workers_and_wait(
             count,
+            max_workers,
             |index| {
                 slice.with_slot_mut(index, |slot| task(index, slot));
             },
@@ -440,7 +478,19 @@ impl NativeRowPool {
 
     /// Executes `task(index, slot)` over every element of `slots` and joins all workers.
     pub fn dispatch_mut<T: Send, F: Fn(usize, &mut T) + Sync>(&self, slots: &mut [T], task: F) {
-        self.dispatch_mut_with_wait(slots, task, || {});
+        self.dispatch_mut_with_max_workers(slots, self.worker_count(), task);
+    }
+
+    /// Executes `task(index, slot)` over every element of `slots` across at most
+    /// `max_workers` threads (clamped to `1..=self.worker_count()`) and joins
+    /// all participating workers.
+    pub fn dispatch_mut_with_max_workers<T: Send, F: Fn(usize, &mut T) + Sync>(
+        &self,
+        slots: &mut [T],
+        max_workers: usize,
+        task: F,
+    ) {
+        self.dispatch_mut_with_max_workers_and_wait(slots, max_workers, task, || {});
     }
 }
 
@@ -542,15 +592,19 @@ fn worker_loop(shared: &Shared, worker_id: usize) {
         // `_done` to decrement `pending_workers` before modifying `job`.
         let maybe_job = unsafe { *shared.job.0.0.get() };
         if let Some(job) = maybe_job {
-            let worker_count = shared.worker_sleeps.len() + 1;
             let result = catch_unwind(AssertUnwindSafe(|| {
-                if job.task_count <= worker_count {
+                if job.task_count <= job.active_workers {
                     if worker_id < job.task_count - 1 {
                         // SAFETY: `worker_id < job.task_count - 1 < job.task_count`, `job.ctx`
                         // outlives this call, and `job.invoke` matches `job.ctx`'s closure type.
                         unsafe { (job.invoke)(job.ctx, worker_id) };
                     }
                 } else {
+                    if worker_id < job.active_workers - 1 {
+                        // SAFETY: `worker_id < job.active_workers - 1 < job.task_count`, `job.ctx`
+                        // outlives this call, and `job.invoke` matches `job.ctx`'s closure type.
+                        unsafe { (job.invoke)(job.ctx, worker_id) };
+                    }
                     loop {
                         let index = shared.next_task.fetch_add(1, Ordering::Relaxed);
                         if index >= job.task_count {
@@ -909,6 +963,196 @@ mod tests {
         for (idx, &val) in prefill_slots.iter().enumerate() {
             assert_eq!(val, idx + 10);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn max_workers_cap_limits_active_threads_and_executes_every_task_once() -> io::Result<()> {
+        let pool = NativeRowPool::new(16)?;
+        let bg_workers = 15;
+        let mut waited_ms = 0_u32;
+        while pool.shared.sleeping_workers.load(Ordering::Acquire) < bg_workers && waited_ms < 500 {
+            thread::sleep(Duration::from_millis(1));
+            waited_ms += 1;
+        }
+        assert_eq!(pool.shared.sleeping_workers.load(Ordering::Acquire), 15);
+
+        let caller_id = thread::current().id();
+        let mut slots = vec![(usize::MAX, caller_id); 32];
+        let min_sleeping = AtomicUsize::new(usize::MAX);
+        pool.dispatch_mut_with_max_workers(&mut slots, 4, |index, slot| {
+            let sleeping = pool.shared.sleeping_workers.load(Ordering::Acquire);
+            min_sleeping.fetch_min(sleeping, Ordering::Relaxed);
+            *slot = (index, thread::current().id());
+        });
+
+        let mut distinct_ids = Vec::new();
+        for (expected_idx, &(actual_idx, tid)) in slots.iter().enumerate() {
+            assert_eq!(actual_idx, expected_idx);
+            if !distinct_ids.contains(&tid) {
+                distinct_ids.push(tid);
+            }
+        }
+        assert!(distinct_ids.len() <= 4);
+        assert!(min_sleeping.load(Ordering::Relaxed) >= 12);
+
+        let counts: Vec<AtomicUsize> = (0..32).map(|_| AtomicUsize::new(0)).collect();
+        let thread_ids = Mutex::new(Vec::new());
+        pool.dispatch_with_max_workers_and_wait(
+            32,
+            4,
+            |index| {
+                counts[index].fetch_add(1, Ordering::Relaxed);
+                let tid = thread::current().id();
+                let mut guard = thread_ids.lock().unwrap_or_else(PoisonError::into_inner);
+                if !guard.contains(&tid) {
+                    guard.push(tid);
+                }
+            },
+            || {},
+        );
+        for count in &counts {
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+        }
+        let seen_len = thread_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert!(seen_len <= 4);
+        Ok(())
+    }
+
+    #[test]
+    fn max_workers_one_runs_on_caller_with_zero_bg_wakes() -> io::Result<()> {
+        let pool = NativeRowPool::new(8)?;
+        let bg_workers = 7;
+        let mut waited_ms = 0_u32;
+        while pool.shared.sleeping_workers.load(Ordering::Acquire) < bg_workers && waited_ms < 500 {
+            thread::sleep(Duration::from_millis(1));
+            waited_ms += 1;
+        }
+        assert_eq!(pool.shared.sleeping_workers.load(Ordering::Acquire), 7);
+
+        let caller_id = thread::current().id();
+        for max_workers in [0_usize, 1] {
+            let counts: Vec<AtomicUsize> = (0..32).map(|_| AtomicUsize::new(0)).collect();
+            let wait_ticks = AtomicUsize::new(0);
+            let non_caller = AtomicBool::new(false);
+            pool.dispatch_with_max_workers_and_wait(
+                32,
+                max_workers,
+                |index| {
+                    if thread::current().id() != caller_id {
+                        non_caller.store(true, Ordering::Release);
+                    }
+                    counts[index].fetch_add(1, Ordering::Relaxed);
+                },
+                || {
+                    wait_ticks.fetch_add(1, Ordering::Relaxed);
+                },
+            );
+            assert!(!non_caller.load(Ordering::Acquire));
+            assert_eq!(wait_ticks.load(Ordering::Relaxed), 33);
+            for count in &counts {
+                assert_eq!(count.load(Ordering::Relaxed), 1);
+            }
+            assert_eq!(pool.shared.sleeping_workers.load(Ordering::Acquire), 7);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic,
+        reason = "Injects caller, worker, and on_wait panics under capped max_workers."
+    )]
+    fn max_workers_cap_boundary_task_counts_and_panic_propagation() -> io::Result<()> {
+        let pool = NativeRowPool::new(8)?;
+        let caller_id = thread::current().id();
+        let max_workers = 4;
+
+        for task_count in [3_usize, 4, 5] {
+            let mut slots = vec![(usize::MAX, caller_id); task_count];
+            pool.dispatch_mut_with_max_workers(&mut slots, max_workers, |index, slot| {
+                *slot = (index, thread::current().id());
+            });
+            let mut distinct_ids = Vec::new();
+            for (expected_idx, &(actual_idx, tid)) in slots.iter().enumerate() {
+                assert_eq!(actual_idx, expected_idx);
+                if !distinct_ids.contains(&tid) {
+                    distinct_ids.push(tid);
+                }
+            }
+            assert!(distinct_ids.len() <= max_workers.min(task_count));
+        }
+
+        // Verify `task_count == max_workers` engages 4 concurrent threads and `max_workers + 1` steals cleanly.
+        let barrier = std::sync::Barrier::new(4);
+        let mut exact_slots = [0_usize; 4];
+        pool.dispatch_mut_with_max_workers(&mut exact_slots, max_workers, |index, slot| {
+            barrier.wait();
+            *slot = index + 100;
+        });
+        assert_eq!(exact_slots, [100, 101, 102, 103]);
+
+        // Caller panic propagation under `max_workers < pool.worker_count()`.
+        let caller_panicked = catch_unwind(AssertUnwindSafe(|| {
+            pool.dispatch_with_max_workers_and_wait(
+                8,
+                max_workers,
+                |_| {
+                    assert!(
+                        thread::current().id() != caller_id,
+                        "injected capped caller panic"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                },
+                || {},
+            );
+        }));
+        assert!(caller_panicked.is_err());
+
+        // Worker panic propagation under `max_workers < pool.worker_count()`.
+        let worker_panicked = AtomicBool::new(false);
+        let worker_res = catch_unwind(AssertUnwindSafe(|| {
+            pool.dispatch_with_max_workers_and_wait(
+                8,
+                max_workers,
+                |_| {
+                    if thread::current().id() == caller_id {
+                        thread::sleep(Duration::from_millis(2));
+                    } else {
+                        assert!(
+                            worker_panicked.swap(true, Ordering::AcqRel),
+                            "injected capped worker panic"
+                        );
+                    }
+                },
+                || {},
+            );
+        }));
+        assert!(worker_res.is_err());
+
+        // `on_wait` panic propagation under `max_workers < pool.worker_count()`.
+        let wait_panicked = catch_unwind(AssertUnwindSafe(|| {
+            pool.dispatch_with_max_workers_and_wait(
+                8,
+                max_workers,
+                |_| {
+                    thread::sleep(Duration::from_millis(1));
+                },
+                || {
+                    panic!("injected capped wait callback panic");
+                },
+            );
+        }));
+        assert!(wait_panicked.is_err());
+
+        let mut recovered = [0_usize; 6];
+        pool.dispatch_mut_with_max_workers(&mut recovered, max_workers, |index, slot| {
+            *slot = index + 1;
+        });
+        assert_eq!(recovered, [1, 2, 3, 4, 5, 6]);
         Ok(())
     }
 }

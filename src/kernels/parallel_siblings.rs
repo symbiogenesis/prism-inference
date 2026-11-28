@@ -73,7 +73,7 @@ impl RowParallelism {
                     count += 1;
                 }
             }
-            pool.dispatch_mut(&mut tasks[..count], |_, task| {
+            pool.dispatch_mut_with_max_workers(&mut tasks[..count], self.workers, |_, task| {
                 if let Err(error) = fill(task.bytes, task.output) {
                     task.error = Some(error);
                 }

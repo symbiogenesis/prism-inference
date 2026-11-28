@@ -359,11 +359,15 @@ impl RowParallelism {
                 slot.0 = chunk;
                 count += 1;
             }
-            pool.dispatch_mut(&mut slots[..count], |task, (chunk, error)| {
-                if let Err(failure) = update(task * task_units, chunk) {
-                    *error = Some(failure);
-                }
-            });
+            pool.dispatch_mut_with_max_workers(
+                &mut slots[..count],
+                self.workers,
+                |task, (chunk, error)| {
+                    if let Err(failure) = update(task * task_units, chunk) {
+                        *error = Some(failure);
+                    }
+                },
+            );
             if let Some(failure) = slots[..count]
                 .iter_mut()
                 .find_map(|(_, error)| error.take())
@@ -424,8 +428,9 @@ impl RowParallelism {
                 slot.0 = (first_chunk, second_chunk);
                 count += 1;
             }
-            pool.dispatch_mut(
+            pool.dispatch_mut_with_max_workers(
                 &mut slots[..count],
+                self.workers,
                 |task, ((first_chunk, second_chunk), error)| {
                     if let Err(failure) = update(task * task_units, first_chunk, second_chunk) {
                         *error = Some(failure);
@@ -500,8 +505,9 @@ impl RowParallelism {
                 slot.0 = (first_chunk, second_chunk, third_chunk);
                 count += 1;
             }
-            pool.dispatch_mut(
+            pool.dispatch_mut_with_max_workers(
                 &mut slots[..count],
+                self.workers,
                 |task, ((first_chunk, second_chunk, third_chunk), error)| {
                     if let Err(failure) =
                         update(task * task_units, first_chunk, second_chunk, third_chunk)
@@ -608,8 +614,9 @@ impl RowParallelism {
                 );
                 count += 1;
             }
-            pool.dispatch_mut(
+            pool.dispatch_mut_with_max_workers(
                 &mut slots[..count],
+                self.workers,
                 |task,
                  ((first_chunk, second_chunk, third_chunk, fourth_chunk, fifth_chunk), error)| {
                     if let Err(failure) = update(
@@ -837,7 +844,7 @@ fn dispatch_output_chunks(
         slot.0 = chunk;
         count += 1;
     }
-    pool.dispatch_mut(&mut slots[..count], |task, (chunk, error)| {
+    pool.dispatch_mut_with_max_workers(&mut slots[..count], workers, |task, (chunk, error)| {
         let start = task * task_rows * row_bytes;
         let bytes = &data[start..start + chunk.len() * row_bytes];
         if let Err(failure) = run_chunk(bytes, chunk) {

@@ -56,8 +56,9 @@ fn dispatch_tile_chunks<const TOKENS: usize>(
     }
     let cancelled = AtomicBool::new(false);
     let mut cancellation = None;
-    pool.dispatch_mut_with_wait(
+    pool.dispatch_mut_with_max_workers_and_wait(
         &mut tasks[..task_count],
+        workers,
         |index, task| {
             run_task(index * task_rows * row_bytes, task, &cancelled);
         },

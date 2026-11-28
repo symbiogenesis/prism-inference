@@ -83,8 +83,9 @@ impl RowParallelism {
             }
             let cancelled = AtomicBool::new(false);
             let mut cancellation = None;
-            pool.dispatch_mut_with_wait(
+            pool.dispatch_mut_with_max_workers_and_wait(
                 &mut tasks[..task_count],
+                self.workers(),
                 |_, task| {
                     fill_tile_task(
                         &mut task.rows,

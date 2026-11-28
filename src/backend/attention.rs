@@ -5,8 +5,14 @@
 use super::{CpuBackend, TensorInfo, linear};
 use crate::{Result, invalid};
 
+const GGML_PREC_F32: i32 = 10;
+
 fn float(params: &[u8; 64], index: usize) -> f32 {
     f32::from_le_bytes(std::array::from_fn(|offset| params[index * 4 + offset]))
+}
+
+fn int_param(params: &[u8; 64], index: usize) -> i32 {
+    i32::from_le_bytes(std::array::from_fn(|offset| params[index * 4 + offset]))
 }
 
 impl CpuBackend {
@@ -64,6 +70,8 @@ impl CpuBackend {
         let value_info = self.info(values)?;
         let value_shape = value_info.shape;
         let value_data = self.values(values)?;
+        let use_f16_acc =
+            value_info.kind == 1 && int_param(&info.parameters, 3) != GGML_PREC_F32;
         let mask = info.source_slots[3].map(|id| self.values(id)).transpose()?;
         let mask_shape = info.source_slots[3]
             .map(|id| self.info(id).map(|info| info.shape))
@@ -125,7 +133,7 @@ impl CpuBackend {
                             maximum = score;
                             for value in &mut accumulator {
                                 *value *= previous_scale;
-                                if value_info.kind == 1 {
+                                if use_f16_acc {
                                     *value = crate::kernels::round_f16(*value);
                                 }
                             }
@@ -136,7 +144,7 @@ impl CpuBackend {
                             *value += value_data
                                 [linear([dimension, key, value_head, batch], value_shape)]
                                 * weight;
-                            if value_info.kind == 1 {
+                            if use_f16_acc {
                                 *value = crate::kernels::round_f16(*value);
                             }
                         }

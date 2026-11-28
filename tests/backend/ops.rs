@@ -940,3 +940,159 @@ fn volume_extraction_and_channel_contiguous_depthwise_keep_strides() -> Result<(
     );
     Ok(())
 }
+
+fn cancellation_channel_scale(dim: usize, head: usize, batch: usize) -> f32 {
+    const SCALES: [f32; 4] = [1.0, -1.0, 0.5, -0.5];
+    let head_sign = if head % 2 == 1 { -1.0 } else { 1.0 };
+    let batch_scale = if batch % 2 == 1 { 0.5 } else { 1.0 };
+    SCALES[dim % 4] * head_sign * batch_scale
+}
+
+fn cancellation_value_at(token: usize) -> f32 {
+    match (token % 32) / 8 {
+        0 => 4096.0,
+        2 => -4096.0,
+        _ => 1.0,
+    }
+}
+
+fn cancellation_error_bound(nk: i32, mean: f64, mean_abs: f64) -> f64 {
+    fn gamma_f32(operations: i32) -> f64 {
+        let nu = f64::from(operations) * 2.0_f64.powi(-24);
+        nu / (1.0 - nu)
+    }
+    let u16_unit = 2.0_f64.powi(-11);
+    let numerator = gamma_f32(2 * nk + 2);
+    let denominator = gamma_f32(nk + 2);
+    (u16_unit + denominator).mul_add(mean.abs(), (1.0 + u16_unit) * numerator * mean_abs)
+        / (1.0 - denominator)
+}
+
+fn run_f32_cancellation_case(
+    d: usize,
+    nq: usize,
+    nk: usize,
+    gqa: usize,
+    kv_heads: usize,
+    batches: usize,
+    use_mask: bool,
+) -> Result<()> {
+    let heads = gqa * kv_heads;
+    let mut backend = CpuBackend::new();
+    let q = backend.tensor(1, 0, [d, nq, heads, batches])?;
+    backend.set_values(q, &vec![0.0; d * nq * heads * batches])?;
+    let k = backend.tensor(1, 1, [d, nk, kv_heads, batches])?;
+    backend.set_values(k, &vec![0.0; d * nk * kv_heads * batches])?;
+    let v = backend.tensor(1, 1, [d, nk, kv_heads, batches])?;
+    let mut v_values = Vec::with_capacity(d * nk * kv_heads * batches);
+    for batch in 0..batches {
+        for kv_head in 0..kv_heads {
+            for token in 0..nk {
+                let base = cancellation_value_at(token);
+                for dim in 0..d {
+                    v_values.push(base * cancellation_channel_scale(dim, kv_head, batch));
+                }
+            }
+        }
+    }
+    backend.set_values(v, &v_values)?;
+    let mask_arg = if use_mask {
+        let mask_rows = nq.div_ceil(64) * 64;
+        let mask = backend.tensor(1, 1, [nk, mask_rows, 1, batches])?;
+        backend.set_values(mask, &vec![0.0; nk * mask_rows * batches])?;
+        Argument::Tensor(mask)
+    } else {
+        Argument::Null
+    };
+
+    let out = result_tensor(&backend.call(
+        "ggml_flash_attn_ext",
+        &[
+            Argument::Context(1),
+            Argument::Tensor(q),
+            Argument::Tensor(k),
+            Argument::Tensor(v),
+            mask_arg,
+            Argument::Float(1.0),
+            Argument::Float(0.0),
+            Argument::Float(0.0),
+        ],
+    )?)?;
+    let set_ok = backend.call(
+        "ggml_prec_set_acc",
+        &[Argument::Tensor(out), Argument::Integer(10)],
+    )?;
+    assert!(matches!(set_ok, Observation::Bool(true)));
+    evaluate(&mut backend, out)?;
+    let actual = backend.values(out)?;
+    let nk_i32 = i32::try_from(nk)?;
+    for batch in 0..batches {
+        for query in 0..nq {
+            for head in 0..heads {
+                let kv_head = head / gqa;
+                for dim in 0..d {
+                    let scale = cancellation_channel_scale(dim, kv_head, batch);
+                    let expected = 0.5 * f64::from(scale);
+                    let mean_abs = 2048.5 * f64::from(scale.abs());
+                    let bound = cancellation_error_bound(nk_i32, expected, mean_abs);
+                    let idx = dim + d * (head + heads * (query + nq * batch));
+                    let err = (f64::from(actual[idx]) - expected).abs();
+                    assert!(
+                        err <= bound,
+                        "d={d} nq={nq} nk={nk} err={err} exceeded bound={bound}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn flash_attn_ext_honors_f32_value_accumulation_under_cancellation() -> Result<()> {
+    for (d, nq, nk, gqa, kv_heads, batches, use_mask) in [
+        (64_usize, 1_usize, 32_usize, 1_usize, 1_usize, 1_usize, false),
+        (64, 3, 64, 4, 2, 2, true),
+        (128, 2, 96, 2, 1, 1, true),
+    ] {
+        run_f32_cancellation_case(d, nq, nk, gqa, kv_heads, batches, use_mask)?;
+    }
+
+    // Confirm default precision still uses F16 accumulation (non-vacuous regression).
+    let mut backend = CpuBackend::new();
+    let q = backend.tensor(1, 0, [4, 1, 1, 1])?;
+    backend.set_values(q, &[0.0; 4])?;
+    let k = backend.tensor(1, 1, [4, 32, 1, 1])?;
+    backend.set_values(k, &[0.0; 128])?;
+    let v = backend.tensor(1, 1, [4, 32, 1, 1])?;
+    let mut v_values = Vec::with_capacity(128);
+    for token in 0..32 {
+        let val = cancellation_value_at(token);
+        for _ in 0..4 {
+            v_values.push(val);
+        }
+    }
+    backend.set_values(v, &v_values)?;
+    let out = result_tensor(&backend.call(
+        "ggml_flash_attn_ext",
+        &[
+            Argument::Context(1),
+            Argument::Tensor(q),
+            Argument::Tensor(k),
+            Argument::Tensor(v),
+            Argument::Null,
+            Argument::Float(1.0),
+            Argument::Float(0.0),
+            Argument::Float(0.0),
+        ],
+    )?)?;
+    evaluate(&mut backend, out)?;
+    let actual = backend.values(out)?;
+    let default_err = (f64::from(actual[0]) - 0.5).abs();
+    assert!(
+        default_err > cancellation_error_bound(32, 0.5, 2048.5),
+        "expected default F16 accumulation to lose small cancellation terms, got {}",
+        actual[0]
+    );
+    Ok(())
+}

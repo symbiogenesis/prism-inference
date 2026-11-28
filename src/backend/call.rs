@@ -488,6 +488,16 @@ impl CpuBackend {
                 put_int(&mut info.parameters, 3, precision);
                 return Ok(Observation::Void);
             }
+            "ggml_prec_set_acc" => {
+                let id = tensor(args, 0)?;
+                let precision = i32::try_from(int(args, 1)?)?;
+                let info = self.info_mut(id)?;
+                if info.operation != 74 || !matches!(precision, 0 | 10 | 15 | 20) {
+                    return Ok(Observation::Bool(false));
+                }
+                put_int(&mut info.parameters, 3, precision);
+                return Ok(Observation::Bool(true));
+            }
             "ggml_gated_delta_net_set_raw_gates" => {
                 let id = tensor(args, 0)?;
                 let bias = tensor(args, 1)?;

@@ -212,6 +212,7 @@ pub(super) fn supports(id: &str) -> bool {
         || super::reference_backend_ops::IDS.contains(&id)
         || super::reference_vocab::IDS.contains(&id)
         || super::reference_model_runtime::IDS.contains(&id)
+        || super::reference_ggml::IDS.contains(&id)
 }
 
 pub(super) fn handles(value: &Value) -> bool {
@@ -305,12 +306,13 @@ pub(super) fn identity() -> Value {
     supported_ids.extend_from_slice(super::reference_vocab::IDS);
     supported_ids.extend_from_slice(super::reference_backend_ops::IDS);
     supported_ids.extend_from_slice(super::reference_model_runtime::IDS);
+    supported_ids.extend_from_slice(&super::reference_ggml::IDS);
     json!({"Kind": "independent-rust-reference", "SupportedSourceIds": supported_ids,
         "UpstreamCommit": super::UPSTREAM,
         "ProductionSource": {"Path": "common/speculative.cpp", "Bytes": 183_232, "Sha256": SOURCE_SHA256},
         "AssertionSource": {"Path": MTP_ID, "Bytes": 812, "Sha256": TEST_SHA256},
         "Arithmetic": "nonnegative-capacity-minus-reserved-anchors-v1",
-        "AdditionalProviders": [super::reference_reasoning::identity(), super::reference_sampling::identity(), super::reference_logging::identity(), super::reference_mtmd::identity(), super::reference_mtmd_chunks::identity(), super::reference_dspark_logsnr::identity(), super::reference_optimizer::identity(), super::reference_gguf::identity(), super::reference_grammar_parser::identity(), super::reference_jinja::identity(), super::reference_chat_templates::identity(), super::reference_chat_analysis::identity(), super::reference_grammar::identity(), super::reference_json_schema::identity(), super::reference_threadpool::identity(), super::reference_batch_allocator::identity(), super::reference_allocation::identity(), super::reference_quantization::identity(), super::reference_unicode::identity(), super::reference_arena_graph::identity(), super::reference_tensor_graph::identity(), super::reference_public_c_abi::identity(), super::reference_arg_parser::identity(), super::reference_model_resolution::identity(), super::reference_codec::identity(), super::reference_codec_buffers::identity(), super::reference_peg::identity(), super::reference_chat_parser::identity(), super::reference_chat_auto::identity(), super::reference_chat::identity(), super::reference_vocab::identity(), super::reference_backend_ops::identity(), super::reference_llguidance::identity(), super::reference_model_runtime::identity()],
+        "AdditionalProviders": [super::reference_reasoning::identity(), super::reference_sampling::identity(), super::reference_logging::identity(), super::reference_mtmd::identity(), super::reference_mtmd_chunks::identity(), super::reference_dspark_logsnr::identity(), super::reference_optimizer::identity(), super::reference_gguf::identity(), super::reference_grammar_parser::identity(), super::reference_jinja::identity(), super::reference_chat_templates::identity(), super::reference_chat_analysis::identity(), super::reference_grammar::identity(), super::reference_json_schema::identity(), super::reference_threadpool::identity(), super::reference_batch_allocator::identity(), super::reference_allocation::identity(), super::reference_quantization::identity(), super::reference_unicode::identity(), super::reference_arena_graph::identity(), super::reference_tensor_graph::identity(), super::reference_public_c_abi::identity(), super::reference_arg_parser::identity(), super::reference_model_resolution::identity(), super::reference_codec::identity(), super::reference_codec_buffers::identity(), super::reference_peg::identity(), super::reference_chat_parser::identity(), super::reference_chat_auto::identity(), super::reference_chat::identity(), super::reference_vocab::identity(), super::reference_backend_ops::identity(), super::reference_llguidance::identity(), super::reference_model_runtime::identity(), super::reference_ggml::identity()],
         "NativeReferenceReplay": false, "ProductionRuntimeCalled": false,
         "CompleteSourceGate": false, "NativeRetirementQualified": false})
 }
@@ -323,11 +325,11 @@ mod tests {
     #[test]
     fn independent_mtp_provider_preserves_all_six_source_assertions_and_signed_boundaries()
     -> Result<()> {
-        let engine = Engine::new(Target::RustReference, None, None, None, None)?;
+        let engine = Engine::new(Target::RustReference, None, None, None)?;
         let report = crate::common::run_mtp(&engine)?;
         assert_eq!(report["Id"], MTP_ID);
         assert_eq!(report["Status"], "pass", "{report}");
-        let reference_arm = Engine::new(Target::Cpp, None, None, None, None)?;
+        let reference_arm = Engine::new(Target::Cpp, None, None, None)?;
         assert_eq!(crate::common::run_mtp(&reference_arm)?, report);
         for (batch, demand, anchors, expected) in [
             (1, 0, 0, true),
@@ -382,12 +384,13 @@ mod tests {
     #[test]
     fn independent_mtp_provider_selection_cannot_replace_native_full_source_acceptance()
     -> Result<()> {
+        assert!(supports(super::super::PQ2_ID));
+        assert!(supports(super::super::PTQ1_ID));
         let mut options = crate::Options {
             target: Target::RustReference,
             case: crate::CASES.iter().find(|case| case.id == MTP_ID),
             benchmark: None,
             diagnostic: None,
-            bridge: None,
             evidence_directory: None,
             source_directory: None,
             asset_directory: None,
@@ -399,9 +402,11 @@ mod tests {
         options.case = crate::CASES.iter().find(|case| !supports(case.id));
         assert!(options.validate().is_err());
         options.case = crate::CASES.iter().find(|case| case.id == MTP_ID);
-        options.bridge = Some(std::env::temp_dir().join("unused-native-bridge"));
+        options.benchmark = Some(&crate::BENCHMARKS[0]);
         assert!(options.validate().is_err());
-        assert!(Engine::new(Target::RustReference, options.bridge, None, None, None).is_err());
+        options.benchmark = None;
+        options.diagnostic = Some(std::env::temp_dir().join("unused-diagnostic.json"));
+        assert!(options.validate().is_err());
         Ok(())
     }
 }

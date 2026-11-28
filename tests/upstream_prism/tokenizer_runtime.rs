@@ -442,7 +442,6 @@ mod tests {
         fs::create_dir(&evidence)?;
         let engine = Engine::new(
             super::super::super::engine::Target::Rust,
-            None,
             Some(evidence),
             Some(source.clone().into()),
             None,

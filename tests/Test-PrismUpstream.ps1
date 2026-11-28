@@ -15,15 +15,10 @@ param(
     [Parameter(Mandatory)][string]$EvidenceDirectory,
     [Parameter(Mandatory)][string]$TargetDirectory,
     [ValidateSet('All', 'Pq2RowShapes', 'Ptq1ElementMap', 'Unicode', 'MtpCatchupBatch', 'Jinja', 'MtmdImpl', 'GrammarParser', 'ReasoningBudget', 'Col2im', 'Dfly', 'Rope', 'LlamaGrammar', 'LlGuidance', 'GrammarIntegration', 'Quantize', 'QuantizePerf', 'QuantizeStats', 'PtqCuda', 'Log', 'MoeReduce', 'PegBasic', 'PegGbnf', 'PegJson', 'PegSerialization', 'PegPythonDict', 'PegUnicode', 'PegParser', 'BatchAllocator', 'Allocator', 'Barrier', 'BackendSampler', 'BackendOps', 'ExportGraph', 'LoraConversion', 'TokenizersRepo', 'TokenizerPython', 'TokenizerShell', 'TokenizerRandom', 'ChatTemplate', 'MtmdCApi', 'Sampling', 'ChatPeg', 'Gguf', 'ChatAuto', 'Tokenizer0', 'ChatAnalysis', 'PublicC', 'DsparkLogSnr', 'DsparkForward', 'DsparkLoop', 'DsparkRealEval', 'GgufMetadata', 'QuantSelection', 'Architectures', 'RecurrentRollback', 'KvMeanCenter', 'Optimizer', 'DoubleFloat', 'GbnfValidator', 'ArgParser', 'Chat', 'ModelResolution', 'TokenizerSpm', 'TokenizerBpe', 'JsonSchema', 'Autorelease', 'ModelLoadCancel', 'SaveLoadState', 'StateRestoreFragmented', 'ThreadSafety')][string]$Case = 'All',
-    [string]$CMakePath,
-    [ValidateSet('Ninja', 'Visual Studio 18 2026', 'Visual Studio 17 2022')][string]$Generator = 'Ninja',
     [ValidateSet('ARM64', 'x64')][string]$NativePlatform = 'ARM64',
     [string]$Toolchain = 'nightly-2026-11-09',
-    [string]$CompilerLauncher,
-    [ValidateRange(1, 12)][int]$Parallel = 2,
     [ValidateRange(1, 12)][int]$CaseParallel = 2,
     [ValidateRange(-1, 3)][int]$SourcePartition = -1,
-    [string]$NativeBuildDirectory,
     [string]$CommonToolsBundleDirectory,
     [string]$AssetCacheDirectory,
     [switch]$DeferBackend,
@@ -56,18 +51,12 @@ Import-Module (Join-Path $repo 'scripts/Bonsai.Common.psm1')
 Import-Module (Join-Path $repo 'scripts/Bonsai.PrismAssets.psm1')
 Import-Module (Join-Path $repo 'scripts/Bonsai.Native.psm1')
 Import-Module (Join-Path $repo 'scripts/Bonsai.PrismBaseline.psm1')
-Import-Module (Join-Path $repo 'scripts/Bonsai.PrismNativeCache.psm1')
 Import-Module (Join-Path $repo 'scripts/Bonsai.PrismRunner.psm1')
 Import-Module (Join-Path $repo 'scripts/Bonsai.PrismSource.psm1')
 $runtimeSource = Resolve-PrismSource
 $archive = Resolve-ExternalPath $SourceArchive
 $evidence = Resolve-ExternalPath $EvidenceDirectory
 $target = Resolve-ExternalPath $TargetDirectory
-if ($CompilerLauncher -and ($Generator -ne 'Ninja' -or
-    -not [IO.Path]::IsPathFullyQualified($CompilerLauncher) -or $CompilerLauncher -match '%[^%]+%' -or
-    $CompilerLauncher.Contains(';') -or -not [IO.File]::Exists($CompilerLauncher))) {
-    throw 'CompilerLauncher requires Ninja and one existing expanded absolute executable without CMake list separators.'
-}
 if (Test-Path -LiteralPath $evidence) { throw 'Use a fresh evidence directory for each Prism import.' }
 [void][IO.Directory]::CreateDirectory($evidence)
 $lock = Get-Content -LiteralPath (Join-Path $runtimeSource 'tools/prism/source.lock.json') -Raw | ConvertFrom-Json -AsHashtable
@@ -80,30 +69,12 @@ try {
     Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $evidence 'source')
 } finally { $guard.Dispose() }
 $source = Join-Path (Join-Path $evidence 'source') $lock.ArchiveRoot
-$nativeBuildRoot = $evidence
-$nativeSource = $source
 $sharedTools = $null
 if ($CommonToolsBundleDirectory) {
     Import-Module (Join-Path $repo 'scripts/Bonsai.PrismBackendBundle.psm1')
-    $sharedTools = Import-BonsaiPrismBackendBundle -Directory $CommonToolsBundleDirectory -Repository $runtimeSource -Toolchain $Toolchain -RequireSharedTools
-}
-if ($NativeBuildDirectory -and -not $sharedTools) {
-    $nativeBuildRoot = Resolve-ExternalPath $NativeBuildDirectory
-    foreach ($other in @($evidence, $target)) {
-        $prefix = $other.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-        $nativePrefix = $nativeBuildRoot.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-        if ($nativeBuildRoot -eq $other -or $nativeBuildRoot.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
-            $other.StartsWith($nativePrefix, [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Native build cache, Rust targets and uploaded evidence must use separate directories.'
-        }
-    }
-    $nativeSource = Initialize-BonsaiPrismNativeSource -SourceDirectory $source -BuildDirectory $nativeBuildRoot
+    $sharedTools = Import-BonsaiPrismBackendBundle -Directory $CommonToolsBundleDirectory -Repository $runtimeSource -Toolchain $Toolchain
 }
 $upstream = Join-Path $runtimeSource 'tools/prism/upstream'
-$nativeAdapter = $upstream
-if ($NativeBuildDirectory -and -not $sharedTools) {
-    $nativeAdapter = Initialize-BonsaiPrismNativeAdapter -AdapterDirectory $upstream -BuildDirectory $nativeBuildRoot
-}
 $catalog = Import-BonsaiPrismCatalog -Path (Join-Path $upstream 'catalog.json') -SourceDirectory $source
 $receipt = [ordered]@{
     SchemaVersion = 1
@@ -119,17 +90,10 @@ $receipt = [ordered]@{
     Selection = $Case
     SourcePartition = $SourcePartition
     SourcePartitionCount = if ($SourcePartition -ge 0) { 4 } else { 1 }
-    Generator = $Generator
     NativePlatform = $NativePlatform
     SourceDirectory = $source
     RuntimeSourceDirectory = $runtimeSource
     RuntimeManifestSha256 = (Get-FileHash -LiteralPath (Join-Path $runtimeSource 'Cargo.toml') -Algorithm SHA256).Hash.ToLowerInvariant()
-    NativeSourceDirectory = $nativeSource
-    NativeAdapterDirectory = $nativeAdapter
-    NativeBuildDirectory = $nativeBuildRoot
-    NativeToolset = if ($Generator -ne 'Ninja' -and $NativePlatform -eq 'ARM64') { 'ClangCL' } else { $null }
-    CompilerLauncher = $CompilerLauncher
-    ParallelJobs = $Parallel
     CaseParallelJobs = $CaseParallel
     Status = 'building'
 }
@@ -139,13 +103,8 @@ if ($sharedTools) {
 $receiptPath = Join-Path $evidence 'receipt.json'
 [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Depth 8))
 if (-not $sharedTools) {
-    if (-not $CMakePath) { $CMakePath = (Get-Command cmake -CommandType Application -ErrorAction Stop).Source }
-    if (-not [IO.Path]::IsPathFullyQualified($CMakePath) -or $CMakePath -match '%[^%]+%' -or -not [IO.File]::Exists($CMakePath)) {
-        throw 'CMakePath must name an existing expanded absolute executable.'
-    }
     $cargo = (Get-Command cargo -CommandType Application -ErrorAction Stop).Source
 }
-if ($Generator -ne 'Ninja' -and -not $IsWindows) { throw 'Visual Studio generators require Windows.' }
 $script:upstreamCommandNumber = 0
 function Invoke-UpstreamCommand {
     [CmdletBinding()]
@@ -158,18 +117,9 @@ function Invoke-UpstreamCommand {
     return $result
 }
 $compilerEnvironment = @{}
-$generatorArguments = @('-G', $Generator)
-if ($Generator -ne 'Ninja') {
-    $generatorArguments += @('-A', $NativePlatform)
-    if ($NativePlatform -eq 'ARM64') { $generatorArguments += @('-T', 'ClangCL') }
-}
-if ($CompilerLauncher) {
-    $generatorArguments += @("-DCMAKE_C_COMPILER_LAUNCHER=$CompilerLauncher", "-DCMAKE_CXX_COMPILER_LAUNCHER=$CompilerLauncher")
-    $compilerEnvironment['CCACHE_BASEDIR'] = $evidence
-}
 $adapters = @{
-    Pq2RowShapes = @{ Name = 'test-pq2-row-shapes'; Family = 'ggml' }
-    Ptq1ElementMap = @{ Name = 'test-ptq1_0-element-map'; Family = 'ggml' }
+    Pq2RowShapes = @{ Name = 'test-pq2-row-shapes'; Family = 'independent' }
+    Ptq1ElementMap = @{ Name = 'test-ptq1_0-element-map'; Family = 'independent' }
     Unicode = @{ Name = 'test-unicode'; Family = 'independent' }
     MtpCatchupBatch = @{ Name = 'test-mtp-catchup-batch'; Family = 'independent' }
     Jinja = @{ Name = 'test-jinja'; Family = 'independent' }
@@ -282,9 +232,6 @@ if (@($selected | Where-Object { $_ -in @('GgufMetadata', 'QuantSelection', 'Exp
     $receipt.MetadataAssets = Save-BonsaiPrismMetadataAsset -Directory $assetDirectory
     [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Depth 12))
 }
-$bridgeFamilies = @{
-    ggml = @{ Source = $nativeAdapter; Target = 'prism-upstream-bridge'; Option = '--bridge' }
-}
 if ($selected -contains 'LoraConversion') {
     if (-not $assetDirectory) { $assetDirectory = Join-Path $evidence 'model-assets' }
     $receipt.LoraAssets = Save-BonsaiPrismLoraAsset -Directory $assetDirectory -CacheDirectory $AssetCacheDirectory
@@ -314,60 +261,7 @@ if ($selected -contains 'QuantizeStats') {
     $receipt.QuantizationInput = @{ Path=$path; Bytes=$inputLock.Bytes; Sha256=$inputLock.Sha256; Url=$inputLock.Url }
     [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Depth 12))
 }
-$bridges = @{}
-$nativeBuilds = [Collections.Generic.List[object]]::new()
-$extension = if ($IsWindows) { '.exe' } else { '' }
-$families = @($selected | ForEach-Object { $adapters[$_].Family } | Select-Object -Unique)
-if ($PrepareBackendToolsOnly) { $families = @('ggml') }
-foreach ($family in $families) {
-    if ($family -eq 'independent') { continue }
-    $definition = $bridgeFamilies[$family]
-    if ($sharedTools) {
-        $prepared = @($sharedTools.NativeBuilds | Where-Object { $_.Family -ceq $family })
-        if ($prepared.Count -ne 1) { throw "Shared tool bundle lacks the $family production-call bridge." }
-        $bridges[$family] = $prepared[0].Executable
-        $nativeBuilds.Add($prepared[0])
-        continue
-    }
-    $build = Join-Path $nativeBuildRoot ("build-$family")
-    $null = Resolve-ExternalPath $build
-    $configureArguments = @('-S', $definition.Source, '-B', $build, "-DPRISM_SOURCE_DIR=$nativeSource", '-DCMAKE_BUILD_TYPE=Release',
-        '-DLLAMA_BUILD_NUMBER=0', "-DLLAMA_BUILD_COMMIT=$($lock.Commit)", "-DPRISM_RUST_TOOLCHAIN=$Toolchain", "-DPRISM_RUSTUP_EXECUTABLE=$((Get-Command rustup -CommandType Application -ErrorAction Stop).Source)") + $generatorArguments
-    try {
-        $null = Invoke-UpstreamCommand -Executable $CMakePath -Arguments $configureArguments
-        $null = Invoke-UpstreamCommand -Executable $CMakePath -Arguments @('--build', $build, '--config', 'Release', '--parallel', [string]$Parallel, '--target', $definition.Target)
-    } finally {
-        if ($NativeBuildDirectory) {
-            $diagnostics = Join-Path $evidence ("native-$family")
-            [void][IO.Directory]::CreateDirectory($diagnostics)
-            foreach ($diagnostic in @('CMakeCache.txt', 'CMakeFiles/CMakeConfigureLog.yaml')) {
-                $path = Join-Path $build $diagnostic
-                if ([IO.File]::Exists($path)) { [IO.File]::Copy($path, (Join-Path $diagnostics ([IO.Path]::GetFileName($path))), $false) }
-            }
-        }
-    }
-    $executables = @(Get-ChildItem -LiteralPath $build -Recurse -File -Filter ($definition.Target + $extension))
-    if ($executables.Count -ne 1) { throw "Expected exactly one $family production-call bridge." }
-    $bridges[$family] = $executables[0].FullName
-    if ($IsWindows -and $NativePlatform -eq 'ARM64') { Assert-Arm64PE -Path $bridges[$family] }
-    $nativeBuilds.Add([ordered]@{
-        ProjectRevision = $env:GITHUB_SHA
-        Family = $family
-        ConfigureArguments = $configureArguments
-        Target = $definition.Target
-        CacheSha256 = (Get-FileHash -LiteralPath (Join-Path $build 'CMakeCache.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
-        Executable = $bridges[$family]
-        ExecutableSha256 = (Get-FileHash -LiteralPath $bridges[$family] -Algorithm SHA256).Hash.ToLowerInvariant()
-        VerifiedPeMachine = if ($IsWindows -and $NativePlatform -eq 'ARM64') { '0xAA64' } else { $null }
-    })
-}
-if ($bridges.ContainsKey('ggml')) {
-    # Validate the Rust process boundary before publishing or consuming shared tools.
-    $bridgeEvidence = Join-Path $evidence 'ggml-protocol-bridge'
-    & (Join-Path $repo 'tests/Test-PrismGgmlBridge.ps1') -Bridge $bridges['ggml'] -EvidenceDirectory $bridgeEvidence | Out-Null
-    $receipt.GgmlBridgeProtocol = Join-Path $bridgeEvidence 'receipt.json'
-}
-$receipt.NativeBuilds = $nativeBuilds.ToArray()
+$receipt.NativeBuilds = @()
 [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Depth 10))
 if ($sharedTools) {
     $harness = $sharedTools.HarnessPath
@@ -401,7 +295,6 @@ if ($PrepareBackendToolsOnly) {
 }
 $caseWork = [Collections.Generic.List[object]]::new()
 # Rust owns each selected test's inputs, reference calculations and assertions.
-# The native bridge dispatches production engine calls without importing tests.
 foreach ($selection in $selected) {
     $adapter = $adapters[$selection]
     $caseName = $adapter.Name
@@ -412,9 +305,6 @@ foreach ($selection in $selected) {
         $arguments = @('--target', $engine, '--case', $caseId, '--source-directory', $source, '--output', $output,
             '--evidence-directory', (Join-Path $evidence "$caseName-$engine-bridge"))
         if ($assetDirectory) { $arguments += @('--asset-directory', $assetDirectory) }
-        if ($engine -eq 'cpp' -and $adapter.Family -ne 'independent') {
-            $arguments += @($bridgeFamilies[$adapter.Family].Option, $bridges[$adapter.Family])
-        }
         $timeout = if ($selection -eq 'TokenizerRandom') { 10800 } elseif ($selection -in @('TokenizerPython','TokenizerShell')) { 900 } elseif ($selection -eq 'QuantizeStats') { 14400 } elseif ($selection -eq 'QuantizePerf') { 900 } elseif ($selection -eq 'BackendOps') { 18000 } elseif ($selection -eq 'TokenizersRepo') { 900 } elseif ($selection -eq 'LoraConversion') { 1800 } elseif ($selection -eq 'ExportGraph') { 600 } elseif ($selection -eq 'DsparkForward') { 1800 } elseif ($selection -eq 'DsparkRealEval') { 960 } elseif ($selection -eq 'LlGuidance') { 1800 } elseif ($selection -eq 'Barrier') { 360 } elseif ($selection -eq 'Architectures') { 1800 } elseif ($selection -eq 'RecurrentRollback') { 600 } elseif ($selection -in @('KvMeanCenter','Optimizer')) { 600 } elseif ($selection -eq 'Chat') { 1200 } elseif ($selection -eq 'ModelResolution') { 360 } elseif ($selection -eq 'DoubleFloat') { 900 } elseif ($selection -eq 'TokenizerBpe') { 2100 } elseif ($selection -eq 'TokenizerSpm') { 600 } elseif ($selection -eq 'SaveLoadState') { 660 } elseif ($selection -eq 'ThreadSafety') { 1860 } elseif ($selection -in $modelSelections) { 360 } elseif ($selection -in @('Jinja', 'GrammarIntegration', 'Quantize', 'QuantizePerf', 'QuantizeStats', 'PtqCuda', 'ChatPeg', 'Gguf', 'ChatAuto', 'Tokenizer0', 'ChatAnalysis', 'PublicC', 'DsparkLogSnr', 'DsparkForward', 'DsparkLoop', 'DsparkRealEval', 'GgufMetadata', 'QuantSelection', 'Architectures', 'RecurrentRollback', 'KvMeanCenter', 'Optimizer', 'DoubleFloat', 'GbnfValidator', 'ArgParser', 'Chat', 'ModelResolution', 'TokenizerSpm', 'TokenizerBpe', 'JsonSchema', 'Autorelease', 'ModelLoadCancel', 'SaveLoadState', 'StateRestoreFragmented', 'ThreadSafety')) { 300 } else { 120 }
         $commands.Add([pscustomobject]@{
             Target = $engine; Arguments = $arguments; OutputPath = $output

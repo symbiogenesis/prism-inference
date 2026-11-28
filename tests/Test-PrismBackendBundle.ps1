@@ -30,66 +30,50 @@ try {
 $image = [byte[]]::new(128)
 $image[0] = 0x4D; $image[1] = 0x5A; $image[60] = 64
 $image[64] = 0x50; $image[65] = 0x45; $image[68] = 0x64; $image[69] = 0xAA
-$paths = @{}
-foreach ($name in @('harness', 'ggml')) {
-    $paths[$name] = Join-Path $scratch ($name + '.exe')
-    [IO.File]::WriteAllBytes($paths[$name], $image)
-}
-$digest = (Get-FileHash -LiteralPath $paths.harness -Algorithm SHA256).Hash.ToLowerInvariant()
+$harnessPath = Join-Path $scratch 'harness.exe'
+[IO.File]::WriteAllBytes($harnessPath, $image)
+$digest = (Get-FileHash -LiteralPath $harnessPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $revision = 'a' * 40
 $toolchain = 'nightly-2026-11-09-aarch64-pc-windows-msvc'
 $receipt = [ordered]@{
     NativePlatform='ARM64'; ProjectRevision=$revision; SourceCommit=$lock.Commit
     SourceArchiveSha256=$lock.ArchiveSha256; SourceDirectory=$source; Toolchain=$toolchain
-    HarnessExecutable=$paths.harness; HarnessSha256=$digest
-    NativeBuilds=@(@{
-        Family='ggml'; ProjectRevision=$revision; Executable=$paths.ggml; ExecutableSha256=$digest
-        VerifiedPeMachine='0xAA64'; CacheSha256=('b' * 64); ConfigureArguments=@('-DPRISM_SOURCE_DIR=verified')
-    })
+    HarnessExecutable=$harnessPath; HarnessSha256=$digest; NativeBuilds=@()
 }
 $bundlePath = Join-Path $scratch 'bundle'
 $manifest = New-BonsaiPrismBackendBundle -Receipt $receipt -Directory $bundlePath
-Assert ($manifest.SchemaVersion -eq 2 -and $manifest.Files.Count -eq 2) 'Prepared tools did not include the harness and GGML bridge.'
+Assert ($manifest.SchemaVersion -eq 1 -and $manifest.Files.Count -eq 1) 'Prepared tools did not include the Rust conformance harness.'
 $manifestPath = Join-Path $bundlePath 'manifest.json'
 $originalManifest = [IO.File]::ReadAllText($manifestPath)
 $previousRevision = $env:GITHUB_SHA
 try {
     $env:GITHUB_SHA = $revision
-    $bundle = Import-BonsaiPrismBackendBundle -Directory $bundlePath -Repository $runtimeSource -Toolchain $toolchain -RequireSharedTools
-    Assert ($bundle.NativeBuilds.Count -eq 1 -and $bundle.ManifestSha256 -cmatch '^[a-f0-9]{64}$') 'Shared tool provenance was lost.'
-    foreach ($build in $bundle.NativeBuilds) {
-        Assert ($build.Executable.StartsWith($bundlePath + [IO.Path]::DirectorySeparatorChar, [StringComparison]::Ordinal)) 'A build path still points to the producer runner.'
-    }
+    $bundle = Import-BonsaiPrismBackendBundle -Directory $bundlePath -Repository $runtimeSource -Toolchain $toolchain
+    Assert ($bundle.HarnessSha256 -ceq $digest -and $bundle.ManifestSha256 -cmatch '^[a-f0-9]{64}$') 'Harness provenance was lost.'
     $env:GITHUB_SHA = 'c' * 40
-    Assert-Failure { Import-BonsaiPrismBackendBundle -Directory $bundlePath -Repository $runtimeSource -RequireSharedTools } 'Foreign revision tools were accepted.'
+    Assert-Failure { Import-BonsaiPrismBackendBundle -Directory $bundlePath -Repository $runtimeSource } 'Foreign revision tools were accepted.'
     $env:GITHUB_SHA = $revision
-    Assert-Failure { Import-BonsaiPrismBackendBundle -Directory $bundlePath -Repository $runtimeSource -Toolchain 'wrong' -RequireSharedTools } 'A foreign compiler toolchain was accepted.'
-    $executable = Join-Path $bundlePath 'prism-upstream-bridge.exe'
+    Assert-Failure { Import-BonsaiPrismBackendBundle -Directory $bundlePath -Repository $runtimeSource -Toolchain 'wrong' } 'A foreign compiler toolchain was accepted.'
+    $executable = Join-Path $bundlePath 'upstream_prism.exe'
     $changed = $image.Clone(); $changed[100] = 1
     [IO.File]::WriteAllBytes($executable, $changed)
-    Assert-Failure { Import-BonsaiPrismBackendBundle -Directory $bundlePath -Repository $runtimeSource -RequireSharedTools } 'Modified same-length executable bytes were accepted.'
+    Assert-Failure { Import-BonsaiPrismBackendBundle -Directory $bundlePath -Repository $runtimeSource } 'Modified same-length executable bytes were accepted.'
     [IO.File]::WriteAllBytes($executable, $image)
-    foreach ($mutation in @('Duplicate', 'BuildDigest', 'Architecture', 'SourcePin', 'BuildRevision')) {
+    foreach ($mutation in @('SchemaVersion', 'FileDigest', 'Architecture', 'SourcePin', 'ExtraFile')) {
         $record = $originalManifest | ConvertFrom-Json -AsHashtable
         switch -CaseSensitive ($mutation) {
-            'Duplicate' { $record.Files[1].Name = $record.Files[0].Name }
-            'BuildDigest' { $record.NativeBuilds[0].ExecutableSha256 = 'd' * 64 }
+            'SchemaVersion' { $record.SchemaVersion = 2 }
+            'FileDigest' { $record.Files[0].Sha256 = 'd' * 64 }
             'Architecture' { $record.Files[0].PeMachine = '0x8664' }
             'SourcePin' { $record.SourceArchiveSha256 = 'e' * 64 }
-            'BuildRevision' { $record.NativeBuilds[0].ProjectRevision = 'f' * 40 }
+            'ExtraFile' { $record.Files += $record.Files[0] }
         }
         [IO.File]::WriteAllText($manifestPath, ($record | ConvertTo-Json -Depth 10))
-        Assert-Failure { Import-BonsaiPrismBackendBundle -Directory $bundlePath -Repository $runtimeSource -RequireSharedTools } "Invalid $mutation provenance was accepted."
+        Assert-Failure { Import-BonsaiPrismBackendBundle -Directory $bundlePath -Repository $runtimeSource } "Invalid $mutation provenance was accepted."
     }
     [IO.File]::WriteAllText($manifestPath, $originalManifest)
     $backendSource = Join-Path $bundlePath 'source/tests/test-backend-ops.cpp'
     [IO.File]::AppendAllText($backendSource, '// tampered')
-    Assert-Failure { Import-BonsaiPrismBackendBundle -Directory $bundlePath -Repository $runtimeSource -RequireSharedTools } 'Modified pinned source was accepted.'
-    $legacy = Join-Path $scratch 'legacy'
-    $receipt.NativeBuilds = @()
-    $legacyManifest = New-BonsaiPrismBackendBundle -Receipt $receipt -Directory $legacy
-    Assert ($legacyManifest.SchemaVersion -eq 1) 'Harness-only tool publication changed schema.'
-    $null = Import-BonsaiPrismBackendBundle -Directory $legacy -Repository $runtimeSource
-    Assert-Failure { Import-BonsaiPrismBackendBundle -Directory $legacy -Repository $runtimeSource -RequireSharedTools } 'A harness-only bundle replaced shared bridge tools.'
+    Assert-Failure { Import-BonsaiPrismBackendBundle -Directory $bundlePath -Repository $runtimeSource } 'Modified pinned source was accepted.'
 } finally { $env:GITHUB_SHA = $previousRevision }
 Write-Output "Prism compiled tool handoff and provenance checks passed. Evidence: $scratch"

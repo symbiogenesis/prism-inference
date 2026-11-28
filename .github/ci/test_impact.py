@@ -283,7 +283,7 @@ class FoundationCoverageTests(unittest.TestCase):
         for path in (
             "examples/library_chat.rs", "tests/Test-RustNightly.ps1",
             "tools/gguf/README.md", "tools/native-hash/src/lib.rs",
-            "tools/neon-dot/src/lib.rs", "tools/prism/upstream/CMakeLists.txt",
+            "tools/neon-dot/src/lib.rs", "tools/prism/upstream/catalog.json",
         ):
             with self.subTest(path=path):
                 self.assertTrue(impact.select(self.root, [path], config=self.config)["groups"]["package"])

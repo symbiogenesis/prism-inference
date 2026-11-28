@@ -514,7 +514,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos()
         ));
-        let engine = Engine::new(Target::Cpp, None, Some(evidence), None, None)?;
+        let engine = Engine::new(Target::Cpp, Some(evidence), None, None)?;
         let session = ModelSession::open(&engine, "llguidance-candidate-equivalence")?
             .ok_or_else(|| super::invalid("native candidate session unavailable"))?;
         let client = session.client();

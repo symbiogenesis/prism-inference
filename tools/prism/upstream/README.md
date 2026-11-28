@@ -15,13 +15,12 @@ in [LICENSE](LICENSE).
 
 ## Bridge boundary
 
-The Rust PQ2/PTQ1 adapter in `bridge/` contains serialization, input validation
-and production `ggml` calls. All former `common/` C++ bridge files and headers
-have been retired to clean-room safe Rust providers in `tests/upstream_prism/`
-(`0` checked-in C++ files and `0` checked-in C files remain in Prism).
-Generators, expected values, assertions and tolerances belong to the safe Rust
-harness. Protocols are defined in [PROTOCOL.md](PROTOCOL.md) and
-[common/PROTOCOL.md](common/PROTOCOL.md).
+All upstream reference providers (including the former `common/` C++ bridge files
+and the `PQ2`/`PTQ1` GGML CMake bridge in `bridge/`) are retired to clean-room
+safe Rust providers in `tests/upstream_prism/` (`0` checked-in C++ files, `0`
+checked-in C files, and `0` CMake files remain in Prism). Generators, expected
+values, assertions and tolerances belong to the safe Rust harness. Protocols are
+defined in [PROTOCOL.md](PROTOCOL.md) and [common/PROTOCOL.md](common/PROTOCOL.md).
 
 `reference-patches.lock.json` binds historical patch digests
 by original/corrected/patch hashes. Only verified external translation units were
@@ -36,28 +35,20 @@ execution or throughput equivalence.
 
 ## Build and run
 
-Configure this directory against a verified source extraction with
-`-DPRISM_SOURCE_DIR=<absolute upstream path>`, then build CMake target
-`prism-upstream-bridge`. `RustBridge.cmake` uses the pinned workspace compiler and
-production ggml libraries through a reviewed C ABI, without dependency downloads.
-`PRISM_RUST_TOOLCHAIN` selects another explicitly installed compiler. Windows Rust
-target and CMake architecture must agree.
+Run a single upstream contract via Cargo without CMake or any native C++ build:
 
 ```text
 cargo run -p prism-inference --example upstream_prism -- \
   --target cpp --case test-pq2-row-shapes \
-  --bridge <absolute native bridge executable> \
   --evidence-directory <fresh absolute evidence directory> \
   --output <absolute report path>
 ```
 
-Use `--target rust` without bridge options for the runtime arm. PTQ1's selector is
-`test-ptq1_0-element-map`; all non-GGML `common/` reference cases run in-process
-in `tests/upstream_prism/` without a separate common C++ executable. The
-supervising `tests/Test-PrismUpstream.ps1` retains required requests/responses and
-checks all reference results in the final gate. GGML adapter use also requires
-`tests/Test-PrismGgmlBridge.ps1` protocol/resource rejection checks; optional
-`-ReferenceBridge` compares adapters independently.
+Use `--target rust` for the runtime arm or `--target rust-reference` for the
+independent reference arm. PTQ1's selector is `test-ptq1_0-element-map`; all 70
+Windows-applicable upstream cases run in-process in `tests/upstream_prism/`
+without an external CMake bridge. The supervising `tests/Test-PrismUpstream.ps1`
+retains required results and checks all reference results in the final gate.
 
 Reports use `SchemaVersion: 1`, `UpstreamCommit`, `Target` and `Cases` with
 `Id`, `Status`, `Detail`. Conformance failures are gate data; infrastructure
@@ -501,9 +492,10 @@ corresponding reference observations:
   pipes into `tests/upstream_prism/reference_model_runtime.rs` and
   `tests/upstream_prism/reference_model_runtime/*`.
 
-Non-common infrastructure retained without checked-in C++: the Rust `PQ2`/`PTQ1`
-GGML adapter in `tools/prism/upstream/bridge/`, top-level `CMakeLists.txt` /
-`RustBridge.cmake` (which build `prism-upstream-bridge` against the pinned
-external upstream archive at runtime), `patches/`, lockfiles, `LICENSE`, and
-`NOTICE`. Complete Prism suite execution, native GGML bridge compilation, and
+All 70 Windows-applicable upstream reference providers (`common/` and GGML
+`PQ2`/`PTQ1` via `tests/upstream_prism/reference_ggml.rs`) are now clean-room
+safe Rust implementations. The former `bridge/` CMake adapter, `CMakeLists.txt`,
+`RustBridge.cmake`, and `Apply-ReferencePatch.cmake` are retired, leaving **0
+CMake files** and **0 checked-in C/C++ files**. `patches/`, lockfiles, `LICENSE`,
+and `NOTICE` remain as inert provenance. Complete Prism suite execution and
 owning hosted CI acceptance remain pending.

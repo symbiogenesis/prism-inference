@@ -1,10 +1,16 @@
-# Upstream process adapter
+# Upstream process adapter (retired)
 
-`prism-upstream-bridge --input ABSOLUTE_PATH --output ABSOLUTE_PATH` calls the
-production ggml library from the pinned Prism source. The Rust adapter serializes
-production calls; the [safe Rust harness](README.md) owns inputs and assertions.
-Exit zero means completion and a written response; errors use nonzero exit and
-stderr. Discard any response from a failing process.
+The external `prism-upstream-bridge` GGML CMake adapter is retired; `PQ2` and
+`PTQ1` reference execution now runs in-process via
+`tests/upstream_prism/reference_ggml.rs` with zero CMake or native GGML builds.
+The historical binary wire format (`BSPREQ1\n` / `BSPRES1\n`) is retained below
+as reference documentation for the protocol contract.
+
+`prism-upstream-bridge --input ABSOLUTE_PATH --output ABSOLUTE_PATH` previously
+called the production ggml library from the pinned Prism source. The Rust
+adapter serialized production calls; the [safe Rust harness](README.md) owns
+inputs and assertions. Exit zero means completion and a written response; errors
+use nonzero exit and stderr. Discard any response from a failing process.
 
 All integers and IEEE-754 binary32 floats are little-endian. Packed tensor bytes
 use the pinned upstream ggml layout on a little-endian host. No implicit padding

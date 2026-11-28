@@ -1,20 +1,16 @@
 //! Production operation adapters; inputs and assertions remain in Rust.
 
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bonsai_prism_runtime::kernels::{matvec, row};
 use bonsai_prism_runtime::model::Tensor;
 use serde_json::Value;
 
-use super::fixture::Fixture;
 use super::{Result, invalid};
 
-const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_LOG_BYTES: u64 = 1024 * 1024;
 // Leave the supervising runner time to collect evidence and reap the harness.
 const BRIDGE_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -47,7 +43,6 @@ pub(super) enum Output {
 
 pub(super) struct Engine {
     target: Target,
-    bridge: Option<PathBuf>,
     evidence_directory: Option<PathBuf>,
     source_directory: Option<PathBuf>,
     asset_directory: Option<PathBuf>,
@@ -84,21 +79,10 @@ impl Engine {
 
     pub(super) fn new(
         target: Target,
-        bridge: Option<PathBuf>,
         evidence_directory: Option<PathBuf>,
         source_directory: Option<PathBuf>,
         asset_directory: Option<PathBuf>,
     ) -> Result<Self> {
-        if matches!(target, Target::RustReference) && bridge.is_some() {
-            return Err(invalid(
-                "the independent Rust reference cannot load native bridges",
-            ));
-        }
-        if let Some(path) = &bridge
-            && (!path.is_absolute() || !path.is_file())
-        {
-            return Err(invalid("native bridge must be an existing absolute file"));
-        }
         if let Some(path) = &evidence_directory {
             if !path.is_absolute() {
                 return Err(invalid("bridge evidence directory must be absolute"));
@@ -107,7 +91,6 @@ impl Engine {
         }
         let engine = Self {
             target,
-            bridge,
             evidence_directory,
             source_directory,
             asset_directory,
@@ -200,31 +183,11 @@ impl Engine {
         }))
     }
 
-    pub(super) fn execute(&self, name: &str, requests: &[Request]) -> Result<Vec<Output>> {
+    pub(super) fn execute(&self, _name: &str, requests: &[Request]) -> Result<Vec<Output>> {
         match self.target {
-            Target::Cpp => self.cpp(name, requests),
+            Target::Cpp | Target::RustReference => super::reference_ggml::execute(requests),
             Target::Rust => Ok(requests.iter().map(rust_operation).collect()),
-            Target::RustReference => Err(invalid(
-                "the independent Rust reference has no GGML provider",
-            )),
         }
-    }
-
-    fn cpp(&self, name: &str, requests: &[Request]) -> Result<Vec<Output>> {
-        let bridge = self
-            .bridge
-            .as_ref()
-            .ok_or_else(|| invalid("native bridge path is missing"))?;
-        decode_response(
-            &self.exchange(
-                bridge,
-                name,
-                &encode_requests(requests)?,
-                "bin",
-                BRIDGE_TIMEOUT,
-            )?,
-            requests,
-        )
     }
 
     // None denotes a missing Rust production API. The suite must report that
@@ -326,25 +289,6 @@ impl Engine {
             Target::RustReference => super::reference_provider::execute(request).map(Some),
         }
     }
-
-    fn exchange(
-        &self,
-        bridge: &Path,
-        name: &str,
-        request: &[u8],
-        extension: &str,
-        timeout: Duration,
-    ) -> Result<Vec<u8>> {
-        let directory = self.evidence_path(name)?;
-        let input = directory.join(format!("request.{extension}"));
-        let output = directory.join(format!("response.{extension}"));
-        fs::write(&input, request)?;
-        run_bridge(bridge, &directory, &input, &output, timeout)?;
-        if fs::metadata(&output)?.len() > MAX_RESPONSE_BYTES {
-            return Err(invalid("native bridge response exceeds size bound"));
-        }
-        Ok(fs::read(output)?)
-    }
 }
 
 fn rust_operation(request: &Request) -> Output {
@@ -384,177 +328,5 @@ fn rust_operation(request: &Request) -> Output {
                 })
                 .collect(),
         ),
-    }
-}
-
-fn push_u32(bytes: &mut Vec<u8>, value: usize) -> Result<()> {
-    bytes.extend(u32::try_from(value)?.to_le_bytes());
-    Ok(())
-}
-
-fn encode_requests(requests: &[Request]) -> Result<Vec<u8>> {
-    let mut bytes = b"BSPREQ1\n".to_vec();
-    push_u32(&mut bytes, requests.len())?;
-    for request in requests {
-        match request {
-            Request::Pq2(input) => {
-                for value in [
-                    1,
-                    input.k,
-                    input.m,
-                    input.n,
-                    input.packed.len(),
-                    input.activations.len(),
-                ] {
-                    push_u32(&mut bytes, value)?;
-                }
-                bytes.extend(&input.packed);
-                for value in &input.activations {
-                    bytes.extend(value.to_le_bytes());
-                }
-            }
-            Request::Ptq1(blocks) => {
-                for value in [2, 128, blocks.len(), 0, blocks.len() * 28, 0] {
-                    push_u32(&mut bytes, value)?;
-                }
-                for block in blocks {
-                    bytes.extend(block);
-                }
-            }
-        }
-    }
-    Ok(bytes)
-}
-
-fn decode_response(bytes: &[u8], requests: &[Request]) -> Result<Vec<Output>> {
-    let mut fixture = Fixture::new(bytes, *b"BSPRES1\n")?;
-    if usize::try_from(fixture.u32()?)? != requests.len() {
-        return Err(invalid("native bridge response request count mismatch"));
-    }
-    let mut outputs = Vec::with_capacity(requests.len());
-    for request in requests {
-        let expected = match request {
-            Request::Pq2(input) => input.m * input.n,
-            Request::Ptq1(blocks) => blocks.len() * 128,
-        };
-        if usize::try_from(fixture.u32()?)? != expected {
-            return Err(invalid("native bridge response element count mismatch"));
-        }
-        let values = fixture.floats(expected)?;
-        outputs.push(match request {
-            Request::Pq2(_) => Output::Pq2(Ok(values)),
-            Request::Ptq1(_) => Output::Ptq1(
-                values
-                    .as_chunks::<128>()
-                    .0
-                    .iter()
-                    .map(|block| Ok(block.to_vec()))
-                    .collect(),
-            ),
-        });
-    }
-    fixture.finish()?;
-    Ok(outputs)
-}
-
-fn run_bridge(
-    bridge: &Path,
-    directory: &Path,
-    input: &Path,
-    output: &Path,
-    timeout: Duration,
-) -> Result<()> {
-    let stdout_path = directory.join("stdout.log");
-    let stderr_path = directory.join("stderr.log");
-    let stdout = File::create(&stdout_path)?;
-    let stderr = File::create(&stderr_path)?;
-    let mut child = Command::new(bridge)
-        .args([
-            "--input".as_ref(),
-            input.as_os_str(),
-            "--output".as_ref(),
-            output.as_os_str(),
-        ])
-        .current_dir(directory)
-        .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr)
-        .spawn()?;
-    let started = Instant::now();
-    let mut poll_interval = Duration::from_millis(1);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if exceeded_limits(started, timeout, &stdout_path, &stderr_path, output) {
-                    return Err(invalid(format!(
-                        "native bridge exceeded time/output bound; evidence: {}",
-                        directory.display()
-                    )));
-                }
-                if !status.success() {
-                    return Err(invalid(format!(
-                        "native bridge exited {status}; evidence: {}",
-                        directory.display()
-                    )));
-                }
-                return Ok(());
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error.into());
-            }
-        }
-        if exceeded_limits(started, timeout, &stdout_path, &stderr_path, output) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(invalid(format!(
-                "native bridge exceeded time/output bound; evidence: {}",
-                directory.display()
-            )));
-        }
-        // Short production calls should not each pay a fixed 20 ms polling
-        // floor. Back off for long operations while retaining the same limits.
-        std::thread::sleep(poll_interval);
-        poll_interval = (poll_interval * 2).min(Duration::from_millis(20));
-    }
-}
-
-fn exceeded_limits(
-    started: Instant,
-    timeout: Duration,
-    stdout: &Path,
-    stderr: &Path,
-    output: &Path,
-) -> bool {
-    started.elapsed() > timeout
-        || [stdout, stderr]
-            .iter()
-            .any(|path| fs::metadata(path).is_ok_and(|metadata| metadata.len() > MAX_LOG_BYTES))
-        || fs::metadata(output).is_ok_and(|metadata| metadata.len() > MAX_RESPONSE_BYTES)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_wrong_bridge_counts_nonfinite_and_trailing_values() {
-        let requests = [Request::Ptq1(vec![[0; 28]])];
-        let mut response = b"BSPRES1\n".to_vec();
-        response.extend(0_u32.to_le_bytes());
-        assert!(decode_response(&response, &requests).is_err());
-        response[8..].copy_from_slice(&1_u32.to_le_bytes());
-        response.extend(127_u32.to_le_bytes());
-        assert!(decode_response(&response, &requests).is_err());
-        response[12..].copy_from_slice(&128_u32.to_le_bytes());
-        response.extend(vec![0; 128 * 4]);
-        assert!(decode_response(&response, &requests).is_ok());
-        response.extend(0_u32.to_le_bytes());
-        assert!(decode_response(&response, &requests).is_err());
-        response.truncate(16 + 128 * 4);
-        response[16..20].copy_from_slice(&f32::INFINITY.to_le_bytes());
-        assert!(decode_response(&response, &requests).is_err());
     }
 }

@@ -1,7 +1,7 @@
 //! Safe Rust ownership of assertions from pinned, MIT-licensed Prism tests.
 //!
-//! Both targets run the same Rust inputs, reference calculations and assertions.
-//! The C++ target delegates production operations to a separate native bridge.
+//! Both targets run the same Rust inputs, reference calculations and assertions
+//! using in-process clean-room safe Rust reference providers.
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -103,6 +103,7 @@ mod reference_chat_templates;
 mod reference_codec;
 mod reference_codec_buffers;
 mod reference_dspark_logsnr;
+mod reference_ggml;
 mod reference_gguf;
 mod reference_grammar;
 mod reference_grammar_parser;
@@ -144,452 +145,319 @@ const PTQ1_ID: &str = "tests/test-ptq1_0-element-map.cpp";
 const UNICODE_ID: &str = "tests/test-unicode.cpp";
 const MTP_ID: &str = "tests/test-mtp-catchup-batch.cpp";
 const MTMD_ID: &str = "tests/test-mtmd-impl.cpp";
-#[derive(Clone, Copy, PartialEq)]
-enum Bridge {
-    Independent,
-    Ggml,
-}
-
 struct Case {
     selector: &'static str,
     id: &'static str,
-    bridge: Bridge,
     run: fn(&Engine) -> Result<Value>,
 }
 
 const fn register(
     selector: &'static str,
     id: &'static str,
-    bridge: Bridge,
     run: fn(&Engine) -> Result<Value>,
 ) -> Case {
-    Case {
-        selector,
-        id,
-        bridge,
-        run,
-    }
+    Case { selector, id, run }
 }
 
 const CASES: &[Case] = &[
     register(
         "test-tokenizer-0-python",
         "tests/test-tokenizer-0.py",
-        Bridge::Independent,
         tokenizer_files::run_python,
     ),
     register(
         "test-tokenizer-0-shell",
         "tests/test-tokenizer-0.sh",
-        Bridge::Independent,
         tokenizer_files::run_shell,
     ),
     register(
         "test-tokenizer-random",
         "tests/test-tokenizer-random.py",
-        Bridge::Independent,
         tokenizer_random::run,
     ),
     register(
         "test-quantize-perf",
         "tests/test-quantize-perf.cpp",
-        Bridge::Independent,
         quantize_perf::run,
     ),
     register(
         "test-quantize-stats",
         "tests/test-quantize-stats.cpp",
-        Bridge::Independent,
         quantize_stats::run,
     ),
     register(
         "test-backend-ops",
         "tests/test-backend-ops.cpp",
-        Bridge::Independent,
         backend_ops::run,
     ),
     register(
         "test-tokenizers-repo",
         "tests/test-tokenizers-repo.sh",
-        Bridge::Independent,
         tokenizer_repository::run,
     ),
     register(
         "test-lora-conversion-inference",
         "tests/test-lora-conversion-inference.sh",
-        Bridge::Independent,
         lora_conversion::run,
     ),
     register(
         "test-backend-sampler",
         "tests/test-backend-sampler.cpp",
-        Bridge::Independent,
         backend_sampler::run,
     ),
     register(
         "test-export-graph-ops",
         "tests/test-export-graph-ops.cpp",
-        Bridge::Independent,
         export_graph::run,
     ),
     register(
         "test-dspark-forward",
         "tests/test-dspark-forward.cpp",
-        Bridge::Independent,
         dspark_forward::run,
     ),
     register(
         "test-dspark-loop",
         "tests/test-dspark-loop.cpp",
-        Bridge::Independent,
         dspark_loop::run,
     ),
     register(
         "test-dspark-real-eval",
         "tests/test-dspark-real-eval.cpp",
-        Bridge::Independent,
         dspark_real::run,
     ),
     register(
         "test-grammar-llguidance",
         "tests/test-grammar-llguidance.cpp",
-        Bridge::Independent,
         llguidance::run,
     ),
     register(
         "test-dspark-logsnr-meta",
         "tests/test-dspark-logsnr-meta.cpp",
-        Bridge::Independent,
         dspark_logsnr::run,
     ),
     register(
         "test-gguf-model-data",
         "tests/test-gguf-model-data.cpp",
-        Bridge::Independent,
         quant_selection::run_metadata,
     ),
     register(
         "test-quant-type-selection",
         "tests/test-quant-type-selection.cpp",
-        Bridge::Independent,
         quant_selection::run_quantization,
     ),
-    register(
-        "test-barrier",
-        "tests/test-barrier.cpp",
-        Bridge::Independent,
-        barrier::run,
-    ),
+    register("test-barrier", "tests/test-barrier.cpp", barrier::run),
     register(
         "test-llama-archs",
         "tests/test-llama-archs.cpp",
-        Bridge::Independent,
         architectures::run,
     ),
     register(
         "test-recurrent-state-rollback",
         "tests/test-recurrent-state-rollback.cpp",
-        Bridge::Independent,
         recurrent_rollback::run,
     ),
-    register(
-        "test-opt",
-        "tests/test-opt.cpp",
-        Bridge::Independent,
-        optimizer::run,
-    ),
+    register("test-opt", "tests/test-opt.cpp", optimizer::run),
     register(
         "test-kv-mean-center",
         "tests/test-kv-mean-center.cpp",
-        Bridge::Independent,
         kv_mean_center::run,
     ),
     register(
         "test-gbnf-validator",
         "tests/test-gbnf-validator.cpp",
-        Bridge::Independent,
         validator::run,
     ),
     register(
         "test-arg-parser",
         "tests/test-arg-parser.cpp",
-        Bridge::Independent,
         arg_parser::run,
     ),
-    register(
-        "test-chat",
-        "tests/test-chat.cpp",
-        Bridge::Independent,
-        chat::run,
-    ),
+    register("test-chat", "tests/test-chat.cpp", chat::run),
     register(
         "test-model-resolution",
         "tests/test-model-resolution.cpp",
-        Bridge::Independent,
         model_resolution::run,
     ),
     register(
         "test-double-float",
         "tests/test-double-float.cpp",
-        Bridge::Independent,
         double_float::run,
     ),
     register(
         "test-chat-analysis",
         "tests/test-chat-analysis.cpp",
-        Bridge::Independent,
         chat_analysis::run,
     ),
-    register(
-        "test-c",
-        "tests/test-c.c",
-        Bridge::Independent,
-        public_c::run,
-    ),
+    register("test-c", "tests/test-c.c", public_c::run),
     register(
         "test-tokenizer-1-spm",
         "tests/test-tokenizer-1-spm.cpp",
-        Bridge::Independent,
         tokenizer_roundtrip::run_spm,
     ),
     register(
         "test-tokenizer-1-bpe",
         "tests/test-tokenizer-1-bpe.cpp",
-        Bridge::Independent,
         tokenizer_roundtrip::run_bpe,
     ),
     register(
         "test-json-schema-to-grammar",
         "tests/test-json-schema-to-grammar.cpp",
-        Bridge::Independent,
         json_schema::run,
     ),
-    register(
-        "test-autorelease",
-        "tests/test-autorelease.cpp",
-        Bridge::Independent,
-        |engine| model_lifecycle::run(engine, "tests/test-autorelease.cpp"),
-    ),
+    register("test-autorelease", "tests/test-autorelease.cpp", |engine| {
+        model_lifecycle::run(engine, "tests/test-autorelease.cpp")
+    }),
     register(
         "test-model-load-cancel",
         "tests/test-model-load-cancel.cpp",
-        Bridge::Independent,
         |engine| model_lifecycle::run(engine, "tests/test-model-load-cancel.cpp"),
     ),
     register(
         "test-save-load-state",
         "tests/test-save-load-state.cpp",
-        Bridge::Independent,
         |engine| model_lifecycle::run(engine, "tests/test-save-load-state.cpp"),
     ),
     register(
         "test-state-restore-fragmented",
         "tests/test-state-restore-fragmented.cpp",
-        Bridge::Independent,
         |engine| model_lifecycle::run(engine, "tests/test-state-restore-fragmented.cpp"),
     ),
     register(
         "test-thread-safety",
         "tests/test-thread-safety.cpp",
-        Bridge::Independent,
         |engine| model_lifecycle::run(engine, "tests/test-thread-safety.cpp"),
     ),
     register(
         "test-chat-auto-parser",
         "tests/test-chat-auto-parser.cpp",
-        Bridge::Independent,
         chat_auto::run,
     ),
     register(
         "test-tokenizer-0",
         "tests/test-tokenizer-0.cpp",
-        Bridge::Independent,
         tokenizer::run,
     ),
     register(
         "test-chat-peg-parser",
         "tests/test-chat-peg-parser.cpp",
-        Bridge::Independent,
         chat_peg::run,
     ),
-    register(
-        "test-gguf",
-        "tests/test-gguf.cpp",
-        Bridge::Independent,
-        gguf::run,
-    ),
-    register(
-        "test-alloc",
-        "tests/test-alloc.cpp",
-        Bridge::Independent,
-        allocation::run,
-    ),
+    register("test-gguf", "tests/test-gguf.cpp", gguf::run),
+    register("test-alloc", "tests/test-alloc.cpp", allocation::run),
     register(
         "test-chat-template",
         "tests/test-chat-template.cpp",
-        Bridge::Independent,
         chat_template::run,
     ),
     register(
         "test-mtmd-c-api",
         "tests/test-mtmd-c-api.c",
-        Bridge::Independent,
         mtmd_chunks::run,
     ),
-    register(
-        "test-sampling",
-        "tests/test-sampling.cpp",
-        Bridge::Independent,
-        sampling::run,
-    ),
+    register("test-sampling", "tests/test-sampling.cpp", sampling::run),
     register(
         "peg-basic",
         "tests/peg-parser/test-basic.cpp",
-        Bridge::Independent,
         peg::run_basic,
     ),
     register(
         "peg-gbnf",
         "tests/peg-parser/test-gbnf-generation.cpp",
-        Bridge::Independent,
         peg::run_gbnf,
     ),
     register(
         "peg-json",
         "tests/peg-parser/test-json-parser.cpp",
-        Bridge::Independent,
         peg::run_json,
     ),
     register(
         "peg-serialization",
         "tests/peg-parser/test-json-serialization.cpp",
-        Bridge::Independent,
         peg::run_serialization,
     ),
     register(
         "peg-python-dict",
         "tests/peg-parser/test-python-dict-parser.cpp",
-        Bridge::Independent,
         peg::run_python_dict,
     ),
     register(
         "peg-unicode",
         "tests/peg-parser/test-unicode.cpp",
-        Bridge::Independent,
         peg::run_unicode,
     ),
-    register(
-        "test-peg-parser",
-        "tests/test-peg-parser.cpp",
-        Bridge::Independent,
-        peg::run_all,
-    ),
+    register("test-peg-parser", "tests/test-peg-parser.cpp", peg::run_all),
     register(
         "test-batch-alloc",
         "tests/test-batch-alloc.cpp",
-        Bridge::Independent,
         batch_allocator::run,
     ),
     register(
         "test-pq2-row-shapes",
         "tests/test-pq2-row-shapes.cpp",
-        Bridge::Ggml,
         pq2::run,
     ),
     register(
         "test-ptq1_0-element-map",
         "tests/test-ptq1_0-element-map.cpp",
-        Bridge::Ggml,
         ptq1::run,
     ),
     register(
         "test-unicode",
         "tests/test-unicode.cpp",
-        Bridge::Independent,
         common::run_unicode,
     ),
     register(
         "test-mtp-catchup-batch",
         "tests/test-mtp-catchup-batch.cpp",
-        Bridge::Independent,
         common::run_mtp,
     ),
-    register(
-        "test-jinja",
-        "tests/test-jinja.cpp",
-        Bridge::Independent,
-        jinja::run,
-    ),
-    register(
-        "test-mtmd-impl",
-        "tests/test-mtmd-impl.cpp",
-        Bridge::Independent,
-        mtmd::run,
-    ),
+    register("test-jinja", "tests/test-jinja.cpp", jinja::run),
+    register("test-mtmd-impl", "tests/test-mtmd-impl.cpp", mtmd::run),
     register(
         "test-grammar-parser",
         "tests/test-grammar-parser.cpp",
-        Bridge::Independent,
         grammar_parser::run,
     ),
     register(
         "test-reasoning-budget",
         "tests/test-reasoning-budget.cpp",
-        Bridge::Independent,
         reasoning_budget::run,
     ),
     register(
         "test-col2im-1d",
         "tests/test-col2im-1d.cpp",
-        Bridge::Independent,
         numerics::run_col2im,
     ),
     register(
         "test-dfly-fusion",
         "tests/test-dfly-fusion.cpp",
-        Bridge::Independent,
         numerics::run_dfly,
     ),
-    register(
-        "test-rope",
-        "tests/test-rope.cpp",
-        Bridge::Independent,
-        numerics::run_rope,
-    ),
+    register("test-rope", "tests/test-rope.cpp", numerics::run_rope),
     register(
         "test-llama-grammar",
         "tests/test-llama-grammar.cpp",
-        Bridge::Independent,
         llama_grammar::run,
     ),
     register(
         "test-grammar-integration",
         "tests/test-grammar-integration.cpp",
-        Bridge::Independent,
         grammar_integration::run,
     ),
     register(
         "test-quantize-fns",
         "tests/test-quantize-fns.cpp",
-        Bridge::Independent,
         codec_assertions::run_quantize,
     ),
     register(
         "test-ptq1_0-cuda-dot",
         "tests/test-ptq1_0-cuda-dot.cpp",
-        Bridge::Independent,
         codec_assertions::run_ptq_cuda,
     ),
-    register(
-        "test-log",
-        "tests/test-log.cpp",
-        Bridge::Independent,
-        logging::run,
-    ),
+    register("test-log", "tests/test-log.cpp", logging::run),
     register(
         "test-moe-weighted-reduce",
         "tests/test-moe-weighted-reduce.cpp",
-        Bridge::Independent,
         moe_reduce::run,
     ),
 ];
@@ -598,25 +466,21 @@ const BENCHMARKS: &[Case] = &[
     register(
         "backend-ops-performance",
         "tests/test-backend-ops.cpp#performance",
-        Bridge::Independent,
         backend_ops::benchmark,
     ),
     register(
         "chat-peg",
         "tests/test-chat-peg-parser.cpp#performance",
-        Bridge::Independent,
         chat_peg::benchmark,
     ),
     register(
         "sampling",
         "tests/test-sampling.cpp#performance",
-        Bridge::Independent,
         sampling::benchmark,
     ),
     register(
         "peg-deserialize",
         "tests/peg-parser/test-json-serialization.cpp#deserialize",
-        Bridge::Independent,
         peg::benchmark_deserialization,
     ),
 ];
@@ -631,7 +495,6 @@ struct Options {
     case: Option<&'static Case>,
     benchmark: Option<&'static Case>,
     diagnostic: Option<PathBuf>,
-    bridge: Option<PathBuf>,
     evidence_directory: Option<PathBuf>,
     source_directory: Option<PathBuf>,
     asset_directory: Option<PathBuf>,
@@ -655,7 +518,6 @@ fn options() -> Result<Options> {
     let mut case = None;
     let mut benchmark = None;
     let mut diagnostic = None;
-    let mut bridge = None;
     let mut evidence_directory = None;
     let mut source_directory = None;
     let mut asset_directory = None;
@@ -694,9 +556,6 @@ fn options() -> Result<Options> {
                         .ok_or_else(|| invalid("unknown upstream benchmark"))?,
                 );
             }
-            Some("--bridge") if bridge.is_none() => {
-                bridge = Some(absolute_path(value, "--bridge")?);
-            }
             Some("--diagnostic") if diagnostic.is_none() => {
                 diagnostic = Some(absolute_path(value, "--diagnostic")?);
             }
@@ -720,7 +579,6 @@ fn options() -> Result<Options> {
         case,
         benchmark,
         diagnostic,
-        bridge,
         evidence_directory,
         source_directory,
         asset_directory,
@@ -737,11 +595,10 @@ impl Options {
                 .case
                 .is_none_or(|case| !reference_provider::supports(case.id))
                 || self.benchmark.is_some()
-                || self.diagnostic.is_some()
-                || self.bridge.is_some())
+                || self.diagnostic.is_some())
         {
             return Err(invalid(
-                "rust-reference supports only explicit migrated source cases without native bridges, benchmarks or diagnostics",
+                "rust-reference supports only explicit migrated source cases without benchmarks or diagnostics",
             ));
         }
         if self.case.is_none()
@@ -764,17 +621,8 @@ impl Options {
                 "Select one case, CI-only benchmark or CI-only diagnostic on main",
             ));
         }
-        if matches!(self.target, Target::Cpp) {
-            if self.evidence_directory.is_none() {
-                return Err(invalid("--target cpp requires --evidence-directory"));
-            }
-            if self.benchmark.is_none()
-                && self.diagnostic.is_none()
-                && selected(self.case).any(|case| case.bridge == Bridge::Ggml)
-                && self.bridge.is_none()
-            {
-                return Err(invalid("selected C++ cases require --bridge"));
-            }
+        if matches!(self.target, Target::Cpp) && self.evidence_directory.is_none() {
+            return Err(invalid("--target cpp requires --evidence-directory"));
         }
 
         Ok(())
@@ -952,7 +800,6 @@ fn main() -> Result<()> {
     let options = options()?;
     let engine = Engine::new(
         options.target,
-        options.bridge,
         options.evidence_directory,
         options.source_directory,
         options.asset_directory,

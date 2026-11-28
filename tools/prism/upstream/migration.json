@@ -597,7 +597,7 @@
       "SourceSha256": "5f8a346808b1cf6a77defc022d210023bad0d0dbb00f3a5c4f2ac9ec1c70db92",
       "Category": "model-free",
       "Needs": [
-        "ggml PQ2 matrix kernel",
+        "clean-room Rust GGML reference provider (reference_ggml.rs) for Q8_0+PQ2_0 matmul",
         "portable Rust owned input corpus replacing C++ normal_distribution"
       ],
       "AssertionsToPort": "15 original K128/256/384/512/640 M4 N1/4/16 shapes; independent dequantized scalar matmul reference; original relRMS<0.05; retain original frozen corpus as well as new deterministic Rust generation.",
@@ -621,7 +621,7 @@
       "SourceSha256": "3147d23eb3177a57dcd4c40ef87351f572c512a3bac4a5c15405ad611750f17d",
       "Category": "model-free-host-device-logic",
       "Needs": [
-        "pinned CUDA accessor and CPU codec operations",
+        "clean-room Rust GGML reference provider (reference_ggml.rs) for PTQ1_0 base-3 trit decoding",
         "Rust LCG with wrapping32"
       ],
       "AssertionsToPort": "Original seed12345 all20000 arbitrary-byte blocks x128 positions; exact mapping equality across both traversals; no canonical-byte filtering. Runtime rejection remains red.",

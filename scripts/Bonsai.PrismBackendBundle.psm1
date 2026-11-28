@@ -20,13 +20,6 @@ function New-BonsaiPrismBackendBundle {
     $inputs = @(
         @{ Name='upstream_prism.exe'; Path=$Receipt.HarnessExecutable; Sha256=$Receipt.HarnessSha256 }
     )
-    $ggml = @($Receipt.NativeBuilds | Where-Object { $_.Family -ceq 'ggml' })
-    $sharedTools = $ggml.Count -eq 1
-    if ($sharedTools) {
-        $inputs += @(
-            @{ Name='prism-upstream-bridge.exe'; Path=$ggml[0].Executable; Sha256=$ggml[0].ExecutableSha256 }
-        )
-    }
     [void][IO.Directory]::CreateDirectory($directory)
     $files = @(foreach ($inputFile in $inputs) {
         Assert-Arm64PE -Path $inputFile.Path
@@ -43,12 +36,9 @@ function New-BonsaiPrismBackendBundle {
     [void][IO.Directory]::CreateDirectory($sourceDirectory)
     [IO.File]::Copy($source, (Join-Path $sourceDirectory 'test-backend-ops.cpp'), $false)
     $manifest = @{
-        SchemaVersion=$(if ($sharedTools) { 2 } else { 1 }); ProjectRevision=$Receipt.ProjectRevision; SourceCommit=$Receipt.SourceCommit
+        SchemaVersion=1; ProjectRevision=$Receipt.ProjectRevision; SourceCommit=$Receipt.SourceCommit
         SourceArchiveSha256=$Receipt.SourceArchiveSha256; SourceSha256=$sourceHash
         Toolchain=$Receipt.Toolchain; NativePlatform='ARM64'; Files=$files
-    }
-    if ($sharedTools) {
-        $manifest.NativeBuilds = @($ggml)
     }
     [IO.File]::WriteAllText((Join-Path $directory 'manifest.json'), ($manifest | ConvertTo-Json -Depth 10))
     return $manifest
@@ -62,22 +52,19 @@ function Import-BonsaiPrismBackendBundle {
     [OutputType([hashtable])]
     param([Parameter(Mandatory)][string]$Directory,
           [Parameter(Mandatory)][string]$Repository,
-          [string]$Toolchain,
-          [switch]$RequireSharedTools)
+          [string]$Toolchain)
     $directory = Resolve-ExternalPath $Directory
     $manifestPath = Join-Path $directory 'manifest.json'
     if ((Get-Item -LiteralPath $manifestPath).Length -gt 65536) { throw 'Backend manifest exceeds its bound.' }
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -AsHashtable
     $lock = Get-Content -LiteralPath (Join-Path $Repository 'tools/prism/source.lock.json') -Raw | ConvertFrom-Json -AsHashtable
     $expectedNames = @('upstream_prism.exe')
-    if ($manifest.SchemaVersion -eq 2) { $expectedNames += @('prism-upstream-bridge.exe') }
-    if ($manifest.SchemaVersion -notin @(1, 2) -or $manifest.ProjectRevision -cnotmatch '^[a-f0-9]{40}$' -or
+    if ($manifest.SchemaVersion -ne 1 -or $manifest.ProjectRevision -cnotmatch '^[a-f0-9]{40}$' -or
         $manifest.ProjectRevision -cne $env:GITHUB_SHA -or
         $manifest.SourceCommit -cne $lock.Commit -or $manifest.SourceArchiveSha256 -cne $lock.ArchiveSha256 -or
         $manifest.SourceSha256 -cne '8bf7a5cf29d3b3e88aa0c30611f5f1679f46a71ec00306908c44a73ec98ac425' -or
         $manifest.NativePlatform -cne 'ARM64' -or $manifest.Files.Count -ne $expectedNames.Count -or
-        ($Toolchain -and $manifest.Toolchain -cne $Toolchain) -or
-        ($RequireSharedTools -and $manifest.SchemaVersion -ne 2)) { throw 'Backend artifact provenance differs from this revision.' }
+        ($Toolchain -and $manifest.Toolchain -cne $Toolchain)) { throw 'Backend artifact provenance differs from this revision.' }
     $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($file in $manifest.Files) {
         if ($file.Name -cnotin $expectedNames -or
@@ -93,18 +80,6 @@ function Import-BonsaiPrismBackendBundle {
     $result = @{
         HarnessPath=(Join-Path $directory $harness.Name); HarnessSha256=$harness.Sha256
         SourceDirectory=(Join-Path $directory 'source')
-    }
-    if ($manifest.SchemaVersion -eq 2) {
-        if ($manifest.NativeBuilds.Count -ne 1) { throw 'Shared native tool build provenance is incomplete.' }
-        $build = @($manifest.NativeBuilds | Where-Object { $_.Family -ceq 'ggml' })
-        $file = @($manifest.Files | Where-Object { $_.Name -ceq 'prism-upstream-bridge.exe' })[0]
-        if ($build.Count -ne 1 -or $build[0].ProjectRevision -cne $manifest.ProjectRevision -or
-            $build[0].ExecutableSha256 -cne $file.Sha256 -or
-            $build[0].VerifiedPeMachine -cne '0xAA64' -or $build[0].CacheSha256 -cnotmatch '^[a-f0-9]{64}$') {
-            throw 'Shared native tool build identity differs from its verified executable.'
-        }
-        $build[0].Executable = Join-Path $directory 'prism-upstream-bridge.exe'
-        $result.NativeBuilds = @($build[0])
     }
     $result.ManifestSha256 = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
     return $result

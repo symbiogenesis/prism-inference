@@ -2,7 +2,7 @@
 
 The native C++ `tools/prism/upstream/common/` adapter (`prism-upstream-common-bridge`
 and `common/CMakeLists.txt`) is retired; zero checked-in C++ files and zero
-checked-in C files remain in Prism. Clean-room safe Rust providers in
+checked-in C files remain in Prism. Independent safe Rust reference providers in
 `tests/upstream_prism/` now execute both the file-mode operations and the persistent
 JSON-lines session protocol in-process (`model_session.rs` over `duplex_pipe` into
 `tests/upstream_prism/reference_model_runtime*`, plus `reference_backend_ops.rs`
@@ -535,7 +535,7 @@ routes `tests/test-dspark-logsnr-meta.cpp` through
 with an independent bounded GGUF v2/v3 parser and log-SNR guard. The persistent
 DSpark operations (formerly `common/dspark_runtime.hpp`) are now served
 in-process by `tests/upstream_prism/reference_model_runtime/dspark.rs` and
-`session.rs` with zero checked-in C++ code, exposing clean-room staging/capture,
+`session.rs` with zero checked-in C++ code, exposing independent staging/capture,
 tensor observations, samplers and speculation primitives under identical framing bounds.
 
 Persistent sessions accept at most 65,536 requests, with a 16 MiB frame, 64 MiB
@@ -546,7 +546,7 @@ in `model_session.rs`). `context-logits` accepts row indices from -1 through 204
 
 The persistent `llg-*` operations (formerly `common/llguidance.hpp`, now retired)
 are served in-process by `tests/upstream_prism/reference_llguidance.rs` and
-`reference_model_runtime/llg_vocab.rs` (together with clean-room chain samplers in
+`reference_model_runtime/llg_vocab.rs` (together with independent chain samplers in
 `reference_model_runtime/sampler.rs`, retiring `common/backend_sampler.hpp`),
 retaining caller-owned candidate vectors, exact IEEE binary32 NaN/-0.0 bit
 patterns, reset/accept/apply probes, and bounded handle tables (at most 1,048,576

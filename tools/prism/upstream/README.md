@@ -16,11 +16,12 @@ in [LICENSE](LICENSE).
 ## Bridge boundary
 
 All upstream reference providers (including the former `common/` C++ bridge files
-and the `PQ2`/`PTQ1` GGML CMake bridge in `bridge/`) are retired to clean-room
-safe Rust providers in `tests/upstream_prism/` (`0` checked-in C++ files, `0`
+and the `PQ2`/`PTQ1` GGML CMake bridge in `bridge/`) are retired to independent
+safe Rust reference providers in `tests/upstream_prism/` (`0` checked-in C++ files, `0`
 checked-in C files, and `0` CMake files remain in Prism). Generators, expected
 values, assertions and tolerances belong to the safe Rust harness. Protocols are
 defined in [PROTOCOL.md](PROTOCOL.md) and [common/PROTOCOL.md](common/PROTOCOL.md).
+These providers stay separate from production Prism code solely so conformance tests cannot share engine bugs; clean-room reimplementation against license-compatible upstream sources (MIT/Apache-2.0) is not required provided upstream notices are retained.
 
 `reference-patches.lock.json` binds historical patch digests
 by original/corrected/patch hashes. Only verified external translation units were
@@ -285,7 +286,7 @@ removed (leaving 32 checked-in C++ files across the bridge snapshot). Selecting
 
 `--target rust-reference --case test-quant-type-selection` runs all 363 pinned
 model-ftype schema sections and per-tensor storage type assertions through
-`tests/upstream_prism/reference_quantization.rs` using clean-room architecture
+`tests/upstream_prism/reference_quantization.rs` using independent architecture
 predicates, role classification and fallback selection, without calling
 `bonsai_prism_runtime`, any native bridge or expected-answer fixtures (it reads
 only the frozen GGUF model metadata header inputs and asserts against the pinned
@@ -360,7 +361,7 @@ needs no native common bridge.
 ## Retired public C ABI, DSpark metadata, argument parser, optimizer, codec and Jinja native providers
 
 `--target rust-reference` and the ordinary `cpp` reference selector now route
-seven additional source contracts through independent clean-room safe Rust
+seven additional source contracts through independent safe Rust
 providers (disclosing `NativeReferenceReplay: false` without importing
 `bonsai_prism_runtime`, calling native bridges, or reading precomputed expected
 answer fixtures):
@@ -404,7 +405,7 @@ acceptance remain pending.
 
 `--target rust-reference` and the ordinary `cpp` reference selector now route
 fifteen additional source contracts across eight retired common bridge headers
-through independent clean-room safe Rust providers (disclosing
+through independent safe Rust providers (disclosing
 `NativeReferenceReplay: false` without importing `bonsai_prism_runtime`,
 calling native bridges, or reading precomputed expected-answer fixtures):
 
@@ -469,7 +470,7 @@ All remaining C++ files in the common bridge (`tools/prism/upstream/common/`:
 retired and deleted, leaving **0 checked-in C++ files** and **0 checked-in C
 files** across the Prism repository.
 
-Clean-room safe Rust replacements in `tests/upstream_prism/` now supply all
+Independent safe Rust reference replacements in `tests/upstream_prism/` now supply all
 corresponding reference observations:
 
 - `tests/test-backend-ops.cpp` (action-file, backend-ops, backend-session) via
@@ -493,8 +494,8 @@ corresponding reference observations:
   `tests/upstream_prism/reference_model_runtime/*`.
 
 All 70 Windows-applicable upstream reference providers (`common/` and GGML
-`PQ2`/`PTQ1` via `tests/upstream_prism/reference_ggml.rs`) are now clean-room
-safe Rust implementations. The former `bridge/` CMake adapter, `CMakeLists.txt`,
+`PQ2`/`PTQ1` via `tests/upstream_prism/reference_ggml.rs`) are now independent
+safe Rust reference implementations. The former `bridge/` CMake adapter, `CMakeLists.txt`,
 `RustBridge.cmake`, and `Apply-ReferencePatch.cmake` are retired, leaving **0
 CMake files** and **0 checked-in C/C++ files**. `patches/`, lockfiles, `LICENSE`,
 and `NOTICE` remain as inert provenance. Complete Prism suite execution and

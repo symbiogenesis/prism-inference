@@ -10909,9 +10909,7 @@ fn emit_rms_norm_vec4_workgroup_body(
                 let val_vec = if let Some((res_buf, delta_buf)) = res_update {
                     let r = b.load_sb_vec4(res_buf, idx);
                     let d = b.load_sb_vec4(delta_buf, idx);
-                    let updated = b.fadd_vec4_nc(r, d);
-                    b.store_sb_vec4(res_buf, idx, updated);
-                    updated
+                    b.fadd_vec4_nc(r, d)
                 } else {
                     b.load_sb_vec4(in_buf, idx)
                 };
@@ -10922,6 +10920,26 @@ fn emit_rms_norm_vec4_workgroup_body(
                 let next = b.fadd_nc(prev, sq_sum);
                 b.store_var(acc_var, next);
             });
+        }
+
+        // Decouple residual writeback until after all `res_buf`/`delta_buf` loads finish so
+        // QGLC does not serialize multi-chunk loads behind potential store-aliasing hazards.
+        if let Some((res_buf, _)) = res_update {
+            for (chunk, &cache_var) in cached_vars.iter().enumerate() {
+                let chunk_off = u32::try_from(chunk).unwrap_or(0) * RMS_NORM_VEC4_WG_X;
+                let vi = if chunk_off == 0 {
+                    lid
+                } else {
+                    let off_c = b.const_u32(chunk_off);
+                    b.uadd(lid, off_c)
+                };
+                let in_range = b.u_lt(vi, vec_dim);
+                b.emit_if(in_range, |b| {
+                    let idx = b.uadd(row_vec_base, vi);
+                    let updated = b.load_var_vec4(cache_var);
+                    b.store_sb_vec4(res_buf, idx, updated);
+                });
+            }
         }
 
         let partial = b.load_var_f32(acc_var);
@@ -10990,7 +11008,9 @@ pub fn rms_norm_vec4_f32_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
 
 /// Emits multi-wave `vec4` fused in-place residual update + `RMSNorm` SPIR-V 1.6 words (`256` threads = 4 wave64s).
 ///
-/// Caches updated `vec4` values in registers so `norm_out` avoids a second global read of `residual_inout`.
+/// Decouples residual writeback after all `residual_inout`/`delta` `vec4` loads complete to avoid
+/// load-after-store aliasing stalls while preserving `0 ULP` bit-identical arithmetic and caching
+/// updated `vec4` values in registers so `norm_out` avoids a second global read of `residual_inout`.
 /// Requires `dim > 0`, `dim % 4 == 0`, and `dim <= MAX_RMS_NORM_VEC4_DIM`.
 /// Bindings: `0` read-write `residual_inout` (`vec4`), `1` read-only `delta` (`vec4`),
 /// `2` read-only `weight` (`vec4`), `3` writable `norm_out` (`vec4`).
@@ -16623,5 +16643,74 @@ mod tests {
             0
         );
         Ok(())
+    }
+
+    fn verify_add_rms_norm_loads_before_residual_store(words: &[u32]) {
+        use std::collections::{HashMap, HashSet};
+        let mut storage_vars = Vec::new();
+        let mut bindings: HashMap<u32, u32> = HashMap::new();
+        let mut ptr_origin: HashMap<u32, u32> = HashMap::new();
+        let mut res_loads = 0_usize;
+        let mut delta_loads = 0_usize;
+        let mut res_stores = 0_usize;
+        let mut saw_res_store = false;
+
+        let mut offset = 5_usize;
+        while offset < words.len() {
+            let header = words[offset];
+            let wc = usize::try_from(header >> 16).unwrap_or(0);
+            let op = u16::try_from(header & 0xFFFF).unwrap_or(0);
+            let ops = &words[offset + 1..offset + wc];
+            match op {
+                OP_DECORATE if ops.len() >= 3 && ops[1] == DECORATION_BINDING => {
+                    bindings.insert(ops[0], ops[2]);
+                }
+                OP_VARIABLE if ops.len() >= 3 && ops[2] == STORAGE_STORAGE_BUFFER => {
+                    storage_vars.push(ops[1]);
+                }
+                OP_ACCESS_CHAIN if ops.len() >= 3 => {
+                    if let Some(&binding) = bindings.get(&ops[2]) {
+                        ptr_origin.insert(ops[1], binding);
+                    }
+                }
+                OP_LOAD if ops.len() >= 3 => {
+                    if let Some(&binding) = ptr_origin.get(&ops[2])
+                        && (binding == 0 || binding == 1)
+                    {
+                        assert!(
+                            !saw_res_store,
+                            "binding {binding} loaded after first residual store"
+                        );
+                        if binding == 0 {
+                            res_loads += 1;
+                        } else {
+                            delta_loads += 1;
+                        }
+                    }
+                }
+                OP_STORE if ops.len() >= 2 => {
+                    if let Some(&binding) = ptr_origin.get(&ops[0])
+                        && binding == 0
+                    {
+                        saw_res_store = true;
+                        res_stores += 1;
+                    }
+                }
+                _ => {}
+            }
+            offset += wc;
+        }
+        assert_eq!(storage_vars.len(), 4);
+        let unique: HashSet<u32> = storage_vars.into_iter().collect();
+        assert_eq!(unique.len(), 4);
+        assert_eq!(res_loads, MAX_RMS_NORM_VEC4_CHUNKS);
+        assert_eq!(delta_loads, MAX_RMS_NORM_VEC4_CHUNKS);
+        assert_eq!(res_stores, MAX_RMS_NORM_VEC4_CHUNKS);
+    }
+
+    #[test]
+    fn add_rms_norm_vec4_loads_precede_residual_stores() {
+        verify_add_rms_norm_loads_before_residual_store(&add_rms_norm_vec4_f32());
+        verify_add_rms_norm_loads_before_residual_store(&add_rms_norm_vec4_f32_with_subgroup(true));
     }
 }

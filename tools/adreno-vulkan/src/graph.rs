@@ -1540,6 +1540,18 @@ struct ProjectionGroupSync {
     used_transformed: bool,
 }
 
+impl ProjectionGroupSync {
+    const fn consume_prequantized_first_barrier(&mut self, basis: PreQuantizedBasis) -> bool {
+        match basis {
+            PreQuantizedBasis::Q8k => self.used_q8k = true,
+            PreQuantizedBasis::Q8_0 => self.used_q8_0 = true,
+        }
+        let first_barrier = !self.src_barrier_emitted;
+        self.src_barrier_emitted = true;
+        first_barrier
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PreQuantizedBasis {
     Q8k,
@@ -6438,13 +6450,15 @@ impl VulkanBatchedGraphExecutor {
                 }
                 None => false,
             };
-            if matched {
-                if prequantized == Some(PreQuantizedBasis::Q8k) {
-                    sync.used_q8k = true;
-                } else {
-                    sync.used_q8_0 = true;
-                }
-                return self.dispatch_projection_weights(src_buf, cols, group, tokens);
+            if let Some(basis_kind) = prequantized.filter(|_| matched) {
+                let first_barrier = sync.consume_prequantized_first_barrier(basis_kind);
+                return self.dispatch_projection_weights_with_first_barrier(
+                    src_buf,
+                    cols,
+                    group,
+                    tokens,
+                    first_barrier,
+                );
             }
         }
 
@@ -10804,5 +10818,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn prequantized_subgroup_skips_first_barrier_after_prior_subgroup_barrier() {
+        let mut sync_fresh = ProjectionGroupSync::default();
+        assert!(sync_fresh.consume_prequantized_first_barrier(PreQuantizedBasis::Q8k));
+        assert!(sync_fresh.src_barrier_emitted);
+        assert!(sync_fresh.used_q8k);
+        assert!(!sync_fresh.used_q8_0);
+
+        let mut sync_after_unrotated = ProjectionGroupSync {
+            src_barrier_emitted: true,
+            ..ProjectionGroupSync::default()
+        };
+        assert!(!sync_after_unrotated.consume_prequantized_first_barrier(PreQuantizedBasis::Q8_0));
+        assert!(sync_after_unrotated.src_barrier_emitted);
+        assert!(!sync_after_unrotated.used_q8k);
+        assert!(sync_after_unrotated.used_q8_0);
     }
 }

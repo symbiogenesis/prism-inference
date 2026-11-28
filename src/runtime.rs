@@ -181,6 +181,16 @@ struct BoundaryCapture<'a, S> {
     boundary: Option<usize>,
     hits: u64,
     slot: &'a mut Option<Snapshot<S>>,
+    periodic: &'a mut Vec<Snapshot<S>>,
+}
+
+impl<S> BoundaryCapture<'_, S> {
+    fn pending_bytes(&self) -> usize {
+        self.slot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.bytes)
+            .saturating_add(self.periodic.iter().map(|snapshot| snapshot.bytes).sum())
+    }
 }
 
 /// Reconciled maximal reusable prefix boundary across token history, paged KV
@@ -347,6 +357,7 @@ pub struct Runtime<D: Decoder> {
     prompt_end_checkpoint: Option<Snapshot<D::Checkpoint>>,
     retain_prompt_end: bool,
     prefix_boundary_hint: Option<usize>,
+    checkpoint_every_tokens: Option<usize>,
     recycled_checkpoints: Vec<D::Checkpoint>,
     batch_logits: Vec<Vec<f32>>,
     suffix_tree: SuffixTree,
@@ -518,6 +529,7 @@ impl<D: Decoder> Runtime<D> {
             prompt_end_checkpoint: None,
             retain_prompt_end: false,
             prefix_boundary_hint: None,
+            checkpoint_every_tokens: None,
             recycled_checkpoints,
             batch_logits,
             suffix_tree: SuffixTree::new(),
@@ -627,6 +639,29 @@ impl<D: Decoder> Runtime<D> {
     #[must_use]
     pub const fn prefix_boundary_hint(&self) -> Option<usize> {
         self.prefix_boundary_hint
+    }
+
+    /// Set or clear an opt-in periodic mid-prompt checkpoint stride in tokens.
+    ///
+    /// When [`Limits::checkpoints`] is at least `2`, prefills extending beyond
+    /// the prior anchor by `stride` tokens capture intermediate reusable
+    /// checkpoints inside long prompts so later prompts that diverge mid-message
+    /// restore the nearest checkpoint instead of re-evaluating from token zero.
+    ///
+    /// # Errors
+    /// Rejects `Some(0)` as a non-positive stride.
+    pub fn set_checkpoint_every_tokens(&mut self, stride: Option<usize>) -> Result<()> {
+        if stride == Some(0) {
+            return Err(invalid("periodic checkpoint stride must be positive"));
+        }
+        self.checkpoint_every_tokens = stride;
+        Ok(())
+    }
+
+    /// Configured periodic mid-prompt checkpoint stride in tokens, if any.
+    #[must_use]
+    pub const fn checkpoint_every_tokens(&self) -> Option<usize> {
+        self.checkpoint_every_tokens
     }
 
     /// Compute the maximal reusable prefix boundary across live state and saved checkpoints.
@@ -853,6 +888,7 @@ impl<D: Decoder> Runtime<D> {
             ));
         }
         let rollback = self.capture_transient(0, check)?;
+        let mut periodic_snapshots = Vec::new();
         let result = (|| -> Result<(usize, Option<Snapshot<D::Checkpoint>>)> {
             let (reused, _) =
                 self.prepare_with_spans_for_boundary(prefix, &[], false, None, check)?;
@@ -865,6 +901,7 @@ impl<D: Decoder> Runtime<D> {
                 boundary: None,
                 hits: 0,
                 slot: &mut no_boundary,
+                periodic: &mut periodic_snapshots,
             };
             self.prefill_remaining_with_boundary(
                 prefix,
@@ -884,7 +921,10 @@ impl<D: Decoder> Runtime<D> {
             let snapshot = if already_cached {
                 None
             } else {
-                let captured = self.capture_reusable(rollback.bytes, check).ok();
+                let snapshot_reserved = rollback
+                    .bytes
+                    .saturating_add(periodic_snapshots.iter().map(|s| s.bytes).sum());
+                let captured = self.capture_reusable(snapshot_reserved, check).ok();
                 check()?;
                 captured
             };
@@ -892,12 +932,18 @@ impl<D: Decoder> Runtime<D> {
         })();
         match result {
             Ok((reused, snapshot)) => {
+                for periodic in periodic_snapshots {
+                    self.commit_reusable_snapshot(Some(periodic));
+                }
                 self.commit_reusable_snapshot_with_hits(snapshot, 1);
                 self.recycle_snapshot(rollback);
                 Ok(reused)
             }
             Err(error) => {
                 self.faulted = true;
+                for periodic in periodic_snapshots {
+                    self.recycle_snapshot(periodic);
+                }
                 self.restore_rollback_snapshot(rollback)?;
                 Err(error)
             }
@@ -1419,6 +1465,7 @@ impl<D: Decoder> Runtime<D> {
         )?;
         let mut prompt_end = None;
         let mut boundary_snapshot = None;
+        let mut periodic_snapshots = Vec::new();
         let mut boundary_hits = 1_u64;
         let result = (|| {
             check()?;
@@ -1431,6 +1478,7 @@ impl<D: Decoder> Runtime<D> {
                 boundary: None,
                 hits: 1,
                 slot: &mut boundary_snapshot,
+                periodic: &mut periodic_snapshots,
             };
             let completion = self.generate_inner(
                 prompt,
@@ -1452,7 +1500,8 @@ impl<D: Decoder> Runtime<D> {
                 let snapshot_reserved = rollback
                     .bytes
                     .saturating_add(prompt_end.as_ref().map_or(0, |s| s.bytes))
-                    .saturating_add(boundary_snapshot.as_ref().map_or(0, |s| s.bytes));
+                    .saturating_add(boundary_snapshot.as_ref().map_or(0, |s| s.bytes))
+                    .saturating_add(periodic_snapshots.iter().map(|s| s.bytes).sum());
                 let snapshot = measure(
                     &mut effects.timings,
                     GenerationPhase::CompletionSnapshot,
@@ -1471,6 +1520,9 @@ impl<D: Decoder> Runtime<D> {
                 // does not invalidate an otherwise completed generation.
                 self.commit_prompt_end(prompt_end);
                 self.commit_reusable_snapshot_with_hits(boundary_snapshot, boundary_hits);
+                for periodic in periodic_snapshots {
+                    self.commit_reusable_snapshot(Some(periodic));
+                }
                 self.commit_reusable_snapshot(snapshot);
                 self.recycle_snapshot(rollback);
                 Ok(completion)
@@ -1479,6 +1531,9 @@ impl<D: Decoder> Runtime<D> {
                 self.faulted = true;
                 self.recycle_optional_snapshot(prompt_end);
                 self.recycle_optional_snapshot(boundary_snapshot);
+                for periodic in periodic_snapshots {
+                    self.recycle_snapshot(periodic);
+                }
                 measure(
                     &mut effects.timings,
                     GenerationPhase::RollbackRestore,
@@ -2367,6 +2422,53 @@ impl<D: Decoder> Runtime<D> {
         Ok(())
     }
 
+    fn collect_mid_prompt_boundaries(
+        &self,
+        prompt: &[u32],
+        incoming_spans: &[MediaSpan],
+        reused: usize,
+        explicit_boundary: Option<usize>,
+    ) -> Vec<usize> {
+        let mut stops = Vec::new();
+        if let Some(boundary) = explicit_boundary
+            && boundary > reused
+            && boundary < prompt.len()
+            && !splits_media_span(incoming_spans, boundary)
+        {
+            stops.push(boundary);
+        }
+        if self.limits.checkpoints >= 2
+            && let Some(stride) = self.checkpoint_every_tokens
+        {
+            let mut periodic = Vec::new();
+            let mut pos = reused.checked_add(stride);
+            while let Some(candidate) = pos
+                && candidate < prompt.len()
+            {
+                if !splits_media_span(incoming_spans, candidate)
+                    && !self.has_checkpoint_near_prefix_boundary(
+                        prompt,
+                        incoming_spans,
+                        candidate,
+                        stride,
+                    )
+                    && explicit_boundary.is_none_or(|b| b.abs_diff(candidate) >= stride)
+                {
+                    periodic.push(candidate);
+                }
+                pos = candidate.checked_add(stride);
+            }
+            if periodic.len() > self.limits.checkpoints {
+                let drop_count = periodic.len() - self.limits.checkpoints;
+                periodic.drain(..drop_count);
+            }
+            stops.extend(periodic);
+        }
+        stops.sort_unstable();
+        stops.dedup();
+        stops
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Keep mid-prefill boundary snapshot capture transactional before suffix ingestion."
@@ -2382,40 +2484,44 @@ impl<D: Decoder> Runtime<D> {
         boundary_capture: &mut BoundaryCapture<'_, D::Checkpoint>,
         check: &impl Fn() -> Result<()>,
     ) -> Result<()> {
-        if let Some(boundary) = boundary_capture.boundary
-            && boundary > reused
-            && boundary < prompt.len()
-        {
-            self.prefill_slice(
-                prompt, reused, boundary, false, chunks, prefill, timings, check,
-            )?;
-            let captured = self
-                .capture_transient(boundary_capture.reserved, check)
-                .ok();
-            check()?;
-            *boundary_capture.slot = captured;
-            self.prefill_slice(
-                prompt,
-                boundary,
-                prompt.len(),
-                evaluate_final,
-                chunks,
-                prefill,
-                timings,
-                check,
-            )
+        let incoming_spans: Vec<MediaSpan> = if chunks.is_empty() {
+            Vec::new()
         } else {
-            self.prefill_slice(
-                prompt,
-                reused,
-                prompt.len(),
-                evaluate_final,
-                chunks,
-                prefill,
-                timings,
-                check,
-            )
+            chunks.iter().map(|chunk| chunk.span).collect()
+        };
+        let stops = self.collect_mid_prompt_boundaries(
+            prompt,
+            &incoming_spans,
+            reused,
+            boundary_capture.boundary,
+        );
+        let mut cursor = reused;
+        for stop in stops {
+            self.prefill_slice(prompt, cursor, stop, false, chunks, prefill, timings, check)?;
+            let reserved = boundary_capture
+                .reserved
+                .saturating_add(boundary_capture.pending_bytes());
+            let captured = self.capture_transient(reserved, check).ok();
+            check()?;
+            if let Some(snap) = captured {
+                if Some(stop) == boundary_capture.boundary {
+                    *boundary_capture.slot = Some(snap);
+                } else {
+                    boundary_capture.periodic.push(snap);
+                }
+            }
+            cursor = stop;
         }
+        self.prefill_slice(
+            prompt,
+            cursor,
+            prompt.len(),
+            evaluate_final,
+            chunks,
+            prefill,
+            timings,
+            check,
+        )
     }
 
     #[expect(
@@ -2479,7 +2585,7 @@ impl<D: Decoder> Runtime<D> {
         )?;
         let prompt_end_reserved = prompt_end
             .reserved
-            .saturating_add(boundary_capture.slot.as_ref().map_or(0, |s| s.bytes));
+            .saturating_add(boundary_capture.pending_bytes());
         let mut adjusted_prompt_end = PromptEndCapture {
             reserved: prompt_end_reserved,
             slot: prompt_end.slot,
@@ -2828,6 +2934,7 @@ impl<D: Decoder> Runtime<D> {
         let rollback = self.capture_transient(0, check)?;
         let mut prompt_end = None;
         let mut boundary_snapshot = None;
+        let mut periodic_snapshots = Vec::new();
         let mut boundary_hits = 1_u64;
         let result = (|| {
             check()?;
@@ -2840,6 +2947,7 @@ impl<D: Decoder> Runtime<D> {
                 boundary: None,
                 hits: 1,
                 slot: &mut boundary_snapshot,
+                periodic: &mut periodic_snapshots,
             };
             let (completion, stats) = self.generate_speculative_inner(
                 prompt,
@@ -2859,7 +2967,8 @@ impl<D: Decoder> Runtime<D> {
                 let snapshot_reserved = rollback
                     .bytes
                     .saturating_add(prompt_end.as_ref().map_or(0, |s| s.bytes))
-                    .saturating_add(boundary_snapshot.as_ref().map_or(0, |s| s.bytes));
+                    .saturating_add(boundary_snapshot.as_ref().map_or(0, |s| s.bytes))
+                    .saturating_add(periodic_snapshots.iter().map(|s| s.bytes).sum());
                 let snapshot = self.capture_reusable(snapshot_reserved, check).ok();
                 check()?;
                 snapshot
@@ -2870,6 +2979,9 @@ impl<D: Decoder> Runtime<D> {
             Ok((completion, stats, snapshot)) => {
                 self.commit_prompt_end(prompt_end);
                 self.commit_reusable_snapshot_with_hits(boundary_snapshot, boundary_hits);
+                for periodic in periodic_snapshots {
+                    self.commit_reusable_snapshot(Some(periodic));
+                }
                 self.commit_reusable_snapshot(snapshot);
                 self.recycle_snapshot(rollback);
                 Ok((completion, stats))
@@ -2878,6 +2990,9 @@ impl<D: Decoder> Runtime<D> {
                 self.faulted = true;
                 self.recycle_optional_snapshot(prompt_end);
                 self.recycle_optional_snapshot(boundary_snapshot);
+                for periodic in periodic_snapshots {
+                    self.recycle_snapshot(periodic);
+                }
                 self.restore_rollback_snapshot(rollback)?;
                 Err(error)
             }
@@ -2912,22 +3027,26 @@ impl<D: Decoder> Runtime<D> {
             .admit_work(remaining.saturating_sub(1), evaluations)?;
         check()?;
         boundary_capture.boundary = boundary;
-        let eval_start = if let Some(b) = boundary
-            && b > reused
-            && b < prompt.len()
-        {
-            for block in prompt[reused..b].chunks(prefill.block_tokens) {
+        let stops = self.collect_mid_prompt_boundaries(prompt, &[], reused, boundary);
+        let mut eval_start = reused;
+        for stop in stops {
+            for block in prompt[eval_start..stop].chunks(prefill.block_tokens) {
                 self.ingest_block(block, check)?;
             }
-            let captured = self
-                .capture_transient(boundary_capture.reserved, check)
-                .ok();
+            let reserved = boundary_capture
+                .reserved
+                .saturating_add(boundary_capture.pending_bytes());
+            let captured = self.capture_transient(reserved, check).ok();
             check()?;
-            *boundary_capture.slot = captured;
-            b
-        } else {
-            reused
-        };
+            if let Some(snap) = captured {
+                if Some(stop) == boundary_capture.boundary {
+                    *boundary_capture.slot = Some(snap);
+                } else {
+                    boundary_capture.periodic.push(snap);
+                }
+            }
+            eval_start = stop;
+        }
         if let Some((&last, prefix)) = prompt[eval_start..].split_last() {
             for block in prefix.chunks(prefill.block_tokens) {
                 self.ingest_block(block, check)?;
@@ -2936,7 +3055,7 @@ impl<D: Decoder> Runtime<D> {
         }
         let prompt_end_reserved = prompt_end
             .reserved
-            .saturating_add(boundary_capture.slot.as_ref().map_or(0, |s| s.bytes));
+            .saturating_add(boundary_capture.pending_bytes());
         let mut adjusted_prompt_end = PromptEndCapture {
             reserved: prompt_end_reserved,
             slot: prompt_end.slot,
@@ -4813,6 +4932,39 @@ mod multimodal_tests {
     }
 
     #[test]
+    fn checkpoint_every_tokens_skips_media_span_stops() -> Result<()> {
+        let limits = Limits {
+            context_tokens: 64,
+            checkpoints: 4,
+            checkpoint_bytes: 64 * 1_024,
+        };
+        let mut mm_rt = Runtime::new(MultimodalMockDecoder::new(), limits)?;
+        mm_rt.set_checkpoint_every_tokens(Some(4))?;
+        let (span, emb) = make_chunk(2, 2, 2, 0xCC);
+        let mm_prompt = vec![1, 2, 9, 9, 9, 9, 3, 4, 5, 6];
+        let mut sampler = Greedy;
+        mm_rt.generate_multimodal_sampled_until(
+            &mm_prompt,
+            &[MultimodalChunk {
+                span,
+                embeddings: &emb,
+            }],
+            &Generation {
+                max_tokens: 1,
+                stop_tokens: Vec::new(),
+            },
+            Prefill { block_tokens: 16 },
+            &Cancellation::default(),
+            None,
+            &mut sampler,
+            |_| Ok(()),
+        )?;
+        assert!(!mm_rt.checkpoints.iter().any(|snap| snap.tokens.len() == 4));
+        assert!(mm_rt.checkpoints.iter().any(|snap| snap.tokens.len() == 8));
+        Ok(())
+    }
+
+    #[test]
     fn multimodal_prefill_and_prefix_reuse_track_media_spans() -> Result<()> {
         let limits = Limits {
             context_tokens: 64,
@@ -5632,6 +5784,61 @@ mod prefix_boundary_tests {
         assert_eq!(rt_near.prefix_boundary_hint(), Some(40));
         rt_near.reset()?;
         assert_eq!(rt_near.prefix_boundary_hint(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_every_tokens_captures_periodic_stops_respects_media_and_rolls_back() -> Result<()>
+    {
+        let cancel = Cancellation::default();
+        let prefill = Prefill { block_tokens: 16 };
+        let mut rt = make_runtime(4, 64 * 1_024)?;
+        assert_eq!(rt.checkpoint_every_tokens(), None);
+        assert!(rt.set_checkpoint_every_tokens(Some(0)).is_err());
+
+        // 1) Default None emits zero periodic checkpoints on first 15-token prompt.
+        let p1 = system_prompt(15);
+        rt.generate_with_prefill(&p1, &opts(1), prefill, &cancel, |_| Ok(()))?;
+        assert_eq!(rt.checkpoint_count(), 1);
+        rt.reset()?;
+
+        // 2) Stride 4 captures checkpoints at 4, 8, 12 (plus completion at 16, evicting oldest or
+        // retaining 4 total checkpoints within limits.checkpoints == 4), so a prompt diverging at
+        // token 10 reuses 8 tokens.
+        rt.set_checkpoint_every_tokens(Some(4))?;
+        assert_eq!(rt.checkpoint_every_tokens(), Some(4));
+        rt.generate_with_prefill(&p1, &opts(1), prefill, &cancel, |_| Ok(()))?;
+        assert_eq!(rt.checkpoint_count(), 4);
+        assert!(rt.checkpoints.iter().any(|snap| snap.tokens.len() == 8));
+        assert!(rt.checkpoints.iter().any(|snap| snap.tokens.len() == 12));
+
+        let mut diverged = system_prompt(10);
+        diverged.extend_from_slice(&[11, 12, 13, 14, 15]);
+        let before = total_prompt_work(rt.decoder());
+        let reused_run =
+            rt.generate_with_prefill(&diverged, &opts(1), prefill, &cancel, |_| Ok(()))?;
+        assert_eq!(reused_run.reused_tokens, 8);
+        assert_eq!(total_prompt_work(rt.decoder()) - before, 7);
+
+        // 3) Mid-generation callback failure rolls back and commits zero periodic checkpoints.
+        let mut rt_fail = make_runtime(4, 64 * 1_024)?;
+        rt_fail.set_checkpoint_every_tokens(Some(4))?;
+        let err = rt_fail.generate_with_prefill(&p1, &opts(1), prefill, &cancel, |_| {
+            Err(invalid("consumer aborted"))
+        });
+        assert!(err.is_err());
+        assert!(!rt_fail.is_faulted());
+        assert_eq!(rt_fail.checkpoint_count(), 0);
+        assert_eq!(rt_fail.tokens(), [0_u32; 0]);
+
+        // 4) Tight checkpoint_bytes skips excess periodic checkpoints cleanly without failing.
+        let mut probe = make_runtime(4, 64 * 1_024)?;
+        probe.generate_with_prefill(&p1, &opts(1), prefill, &cancel, |_| Ok(()))?;
+        let one_snap_bytes = probe.retained_reusable_bytes()?;
+        let mut rt_tight = make_runtime(4, one_snap_bytes * 2 + 128)?;
+        rt_tight.set_checkpoint_every_tokens(Some(4))?;
+        rt_tight.generate_with_prefill(&p1, &opts(1), prefill, &cancel, |_| Ok(()))?;
+        assert!(rt_tight.retained_reusable_bytes()? <= one_snap_bytes * 2 + 128);
         Ok(())
     }
 }

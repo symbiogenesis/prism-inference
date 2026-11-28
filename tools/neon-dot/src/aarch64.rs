@@ -3401,20 +3401,16 @@ fn finish_reg_scaled_4x4_i8mm<const FUSED: bool>(
 
 #[inline]
 #[target_feature(enable = "neon,i8mm")]
-fn finish_reg_scaled_4x4_out_i8mm<const FUSED: bool>(
+fn finish_reg_scaled_4x4_accum_i8mm<const FUSED: bool>(
     acc: [int32x4_t; 4],
     sums_vec: int32x4_t,
     row_scales: core::arch::aarch64::float32x4_t,
     act_scales: core::arch::aarch64::float32x4_t,
-    out_rows: &mut [[f32; 8]; 4],
-    hi_quad: usize,
+    f_acc: &mut [core::arch::aarch64::float32x4_t; 4],
 ) {
     let (dots, d) = scaled_4x4_dots_and_scales_i8mm(acc, sums_vec, row_scales, act_scales);
-    for (r, out_row) in out_rows.iter_mut().enumerate() {
-        let quads = out_row.as_chunks_mut::<4>().0;
-        let cur = load_f32x4_neon(&quads[hi_quad]);
-        let next = f32x4_scale_step::<FUSED>(cur, d[r], dots[r]);
-        store_f32x4_neon(next, &mut quads[hi_quad]);
+    for r in 0..4 {
+        f_acc[r] = f32x4_scale_step::<FUSED>(f_acc[r], d[r], dots[r]);
     }
 }
 
@@ -3658,7 +3654,7 @@ fn dot_scaled_8x8_chunks_i8mm<const FUSED: bool>(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "K-tiled 8x8 I8MM kernel unpacks all 8 rows once per K_TILE and streams activation panels once per chunk."
+    reason = "K-tiled register-resident 4x8 I8MM panel kernel unpacks 4 rows per half once per K_TILE and streams activation panels once per chunk."
 )]
 #[target_feature(enable = "neon,i8mm")]
 fn dot_scaled_8x8_chunks_panels_i8mm<const FUSED: bool>(
@@ -3670,7 +3666,7 @@ fn dot_scaled_8x8_chunks_panels_i8mm<const FUSED: bool>(
         vand_u16, vcvt_f32_f16, vdup_n_u16, vdupq_n_f32, vdupq_n_s8, vmax_u16, vmaxv_u16,
         vreinterpret_f16_u16,
     };
-    const K_TILE: usize = 4;
+    const K_TILE: usize = 8;
     outputs.fill([[0.0_f32; 8]; 8]);
     let block_count = panels[0][0].len();
     let mask = vdupq_n_u8(3);
@@ -3681,18 +3677,19 @@ fn dot_scaled_8x8_chunks_panels_i8mm<const FUSED: bool>(
     for k_start in (0..block_count).step_by(K_TILE) {
         let k_end = (k_start + K_TILE).min(block_count);
         let tile_len = k_end - k_start;
-        let mut tile_scales = [[vdupq_n_f32(0.0); 2]; K_TILE];
-        let mut tile_weights = [[([vdupq_n_s8(0); 4], [vdupq_n_s8(0); 4]); 8]; K_TILE];
 
-        for k_off in 0..tile_len {
-            let block_idx = k_start + k_off;
-            if block_idx + 2 < block_count {
-                for row in &row_chunks {
-                    prefetch_l1(row[block_idx + 2].as_ptr());
+        for row_half in 0..2 {
+            let rbase = row_half * 4;
+            let mut tile_scales = [vdupq_n_f32(0.0); K_TILE];
+            let mut tile_weights = [[([vdupq_n_s8(0); 2], [vdupq_n_s8(0); 2]); 8]; K_TILE];
+
+            for k_off in 0..tile_len {
+                let block_idx = k_start + k_off;
+                if block_idx + 2 < k_end {
+                    for row in &row_chunks[rbase..rbase + 4] {
+                        prefetch_l1(row[block_idx + 2].as_ptr());
+                    }
                 }
-            }
-            for row_half in 0..2 {
-                let rbase = row_half * 4;
                 let blocks: [&[u8; 34]; 4] = [
                     &row_chunks[rbase][block_idx],
                     &row_chunks[rbase + 1][block_idx],
@@ -3701,7 +3698,7 @@ fn dot_scaled_8x8_chunks_panels_i8mm<const FUSED: bool>(
                 ];
                 let scale_u16 = load_f16_scales_x4_pq2(blocks);
                 umax_scales = vmax_u16(umax_scales, vand_u16(scale_u16, mask_7fff));
-                tile_scales[k_off][row_half] = vcvt_f32_f16(vreinterpret_f16_u16(scale_u16));
+                tile_scales[k_off] = vcvt_f32_f16(vreinterpret_f16_u16(scale_u16));
                 for half in 0..2 {
                     let raw_rows = [
                         load_u8x16(&blocks[0][2..].as_chunks::<16>().0[half]),
@@ -3710,98 +3707,109 @@ fn dot_scaled_8x8_chunks_panels_i8mm<const FUSED: bool>(
                         load_u8x16(&blocks[3][2..].as_chunks::<16>().0[half]),
                     ];
                     for plane in 0..4 {
-                        let (w_first_lo, w_first_hi, w_second_lo, w_second_hi) =
+                        let (w01_lo, w01_hi, w23_lo, w23_hi) =
                             unpack_pq2_paired_plane(raw_rows, plane, mask);
                         let slot = &mut tile_weights[k_off][half * 4 + plane];
-                        slot.0[row_half * 2] = w_first_lo;
-                        slot.0[row_half * 2 + 1] = w_second_lo;
-                        slot.1[row_half * 2] = w_first_hi;
-                        slot.1[row_half * 2 + 1] = w_second_hi;
+                        slot.0 = [w01_lo, w23_lo];
+                        slot.1 = [w01_hi, w23_hi];
                     }
                 }
             }
-        }
 
-        for (chunk_panels, out_chunk) in panels.iter().zip(outputs.iter_mut()) {
-            let out_halves = out_chunk.as_chunks_mut::<4>().0;
-            for k_off in 0..tile_len {
-                let block_idx = k_start + k_off;
-                if block_idx + 2 < block_count {
-                    for pair_slice in chunk_panels {
-                        prefetch_l1(pair_slice[block_idx + 2].planes.as_ptr().cast::<u8>());
-                    }
-                }
-                let pairs = [
-                    &chunk_panels[0][block_idx],
-                    &chunk_panels[1][block_idx],
-                    &chunk_panels[2][block_idx],
-                    &chunk_panels[3][block_idx],
-                ];
-                let mut acc = [[vdupq_n_s32(0); 4]; 4];
-                for (chunk, (w_lo, w_hi)) in tile_weights[k_off].iter().enumerate() {
-                    let [w01_lo, w23_lo, w45_lo, w67_lo] = *w_lo;
-                    for (tp, pair) in pairs.iter().enumerate() {
-                        let a_lo = load_s8x16(&pair.planes[chunk].0);
-                        acc[0][tp] = smmla_s32(acc[0][tp], w01_lo, a_lo);
-                        acc[1][tp] = smmla_s32(acc[1][tp], w23_lo, a_lo);
-                        acc[2][tp] = smmla_s32(acc[2][tp], w45_lo, a_lo);
-                        acc[3][tp] = smmla_s32(acc[3][tp], w67_lo, a_lo);
-                    }
-                    let [w01_hi, w23_hi, w45_hi, w67_hi] = *w_hi;
-                    for (tp, pair) in pairs.iter().enumerate() {
-                        let a_hi = load_s8x16(&pair.planes[chunk].1);
-                        acc[0][tp] = smmla_s32(acc[0][tp], w01_hi, a_hi);
-                        acc[1][tp] = smmla_s32(acc[1][tp], w23_hi, a_hi);
-                        acc[2][tp] = smmla_s32(acc[2][tp], w45_hi, a_hi);
-                        acc[3][tp] = smmla_s32(acc[3][tp], w67_hi, a_hi);
-                    }
-                }
+            for (chunk_panels, out_chunk) in panels.iter().zip(outputs.iter_mut()) {
+                let out_half = &mut out_chunk.as_chunks_mut::<4>().0[row_half];
+                let mut f_acc_lo: [core::arch::aarch64::float32x4_t; 4] = if k_start == 0 {
+                    [vdupq_n_f32(0.0); 4]
+                } else {
+                    std::array::from_fn(|r| {
+                        let quads = out_half[r].as_chunks::<4>().0;
+                        load_f32x4_neon(&quads[0])
+                    })
+                };
+                let mut f_acc_hi: [core::arch::aarch64::float32x4_t; 4] = if k_start == 0 {
+                    [vdupq_n_f32(0.0); 4]
+                } else {
+                    std::array::from_fn(|r| {
+                        let quads = out_half[r].as_chunks::<4>().0;
+                        load_f32x4_neon(&quads[1])
+                    })
+                };
 
-                let sums_lo = load_s32x4(&[
-                    pairs[0].sums[0],
-                    pairs[0].sums[1],
-                    pairs[1].sums[0],
-                    pairs[1].sums[1],
-                ]);
-                let sums_hi = load_s32x4(&[
-                    pairs[2].sums[0],
-                    pairs[2].sums[1],
-                    pairs[3].sums[0],
-                    pairs[3].sums[1],
-                ]);
-                let act_scales_lo = load_f32x4_neon(&[
-                    pairs[0].scales[0],
-                    pairs[0].scales[1],
-                    pairs[1].scales[0],
-                    pairs[1].scales[1],
-                ]);
-                let act_scales_hi = load_f32x4_neon(&[
-                    pairs[2].scales[0],
-                    pairs[2].scales[1],
-                    pairs[3].scales[0],
-                    pairs[3].scales[1],
-                ]);
+                for k_off in 0..tile_len {
+                    let block_idx = k_start + k_off;
+                    if block_idx + 2 < k_end {
+                        for pair_slice in chunk_panels {
+                            prefetch_l1(pair_slice[block_idx + 2].planes.as_ptr().cast::<u8>());
+                        }
+                    }
+                    let pairs = [
+                        &chunk_panels[0][block_idx],
+                        &chunk_panels[1][block_idx],
+                        &chunk_panels[2][block_idx],
+                        &chunk_panels[3][block_idx],
+                    ];
+                    let mut acc = [[vdupq_n_s32(0); 4]; 2];
+                    for (chunk, (w_lo, w_hi)) in tile_weights[k_off].iter().enumerate() {
+                        let [w01_lo, w23_lo] = *w_lo;
+                        for (tp, pair) in pairs.iter().enumerate() {
+                            let a_lo = load_s8x16(&pair.planes[chunk].0);
+                            acc[0][tp] = smmla_s32(acc[0][tp], w01_lo, a_lo);
+                            acc[1][tp] = smmla_s32(acc[1][tp], w23_lo, a_lo);
+                        }
+                        let [w01_hi, w23_hi] = *w_hi;
+                        for (tp, pair) in pairs.iter().enumerate() {
+                            let a_hi = load_s8x16(&pair.planes[chunk].1);
+                            acc[0][tp] = smmla_s32(acc[0][tp], w01_hi, a_hi);
+                            acc[1][tp] = smmla_s32(acc[1][tp], w23_hi, a_hi);
+                        }
+                    }
 
-                for (row_half, out_half) in out_halves.iter_mut().enumerate() {
-                    let row_scales = tile_scales[k_off][row_half];
-                    let rp0 = row_half * 2;
-                    let rp1 = rp0 + 1;
-                    finish_reg_scaled_4x4_out_i8mm::<FUSED>(
-                        [acc[rp0][0], acc[rp0][1], acc[rp1][0], acc[rp1][1]],
+                    let sums_lo = load_s32x4(&[
+                        pairs[0].sums[0],
+                        pairs[0].sums[1],
+                        pairs[1].sums[0],
+                        pairs[1].sums[1],
+                    ]);
+                    let sums_hi = load_s32x4(&[
+                        pairs[2].sums[0],
+                        pairs[2].sums[1],
+                        pairs[3].sums[0],
+                        pairs[3].sums[1],
+                    ]);
+                    let act_scales_lo = load_f32x4_neon(&[
+                        pairs[0].scales[0],
+                        pairs[0].scales[1],
+                        pairs[1].scales[0],
+                        pairs[1].scales[1],
+                    ]);
+                    let act_scales_hi = load_f32x4_neon(&[
+                        pairs[2].scales[0],
+                        pairs[2].scales[1],
+                        pairs[3].scales[0],
+                        pairs[3].scales[1],
+                    ]);
+
+                    let row_scales = tile_scales[k_off];
+                    finish_reg_scaled_4x4_accum_i8mm::<FUSED>(
+                        [acc[0][0], acc[0][1], acc[1][0], acc[1][1]],
                         sums_lo,
                         row_scales,
                         act_scales_lo,
-                        out_half,
-                        0,
+                        &mut f_acc_lo,
                     );
-                    finish_reg_scaled_4x4_out_i8mm::<FUSED>(
-                        [acc[rp0][2], acc[rp0][3], acc[rp1][2], acc[rp1][3]],
+                    finish_reg_scaled_4x4_accum_i8mm::<FUSED>(
+                        [acc[0][2], acc[0][3], acc[1][2], acc[1][3]],
                         sums_hi,
                         row_scales,
                         act_scales_hi,
-                        out_half,
-                        1,
+                        &mut f_acc_hi,
                     );
+                }
+
+                for (r, out_row) in out_half.iter_mut().enumerate() {
+                    let quads = out_row.as_chunks_mut::<4>().0;
+                    store_f32x4_neon(f_acc_lo[r], &mut quads[0]);
+                    store_f32x4_neon(f_acc_hi[r], &mut quads[1]);
                 }
             }
         }

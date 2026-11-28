@@ -1426,6 +1426,7 @@ mod tests {
         );
         assert_chunk_bits_eq(expected_fused, &actual);
 
+        actual.fill([[-1.0_f32; 8]; 8]);
         assert!(
             prepared
                 .dot_scaled_8x8_chunks_with_panels::<true>(row_refs, &panel_chunks, &mut actual)
@@ -1433,6 +1434,7 @@ mod tests {
         );
         assert_chunk_bits_eq(expected_fused, &actual);
 
+        actual.fill([[-1.0_f32; 8]; 8]);
         assert!(
             prepared
                 .dot_scaled_8x8_chunks_with_panels::<false>(row_refs, &panel_chunks, &mut actual)
@@ -1480,7 +1482,10 @@ mod tests {
         #[cfg(not(target_arch = "aarch64"))]
         let caps = [detected];
 
-        for (seed, block_count) in [1_usize, 3, 4, 5, 7, 8, 9, 40, 136].into_iter().enumerate() {
+        for (seed, block_count) in [1_usize, 3, 4, 5, 7, 8, 9, 16, 17, 40, 136]
+            .into_iter()
+            .enumerate()
+        {
             let (owned_rows, act_storage) = sample_scaled_8x8_fixture(block_count, seed + 19);
             let row_refs: [&[u8]; 8] = std::array::from_fn(|r| owned_rows[r].as_slice());
             let chunk_slices: [[&[Pq2Activation]; 8]; 8] = std::array::from_fn(|c| {

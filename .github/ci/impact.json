@@ -11,7 +11,7 @@
   "package_paths": {
     "prism-inference": ["src/**", "tests/**/*.rs", "tests/fixtures/**", "tests/upstream_prism/**", "examples/**"],
     "bonsai-prism": [
-      "tools/prism/Cargo.toml", "tools/prism/build.rs", "tools/prism/cbindgen.toml",
+      "tools/prism/Cargo.toml",
       "tools/prism/src/**", "tools/prism/tests/**", "tools/prism/README.md",
       "tools/prism/LICENSE", "tools/prism/NOTICE", "tools/prism/PRISM-LICENSE.txt"
     ]
@@ -19,14 +19,6 @@
   "package_inputs": {},
   "groups": {
     "windows": {"packages": ["*"], "groups": ["release", "mutations"]},
-    "overlay": {
-      "paths": [
-        "tools/prism/src/**", "tools/prism/tests/**", "tools/prism/build.rs",
-        "tools/prism/Cargo.toml", "tools/prism/cbindgen.toml", "tools/prism/CMakeLists.txt",
-        "tools/prism/source.lock.json", "tools/prism/Apply-Overlay.ps1",
-        "scripts/Build-PrismEngine.ps1", "tests/Test-PrismOverlay.ps1"
-      ]
-    },
     "conformance": {
       "packages": ["prism-inference"],
       "paths": [
@@ -56,7 +48,7 @@
   },
   "workflows": {
     "foundation": {
-      "windows": "windows", "native-overlay": "overlay", "rust-regression": "conformance",
+      "windows": "windows", "rust-regression": "conformance",
       "codec-native": "codec", "source-package": "package", "cross-native-arm64": "hexagon"
     },
     "runtime-conformance": {

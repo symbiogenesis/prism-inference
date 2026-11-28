@@ -7,7 +7,7 @@
         @{ Name = 'bonsai-hexagon-runtime'; Manifest = 'tools/hexagon-runtime/Cargo.toml'; Group = 'Runtime'; Features = @('*') }
         @{ Name = 'bonsai-ternary'; Manifest = 'tools/ternary/Cargo.toml'; Group = 'Runtime'; Features = @('*') }
         @{ Name = 'bonsai-gguf'; Manifest = 'tools/gguf/Cargo.toml'; Group = 'Runtime'; Features = @('*') }
-        @{ Name = 'bonsai-prism'; Manifest = 'tools/prism/Cargo.toml'; Group = 'Runtime'; Features = @(); CompatibilityCompileFeatures = @('engine-loader'); NativeFeatures = @('*') }
+        @{ Name = 'bonsai-prism'; Manifest = 'tools/prism/Cargo.toml'; Group = 'Runtime'; Features = @('*') }
         @{ Name = 'prism-inference'; Manifest = 'Cargo.toml'; Group = 'Runtime'; Features = @('*') }
         @{ Name = 'prism-source-sanity'; Manifest = 'tools/source-sanity/Cargo.toml'; Group = 'Runtime'; Features = @('*') }
         @{ Name = 'prism-conformance-policy'; Manifest = 'tools/conformance-policy/Cargo.toml'; Group = 'Runtime'; Features = @('*') }

@@ -27,7 +27,6 @@ jobs:
       packages: ${{ steps.impact.outputs.packages }}
       plan: ${{ steps.impact.outputs.plan }}
       windows: ${{ steps.impact.outputs.windows }}
-      overlay: ${{ steps.impact.outputs.overlay }}
       mutations: ${{ steps.impact.outputs.mutations }}
       release: ${{ steps.impact.outputs.release }}
       conformance: ${{ steps.impact.outputs.conformance }}
@@ -160,7 +159,6 @@ jobs:
           Start-Transcript -LiteralPath (Join-Path $env:PRISM_CHECK_EVIDENCE 'workspace.log') | Out-Null
           try {
             python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo fmt' -- cargo +nightly-2026-11-09 fmt --manifest-path $manifest @selection -- --check
-            # Native linking is covered separately by the selected overlay gate.
             python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo clippy' -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest @selection --all-targets --locked --offline --release -- -D warnings
             python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo doc' -- cargo +nightly-2026-11-09 doc --manifest-path $manifest @selection --no-deps --locked --offline --release
           } finally { Stop-Transcript | Out-Null }
@@ -204,7 +202,7 @@ jobs:
               python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09 build --manifest-path $manifest @buildSelection @buildFeatures --bins --locked --offline --release
             }
           } finally { Stop-Transcript | Out-Null }
-      - name: Check feature variants, scalar fallback and loader ABI
+      - name: Check feature variants and scalar fallback
         if: matrix.lane == 'variants'
         shell: pwsh
         working-directory: ${{ runner.temp }}
@@ -258,11 +256,6 @@ jobs:
             if ('bonsai-gguf' -cin $packages) {
               python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09 build --manifest-path $manifest -p bonsai-gguf --locked --offline --release --no-default-features --lib
             }
-            if ('bonsai-prism' -cin $packages) {
-              # Check the loader ABI without enabling the native-tests link feature.
-              python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo clippy' -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest -p bonsai-prism --locked --offline --release --features engine-loader --all-targets -- -D warnings
-              python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo doc' -- cargo +nightly-2026-11-09 doc --manifest-path $manifest -p bonsai-prism --locked --offline --release --features engine-loader --no-deps
-            }
           } finally { Stop-Transcript | Out-Null }
       - name: Verify immutable reference fixtures and kill the bounded mutation catalog
         if: matrix.lane == 'correctness-3' && matrix.target == 'aarch64-pc-windows-msvc' && needs.changes.outputs.mutations == 'true'
@@ -309,152 +302,6 @@ jobs:
           name: prism-checks-${{ matrix.target }}-${{ matrix.lane }}-${{ github.run_id }}
           path: ${{ env.PRISM_CHECK_EVIDENCE }}
           if-no-files-found: error
-  native-overlay:
-    needs: changes
-    if: github.ref == 'refs/heads/main' && needs.changes.outputs.overlay == 'true'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 35
-    env:
-      CARGO_BUILD_TARGET: aarch64-unknown-linux-gnu
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Reuse the pinned Linux ARM64 Rust compiler
-        uses: ./.github/actions/rust-toolchain
-        with:
-          toolchain: nightly-2026-11-09-aarch64-unknown-linux-gnu
-      - name: Identify native Rust for the storage policy and regression
-        shell: pwsh
-        working-directory: ${{ runner.temp }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          rustc +nightly-2026-11-09 -vV
-      - name: Select the ccache installation identity
-        shell: pwsh
-        working-directory: ${{ runner.temp }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          "PRISM_PACKAGE_HOST=$env:ImageOS-$env:ImageVersion" >> $env:GITHUB_ENV
-      - name: Reuse ccache installation packages for this runner image
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        continue-on-error: true
-        with:
-          path: ${{ runner.temp }}/SwiftBonsai-CcachePackages/*.deb
-          # Dependencies already installed by the image must match on a hit.
-          # Never restore these system packages across runner image versions.
-          key: prism-ccache-packages-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.PRISM_PACKAGE_HOST }}
-      - name: Install ccache and select the native compiler cache identity
-        shell: pwsh
-        working-directory: ${{ runner.temp }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          if (-not (Get-Command ccache -CommandType Application -ErrorAction SilentlyContinue)) {
-            $packageDirectory = Join-Path $env:RUNNER_TEMP 'SwiftBonsai-CcachePackages'
-            [void][IO.Directory]::CreateDirectory($packageDirectory)
-            $packages = @(Get-ChildItem -LiteralPath $packageDirectory -Filter '*.deb' -File | ForEach-Object { $_.FullName })
-            if (-not $packages.Count) {
-              sudo apt-get update -qq
-              sudo apt-get --download-only -y --no-install-recommends -o "Dir::Cache::archives=$packageDirectory" install ccache
-              $packages = @(Get-ChildItem -LiteralPath $packageDirectory -Filter '*.deb' -File | ForEach-Object { $_.FullName })
-            }
-            if (-not $packages.Count) { throw 'The ccache installation packages are missing.' }
-            sudo dpkg --install @packages
-          }
-          $compiler = clang++ --version | Out-String
-          $ccache = ccache --version | Out-String
-          $identity = "$env:ImageOS-$env:ImageVersion-$compiler-$ccache"
-          $digest = [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identity)))
-          "PRISM_CACHE_HOST=$digest" >> $env:GITHUB_ENV
-      # Keep native and Rust caches separate: changing Cargo paths must not
-      # invalidate every C++ object through the Actions cache path version.
-      - name: Reuse pinned source downloads and compiler objects
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        continue-on-error: true
-        with:
-          path: |
-            ${{ runner.temp }}/SwiftBonsai-PrismDownloads
-            ${{ runner.temp }}/SwiftBonsai-PrismCcache
-          key: prism-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.PRISM_CACHE_HOST }}-${{ hashFiles('tools/prism/**', 'scripts/Build-PrismEngine.ps1') }}
-          restore-keys: |
-            prism-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.PRISM_CACHE_HOST }}-
-      - name: Reuse locked Prism Rust downloads and build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        continue-on-error: true
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ${{ runner.temp }}/SwiftBonsai-PrismRustChecks
-            ${{ runner.temp }}/SwiftBonsai-PrismRustBuild
-          key: prism-rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'tools/prism/**', 'scripts/Build-PrismEngine.ps1', 'scripts/Bonsai.Rust.psm1', 'tests/Test-Rust.ps1', 'config/rust-packages.psd1', 'rust-toolchain.toml') }}-content-v1
-          restore-keys: |
-            prism-rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-
-      - name: Check Rust and build the pinned engine with its Rust storage overlay
-        shell: pwsh
-        working-directory: ${{ runner.temp }}
-        env:
-          CC: clang
-          CXX: clang++
-          CCACHE_DIR: ${{ runner.temp }}/SwiftBonsai-PrismCcache
-          CCACHE_MAXSIZE: 500M
-          CCACHE_COMPILERCHECK: content
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          if ([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'Arm64') { throw 'Expected native ARM64 source build.' }
-          $manifest = Join-Path $env:GITHUB_WORKSPACE 'tools/prism/Cargo.toml'
-          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'SwiftBonsai-PrismRustChecks'
-          python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo fetch' -- cargo +nightly-2026-11-09 fetch --manifest-path $manifest --locked
-          $checks = Join-Path $env:RUNNER_TEMP ('SwiftBonsai-PrismChecks-' + [guid]::NewGuid().ToString('N'))
-          "PRISM_CHECK_EVIDENCE=$checks" >> $env:GITHUB_ENV
-          & (Join-Path $env:GITHUB_WORKSPACE 'tests/Test-Rust.ps1') -Package bonsai-prism -Toolchain nightly-2026-11-09 -TargetDirectory $env:CARGO_TARGET_DIR -EvidenceDirectory (Join-Path $checks 'policy') -FullTests -Offline | ConvertTo-Json -Depth 8
-          Import-Module (Join-Path $env:GITHUB_WORKSPACE 'scripts/Bonsai.Common.psm1') -Force
-          $lock = Get-Content -Raw -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'tools/prism/source.lock.json') | ConvertFrom-Json
-          $lane = Join-Path $env:RUNNER_TEMP 'SwiftBonsai-PrismDownloads'
-          [IO.Directory]::CreateDirectory($lane) | Out-Null
-          $archive = Join-Path $lane ("prism-source-$($lock.ArchiveSha256).zip")
-          $null = Receive-LockedArtifact -Uri $lock.ArchiveUrl -Path $archive -Bytes $lock.ArchiveBytes -Sha256 $lock.ArchiveSha256 -TimeoutSeconds 600
-          $rustBuild = Join-Path $env:RUNNER_TEMP 'SwiftBonsai-PrismRustBuild'
-          & (Join-Path $env:GITHUB_WORKSPACE 'tests/Test-PrismOverlay.ps1') -SourceArchive $archive -RustTargetDirectory $rustBuild
-          $launcher = (Get-Command ccache -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-          $parallel = [Math]::Min(4, [Environment]::ProcessorCount)
-          ccache --zero-stats
-          $result = & (Join-Path $env:GITHUB_WORKSPACE 'scripts/Build-PrismEngine.ps1') -SourceArchive $archive -BuildMode All -Generator Ninja -Parallel $parallel -CompilerLauncher $launcher -RustTargetDirectory $rustBuild
-          $result | ConvertTo-Json -Depth 10
-          "BONSAI_PRISM_EVIDENCE=$($result.EvidenceDirectory)" >> $env:GITHUB_ENV
-          ctest --test-dir (Join-Path $result.EvidenceDirectory 'build-probe') --output-on-failure --timeout 60
-          if ($LASTEXITCODE) { throw 'Native immutable B-sharing regression failed.' }
-          $nativeLibraries = @(Get-ChildItem -LiteralPath (Join-Path $result.EvidenceDirectory 'build-probe') -Recurse -File | Where-Object { $_.Name -in @('libggml.a','libggml-cpu.a','libggml-base.a') })
-          $env:BONSAI_PRISM_NATIVE_LIB_DIR = @($nativeLibraries.DirectoryName | Sort-Object -Unique) -join [IO.Path]::PathSeparator
-          & (Join-Path $env:GITHUB_WORKSPACE 'tests/Test-Rust.ps1') -Package bonsai-prism -Toolchain nightly-2026-11-09 -TargetDirectory $env:CARGO_TARGET_DIR -EvidenceDirectory (Join-Path $checks 'native') -CheckProfile Native -Phase clippy,doc -Offline | ConvertTo-Json -Depth 8
-          ccache --show-stats
-          'Rust sharing policy and native regression passed; pinned engine compiled and linked to Rust. Model TPS/quality remains unqualified.' >> $env:GITHUB_STEP_SUMMARY
-      - name: Retain source-build receipts and technical logs
-        if: always() && env.BONSAI_PRISM_EVIDENCE != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: prism-storage-overlay-${{ github.run_id }}
-          path: |
-            ${{ env.BONSAI_PRISM_EVIDENCE }}/build-receipt.json
-            ${{ env.BONSAI_PRISM_EVIDENCE }}/command-*.log
-            ${{ env.BONSAI_PRISM_EVIDENCE }}/build-probe/Testing/Temporary/LastTest.log
-          if-no-files-found: error
-      - name: Retain Prism Rust check evidence
-        if: always() && env.PRISM_CHECK_EVIDENCE != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: prism-rust-checks-${{ github.run_id }}
-          path: ${{ env.PRISM_CHECK_EVIDENCE }}
-          if-no-files-found: error
-
   rust-regression:
     if: github.ref == 'refs/heads/main' && needs.changes.outputs.conformance == 'true'
     needs: changes
@@ -702,7 +549,7 @@ jobs:
 
   foundation:
     if: always() && github.ref == 'refs/heads/main'
-    needs: [changes, windows, native-overlay, rust-regression, codec-native, source-package, cross-native-arm64]
+    needs: [changes, windows, rust-regression, codec-native, source-package, cross-native-arm64]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 2
     steps:

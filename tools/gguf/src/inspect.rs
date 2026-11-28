@@ -159,6 +159,12 @@ fn mul(a: u64, b: u64) -> Result<u64> {
     a.checked_mul(b).ok_or_else(overflow)
 }
 
+fn align_up(value: u64, alignment: u64) -> Result<u64> {
+    value
+        .checked_next_multiple_of(alignment)
+        .ok_or_else(overflow)
+}
+
 const fn width(type_id: u32) -> Option<u64> {
     match type_id {
         0 | 1 | 7 => Some(1),
@@ -480,6 +486,23 @@ impl Parser<'_> {
         })();
         self.reader.seek(SeekFrom::Start(restore))?;
         result
+    }
+
+    fn verify_zero_range(&mut self, start: u64, mut length: u64) -> Result<()> {
+        if length == 0 {
+            return Ok(());
+        }
+        self.reader.seek(SeekFrom::Start(start))?;
+        let mut buf = [0_u8; 4096];
+        while length > 0 {
+            let take = usize::try_from(length.min(4096))?;
+            self.reader.read_exact(&mut buf[..take])?;
+            if buf[..take].iter().any(|&byte| byte != 0) {
+                return Err(bad("non-zero padding or trailing bytes in GGUF."));
+            }
+            length -= u64::try_from(take)?;
+        }
+        Ok(())
     }
 }
 
@@ -854,17 +877,47 @@ fn inspect_with_vocabulary_version(
     if data_offset > file_bytes {
         return Err(bad("tensor data start exceeds file length."));
     }
+    let align_u64 = u64::from(alignment);
+    parser.verify_zero_range(descriptors_end, data_offset - descriptors_end)?;
     let mut ordered: Vec<_> = tensors.iter().collect();
     // Valid nonempty payloads have distinct offsets, so stable tie ordering
     // cannot affect an accepted file. Sort without an extra scratch allocation.
     ordered.sort_unstable_by_key(|tensor| tensor.offset);
     let mut previous_end = 0;
-    for tensor in ordered {
-        let end = add(tensor.offset, tensor.bytes)?;
-        if end > file_bytes - data_offset || tensor.offset < previous_end {
-            return Err(bad("tensor payload extent is truncated or overlapping."));
+    if ordered.is_empty() {
+        let aligned_end = align_up(descriptors_end, align_u64)?;
+        if file_bytes < descriptors_end || file_bytes > aligned_end {
+            return Err(bad("unexpected trailing bytes after GGUF header."));
         }
-        previous_end = end;
+        parser.verify_zero_range(descriptors_end, file_bytes - descriptors_end)?;
+    } else {
+        for (index, tensor) in ordered.iter().enumerate() {
+            let expected_offset = if index == 0 {
+                0
+            } else {
+                align_up(previous_end, align_u64)?
+            };
+            let end = add(tensor.offset, tensor.bytes)?;
+            if end > file_bytes - data_offset || tensor.offset < previous_end {
+                return Err(bad("tensor payload extent is truncated or overlapping."));
+            }
+            if tensor.offset != expected_offset {
+                return Err(bad("unreferenced gap between GGUF tensors."));
+            }
+            if tensor.offset > previous_end {
+                parser.verify_zero_range(
+                    add(data_offset, previous_end)?,
+                    tensor.offset - previous_end,
+                )?;
+            }
+            previous_end = end;
+        }
+        let last_abs_end = add(data_offset, previous_end)?;
+        let aligned_end = align_up(last_abs_end, align_u64)?;
+        if file_bytes < last_abs_end || file_bytes > aligned_end {
+            return Err(bad("unexpected trailing bytes after final GGUF tensor."));
+        }
+        parser.verify_zero_range(last_abs_end, file_bytes - last_abs_end)?;
     }
     let block_key = format!("{architecture}.block_count");
     let nextn_key = format!("{architecture}.nextn_predict_layers");

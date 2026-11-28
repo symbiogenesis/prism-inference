@@ -628,12 +628,39 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
         Ok(tensors)
     }
 
+    fn verify_zero_range(&mut self, start: u64, mut length: u64) -> io::Result<()> {
+        if length == 0 {
+            return Ok(());
+        }
+        check_cancel(self.cancel)?;
+        self.reader.seek(SeekFrom::Start(start))?;
+        let mut buf = [0_u8; 4096];
+        while length > 0 {
+            check_cancel(self.cancel)?;
+            let take = usize::try_from(length.min(4096)).map_err(|_| invalid())?;
+            self.reader.read_exact(&mut buf[..take])?;
+            if buf[..take].iter().any(|&byte| byte != 0) {
+                return Err(invalid());
+            }
+            length -= u64::try_from(take).map_err(|_| invalid())?;
+        }
+        Ok(())
+    }
+
     fn resolve_tensor_offsets(
         &mut self,
         tensors: &mut BTreeMap<String, IndexedTensor>,
         alignment: u64,
     ) -> io::Result<u64> {
         if tensors.is_empty() {
+            let aligned = self
+                .position
+                .checked_next_multiple_of(alignment)
+                .ok_or_else(invalid)?;
+            if self.file_bytes < self.position || self.file_bytes > aligned {
+                return Err(invalid());
+            }
+            self.verify_zero_range(self.position, self.file_bytes - self.position)?;
             return Ok(self.position);
         }
         let aligned = self
@@ -643,6 +670,7 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
         if aligned > self.file_bytes {
             return Err(invalid());
         }
+        self.verify_zero_range(self.position, aligned - self.position)?;
         let mut ranges = Vec::new();
         ranges
             .try_reserve_exact(tensors.len())
@@ -665,6 +693,27 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
         if ranges.array_windows().any(|[left, right]| left.1 > right.0) {
             return Err(invalid());
         }
+        if ranges[0].0 != aligned {
+            return Err(invalid());
+        }
+        for [left, right] in ranges.array_windows() {
+            let expected_next = left
+                .1
+                .checked_next_multiple_of(alignment)
+                .ok_or_else(invalid)?;
+            if right.0 != expected_next {
+                return Err(invalid());
+            }
+            self.verify_zero_range(left.1, expected_next - left.1)?;
+        }
+        let last_end = ranges.last().ok_or_else(invalid)?.1;
+        let aligned_end = last_end
+            .checked_next_multiple_of(alignment)
+            .ok_or_else(invalid)?;
+        if self.file_bytes < last_end || self.file_bytes > aligned_end {
+            return Err(invalid());
+        }
+        self.verify_zero_range(last_end, self.file_bytes - last_end)?;
         Ok(aligned)
     }
 

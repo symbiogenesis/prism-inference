@@ -340,3 +340,108 @@ fn architecture_count_conversion_uses_native_floats_and_existing_rounding_rules(
     }
     Ok(())
 }
+
+#[test]
+fn verified_model_rejects_trailing_bytes_gaps_and_dirty_padding() -> Result<()> {
+    let dir = ScratchDirectory::new()?;
+    let build = |tensors: &[(&str, &[u64], u32, u64)],
+                 extra_tail: &[u8],
+                 dirty_header_pad: bool|
+     -> Result<Vec<u8>> {
+        let mut bytes = 0x4655_4747_u32.to_le_bytes().to_vec();
+        bytes.extend(3_u32.to_le_bytes());
+        bytes.extend(u64::try_from(tensors.len())?.to_le_bytes());
+        bytes.extend(1_u64.to_le_bytes());
+        bytes.extend(text("general.architecture")?);
+        bytes.extend(8_u32.to_le_bytes());
+        bytes.extend(text("qwen35")?);
+        for &(name, dims, kind, offset) in tensors {
+            bytes.extend(text(name)?);
+            bytes.extend(u32::try_from(dims.len())?.to_le_bytes());
+            for &d in dims {
+                bytes.extend(d.to_le_bytes());
+            }
+            bytes.extend(kind.to_le_bytes());
+            bytes.extend(offset.to_le_bytes());
+        }
+        let header_end = bytes.len();
+        let data_start = header_end.next_multiple_of(32);
+        bytes.resize(data_start, 0);
+        if dirty_header_pad && data_start > header_end {
+            bytes[header_end] = 0x7E;
+        }
+        if let Some(&(_, dims, _, offset)) = tensors.last() {
+            let elems: u64 = dims.iter().product();
+            let last_end = usize::try_from(offset)? + usize::try_from(elems)? * 4;
+            bytes.resize(data_start + last_end, 0);
+        }
+        bytes.extend_from_slice(extra_tail);
+        Ok(bytes)
+    };
+    let check_err = |name: &str, bytes: &[u8]| -> Result<()> {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes)?;
+        let len = u64::try_from(bytes.len())?;
+        let hash = hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
+        assert!(
+            VerifiedModel::open(&path, "Stock", len, &hash, 16_384).is_err(),
+            "expected VerifiedModel::open to reject {name}"
+        );
+        #[cfg(feature = "report")]
+        assert!(
+            bonsai_gguf::inspect(&path, "Stock", false, len, &hash).is_err(),
+            "expected inspect to reject {name}"
+        );
+        Ok(())
+    };
+
+    // Valid exact and zero-padded-to-alignment GGUFs succeed.
+    let exact = build(&[("w", &[1], 0, 0)], &[], false)?;
+    let exact_path = dir.path().join("exact.gguf");
+    fs::write(&exact_path, &exact)?;
+    let exact_hash = hex::encode(bonsai_native_hash::hash_bytes(&exact)?);
+    let _ = VerifiedModel::open(
+        &exact_path,
+        "Stock",
+        u64::try_from(exact.len())?,
+        &exact_hash,
+        16_384,
+    )?;
+
+    let zero_padded = build(&[("w", &[1], 0, 0)], &[0_u8; 28], false)?;
+    let padded_path = dir.path().join("padded.gguf");
+    fs::write(&padded_path, &zero_padded)?;
+    let padded_hash = hex::encode(bonsai_native_hash::hash_bytes(&zero_padded)?);
+    let _ = VerifiedModel::open(
+        &padded_path,
+        "Stock",
+        u64::try_from(zero_padded.len())?,
+        &padded_hash,
+        16_384,
+    )?;
+
+    // Reject trailing bytes (>= alignment), non-zero tail pad byte, dirty header pad, and gap.
+    check_err(
+        "trailing-rat.gguf",
+        &build(
+            &[("w", &[1], 0, 0)],
+            b"MZ_FAKE_RAT_LONGER_THAN_32_BYTES_012345",
+            false,
+        )?,
+    )?;
+    check_err(
+        "dirty-tail.gguf",
+        &build(&[("w", &[1], 0, 0)], &[0, 0, 0xCC], false)?,
+    )?;
+    check_err(
+        "dirty-header-pad.gguf",
+        &build(&[("w", &[1], 0, 0)], &[], true)?,
+    )?;
+    check_err(
+        "gap.gguf",
+        &build(&[("a", &[1], 0, 0), ("b", &[1], 0, 64)], &[], false)?,
+    )?;
+
+    dir.close()?;
+    Ok(())
+}

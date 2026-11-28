@@ -424,3 +424,110 @@ fn read_index_cancellable_accepts_concrete_closure_and_dyn_callback() -> io::Res
     assert!(dyn_polls > 0);
     Ok(())
 }
+
+#[test]
+fn stream_index_rejects_trailing_bytes_gaps_and_dirty_padding() {
+    let policy = asr_policy();
+    // Valid exact and alignment-padded streams succeed.
+    let exact = build_gguf(3, 32, &[(b"k", kv_u32(1))], &[(b"w", &[1], 0, 0)], 4);
+    assert!(
+        read_index(
+            &mut Cursor::new(&exact),
+            u64::try_from(exact.len()).unwrap(),
+            &policy
+        )
+        .is_ok()
+    );
+
+    let padded = build_gguf(3, 32, &[(b"k", kv_u32(1))], &[(b"w", &[1], 0, 0)], 32);
+    assert!(
+        read_index(
+            &mut Cursor::new(&padded),
+            u64::try_from(padded.len()).unwrap(),
+            &policy
+        )
+        .is_ok()
+    );
+
+    // Non-zero byte in < alignment tail padding is rejected.
+    let mut dirty_tail = padded.clone();
+    let last = dirty_tail.len() - 1;
+    dirty_tail[last] = 0xAA;
+    assert!(
+        read_index(
+            &mut Cursor::new(&dirty_tail),
+            u64::try_from(dirty_tail.len()).unwrap(),
+            &policy
+        )
+        .is_err()
+    );
+
+    // Appended trailing payload past alignment boundary is rejected.
+    let mut appended = padded;
+    appended.extend_from_slice(b"MZ_RAT");
+    assert!(
+        read_index(
+            &mut Cursor::new(&appended),
+            u64::try_from(appended.len()).unwrap(),
+            &policy
+        )
+        .is_err()
+    );
+
+    // Unreferenced inter-tensor gap (offset 64 instead of 32) is rejected.
+    let gapped = build_gguf(
+        3,
+        32,
+        &[(b"k", kv_u32(1))],
+        &[(b"a", &[1], 0, 0), (b"b", &[1], 0, 64)],
+        68,
+    );
+    assert!(
+        read_index(
+            &mut Cursor::new(&gapped),
+            u64::try_from(gapped.len()).unwrap(),
+            &policy
+        )
+        .is_err()
+    );
+
+    // Non-zero byte in header-to-data_offset padding is rejected.
+    let mut dirty_header_pad = exact;
+    let header_pad_pos = dirty_header_pad.len() - 4 - 1;
+    dirty_header_pad[header_pad_pos] = 0x77;
+    assert!(
+        read_index(
+            &mut Cursor::new(&dirty_header_pad),
+            u64::try_from(dirty_header_pad.len()).unwrap(),
+            &policy
+        )
+        .is_err()
+    );
+
+    // Non-zero byte in inter-tensor alignment padding is rejected.
+    let mut dirty_mid = build_gguf(
+        3,
+        32,
+        &[(b"k", kv_u32(1))],
+        &[(b"a", &[1], 0, 0), (b"b", &[1], 0, 32)],
+        36,
+    );
+    assert!(
+        read_index(
+            &mut Cursor::new(&dirty_mid),
+            u64::try_from(dirty_mid.len()).unwrap(),
+            &policy
+        )
+        .is_ok()
+    );
+    let mid_pad = dirty_mid.len() - 36 + 15;
+    dirty_mid[mid_pad] = 0x5A;
+    assert!(
+        read_index(
+            &mut Cursor::new(&dirty_mid),
+            u64::try_from(dirty_mid.len()).unwrap(),
+            &policy
+        )
+        .is_err()
+    );
+}

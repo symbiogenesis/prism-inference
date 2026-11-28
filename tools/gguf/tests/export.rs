@@ -79,8 +79,8 @@ fn fixture(large_blocks: usize, file_type_tag: u32) -> Result<Fixture> {
         "prism.hadamard.transform",
         "unchanged-transform",
     )?;
-    let source_pq_offset = 64;
-    let last_offset = aligned(source_pq_offset + large_blocks * 34) + 32;
+    let source_pq_offset = 32;
+    let last_offset = aligned(source_pq_offset + large_blocks * 34);
     // Descriptor order deliberately differs from physical order.
     let last_position = tensor(&mut bytes, "last.pq", 128, 142, last_offset)?;
     let other_position = tensor(&mut bytes, "first.bf16", 2, 30, 0)?;
@@ -92,9 +92,7 @@ fn fixture(large_blocks: usize, file_type_tag: u32) -> Result<Fixture> {
         source_pq_offset,
     )?;
     let data_offset = aligned(bytes.len());
-    bytes.resize(data_offset, 0);
-    // Nonzero source gaps and trailing padding must be normalized in output.
-    bytes.resize(data_offset + last_offset + 64, 0xef);
+    bytes.resize(data_offset + last_offset + 64, 0);
     bytes[data_offset..data_offset + 4].copy_from_slice(&[1, 2, 3, 4]);
     let mut block = [0xaa; 34];
     block[..2].copy_from_slice(&0x3c00_u16.to_le_bytes());
@@ -382,7 +380,7 @@ fn census_counts_raw_symbols_across_batches_and_disqualifies_invalid_scales() ->
     let mut fixture = fixture(1928, 4)?;
     // One block has a zero scale and every possible raw code in its first byte.
     // It still contributes raw symbols; a zero scale must not recode them.
-    let position = fixture.data_offset + 64;
+    let position = fixture.data_offset + 32;
     fixture.bytes[position..position + 2].fill(0);
     fixture.bytes[position + 2] = 0xe4; // low-first codes: 0, 1, 2, 3
     fs::write(&source, &fixture.bytes)?;

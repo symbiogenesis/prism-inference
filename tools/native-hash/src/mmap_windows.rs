@@ -9,13 +9,14 @@ use std::fs::File;
 use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::ptr::{self, NonNull};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NOT_LOCKED, GetLastError, HANDLE};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
-    PrefetchVirtualMemory, UnmapViewOfFile, WIN32_MEMORY_RANGE_ENTRY,
+    PrefetchVirtualMemory, UnmapViewOfFile, VirtualUnlock, WIN32_MEMORY_RANGE_ENTRY,
 };
+use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 struct MappingHandle(HANDLE);
@@ -153,4 +154,75 @@ impl MappingOwner {
         // a single live `WIN32_MEMORY_RANGE_ENTRY` describing a valid mapped slice.
         let _ = unsafe { PrefetchVirtualMemory(process, 1, &raw mut entry, 0) };
     }
+
+    pub(crate) fn retire_range(&self, offset: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let Some(end) = offset.checked_add(len) else {
+            return;
+        };
+        if end > self.as_bytes().len() {
+            return;
+        }
+        let (first, last) = crate::mmap::inward_align_range(offset, end, system_page_size());
+        if first >= last {
+            return;
+        }
+        let Some(aligned) = self.as_bytes().get(first..last) else {
+            return;
+        };
+        let ptr = aligned.as_ptr().cast_mut().cast::<c_void>();
+        // SAFETY: `aligned` points to complete OS pages inside the live read-only mapped view;
+        // `VirtualUnlock` only advises Windows to retire unlocked working-set pages and keeps
+        // the mapped view valid.
+        let unlocked = unsafe { VirtualUnlock(ptr, aligned.len()) };
+        if unlocked == 0 {
+            // SAFETY: `GetLastError` reads the calling thread's last Win32 error code immediately
+            // after `VirtualUnlock` returns zero (`ERROR_NOT_LOCKED` is expected for unlocked pages).
+            let error = unsafe { GetLastError() };
+            let _ = error == ERROR_NOT_LOCKED;
+        }
+    }
+}
+
+pub(crate) fn system_page_size() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        let mut info = SYSTEM_INFO::default();
+        // SAFETY: `info` is a valid mutable `SYSTEM_INFO` struct populated by `GetSystemInfo`.
+        unsafe { GetSystemInfo(&raw mut info) };
+        let size = usize::try_from(info.dwPageSize).unwrap_or(0);
+        if size.is_power_of_two() && size != 0 {
+            size
+        } else {
+            4096
+        }
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn is_page_resident(addr: *const u8) -> io::Result<bool> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        PSAPI_WORKING_SET_EX_INFORMATION, QueryWorkingSetEx,
+    };
+
+    let mut info = PSAPI_WORKING_SET_EX_INFORMATION {
+        VirtualAddress: addr.cast_mut().cast::<c_void>(),
+        ..Default::default()
+    };
+    let cb = u32::try_from(size_of::<PSAPI_WORKING_SET_EX_INFORMATION>())
+        .map_err(|_| io::Error::other("PSAPI_WORKING_SET_EX_INFORMATION size exceeds u32"))?;
+    // SAFETY: `GetCurrentProcess` returns the pseudo-handle for the calling process.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: `process` is the current process pseudo-handle and `info` points to a valid
+    // `PSAPI_WORKING_SET_EX_INFORMATION` entry whose byte length equals `cb`.
+    let ok = unsafe { QueryWorkingSetEx(process, (&raw mut info).cast::<c_void>(), cb) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `VirtualAttributes` is a repr(C) union initialized by `QueryWorkingSetEx`;
+    // reading `Flags` inspects bit 0 (`Valid`) without violating alignment or aliasing.
+    let flags = unsafe { info.VirtualAttributes.Flags };
+    Ok((flags & 1) != 0)
 }

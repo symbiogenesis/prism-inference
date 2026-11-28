@@ -15,6 +15,26 @@ const HASH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(windows)]
 const PREFETCH_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 
+#[cfg(any(windows, test))]
+pub(crate) const fn inward_align_range(first: usize, last: usize, page_size: usize) -> (usize, usize) {
+    if page_size == 0 || !page_size.is_power_of_two() || first >= last {
+        return (first, first);
+    }
+    let mask = page_size - 1;
+    let offset_in_page = first & mask;
+    let aligned_first = if offset_in_page == 0 {
+        first
+    } else {
+        first.saturating_add(page_size - offset_in_page)
+    };
+    let aligned_last = last & !mask;
+    if aligned_last <= aligned_first {
+        (aligned_first, aligned_first)
+    } else {
+        (aligned_first, aligned_last)
+    }
+}
+
 /// Returns whether read-only file mapping is available on this platform.
 #[must_use]
 pub const fn is_supported() -> bool {
@@ -113,6 +133,19 @@ impl MappedReadOnlyFile {
         #[cfg(windows)]
         {
             self.owner.prefetch_range(offset, len);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (offset, len);
+        }
+    }
+
+    /// Advises the OS to retire complete pages inside `offset..offset + len` from
+    /// the process working set while preserving boundary pages and the live view.
+    pub fn retire_range(&self, offset: usize, len: usize) {
+        #[cfg(windows)]
+        {
+            self.owner.retire_range(offset, len);
         }
         #[cfg(not(windows))]
         {
@@ -242,6 +275,16 @@ impl MappedSlice {
         }
     }
 
+    /// Advises the OS to retire complete interior pages covered by this slice from
+    /// the process working set while keeping partial boundary pages and the mapped
+    /// view intact.
+    pub fn retire_working_set(&self) {
+        #[cfg(windows)]
+        {
+            self.owner.retire_range(self.offset, self.len);
+        }
+    }
+
     /// Creates a weak non-owning handle to this mapped slice.
     #[must_use]
     pub fn downgrade(&self) -> WeakMappedSlice {
@@ -358,6 +401,83 @@ mod tests {
         let mut head = [0_u8; 4];
         recheck.read_exact(&mut head)?;
         assert_eq!(head, payload[..4]);
+        Ok(())
+    }
+
+    #[test]
+    fn inward_align_range_covers_partial_and_aligned_boundaries() {
+        assert_eq!(inward_align_range(0, 0, 4096), (0, 0));
+        assert_eq!(inward_align_range(100, 50, 4096), (100, 100));
+        assert_eq!(inward_align_range(100, 4000, 4096), (4096, 4096));
+        assert_eq!(inward_align_range(2048, 6144, 4096), (4096, 4096));
+        assert_eq!(inward_align_range(0, 8192, 4096), (0, 8192));
+        assert_eq!(inward_align_range(2048, 22528, 4096), (4096, 20480));
+        assert_eq!(inward_align_range(0, 8192, 0), (0, 0));
+        assert_eq!(inward_align_range(0, 8192, 3000), (0, 0));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn retire_working_set_evicts_interior_pages_and_preserves_boundaries() -> io::Result<()> {
+        let page_size = crate::mmap_windows::system_page_size();
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "bonsai-native-hash-retire-{}-{id}.bin",
+            std::process::id()
+        ));
+        let _guard = TempFile(path.clone());
+        let total_pages = 8_usize;
+        let payload_len = total_pages * page_size;
+        let mut payload = vec![0_u8; payload_len];
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte = u8::try_from((i * 73 + 19) & 0xff).map_err(io::Error::other)?;
+        }
+        {
+            let mut file = File::create(&path)?;
+            file.write_all(&payload)?;
+            file.flush()?;
+        }
+
+        let file = File::open(&path)?;
+        let expected_len = u64::try_from(payload.len()).map_err(io::Error::other)?;
+        let mapped = MappedReadOnlyFile::try_map(&file, expected_len)?
+            .ok_or_else(|| io::Error::other("expected Windows file mapping"))?;
+        let base_ptr = mapped.as_bytes().as_ptr();
+
+        // Fault pages 0..=5 into the working set.
+        for page in 0..6_usize {
+            let offset = page * page_size;
+            std::hint::black_box(mapped.as_bytes()[offset]);
+            assert!(
+                crate::mmap_windows::is_page_resident(base_ptr.wrapping_add(offset))?,
+                "page {page} should be resident after fault-in"
+            );
+        }
+
+        // Retire a slice spanning [page 0.5 .. page 5.5]: interior complete pages 1..=4
+        // must be retired while partial boundary pages 0 and 5 remain resident.
+        let slice_start = page_size / 2;
+        let slice_len = 5 * page_size;
+        let slice = mapped.slice(slice_start, slice_len)?;
+        slice.retire_working_set();
+
+        assert!(
+            crate::mmap_windows::is_page_resident(base_ptr)?,
+            "leading partial page 0 must remain resident"
+        );
+        for page in 1..5_usize {
+            assert!(
+                !crate::mmap_windows::is_page_resident(base_ptr.wrapping_add(page * page_size))?,
+                "interior complete page {page} should be retired from working set"
+            );
+        }
+        assert!(
+            crate::mmap_windows::is_page_resident(base_ptr.wrapping_add(5 * page_size))?,
+            "trailing partial page 5 must remain resident"
+        );
+
+        // Live view and all slice bytes must remain readable after working-set retirement.
+        assert_eq!(&*slice, &payload[slice_start..slice_start + slice_len]);
         Ok(())
     }
 }

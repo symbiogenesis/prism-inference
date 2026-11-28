@@ -84,11 +84,16 @@ impl TensorBytes {
 
     /// Releases file-mapped host backing bytes, replacing them with an empty slice.
     ///
+    /// On Windows this advises the OS to retire complete interior pages from the
+    /// process working set via `VirtualUnlock` while preserving partial boundary
+    /// pages and the live file view.
+    ///
     /// Returns the number of mapped bytes released (`0` for `Shared` buffers).
     pub fn release_mapped(&mut self) -> usize {
         match self {
             Self::Mapped(slice) => {
                 let bytes = slice.len();
+                slice.retire_working_set();
                 *self = Self::default();
                 bytes
             }

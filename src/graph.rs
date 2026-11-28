@@ -1805,7 +1805,12 @@ impl Transforms {
         clippy::too_many_lines,
         reason = "Keep validation and graph operation order auditable together."
     )]
-    fn read(model: &Model, geometry: &Geometry) -> Result<Self> {
+    fn read(
+        model: &Model,
+        geometry: &Geometry,
+        layer_count: usize,
+        block_count: usize,
+    ) -> Result<Self> {
         let metadata = &model.metadata;
         let Some(version) = metadata.get("prism.hadamard.version") else {
             if metadata
@@ -1841,18 +1846,26 @@ impl Transforms {
         {
             return Err(invalid("unsupported Hadamard transform or axis"));
         }
+        let mut seen_names = BTreeSet::new();
         let mut weights = BTreeSet::new();
         for name in array(metadata, "prism.hadamard.weight_names")?.iter() {
             let name = name
                 .as_str()
                 .ok_or_else(|| invalid("Hadamard weight names must be strings"))?;
-            if !foldable(name) || !weights.insert(name.to_owned()) {
-                return Err(invalid(format!(
-                    "unsupported or duplicate Hadamard weight: {name}"
-                )));
+            if !seen_names.insert(name) {
+                return Err(invalid(format!("duplicate Hadamard weight: {name}")));
             }
+            if is_unloaded_mtp_hadamard_weight(name, layer_count, block_count)
+                && !model.tensors.contains_key(name)
+            {
+                continue;
+            }
+            if !foldable(name) {
+                return Err(invalid(format!("unsupported Hadamard weight: {name}")));
+            }
+            weights.insert(name.to_owned());
         }
-        if weights.is_empty() {
+        if weights.is_empty() && !tied {
             return Err(invalid("Hadamard weight_names must not be empty"));
         }
         let mut inverse_embedding = false;
@@ -3250,7 +3263,7 @@ impl Qwen35 {
                 &mut trellis_consumed,
             )?;
         let output_norm = vector(&model, "output_norm.weight", geometry.embedding)?;
-        let mut transforms = Transforms::read(&model, &geometry)?;
+        let mut transforms = Transforms::read(&model, &geometry, layer_count, block_count)?;
         if has_trellis {
             if transforms.inverse_embedding
                 || transforms.weights.contains("output.weight")
@@ -6058,6 +6071,25 @@ fn foldable(name: &str) -> bool {
                 | "ffn_down.weight"
                 | "ssm_out.weight"
         )
+}
+
+fn is_unloaded_mtp_hadamard_weight(name: &str, layer_count: usize, block_count: usize) -> bool {
+    if layer_count >= block_count {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix("blk.") else {
+        return false;
+    };
+    let Some((index_str, suffix)) = rest.split_once('.') else {
+        return false;
+    };
+    if index_str.is_empty() || !index_str.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(index) = index_str.parse::<usize>() else {
+        return false;
+    };
+    (layer_count..block_count).contains(&index) && (suffix.starts_with("nextn.") || foldable(name))
 }
 
 fn reject_unsupported(metadata: &Metadata) -> Result<()> {
@@ -11465,6 +11497,121 @@ mod tests {
 
             verify_trellis_heterogeneous_folded_rsq4kvf(banded_embed, mr_trl, vocab)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn hadamard_metadata_skips_only_deliberately_unloaded_mtp_tensors() -> Result<()> {
+        use crate::model::{Model, Tensor, TensorBytes};
+        use bonsai_gguf::{Metadata, MetadataArray, MetadataValue};
+
+        let geometry = Geometry {
+            embedding: 32,
+            feed_forward: 64,
+            heads: 1,
+            kv_heads: 1,
+            head: 256,
+            rope: 64,
+            rope_sections: [16, 16, 0, 0],
+            rope_base: 10_000.0,
+            epsilon: 1e-6,
+            ssm_head: 16,
+            ssm_keys: 1,
+            ssm_values: 2,
+            convolution: 4,
+        };
+        let make_weight = |name: &str, cols: usize, rows: usize| -> (String, Tensor) {
+            let bytes = vec![0_u8; cols * rows * size_of::<f32>()];
+            (
+                name.to_owned(),
+                Tensor {
+                    name: name.to_owned(),
+                    dimensions: vec![cols, rows],
+                    kind: 0,
+                    data: TensorBytes::Shared(Arc::from(bytes)),
+                },
+            )
+        };
+        let base_metadata = |weight_names: Vec<String>| -> Metadata {
+            [
+                ("prism.hadamard.version", MetadataValue::U64(1)),
+                ("prism.hadamard.block_size", MetadataValue::U64(16)),
+                (
+                    "prism.hadamard.transform",
+                    MetadataValue::String("normalized-sylvester-walsh-hadamard".to_owned()),
+                ),
+                (
+                    "prism.hadamard.axis",
+                    MetadataValue::String("input-last-dimension".to_owned()),
+                ),
+                (
+                    "prism.hadamard.sign_mode",
+                    MetadataValue::String("identity".to_owned()),
+                ),
+                (
+                    "prism.hadamard.weight_names",
+                    MetadataValue::Array(MetadataArray::String(weight_names)),
+                ),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect()
+        };
+
+        let mut tensors = BTreeMap::new();
+        let (name0, t0) = make_weight("blk.0.ffn_gate.weight", 32, 64);
+        tensors.insert(name0, t0);
+
+        // Unloaded MTP block 1 (layer_count = 1, block_count = 2) is skipped cleanly.
+        let model_ok = Model {
+            identity: "hadamard-mtp-skip-ok".to_owned(),
+            metadata: base_metadata(vec![
+                "blk.0.ffn_gate.weight".to_owned(),
+                "blk.1.nextn.draft_head.weight".to_owned(),
+                "blk.1.ffn_gate.weight".to_owned(),
+            ]),
+            tensors: tensors.clone(),
+        };
+        let transforms = Transforms::read(&model_ok, &geometry, 1, 2)?;
+        assert_eq!(transforms.weights.len(), 1);
+        assert!(transforms.weights.contains("blk.0.ffn_gate.weight"));
+
+        // With MTP enabled/absent (layer_count == block_count == 2), missing blk.1 weight fails.
+        assert!(Transforms::read(&model_ok, &geometry, 2, 2).is_err());
+
+        // Missing active-layer weight still fails.
+        let model_missing_active = Model {
+            identity: "hadamard-missing-active".to_owned(),
+            metadata: base_metadata(vec![
+                "blk.0.ffn_gate.weight".to_owned(),
+                "blk.0.ffn_up.weight".to_owned(),
+            ]),
+            tensors: tensors.clone(),
+        };
+        assert!(Transforms::read(&model_missing_active, &geometry, 1, 2).is_err());
+
+        // Out-of-range block index fails even when MTP block exists.
+        let model_oob = Model {
+            identity: "hadamard-oob".to_owned(),
+            metadata: base_metadata(vec![
+                "blk.0.ffn_gate.weight".to_owned(),
+                "blk.2.nextn.draft_head.weight".to_owned(),
+            ]),
+            tensors: tensors.clone(),
+        };
+        assert!(Transforms::read(&model_oob, &geometry, 1, 2).is_err());
+
+        // Duplicate skipped MTP entry still fails.
+        let model_dup = Model {
+            identity: "hadamard-dup-mtp".to_owned(),
+            metadata: base_metadata(vec![
+                "blk.0.ffn_gate.weight".to_owned(),
+                "blk.1.nextn.draft_head.weight".to_owned(),
+                "blk.1.nextn.draft_head.weight".to_owned(),
+            ]),
+            tensors,
+        };
+        assert!(Transforms::read(&model_dup, &geometry, 1, 2).is_err());
         Ok(())
     }
 }

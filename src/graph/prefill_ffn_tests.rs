@@ -1974,7 +1974,7 @@ fn sparse_heterogeneous_multi_rank_keeps_omitted_chain_lora_and_matches_zero_ulp
         ssm_values: 1,
         convolution: 4,
     };
-    let transforms = Transforms::read(&base_model, &geometry)?;
+    let transforms = Transforms::read(&base_model, &geometry, 4, 4)?;
     let inputs: Vec<Vec<f32>> = vec![
         (0..128)
             .map(|i| if i % 2 == 0 { 0.375 } else { -0.25 })
@@ -1994,7 +1994,7 @@ fn sparse_heterogeneous_multi_rank_keeps_omitted_chain_lora_and_matches_zero_ulp
         ];
         let mut blk1_exec = RecordingFfnExecutor {
             arithmetic,
-            transforms: Transforms::read(&base_model, &geometry)?,
+            transforms: Transforms::read(&base_model, &geometry, 4, 4)?,
             geometry: geometry.clone(),
             allow_chain_lora: true,
             chain_calls: 0,
@@ -2044,7 +2044,7 @@ fn sparse_heterogeneous_multi_rank_keeps_omitted_chain_lora_and_matches_zero_ulp
             ];
             let mut base_exec = RecordingFfnExecutor {
                 arithmetic,
-                transforms: Transforms::read(&base_model, &geometry)?,
+                transforms: Transforms::read(&base_model, &geometry, 4, 4)?,
                 geometry: geometry.clone(),
                 allow_chain_lora: true,
                 chain_calls: 0,
@@ -2063,7 +2063,7 @@ fn sparse_heterogeneous_multi_rank_keeps_omitted_chain_lora_and_matches_zero_ulp
             )?;
             let mut zero_exec = RecordingFfnExecutor {
                 arithmetic,
-                transforms: Transforms::read(&base_model, &geometry)?,
+                transforms: Transforms::read(&base_model, &geometry, 4, 4)?,
                 geometry: geometry.clone(),
                 allow_chain_lora: true,
                 chain_calls: 0,
@@ -2097,7 +2097,7 @@ fn sparse_heterogeneous_multi_rank_keeps_omitted_chain_lora_and_matches_zero_ulp
             };
             let mut active_exec = RecordingFfnExecutor {
                 arithmetic,
-                transforms: Transforms::read(&base_model, &geometry)?,
+                transforms: Transforms::read(&base_model, &geometry, 4, 4)?,
                 geometry: geometry.clone(),
                 allow_chain_lora: true,
                 chain_calls: 0,
@@ -2136,7 +2136,7 @@ fn sparse_heterogeneous_multi_rank_keeps_omitted_chain_lora_and_matches_zero_ulp
             );
             let mut tile_exec = RecordingFfnExecutor {
                 arithmetic,
-                transforms: Transforms::read(&base_model, &geometry)?,
+                transforms: Transforms::read(&base_model, &geometry, 4, 4)?,
                 geometry: geometry.clone(),
                 allow_chain_lora: true,
                 chain_calls: 0,
@@ -2177,7 +2177,7 @@ fn sparse_heterogeneous_multi_rank_keeps_omitted_chain_lora_and_matches_zero_ulp
     let make_exec = |allow_chain_lora: bool| -> Result<RecordingFfnExecutor> {
         Ok(RecordingFfnExecutor {
             arithmetic: Arithmetic::Source,
-            transforms: Transforms::read(&base_model, &geometry)?,
+            transforms: Transforms::read(&base_model, &geometry, 4, 4)?,
             geometry: geometry.clone(),
             allow_chain_lora,
             chain_calls: 0,

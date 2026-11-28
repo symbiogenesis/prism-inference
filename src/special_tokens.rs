@@ -5,7 +5,7 @@
 //! [`crate::tokenizer::Tokenizer::encode_with_special_tokens`] can explicitly
 //! apply its insertion declarations to a complete text input.
 
-use bonsai_gguf::{Metadata, MetadataValue};
+use bonsai_gguf::{Metadata, MetadataArray, MetadataValue};
 
 use crate::{Result, invalid, runtime::Generation};
 
@@ -14,16 +14,21 @@ const BOS: &str = "tokenizer.ggml.bos_token_id";
 const PADDING: &str = "tokenizer.ggml.padding_token_id";
 const EOT: &str = "tokenizer.ggml.eot_token_id";
 const EOM: &str = "tokenizer.ggml.eom_token_id";
+const EOG_IDS: &str = "tokenizer.ggml.eog_token_ids";
 const ADD_BOS: &str = "tokenizer.ggml.add_bos_token";
 const ADD_EOS: &str = "tokenizer.ggml.add_eos_token";
+const MAX_STOPS: usize = 256;
 
 /// Validated GGUF declarations for special tokens and model generation stops.
 ///
 /// IDs must use the GGUF `UINT32` type and lie within the decoder vocabulary.
-/// EOS is required. Explicit EOT and EOM declarations join EOS in the stop set;
-/// aliases are valid and are deduplicated without inventing additional stops.
-/// Optional insertion flags preserve absence rather than choosing a tokenizer
-/// default. This type does not insert BOS/EOS into caller-provided token input.
+/// EOS is required. When `tokenizer.ggml.eog_token_ids` is present, its
+/// `UINT32` array is authoritative (including an empty array) without falling
+/// back to EOS/EOT/EOM; otherwise explicit EOT and EOM declarations join EOS
+/// in the stop set. Aliases are valid and deduplicated without inventing
+/// additional stops. Optional insertion flags preserve absence rather than
+/// choosing a tokenizer default. This type does not insert BOS/EOS into
+/// caller-provided token input.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpecialTokens {
     vocab_size: usize,
@@ -34,20 +39,22 @@ pub struct SpecialTokens {
     eom_token: Option<u32>,
     add_bos_token: Option<bool>,
     add_eos_token: Option<bool>,
-    stops: [u32; 3],
-    stop_count: usize,
+    stops: Vec<u32>,
+    explicit_eog: bool,
 }
 
 impl SpecialTokens {
     /// Read the explicit special-token contract for this decoder vocabulary.
     ///
-    /// EOS, optional BOS/padding/EOT/EOM, and optional BOS/EOS insertion flags
-    /// are checked even when a caller does not use a particular declaration.
-    /// Other tokenizer metadata is outside this contract and is not inspected.
+    /// EOS, optional BOS/padding/EOT/EOM/`eog_token_ids`, and optional BOS/EOS
+    /// insertion flags are checked even when a caller does not use a particular
+    /// declaration. Other tokenizer metadata is outside this contract and is not
+    /// inspected.
     ///
     /// # Errors
-    /// Rejects an empty vocabulary, missing EOS, an incorrectly typed ID or
-    /// flag, an out-of-vocabulary ID, or enabled BOS insertion without BOS.
+    /// Rejects an empty vocabulary, missing EOS, an incorrectly typed ID, EOG
+    /// array, or flag, an out-of-vocabulary ID, more than 256 distinct EOG IDs,
+    /// enabled BOS insertion without BOS, or an allocation failure.
     pub fn from_metadata(metadata: &Metadata, vocab_size: usize) -> Result<Self> {
         if vocab_size == 0 {
             return Err(invalid("special tokens require a nonempty vocabulary"));
@@ -64,14 +71,20 @@ impl SpecialTokens {
             return Err(invalid(format!("{ADD_BOS} requires {BOS}")));
         }
 
-        let mut stops = [end_of_sequence; 3];
-        let mut stop_count = 1;
-        for token in [end_of_turn, end_of_message].into_iter().flatten() {
-            if !stops[..stop_count].contains(&token) {
-                stops[stop_count] = token;
-                stop_count += 1;
-            }
-        }
+        let (stops, explicit_eog) =
+            if let Some(explicit) = explicit_eog_token_ids(metadata, vocab_size)? {
+                (explicit, true)
+            } else {
+                let mut fallback = Vec::new();
+                fallback.try_reserve_exact(3)?;
+                fallback.push(end_of_sequence);
+                for token in [end_of_turn, end_of_message].into_iter().flatten() {
+                    if !fallback.contains(&token) {
+                        fallback.push(token);
+                    }
+                }
+                (fallback, false)
+            };
         Ok(Self {
             vocab_size,
             eos_token: end_of_sequence,
@@ -82,7 +95,7 @@ impl SpecialTokens {
             add_bos_token: insert_beginning,
             add_eos_token: insert_end,
             stops,
-            stop_count,
+            explicit_eog,
         })
     }
 
@@ -138,10 +151,20 @@ impl SpecialTokens {
         self.add_eos_token
     }
 
-    /// Deduplicated explicit generation stops, ordered EOS, then EOT, then EOM.
+    /// Whether the model explicitly declared `tokenizer.ggml.eog_token_ids`.
+    #[must_use]
+    pub const fn has_explicit_eog_tokens(&self) -> bool {
+        self.explicit_eog
+    }
+
+    /// Deduplicated explicit generation stops.
+    ///
+    /// When `tokenizer.ggml.eog_token_ids` is present, returns its validated
+    /// sequence verbatim (preserving order, including empty). Otherwise returns
+    /// EOS, then EOT, then EOM.
     #[must_use]
     pub fn stop_tokens(&self) -> &[u32] {
-        &self.stops[..self.stop_count]
+        &self.stops
     }
 
     /// Build bounded generation options from model and caller stop declarations.
@@ -203,4 +226,34 @@ fn flag(metadata: &Metadata, key: &str) -> Result<Option<bool>> {
         Some(MetadataValue::Bool(value)) => Ok(Some(*value)),
         Some(_) => Err(invalid(format!("{key} must have GGUF BOOL type"))),
     }
+}
+
+pub(crate) fn explicit_eog_token_ids(
+    metadata: &Metadata,
+    vocab_size: usize,
+) -> Result<Option<Vec<u32>>> {
+    let Some(value) = metadata.get(EOG_IDS) else {
+        return Ok(None);
+    };
+    let Some(MetadataArray::U32(ids)) = value.as_array() else {
+        return Err(invalid(format!("{EOG_IDS} must have GGUF UINT32 array type")));
+    };
+    let mut deduped = Vec::new();
+    deduped.try_reserve_exact(ids.len().min(MAX_STOPS))?;
+    for &id in ids {
+        if !usize::try_from(id).is_ok_and(|idx| idx < vocab_size) {
+            return Err(invalid(format!(
+                "{EOG_IDS} contains an ID outside the vocabulary"
+            )));
+        }
+        if !deduped.contains(&id) {
+            if deduped.len() == MAX_STOPS {
+                return Err(invalid(format!(
+                    "{EOG_IDS} exceeds {MAX_STOPS} distinct stop IDs"
+                )));
+            }
+            deduped.push(id);
+        }
+    }
+    Ok(Some(deduped))
 }

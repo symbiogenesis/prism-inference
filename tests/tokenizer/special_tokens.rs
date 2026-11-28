@@ -8,6 +8,7 @@ const BOS: &str = "tokenizer.ggml.bos_token_id";
 const PADDING: &str = "tokenizer.ggml.padding_token_id";
 const EOT: &str = "tokenizer.ggml.eot_token_id";
 const EOM: &str = "tokenizer.ggml.eom_token_id";
+const EOG_IDS: &str = "tokenizer.ggml.eog_token_ids";
 const ADD_BOS: &str = "tokenizer.ggml.add_bos_token";
 const ADD_EOS: &str = "tokenizer.ggml.add_eos_token";
 
@@ -214,5 +215,56 @@ fn generation_stop_policy_is_independent_of_special_input_insertion_flags() -> R
         let tokens = SpecialTokens::from_metadata(&metadata, 8)?;
         assert_eq!(tokens.generation(1, &[6])?.stop_tokens, [7, 1, 2, 6]);
     }
+    Ok(())
+}
+
+#[test]
+fn explicit_eog_token_ids_override_legacy_stops_including_empty_set() -> Result<()> {
+    let base = SpecialTokens::from_metadata(&metadata(), 8)?;
+    assert!(!base.has_explicit_eog_tokens());
+    assert_eq!(base.stop_tokens(), &[7]);
+
+    // Explicitly empty EOG array is valid and authoritative (overrides EOS/EOT/EOM).
+    let mut empty_eog = metadata();
+    empty_eog.insert(EOT.to_owned(), MetadataValue::U32(1));
+    empty_eog.insert(EOM.to_owned(), MetadataValue::U32(2));
+    empty_eog.insert(
+        EOG_IDS.to_owned(),
+        MetadataValue::Array(MetadataArray::U32(Vec::new())),
+    );
+    let empty_tokens = SpecialTokens::from_metadata(&empty_eog, 8)?;
+    assert!(empty_tokens.has_explicit_eog_tokens());
+    assert_eq!(empty_tokens.stop_tokens(), [0_u32; 0]);
+    assert_eq!(empty_tokens.generation(4, &[5, 5, 6])?.stop_tokens, [5, 6]);
+
+    // Explicit non-empty EOG array preserves order and deduplicates aliases.
+    let mut multi_eog = metadata();
+    multi_eog.insert(EOT.to_owned(), MetadataValue::U32(1));
+    multi_eog.insert(
+        EOG_IDS.to_owned(),
+        MetadataValue::Array(MetadataArray::U32(vec![4, 2, 4, 6])),
+    );
+    let multi_tokens = SpecialTokens::from_metadata(&multi_eog, 8)?;
+    assert!(multi_tokens.has_explicit_eog_tokens());
+    assert_eq!(multi_tokens.stop_tokens(), &[4, 2, 6]);
+    assert_eq!(multi_tokens.generation(4, &[2, 0])?.stop_tokens, [4, 2, 6, 0]);
+
+    // Reject wrong types, out-of-vocab IDs, and > 256 distinct IDs.
+    for wrong in [
+        MetadataValue::U32(4),
+        MetadataValue::Array(MetadataArray::I32(vec![4])),
+        MetadataValue::Array(MetadataArray::String(vec!["4".into()])),
+        MetadataValue::Array(MetadataArray::U32(vec![8])),
+    ] {
+        let mut bad = metadata();
+        bad.insert(EOG_IDS.to_owned(), wrong);
+        assert!(SpecialTokens::from_metadata(&bad, 8).is_err());
+    }
+    let mut too_many = metadata();
+    too_many.insert(
+        EOG_IDS.to_owned(),
+        MetadataValue::Array(MetadataArray::U32((0..=256).collect())),
+    );
+    assert!(SpecialTokens::from_metadata(&too_many, 257).is_err());
     Ok(())
 }

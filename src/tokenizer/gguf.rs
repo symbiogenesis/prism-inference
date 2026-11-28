@@ -7,6 +7,7 @@
 //! `src/llama-vocab.cpp`; upstream MIT attribution is retained in
 //! `tools/prism/upstream/LICENSE`.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
@@ -247,7 +248,9 @@ pub struct GgufTokenizer {
     escape_spaces: bool,
     lowercase: bool,
     strip_accents: bool,
+    nfc: bool,
     ignore_merges: bool,
+    eog_tokens: Option<Vec<u32>>,
 }
 
 fn text<'a>(metadata: &'a Metadata, name: &str) -> Option<&'a str> {
@@ -446,6 +449,8 @@ impl GgufTokenizer {
         )?;
         let specials = SpecialIndex::new(tokens, &types, true);
         let user_defined = SpecialIndex::new(tokens, &types, false);
+        let nfc = flag(metadata, "normalizer.nfc", false)?;
+        let eog_tokens = crate::special_tokens::explicit_eog_token_ids(metadata, count)?;
         Ok(Self {
             family,
             model: model.to_owned(),
@@ -484,7 +489,9 @@ impl GgufTokenizer {
             escape_spaces: family == Family::Spm || family == Family::Unigram || pre == "gemma4",
             lowercase,
             strip_accents: flag(metadata, "normalizer.strip_accents", lowercase)?,
+            nfc,
             ignore_merges: matches!(pre, "llama3" | "llama-v3" | "llama-bpe"),
+            eog_tokens,
         })
     }
 
@@ -511,6 +518,12 @@ impl GgufTokenizer {
     #[must_use]
     pub const fn bos_token(&self) -> Option<u32> {
         self.bos
+    }
+
+    /// Authoritative model-declared EOG token IDs (`tokenizer.ggml.eog_token_ids`), if present.
+    #[must_use]
+    pub fn explicit_eog_tokens(&self) -> Option<&[u32]> {
+        self.eog_tokens.as_deref()
     }
 
     /// Encodes a UTF-8 request, with explicit source special-token policies.
@@ -779,15 +792,20 @@ impl GgufTokenizer {
         if self.model == "hybriddna" && input.contains("<dna>") {
             return self.dna(input, output);
         }
-        let text = if self.escape_spaces {
-            input.replace(' ', "▁")
+        let normalized: Cow<'_, str> = if self.nfc && !input.is_ascii() {
+            Cow::Owned(input.nfc().map(|(ch, _)| ch).collect())
         } else {
-            input.to_owned()
+            Cow::Borrowed(input)
+        };
+        let text: Cow<'_, str> = if self.escape_spaces {
+            Cow::Owned(normalized.replace(' ', "▁"))
+        } else {
+            normalized
         };
         let pieces = if self.pre == "qwen35" {
             Qwen35PreTokenizer::new().split(&text)?
         } else {
-            let mut pieces = vec![text.as_str()];
+            let mut pieces = vec![text.as_ref()];
             for regex in &self.regexes {
                 let mut split = Vec::new();
                 for piece in pieces {
@@ -1645,6 +1663,71 @@ mod tests {
             .to_owned();
         assert!(pre_preview.len() <= MAX_DIAGNOSTIC_PREVIEW_BYTES);
         assert!(pre_preview.ends_with("..."));
+        Ok(())
+    }
+
+    #[test]
+    fn bpe_normalizer_nfc_and_explicit_eog_follow_metadata_declarations() -> Result<()> {
+        let alphabet = byte_alphabet()?;
+        let byte_sym = |b: u8| alphabet[usize::from(b)].to_string();
+        let tokens = vec![
+            "?".to_owned(),
+            byte_sym(b'e'),
+            byte_sym(0xcc),
+            byte_sym(0x81),
+            byte_sym(0xc3),
+            byte_sym(0xa9),
+        ];
+        let mut base = Metadata::from([
+            ("tokenizer.ggml.model".into(), "gpt2".into()),
+            ("tokenizer.ggml.pre".into(), "gpt-2".into()),
+            (
+                "tokenizer.ggml.tokens".into(),
+                MetadataValue::Array(MetadataArray::String(tokens)),
+            ),
+            ("tokenizer.ggml.merges".into(), Vec::<String>::new().into()),
+            ("tokenizer.ggml.unknown_token_id".into(), 0_u32.into()),
+            ("tokenizer.ggml.add_space_prefix".into(), false.into()),
+            ("tokenizer.ggml.add_bos_token".into(), false.into()),
+            ("tokenizer.ggml.add_eos_token".into(), false.into()),
+            ("tokenizer.ggml.normalizer.lowercase".into(), false.into()),
+            ("tokenizer.ggml.normalizer.strip_accents".into(), false.into()),
+        ]);
+        // Without NFC, NFD `e\u{0301}` encodes [1, 2, 3] while NFC `\u{00e9}` encodes [4, 5].
+        let raw_tok = GgufTokenizer::from_metadata(&base, 6)?;
+        assert_eq!(raw_tok.explicit_eog_tokens(), None);
+        let raw_composed = raw_tok.encode("\u{00e9}".as_bytes(), false, false)?;
+        let raw_decomposed = raw_tok.encode("e\u{0301}".as_bytes(), false, false)?;
+        assert_eq!(raw_composed, [4, 5]);
+        assert_eq!(raw_decomposed, [1, 2, 3]);
+
+        base.insert("tokenizer.ggml.normalizer.nfc".into(), true.into());
+        base.insert(
+            "tokenizer.ggml.eog_token_ids".into(),
+            MetadataValue::Array(MetadataArray::U32(vec![3, 1, 3])),
+        );
+        let nfc_tok = GgufTokenizer::from_metadata(&base, 6)?;
+        assert_eq!(nfc_tok.explicit_eog_tokens(), Some([3, 1].as_slice()));
+        let nfc_composed = nfc_tok.encode("\u{00e9}".as_bytes(), false, false)?;
+        let nfc_decomposed = nfc_tok.encode("e\u{0301}".as_bytes(), false, false)?;
+        assert_eq!(nfc_composed, [4, 5]);
+        assert_eq!(nfc_decomposed, [4, 5]);
+
+        base.insert(
+            "tokenizer.ggml.eog_token_ids".into(),
+            MetadataValue::Array(MetadataArray::U32(Vec::new())),
+        );
+        let empty_eog = GgufTokenizer::from_metadata(&base, 6)?;
+        assert_eq!(empty_eog.explicit_eog_tokens(), Some([].as_slice()));
+
+        base.insert(
+            "tokenizer.ggml.eog_token_ids".into(),
+            MetadataValue::Array(MetadataArray::U32(vec![6])),
+        );
+        assert!(GgufTokenizer::from_metadata(&base, 6).is_err());
+
+        base.insert("tokenizer.ggml.eog_token_ids".into(), 1_u32.into());
+        assert!(GgufTokenizer::from_metadata(&base, 6).is_err());
         Ok(())
     }
 }

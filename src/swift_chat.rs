@@ -331,6 +331,7 @@ impl SwiftChatSession {
             || add_eos_invalid
             || special.eot_token().is_some()
             || special.eom_token().is_some()
+            || special.has_explicit_eog_tokens()
         {
             return Err(invalid(
                 "Swift special-token declarations differ from the pin",

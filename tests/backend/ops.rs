@@ -1153,7 +1153,11 @@ fn run_hadamard_ne3_broadcast_case(
                 for row in 0..n {
                     let mut expected = 0.0_f64;
                     for k in 0..n {
-                        expected += f64::from(h[row * n + k]) * f64::from(x[x_off + k]);
+                        expected = f64::mul_add(
+                            f64::from(h[row * n + k]),
+                            f64::from(x[x_off + k]),
+                            expected,
+                        );
                     }
                     let got = f64::from(actual[x_off + row]);
                     assert!(

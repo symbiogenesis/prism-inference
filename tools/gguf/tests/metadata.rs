@@ -445,3 +445,112 @@ fn verified_model_rejects_trailing_bytes_gaps_and_dirty_padding() -> Result<()> 
     dir.close()?;
     Ok(())
 }
+
+#[test]
+fn verified_model_tight_layout_covers_empty_tensors_first_offset_mid_pad_and_multichunk()
+-> Result<()> {
+    let dir = ScratchDirectory::new()?;
+    let build_aligned = |alignment: u32,
+                         tensors: &[(&str, &[u64], u32, u64)],
+                         extra_tail: &[u8]|
+     -> Result<(Vec<u8>, usize)> {
+        let align_usize = usize::try_from(alignment)?;
+        let mut bytes = 0x4655_4747_u32.to_le_bytes().to_vec();
+        bytes.extend(3_u32.to_le_bytes());
+        bytes.extend(u64::try_from(tensors.len())?.to_le_bytes());
+        let kv_count = if alignment == 32 { 1_u64 } else { 2_u64 };
+        bytes.extend(kv_count.to_le_bytes());
+        bytes.extend(text("general.architecture")?);
+        bytes.extend(8_u32.to_le_bytes());
+        bytes.extend(text("qwen35")?);
+        if alignment != 32 {
+            bytes.extend(text("general.alignment")?);
+            bytes.extend(4_u32.to_le_bytes());
+            bytes.extend(alignment.to_le_bytes());
+        }
+        for &(name, dims, kind, offset) in tensors {
+            bytes.extend(text(name)?);
+            bytes.extend(u32::try_from(dims.len())?.to_le_bytes());
+            for &d in dims {
+                bytes.extend(d.to_le_bytes());
+            }
+            bytes.extend(kind.to_le_bytes());
+            bytes.extend(offset.to_le_bytes());
+        }
+        let data_start = if tensors.is_empty() {
+            bytes.len()
+        } else {
+            bytes.len().next_multiple_of(align_usize)
+        };
+        bytes.resize(data_start, 0);
+        if let Some(&(_, dims, _, offset)) = tensors.last() {
+            let elems: u64 = dims.iter().product();
+            let last_end = usize::try_from(offset)? + usize::try_from(elems)? * 4;
+            bytes.resize(data_start + last_end, 0);
+        }
+        bytes.extend_from_slice(extra_tail);
+        Ok((bytes, data_start))
+    };
+    let check_ok = |name: &str, bytes: &[u8]| -> Result<()> {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes)?;
+        let len = u64::try_from(bytes.len())?;
+        let hash = hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
+        let _ = VerifiedModel::open(&path, "Stock", len, &hash, 16_384)?;
+        Ok(())
+    };
+    let check_err = |name: &str, bytes: &[u8]| -> Result<()> {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes)?;
+        let len = u64::try_from(bytes.len())?;
+        let hash = hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
+        assert!(
+            VerifiedModel::open(&path, "Stock", len, &hash, 16_384).is_err(),
+            "expected VerifiedModel::open to reject {name}"
+        );
+        #[cfg(feature = "report")]
+        assert!(
+            bonsai_gguf::inspect(&path, "Stock", false, len, &hash).is_err(),
+            "expected inspect to reject {name}"
+        );
+        Ok(())
+    };
+
+    // Empty-tensor GGUF: exact header and zero-padded-to-alignment succeed; dirty/trailing fail.
+    let (empty_exact, header_end) = build_aligned(32, &[], &[])?;
+    check_ok("empty-exact.gguf", &empty_exact)?;
+    let align_pad = header_end.next_multiple_of(32) - header_end;
+    assert!(align_pad > 0);
+    let (empty_padded, _) = build_aligned(32, &[], &vec![0_u8; align_pad])?;
+    check_ok("empty-padded.gguf", &empty_padded)?;
+    let mut empty_dirty = empty_padded.clone();
+    let dirty_pos = empty_dirty.len() - 1;
+    empty_dirty[dirty_pos] = 0x11;
+    check_err("empty-dirty.gguf", &empty_dirty)?;
+    let mut empty_trailing = empty_padded;
+    empty_trailing.push(0);
+    check_err("empty-trailing.gguf", &empty_trailing)?;
+
+    // Non-zero first tensor offset is rejected.
+    let (shifted_first, _) = build_aligned(32, &[("w", &[1], 0, 32)], &[])?;
+    check_err("shifted-first.gguf", &shifted_first)?;
+
+    // Inter-tensor zero padding succeeds, dirty mid padding fails.
+    let (two_clean, two_data_start) =
+        build_aligned(32, &[("a", &[1], 0, 0), ("b", &[1], 0, 32)], &[])?;
+    check_ok("two-clean.gguf", &two_clean)?;
+    let mut two_dirty = two_clean;
+    two_dirty[two_data_start + 15] = 0x55;
+    check_err("two-dirty-mid.gguf", &two_dirty)?;
+
+    // Multi-chunk verify_zero_range (> 4096 bytes) via 8192-byte alignment.
+    let (wide_clean, wide_data_start) =
+        build_aligned(8192, &[("a", &[1], 0, 0), ("b", &[1], 0, 8192)], &[])?;
+    check_ok("wide-clean.gguf", &wide_clean)?;
+    let mut wide_dirty = wide_clean;
+    wide_dirty[wide_data_start + 5000] = 0x7F;
+    check_err("wide-dirty-second-chunk.gguf", &wide_dirty)?;
+
+    dir.close()?;
+    Ok(())
+}

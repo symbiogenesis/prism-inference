@@ -531,3 +531,93 @@ fn stream_index_rejects_trailing_bytes_gaps_and_dirty_padding() {
         .is_err()
     );
 }
+
+#[test]
+fn stream_index_tight_layout_covers_empty_tensors_first_offset_multichunk_and_cancel() {
+    let empty_policy = IndexPolicy {
+        allow_zero_tensors: true,
+        allow_zero_metadata: true,
+        ..asr_policy()
+    };
+    let empty_exact = build_gguf(3, 32, &[], &[], 0);
+    assert_eq!(empty_exact.len(), 24);
+    assert!(read_index(&mut Cursor::new(&empty_exact), 24, &empty_policy).is_ok());
+
+    let mut empty_padded = empty_exact;
+    empty_padded.resize(32, 0);
+    assert!(read_index(&mut Cursor::new(&empty_padded), 32, &empty_policy).is_ok());
+
+    let mut empty_dirty = empty_padded.clone();
+    empty_dirty[31] = 0x11;
+    assert!(read_index(&mut Cursor::new(&empty_dirty), 32, &empty_policy).is_err());
+
+    let mut empty_trailing = empty_padded;
+    empty_trailing.push(0);
+    assert!(read_index(&mut Cursor::new(&empty_trailing), 33, &empty_policy).is_err());
+
+    // Non-zero first tensor offset is rejected.
+    let shifted_first = build_gguf(3, 32, &[(b"k", kv_u32(1))], &[(b"w", &[1], 0, 32)], 36);
+    assert!(
+        read_index(
+            &mut Cursor::new(&shifted_first),
+            u64::try_from(shifted_first.len()).unwrap(),
+            &asr_policy(),
+        )
+        .is_err()
+    );
+
+    // Multi-chunk verify_zero_range (> 4096 bytes) + cooperative cancellation inside verify_zero_range.
+    let wide_policy = IndexPolicy {
+        max_alignment: 8192,
+        ..asr_policy()
+    };
+    let wide_clean = build_gguf(
+        3,
+        8192,
+        &[(b"general.alignment", kv_u32(8192))],
+        &[(b"a", &[1], 0, 0), (b"b", &[1], 0, 8192)],
+        8196,
+    );
+    let wide_len = u64::try_from(wide_clean.len()).unwrap();
+    let mut polls = 0_usize;
+    assert!(
+        read_index_cancellable(
+            &mut Cursor::new(&wide_clean),
+            wide_len,
+            &wide_policy,
+            &mut || {
+                polls += 1;
+                false
+            }
+        )
+        .is_ok()
+    );
+    assert!(polls >= 6);
+
+    let mut wide_dirty = wide_clean.clone();
+    let second_chunk_pos = wide_dirty.len() - 8196 + 5000;
+    wide_dirty[second_chunk_pos] = 0x5A;
+    assert_eq!(
+        read_index(&mut Cursor::new(&wide_dirty), wide_len, &wide_policy)
+            .err()
+            .map(|err| err.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
+
+    let mut cancel_polls = 0_usize;
+    let cancel_at = polls - 2;
+    assert_eq!(
+        read_index_cancellable(
+            &mut Cursor::new(&wide_clean),
+            wide_len,
+            &wide_policy,
+            &mut || {
+                cancel_polls += 1;
+                cancel_polls >= cancel_at
+            }
+        )
+        .err()
+        .map(|err| err.kind()),
+        Some(io::ErrorKind::Interrupted)
+    );
+}

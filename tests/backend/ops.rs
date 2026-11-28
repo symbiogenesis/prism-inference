@@ -1051,7 +1051,9 @@ fn run_f32_cancellation_case(
 #[test]
 fn flash_attn_ext_honors_f32_value_accumulation_under_cancellation() -> Result<()> {
     for (d, nq, nk, gqa, kv_heads, batches, use_mask) in [
-        (64_usize, 1_usize, 32_usize, 1_usize, 1_usize, 1_usize, false),
+        (
+            64_usize, 1_usize, 32_usize, 1_usize, 1_usize, 1_usize, false,
+        ),
         (64, 3, 64, 4, 2, 2, true),
         (128, 2, 96, 2, 1, 1, true),
     ] {

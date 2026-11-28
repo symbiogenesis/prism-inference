@@ -1263,7 +1263,8 @@ mod tests {
     }
 
     #[test]
-    fn speculative_n_max_round_trips_or_omits_when_absent_and_rejects_invalid() -> Result<(), Rejection> {
+    fn speculative_n_max_round_trips_or_omits_when_absent_and_rejects_invalid()
+    -> Result<(), Rejection> {
         let plain = br#"{"messages":[{"role":"user","content":"hi"}]}"#;
         let plain_pending = super::AuthorizedHead {
             length: plain.len(),

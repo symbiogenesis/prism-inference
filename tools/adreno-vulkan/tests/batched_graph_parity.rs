@@ -3758,9 +3758,10 @@ fn live_fused_ffn_gate_up_swiglu_decode_and_4tok_parity() -> TestResult {
     for layer in 0..3 {
         for (idx, suffix) in ["ffn_gate.weight", "ffn_up.weight"].into_iter().enumerate() {
             let name = format!("blk.{layer}.{suffix}");
-            ptq1_model
-                .tensors
-                .insert(name.clone(), build_ptq1_tensor(&name, 256, 256, 30 + layer * 2 + idx)?);
+            ptq1_model.tensors.insert(
+                name.clone(),
+                build_ptq1_tensor(&name, 256, 256, 30 + layer * 2 + idx)?,
+            );
         }
     }
     let mut cpu_ptq1 = Qwen35::with_adapters_and_kv(

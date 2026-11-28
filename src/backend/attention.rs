@@ -70,8 +70,7 @@ impl CpuBackend {
         let value_info = self.info(values)?;
         let value_shape = value_info.shape;
         let value_data = self.values(values)?;
-        let use_f16_acc =
-            value_info.kind == 1 && int_param(&info.parameters, 3) != GGML_PREC_F32;
+        let use_f16_acc = value_info.kind == 1 && int_param(&info.parameters, 3) != GGML_PREC_F32;
         let mask = info.source_slots[3].map(|id| self.values(id)).transpose()?;
         let mask_shape = info.source_slots[3]
             .map(|id| self.info(id).map(|info| info.shape))

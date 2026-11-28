@@ -1514,7 +1514,10 @@ impl SwiftSession {
     ///
     /// # Errors
     /// Rejects invalid speculative bounds above [`MAX_SPECULATIVE_DRAFT_TOKENS`].
-    pub fn effective_suffix_config(&self, prompt: &PreparedChat) -> Result<Option<SuffixDraftConfig>> {
+    pub fn effective_suffix_config(
+        &self,
+        prompt: &PreparedChat,
+    ) -> Result<Option<SuffixDraftConfig>> {
         resolve_effective_suffix_config(
             self.cpu_speculation,
             prompt.speculative_max_draft,
@@ -3671,7 +3674,10 @@ mod tests {
             super::resolve_effective_suffix_config(Some(session_spec), Some(2), false, true)?,
             None
         );
-        assert!(super::resolve_effective_suffix_config(Some(session_spec), Some(9), false, false).is_err());
+        assert!(
+            super::resolve_effective_suffix_config(Some(session_spec), Some(9), false, false)
+                .is_err()
+        );
         Ok(())
     }
 }

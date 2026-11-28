@@ -247,7 +247,10 @@ fn explicit_eog_token_ids_override_legacy_stops_including_empty_set() -> Result<
     let multi_tokens = SpecialTokens::from_metadata(&multi_eog, 8)?;
     assert!(multi_tokens.has_explicit_eog_tokens());
     assert_eq!(multi_tokens.stop_tokens(), &[4, 2, 6]);
-    assert_eq!(multi_tokens.generation(4, &[2, 0])?.stop_tokens, [4, 2, 6, 0]);
+    assert_eq!(
+        multi_tokens.generation(4, &[2, 0])?.stop_tokens,
+        [4, 2, 6, 0]
+    );
 
     // Reject wrong types, out-of-vocab IDs, and > 256 distinct IDs.
     for wrong in [

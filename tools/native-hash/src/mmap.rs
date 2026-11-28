@@ -16,7 +16,11 @@ const HASH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const PREFETCH_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 
 #[cfg(any(windows, test))]
-pub(crate) const fn inward_align_range(first: usize, last: usize, page_size: usize) -> (usize, usize) {
+pub(crate) const fn inward_align_range(
+    first: usize,
+    last: usize,
+    page_size: usize,
+) -> (usize, usize) {
     if page_size == 0 || !page_size.is_power_of_two() || first >= last {
         return (first, first);
     }

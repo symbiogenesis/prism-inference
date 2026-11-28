@@ -331,7 +331,11 @@ fn parameter_close_variants(canonical: &str) -> Vec<String> {
         canonical.trim_start_matches('\n'),
         trimmed,
     ] {
-        if !candidate.is_empty() && !variants.iter().any(|existing: &String| existing == candidate) {
+        if !candidate.is_empty()
+            && !variants
+                .iter()
+                .any(|existing: &String| existing == candidate)
+        {
             variants.push(candidate.to_owned());
         }
     }
@@ -341,10 +345,7 @@ fn parameter_close_variants(canonical: &str) -> Vec<String> {
 
 fn parameter_close_nodes(canonical: &str, close_variants: &[String]) -> (Value, Value) {
     if close_variants.len() == 1 {
-        return (
-            op("until", vec![json!(canonical)]),
-            lit(canonical),
-        );
+        return (op("until", vec![json!(canonical)]), lit(canonical));
     }
     let choices = close_variants.iter().map(|v| lit(v)).collect();
     (
@@ -524,8 +525,7 @@ mod tests {
                 let mapped = map_captures(&captured.nodes, input.as_bytes())?;
                 assert_eq!(mapped.tool_calls.len(), 1);
                 assert_eq!(mapped.tool_calls[0].name, "query_entities");
-                let parsed_args: Value =
-                    serde_json::from_str(&mapped.tool_calls[0].arguments)?;
+                let parsed_args: Value = serde_json::from_str(&mapped.tool_calls[0].arguments)?;
                 assert_eq!(parsed_args["entity_type"], "Note");
                 assert_eq!(parsed_args["filters"], json!([]));
             }

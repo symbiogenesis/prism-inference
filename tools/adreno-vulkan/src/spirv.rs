@@ -4349,11 +4349,7 @@ struct Ptq1Q8_0Uvec4BlockInputs {
     act: Ptq1Q8_0Uvec4Act,
 }
 
-fn load_ptq1_uvec4_weight_words(
-    b: &mut ShaderBuilder,
-    weights_buf: u32,
-    wbase: u32,
-) -> [u32; 7] {
+fn load_ptq1_uvec4_weight_words(b: &mut ShaderBuilder, weights_buf: u32, wbase: u32) -> [u32; 7] {
     std::array::from_fn(|j| {
         if j == 0 {
             b.load_sb_u32(weights_buf, wbase)
@@ -8450,10 +8446,26 @@ pub fn pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(
             },
             |b, ((gw_scale, gw0, gw1), (uw_scale, uw0, uw1), act)| {
                 eval_pq2_q8k_uvec4_weights_with_act(
-                    b, gw_scale, gw0, gw1, &act, gate_acc, use_sdot, use_sdot_acc_sat, fused,
+                    b,
+                    gw_scale,
+                    gw0,
+                    gw1,
+                    &act,
+                    gate_acc,
+                    use_sdot,
+                    use_sdot_acc_sat,
+                    fused,
                 );
                 eval_pq2_q8k_uvec4_weights_with_act(
-                    b, uw_scale, uw0, uw1, &act, up_acc, use_sdot, use_sdot_acc_sat, fused,
+                    b,
+                    uw_scale,
+                    uw0,
+                    uw1,
+                    &act,
+                    up_acc,
+                    use_sdot,
+                    use_sdot_acc_sat,
+                    fused,
                 );
             },
         );
@@ -8690,10 +8702,24 @@ pub fn pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(
             },
             |b, ((gw_scale, gw0, gw1), (uw_scale, uw0, uw1), act)| {
                 eval_pq2_q8_0_uvec4_weights_with_act(
-                    b, gw_scale, gw0, gw1, &act, gate_acc, use_sdot, use_sdot_acc_sat,
+                    b,
+                    gw_scale,
+                    gw0,
+                    gw1,
+                    &act,
+                    gate_acc,
+                    use_sdot,
+                    use_sdot_acc_sat,
                 );
                 eval_pq2_q8_0_uvec4_weights_with_act(
-                    b, uw_scale, uw0, uw1, &act, up_acc, use_sdot, use_sdot_acc_sat,
+                    b,
+                    uw_scale,
+                    uw0,
+                    uw1,
+                    &act,
+                    up_acc,
+                    use_sdot,
+                    use_sdot_acc_sat,
                 );
             },
         );
@@ -8751,8 +8777,18 @@ fn pq2_q8_0_gate_up_4tok_group_step(
         let w_idx = b.uadd(tile_base, w_lane_off);
         let g_word = b.load_sb_u32(gate_buf, w_idx);
         let u_word = b.load_sb_u32(up_buf, w_idx);
-        let g_bytes = [g_word, b.ushr(g_word, c8), b.ushr(g_word, c16), b.ushr(g_word, c24)];
-        let u_bytes = [u_word, b.ushr(u_word, c8), b.ushr(u_word, c16), b.ushr(u_word, c24)];
+        let g_bytes = [
+            g_word,
+            b.ushr(g_word, c8),
+            b.ushr(g_word, c16),
+            b.ushr(g_word, c24),
+        ];
+        let u_bytes = [
+            u_word,
+            b.ushr(u_word, c8),
+            b.ushr(u_word, c16),
+            b.ushr(u_word, c24),
+        ];
 
         let act_w_off = b.const_u32(4 + pair_idx * 4);
         let aw_tokens: [[u32; 4]; 4] = std::array::from_fn(|k| {
@@ -8768,10 +8804,7 @@ fn pq2_q8_0_gate_up_4tok_group_step(
             ]
         });
 
-        for (raw_bytes, ints) in [
-            (g_bytes, &mut gate_ints),
-            (u_bytes, &mut up_ints),
-        ] {
+        for (raw_bytes, ints) in [(g_bytes, &mut gate_ints), (u_bytes, &mut up_ints)] {
             if use_sdot {
                 let packed_bytes = raw_bytes.map(|rb| swar_pack_4x2bit_to_4xi8(b, rb));
                 for (k, aws) in aw_tokens.iter().enumerate() {

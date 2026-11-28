@@ -1691,7 +1691,10 @@ mod tests {
             ("tokenizer.ggml.add_bos_token".into(), false.into()),
             ("tokenizer.ggml.add_eos_token".into(), false.into()),
             ("tokenizer.ggml.normalizer.lowercase".into(), false.into()),
-            ("tokenizer.ggml.normalizer.strip_accents".into(), false.into()),
+            (
+                "tokenizer.ggml.normalizer.strip_accents".into(),
+                false.into(),
+            ),
         ]);
         // Without NFC, NFD `e\u{0301}` encodes [1, 2, 3] while NFC `\u{00e9}` encodes [4, 5].
         let raw_tok = GgufTokenizer::from_metadata(&base, 6)?;

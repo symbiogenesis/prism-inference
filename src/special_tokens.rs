@@ -236,7 +236,9 @@ pub(crate) fn explicit_eog_token_ids(
         return Ok(None);
     };
     let Some(MetadataArray::U32(ids)) = value.as_array() else {
-        return Err(invalid(format!("{EOG_IDS} must have GGUF UINT32 array type")));
+        return Err(invalid(format!(
+            "{EOG_IDS} must have GGUF UINT32 array type"
+        )));
     };
     let mut deduped = Vec::new();
     deduped.try_reserve_exact(ids.len().min(MAX_STOPS))?;

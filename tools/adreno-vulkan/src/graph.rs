@@ -5583,16 +5583,17 @@ impl VulkanBatchedGraphExecutor {
         if tokens > 1 {
             let q8_pipe = match (self.resolved_pinned_arithmetic, encoding) {
                 (false, _) => self.pipelines.quant_q8_0_source_batched,
-                (true, WeightEncoding::Ptq1Q8_0) => {
-                    self.pipelines.quant_q8_0_pinned_native_batched
-                }
+                (true, WeightEncoding::Ptq1Q8_0) => self.pipelines.quant_q8_0_pinned_native_batched,
                 (true, _) => self.pipelines.quant_q8_0_pinned_batched,
             };
             self.batch_recorder.push(
                 q8_pipe,
                 &q8_bufs,
                 &[q8_blocks, tokens_u32],
-                checked_grid(&self.device, [q8_blocks.div_ceil(WORKGROUP_X), tokens_u32, 1])?,
+                checked_grid(
+                    &self.device,
+                    [q8_blocks.div_ceil(WORKGROUP_X), tokens_u32, 1],
+                )?,
                 barrier,
             );
         } else {
@@ -5735,7 +5736,10 @@ impl VulkanBatchedGraphExecutor {
                 BufferSpan::whole(mid_buf),
             ],
             &[rows_u32, blocks_u32, tokens_u32, act_words],
-            checked_grid(&self.device, [rows_u32.div_ceil(WORKGROUP_X), tok_tiles_y, 1])?,
+            checked_grid(
+                &self.device,
+                [rows_u32.div_ceil(WORKGROUP_X), tok_tiles_y, 1],
+            )?,
         );
         Ok(true)
     }
@@ -6067,9 +6071,9 @@ impl VulkanBatchedGraphExecutor {
         };
         let has_active_lora = self.multi_rank_scale.is_some_and(|s| s != 0.0);
         let needs_norm_out = !allow_skip_norm_out
-            || targets
-                .iter()
-                .any(|(w, _)| !w.rotated || w.grouped_ssm || (w.multi_rank.is_some() && has_active_lora));
+            || targets.iter().any(|(w, _)| {
+                !w.rotated || w.grouped_ssm || (w.multi_rank.is_some() && has_active_lora)
+            });
         let write_norm = u32::from(needs_norm_out);
 
         let (pipe, act_buf, basis_kind) = if needs_q8k {

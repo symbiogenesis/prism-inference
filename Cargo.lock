@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "bonsai-gguf"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "bonsai-native-hash",
  "bonsai-ternary",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "bonsai-native-hash"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "sha2",
  "windows-sys",
@@ -130,14 +130,14 @@ dependencies = [
 
 [[package]]
 name = "bonsai-neon-dot"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "bonsai-ternary",
 ]
 
 [[package]]
 name = "bonsai-prism"
-version = "0.1.11"
+version = "0.1.12"
 
 [[package]]
 name = "bonsai-rust-trial"
@@ -145,13 +145,13 @@ version = "0.1.0"
 
 [[package]]
 name = "bonsai-ternary"
-version = "0.1.8"
+version = "0.1.9"
 
 [[package]]
 name = "bonsai-windows-credentials"
-version = "0.1.10"
+version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "923fe8b26a4d228a010fdf94021f315cad49141ae8d7b7fd52f1908f40d5c4f1"
+checksum = "cfba10fa2dc216386c482552662c7818dd72279ba42291d28f5638bd4fa1be8c"
 dependencies = [
  "bonsai-native-hash",
  "hex",
@@ -161,9 +161,9 @@ dependencies = [
 
 [[package]]
 name = "bonsai-windows-process"
-version = "0.1.9"
+version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3b83152c67168f19cb02cbc2de97689428a1502e7b67010178798ed9c527efb"
+checksum = "fe9be95f14ccbac4d1c413ae71fe94b30db6d0e2646d5f4f857db512f7fd775a"
 dependencies = [
  "hex",
  "windows-sys",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "prism-inference"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "aho-corasick",
  "base64ct",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "prism-inference-server"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "bonsai-adreno-vulkan",
  "bonsai-hexagon-native",
@@ -1133,9 +1133,9 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.9.1"
+version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zmij"

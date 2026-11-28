@@ -13379,8 +13379,10 @@ pub fn gdn_step_4row_d128_vec4_f32_with_subgroup(use_subgroup_shuffle: bool) -> 
     b.finish_with_local_size([32, 4, 1])
 }
 
-/// Emits specialized `head_dim == 128` 4-row/workgroup (`[32, 4, 1]`) `vec4` batched F32 GDN scan
-/// with `1 KiB` cooperative `Q`/`K` workgroup staging (`4x` fewer `Q`/`K` global reads across 4 rows).
+/// Emits specialized `head_dim == 128` 4-row/workgroup (`[32, 4, 1]`) `vec4` batched F32 GDN scan.
+///
+/// Uses `4 KiB` cooperative 4-token `Q`/`K` workgroup staging (`4x` fewer `Q`/`K` global reads
+/// across 4 rows and `4x` fewer dynamic workgroup barriers, `0 ULP`).
 ///
 /// Bindings: `0` read-write `matrix_state` (`vec4`), `1` read-only `qkv_in` (`vec4`),
 /// `2` read-only `alpha_decay` (`f32`), `3` read-only `beta` (`f32`), `4` writable `out` (`f32`).
@@ -13389,7 +13391,7 @@ pub fn gdn_step_4row_d128_vec4_f32_with_subgroup(use_subgroup_shuffle: bool) -> 
 #[must_use]
 #[expect(
     clippy::too_many_lines,
-    reason = "Specialized head_dim == 128 4-row/workgroup vec4 batched GDN scan with 1 KiB Q/K shared staging."
+    reason = "Specialized head_dim == 128 4-row/workgroup vec4 batched GDN scan with 4 KiB 4-token Q/K shared staging."
 )]
 pub fn gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 5);
@@ -13400,7 +13402,7 @@ pub fn gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(use_subgroup_shuffle: b
     let beta_buf = b.storage_buffer(3, ElemType::F32, AccessMode::ReadOnly);
     let out_buf = b.storage_buffer(4, ElemType::F32, AccessMode::ReadWrite);
     let wg_reduce = (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(128));
-    let smem_qk = b.workgroup_vec4_array(64);
+    let smem_qk = b.workgroup_vec4_array(256);
 
     let lid_vec = b.local_invocation_id();
     let wid_vec = b.workgroup_id();
@@ -13421,6 +13423,7 @@ pub fn gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(use_subgroup_shuffle: b
     let c2 = b.const_u32(2);
     let c3 = b.const_u32(3);
     let c4 = b.const_u32(4);
+    let c6 = b.const_u32(6);
     let c32 = b.const_u32(32);
     let c128 = b.const_u32(128);
 
@@ -13475,96 +13478,107 @@ pub fn gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(use_subgroup_shuffle: b
             b.store_var(k_regs[ci], f_zero);
         }
 
-        let is_wy0 = b.u_eq(wy, c0);
-        let is_wy1 = b.u_eq(wy, c1);
         let is_sub0 = b.u_eq(sub_lane, c0);
-        let k_smem_idx = b.uadd(c32, sub_lane);
+        let stage_smem_base = b.ushl(wy, c6);
+        let q_stage_smem = b.uadd(stage_smem_base, sub_lane);
+        let k_stage_smem = b.uadd(q_stage_smem, c32);
 
-        b.emit_for_range(c0, tokens, c1, |b, tok| {
-            let tok_qkv_vec_base = b.umul(tok, channel_vecs);
-            let q_vec_base = b.uadd(tok_qkv_vec_base, kh_vec);
-            let k_vec_base = b.uadd(q_vec_base, key_vec_width);
-            let v_tok_base = b.uadd(tok_qkv_vec_base, two_key_vec_width);
-            let v_head_tok = b.uadd(v_tok_base, v_head_vec_base);
-            let v_vec_idx = b.uadd(v_head_tok, v_vec_off);
-            let head_tok_base = b.umul(tok, v_heads);
-            let gate_idx = b.uadd(head_tok_base, vh);
-            let tok_val_base = b.umul(tok, val_width);
-            let out_idx = b.uadd(tok_val_base, v_rel);
-
-            let decay = b.load_sb_f32(alpha_buf, gate_idx);
-            let beta_val = b.load_sb_f32(beta_buf, gate_idx);
-            let v_vec = b.load_sb_vec4(qkv_buf, v_vec_idx);
-            let v_comps = [0_u32, 1, 2, 3].map(|c| b.composite_extract(b.f32_t, v_vec, c));
-            let v_val = select_four_f32(b, v_comp, v_comps);
-
-            b.emit_if(is_wy0, |b| {
+        b.emit_for_range(c0, tokens, c4, |b, tok_base| {
+            let stage_tok = b.uadd(tok_base, wy);
+            let stage_in_bounds = b.u_lt(stage_tok, tokens);
+            b.emit_if(stage_in_bounds, |b| {
+                let tok_qkv_vec_base = b.umul(stage_tok, channel_vecs);
+                let q_vec_base = b.uadd(tok_qkv_vec_base, kh_vec);
+                let k_vec_base = b.uadd(q_vec_base, key_vec_width);
                 let q_vidx = b.uadd(q_vec_base, sub_lane);
-                let qv = b.load_sb_vec4(qkv_buf, q_vidx);
-                b.store_wg_vec4(smem_qk, sub_lane, qv);
-            });
-            b.emit_if(is_wy1, |b| {
                 let k_vidx = b.uadd(k_vec_base, sub_lane);
+                let qv = b.load_sb_vec4(qkv_buf, q_vidx);
                 let kv = b.load_sb_vec4(qkv_buf, k_vidx);
-                b.store_wg_vec4(smem_qk, k_smem_idx, kv);
+                b.store_wg_vec4(smem_qk, q_stage_smem, qv);
+                b.store_wg_vec4(smem_qk, k_stage_smem, kv);
             });
             b.workgroup_barrier();
 
-            b.store_var(k_dot_var, f_zero);
-            let key_v = b.load_wg_vec4(smem_qk, k_smem_idx);
-            for c in 0_u32..4 {
-                let ci = usize::try_from(c).unwrap_or(0);
-                let s_old = b.load_var_f32(s_vars[ci]);
-                let decayed_s = b.fmul_nc(s_old, decay);
-                b.store_var(s_vars[ci], decayed_s);
-                let k_c = b.composite_extract(b.f32_t, key_v, c);
-                b.store_var(k_regs[ci], k_c);
-                let prod = b.fmul_nc(decayed_s, k_c);
-                let prev = b.load_var_f32(k_dot_var);
-                let sum = b.fadd_nc(prev, prod);
-                b.store_var(k_dot_var, sum);
-            }
+            let rem = b.usub(tokens, tok_base);
+            let lt4 = b.u_lt(rem, c4);
+            let chunk_len = b.select(b.u32_t, lt4, rem, c4);
+            b.emit_for_range(c0, chunk_len, c1, |b, t_off| {
+                let tok = b.uadd(tok_base, t_off);
+                let smem_tok_base = b.ushl(t_off, c6);
+                let q_smem_idx = b.uadd(smem_tok_base, sub_lane);
+                let k_smem_idx = b.uadd(q_smem_idx, c32);
 
-            let k_dot_partial = b.load_var_f32(k_dot_var);
-            let dot_k = emit_gdn_2row_reduce_32(
-                b,
-                wg_reduce,
-                tid,
-                sub_lane,
-                row_reduce_base,
-                k_dot_partial,
-            );
-            let err = b.fsub_nc(v_val, dot_k);
-            let delta = b.fmul_nc(err, beta_val);
+                let tok_qkv_vec_base = b.umul(tok, channel_vecs);
+                let v_tok_base = b.uadd(tok_qkv_vec_base, two_key_vec_width);
+                let v_head_tok = b.uadd(v_tok_base, v_head_vec_base);
+                let v_vec_idx = b.uadd(v_head_tok, v_vec_off);
+                let head_tok_base = b.umul(tok, v_heads);
+                let gate_idx = b.uadd(head_tok_base, vh);
+                let tok_val_base = b.umul(tok, val_width);
+                let out_idx = b.uadd(tok_val_base, v_rel);
 
-            b.store_var(q_dot_var, f_zero);
-            let q_vec = b.load_wg_vec4(smem_qk, sub_lane);
-            for c in 0_u32..4 {
-                let ci = usize::try_from(c).unwrap_or(0);
-                let s_dec = b.load_var_f32(s_vars[ci]);
-                let k_c = b.load_var_f32(k_regs[ci]);
-                let q_c = b.composite_extract(b.f32_t, q_vec, c);
-                let upd = b.fmul_nc(delta, k_c);
-                let s_new = b.fadd_nc(s_dec, upd);
-                b.store_var(s_vars[ci], s_new);
-                let q_prod = b.fmul_nc(s_new, q_c);
-                let prev = b.load_var_f32(q_dot_var);
-                let sum = b.fadd_nc(prev, q_prod);
-                b.store_var(q_dot_var, sum);
-            }
+                let decay = b.load_sb_f32(alpha_buf, gate_idx);
+                let beta_val = b.load_sb_f32(beta_buf, gate_idx);
+                let v_vec = b.load_sb_vec4(qkv_buf, v_vec_idx);
+                let v_comps = [0_u32, 1, 2, 3].map(|c| b.composite_extract(b.f32_t, v_vec, c));
+                let v_val = select_four_f32(b, v_comp, v_comps);
 
-            let q_dot_partial = b.load_var_f32(q_dot_var);
-            let dot_q = emit_gdn_2row_reduce_32(
-                b,
-                wg_reduce,
-                tid,
-                sub_lane,
-                row_reduce_base,
-                q_dot_partial,
-            );
-            b.emit_if(is_sub0, |b| {
-                let out_val = b.fmul_nc(dot_q, scale);
-                b.store_sb_f32(out_buf, out_idx, out_val);
+                b.store_var(k_dot_var, f_zero);
+                let key_v = b.load_wg_vec4(smem_qk, k_smem_idx);
+                for c in 0_u32..4 {
+                    let ci = usize::try_from(c).unwrap_or(0);
+                    let s_old = b.load_var_f32(s_vars[ci]);
+                    let decayed_s = b.fmul_nc(s_old, decay);
+                    b.store_var(s_vars[ci], decayed_s);
+                    let k_c = b.composite_extract(b.f32_t, key_v, c);
+                    b.store_var(k_regs[ci], k_c);
+                    let prod = b.fmul_nc(decayed_s, k_c);
+                    let prev = b.load_var_f32(k_dot_var);
+                    let sum = b.fadd_nc(prev, prod);
+                    b.store_var(k_dot_var, sum);
+                }
+
+                let k_dot_partial = b.load_var_f32(k_dot_var);
+                let dot_k = emit_gdn_2row_reduce_32(
+                    b,
+                    wg_reduce,
+                    tid,
+                    sub_lane,
+                    row_reduce_base,
+                    k_dot_partial,
+                );
+                let err = b.fsub_nc(v_val, dot_k);
+                let delta = b.fmul_nc(err, beta_val);
+
+                b.store_var(q_dot_var, f_zero);
+                let q_vec = b.load_wg_vec4(smem_qk, q_smem_idx);
+                for c in 0_u32..4 {
+                    let ci = usize::try_from(c).unwrap_or(0);
+                    let s_dec = b.load_var_f32(s_vars[ci]);
+                    let k_c = b.load_var_f32(k_regs[ci]);
+                    let q_c = b.composite_extract(b.f32_t, q_vec, c);
+                    let upd = b.fmul_nc(delta, k_c);
+                    let s_new = b.fadd_nc(s_dec, upd);
+                    b.store_var(s_vars[ci], s_new);
+                    let q_prod = b.fmul_nc(s_new, q_c);
+                    let prev = b.load_var_f32(q_dot_var);
+                    let sum = b.fadd_nc(prev, q_prod);
+                    b.store_var(q_dot_var, sum);
+                }
+
+                let q_dot_partial = b.load_var_f32(q_dot_var);
+                let dot_q = emit_gdn_2row_reduce_32(
+                    b,
+                    wg_reduce,
+                    tid,
+                    sub_lane,
+                    row_reduce_base,
+                    q_dot_partial,
+                );
+                b.emit_if(is_sub0, |b| {
+                    let out_val = b.fmul_nc(dot_q, scale);
+                    b.store_sb_f32(out_buf, out_idx, out_val);
+                });
             });
             b.workgroup_barrier();
         });
@@ -16708,9 +16722,51 @@ mod tests {
         assert_eq!(res_stores, MAX_RMS_NORM_VEC4_CHUNKS);
     }
 
+    fn workgroup_vec4_array_len(words: &[u32]) -> Option<u32> {
+        use std::collections::HashMap;
+        let mut consts: HashMap<u32, u32> = HashMap::new();
+        let mut vec4_t = None;
+        let mut offset = 5_usize;
+        while offset < words.len() {
+            let header = words[offset];
+            let wc = usize::try_from(header >> 16).unwrap_or(0);
+            let op = u16::try_from(header & 0xFFFF).unwrap_or(0);
+            let ops = &words[offset + 1..offset + wc];
+            match op {
+                OP_TYPE_FLOAT if ops.len() >= 2 && ops[1] == 32 => {
+                    // f32_t captured by OP_TYPE_VECTOR check below
+                }
+                OP_TYPE_VECTOR if ops.len() >= 3 && ops[2] == 4 => {
+                    vec4_t = Some(ops[0]);
+                }
+                OP_CONSTANT if ops.len() >= 3 => {
+                    consts.insert(ops[1], ops[2]);
+                }
+                OP_TYPE_ARRAY if ops.len() >= 3 && Some(ops[1]) == vec4_t => {
+                    return consts.get(&ops[2]).copied();
+                }
+                _ => {}
+            }
+            offset += wc;
+        }
+        None
+    }
+
     #[test]
     fn add_rms_norm_vec4_loads_precede_residual_stores() {
         verify_add_rms_norm_loads_before_residual_store(&add_rms_norm_vec4_f32());
         verify_add_rms_norm_loads_before_residual_store(&add_rms_norm_vec4_f32_with_subgroup(true));
+    }
+
+    #[test]
+    fn four_row_gdn_scan_uses_4token_staging() {
+        assert_eq!(
+            workgroup_vec4_array_len(&gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(false)),
+            Some(256)
+        );
+        assert_eq!(
+            workgroup_vec4_array_len(&gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(true)),
+            Some(256)
+        );
     }
 }

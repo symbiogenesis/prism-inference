@@ -319,6 +319,46 @@ impl Arena {
         Ok(if force { section } else { optional(section) })
     }
 }
+fn parameter_close_variants(canonical: &str) -> Vec<String> {
+    let trimmed = canonical.trim_matches('\n');
+    if trimmed.is_empty() || trimmed == canonical {
+        return vec![canonical.to_owned()];
+    }
+    let mut variants = Vec::with_capacity(4);
+    for candidate in [
+        canonical,
+        canonical.trim_end_matches('\n'),
+        canonical.trim_start_matches('\n'),
+        trimmed,
+    ] {
+        if !candidate.is_empty() && !variants.iter().any(|existing: &String| existing == candidate) {
+            variants.push(candidate.to_owned());
+        }
+    }
+    variants.sort_by_key(|variant| std::cmp::Reverse(variant.len()));
+    variants
+}
+
+fn parameter_close_nodes(canonical: &str, close_variants: &[String]) -> (Value, Value) {
+    if close_variants.len() == 1 {
+        return (
+            op("until", vec![json!(canonical)]),
+            lit(canonical),
+        );
+    }
+    let choices = close_variants.iter().map(|v| lit(v)).collect();
+    (
+        op("until_one_of", vec![json!(close_variants)]),
+        op(
+            "gbnf",
+            vec![
+                choice(choices),
+                json!(super::grammar::format_literal(canonical)),
+            ],
+        ),
+    )
+}
+
 fn constructed_tools(args: &[Value]) -> Result<Value> {
     let markers = parse_tools(args, 0)?;
     let tools = parse_tools(args, 1)?;
@@ -340,6 +380,7 @@ fn constructed_tools(args: &[Value]) -> Result<Value> {
     let key_prefix = marker("parameter_key_prefix", "<param=");
     let key_suffix = marker("parameter_key_suffix", ">");
     let parameter_close = marker("parameter_closer", "</param>");
+    let close_variants = parameter_close_variants(&parameter_close);
     let mut alternatives = Vec::new();
     for tool in tools.array() {
         let Some(function) = tool.get("function") else {
@@ -364,17 +405,16 @@ fn constructed_tools(args: &[Value]) -> Result<Value> {
                             lit(&format!("\"{property}\"")),
                             lit(&format!("'{property}'")),
                         ]);
+                        let (arg_value, arg_close) =
+                            parameter_close_nodes(&parameter_close, &close_variants);
                         arguments.push(wrap(
                             "tool_arg",
                             seq(vec![
                                 wrap("tool_arg_open", lit(&key_prefix)),
                                 wrap("tool_arg_name", names),
                                 lit(&key_suffix),
-                                wrap(
-                                    "tool_arg_json_value",
-                                    op("until", vec![json!(parameter_close)]),
-                                ),
-                                wrap("tool_arg_close", lit(&parameter_close)),
+                                wrap("tool_arg_json_value", arg_value),
+                                wrap("tool_arg_close", arg_close),
                             ]),
                         ));
                     }
@@ -411,4 +451,86 @@ fn constructed_tools(args: &[Value]) -> Result<Value> {
     } else {
         optional(section)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::map_captures;
+
+    #[test]
+    fn parameter_closer_accepts_missing_framing_newlines_while_preserving_gbnf() -> Result<()> {
+        let markers = json!({
+            "tool_call_start_marker": "<tool_call>",
+            "tool_call_end_marker": "</tool_call>",
+            "function_opener": "<function=",
+            "function_name_suffix": ">",
+            "function_closer": "</function>",
+            "parameter_key_prefix": "<parameter=",
+            "parameter_key_suffix": ">",
+            "parameter_closer": "\n</parameter>\n",
+        })
+        .to_string();
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "query_entities",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "entity_type": { "type": "string" },
+                        "filters": { "type": "array" }
+                    },
+                    "required": ["entity_type", "filters"]
+                }
+            }
+        }])
+        .to_string();
+        let graph = json!({
+            "Statements": [],
+            "Root": {
+                "Op": "standard_constructed_tools",
+                "Args": [
+                    {"Json": markers},
+                    {"Json": tools},
+                    false,
+                    true
+                ]
+            }
+        });
+        let arena = Arena::from_graph(&graph)?;
+        let gbnf = arena.grammar(false)?;
+        assert!(
+            gbnf.contains("\"\\n</parameter>\\n\""),
+            "canonical GBNF delimiter missing from {gbnf}"
+        );
+
+        let closes = [
+            "\n</parameter>\n",
+            "\n</parameter>",
+            "</parameter>\n",
+            "</parameter>",
+        ];
+        for close_first in closes {
+            for close_second in closes {
+                let input = format!(
+                    "<tool_call>\n<function=query_entities>\n<parameter=entity_type>\n\"Note\"{close_first}<parameter=filters>\n[]{close_second}</function>\n</tool_call>"
+                );
+                let captured = arena.parse_captured(input.as_bytes(), 0, 0)?;
+                assert_eq!(
+                    captured.result.result_type, 1,
+                    "failed full parse for ({close_first:?}, {close_second:?})"
+                );
+                let mapped = map_captures(&captured.nodes, input.as_bytes())?;
+                assert_eq!(mapped.tool_calls.len(), 1);
+                assert_eq!(mapped.tool_calls[0].name, "query_entities");
+                let parsed_args: Value =
+                    serde_json::from_str(&mapped.tool_calls[0].arguments)?;
+                assert_eq!(parsed_args["entity_type"], "Note");
+                assert_eq!(parsed_args["filters"], json!([]));
+            }
+        }
+        assert_eq!(parameter_close_variants("</param>"), vec!["</param>"]);
+        Ok(())
+    }
 }

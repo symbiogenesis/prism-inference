@@ -27,6 +27,10 @@ fn schema_delegates(schema: &serde_json::Value, raw: bool) -> bool {
     }
 }
 
+pub(super) fn format_literal(value: &str) -> String {
+    literal(value)
+}
+
 fn literal(value: &str) -> String {
     let mut result = String::from("\"");
     for value in value.chars() {

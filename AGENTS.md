@@ -9,8 +9,10 @@ Every outgoing branch/tag tip must pass its immutable-source checks; missing
 prerequisites or failed checks block the push. Do not bypass or disable the hook.
 See [local source sanity](docs/build-and-validation.md#local-source-sanity).
 A passing local screen does not authorize a push or establish a CI verdict.
-Do not create Prism pull requests as the routine delivery workflow. Parallel
-workers use individual Git worktrees and commit each logical change separately.
+Do not create Prism pull requests as the routine delivery workflow. Each agent
+must use its own individual Git worktree(s), including workers in a parallel
+fan-out, and place each logical change in its own individual commit as soon as
+it is ready.
 
 # CI ownership and completion
 

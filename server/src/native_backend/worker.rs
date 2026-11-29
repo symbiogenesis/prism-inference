@@ -2,6 +2,7 @@
 
 use super::{
     NativeBackendError, PendingChat, Placement, WorkerOptions,
+    diagnostics::CompositeProjectionCounts,
     profile::{ModelProfile, ProjectionStartup},
 };
 use bonsai_prism_runtime::{
@@ -177,6 +178,7 @@ impl Engine for SwiftSession {
         mut emit: impl FnMut(RichTextEvent<'_>) -> bonsai_prism_runtime::Result<()>,
     ) -> bonsai_prism_runtime::Result<Completion> {
         let started = Instant::now();
+        let projection_start = composite_projection_snapshot();
         let mut first_text = None;
         let mut observe = |event: RichTextEvent<'_>| {
             if matches!(event, RichTextEvent::Delta { text, .. } if !text.is_empty())
@@ -204,6 +206,9 @@ impl Engine for SwiftSession {
         } else {
             crate::native_swift::complete_rich(self, prepared, cancel, deadline, &mut observe)
         };
+        let projections = composite_projection_snapshot()
+            .zip(projection_start)
+            .and_then(|(end, start)| end.completed_since(start));
         let _ = super::diagnostics::write_generation(
             &mut std::io::stderr().lock(),
             result.is_ok(),
@@ -211,6 +216,7 @@ impl Engine for SwiftSession {
             prepared.prompt_tokens(),
             first_text,
             measured.then_some(&timings),
+            projections,
         );
         result
     }
@@ -314,6 +320,23 @@ thread_local! {
     > = const { std::cell::RefCell::new(None) };
     static WORKER_COMPOSITE_EXECUTOR: std::cell::RefCell<Option<WorkerCompositeExecutor>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
+fn composite_projection_snapshot() -> Option<CompositeProjectionCounts> {
+    WORKER_COMPOSITE_EXECUTOR.with_borrow(|slot| {
+        let telemetry = slot.as_ref()?.telemetry();
+        Some(CompositeProjectionCounts {
+            npu: telemetry.npu_projections,
+            gpu: telemetry.gpu_projections,
+            faulted: telemetry.faulted,
+        })
+    })
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")))]
+const fn composite_projection_snapshot() -> Option<CompositeProjectionCounts> {
+    None
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
@@ -1378,6 +1401,10 @@ fn install_composite_executor(
 ) -> Result<ProjectionStartup, NativeBackendError> {
     #[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
     {
+        use bonsai_prism_runtime::kernels::Pq2ProjectionExecutor;
+
+        use super::profile::CompositeComponentStartup;
+
         let (npu, npu_tensors, npu_residency, vtcm_plan) =
             open_hexagon_native_q2_executor(session, arena_cache_dir)
                 .ok_or(NativeBackendError::Configuration)?;
@@ -1390,9 +1417,7 @@ fn install_composite_executor(
             for tensor in &npu_tensors {
                 if tensor.name.starts_with(&prefix) {
                     found_any = true;
-                    if !bonsai_prism_runtime::kernels::Pq2ProjectionExecutor::supports_f32(
-                        &npu, tensor,
-                    ) {
+                    if !npu.supports_f32(tensor) {
                         all_supported = false;
                         break;
                     }
@@ -1420,24 +1445,35 @@ fn install_composite_executor(
                 .map_err(|_| NativeBackendError::Configuration)?;
         let gpu_tensors =
             collect_layer_projection_tensors(session, npu_layers..total_layers, false);
-        let gpu_warmed = gpu
-            .prewarm_tensors(&gpu_tensors)
+        gpu.prewarm_tensors(&gpu_tensors)
             .map_err(|_| NativeBackendError::Configuration)?;
-        let gpu_bytes =
-            u64::try_from(gpu.cached_weight_bytes()).map_err(|_| NativeBackendError::Engine)?;
+        let htp_architecture = npu.htp_architecture();
+        let adreno_identity_sha256 = Arc::from(gpu.capabilities().identity_sha256.as_str());
+        let npu_startup = CompositeComponentStartup {
+            executor_identity: Arc::from(npu.identity()),
+            layers: plan.npu_layers,
+            resident_tensors: npu_residency.tensors_prepared,
+            resident_weight_bytes: npu_residency.weight_payload_bytes_prepared,
+        };
+        let gpu_startup = CompositeComponentStartup {
+            executor_identity: Arc::from(gpu.identity()),
+            layers: plan.gpu_layers,
+            resident_tensors: u64::try_from(gpu.cached_weight_tensor_count())
+                .map_err(|_| NativeBackendError::Engine)?,
+            resident_weight_bytes: u64::try_from(gpu.cached_weight_bytes())
+                .map_err(|_| NativeBackendError::Engine)?,
+        };
         let composite =
             bonsai_hexagon_runtime::OwnedCompositeProjectionExecutor::new(&plan, npu, gpu)
                 .map_err(|_| NativeBackendError::Configuration)?;
-        let identity: Arc<str> =
-            Arc::from(bonsai_prism_runtime::kernels::Pq2ProjectionExecutor::identity(&composite));
+        let identity: Arc<str> = Arc::from(composite.identity());
         let startup = ProjectionStartup::Composite {
             identity: Arc::clone(&identity),
-            npu_resident_tensors: npu_residency.tensors_prepared,
-            gpu_resident_tensors: u64::try_from(gpu_warmed)
-                .map_err(|_| NativeBackendError::Engine)?,
-            resident_weight_bytes: npu_residency
-                .weight_payload_bytes_prepared
-                .saturating_add(gpu_bytes),
+            plan_identity: Arc::from(plan.identity),
+            htp_architecture,
+            adreno_identity_sha256,
+            npu: npu_startup,
+            gpu: gpu_startup,
             host_metadata_bytes: npu_residency.metadata_payload_bytes,
         };
         if !startup.valid(Placement::Composite) {

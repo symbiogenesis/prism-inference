@@ -6,6 +6,23 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy)]
+pub(super) struct CompositeProjectionCounts {
+    pub npu: u64,
+    pub gpu: u64,
+    pub faulted: bool,
+}
+
+impl CompositeProjectionCounts {
+    pub(super) fn completed_since(self, start: Self) -> Option<Self> {
+        Some(Self {
+            npu: self.npu.checked_sub(start.npu)?,
+            gpu: self.gpu.checked_sub(start.gpu)?,
+            faulted: self.faulted,
+        })
+    }
+}
+
 pub(super) fn write_generation(
     writer: &mut impl Write,
     succeeded: bool,
@@ -13,6 +30,7 @@ pub(super) fn write_generation(
     prompt_tokens: usize,
     first_text: Option<Duration>,
     timings: Option<&GenerationTimings>,
+    projections: Option<CompositeProjectionCounts>,
 ) -> io::Result<()> {
     let result = if succeeded { "ok" } else { "failed" };
     write!(
@@ -40,6 +58,13 @@ pub(super) fn write_generation(
         }
     } else {
         write!(writer, " runtime=unavailable-cpu-speculation")?;
+    }
+    if let Some(projections) = projections {
+        write!(
+            writer,
+            " compositeNpuCompletedProjections={} compositeGpuCompletedProjections={} compositeFaulted={}",
+            projections.npu, projections.gpu, projections.faulted
+        )?;
     }
     writeln!(writer)
 }
@@ -90,6 +115,7 @@ mod tests {
             2048,
             None,
             Some(&GenerationTimings::default()),
+            None,
         )?;
         let summary = String::from_utf8(bytes).map_err(io::Error::other)?;
         assert_eq!(
@@ -124,11 +150,43 @@ mod tests {
             100,
             Some(Duration::from_millis(2)),
             None,
+            None,
         )?;
         assert_eq!(
             String::from_utf8(bytes).map_err(io::Error::other)?,
             "private-inference-generation result=ok elapsedMicros=5000 promptTokens=100 firstTextMicros=2000 runtime=unavailable-cpu-speculation\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn generation_records_completed_composite_projections_after_a_failure() -> io::Result<()> {
+        let start = CompositeProjectionCounts {
+            npu: 103,
+            gpu: 201,
+            faulted: false,
+        };
+        let end = CompositeProjectionCounts {
+            npu: 116,
+            gpu: 201,
+            faulted: true,
+        };
+        let mut bytes = Vec::new();
+        write_generation(
+            &mut bytes,
+            false,
+            Duration::from_millis(6),
+            100,
+            None,
+            None,
+            end.completed_since(start),
+        )?;
+        let summary = String::from_utf8(bytes).map_err(io::Error::other)?;
+        assert_eq!(
+            summary,
+            "private-inference-generation result=failed elapsedMicros=6000 promptTokens=100 firstTextMicros=unknown runtime=unavailable-cpu-speculation compositeNpuCompletedProjections=13 compositeGpuCompletedProjections=0 compositeFaulted=true\n"
+        );
+        assert!(start.completed_since(end).is_none());
         Ok(())
     }
 }

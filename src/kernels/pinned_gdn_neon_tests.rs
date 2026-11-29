@@ -1317,9 +1317,9 @@ fn pinned_gdn_neon_dot_pair_eight_rows_tokens_matches_single_zero_ulp() -> Resul
             .map(|(k, q)| (k.as_slice(), q.as_slice()))
             .collect();
         for count in [1_usize, 2, 3, 4, 5, 7, 8, 15, 16, 31, 32] {
-            let mut key_dots = [[f32::NAN; 32]; 8];
-            let mut query_dots = [[f32::NAN; 32]; 8];
-            assert!(super::dot_pair_eight_rows_tokens(
+            let mut key_dots = [[f32::NAN; 8]; 32];
+            let mut query_dots = [[f32::NAN; 8]; 32];
+            assert!(super::dot_pair_eight_rows_tokens_major(
                 states,
                 &all_pairs[..count],
                 &mut key_dots,
@@ -1332,22 +1332,22 @@ fn pinned_gdn_neon_dot_pair_eight_rows_tokens_matches_single_zero_ulp() -> Resul
                     let scalar_k = dot_scalar(states[row], &keys[token])?;
                     let scalar_q = dot_scalar(states[row], &queries[token])?;
                     assert_eq!(
-                        key_dots[row][token].to_bits(),
+                        key_dots[token][row].to_bits(),
                         single[row].0.to_bits(),
                         "k vs single mismatch width={width} count={count} tok={token} row={row}"
                     );
                     assert_eq!(
-                        query_dots[row][token].to_bits(),
+                        query_dots[token][row].to_bits(),
                         single[row].1.to_bits(),
                         "q vs single mismatch width={width} count={count} tok={token} row={row}"
                     );
                     assert_eq!(
-                        key_dots[row][token].to_bits(),
+                        key_dots[token][row].to_bits(),
                         scalar_k.to_bits(),
                         "k vs scalar mismatch width={width} count={count} tok={token} row={row}"
                     );
                     assert_eq!(
-                        query_dots[row][token].to_bits(),
+                        query_dots[token][row].to_bits(),
                         scalar_q.to_bits(),
                         "q vs scalar mismatch width={width} count={count} tok={token} row={row}"
                     );

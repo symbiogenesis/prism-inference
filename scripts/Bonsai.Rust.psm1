@@ -24,7 +24,7 @@ function Get-BonsaiRustPackage {
     $packages | Where-Object { $Name.Count -eq 0 -or $_.Name -cin $Name }
 }
 
-function Get-BonsaiRustFeature {
+function Get-BonsaiRustFeatures {
     [CmdletBinding()]
     [OutputType([string])]
     param(
@@ -61,7 +61,7 @@ function Get-BonsaiRustArgument {
     # need separate Cargo invocations, including when they are path dependencies.
     if ($Package.Count -gt 1) {
         foreach ($selected in $Package) {
-            $selectedFeatures = @(Get-BonsaiRustFeature -Package $selected -Phase $Phase -CheckProfile $CheckProfile)
+            $selectedFeatures = @(Get-BonsaiRustFeatures -Package $selected -Phase $Phase -CheckProfile $CheckProfile)
             if ($selectedFeatures.Count -ne 1 -or $selectedFeatures[0] -cne '*') {
                 throw 'Only all-feature packages can share a Cargo compile command.'
             }
@@ -69,7 +69,7 @@ function Get-BonsaiRustArgument {
     }
     $arguments += @('--locked', '--release')
     if ($Offline) { $arguments += '--offline' }
-    $features = @(Get-BonsaiRustFeature -Package $Package[0] -Phase $Phase -CheckProfile $CheckProfile)
+    $features = @(Get-BonsaiRustFeatures -Package $Package[0] -Phase $Phase -CheckProfile $CheckProfile)
     if ('*' -in $features) { $arguments += '--all-features' }
     elseif ($features.Count) { $arguments += @('--features', ($features -join ',')) }
     if ($Phase -eq 'clippy') { $arguments += @('--all-targets', '--', '-D', 'warnings') }
@@ -101,7 +101,7 @@ function Get-BonsaiRustCheckPlan {
         } else {
             $allFeatures = [Collections.Generic.List[Collections.IDictionary]]::new()
             foreach ($selected in $Package) {
-                $features = @(Get-BonsaiRustFeature -Package $selected -Phase $step -CheckProfile $CheckProfile)
+                $features = @(Get-BonsaiRustFeatures -Package $selected -Phase $step -CheckProfile $CheckProfile)
                 if ($features.Count -eq 1 -and $features[0] -ceq '*') { $allFeatures.Add($selected) }
                 else { $batches.Add([pscustomobject]@{ Packages = @($selected) }) }
             }

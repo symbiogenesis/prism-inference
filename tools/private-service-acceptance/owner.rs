@@ -33,7 +33,7 @@ fn require(condition: bool) -> io::Result<()> {
     if condition { Ok(()) } else { Err(invalid()) }
 }
 
-fn seconds(value: &str) -> io::Result<u64> {
+fn parse_owner_allowance_seconds(value: &str) -> io::Result<u64> {
     require(!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))?;
     let seconds = value.parse().map_err(|_| invalid())?;
     require((1..=240).contains(&seconds))?;
@@ -74,7 +74,7 @@ impl Drop for Checker {
     }
 }
 
-fn launch(data: &Path, evidence: &Path, port: u16) -> io::Result<LaunchConfig> {
+fn parse_launch_config(data: &Path, evidence: &Path, port: u16) -> io::Result<LaunchConfig> {
     let mut arguments: Vec<OsString> = [
         "--launch-development",
         "--require-native-sandbox",
@@ -166,7 +166,7 @@ async fn capture(
         remaining(deadline)?
             .checked_sub(CLEANUP)
             .ok_or_else(invalid)?,
-        launch(data, evidence, backend_port)?.start(pending::<io::Result<()>>()),
+        parse_launch_config(data, evidence, backend_port)?.start(pending::<io::Result<()>>()),
     )
     .await
     .map_err(|_| invalid())?
@@ -240,7 +240,7 @@ fn run() -> io::Result<()> {
     let evidence = PathBuf::from(&arguments[1]);
     let checker = PathBuf::from(&arguments[2]);
     require(data.is_absolute() && evidence.is_absolute() && checker.is_absolute())?;
-    let allowance = seconds(arguments[3].to_str().ok_or_else(invalid)?)?;
+    let allowance = parse_owner_allowance_seconds(arguments[3].to_str().ok_or_else(invalid)?)?;
     let started = Instant::now();
     let deadline = started + Duration::from_secs(allowance);
     let file = OpenOptions::new()
@@ -295,15 +295,15 @@ mod tests {
             "1.0",
             "99999999999999999999999",
         ] {
-            assert!(seconds(value).is_err());
+            assert!(parse_owner_allowance_seconds(value).is_err());
         }
-        assert_eq!(seconds("1").ok(), Some(1));
-        assert_eq!(seconds("240").ok(), Some(240));
+        assert_eq!(parse_owner_allowance_seconds("1").ok(), Some(1));
+        assert_eq!(parse_owner_allowance_seconds("240").ok(), Some(240));
     }
 
     #[test]
     fn owner_profile_keeps_required_sandbox_and_native_selection() -> io::Result<()> {
-        let config = launch(Path::new(r"C:\Data"), Path::new(r"C:\Evidence"), 12000)?;
+        let config = parse_launch_config(Path::new(r"C:\Data"), Path::new(r"C:\Evidence"), 12000)?;
         assert!(config.requires_native_sandbox() && config.uses_native_engine());
         assert!(!config.uses_repacked_ptq1());
         Ok(())

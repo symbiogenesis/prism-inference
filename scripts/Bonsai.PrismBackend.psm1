@@ -10,7 +10,7 @@ $script:BackendRequestLimit = 128MB
 $script:BackendReportLimit = 128MB
 $script:BackendLogLimit = 1MB
 
-function Assert-BonsaiPrismBackendCI {
+function Assert-BonsaiPrismBackendCiEnvironment {
     [CmdletBinding()]
     [OutputType([void])]
     param()
@@ -118,7 +118,7 @@ function Assert-BonsaiPrismBackendContext {
     [CmdletBinding()]
     [OutputType([void])]
     param([Collections.IDictionary]$Context)
-    Assert-BonsaiPrismBackendCI
+    Assert-BonsaiPrismBackendCiEnvironment
     if ($Context.SchemaVersion -ne 1 -or $Context.Kind -cne 'prism-backend-context' -or
         $Context.Target -cnotin @('cpp', 'rust') -or $Context.ProjectRevision -cnotmatch '^[a-f0-9]{40}$' -or
         $Context.ProjectRevision -cne $env:GITHUB_SHA -or $Context.SourceSha256 -cne $script:BackendSourceSha256 -or

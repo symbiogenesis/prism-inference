@@ -14,6 +14,7 @@ categories = ["development-tools"]
 [features]
 ci-policy = ["dep:serde"]
 inference-efficiency = ["dep:bonsai-native-hash", "dep:hex"]
+runtime-regression = ["dep:bonsai-native-hash", "dep:hex"]
 
 [[bin]]
 name = "prism-ci-policy"
@@ -27,6 +28,10 @@ required-features = ["ci-policy"]
 name = "prism-inference-efficiency"
 path = "src/bin/prism-inference-efficiency.rs"
 required-features = ["inference-efficiency"]
+
+[[bin]]
+name = "prism-runtime-regression"
+required-features = ["runtime-regression"]
 
 [dependencies]
 bonsai-native-hash = { workspace = true, optional = true }

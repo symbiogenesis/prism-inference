@@ -53,7 +53,7 @@ protocols and boundary checks.
 | [Runtime conformance](../.github/workflows/runtime-conformance.yml) | Complete source/reference and CPU backend gate | Benchmarks and gradients require explicit selection |
 | [Focused reference](../.github/workflows/prism-focused.yml) | One named source or `BackendPlan` diagnostic | Does not satisfy the complete gate |
 
-The [regression selector](../.github/ci/runtime_regression.py) covers codecs,
+The [regression selector](../tools/source-sanity/src/bin/prism-runtime-regression.rs) covers codecs,
 tensor arithmetic, sampling, grammar, templates, allocation, GGUF and PEG.
 It permits 120 seconds after compilation and 30 seconds per source.
 Every selected result must pass; missing, duplicate, failed or unsupported

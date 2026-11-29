@@ -1,7 +1,7 @@
 //! Assign default Cargo tests and doctests to disjoint Foundation CI shards.
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -195,10 +195,13 @@ fn target_kind(kinds: &[String]) -> Result<&str> {
 }
 
 fn inventory(packages: &BTreeMap<String, &Package>, enabled: &Features) -> Result<Inventory> {
+    if !enabled.keys().eq(packages.keys()) {
+        return Err("Resolved Cargo features must cover exactly the selected packages".into());
+    }
     let mut tests = BTreeSet::new();
     let mut skipped = Vec::new();
     for (name, package) in packages {
-        let features = enabled.get(name).ok_or("Incomplete resolved features")?;
+        let features = &enabled[name];
         let mut seen = BTreeSet::new();
         for target in &package.targets {
             let kind = target_kind(&target.kind)?;
@@ -301,7 +304,7 @@ fn resolved_features(
         }
     }
     for (name, package) in packages {
-        if !enabled.contains_key(name) {
+        if let Entry::Vacant(entry) = enabled.entry(name.clone()) {
             if package
                 .targets
                 .iter()
@@ -311,7 +314,7 @@ fn resolved_features(
                     "No resolved Cargo root features for gated package {name}"
                 ));
             }
-            enabled.insert(name.clone(), default_features(package));
+            entry.insert(default_features(package));
         }
     }
     let (expected, _) = inventory(packages, &enabled)?;
@@ -334,6 +337,9 @@ fn partition(
     enabled: &Features,
     count: usize,
 ) -> Result<Coverage> {
+    if count == 0 {
+        return Err("Expected a positive shard count".into());
+    }
     let (tests, disabled) = inventory(packages, enabled)?;
     let mut selectors = BTreeMap::<(String, String), Vec<Identity>>::new();
     for (package, kind, target) in &tests {
@@ -570,6 +576,158 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TARGET: &str = "native-target";
+
+    fn gated_package() -> Result<Metadata> {
+        serde_json::from_str(
+            r#"{
+                "version": 1,
+                "workspace_root": "/workspace",
+                "workspace_members": ["engine-id"],
+                "packages": [{
+                    "id": "engine-id",
+                    "name": "engine",
+                    "features": {"default": ["cli"], "cli": [], "native": []},
+                    "targets": [
+                        {"kind": ["lib"], "name": "engine", "test": true, "doctest": true},
+                        {"kind": ["test"], "name": "device", "test": true, "doctest": false,
+                         "required-features": ["native"]}
+                    ]
+                }]
+            }"#,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn root_unit(name: &str, kind: &str, features: &[&str]) -> Unit {
+        Unit {
+            pkg_id: "engine-id".into(),
+            platform: Some(TARGET.into()),
+            mode: "test".into(),
+            features: features.iter().map(|value| (*value).into()).collect(),
+            target: UnitTarget {
+                name: name.into(),
+                kind: vec![kind.into()],
+            },
+        }
+    }
+
+    fn unit_graph() -> UnitGraph {
+        UnitGraph {
+            version: 1,
+            roots: vec![0],
+            units: vec![root_unit("engine", "lib", &["default", "cli"])],
+        }
+    }
+
+    fn assert_rejected<T>(result: Result<T>, expected: &str) -> Result<()> {
+        let error = result.err().ok_or("Invalid shard inputs were accepted")?;
+        assert!(error.contains(expected), "Unexpected error: {error}");
+        Ok(())
+    }
+
+    #[test]
+    fn host_dependency_features_do_not_leak_into_selected_target_roots() -> Result<()> {
+        let metadata = gated_package()?;
+        let packages = selected(&metadata, &["engine".into()])?;
+        let mut graph = unit_graph();
+        let mut host = root_unit("engine", "lib", &["default", "cli", "native"]);
+        host.platform = None;
+        graph.units.push(host);
+
+        let enabled = resolved_features(&packages, &graph, TARGET)?;
+        assert!(!enabled["engine"].contains("native"));
+        let coverage = partition(&packages, &enabled, 4)?;
+        assert_eq!(
+            coverage.disabled,
+            [(
+                "engine".to_owned(),
+                "test".to_owned(),
+                "device".to_owned(),
+                "disabled required features",
+            )]
+        );
+        graph.roots.push(1);
+        assert_rejected(
+            resolved_features(&packages, &graph, TARGET),
+            "target mismatch",
+        )
+    }
+
+    #[test]
+    fn selected_root_features_enable_one_gated_test() -> Result<()> {
+        let metadata = gated_package()?;
+        let packages = selected(&metadata, &["engine".into()])?;
+        let mut graph = unit_graph();
+        graph.units[0].features.push("native".into());
+        graph
+            .units
+            .push(root_unit("device", "test", &["default", "cli", "native"]));
+        graph.roots.push(1);
+
+        let enabled = resolved_features(&packages, &graph, TARGET)?;
+        assert!(enabled["engine"].contains("native"));
+        let coverage = partition(&packages, &enabled, 4)?;
+        assert!(coverage.disabled.is_empty());
+        assert_eq!(
+            coverage
+                .shards
+                .iter()
+                .flatten()
+                .filter(|(package, kind, target)| {
+                    package == "engine" && kind == "test" && target == "device"
+                })
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_or_missing_test_roots_and_feature_maps_are_rejected() -> Result<()> {
+        let metadata = gated_package()?;
+        let packages = selected(&metadata, &["engine".into()])?;
+        let mut graph = unit_graph();
+        graph.units[0].mode = "build".into();
+        assert_rejected(resolved_features(&packages, &graph, TARGET), "missing=[")?;
+
+        graph.roots.clear();
+        assert_rejected(
+            resolved_features(&packages, &graph, TARGET),
+            "No resolved Cargo root features for gated package engine",
+        )?;
+        graph.roots.push(graph.units.len());
+        assert_rejected(
+            resolved_features(&packages, &graph, TARGET),
+            "invalid root index",
+        )?;
+        assert_rejected(
+            partition(&packages, &Features::new(), 4),
+            "exactly the selected packages",
+        )?;
+        assert_rejected(
+            partition(&packages, &Features::new(), 0),
+            "positive shard count",
+        )
+    }
+
+    #[test]
+    fn doctest_without_a_unit_graph_root_stays_in_its_shard() -> Result<()> {
+        let metadata = gated_package()?;
+        let packages = selected(&metadata, &["engine".into()])?;
+        let enabled = resolved_features(&packages, &unit_graph(), TARGET)?;
+        let coverage = partition(&packages, &enabled, 4)?;
+        assert_eq!(
+            coverage.shards[1],
+            [("engine".to_owned(), "doc".to_owned(), "engine".to_owned())]
+        );
+        assert_eq!(
+            commands(&coverage.shards[1], &["engine".into()]),
+            [vec!["--package", "engine", "--doc"]]
+        );
+        Ok(())
+    }
 
     #[test]
     fn selectors_cover_unit_doc_and_same_named_targets() -> Result<()> {

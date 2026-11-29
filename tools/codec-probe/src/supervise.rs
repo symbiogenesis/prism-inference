@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
 const OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
 
-fn child(
+fn run_child(
     spec: &ProcessSpec,
     parent: &ParentProcess,
     launch: fn(&ProcessSpec) -> std::io::Result<OwnedProcess>,
@@ -49,7 +49,7 @@ fn child(
     }
 }
 
-fn matches_commit(text: &str) -> bool {
+fn reports_pinned_commit(text: &str) -> bool {
     text.match_indices("commit ").any(|(start, _)| {
         let boundary = text[..start]
             .chars()
@@ -69,7 +69,7 @@ fn matches_commit(text: &str) -> bool {
     clippy::redundant_pub_crate,
     reason = "Binary implementation modules expose only to their parent."
 )]
-pub(super) fn run(arguments: &[OsString]) -> Result<Value, String> {
+pub(super) fn run_supervised_probe(arguments: &[OsString]) -> Result<Value, String> {
     if arguments.len() != 8
         || arguments[0] != "--runtime-directory"
         || arguments[2] != "--result"
@@ -79,13 +79,13 @@ pub(super) fn run(arguments: &[OsString]) -> Result<Value, String> {
         return Err("Usage: bonsai-codec-probe --runtime-directory ABSOLUTE_PINNED_DIRECTORY --result ABSOLUTE_JSON_PATH --parent-process-id PID --parent-creation-time-file-time FILETIME".into());
     }
     let runtime = Path::new(&arguments[1]);
-    let result = Path::new(&arguments[3]);
+    let result_path = Path::new(&arguments[3]);
     if !runtime.is_absolute()
         || runtime
             .file_name()
             .is_none_or(|name| name != super::RUNTIME_COMMIT)
-        || !result.is_absolute()
-        || result.exists()
+        || !result_path.is_absolute()
+        || result_path.exists()
     {
         return Err(
             "Use a pinned absolute runtime directory and a fresh absolute result file.".into(),
@@ -100,7 +100,9 @@ pub(super) fn run(arguments: &[OsString]) -> Result<Value, String> {
     };
     let parent_id = u32::try_from(parse(5)?).map_err(|error| error.to_string())?;
     let parent = ParentProcess::open(parent_id, parse(7)?).map_err(|error| error.to_string())?;
-    let evidence = result.parent().ok_or("Missing result parent directory.")?;
+    let evidence = result_path
+        .parent()
+        .ok_or("Missing result parent directory.")?;
     let mut spec = ProcessSpec {
         executable: runtime.join("llama-server.exe"),
         arguments: vec![OsString::from("--version")],
@@ -114,10 +116,10 @@ pub(super) fn run(arguments: &[OsString]) -> Result<Value, String> {
     // the audited inspection policy, which permits their initialization and
     // rejects other arguments, while retaining the one-process bounded Job.
     // Its success does not qualify model workers under Win32k syscall denial.
-    let version_peak = child(&spec, &parent, OwnedProcess::start_inspection)?;
+    let version_peak = run_child(&spec, &parent, OwnedProcess::start_inspection)?;
     let version = fs::read_to_string(&spec.stdout).map_err(|error| error.to_string())?
         + &fs::read_to_string(&spec.stderr).map_err(|error| error.to_string())?;
-    if !matches_commit(&version) {
+    if !reports_pinned_commit(&version) {
         return Err("Native runtime version does not identify the pinned commit.".into());
     }
     spec.executable = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -126,13 +128,13 @@ pub(super) fn run(arguments: &[OsString]) -> Result<Value, String> {
         OsString::from("--runtime-directory"),
         runtime.as_os_str().to_os_string(),
         OsString::from("--result"),
-        result.as_os_str().to_os_string(),
+        result_path.as_os_str().to_os_string(),
     ];
     spec.stdout = evidence.join("codec.stdout");
     spec.stderr = evidence.join("codec.stderr");
     // The codec child retains ordinary headless mitigations; inspection is
     // neither a fallback for a failed codec child nor an inference policy.
-    let codec_peak = child(&spec, &parent, OwnedProcess::start)?;
+    let codec_peak = run_child(&spec, &parent, OwnedProcess::start)?;
     let receipt = json!({
         "Status":"owned-native-codec-complete", "NativeRuntimeCommit":super::RUNTIME_COMMIT,
         "RuntimeVersion":version.trim(), "MemoryLimitBytes":MEMORY_LIMIT,

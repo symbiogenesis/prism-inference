@@ -3,7 +3,8 @@
 Never push anything, including `main`, branches or tags, directly or through
 scripts. The owner handles every push from the
 `C:\Users\symbi\source\repos\prism-inference` clone. Keep the primary checkout on
-local `main`, review and integrate completed changes there, and leave them local.
+local `main`, review and integrate all worktrees back into `main` and retire
+them and their branches at the end of the session, and leave `main` local.
 The tracked local push guard must remain enabled with `core.hooksPath = .githooks`.
 Every outgoing branch/tag tip must pass its immutable-source checks; missing
 prerequisites or failed checks block the push. Do not bypass or disable the hook.
@@ -12,7 +13,9 @@ A passing local screen does not authorize a push or establish a CI verdict.
 Do not create Prism pull requests as the routine delivery workflow. Each agent
 must use its own individual Git worktree(s), including workers in a parallel
 fan-out, and place each logical change in its own individual commit as soon as
-it is ready.
+it is ready. At the end of the session, review and integrate all worktrees back
+into local `main`, then retire the worktrees and their branches so completed
+work and temporary branches are not left behind.
 
 # CI ownership and completion
 

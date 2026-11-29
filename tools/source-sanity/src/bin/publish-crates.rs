@@ -2,13 +2,21 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::thread;
+use std::time::Duration;
 use std::{env, fs, io};
 
 use serde_json::Value;
 
 type Result<T> = std::result::Result<T, String>;
+
+const TOKEN: &str = "CARGO_REGISTRY_TOKEN";
+const ALTERNATE_TOKEN: &str = "CARGO_REGISTRIES_CRATES_IO_TOKEN";
+const READBACK_PARALLELISM: usize = 4;
+const VERIFIED: &str = "prism-verified.json";
 
 struct Package {
     name: String,
@@ -17,20 +25,36 @@ struct Package {
 }
 
 fn capture(program: &str, arguments: &[&str], directory: &Path) -> Result<String> {
-    let output = Command::new(program)
-        .args(arguments)
+    let output = capture_command(public_command(program, directory).args(arguments))?;
+    if output.status.success() {
+        return String::from_utf8(output.stdout).map_err(|error| error.to_string());
+    }
+    Err(format!(
+        "{program} {arguments:?} returned {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim_end(),
+    ))
+}
+
+fn public_command(program: &str, directory: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
         .current_dir(directory)
         .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("Could not run {program} {arguments:?}: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{program} {arguments:?} returned {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim_end(),
-        ));
-    }
-    String::from_utf8(output.stdout).map_err(|error| error.to_string())
+        .env_remove(TOKEN)
+        .env_remove(ALTERNATE_TOKEN)
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL");
+    command
+}
+
+fn capture_command(command: &mut Command) -> Result<std::process::Output> {
+    command.output().map_err(|error| {
+        format!(
+            "Could not run {}: {error}",
+            command.get_program().to_string_lossy()
+        )
+    })
 }
 
 fn stable_version(version: &str) -> bool {
@@ -152,6 +176,15 @@ fn index_contains(package: &Package, cargo_home: &Path) -> Result<bool> {
             "=https",
             "--header",
             "Cache-Control: no-cache",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "25",
+            "--retry",
+            "2",
+            "--retry-connrefused",
+            "--retry-max-time",
+            "30",
             "--max-filesize",
             "16777216",
             "--write-out",
@@ -195,14 +228,24 @@ fn index_contains(package: &Package, cargo_home: &Path) -> Result<bool> {
 
 fn registry_matches(package: &Package, cargo_home: &Path, revision: &str) -> Result<()> {
     let spec = format!("{}@{}", package.name, package.version);
-    capture(
-        "cargo",
-        &["info", "--registry", "crates-io", &spec],
-        cargo_home,
+    let readback = cargo_home.join("prism-readback").join(&package.name);
+    fs::create_dir_all(&readback).map_err(|error| format!("{}: {error}", readback.display()))?;
+    // Each concurrent Cargo read owns its cache and package-cache lock.
+    let output = capture_command(
+        public_command("cargo", &readback)
+            .args(["info", "--registry", "crates-io", &spec])
+            .env("CARGO_HOME", &readback),
     )?;
+    if !output.status.success() {
+        return Err(format!(
+            "Cargo registry readback for {spec} returned {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim_end(),
+        ));
+    }
     let unpacked = format!("{}-{}", package.name, package.version);
     let mut found = false;
-    for directory in fs::read_dir(cargo_home.join("registry/src"))
+    for directory in fs::read_dir(readback.join("registry/src"))
         .map_err(|error| format!("Could not read Cargo's registry sources for {spec}: {error}"))?
     {
         let directory = directory.map_err(|error| error.to_string())?;
@@ -246,19 +289,41 @@ fn registry_matches(package: &Package, cargo_home: &Path, revision: &str) -> Res
     Ok(())
 }
 
-fn publish(root: &Path, packages: &[&Package], revision: &str) -> Result<()> {
-    if packages.is_empty() {
-        return Ok(());
-    }
-    source_is_clean(root, revision)?;
-    let mut args = vec!["publish", "--locked", "--registry", "crates-io"];
+fn package_args<'a>(packages: &[&'a Package]) -> Vec<&'a str> {
+    let mut args = vec!["--locked", "--registry", "crates-io"];
     for package in packages {
         args.extend(["-p", &package.name]);
     }
-    let status = Command::new("cargo")
-        .args(args)
-        .current_dir(root)
-        .stdin(Stdio::null())
+    args
+}
+
+fn verify_packages(root: &Path, packages: &[&Package]) -> Result<()> {
+    if packages.is_empty() {
+        return Ok(());
+    }
+    // This is Cargo's packaged-source build verification, before registry authentication.
+    let status = public_command("cargo", root)
+        .arg("package")
+        .args(package_args(packages))
+        .status()
+        .map_err(|error| format!("Could not start Cargo package verification: {error}"))?;
+    if !status.success() {
+        return Err(format!("Cargo package verification returned {status}."));
+    }
+    Ok(())
+}
+
+fn publish(root: &Path, packages: &[&Package]) -> Result<()> {
+    if packages.is_empty() {
+        return Err("There are no verified packages awaiting publication.".into());
+    }
+    let token = env::var_os(TOKEN)
+        .filter(|value| !value.is_empty())
+        .ok_or("Missing the crates.io Trusted Publishing access token.")?;
+    let status = public_command("cargo", root)
+        .args(["publish", "--no-verify"])
+        .args(package_args(packages))
+        .env(TOKEN, token)
         .status()
         .map_err(|error| format!("Could not start Cargo publication: {error}"))?;
     if !status.success() {
@@ -267,11 +332,108 @@ fn publish(root: &Path, packages: &[&Package], revision: &str) -> Result<()> {
     Ok(())
 }
 
+fn registry_readbacks<'a>(
+    packages: &[&'a Package],
+    cargo_home: &Path,
+    revision: &str,
+    just_published: bool,
+) -> Result<Vec<&'a Package>> {
+    let mut missing = Vec::new();
+    for batch in packages.chunks(READBACK_PARALLELISM) {
+        thread::scope(|scope| {
+            let work: Vec<_> = batch
+                .iter()
+                .map(|&package| {
+                    scope.spawn(move || {
+                        let mut visible = index_contains(package, cargo_home)?;
+                        if just_published {
+                            for delay in [2, 4] {
+                                if visible {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_secs(delay));
+                                visible = index_contains(package, cargo_home)?;
+                            }
+                            if !visible {
+                                return Err(format!(
+                                    "Newly published {}@{} is not visible in the crates.io index.",
+                                    package.name, package.version
+                                ));
+                            }
+                        }
+                        if visible {
+                            registry_matches(package, cargo_home, revision)?;
+                        }
+                        Ok((package, visible))
+                    })
+                })
+                .collect();
+            for worker in work {
+                let (package, visible) = worker
+                    .join()
+                    .map_err(|_| "Cargo registry readback worker failed.")??;
+                if !visible {
+                    missing.push(package);
+                }
+            }
+            Ok::<(), String>(())
+        })?;
+    }
+    Ok(missing)
+}
+
+fn verification(
+    revision: &str,
+    version: &str,
+    packages: &[&Package],
+    missing: &[&Package],
+) -> Value {
+    let pending: BTreeSet<_> = missing
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    let inventory: Vec<_> = packages
+        .iter()
+        .map(|package| {
+            serde_json::json!({
+                "name": package.name,
+                "version": package.version,
+                "pending": pending.contains(package.name.as_str()),
+            })
+        })
+        .collect();
+    serde_json::json!({ "revision": revision, "version": version, "packages": inventory })
+}
+
+fn verified_selection<'a>(
+    receipt: &Value,
+    revision: &str,
+    version: &str,
+    packages: &[&'a Package],
+) -> Result<Vec<&'a Package>> {
+    let pending: BTreeSet<_> = array(receipt, "packages")?
+        .iter()
+        .filter(|entry| entry["pending"] == true)
+        .map(|entry| string(entry, "name"))
+        .collect::<Result<_>>()?;
+    let missing: Vec<_> = packages
+        .iter()
+        .copied()
+        .filter(|package| pending.contains(package.name.as_str()))
+        .collect();
+    if receipt != &verification(revision, version, packages, &missing) {
+        return Err("The verified Cargo package selection differs from the release.".into());
+    }
+    Ok(missing)
+}
+
 fn run() -> Result<()> {
     let mut args = env::args();
     let _ = args.next();
-    let (Some(revision), Some(version), None) = (args.next(), args.next(), args.next()) else {
-        return Err("Usage: publish-crates REVISION VERSION".into());
+    let (Some(phase), Some(revision), Some(version), None) =
+        (args.next(), args.next(), args.next(), args.next())
+    else {
+        return Err("Usage: publish-crates verify|publish REVISION VERSION".into());
     };
     if revision.len() != 40
         || !revision
@@ -297,34 +459,87 @@ fn run() -> Result<()> {
     }
     source_is_clean(&root, &revision)?;
     let packages = publishable_packages(&root, &version)?;
-    let mut missing = Vec::new();
-    for package in &packages {
-        if index_contains(package, &cargo_home)? {
-            registry_matches(package, &cargo_home, &revision)?;
-        } else {
-            missing.push(package);
+    let packages: Vec<_> = packages.iter().collect();
+    let receipt = cargo_home.join(VERIFIED);
+    match phase.as_str() {
+        "verify" => {
+            let missing = registry_readbacks(&packages, &cargo_home, &revision, false)?;
+            verify_packages(&root, &missing)?;
+            source_is_clean(&root, &revision)?;
+            let bytes = serde_json::to_vec(&verification(&revision, &version, &packages, &missing))
+                .map_err(|error| error.to_string())?;
+            fs::write(&receipt, bytes)
+                .map_err(|error| format!("{}: {error}", receipt.display()))?;
+            writeln!(io::stdout().lock(), "{}", !missing.is_empty())
+                .map_err(|error| error.to_string())
         }
-    }
-    publish(&root, &missing, &revision)?;
-    for package in missing {
-        if !index_contains(package, &cargo_home)? {
-            return Err(format!(
-                "Newly published {}@{} is not visible in the crates.io index.",
-                package.name, package.version
-            ));
+        "publish" => {
+            let bytes =
+                fs::read(&receipt).map_err(|error| format!("{}: {error}", receipt.display()))?;
+            let receipt = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+            let missing = verified_selection(&receipt, &revision, &version, &packages)?;
+            let upload = publish(&root, &missing);
+            let readback = registry_readbacks(&packages, &cargo_home, &revision, true);
+            match (upload, readback) {
+                (Ok(()), Ok(_)) => Ok(()),
+                (Err(error), Ok(_)) => writeln!(
+                    io::stderr().lock(),
+                    "{error} Registry readback verified every release crate."
+                )
+                .map_err(|error| error.to_string()),
+                (Ok(()), Err(error)) => Err(error),
+                (Err(upload), Err(readback)) => Err(format!("{upload}\n{readback}")),
+            }
         }
-        registry_matches(package, &cargo_home, &revision)?;
+        _ => Err("Usage: publish-crates verify|publish REVISION VERSION".into()),
     }
-    Ok(())
 }
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            use io::Write as _;
             let _ = writeln!(io::stderr().lock(), "{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_selection_requires_verified_source_and_full_inventory() -> Result<()> {
+        let root = Package {
+            name: "prism-inference".into(),
+            version: "0.1.42".into(),
+            source_path: String::new(),
+        };
+        let helper = Package {
+            name: "bonsai-ternary".into(),
+            version: "0.1.10".into(),
+            source_path: "tools/ternary".into(),
+        };
+        let packages = [&root, &helper];
+        let revision = "a".repeat(40);
+        let receipt = verification(&revision, &root.version, &packages, &[&root]);
+        let pending = verified_selection(&receipt, &revision, &root.version, &packages)?;
+        assert_eq!(
+            package_args(&pending),
+            [
+                "--locked",
+                "--registry",
+                "crates-io",
+                "-p",
+                "prism-inference"
+            ]
+        );
+        assert!(verified_selection(&receipt, &"b".repeat(40), &root.version, &packages).is_err());
+        assert!(verified_selection(&receipt, &revision, &root.version, &[&root]).is_err());
+        let mut tampered = receipt;
+        tampered["packages"][1]["version"] = serde_json::json!("0.1.9");
+        assert!(verified_selection(&tampered, &revision, &root.version, &packages).is_err());
+        Ok(())
     }
 }

@@ -24,9 +24,13 @@ jobs:
     if: github.repository == 'symbiogenesis/prism-inference' && github.ref == 'refs/heads/main'
     runs-on: windows-11-arm
     environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
     env:
       EXPECTED_REVISION: ${{ inputs.expected_revision }}
       PRISM_VERSION: ${{ inputs.version }}
+      RUSTUP_TOOLCHAIN: nightly-2026-11-09-aarch64-pc-windows-msvc
     steps:
       - name: Bind the operation to the reviewed main commit
         run: |
@@ -38,13 +42,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - name: Build the source-bound crates.io publisher
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN, Env:ACTIONS_ID_TOKEN_REQUEST_URL -ErrorAction SilentlyContinue
           cargo build --locked --package prism-source-sanity --bin publish-crates
-      - name: Verify and publish all crates.io workspace packages
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Verify and build the crates.io workspace packages
+        id: verify
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          & (Join-Path $env:CARGO_TARGET_DIR 'debug/publish-crates.exe') $env:EXPECTED_REVISION $env:PRISM_VERSION
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN, Env:ACTIONS_ID_TOKEN_REQUEST_URL -ErrorAction SilentlyContinue
+          $publisher = Join-Path $env:CARGO_TARGET_DIR 'debug/publish-crates.exe'
+          $needed = (& $publisher verify $env:EXPECTED_REVISION $env:PRISM_VERSION | Out-String).Trim()
+          if ($needed -cnotmatch '^(true|false)$') { throw 'Unexpected publication preparation result.' }
+          "needed=$needed" >> $env:GITHUB_OUTPUT
+      - name: Authenticate to crates.io using Trusted Publishing
+        if: steps.verify.outputs.needed == 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Upload and verify the prepared crates.io packages
+        if: steps.verify.outputs.needed == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          & (Join-Path $env:CARGO_TARGET_DIR 'debug/publish-crates.exe') publish $env:EXPECTED_REVISION $env:PRISM_VERSION

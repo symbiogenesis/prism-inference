@@ -286,6 +286,34 @@ fn cpu_ptq1_q8_0_reference(tensor: &Tensor, activation: &[Q8Block], pinned: bool
     out
 }
 
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "Matches exact Prism dot_legacy Q8_0 scalar reference."
+)]
+fn cpu_q8_0_reference(tensor: &Tensor, activation: &[Q8Block]) -> Vec<f32> {
+    let cols = tensor.dimensions[0];
+    let rows = tensor.dimensions[1];
+    let blocks_per_row = cols / 32;
+    let row_bytes = blocks_per_row * 34;
+    let mut out = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let row_slice = &tensor.data[r * row_bytes..(r + 1) * row_bytes];
+        let mut acc = 0.0_f32;
+        for (blk_idx, block) in row_slice.as_chunks::<34>().0.iter().enumerate() {
+            let w_scale = half_to_float(u16::from_le_bytes([block[0], block[1]]));
+            let act = &activation[blk_idx];
+            let mut sum = 0_i32;
+            for (local, &val) in act.values.iter().enumerate() {
+                let w = block[2 + local].cast_signed();
+                sum += i32::from(w) * i32::from(val);
+            }
+            acc += (w_scale * act.scale) * i32_to_f32_exact(sum);
+        }
+        out.push(acc);
+    }
+    out
+}
+
 fn assert_zero_ulp(actual: &[f32], expected: &[f32], label: &str) {
     assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
     for (idx, (&a, &e)) in actual.iter().zip(expected).enumerate() {
@@ -454,6 +482,200 @@ fn pq2_q8_0_and_ptq1_exact_zero_ulp_parity_sdot_and_portable() -> TestResult {
             })
             .collect::<Result<Vec<_>, _>>()?;
         assert_zero_ulp(&out, &expected_q8k, &format!("{path:?} ptq1_q8k_odd"));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires live Qualcomm Adreno Vulkan hardware."]
+fn adversarial_accumulator_ceiling_parity_sdot_and_portable() -> TestResult {
+    // 1. PQ2_0 x Q8_K integer ceilings (-32_768, +32_512, +16_384) and +-2^24 / (2^24 - 1) FP32 ceilings.
+    let cols_pq2 = 768_usize;
+    let rows_pq2 = 64_usize;
+    let mut pq2_data = Vec::with_capacity(rows_pq2 * 6 * 34);
+    for r in 0..rows_pq2 {
+        match r % 4 {
+            0 => {
+                // -2^24 = -16_777_216
+                for _ in 0..4 {
+                    pq2_data.extend_from_slice(&0x5800_u16.to_le_bytes()); // +128.0
+                    pq2_data.extend_from_slice(&[0xFF_u8; 32]);
+                }
+                for _ in 0..2 {
+                    pq2_data.extend_from_slice(&0x3c00_u16.to_le_bytes());
+                    pq2_data.extend_from_slice(&[0x55_u8; 32]);
+                }
+            }
+            1 => {
+                // +2^24 = +16_777_216
+                for _ in 0..4 {
+                    pq2_data.extend_from_slice(&0xd800_u16.to_le_bytes()); // -128.0
+                    pq2_data.extend_from_slice(&[0xFF_u8; 32]);
+                }
+                for _ in 0..2 {
+                    pq2_data.extend_from_slice(&0x3c00_u16.to_le_bytes());
+                    pq2_data.extend_from_slice(&[0x55_u8; 32]);
+                }
+            }
+            2 => {
+                // +2^24 - 1 = +16_777_215
+                for _ in 0..3 {
+                    pq2_data.extend_from_slice(&0xd800_u16.to_le_bytes());
+                    pq2_data.extend_from_slice(&[0xFF_u8; 32]);
+                }
+                pq2_data.extend_from_slice(&0xd800_u16.to_le_bytes());
+                let mut b3 = [0xFF_u8; 32];
+                b3[0] = (b3[0] & !3) | 1;
+                pq2_data.extend_from_slice(&b3);
+                pq2_data.extend_from_slice(&0xbc00_u16.to_le_bytes());
+                let mut b4 = [0xFF_u8; 32];
+                b4[0] = (b4[0] & !3) | 1;
+                pq2_data.extend_from_slice(&b4);
+                pq2_data.extend_from_slice(&0xbc00_u16.to_le_bytes());
+                let mut b5 = [0x55_u8; 32];
+                b5[0] = (b5[0] & !0x0f) | 2 | (2 << 2);
+                pq2_data.extend_from_slice(&b5);
+            }
+            _ => {
+                // +16_384 single-block all -1
+                pq2_data.extend_from_slice(&0x3c00_u16.to_le_bytes());
+                pq2_data.extend_from_slice(&[0x00_u8; 32]);
+                for _ in 0..5 {
+                    pq2_data.extend_from_slice(&0x3c00_u16.to_le_bytes());
+                    pq2_data.extend_from_slice(&[0x55_u8; 32]);
+                }
+            }
+        }
+    }
+    let pq2_tensor = Tensor {
+        name: "adversarial.gpu.pq2.768x64".into(),
+        dimensions: vec![cols_pq2, rows_pq2],
+        kind: 142,
+        data: Arc::<[u8]>::from(pq2_data).into(),
+    };
+    let mut act_1 = vec![
+        Q8KBlock {
+            scale: 1.0,
+            values: [-128; 256],
+            sums: [-2048; 16],
+        };
+        3
+    ];
+    act_1[2].values[128] = -127;
+    act_1[2].sums[8] = -127 - 15 * 128;
+
+    let mut act_64 = Vec::with_capacity(64 * 3);
+    for tok in 0..64 {
+        if tok % 2 == 0 {
+            act_64.extend_from_slice(&act_1);
+        } else {
+            act_64.extend(std::iter::repeat_n(
+                Q8KBlock {
+                    scale: 1.0,
+                    values: [127; 256],
+                    sums: [2032; 16],
+                },
+                3,
+            ));
+        }
+    }
+    let expected_pq2_1 = cpu_pq2_q8k_reference(&pq2_tensor, &act_1, false);
+    let mut expected_pq2_64 = Vec::with_capacity(64 * rows_pq2);
+    for tok in 0..64 {
+        expected_pq2_64.extend(cpu_pq2_q8k_reference(
+            &pq2_tensor,
+            &act_64[tok * 3..(tok + 1) * 3],
+            false,
+        ));
+    }
+
+    // 2. PQ2_0 x Q8_0 (-8_192/group, -32_768/block) & PTQ1_0 x Q8_0 (+4_096/group, +16_384/block)
+    let mut pq2_128_data = Vec::with_capacity(32 * 34);
+    let mut ptq_128_data = Vec::with_capacity(32 * 28);
+    let mut pq2_neg1 = [0x00_u8; 34];
+    pq2_neg1[..2].copy_from_slice(&f16_scale(1.0));
+    let ptq_blk = pack_ptq(&pq2_neg1)?;
+    for _ in 0..32 {
+        pq2_128_data.extend_from_slice(&f16_scale(1.0));
+        pq2_128_data.extend_from_slice(&[0xFF_u8; 32]);
+        ptq_128_data.extend_from_slice(&ptq_blk);
+    }
+    let pq2_128 = Tensor {
+        name: "adversarial.gpu.pq2.128x32".into(),
+        dimensions: vec![128, 32],
+        kind: 142,
+        data: Arc::<[u8]>::from(pq2_128_data).into(),
+    };
+    let ptq_128 = Tensor {
+        name: "adversarial.gpu.ptq1.128x32".into(),
+        dimensions: vec![128, 32],
+        kind: 143,
+        data: Arc::<[u8]>::from(ptq_128_data).into(),
+    };
+    let q8_128: [Q8Block; 4] = std::array::from_fn(|_| Q8Block {
+        scale: 1.0,
+        sum: -4096.0,
+        values: [-128; 32],
+    });
+
+    // 3. Q8_0 x Q8_0 (+524_288/block INT32 ceiling and 32 * 524_288 = 2^24 FP32 ceiling)
+    let mut q8_data = Vec::with_capacity(32 * 32 * 34);
+    for _ in 0..32 * 32 {
+        q8_data.extend_from_slice(&f16_scale(1.0));
+        q8_data.extend_from_slice(&[0x80_u8; 32]); // -128
+    }
+    let q8_tensor = Tensor {
+        name: "adversarial.gpu.q8_0.1024x32".into(),
+        dimensions: vec![1024, 32],
+        kind: 8,
+        data: Arc::<[u8]>::from(q8_data).into(),
+    };
+    let q8_1024: [Q8Block; 32] = std::array::from_fn(|_| Q8Block {
+        scale: 1.0,
+        sum: -4096.0,
+        values: [-128; 32],
+    });
+    let expected_q8_1024 = cpu_q8_0_reference(&q8_tensor, &q8_1024);
+
+    for path in [
+        ProjectionKernelPath::IntegerDotPacked4x8,
+        ProjectionKernelPath::PortableIntegerFallback,
+    ] {
+        let mut exec = VulkanPq2Executor::open_with_path(path, 64 * 1024 * 1024)?;
+        let mut out = Vec::new();
+
+        exec.project(&pq2_tensor, &act_1, false, &mut out)?;
+        assert_zero_ulp(&out, &expected_pq2_1, &format!("{path:?} ceiling pq2 1tok"));
+
+        exec.project_pq2_q8k_tokens(&pq2_tensor, &act_64, 64, false, &mut out)?;
+        assert_zero_ulp(
+            &out,
+            &expected_pq2_64,
+            &format!("{path:?} ceiling pq2 64tok"),
+        );
+
+        exec.project_q8(&pq2_128, &q8_128, false, &mut out)?;
+        assert_zero_ulp(
+            &out,
+            &cpu_pq2_q8_0_reference(&pq2_128, &q8_128),
+            &format!("{path:?} ceiling pq2 q8_0"),
+        );
+
+        for pinned in [false, true] {
+            exec.project_q8(&ptq_128, &q8_128, pinned, &mut out)?;
+            assert_zero_ulp(
+                &out,
+                &cpu_ptq1_q8_0_reference(&ptq_128, &q8_128, pinned),
+                &format!("{path:?} ceiling ptq1 pinned={pinned}"),
+            );
+        }
+
+        exec.project_q8(&q8_tensor, &q8_1024, false, &mut out)?;
+        assert_zero_ulp(
+            &out,
+            &expected_q8_1024,
+            &format!("{path:?} ceiling q8_0 2^24"),
+        );
     }
     Ok(())
 }

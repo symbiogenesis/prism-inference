@@ -4395,4 +4395,24 @@ mod tests {
         assert_eq!(BatchTokenPath::Sixteen.gemm_grid(12, 17), [12, 2, 1]);
         assert_eq!(BatchTokenPath::ThirtyTwo.gemm_grid(12, 32), [1, 12, 1]);
     }
+
+    #[test]
+    fn exact_dot_bounds_match_adreno_shader_accumulators() {
+        for bounds in [
+            bonsai_ternary::PQ2_Q8K_BLOCK_BOUNDS,
+            bonsai_ternary::PQ2_TERNARY_Q8K_BLOCK_BOUNDS,
+            bonsai_ternary::PQ2_Q8_0_GROUP_BOUNDS,
+            bonsai_ternary::Q8_0_Q8_0_BLOCK_BOUNDS,
+        ] {
+            let range = bounds.dot_range().expect("block bounds must not overflow");
+            assert!(
+                range.fits_i32(),
+                "shader i32 accumulator must hold {range:?}"
+            );
+            assert!(
+                range.fits_f32_exact_int(),
+                "per-block sum must convert to binary32 exactly: {range:?}"
+            );
+        }
+    }
 }

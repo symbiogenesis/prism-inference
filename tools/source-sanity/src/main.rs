@@ -15,53 +15,53 @@ mod windows;
 type Result<T> = std::result::Result<T, String>;
 
 const USAGE: &str = "prism-source-sanity --root PATH --policy-root PATH --bootstrap-milliseconds N [--check-commit OID]; otherwise Git pre-push updates on stdin";
-const MAX_UPDATES: u64 = 65_536;
+const MAX_REF_UPDATE_BYTES: u64 = 65_536;
 
 #[derive(Debug, PartialEq, Eq)]
-struct Update {
-    tip: String,
-    base: String,
+struct RefUpdate {
+    local_oid: String,
+    remote_oid: String,
 }
 
-fn oid(value: &str) -> bool {
+fn is_git_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn updates(text: &str) -> Result<Vec<Update>> {
+fn parse_ref_updates(text: &str) -> Result<Vec<RefUpdate>> {
     let mut result = Vec::new();
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let fields: Vec<_> = line.split_whitespace().collect();
         if fields.len() != 4
-            || !oid(fields[1])
-            || !oid(fields[3])
+            || !is_git_oid(fields[1])
+            || !is_git_oid(fields[3])
             || fields[1].len() != fields[3].len()
         {
             return Err("Push blocked: malformed Git pre-push ref update.".into());
         }
         if !fields[1].bytes().all(|byte| byte == b'0') {
-            result.push(Update {
-                tip: fields[1].to_ascii_lowercase(),
-                base: fields[3].to_ascii_lowercase(),
+            result.push(RefUpdate {
+                local_oid: fields[1].to_ascii_lowercase(),
+                remote_oid: fields[3].to_ascii_lowercase(),
             });
         }
     }
     Ok(result)
 }
 
-fn read_updates(input: impl std::io::Read) -> Result<Vec<Update>> {
+fn read_ref_updates(input: impl std::io::Read) -> Result<Vec<RefUpdate>> {
     let mut text = String::new();
     input
-        .take(MAX_UPDATES + 1)
+        .take(MAX_REF_UPDATE_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(|error| error.to_string())?;
-    if u64::try_from(text.len()).map_err(|error| error.to_string())? > MAX_UPDATES {
+    if u64::try_from(text.len()).map_err(|error| error.to_string())? > MAX_REF_UPDATE_BYTES {
         return Err("Push blocked: ref-update input exceeds 64 KiB.".into());
     }
-    updates(&text)
+    parse_ref_updates(&text)
 }
 
 #[cfg(any(windows, test))]
-fn rust_selected<'a>(paths: impl IntoIterator<Item = &'a String>) -> bool {
+fn should_check_rust_formatting<'a>(paths: impl IntoIterator<Item = &'a String>) -> bool {
     paths.into_iter().any(|path| {
         let path = Path::new(path);
         path.extension()
@@ -119,7 +119,7 @@ fn parse_quoted_value(value: &str) -> Result<&str> {
 }
 
 #[cfg(any(windows, test))]
-fn toolchain(text: &str) -> Result<String> {
+fn parse_pinned_arm64_toolchain(text: &str) -> Result<String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut section: Option<&str> = None;
     let mut seen_toolchain = false;
@@ -208,28 +208,31 @@ fn run(arguments: &[OsString]) -> Result<String> {
     }
     let root = canonical_path(&arguments[1])?;
     let policy = canonical_path(&arguments[3])?;
-    let bootstrap = arguments[5]
+    let bootstrap_milliseconds = arguments[5]
         .to_str()
         .ok_or(USAGE)?
         .parse::<u64>()
         .map_err(|_| USAGE)?;
     let updates = if arguments.len() == 8 {
-        let tip = arguments[7].to_str().filter(|tip| oid(tip)).ok_or(USAGE)?;
-        vec![Update {
-            tip: tip.to_ascii_lowercase(),
-            base: "0".repeat(tip.len()),
+        let tip = arguments[7]
+            .to_str()
+            .filter(|tip| is_git_oid(tip))
+            .ok_or(USAGE)?;
+        vec![RefUpdate {
+            local_oid: tip.to_ascii_lowercase(),
+            remote_oid: "0".repeat(tip.len()),
         }]
     } else {
-        read_updates(std::io::stdin().lock())?
+        read_ref_updates(std::io::stdin().lock())?
     };
     if updates.is_empty() {
         return Ok("No outgoing source tips (empty input or deletions only).".into());
     }
     #[cfg(windows)]
-    return windows::check(&root, &policy, &updates, bootstrap);
+    return windows::check(&root, &policy, &updates, bootstrap_milliseconds);
     #[cfg(not(windows))]
     {
-        let _ = (root, policy, bootstrap);
+        let _ = (root, policy, bootstrap_milliseconds);
         Err("Push sanity requires native Windows ARM64 and pinned Rust/PowerShell tools.".into())
     }
 }
@@ -263,15 +266,15 @@ mod tests {
                 "refs/heads/other {first} refs/heads/main {second}\nrefs/tags/v1 {second} refs/tags/v1 {zero}\n(delete) {zero} refs/heads/old {first}\n"
             );
             assert_eq!(
-                updates(&input)?,
+                parse_ref_updates(&input)?,
                 [
-                    Update {
-                        tip: first,
-                        base: second.clone()
+                    RefUpdate {
+                        local_oid: first,
+                        remote_oid: second.clone()
                     },
-                    Update {
-                        tip: second,
-                        base: zero
+                    RefUpdate {
+                        local_oid: second,
+                        remote_oid: zero
                     },
                 ]
             );
@@ -286,10 +289,10 @@ mod tests {
             "only three fields".to_owned(),
             format!("branch {} branch {}", "a".repeat(40), "b".repeat(64)),
         ] {
-            assert!(updates(&input).is_err());
+            assert!(parse_ref_updates(&input).is_err());
         }
-        assert!(read_updates(&vec![b' '; 65_537][..]).is_err());
-        assert!(read_updates(&[0xff][..]).is_err());
+        assert!(read_ref_updates(&vec![b' '; 65_537][..]).is_err());
+        assert!(read_ref_updates(&[0xff][..]).is_err());
     }
 
     #[test]
@@ -302,9 +305,9 @@ mod tests {
             "tools/x/.rustfmt.toml",
             "rust-toolchain.toml",
         ] {
-            assert!(rust_selected(&[path.into()]), "{path}");
+            assert!(should_check_rust_formatting(&[path.into()]), "{path}");
         }
-        assert!(!rust_selected(&[
+        assert!(!should_check_rust_formatting(&[
             "README.md".into(),
             "docs/rustfmt.toml.example".into()
         ]));
@@ -313,11 +316,11 @@ mod tests {
     #[test]
     fn requires_an_explicit_dated_outgoing_compiler() -> Result<()> {
         assert_eq!(
-            toolchain("[toolchain]\nchannel = 'nightly-2026-11-09'\n")?,
+            parse_pinned_arm64_toolchain("[toolchain]\nchannel = 'nightly-2026-11-09'\n")?,
             "nightly-2026-11-09-aarch64-pc-windows-msvc"
         );
         assert_eq!(
-            toolchain(
+            parse_pinned_arm64_toolchain(
                 "\u{feff}# pin comment\n[other]\nchannel = 'nightly-2026-01-01'\n[toolchain]\nchannel = \"nightly-2026-11-09\" # inline comment\n"
             )?,
             "nightly-2026-11-09-aarch64-pc-windows-msvc"
@@ -327,7 +330,10 @@ mod tests {
             "stable",
             "nightly-2026-11-09-aarch64-pc-windows-msvc",
         ] {
-            assert!(toolchain(&format!("[toolchain]\nchannel='{channel}'\n")).is_err());
+            assert!(
+                parse_pinned_arm64_toolchain(&format!("[toolchain]\nchannel='{channel}'\n"))
+                    .is_err()
+            );
         }
         for invalid in [
             "channel = 'nightly-2026-11-09'\n",
@@ -338,7 +344,7 @@ mod tests {
             "[toolchain]\nchannel = \"nightly-2026\\u002d11-09\"\n",
             "[other]\nchannel = 'nightly-2026-11-09'\n",
         ] {
-            assert!(toolchain(invalid).is_err(), "{invalid}");
+            assert!(parse_pinned_arm64_toolchain(invalid).is_err(), "{invalid}");
         }
         Ok(())
     }

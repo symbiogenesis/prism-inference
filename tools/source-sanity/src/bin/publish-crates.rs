@@ -16,7 +16,7 @@ type Result<T> = std::result::Result<T, String>;
 const TOKEN: &str = "CARGO_REGISTRY_TOKEN";
 const ALTERNATE_TOKEN: &str = "CARGO_REGISTRIES_CRATES_IO_TOKEN";
 const READBACK_PARALLELISM: usize = 4;
-const VERIFIED: &str = "prism-verified.json";
+const VERIFICATION_RECEIPT: &str = "prism-verified.json";
 
 struct Package {
     name: String,
@@ -24,8 +24,8 @@ struct Package {
     source_path: String,
 }
 
-fn capture(program: &str, arguments: &[&str], directory: &Path) -> Result<String> {
-    let output = capture_command(public_command(program, directory).args(arguments))?;
+fn capture_stdout(program: &str, arguments: &[&str], directory: &Path) -> Result<String> {
+    let output = capture_command(unauthenticated_command(program, directory).args(arguments))?;
     if output.status.success() {
         return String::from_utf8(output.stdout).map_err(|error| error.to_string());
     }
@@ -36,7 +36,7 @@ fn capture(program: &str, arguments: &[&str], directory: &Path) -> Result<String
     ))
 }
 
-fn public_command(program: &str, directory: &Path) -> Command {
+fn unauthenticated_command(program: &str, directory: &Path) -> Command {
     let mut command = Command::new(program);
     command
         .current_dir(directory)
@@ -57,7 +57,7 @@ fn capture_command(command: &mut Command) -> Result<std::process::Output> {
     })
 }
 
-fn stable_version(version: &str) -> bool {
+fn is_stable_version(version: &str) -> bool {
     let fields: Vec<_> = version.split('.').collect();
     fields.len() == 3
         && fields.iter().all(|part| {
@@ -67,9 +67,9 @@ fn stable_version(version: &str) -> bool {
         })
 }
 
-fn source_is_clean(root: &Path, revision: &str) -> Result<()> {
-    if capture("git", &["rev-parse", "HEAD"], root)?.trim_end() != revision
-        || !capture(
+fn ensure_clean_release_source(root: &Path, revision: &str) -> Result<()> {
+    if capture_stdout("git", &["rev-parse", "HEAD"], root)?.trim_end() != revision
+        || !capture_stdout(
             "git",
             &["status", "--porcelain=v1", "--untracked-files=all"],
             root,
@@ -81,13 +81,13 @@ fn source_is_clean(root: &Path, revision: &str) -> Result<()> {
     Ok(())
 }
 
-fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
+fn require_string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
     value[field]
         .as_str()
         .ok_or_else(|| format!("Missing string field {field} in release metadata."))
 }
 
-fn array<'a>(value: &'a Value, field: &str) -> Result<&'a [Value]> {
+fn require_array<'a>(value: &'a Value, field: &str) -> Result<&'a [Value]> {
     value[field]
         .as_array()
         .map(Vec::as_slice)
@@ -95,18 +95,18 @@ fn array<'a>(value: &'a Value, field: &str) -> Result<&'a [Value]> {
 }
 
 fn publishable_packages(root: &Path, version: &str) -> Result<Vec<Package>> {
-    let document = capture(
+    let document = capture_stdout(
         "cargo",
         &["metadata", "--locked", "--no-deps", "--format-version", "1"],
         root,
     )?;
     let metadata: Value = serde_json::from_str(&document).map_err(|error| error.to_string())?;
-    let workspace = Path::new(string(&metadata, "workspace_root")?);
-    let members = array(&metadata, "workspace_members")?;
+    let workspace = Path::new(require_string(&metadata, "workspace_root")?);
+    let members = require_array(&metadata, "workspace_members")?;
     let mut names = BTreeSet::new();
     let mut packages = Vec::new();
-    for entry in array(&metadata, "packages")? {
-        let id = string(entry, "id")?;
+    for entry in require_array(&metadata, "packages")? {
+        let id = require_string(entry, "id")?;
         if !members.iter().any(|member| member.as_str() == Some(id)) {
             continue;
         }
@@ -119,20 +119,20 @@ fn publishable_packages(root: &Path, version: &str) -> Result<Vec<Package>> {
             }
             _ => return Err("Cargo metadata has no publication policy for a member.".into()),
         }
-        let name = string(entry, "name")?;
-        let version = string(entry, "version")?;
+        let name = require_string(entry, "name")?;
+        let version = require_string(entry, "version")?;
         if name.is_empty()
             || !name.bytes().all(|byte| {
                 byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
             })
-            || !stable_version(version)
+            || !is_stable_version(version)
             || !names.insert(name)
         {
             return Err(format!(
                 "Invalid or duplicate workspace crate {name}@{version}."
             ));
         }
-        let manifest = Path::new(string(entry, "manifest_path")?);
+        let manifest = Path::new(require_string(entry, "manifest_path")?);
         let source_path = manifest
             .parent()
             .and_then(|parent| parent.strip_prefix(workspace).ok())
@@ -155,7 +155,7 @@ fn publishable_packages(root: &Path, version: &str) -> Result<Vec<Package>> {
     Ok(packages)
 }
 
-fn index_path(name: &str) -> Result<String> {
+fn registry_index_path(name: &str) -> Result<String> {
     match name.len() {
         1 | 2 => Ok(format!("{}/{name}", name.len())),
         3 => Ok(format!("3/{}/{name}", &name[..1])),
@@ -164,9 +164,12 @@ fn index_path(name: &str) -> Result<String> {
     }
 }
 
-fn index_contains(package: &Package, cargo_home: &Path) -> Result<bool> {
-    let url = format!("https://index.crates.io/{}", index_path(&package.name)?);
-    let response = capture(
+fn registry_index_has_version(package: &Package, cargo_home: &Path) -> Result<bool> {
+    let url = format!(
+        "https://index.crates.io/{}",
+        registry_index_path(&package.name)?
+    );
+    let response = capture_stdout(
         "curl",
         &[
             "--disable",
@@ -208,12 +211,12 @@ fn index_contains(package: &Package, cargo_home: &Path) -> Result<bool> {
     let mut existing = false;
     for line in body.lines() {
         let entry: Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
-        if string(&entry, "name")? != package.name {
+        if require_string(&entry, "name")? != package.name {
             return Err(format!(
                 "The crates.io index returned an unexpected package for {url}."
             ));
         }
-        if string(&entry, "vers")? == package.version {
+        if require_string(&entry, "vers")? == package.version {
             if existing || entry["yanked"].as_bool() != Some(false) {
                 return Err(format!(
                     "{}@{} is yanked or ambiguous.",
@@ -226,13 +229,13 @@ fn index_contains(package: &Package, cargo_home: &Path) -> Result<bool> {
     Ok(existing)
 }
 
-fn registry_matches(package: &Package, cargo_home: &Path, revision: &str) -> Result<()> {
+fn verify_registry_source(package: &Package, cargo_home: &Path, revision: &str) -> Result<()> {
     let spec = format!("{}@{}", package.name, package.version);
     let readback = cargo_home.join("prism-readback").join(&package.name);
     fs::create_dir_all(&readback).map_err(|error| format!("{}: {error}", readback.display()))?;
     // Each concurrent Cargo read owns its cache and package-cache lock.
     let output = capture_command(
-        public_command("cargo", &readback)
+        unauthenticated_command("cargo", &readback)
             .args(["info", "--registry", "crates-io", &spec])
             .env("CARGO_HOME", &readback),
     )?;
@@ -302,7 +305,7 @@ fn verify_packages(root: &Path, packages: &[&Package]) -> Result<()> {
         return Ok(());
     }
     // This is Cargo's packaged-source build verification, before registry authentication.
-    let status = public_command("cargo", root)
+    let status = unauthenticated_command("cargo", root)
         .arg("package")
         .args(package_args(packages))
         .status()
@@ -320,7 +323,7 @@ fn publish(root: &Path, packages: &[&Package]) -> Result<()> {
     let token = env::var_os(TOKEN)
         .filter(|value| !value.is_empty())
         .ok_or("Missing the crates.io Trusted Publishing access token.")?;
-    let status = public_command("cargo", root)
+    let status = unauthenticated_command("cargo", root)
         .args(["publish", "--no-verify"])
         .args(package_args(packages))
         .env(TOKEN, token)
@@ -332,7 +335,7 @@ fn publish(root: &Path, packages: &[&Package]) -> Result<()> {
     Ok(())
 }
 
-fn registry_readbacks<'a>(
+fn verify_registry_and_find_pending<'a>(
     packages: &[&'a Package],
     cargo_home: &Path,
     revision: &str,
@@ -345,14 +348,14 @@ fn registry_readbacks<'a>(
                 .iter()
                 .map(|&package| {
                     scope.spawn(move || {
-                        let mut visible = index_contains(package, cargo_home)?;
+                        let mut visible = registry_index_has_version(package, cargo_home)?;
                         if just_published {
                             for delay in [2, 4] {
                                 if visible {
                                     break;
                                 }
                                 thread::sleep(Duration::from_secs(delay));
-                                visible = index_contains(package, cargo_home)?;
+                                visible = registry_index_has_version(package, cargo_home)?;
                             }
                             if !visible {
                                 return Err(format!(
@@ -362,7 +365,7 @@ fn registry_readbacks<'a>(
                             }
                         }
                         if visible {
-                            registry_matches(package, cargo_home, revision)?;
+                            verify_registry_source(package, cargo_home, revision)?;
                         }
                         Ok((package, visible))
                     })
@@ -382,7 +385,7 @@ fn registry_readbacks<'a>(
     Ok(missing)
 }
 
-fn verification(
+fn verification_receipt(
     revision: &str,
     version: &str,
     packages: &[&Package],
@@ -405,23 +408,23 @@ fn verification(
     serde_json::json!({ "revision": revision, "version": version, "packages": inventory })
 }
 
-fn verified_selection<'a>(
+fn read_verified_publish_selection<'a>(
     receipt: &Value,
     revision: &str,
     version: &str,
     packages: &[&'a Package],
 ) -> Result<Vec<&'a Package>> {
-    let pending: BTreeSet<_> = array(receipt, "packages")?
+    let pending: BTreeSet<_> = require_array(receipt, "packages")?
         .iter()
         .filter(|entry| entry["pending"] == true)
-        .map(|entry| string(entry, "name"))
+        .map(|entry| require_string(entry, "name"))
         .collect::<Result<_>>()?;
     let missing: Vec<_> = packages
         .iter()
         .copied()
         .filter(|package| pending.contains(package.name.as_str()))
         .collect();
-    if receipt != &verification(revision, version, packages, &missing) {
+    if receipt != &verification_receipt(revision, version, packages, &missing) {
         return Err("The verified Cargo package selection differs from the release.".into());
     }
     Ok(missing)
@@ -439,7 +442,7 @@ fn run() -> Result<()> {
         || !revision
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        || !stable_version(&version)
+        || !is_stable_version(&version)
         || env::var("GITHUB_SHA").as_deref() != Ok(revision.as_str())
     {
         return Err(
@@ -457,17 +460,20 @@ fn run() -> Result<()> {
     {
         return Err("Run from the Prism root with an existing external CARGO_HOME.".into());
     }
-    source_is_clean(&root, &revision)?;
+    ensure_clean_release_source(&root, &revision)?;
     let packages = publishable_packages(&root, &version)?;
     let packages: Vec<_> = packages.iter().collect();
-    let receipt = cargo_home.join(VERIFIED);
+    let receipt = cargo_home.join(VERIFICATION_RECEIPT);
     match phase.as_str() {
         "verify" => {
-            let missing = registry_readbacks(&packages, &cargo_home, &revision, false)?;
+            let missing =
+                verify_registry_and_find_pending(&packages, &cargo_home, &revision, false)?;
             verify_packages(&root, &missing)?;
-            source_is_clean(&root, &revision)?;
-            let bytes = serde_json::to_vec(&verification(&revision, &version, &packages, &missing))
-                .map_err(|error| error.to_string())?;
+            ensure_clean_release_source(&root, &revision)?;
+            let bytes = serde_json::to_vec(&verification_receipt(
+                &revision, &version, &packages, &missing,
+            ))
+            .map_err(|error| error.to_string())?;
             fs::write(&receipt, bytes)
                 .map_err(|error| format!("{}: {error}", receipt.display()))?;
             writeln!(io::stdout().lock(), "{}", !missing.is_empty())
@@ -477,9 +483,11 @@ fn run() -> Result<()> {
             let bytes =
                 fs::read(&receipt).map_err(|error| format!("{}: {error}", receipt.display()))?;
             let receipt = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-            let missing = verified_selection(&receipt, &revision, &version, &packages)?;
+            let missing =
+                read_verified_publish_selection(&receipt, &revision, &version, &packages)?;
             let upload = publish(&root, &missing);
-            let readback = registry_readbacks(&packages, &cargo_home, &revision, true);
+            let readback =
+                verify_registry_and_find_pending(&packages, &cargo_home, &revision, true);
             match (upload, readback) {
                 (Ok(()), Ok(_)) => Ok(()),
                 (Err(error), Ok(_)) => writeln!(
@@ -523,8 +531,9 @@ mod tests {
         };
         let packages = [&root, &helper];
         let revision = "a".repeat(40);
-        let receipt = verification(&revision, &root.version, &packages, &[&root]);
-        let pending = verified_selection(&receipt, &revision, &root.version, &packages)?;
+        let receipt = verification_receipt(&revision, &root.version, &packages, &[&root]);
+        let pending =
+            read_verified_publish_selection(&receipt, &revision, &root.version, &packages)?;
         assert_eq!(
             package_args(&pending),
             [
@@ -535,11 +544,19 @@ mod tests {
                 "prism-inference"
             ]
         );
-        assert!(verified_selection(&receipt, &"b".repeat(40), &root.version, &packages).is_err());
-        assert!(verified_selection(&receipt, &revision, &root.version, &[&root]).is_err());
+        assert!(
+            read_verified_publish_selection(&receipt, &"b".repeat(40), &root.version, &packages)
+                .is_err()
+        );
+        assert!(
+            read_verified_publish_selection(&receipt, &revision, &root.version, &[&root]).is_err()
+        );
         let mut tampered = receipt;
         tampered["packages"][1]["version"] = serde_json::json!("0.1.9");
-        assert!(verified_selection(&tampered, &revision, &root.version, &packages).is_err());
+        assert!(
+            read_verified_publish_selection(&tampered, &revision, &root.version, &packages)
+                .is_err()
+        );
         Ok(())
     }
 }

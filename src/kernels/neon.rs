@@ -2688,7 +2688,7 @@ pub(super) fn add_scaled_slice_in_place(target: &mut [f32], input: &[f32], scale
 pub(super) fn gdn_wy_update_four_rows(
     states: [&[f32]; 4],
     last_cumulative: f32,
-    inputs: &[super::pinned_gdn::ChunkInput<'_>],
+    inputs: &[super::pinned_gdn::ChunkTokenInput<'_>],
     scaled_deltas: &[[f32; 32]; 4],
     matrix_rows: [&mut [f32]; 4],
 ) -> bool {
@@ -2777,7 +2777,7 @@ pub(super) fn gdn_wy_update_four_rows(
 pub(super) fn gdn_wy_update_eight_rows(
     states: [&[f32]; 8],
     last_cumulative: f32,
-    inputs: &[super::pinned_gdn::ChunkInput<'_>],
+    inputs: &[super::pinned_gdn::ChunkTokenInput<'_>],
     scaled_deltas: &[[f32; 32]; 8],
     matrix_rows: [&mut [f32]; 8],
 ) -> bool {
@@ -9451,7 +9451,7 @@ mod lora_multi_tests {
     fn scalar_gdn_wy_update_row(
         state: &[f32],
         last_cumulative: f32,
-        inputs: &[super::super::pinned_gdn::ChunkInput<'_>],
+        inputs: &[super::super::pinned_gdn::ChunkTokenInput<'_>],
         scaled_deltas: &[f32; 32],
         out: &mut [f32],
     ) {
@@ -9485,9 +9485,9 @@ mod lora_multi_tests {
                     .map(|_| (0..width).map(|_| next_f32()).collect())
                     .collect();
                 let empty: [f32; 0] = [];
-                let inputs: Vec<super::super::pinned_gdn::ChunkInput<'_>> = keys
+                let inputs: Vec<super::super::pinned_gdn::ChunkTokenInput<'_>> = keys
                     .iter()
-                    .map(|key| super::super::pinned_gdn::ChunkInput {
+                    .map(|key| super::super::pinned_gdn::ChunkTokenInput {
                         query: &empty,
                         key,
                         value: &empty,

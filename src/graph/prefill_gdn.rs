@@ -5,7 +5,7 @@ use crate::graph::{
     ActiveAdapters, Arithmetic, Geometry, LayerDelta, LayerState, RecurrentAttention, Transforms,
     copy_into, finite, l2_norm, resize_into, sigmoid, small_float,
 };
-use crate::kernels::pinned_gdn::{ChunkInput as Input, StateStepInput};
+use crate::kernels::pinned_gdn::{ChunkTokenInput, StateStepInput};
 use crate::kernels::{
     RmsNormWeights, RowParallelism, add_scaled_slice_in_place, gdn_wy_update_eight_rows,
     gdn_wy_update_four_rows, scale_slice_into,
@@ -18,10 +18,10 @@ use crate::{Result, invalid};
 mod exact_tests;
 
 #[cfg(test)]
-fn head(
+fn chunkwise_head(
     arithmetic: Arithmetic,
     previous: &[f32],
-    inputs: &[Input<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     matrix: &mut [f32],
     output: &mut Vec<f32>,
 ) -> Result<()> {
@@ -36,7 +36,7 @@ fn head(
             .ok_or_else(|| invalid("GDN chunk output overflow"))?,
         output,
     )?;
-    head_into(arithmetic, previous, inputs, None, matrix, output)
+    chunkwise_head_into(arithmetic, previous, inputs, None, matrix, output)
 }
 
 const WY_CHUNK_TOKENS: usize = 32;
@@ -67,10 +67,10 @@ fn with_worker_carry_state<R>(f: impl FnOnce(&mut Vec<f32>) -> R) -> R {
     clippy::too_many_arguments,
     reason = "Sub-chunk GDN tiles larger than 32 tokens into <=32-token WY chunks with one ping-pong carry buffer."
 )]
-fn chunkwise_subchunks_into(
+fn chunkwise_head_subchunks_into(
     arithmetic: Arithmetic,
     previous: &[f32],
-    inputs: &[Input<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     key_dots: Option<&[f32]>,
     width: usize,
     carry_state: &mut Vec<f32>,
@@ -79,7 +79,7 @@ fn chunkwise_subchunks_into(
 ) -> Result<()> {
     let count = inputs.len();
     if count <= WY_CHUNK_TOKENS {
-        return head_into(arithmetic, previous, inputs, key_dots, matrix, output);
+        return chunkwise_head_into(arithmetic, previous, inputs, key_dots, matrix, output);
     }
     let state_len = matrix.len();
     resize_into(state_len, carry_state)?;
@@ -95,7 +95,7 @@ fn chunkwise_subchunks_into(
         let write_to_matrix = (num_chunks - 1 - chunk_idx).is_multiple_of(2);
         if chunk_idx == 0 {
             if write_to_matrix {
-                head_into(
+                chunkwise_head_into(
                     arithmetic,
                     previous,
                     chunk_inputs,
@@ -104,7 +104,7 @@ fn chunkwise_subchunks_into(
                     chunk_out,
                 )?;
             } else {
-                head_into(
+                chunkwise_head_into(
                     arithmetic,
                     previous,
                     chunk_inputs,
@@ -114,7 +114,7 @@ fn chunkwise_subchunks_into(
                 )?;
             }
         } else if prev_in_matrix {
-            head_into(
+            chunkwise_head_into(
                 arithmetic,
                 matrix,
                 chunk_inputs,
@@ -123,7 +123,7 @@ fn chunkwise_subchunks_into(
                 chunk_out,
             )?;
         } else {
-            head_into(
+            chunkwise_head_into(
                 arithmetic,
                 carry_state,
                 chunk_inputs,
@@ -137,7 +137,7 @@ fn chunkwise_subchunks_into(
     Ok(())
 }
 
-fn fill_key_head_dots(
+fn fill_key_dots_from_token_major(
     arithmetic: Arithmetic,
     mixed: &[Vec<f32>],
     key_width: usize,
@@ -187,7 +187,7 @@ fn fill_key_head_dots(
     Ok(())
 }
 
-fn fill_key_head_dots_head_major(
+fn fill_key_dots_from_head_major(
     arithmetic: Arithmetic,
     q_head: &[f32],
     k_head: &[f32],
@@ -236,10 +236,10 @@ fn fill_key_head_dots_head_major(
     Ok(())
 }
 
-fn exact_head_into(
+fn sequential_head_into(
     arithmetic: Arithmetic,
     previous: &[f32],
-    inputs: &[Input<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     matrix: &mut [f32],
     output: &mut [f32],
 ) -> Result<()> {
@@ -316,10 +316,10 @@ fn exact_head_into(
     clippy::too_many_arguments,
     reason = "Passes precomputed triangular WY tables and preserves exact separate FP32 multiply/add rounding."
 )]
-fn head_into_eight_row_block_scalar(
+fn chunkwise_eight_rows_scalar(
     arithmetic: Arithmetic,
     states: [&[f32]; 8],
-    inputs: &[Input<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     cumulative: &[f32; 32],
     cross_key: &[[f32; 32]; 32],
     cross_query: &[[f32; 32]; 32],
@@ -374,7 +374,7 @@ fn head_into_eight_row_block_scalar(
 fn collect_eight_row_state_dots(
     arithmetic: Arithmetic,
     states: [&[f32]; 8],
-    inputs: &[Input<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     key_dots: &mut [[f32; 8]; 32],
     query_dots: &mut [[f32; 8]; 32],
 ) -> Result<()> {
@@ -385,7 +385,7 @@ fn collect_eight_row_state_dots(
             for (slot, input) in pairs[..count].iter_mut().zip(inputs) {
                 *slot = (input.key, input.query);
             }
-            crate::kernels::pinned_gdn::dot_pair_eight_rows_tokens_major(
+            crate::kernels::pinned_gdn::dot_pair_eight_rows_token_major(
                 states,
                 &pairs[..count],
                 key_dots,
@@ -416,10 +416,10 @@ fn collect_eight_row_state_dots(
     clippy::too_many_arguments,
     reason = "Matches the scalar 8-row triangular WY helper contract without altering buffer ownership."
 )]
-fn head_into_eight_row_block_neon(
+fn try_chunkwise_eight_rows_neon(
     arithmetic: Arithmetic,
     states: [&[f32]; 8],
-    inputs: &[Input<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     cumulative: &[f32; 32],
     cross_key: &[[f32; 32]; 32],
     cross_query: &[[f32; 32]; 32],
@@ -503,10 +503,10 @@ fn head_into_eight_row_block_neon(
     clippy::too_many_lines,
     reason = "The experimental FP32 chunk contract uses explicit separately rounded triangular arithmetic."
 )]
-fn head_into(
+fn chunkwise_head_into(
     arithmetic: Arithmetic,
     previous: &[f32],
-    inputs: &[Input<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     key_dots: Option<&[f32]>,
     matrix: &mut [f32],
     output: &mut [f32],
@@ -621,7 +621,7 @@ fn head_into(
             target_env = "msvc",
             target_feature = "neon"
         ))]
-        let handled = head_into_eight_row_block_neon(
+        let handled = try_chunkwise_eight_rows_neon(
             arithmetic,
             states,
             inputs,
@@ -644,7 +644,7 @@ fn head_into(
         )))]
         let handled = false;
         if !handled {
-            head_into_eight_row_block_scalar(
+            chunkwise_eight_rows_scalar(
                 arithmetic,
                 states,
                 inputs,
@@ -1656,11 +1656,11 @@ fn recurrent_tile_with_tape<'a>(
                             let k_head_idx = geometry.ssm_keys + key_head;
                             let k_head = &conv_ref[k_head_idx * head_out_len + c_start * width
                                 ..k_head_idx * head_out_len + c_end * width];
-                            fill_key_head_dots_head_major(
+                            fill_key_dots_from_head_major(
                                 arithmetic, q_head, k_head, c_len, width, dots,
                             )?;
                         } else {
-                            fill_key_head_dots(
+                            fill_key_dots_from_token_major(
                                 arithmetic,
                                 &mixed_ref[c_start..c_end],
                                 key_width,
@@ -1703,8 +1703,8 @@ fn recurrent_tile_with_tape<'a>(
             head_out_len,
             |base_head, matrix_chunk, out_chunk| {
                 with_worker_carry_state(|carry_state| {
-                    let mut inputs: [Input<'_>; GDN_INPUT_CAPACITY] =
-                        std::array::from_fn(|_| Input {
+                    let mut inputs: [ChunkTokenInput<'_>; GDN_INPUT_CAPACITY] =
+                        std::array::from_fn(|_| ChunkTokenInput {
                             query: &[],
                             key: &[],
                             value: &[],
@@ -1740,7 +1740,7 @@ fn recurrent_tile_with_tape<'a>(
                                 } else {
                                     (alpha_ref[token][head_index], beta_ref[token][head_index])
                                 };
-                                *slot = Input {
+                                *slot = ChunkTokenInput {
                                     query: &q_head[token * width..(token + 1) * width],
                                     key: &k_head[token * width..(token + 1) * width],
                                     value: &v_head[token * width..(token + 1) * width],
@@ -1761,7 +1761,7 @@ fn recurrent_tile_with_tape<'a>(
                                 } else {
                                     (alpha_ref[token][head_index], beta_ref[token][head_index])
                                 };
-                                *slot = Input {
+                                *slot = ChunkTokenInput {
                                     query: &mixed[key_head * width..(key_head + 1) * width],
                                     key: &mixed[geometry.key_width() + key_head * width
                                         ..geometry.key_width() + (key_head + 1) * width],
@@ -1779,7 +1779,7 @@ fn recurrent_tile_with_tape<'a>(
                                 &key_dots_ref
                                     [key_head * head_dot_stride..(key_head + 1) * head_dot_stride]
                             });
-                            chunkwise_subchunks_into(
+                            chunkwise_head_subchunks_into(
                                 arithmetic,
                                 prev_head,
                                 &inputs[..count],
@@ -1790,7 +1790,7 @@ fn recurrent_tile_with_tape<'a>(
                                 head_out,
                             )?;
                         } else {
-                            exact_head_into(
+                            sequential_head_into(
                                 arithmetic,
                                 prev_head,
                                 &inputs[..count],
@@ -1882,13 +1882,14 @@ fn recurrent_tile_with_tape<'a>(
                 .saturating_add(u64::try_from(geometry.ssm_values)?);
         }
     } else {
-        let mut inputs: [Input<'_>; GDN_INPUT_CAPACITY] = std::array::from_fn(|_| Input {
-            query: &[],
-            key: &[],
-            value: &[],
-            decay: 0.0,
-            beta: 0.0,
-        });
+        let mut inputs: [ChunkTokenInput<'_>; GDN_INPUT_CAPACITY] =
+            std::array::from_fn(|_| ChunkTokenInput {
+                query: &[],
+                key: &[],
+                value: &[],
+                decay: 0.0,
+                beta: 0.0,
+            });
         let head_out_len = count * width;
         resize_into(head_out_len, &mut tile.gdn_head_outputs)?;
         with_worker_carry_state(|carry_state| -> Result<()> {
@@ -1907,7 +1908,7 @@ fn recurrent_tile_with_tape<'a>(
                     let v_head =
                         &conv_ref[v_head_idx * head_out_len..(v_head_idx + 1) * head_out_len];
                     for (token, slot) in inputs[..count].iter_mut().enumerate() {
-                        *slot = Input {
+                        *slot = ChunkTokenInput {
                             query: &q_head[token * width..(token + 1) * width],
                             key: &k_head[token * width..(token + 1) * width],
                             value: &v_head[token * width..(token + 1) * width],
@@ -1918,7 +1919,7 @@ fn recurrent_tile_with_tape<'a>(
                 } else {
                     for (token, slot) in inputs[..count].iter_mut().enumerate() {
                         let mixed = &tile.mixed[token];
-                        *slot = Input {
+                        *slot = ChunkTokenInput {
                             query: &mixed[key_head * width..(key_head + 1) * width],
                             key: &mixed[geometry.key_width() + key_head * width
                                 ..geometry.key_width() + (key_head + 1) * width],
@@ -1935,7 +1936,7 @@ fn recurrent_tile_with_tape<'a>(
                         &tile.gdn_key_dots
                             [key_head * head_dot_stride..(key_head + 1) * head_dot_stride]
                     });
-                    chunkwise_subchunks_into(
+                    chunkwise_head_subchunks_into(
                         arithmetic,
                         &previous[range.clone()],
                         &inputs[..count],
@@ -1946,7 +1947,7 @@ fn recurrent_tile_with_tape<'a>(
                         &mut tile.gdn_head_outputs,
                     )?;
                 } else {
-                    exact_head_into(
+                    sequential_head_into(
                         arithmetic,
                         &previous[range.clone()],
                         &inputs[..count],
@@ -2017,14 +2018,14 @@ mod tests {
         let query = vec![-0.125; width];
         let values = vec![0.0625; width];
         let inputs = [
-            Input {
+            ChunkTokenInput {
                 query: &query,
                 key: &key,
                 value: &values,
                 decay: 0.875,
                 beta: 0.625,
             },
-            Input {
+            ChunkTokenInput {
                 query: &key,
                 key: &query,
                 value: &values,
@@ -2034,7 +2035,7 @@ mod tests {
         ];
         let mut actual = vec![f32::NAN; previous.len()];
         let mut output = vec![f32::NAN; inputs.len() * width];
-        exact_head_into(
+        sequential_head_into(
             Arithmetic::PinnedSwift,
             &previous,
             &inputs,
@@ -2085,7 +2086,7 @@ mod tests {
         let values = [[0.5, -0.75], [-1.0, 0.25], [0.125, -0.5], [-0.75, -0.125]];
         for decays in [[0.5, 0.75, 0.25, 0.875], [0.5, 0.0, 0.25, 0.875], [0.0; 4]] {
             let inputs: Vec<_> = (0..4)
-                .map(|token| Input {
+                .map(|token| ChunkTokenInput {
                     query: &queries[token],
                     key: &keys[token],
                     value: &values[token],
@@ -2113,7 +2114,7 @@ mod tests {
             for arithmetic in [Arithmetic::Source, Arithmetic::PinnedSwift] {
                 let mut actual = [0.0; 4];
                 let mut outputs = Vec::new();
-                head(arithmetic, &previous, &inputs, &mut actual, &mut outputs)?;
+                chunkwise_head(arithmetic, &previous, &inputs, &mut actual, &mut outputs)?;
                 for (&actual, &expected) in actual
                     .iter()
                     .chain(&outputs)
@@ -2128,7 +2129,7 @@ mod tests {
 
     #[test]
     fn chunkwise_gdn_rejects_invalid_shapes_and_gates() {
-        let input = Input {
+        let input = ChunkTokenInput {
             query: &[1.0],
             key: &[1.0],
             value: &[1.0],
@@ -2136,7 +2137,7 @@ mod tests {
             beta: 0.5,
         };
         assert!(
-            head(
+            chunkwise_head(
                 Arithmetic::Source,
                 &[0.0],
                 &[input],
@@ -2145,7 +2146,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(head(Arithmetic::Source, &[], &[], &mut [], &mut Vec::new()).is_err());
+        assert!(chunkwise_head(Arithmetic::Source, &[], &[], &mut [], &mut Vec::new()).is_err());
     }
 
     #[test]
@@ -2183,7 +2184,7 @@ mod tests {
             let decays = [0.875_f32, 0.75, 0.625, 0.5, 0.9375, 0.8125];
             let betas = [0.25_f32, 0.5, 0.375, 0.625, 0.75, 0.125];
             let inputs: Vec<_> = (0..count)
-                .map(|t| Input {
+                .map(|t| ChunkTokenInput {
                     query: &q_buf[t * width..(t + 1) * width],
                     key: &k_buf[t * width..(t + 1) * width],
                     value: &v_buf[t * width..(t + 1) * width],
@@ -2195,7 +2196,7 @@ mod tests {
             for arithmetic in [Arithmetic::Source, Arithmetic::PinnedSwift] {
                 let mut actual_mat = vec![0.0_f32; width * width];
                 let mut actual_out = Vec::new();
-                head(arithmetic, &prev, &inputs, &mut actual_mat, &mut actual_out)?;
+                chunkwise_head(arithmetic, &prev, &inputs, &mut actual_mat, &mut actual_out)?;
 
                 let mut ref_mat = vec![0.0_f32; width * width];
                 for (r, state) in prev.chunks_exact(width).enumerate() {
@@ -2252,7 +2253,7 @@ mod tests {
             .map(|i| f32::from(i8::try_from((i * 29) % 31).unwrap_or(0) - 15) * 0.03125)
             .collect();
         let inputs: Vec<_> = (0..count)
-            .map(|t| Input {
+            .map(|t| ChunkTokenInput {
                 query: &q_buf[t * width..(t + 1) * width],
                 key: &k_buf[t * width..(t + 1) * width],
                 value: &v_buf[t * width..(t + 1) * width],
@@ -2283,7 +2284,7 @@ mod tests {
             let base_row = (width / 8 - 1) * 8;
             let states: [&[f32]; 8] =
                 std::array::from_fn(|r| &prev[(base_row + r) * width..(base_row + r + 1) * width]);
-            head_into_eight_row_block_scalar(
+            chunkwise_eight_rows_scalar(
                 arithmetic,
                 states,
                 &inputs,
@@ -2307,7 +2308,7 @@ mod tests {
             {
                 let mut neon_out = vec![f32::NAN; count * width];
                 let mut neon_sd = [[0.0_f32; 8]; 32];
-                assert!(head_into_eight_row_block_neon(
+                assert!(try_chunkwise_eight_rows_neon(
                     arithmetic,
                     states,
                     &inputs,
@@ -2335,7 +2336,7 @@ mod tests {
             }
             let mut head_mat = vec![0.0_f32; width * width];
             let mut head_out = Vec::new();
-            head(arithmetic, &prev, &inputs, &mut head_mat, &mut head_out)?;
+            chunkwise_head(arithmetic, &prev, &inputs, &mut head_mat, &mut head_out)?;
             assert_eq!(head_out.len(), count * width);
         }
         Ok(())
@@ -2396,12 +2397,12 @@ mod tests {
         let mut ref_head_out = vec![0.0_f32; tape.carried_len * width];
         for head_idx in 0..num_values {
             let key_head = head_idx % num_keys;
-            let head_inputs: Vec<Input<'_>> = (0..tape.carried_len)
+            let head_inputs: Vec<ChunkTokenInput<'_>> = (0..tape.carried_len)
                 .map(|tok| {
                     let ks = tok * tape.key_width + key_head * width;
                     let vs = tok * tape.value_width + head_idx * width;
                     let k = &tape.carried_keys[ks..ks + width];
-                    Input {
+                    ChunkTokenInput {
                         query: k,
                         key: k,
                         value: &tape.carried_values[vs..vs + width],
@@ -2411,7 +2412,7 @@ mod tests {
                 })
                 .collect();
             let r = head_idx * head_state_len..(head_idx + 1) * head_state_len;
-            exact_head_into(
+            sequential_head_into(
                 arithmetic,
                 &initial_matrix[r.clone()],
                 &head_inputs,
@@ -2583,8 +2584,8 @@ mod tests {
             l2_norm(row, 1e-6);
         }
         let v = make_rows(13, 5, 19, 0.0);
-        let inputs: Vec<Input<'_>> = (0..count)
-            .map(|t| Input {
+        let inputs: Vec<ChunkTokenInput<'_>> = (0..count)
+            .map(|t| ChunkTokenInput {
                 query: &q[t],
                 key: &k[t],
                 value: &v[t],
@@ -2604,7 +2605,7 @@ mod tests {
         {
             let c_start = chunk_idx * WY_CHUNK_TOKENS;
             let c_end = (c_start + WY_CHUNK_TOKENS).min(count);
-            fill_key_head_dots_head_major(
+            fill_key_dots_from_head_major(
                 arithmetic,
                 &q_flat[c_start * width..c_end * width],
                 &k_flat[c_start * width..c_end * width],
@@ -2618,7 +2619,7 @@ mod tests {
             vec![0.0_f32; state_len],
             vec![0.0_f32; count * width],
         );
-        head_into(
+        chunkwise_head_into(
             arithmetic,
             &prev,
             &inputs[..WY_CHUNK_TOKENS],
@@ -2626,7 +2627,7 @@ mod tests {
             &mut ref_a,
             &mut ref_out[..WY_CHUNK_TOKENS * width],
         )?;
-        head_into(
+        chunkwise_head_into(
             arithmetic,
             &ref_a,
             &inputs[WY_CHUNK_TOKENS..],
@@ -2639,7 +2640,7 @@ mod tests {
             vec![0.0_f32; state_len],
             vec![0.0_f32; count * width],
         );
-        chunkwise_subchunks_into(
+        chunkwise_head_subchunks_into(
             arithmetic,
             &prev,
             &inputs,

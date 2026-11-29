@@ -1,8 +1,8 @@
 //! Disposable GDN decode state, independent arithmetic and retry controls.
 
 use super::{
-    ChunkInput, dot_scalar, scalar_add_scaled, step_eight_rows_from, step_eight_rows_provisional,
-    try_step_head_provisional,
+    ChunkTokenInput, dot_scalar, scalar_add_scaled, step_eight_rows_from,
+    step_eight_rows_provisional, try_step_head_provisional,
 };
 use crate::{Result, invalid};
 
@@ -236,7 +236,7 @@ fn x2_provisional_head_matches_scalar_bits_and_preserves_failure_boundaries() ->
         query.reverse();
         let value = values(row_count);
         let scale = 0.088_388_346;
-        let input = ChunkInput {
+        let input = ChunkTokenInput {
             query: &query,
             key: &key,
             value: &value,
@@ -279,7 +279,7 @@ fn x2_provisional_head_matches_scalar_bits_and_preserves_failure_boundaries() ->
         let error = try_step_head_provisional(
             &committed,
             &mut state,
-            ChunkInput {
+            ChunkTokenInput {
                 value: &bad_values,
                 ..input
             },
@@ -328,7 +328,7 @@ fn x2_provisional_head_geometry_rejects_before_mutation_and_keeps_fallback() -> 
     let key = values(width);
     let query = values(width - 1);
     let value = [0.125; 8];
-    let input = ChunkInput {
+    let input = ChunkTokenInput {
         query: &query,
         key: &key,
         value: &value,
@@ -346,11 +346,11 @@ fn x2_provisional_head_geometry_rejects_before_mutation_and_keeps_fallback() -> 
     assert_eq!(bits(&state), before);
     assert_eq!(bits(&output), bits(&[-7.0; 8]));
     for input in [
-        ChunkInput {
+        ChunkTokenInput {
             key: &key[..127],
             ..input
         },
-        ChunkInput {
+        ChunkTokenInput {
             value: &value[..7],
             ..input
         },

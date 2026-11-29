@@ -1,6 +1,6 @@
 //! Independent pinned arithmetic at the integrated temporal consumer boundary.
 
-use super::{Arithmetic, Input, exact_head_into, small_float};
+use super::{Arithmetic, ChunkTokenInput, sequential_head_into, small_float};
 use crate::{Result, invalid};
 
 fn bits(values: &[f32]) -> Vec<u32> {
@@ -55,7 +55,7 @@ fn dot(first: &[f32], second: &[f32]) -> Result<f32> {
     clippy::suboptimal_flops,
     reason = "The independent recurrence keeps separate scalar-tail update rounding."
 )]
-fn oracle(previous: &[f32], inputs: &[Input<'_>]) -> Result<(Vec<f32>, Vec<f32>)> {
+fn oracle(previous: &[f32], inputs: &[ChunkTokenInput<'_>]) -> Result<(Vec<f32>, Vec<f32>)> {
     let width = inputs[0].key.len();
     let scale = 1.0 / small_float(width)?.sqrt();
     let mut state = previous.to_vec();
@@ -82,12 +82,17 @@ fn oracle(previous: &[f32], inputs: &[Input<'_>]) -> Result<(Vec<f32>, Vec<f32>)
     Ok((state, output))
 }
 
-fn inputs<'a>(width: usize, query: &'a [f32], key: &'a [f32], value: &'a [f32]) -> Vec<Input<'a>> {
+fn inputs<'a>(
+    width: usize,
+    query: &'a [f32],
+    key: &'a [f32],
+    value: &'a [f32],
+) -> Vec<ChunkTokenInput<'a>> {
     key.chunks_exact(width)
         .zip(query.chunks_exact(width))
         .zip(value.chunks_exact(width))
         .enumerate()
-        .map(|(token, ((key, query), value))| Input {
+        .map(|(token, ((key, query), value))| ChunkTokenInput {
             key,
             query,
             value,
@@ -113,7 +118,7 @@ fn x1_exact_gdn_consumer_matches_independent_scalar_all_tiles_and_fallback() -> 
             let (expected, expected_output) = oracle(&previous, &inputs)?;
             let mut state = vec![f32::NAN; previous.len()];
             let mut output = vec![f32::NAN; count * width];
-            exact_head_into(
+            sequential_head_into(
                 Arithmetic::PinnedSwift,
                 &previous,
                 &inputs,
@@ -150,7 +155,7 @@ fn x1_exact_gdn_consumer_late_failure_preserves_source_and_recovers_dirty_delta(
         let mut state = vec![-5.0; previous.len()];
         let mut output = vec![-7.0; count * width];
         assert!(
-            exact_head_into(
+            sequential_head_into(
                 Arithmetic::PinnedSwift,
                 &previous,
                 &bad_inputs,
@@ -164,7 +169,7 @@ fn x1_exact_gdn_consumer_late_failure_preserves_source_and_recovers_dirty_delta(
         assert_eq!(bits(&state[..8 * width]), bits(&expected[..8 * width]));
         value[bad_index] = good_value;
         let good_inputs = inputs(width, &query, &key, &value);
-        exact_head_into(
+        sequential_head_into(
             Arithmetic::PinnedSwift,
             &previous,
             &good_inputs,

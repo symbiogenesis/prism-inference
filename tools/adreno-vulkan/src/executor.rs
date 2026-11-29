@@ -260,6 +260,7 @@ pub(crate) struct ProjectionPipelines {
     pub(crate) pq2_q8k_splitk_unfused_res: PipelineId,
     pub(crate) pq2_q8_0: PipelineId,
     pub(crate) pq2_q8_0_4tok: PipelineId,
+    pub(crate) pq2_q8_0_16tok: PipelineId,
     pub(crate) pq2_q8_0_32tok: PipelineId,
     pub(crate) pq2_q8_0_splitk: PipelineId,
     pub(crate) ptq1_q8_0: PipelineId,
@@ -295,16 +296,23 @@ pub(crate) enum BatchTokenPath {
 }
 
 impl BatchTokenPath {
-    pub(crate) const fn for_tokens(device: &AdrenoVulkanDevice, tokens: usize) -> Self {
-        if tokens >= 17 && supports_32tok_gemm(device) {
+    pub(crate) const fn for_tokens_limits(
+        limits: &crate::VulkanComputeLimits,
+        tokens: usize,
+    ) -> Self {
+        if tokens >= 17 && supports_16tok_gemm_limits(limits) {
             Self::ThirtyTwo
-        } else if tokens >= 8 && supports_16tok_gemm(device) {
+        } else if tokens >= 8 && supports_16tok_gemm_limits(limits) {
             Self::Sixteen
         } else if tokens > 1 {
             Self::Four
         } else {
             Self::Single
         }
+    }
+
+    pub(crate) const fn for_tokens(device: &AdrenoVulkanDevice, tokens: usize) -> Self {
+        Self::for_tokens_limits(&device.capabilities().compute_limits, tokens)
     }
 
     pub(crate) const fn grid_y(self, tokens_u32: u32) -> u32 {
@@ -323,29 +331,17 @@ impl BatchTokenPath {
             Self::Single | Self::Four | Self::Sixteen => [row_tiles, tok_tiles, 1],
         }
     }
-
-    pub(crate) const fn grid_y_four_tok_cap(self, tokens_u32: u32) -> u32 {
-        match self {
-            Self::Single => tokens_u32,
-            Self::Four | Self::Sixteen | Self::ThirtyTwo => tokens_u32.div_ceil(4),
-        }
-    }
 }
 
-pub(crate) const fn supports_16tok_gemm(device: &AdrenoVulkanDevice) -> bool {
-    let limits = &device.capabilities().compute_limits;
-    limits.max_compute_work_group_invocations >= 512
-        && limits.max_compute_work_group_size[0] >= 64
-        && limits.max_compute_work_group_size[1] >= 8
-        && limits.max_compute_shared_memory_size >= 4_864
-}
-
-pub(crate) const fn supports_32tok_gemm(device: &AdrenoVulkanDevice) -> bool {
-    let limits = &device.capabilities().compute_limits;
+pub(crate) const fn supports_16tok_gemm_limits(limits: &crate::VulkanComputeLimits) -> bool {
     limits.max_compute_work_group_invocations >= 512
         && limits.max_compute_work_group_size[0] >= 64
         && limits.max_compute_work_group_size[1] >= 8
         && limits.max_compute_shared_memory_size >= 4_352
+}
+
+pub(crate) const fn supports_32tok_gemm(device: &AdrenoVulkanDevice) -> bool {
+    supports_16tok_gemm_limits(&device.capabilities().compute_limits)
 }
 
 pub(crate) const fn supports_splitk_gemv(device: &AdrenoVulkanDevice) -> bool {
@@ -379,7 +375,7 @@ pub(crate) struct PreparedShaderSpec {
 
 pub(crate) struct PreparedProjectionShaders {
     pub(crate) digest_sha256: String,
-    modules: [PreparedShaderSpec; 46],
+    modules: [PreparedShaderSpec; 47],
 }
 
 impl ProjectionPipelines {
@@ -613,6 +609,12 @@ impl ProjectionPipelines {
                 4,
             )?,
             make_spec(
+                b"pq2_q8_0_16tok",
+                spirv::pq2_q8_0_gemm_16tok_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat),
+                3,
+                4,
+            )?,
+            make_spec(
                 b"pq2_q8_0_32tok",
                 spirv::pq2_q8_0_gemm_32tok_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat),
                 3,
@@ -769,7 +771,7 @@ impl ProjectionPipelines {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "Compiles all 46 prepared projection SPIR-V modules into Vulkan compute pipelines."
+        reason = "Compiles all 47 prepared projection SPIR-V modules into Vulkan compute pipelines."
     )]
     pub(crate) fn compile_prepared(
         device: &mut AdrenoVulkanDevice,
@@ -808,6 +810,7 @@ impl ProjectionPipelines {
             pq2_q8k_splitk_unfused_res,
             pq2_q8_0,
             pq2_q8_0_4tok,
+            pq2_q8_0_16tok,
             pq2_q8_0_32tok,
             pq2_q8_0_splitk,
             ptq1_q8_0,
@@ -832,7 +835,7 @@ impl ProjectionPipelines {
             swiglu_unpinned,
             hadamard,
             dot_scalar,
-        ]: [PipelineId; 46] = ids
+        ]: [PipelineId; 47] = ids
             .try_into()
             .map_err(|_| Error::InvalidInput("projection pipeline count mismatch".to_owned()))?;
 
@@ -859,6 +862,7 @@ impl ProjectionPipelines {
             pq2_q8k_splitk_unfused_res,
             pq2_q8_0,
             pq2_q8_0_4tok,
+            pq2_q8_0_16tok,
             pq2_q8_0_32tok,
             pq2_q8_0_splitk,
             ptq1_q8_0,
@@ -928,7 +932,8 @@ impl ProjectionPipelines {
     pub(crate) const fn select_pq2_q8_0(&self, path: BatchTokenPath) -> PipelineId {
         match path {
             BatchTokenPath::Single => self.pq2_q8_0,
-            BatchTokenPath::Four | BatchTokenPath::Sixteen => self.pq2_q8_0_4tok,
+            BatchTokenPath::Four => self.pq2_q8_0_4tok,
+            BatchTokenPath::Sixteen => self.pq2_q8_0_16tok,
             BatchTokenPath::ThirtyTwo => self.pq2_q8_0_32tok,
         }
     }
@@ -3087,6 +3092,7 @@ fn is_16tok_pipeline(pipes: &ProjectionPipelines, pipe: PipelineId) -> bool {
         || pipe == pipes.pq2_q8k_16tok_unfused
         || pipe == pipes.pq2_q8k_16tok_fused_res
         || pipe == pipes.pq2_q8k_16tok_unfused_res
+        || pipe == pipes.pq2_q8_0_16tok
         || pipe == pipes.ptq1_q8_0_16tok
         || pipe == pipes.ptq1_q8_0_16tok_pinned
         || pipe == pipes.q8_0_q8_0_16tok
@@ -4303,5 +4309,90 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn prepared_projection_shaders_includes_pq2_q8_0_16tok_and_distinct_digests()
+    -> Result<(), Error> {
+        let p_port = ProjectionPipelines::prepare_with_sdot_acc_sat(false, false, false)?;
+        let p_sdot = ProjectionPipelines::prepare_with_sdot_acc_sat(true, false, false)?;
+        let p_sat = ProjectionPipelines::prepare_with_sdot_acc_sat(true, true, true)?;
+
+        assert_eq!(p_port.modules.len(), 47);
+        assert_eq!(p_sdot.modules.len(), 47);
+        assert_eq!(
+            p_sat.digest_sha256,
+            ProjectionPipelines::prepare_with_sdot_acc_sat(true, true, true)?.digest_sha256
+        );
+        assert_ne!(p_port.digest_sha256, p_sdot.digest_sha256);
+        assert_ne!(p_sdot.digest_sha256, p_sat.digest_sha256);
+
+        let tags: BTreeMap<&[u8], &PreparedShaderSpec> =
+            p_sat.modules.iter().map(|m| (m.tag, m)).collect();
+        assert_eq!(tags.len(), 47);
+        let pq2_16 = tags
+            .get(b"pq2_q8_0_16tok".as_slice())
+            .ok_or_else(|| Error::InvalidInput("missing pq2_q8_0_16tok spec".to_owned()))?;
+        assert_eq!(pq2_16.num_buffers, 3);
+        assert_eq!(pq2_16.push_u32s, 4);
+        assert_eq!(pq2_16.digest.len(), 64);
+        assert_eq!(spirv::extract_local_size(&pq2_16.words)?, [64, 8, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn pq2_q8_0_16tok_routing_grid_and_limits_contracts() {
+        let base_limits = crate::VulkanComputeLimits {
+            max_compute_shared_memory_size: 4_352,
+            max_compute_work_group_count: [65_535, 65_535, 65_535],
+            max_compute_work_group_invocations: 512,
+            max_compute_work_group_size: [64, 8, 1],
+            max_storage_buffer_range: 1 << 30,
+            max_push_constants_size: 128,
+        };
+        assert!(supports_16tok_gemm_limits(&base_limits));
+        assert_eq!(
+            BatchTokenPath::for_tokens_limits(&base_limits, 1),
+            BatchTokenPath::Single
+        );
+        assert_eq!(
+            BatchTokenPath::for_tokens_limits(&base_limits, 7),
+            BatchTokenPath::Four
+        );
+        assert_eq!(
+            BatchTokenPath::for_tokens_limits(&base_limits, 8),
+            BatchTokenPath::Sixteen
+        );
+        assert_eq!(
+            BatchTokenPath::for_tokens_limits(&base_limits, 16),
+            BatchTokenPath::Sixteen
+        );
+        assert_eq!(
+            BatchTokenPath::for_tokens_limits(&base_limits, 17),
+            BatchTokenPath::ThirtyTwo
+        );
+
+        let mut low_smem = base_limits;
+        low_smem.max_compute_shared_memory_size = 4_351;
+        assert!(!supports_16tok_gemm_limits(&low_smem));
+        assert_eq!(
+            BatchTokenPath::for_tokens_limits(&low_smem, 16),
+            BatchTokenPath::Four
+        );
+
+        let mut low_invoc = base_limits;
+        low_invoc.max_compute_work_group_invocations = 256;
+        assert!(!supports_16tok_gemm_limits(&low_invoc));
+        assert_eq!(
+            BatchTokenPath::for_tokens_limits(&low_invoc, 12),
+            BatchTokenPath::Four
+        );
+
+        assert_eq!(BatchTokenPath::Sixteen.grid_y(8), 1);
+        assert_eq!(BatchTokenPath::Sixteen.grid_y(16), 1);
+        assert_eq!(BatchTokenPath::Sixteen.grid_y(17), 2);
+        assert_eq!(BatchTokenPath::Sixteen.gemm_grid(12, 16), [12, 1, 1]);
+        assert_eq!(BatchTokenPath::Sixteen.gemm_grid(12, 17), [12, 2, 1]);
+        assert_eq!(BatchTokenPath::ThirtyTwo.gemm_grid(12, 32), [1, 12, 1]);
     }
 }

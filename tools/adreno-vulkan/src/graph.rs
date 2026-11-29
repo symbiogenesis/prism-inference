@@ -285,6 +285,7 @@ pub struct VulkanLayerPipelines {
     attn_flash_gqa6_prefill_bq4_f16kv: PipelineId,
     attn_flash_gqa6_decode_splitk_f16kv: PipelineId,
     attn_flash_gqa6_decode_splitk_uvec4_f16kv: PipelineId,
+    attn_flash_gqa6_decode_uvec4_f16kv: PipelineId,
     attn_flash_decode_combine: PipelineId,
     rms_norm: PipelineId,
     rms_norm_vec4: PipelineId,
@@ -353,6 +354,11 @@ pub struct VulkanLayerPipelines {
     add_rms_norm_hadamard1024_q8_0_source: PipelineId,
     add_rms_norm_hadamard1024_q8_0_pinned: PipelineId,
     add_rms_norm_hadamard1024_q8_0_pinned_native: PipelineId,
+    add_rms_norm_hadamard1024_512_q8k_pinned: PipelineId,
+    add_rms_norm_hadamard1024_512_q8k_unpinned: PipelineId,
+    add_rms_norm_hadamard1024_512_q8_0_source: PipelineId,
+    add_rms_norm_hadamard1024_512_q8_0_pinned: PipelineId,
+    add_rms_norm_hadamard1024_512_q8_0_pinned_native: PipelineId,
     gated_rms_norm_hadamard1024_q8k_pinned: PipelineId,
     gated_rms_norm_hadamard1024_q8k_unpinned: PipelineId,
     gated_rms_norm_hadamard1024_q8_0_source: PipelineId,
@@ -401,7 +407,7 @@ struct PreparedLayerShaders {
     use_sdot_acc_sat: bool,
     use_wave64: bool,
     proj: PreparedProjectionShaders,
-    modules: [PreparedShaderSpec; 110],
+    modules: [PreparedShaderSpec; 116],
     shader_digests_sha256: String,
 }
 
@@ -505,6 +511,12 @@ impl VulkanLayerPipelines {
             make_spec(
                 b"attn_flash_gqa6_decode_splitk_uvec4_f16kv",
                 spirv::attn_flash_gqa6_decode_splitk_uvec4_f16kv_with_subgroup(use_wave64_shuffle),
+                5,
+                10,
+            )?,
+            make_spec(
+                b"attn_flash_gqa6_decode_uvec4_f16kv",
+                spirv::attn_flash_gqa6_decode_uvec4_f16kv_with_subgroup(use_wave64_shuffle),
                 5,
                 10,
             )?,
@@ -955,6 +967,54 @@ impl VulkanLayerPipelines {
                 5,
             )?,
             make_spec(
+                b"add_rms_norm_hadamard1024_512_q8k_pinned",
+                spirv::add_rms_norm_hadamard1024_q8k_4plane_512_with_subgroup(
+                    true,
+                    use_wave64_shuffle,
+                ),
+                6,
+                5,
+            )?,
+            make_spec(
+                b"add_rms_norm_hadamard1024_512_q8k_unpinned",
+                spirv::add_rms_norm_hadamard1024_q8k_4plane_512_with_subgroup(
+                    false,
+                    use_wave64_shuffle,
+                ),
+                6,
+                5,
+            )?,
+            make_spec(
+                b"add_rms_norm_hadamard1024_512_q8_0_source",
+                spirv::add_rms_norm_hadamard1024_q8_0_512_with_subgroup(
+                    false,
+                    false,
+                    use_wave64_shuffle,
+                ),
+                6,
+                5,
+            )?,
+            make_spec(
+                b"add_rms_norm_hadamard1024_512_q8_0_pinned",
+                spirv::add_rms_norm_hadamard1024_q8_0_512_with_subgroup(
+                    true,
+                    false,
+                    use_wave64_shuffle,
+                ),
+                6,
+                5,
+            )?,
+            make_spec(
+                b"add_rms_norm_hadamard1024_512_q8_0_pinned_native",
+                spirv::add_rms_norm_hadamard1024_q8_0_512_with_subgroup(
+                    true,
+                    true,
+                    use_wave64_shuffle,
+                ),
+                6,
+                5,
+            )?,
+            make_spec(
                 b"gated_rms_norm_hadamard1024_q8k_pinned",
                 spirv::gated_rms_norm_hadamard1024_q8k_4plane_with_subgroup(
                     true,
@@ -1200,6 +1260,7 @@ impl VulkanLayerPipelines {
             attn_flash_gqa6_prefill_bq4_f16kv,
             attn_flash_gqa6_decode_splitk_f16kv,
             attn_flash_gqa6_decode_splitk_uvec4_f16kv,
+            attn_flash_gqa6_decode_uvec4_f16kv,
             attn_flash_decode_combine,
             rms_norm,
             rms_norm_vec4,
@@ -1268,6 +1329,11 @@ impl VulkanLayerPipelines {
             add_rms_norm_hadamard1024_q8_0_source,
             add_rms_norm_hadamard1024_q8_0_pinned,
             add_rms_norm_hadamard1024_q8_0_pinned_native,
+            add_rms_norm_hadamard1024_512_q8k_pinned,
+            add_rms_norm_hadamard1024_512_q8k_unpinned,
+            add_rms_norm_hadamard1024_512_q8_0_source,
+            add_rms_norm_hadamard1024_512_q8_0_pinned,
+            add_rms_norm_hadamard1024_512_q8_0_pinned_native,
             gated_rms_norm_hadamard1024_q8k_pinned,
             gated_rms_norm_hadamard1024_q8k_unpinned,
             gated_rms_norm_hadamard1024_q8_0_source,
@@ -1298,7 +1364,7 @@ impl VulkanLayerPipelines {
             copy_slice_offset,
             vocab_argmax_stage1,
             vocab_argmax_stage2,
-        ]: [PipelineId; 110] = ids
+        ]: [PipelineId; 116] = ids
             .try_into()
             .map_err(|_| Error::InvalidInput("layer pipeline count mismatch".to_owned()))?;
 
@@ -1316,6 +1382,7 @@ impl VulkanLayerPipelines {
             attn_flash_gqa6_prefill_bq4_f16kv,
             attn_flash_gqa6_decode_splitk_f16kv,
             attn_flash_gqa6_decode_splitk_uvec4_f16kv,
+            attn_flash_gqa6_decode_uvec4_f16kv,
             attn_flash_decode_combine,
             rms_norm,
             rms_norm_vec4,
@@ -1384,6 +1451,11 @@ impl VulkanLayerPipelines {
             add_rms_norm_hadamard1024_q8_0_source,
             add_rms_norm_hadamard1024_q8_0_pinned,
             add_rms_norm_hadamard1024_q8_0_pinned_native,
+            add_rms_norm_hadamard1024_512_q8k_pinned,
+            add_rms_norm_hadamard1024_512_q8k_unpinned,
+            add_rms_norm_hadamard1024_512_q8_0_source,
+            add_rms_norm_hadamard1024_512_q8_0_pinned,
+            add_rms_norm_hadamard1024_512_q8_0_pinned_native,
             gated_rms_norm_hadamard1024_q8k_pinned,
             gated_rms_norm_hadamard1024_q8k_unpinned,
             gated_rms_norm_hadamard1024_q8_0_source,
@@ -5273,10 +5345,13 @@ impl VulkanBatchedGraphExecutor {
                 let num_splits = total_seq.div_ceil(64).min(max_splits).max(2);
                 let num_splits_u32 = u32::try_from(num_splits)
                     .map_err(|_| Error::ResourceLimit("num_splits exceeds u32".to_owned()))?;
-                let decode_pipeline = if self.geometry.head.is_multiple_of(8) {
-                    self.pipelines.attn_flash_gqa6_decode_splitk_uvec4_f16kv
+                let (decode_pipeline, z_groups) = if self.geometry.head.is_multiple_of(8) {
+                    (
+                        self.pipelines.attn_flash_gqa6_decode_splitk_uvec4_f16kv,
+                        2_u32,
+                    )
                 } else {
-                    self.pipelines.attn_flash_gqa6_decode_splitk_f16kv
+                    (self.pipelines.attn_flash_gqa6_decode_splitk_f16kv, 1_u32)
                 };
                 self.batch_recorder.push_barrier(
                     decode_pipeline,
@@ -5299,7 +5374,7 @@ impl VulkanBatchedGraphExecutor {
                         num_splits_u32,
                         use_dp,
                     ],
-                    checked_grid(&self.device, [num_splits_u32, kv_heads_u32, 1])?,
+                    checked_grid(&self.device, [num_splits_u32, kv_heads_u32, z_groups])?,
                 );
                 self.batch_recorder.push_barrier(
                     self.pipelines.attn_flash_decode_combine,
@@ -5309,6 +5384,30 @@ impl VulkanBatchedGraphExecutor {
                     ],
                     &[num_heads_u32, head_dim_u32, num_splits_u32],
                     checked_grid(&self.device, [num_heads_u32, 1, 1])?,
+                );
+            } else if tokens == 1 && self.geometry.head.is_multiple_of(8) {
+                self.batch_recorder.push_barrier(
+                    self.pipelines.attn_flash_gqa6_decode_uvec4_f16kv,
+                    &[
+                        BufferSpan::whole(query_buf),
+                        BufferSpan::whole(k_cache),
+                        BufferSpan::whole(v_cache),
+                        BufferSpan::whole(attended_buf),
+                        BufferSpan::whole(self.scratch.decode_params),
+                    ],
+                    &[
+                        query_len_u32,
+                        total_seq_u32,
+                        past_len_u32,
+                        num_heads_u32,
+                        kv_heads_u32,
+                        head_dim_u32,
+                        scale_bits,
+                        1,
+                        1,
+                        use_dp,
+                    ],
+                    checked_grid(&self.device, [1, kv_heads_u32, 2])?,
                 );
             } else {
                 let caps = self.device.capabilities();
@@ -6354,20 +6453,34 @@ impl VulkanBatchedGraphExecutor {
             });
         let write_norm = u32::from(needs_norm_out);
 
+        let use_dual_wave = supports_512_add_rms_norm_hadamard1024(&self.device);
         let (pipe, act_buf) = match plan.basis {
             PreQuantizedBasis::Q8k => {
-                let pipe = if self.resolved_pinned_arithmetic {
-                    self.pipelines.add_rms_norm_hadamard1024_q8k_pinned
-                } else {
-                    self.pipelines.add_rms_norm_hadamard1024_q8k_unpinned
+                let pipe = match (use_dual_wave, self.resolved_pinned_arithmetic) {
+                    (true, true) => self.pipelines.add_rms_norm_hadamard1024_512_q8k_pinned,
+                    (true, false) => self.pipelines.add_rms_norm_hadamard1024_512_q8k_unpinned,
+                    (false, true) => self.pipelines.add_rms_norm_hadamard1024_q8k_pinned,
+                    (false, false) => self.pipelines.add_rms_norm_hadamard1024_q8k_unpinned,
                 };
                 (pipe, self.scratch.act_q8k)
             }
             PreQuantizedBasis::Q8_0 => {
-                let pipe = match (self.resolved_pinned_arithmetic, plan.needs_ptq1) {
-                    (false, _) => self.pipelines.add_rms_norm_hadamard1024_q8_0_source,
-                    (true, true) => self.pipelines.add_rms_norm_hadamard1024_q8_0_pinned_native,
-                    (true, false) => self.pipelines.add_rms_norm_hadamard1024_q8_0_pinned,
+                let pipe = match (
+                    use_dual_wave,
+                    self.resolved_pinned_arithmetic,
+                    plan.needs_ptq1,
+                ) {
+                    (true, false, _) => self.pipelines.add_rms_norm_hadamard1024_512_q8_0_source,
+                    (true, true, true) => {
+                        self.pipelines
+                            .add_rms_norm_hadamard1024_512_q8_0_pinned_native
+                    }
+                    (true, true, false) => self.pipelines.add_rms_norm_hadamard1024_512_q8_0_pinned,
+                    (false, false, _) => self.pipelines.add_rms_norm_hadamard1024_q8_0_source,
+                    (false, true, true) => {
+                        self.pipelines.add_rms_norm_hadamard1024_q8_0_pinned_native
+                    }
+                    (false, true, false) => self.pipelines.add_rms_norm_hadamard1024_q8_0_pinned,
                 };
                 (pipe, self.scratch.act_q8_0)
             }
@@ -7173,7 +7286,6 @@ impl VulkanBatchedGraphExecutor {
         let use_decode_splitk = !multi_token && cols > 1024 && supports_splitk_gemv(&self.device);
         let batch_path = BatchTokenPath::for_tokens(&self.device, tokens);
         let tok_tiles_16y = batch_path.grid_y(tokens_u32);
-        let tile_y_4 = batch_path.grid_y_four_tok_cap(tokens_u32);
 
         for (idx, (weight, out_buf)) in group.iter().enumerate() {
             let rows_u32 = u32::try_from(weight.rows)
@@ -7239,11 +7351,7 @@ impl VulkanBatchedGraphExecutor {
                             } else {
                                 self.pipelines.proj.select_pq2_q8_0(batch_path)
                             },
-                            if !splitk && batch_path == BatchTokenPath::ThirtyTwo {
-                                tok_tiles_16y
-                            } else {
-                                tile_y_4
-                            },
+                            tok_tiles_16y,
                         ),
                         WeightEncoding::Ptq1Q8_0 => (
                             if splitk {
@@ -9384,6 +9492,29 @@ struct FusedAddRmsNormHadamard1024Plan {
     needs_ptq1: bool,
 }
 
+const fn supports_512_add_rms_norm_hadamard1024_limits(
+    limits: &crate::VulkanComputeLimits,
+    wave64_subgroup_shuffle: bool,
+) -> bool {
+    let min_smem = if wave64_subgroup_shuffle {
+        8_224
+    } else {
+        10_240
+    };
+    limits.max_compute_work_group_invocations >= 512
+        && limits.max_compute_work_group_size[0] >= 256
+        && limits.max_compute_work_group_size[1] >= 2
+        && limits.max_compute_shared_memory_size >= min_smem
+}
+
+const fn supports_512_add_rms_norm_hadamard1024(device: &AdrenoVulkanDevice) -> bool {
+    let caps = device.capabilities();
+    supports_512_add_rms_norm_hadamard1024_limits(
+        &caps.compute_limits,
+        caps.wave64_subgroup_shuffle,
+    )
+}
+
 fn plan_fused_add_rms_norm_hadamard1024_for(
     transform_block: usize,
     dim: usize,
@@ -10580,10 +10711,10 @@ mod tests {
             ],
             [prefill_x, kvh_u, prefill_z],
         )?;
-        let splitk_pipe = if head_dim.is_multiple_of(8) {
-            flash_splitk_uvec4
+        let (splitk_pipe, splitk_z) = if head_dim.is_multiple_of(8) {
+            (flash_splitk_uvec4, 2_u32)
         } else {
-            flash_splitk_u32
+            (flash_splitk_u32, 1_u32)
         };
         dev.submit_compute(
             splitk_pipe,
@@ -10606,7 +10737,7 @@ mod tests {
                 splits_u,
                 1,
             ],
-            [splits_u, kvh_u, 1],
+            [splits_u, kvh_u, splitk_z],
         )?;
         dev.submit_compute(
             flash_combine,
@@ -10972,8 +11103,8 @@ mod tests {
         let p_wave = VulkanLayerPipelines::prepare(false, false, true)?;
         let p_both = VulkanLayerPipelines::prepare(true, true, true)?;
 
-        assert_eq!(p_base.modules.len(), 110);
-        assert_eq!(p_both.modules.len(), 110);
+        assert_eq!(p_base.modules.len(), 116);
+        assert_eq!(p_both.modules.len(), 116);
         assert_eq!(
             p_both.shader_digests_sha256,
             VulkanLayerPipelines::prepare(true, true, true)?.shader_digests_sha256
@@ -10990,6 +11121,7 @@ mod tests {
         for expected in [
             b"attn_flash_gqa6_prefill_bq4_f16kv".as_slice(),
             b"attn_flash_gqa6_decode_splitk_uvec4_f16kv".as_slice(),
+            b"attn_flash_gqa6_decode_uvec4_f16kv".as_slice(),
             b"rms_norm_vec4_f32".as_slice(),
             b"add_rms_norm_vec4_f32".as_slice(),
             b"gdn_step_4row_d128_vec4_f32".as_slice(),
@@ -11024,6 +11156,11 @@ mod tests {
             b"add_rms_norm_hadamard1024_q8_0_source".as_slice(),
             b"add_rms_norm_hadamard1024_q8_0_pinned".as_slice(),
             b"add_rms_norm_hadamard1024_q8_0_pinned_native".as_slice(),
+            b"add_rms_norm_hadamard1024_512_q8k_pinned".as_slice(),
+            b"add_rms_norm_hadamard1024_512_q8k_unpinned".as_slice(),
+            b"add_rms_norm_hadamard1024_512_q8_0_source".as_slice(),
+            b"add_rms_norm_hadamard1024_512_q8_0_pinned".as_slice(),
+            b"add_rms_norm_hadamard1024_512_q8_0_pinned_native".as_slice(),
             b"gated_rms_norm_hadamard1024_q8k_pinned".as_slice(),
             b"gated_rms_norm_hadamard1024_q8k_unpinned".as_slice(),
             b"gated_rms_norm_hadamard1024_q8_0_source".as_slice(),
@@ -11828,5 +11965,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dual_wave_h1024_capability_bounds_decode_cb_cache_key_and_pool_contracts()
+    -> Result<(), Error> {
+        let p_both = VulkanLayerPipelines::prepare(true, true, true)?;
+        let by_tag: BTreeMap<&[u8], &PreparedShaderSpec> =
+            p_both.modules.iter().map(|m| (m.tag, m)).collect();
+        for (tag_256, tag_512) in [
+            (
+                b"add_rms_norm_hadamard1024_q8k_pinned".as_slice(),
+                b"add_rms_norm_hadamard1024_512_q8k_pinned".as_slice(),
+            ),
+            (
+                b"add_rms_norm_hadamard1024_q8k_unpinned".as_slice(),
+                b"add_rms_norm_hadamard1024_512_q8k_unpinned".as_slice(),
+            ),
+            (
+                b"add_rms_norm_hadamard1024_q8_0_source".as_slice(),
+                b"add_rms_norm_hadamard1024_512_q8_0_source".as_slice(),
+            ),
+            (
+                b"add_rms_norm_hadamard1024_q8_0_pinned".as_slice(),
+                b"add_rms_norm_hadamard1024_512_q8_0_pinned".as_slice(),
+            ),
+            (
+                b"add_rms_norm_hadamard1024_q8_0_pinned_native".as_slice(),
+                b"add_rms_norm_hadamard1024_512_q8_0_pinned_native".as_slice(),
+            ),
+        ] {
+            let s256 = by_tag
+                .get(tag_256)
+                .ok_or_else(|| Error::InvalidInput("missing 256-thread h1024 spec".to_owned()))?;
+            let s512 = by_tag
+                .get(tag_512)
+                .ok_or_else(|| Error::InvalidInput("missing 512-thread h1024 spec".to_owned()))?;
+            assert_eq!(spirv::extract_local_size(&s256.words)?, [256, 1, 1]);
+            assert_eq!(spirv::extract_local_size(&s512.words)?, [256, 2, 1]);
+            assert_ne!(s256.digest, s512.digest);
+        }
+
+        let direct_decode = by_tag
+            .get(b"attn_flash_gqa6_decode_uvec4_f16kv".as_slice())
+            .ok_or_else(|| Error::InvalidInput("missing direct uvec4 decode spec".to_owned()))?;
+        assert_eq!(direct_decode.num_buffers, 5);
+        assert_eq!(direct_decode.push_u32s, 10);
+        assert_eq!(spirv::extract_local_size(&direct_decode.words)?, [64, 1, 1]);
+
+        let limits = crate::VulkanComputeLimits {
+            max_compute_shared_memory_size: 8_224,
+            max_compute_work_group_count: [65_535, 65_535, 65_535],
+            max_compute_work_group_invocations: 512,
+            max_compute_work_group_size: [256, 2, 1],
+            max_storage_buffer_range: 1 << 30,
+            max_push_constants_size: 128,
+        };
+        assert!(supports_512_add_rms_norm_hadamard1024_limits(&limits, true));
+        assert!(!supports_512_add_rms_norm_hadamard1024_limits(
+            &limits, false
+        ));
+        let mut smem_10k = limits;
+        smem_10k.max_compute_shared_memory_size = 10_240;
+        assert!(supports_512_add_rms_norm_hadamard1024_limits(
+            &smem_10k, false
+        ));
+        let mut wg_y1 = limits;
+        wg_y1.max_compute_work_group_size[1] = 1;
+        assert!(!supports_512_add_rms_norm_hadamard1024_limits(&wg_y1, true));
+
+        let k_direct = DecodeCbCacheKey {
+            has_active_lora: false,
+            splitk_bucket: 1,
+            output_mode: LogitOutputMode::Logits,
+        };
+        let k_split2 = DecodeCbCacheKey {
+            has_active_lora: false,
+            splitk_bucket: 2,
+            output_mode: LogitOutputMode::Logits,
+        };
+        let k_lora = DecodeCbCacheKey {
+            has_active_lora: true,
+            splitk_bucket: 1,
+            output_mode: LogitOutputMode::Logits,
+        };
+        assert_ne!(k_direct, k_split2);
+        assert_ne!(k_direct, k_lora);
+
+        let policy = TdrChunkPolicy::default();
+        assert!(policy.max_stages_per_submit <= MAX_DESCRIPTOR_SETS_PER_SUBMIT);
+        assert!(policy.max_stages_per_submit * 6 <= crate::device::MAX_DESCRIPTORS_PER_SUBMIT);
+        Ok(())
     }
 }

@@ -1,10 +1,10 @@
 # Local delivery workflow
 
-Never push anything, including `main`, branches or tags, directly or through
-scripts. The owner handles every push from the
-`C:\Users\symbi\source\repos\prism-inference` clone. Keep the primary checkout on
-local `main`, review and integrate all worktrees back into `main` and retire
-them and their branches at the end of the session, and leave `main` local.
+Keep the primary checkout on `main`. An owner request to deploy a new version
+authorizes Runner's `scripts/release/Invoke-CoordinatedRelease.ps1` to push the
+reviewed release commit to `main` and its matching version tag to GitHub.
+The owner handles all other pushes from this clone.
+
 The tracked local push guard must remain enabled with `core.hooksPath = .githooks`.
 Every outgoing branch/tag tip must pass its immutable-source checks; missing
 prerequisites or failed checks block the push. Do not bypass or disable the hook.
@@ -18,6 +18,9 @@ into local `main`, then retire the worktrees and their branches so completed
 work and temporary branches are not left behind.
 
 # CI ownership and completion
+
+Account for CI started by a push. When a release depends on those checks, use
+the existing runs and confirm their verdicts for the exact pushed commit.
 
 The owner handles CI, including Host CI and Guest CI dispatch, monitoring and
 verdicts, except for the Foundation release-bundle operation below.

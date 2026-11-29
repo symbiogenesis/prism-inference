@@ -171,6 +171,7 @@ fn collect_files(
 
 fn source_inputs(root: &Path) -> io::Result<BTreeSet<PathBuf>> {
     let mut files = [
+        ".cargo/config.toml",
         "Cargo.toml",
         "Cargo.lock",
         "rust-toolchain.toml",
@@ -197,11 +198,13 @@ fn source_inputs(root: &Path) -> io::Result<BTreeSet<PathBuf>> {
         "tests/runtime",
         "tests/swift",
         "tests/tokenizer",
+        "tools/adreno-vulkan/tests",
     ] {
         collect_files(&root.join(path), rust, &mut files)?;
     }
     for path in [
         "server",
+        "tools/adreno-vulkan",
         "tools/ternary",
         "tools/gguf",
         "tools/native-hash",
@@ -320,19 +323,23 @@ fn qualify(
     let command = compile_command(root);
     let compiled = Command::new(&command[0]).args(&command[1..]).output()?;
     let stdout = output_text(&compiled.stdout);
-    fs::write(
-        evidence.join("compile.log"),
-        format!("{stdout}{}", output_text(&compiled.stderr)),
-    )?;
     receipt["compile"] = json!({
         "arguments": command.iter().map(|argument| argument.to_string_lossy()).collect::<Vec<_>>(),
         "exitCode": exit_code(compiled.status),
     });
-    if !compiled.status.success() {
-        return Err("Efficiency control compilation failed".into());
+    let artifacts = if compiled.status.success() {
+        test_artifacts(&stdout)
+    } else {
+        Err("Efficiency control compilation failed".into())
+    };
+    if artifacts.is_err() {
+        let diagnostics = format!("{stdout}{}", output_text(&compiled.stderr));
+        if !diagnostics.trim().is_empty() {
+            fs::write(evidence.join("compile.log"), diagnostics)?;
+        }
     }
 
-    let artifacts = test_artifacts(&stdout)?;
+    let artifacts = artifacts?;
     let controls = receipt["controls"]
         .as_array_mut()
         .ok_or("Efficiency receipt lacks controls")?;

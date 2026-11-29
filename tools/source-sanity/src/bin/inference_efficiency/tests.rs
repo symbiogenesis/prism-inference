@@ -56,10 +56,14 @@ fn source_identity_binds_runtime_controls_and_format_policy() -> Result<()> {
     let original = source_inputs(root)?;
     let fixture = Fixture::from_source_inventory(root)?;
     for input in [
+        ".cargo/config.toml",
         "tests/runtime.rs",
         "tests/runtime/timing.rs",
         "tests/tokenizer.rs",
         "rustfmt.toml",
+        "tools/adreno-vulkan/Cargo.toml",
+        "tools/adreno-vulkan/src/graph.rs",
+        "tools/adreno-vulkan/tests/batched_graph_parity.rs",
         "tools/source-sanity/src/bin/prism-inference-efficiency.rs",
         "tools/source-sanity/src/bin/inference_efficiency/controls.rs",
         "tools/source-sanity/src/bin/inference_efficiency/tests.rs",

@@ -5081,13 +5081,18 @@ impl VulkanBatchedGraphExecutor {
                         >= spirv::attn_flash_gqa6_bq4_shared_memory_bytes(
                             caps.wave64_subgroup_shuffle,
                         );
-                let (prefill_pipeline, z_groups) = if use_bq4 {
+                let (prefill_pipeline, x_groups, z_groups) = if use_bq4 {
                     (
                         self.pipelines.attn_flash_gqa6_prefill_bq4_f16kv,
+                        spirv::ATTN_FLASH_GQA6_BQ4_HEAD_SPLITS,
                         query_len_u32.div_ceil(spirv::ATTN_FLASH_GQA6_BQ4_Q_TILE),
                     )
                 } else {
-                    (self.pipelines.attn_flash_gqa6_prefill_f16kv, query_len_u32)
+                    (
+                        self.pipelines.attn_flash_gqa6_prefill_f16kv,
+                        1,
+                        query_len_u32,
+                    )
                 };
                 self.batch_recorder.push_barrier(
                     prefill_pipeline,
@@ -5109,7 +5114,7 @@ impl VulkanBatchedGraphExecutor {
                         1,
                         use_dp,
                     ],
-                    checked_grid(&self.device, [1, kv_heads_u32, z_groups])?,
+                    checked_grid(&self.device, [x_groups, kv_heads_u32, z_groups])?,
                 );
             }
             return Ok(());
@@ -10124,13 +10129,14 @@ mod tests {
             [(kv_w_u / 2).div_ceil(WORKGROUP_X), total_u, 1],
         )?;
         let use_bq4 = query_len > 1 && head_dim.is_multiple_of(8);
-        let (prefill_pipe, prefill_z) = if use_bq4 {
+        let (prefill_pipe, prefill_x, prefill_z) = if use_bq4 {
             (
                 flash_prefill_bq4,
+                spirv::ATTN_FLASH_GQA6_BQ4_HEAD_SPLITS,
                 q_len_u.div_ceil(spirv::ATTN_FLASH_GQA6_BQ4_Q_TILE),
             )
         } else {
-            (flash_prefill_1q, q_len_u)
+            (flash_prefill_1q, 1, q_len_u)
         };
         dev.submit_compute(
             prefill_pipe,
@@ -10144,7 +10150,7 @@ mod tests {
             &[
                 q_len_u, total_u, past_u, heads_u, kvh_u, dim_u, scale_bits, 1, 0,
             ],
-            [1, kvh_u, prefill_z],
+            [prefill_x, kvh_u, prefill_z],
         )?;
         let splitk_pipe = if head_dim.is_multiple_of(8) {
             flash_splitk_uvec4

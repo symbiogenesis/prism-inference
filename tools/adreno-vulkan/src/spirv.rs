@@ -9686,14 +9686,14 @@ struct Gqa6Context {
     acc_vars: [u32; 6],
 }
 
-fn emit_gqa6_reduce_64_vals(
+fn emit_gqa_reduce_n_vals<const N: usize>(
     b: &mut ShaderBuilder,
     wg_reduce: Option<u32>,
-    reduce_bases: &[u32; 6],
+    reduce_bases: &[u32; N],
     lid: u32,
-    vals: [u32; 6],
+    vals: [u32; N],
     is_max: bool,
-) -> [u32; 6] {
+) -> [u32; N] {
     if b.uses_subgroup_shuffle() {
         let c0 = b.const_u32(0);
         return vals.map(|mut cur| {
@@ -9714,18 +9714,18 @@ fn emit_gqa6_reduce_64_vals(
         b.store_wg_f32(wg, r_idx, val);
     }
     b.workgroup_barrier();
-    let out = emit_gqa6_wg_reduce_64(b, wg, reduce_bases, lid, is_max);
+    let out = emit_gqa_wg_reduce_n(b, wg, reduce_bases, lid, is_max);
     b.workgroup_barrier();
     out
 }
 
-fn emit_gqa6_wg_reduce_64(
+fn emit_gqa_wg_reduce_n<const N: usize>(
     b: &mut ShaderBuilder,
     wg_reduce: u32,
-    reduce_bases: &[u32; 6],
+    reduce_bases: &[u32; N],
     lid: u32,
     is_max: bool,
-) -> [u32; 6] {
+) -> [u32; N] {
     for stride in [32_u32, 16, 8, 4, 2, 1] {
         let sc = b.const_u32(stride);
         let active = b.u_lt(lid, sc);
@@ -9747,6 +9747,17 @@ fn emit_gqa6_wg_reduce_64(
         b.workgroup_barrier();
     }
     reduce_bases.map(|r_base| b.load_wg_f32(wg_reduce, r_base))
+}
+
+fn emit_gqa6_reduce_64_vals(
+    b: &mut ShaderBuilder,
+    wg_reduce: Option<u32>,
+    reduce_bases: &[u32; 6],
+    lid: u32,
+    vals: [u32; 6],
+    is_max: bool,
+) -> [u32; 6] {
+    emit_gqa_reduce_n_vals(b, wg_reduce, reduce_bases, lid, vals, is_max)
 }
 
 fn emit_gqa6_qk_phase(b: &mut ShaderBuilder, ctx: &Gqa6Context) {
@@ -10021,14 +10032,18 @@ pub const ATTN_FLASH_GQA6_SHARED_MEMORY_BYTES: u32 = 6 * WORKGROUP_X * 4;
 /// Query tile size (`BQ = 4`) for the multi-query `FlashAttention` GQA-6 prefill shader.
 pub const ATTN_FLASH_GQA6_BQ4_Q_TILE: u32 = 4;
 
+/// Number of X workgroups splitting the 6 GQA query heads into GQA-3 per workgroup (`2 × 3 = 6`).
+pub const ATTN_FLASH_GQA6_BQ4_HEAD_SPLITS: u32 = 2;
+
+const ATTN_FLASH_GQA6_BQ4_HEADS_PER_WG: u32 =
+    ATTN_FUSED_GQA6_RATIO / ATTN_FLASH_GQA6_BQ4_HEAD_SPLITS;
 const ATTN_FLASH_GQA6_BQ4_BK: u32 = 16;
 const ATTN_FLASH_GQA6_BQ4_SMEM_KV_UVEC4S: u32 = ATTN_FLASH_GQA6_BQ4_BK * 32;
 const ATTN_FLASH_GQA6_BQ4_SMEM_PROBS_F32S: u32 =
-    ATTN_FLASH_GQA6_BQ4_Q_TILE * ATTN_FUSED_GQA6_RATIO * ATTN_FLASH_GQA6_BQ4_BK;
+    ATTN_FLASH_GQA6_BQ4_Q_TILE * ATTN_FLASH_GQA6_BQ4_HEADS_PER_WG * ATTN_FLASH_GQA6_BQ4_BK;
 
-/// Shared memory used per workgroup by `BQ = 4` GQA-6 `FlashAttention-2` prefill with subgroup shuffle (`9_728` bytes).
-pub const ATTN_FLASH_GQA6_BQ4_SHARED_MEMORY_BYTES: u32 =
-    ATTN_FLASH_GQA6_BQ4_SMEM_KV_UVEC4S * 16 + ATTN_FLASH_GQA6_BQ4_SMEM_PROBS_F32S * 4;
+/// Shared memory used per workgroup by `BQ = 4`, GQA-3/wave `FlashAttention-2` prefill with subgroup shuffle (`8_192` bytes).
+pub const ATTN_FLASH_GQA6_BQ4_SHARED_MEMORY_BYTES: u32 = ATTN_FLASH_GQA6_BQ4_SMEM_KV_UVEC4S * 16;
 
 /// Returns shared memory bytes required by `attn_flash_gqa6_prefill_bq4_f16kv_with_subgroup`.
 #[must_use]
@@ -10037,7 +10052,8 @@ pub const fn attn_flash_gqa6_bq4_shared_memory_bytes(use_subgroup_shuffle: bool)
         ATTN_FLASH_GQA6_BQ4_SHARED_MEMORY_BYTES
     } else {
         ATTN_FLASH_GQA6_BQ4_SHARED_MEMORY_BYTES
-            + ATTN_FLASH_GQA6_BQ4_Q_TILE * ATTN_FUSED_GQA6_RATIO * WORKGROUP_X * 4
+            + ATTN_FLASH_GQA6_BQ4_SMEM_PROBS_F32S * 4
+            + ATTN_FLASH_GQA6_BQ4_Q_TILE * ATTN_FLASH_GQA6_BQ4_HEADS_PER_WG * WORKGROUP_X * 4
     }
 }
 
@@ -10458,7 +10474,7 @@ struct FlashGqa6Bq4Context {
     k_buf: u32,
     v_buf: u32,
     smem_kv: u32,
-    smem_probs: u32,
+    smem_probs: Option<u32>,
     wg_reduce: Option<u32>,
     lid_x: u32,
     tid: u32,
@@ -10470,13 +10486,13 @@ struct FlashGqa6Bq4Context {
     kv_vec_stride: u32,
     kv_head_vec_off: u32,
     scale: u32,
-    reduce_bases: [u32; 6],
-    prob_bases: [u32; 6],
-    q_regs: [[u32; 4]; 6],
-    o_vars: [[u32; 4]; 6],
-    m_vars: [u32; 6],
-    l_vars: [u32; 6],
-    score_vars: [u32; 6],
+    reduce_bases: [u32; 3],
+    prob_bases: [u32; 3],
+    q_regs: [[u32; 4]; 3],
+    o_vars: [[u32; 4]; 3],
+    m_vars: [u32; 3],
+    l_vars: [u32; 3],
+    score_vars: [u32; 3],
 }
 
 fn emit_flash_gqa6_bq4_stage_kv_tile(
@@ -10538,13 +10554,12 @@ fn emit_flash_gqa6_bq4_unpack_4elems(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Emits BQ=4 BK=16 tiled QK^T, online softmax, and PV accumulation with shared K/V staging."
+    reason = "Emits BQ=4 BK=16 GQA-3/wave tiled QK^T, scalarized online softmax, and PV accumulation with shared K/V staging."
 )]
 fn emit_flash_gqa6_bq4_tile_loop(b: &mut ShaderBuilder, ctx: &FlashGqa6Bq4Context) {
     let c0 = b.const_u32(0);
     let c1 = b.const_u32(1);
     let c5 = b.const_u32(5);
-    let c15 = b.const_u32(15);
     let c16 = b.const_u32(ATTN_FLASH_GQA6_BQ4_BK);
     let f_zero = b.const_f32(0.0);
     let f_neg_inf = b.const_f32(-1e38_f32);
@@ -10574,7 +10589,7 @@ fn emit_flash_gqa6_bq4_tile_loop(b: &mut ShaderBuilder, ctx: &FlashGqa6Bq4Contex
                 let s23 = b.fadd_nc(p2, p3);
                 b.fadd_nc(s01, s23)
             });
-            let dots = emit_gqa6_reduce_64_vals(
+            let dots = emit_gqa_reduce_n_vals(
                 b,
                 ctx.wg_reduce,
                 &ctx.reduce_bases,
@@ -10582,21 +10597,21 @@ fn emit_flash_gqa6_bq4_tile_loop(b: &mut ShaderBuilder, ctx: &FlashGqa6Bq4Contex
                 partials,
                 false,
             );
-            if b.uses_subgroup_shuffle() {
-                let is_my_tk = b.u_eq(ctx.lid_x, tk);
-                b.emit_if(is_my_tk, |b| {
-                    for (&dot, &sv) in dots.iter().zip(&ctx.score_vars) {
-                        let scaled = b.fmul_nc(dot, ctx.scale);
-                        b.store_var(sv, scaled);
-                    }
-                });
-            } else {
+            if let Some(smem_p) = ctx.smem_probs {
                 let is_t0 = b.u_eq(ctx.lid_x, c0);
                 b.emit_if(is_t0, |b| {
                     for (&dot, &p_base) in dots.iter().zip(&ctx.prob_bases) {
                         let scaled = b.fmul_nc(dot, ctx.scale);
                         let dst = b.uadd(p_base, tk);
-                        b.store_wg_f32(ctx.smem_probs, dst, scaled);
+                        b.store_wg_f32(smem_p, dst, scaled);
+                    }
+                });
+            } else {
+                let is_my_tk = b.u_eq(ctx.lid_x, tk);
+                b.emit_if(is_my_tk, |b| {
+                    for (&dot, &sv) in dots.iter().zip(&ctx.score_vars) {
+                        let scaled = b.fmul_nc(dot, ctx.scale);
+                        b.store_var(sv, scaled);
                     }
                 });
             }
@@ -10606,72 +10621,68 @@ fn emit_flash_gqa6_bq4_tile_loop(b: &mut ShaderBuilder, ctx: &FlashGqa6Bq4Contex
         b.workgroup_barrier();
         emit_flash_gqa6_bq4_stage_kv_tile(b, ctx.v_buf, ctx, k_start);
 
-        // Phase 2: Online Softmax across the 16-token tile per query row.
+        // Phase 2: Scalarized Online Softmax across the 16-token tile per query head.
         let k_abs = b.uadd(k_start, ctx.lid_x);
         let k_valid = b.u_lt(k_abs, ctx.my_valid_len);
         let active_tk = b.logical_and(in_bk, k_valid);
-        let raw_scores = if b.uses_subgroup_shuffle() {
-            ctx.score_vars.map(|sv| {
-                let s = b.load_var_f32(sv);
-                b.select(b.f32_t, active_tk, s, f_neg_inf)
-            })
-        } else {
-            ctx.prob_bases.map(|p_base| {
-                let p_idx = b.uadd(p_base, clamped_lid_x);
-                let loaded = b.load_wg_f32(ctx.smem_probs, p_idx);
+        for g in 0_usize..3 {
+            let raw_score = if let Some(smem_p) = ctx.smem_probs {
+                let p_idx = b.uadd(ctx.prob_bases[g], clamped_lid_x);
+                let loaded = b.load_wg_f32(smem_p, p_idx);
                 b.select(b.f32_t, active_tk, loaded, f_neg_inf)
-            })
-        };
+            } else {
+                let s = b.load_var_f32(ctx.score_vars[g]);
+                b.select(b.f32_t, active_tk, s, f_neg_inf)
+            };
 
-        let tile_max = emit_gqa6_reduce_64_vals(
-            b,
-            ctx.wg_reduce,
-            &ctx.reduce_bases,
-            ctx.lid_x,
-            raw_scores,
-            true,
-        );
+            let tile_max = emit_gqa_reduce_n_vals(
+                b,
+                ctx.wg_reduce,
+                &[ctx.reduce_bases[g]],
+                ctx.lid_x,
+                [raw_score],
+                true,
+            )[0];
 
-        let mut alphas = [f_zero; 6];
-        let mut new_maxs = [f_neg_inf; 6];
-        let mut exps = [f_zero; 6];
-        for g in 0_usize..6 {
             let m_old = b.load_var_f32(ctx.m_vars[g]);
-            let max_cand = b.glsl2(b.f32_t, GLSL_FMAX, m_old, tile_max[g]);
-            let m_new = b.select(b.f32_t, is_first_tile, tile_max[g], max_cand);
-            new_maxs[g] = m_new;
+            let max_cand = b.glsl2(b.f32_t, GLSL_FMAX, m_old, tile_max);
+            let m_new = b.select(b.f32_t, is_first_tile, tile_max, max_cand);
             let diff_m = b.fsub_nc(m_old, m_new);
             let alpha_raw = b.glsl1(b.f32_t, GLSL_EXP, diff_m);
             let alpha = b.select(b.f32_t, is_first_tile, f_zero, alpha_raw);
-            alphas[g] = alpha;
+            b.store_var(ctx.m_vars[g], m_new);
 
-            let shifted = b.fsub_nc(raw_scores[g], m_new);
+            let shifted = b.fsub_nc(raw_score, m_new);
             let e_raw = b.glsl1(b.f32_t, GLSL_EXP, shifted);
             let e = b.select(b.f32_t, active_tk, e_raw, f_zero);
-            exps[g] = e;
-        }
-        b.emit_if(in_bk, |b| {
-            for (&p_base, &e) in ctx.prob_bases.iter().zip(&exps) {
-                let dst = b.uadd(p_base, ctx.lid_x);
-                b.store_wg_f32(ctx.smem_probs, dst, e);
+            if let Some(smem_p) = ctx.smem_probs {
+                b.emit_if(in_bk, |b| {
+                    let dst = b.uadd(ctx.prob_bases[g], ctx.lid_x);
+                    b.store_wg_f32(smem_p, dst, e);
+                });
+            } else {
+                b.store_var(ctx.score_vars[g], e);
             }
-        });
 
-        let tile_sum =
-            emit_gqa6_reduce_64_vals(b, ctx.wg_reduce, &ctx.reduce_bases, ctx.lid_x, exps, false);
-        for g in 0_usize..6 {
-            b.store_var(ctx.m_vars[g], new_maxs[g]);
+            let tile_sum = emit_gqa_reduce_n_vals(
+                b,
+                ctx.wg_reduce,
+                &[ctx.reduce_bases[g]],
+                ctx.lid_x,
+                [e],
+                false,
+            )[0];
             let l_old = b.load_var_f32(ctx.l_vars[g]);
-            let l_scaled = b.fmul_nc(l_old, alphas[g]);
-            let l_new = b.fadd_nc(l_scaled, tile_sum[g]);
+            let l_scaled = b.fmul_nc(l_old, alpha);
+            let l_new = b.fadd_nc(l_scaled, tile_sum);
             b.store_var(ctx.l_vars[g], l_new);
             for &ov in &ctx.o_vars[g] {
                 let cur_o = b.load_var_f32(ov);
-                let rescaled = b.fmul_nc(cur_o, alphas[g]);
+                let rescaled = b.fmul_nc(cur_o, alpha);
                 b.store_var(ov, rescaled);
             }
         }
-        // Wait until both staged V in smem_kv and probabilities in smem_probs are visible.
+        // Wait until staged V in smem_kv (and smem_probs when used) are visible.
         b.workgroup_barrier();
 
         // Phase 3: PV accumulation over BK=16 cached V tokens (zero inner-loop bounds branches).
@@ -10679,9 +10690,14 @@ fn emit_flash_gqa6_bq4_tile_loop(b: &mut ShaderBuilder, ctx: &FlashGqa6Bq4Contex
             let tk_row = b.ushl(tk, c5);
             let kv_slot = b.uadd(tk_row, ctx.my_vec_idx);
             let v_vals = emit_flash_gqa6_bq4_unpack_4elems(b, ctx.smem_kv, kv_slot, ctx.my_is_hi);
-            for g in 0_usize..6 {
-                let p_idx = b.uadd(ctx.prob_bases[g], tk);
-                let p = b.load_wg_f32(ctx.smem_probs, p_idx);
+            for g in 0_usize..3 {
+                let p = if let Some(smem_p) = ctx.smem_probs {
+                    let p_idx = b.uadd(ctx.prob_bases[g], tk);
+                    b.load_wg_f32(smem_p, p_idx)
+                } else {
+                    let prob_lane = b.load_var_f32(ctx.score_vars[g]);
+                    b.subgroup_shuffle(b.f32_t, prob_lane, tk)
+                };
                 for (&ov, &vv) in ctx.o_vars[g].iter().zip(&v_vals) {
                     let prod = b.fmul_nc(p, vv);
                     let prev = b.load_var_f32(ov);
@@ -10696,25 +10712,24 @@ fn emit_flash_gqa6_bq4_tile_loop(b: &mut ShaderBuilder, ctx: &FlashGqa6Bq4Contex
         b.emit_if(has_more, |b| {
             b.workgroup_barrier();
         });
-        let _ = c15;
     });
 }
 
-/// Emits multi-query (`BQ = 4`, `BK = 16`) GQA-6 `FlashAttention-2` prefill SPIR-V 1.6 words.
+/// Emits multi-query (`BQ = 4`, `BK = 16`, GQA-3/wave) `FlashAttention-2` prefill SPIR-V 1.6 words.
 ///
 /// Cooperatively stages `16` FP16 `K`/`V` tokens per tile into `8 KiB` shared `uvec4` memory via
-/// `2x load_sb_uvec4` per thread (`local_size = [64, 4, 1]`, total LDS `9_728` bytes with subgroup
-/// shuffle). Requires `head_dim <= 256` and `head_dim % 8 == 0`.
+/// `2x load_sb_uvec4` per thread (`local_size = [64, 4, 1]`, total LDS `8_192` bytes with subgroup
+/// shuffle, splitting the 6 GQA query heads across `wid.x in 0..2`). Requires `head_dim <= 256` and `head_dim % 8 == 0`.
 ///
 /// Bindings: `0` read-only `Q` (`f32`), `1` read-only `K` (`uvec4`), `2` read-only `V` (`uvec4`),
 /// `3` writable `O` (`f32`), `4` read-only `decode_params` (`u32[4]`).
 /// Push constants (`9 × u32`): `[query_len, total_seq, past_len, num_heads, num_kv_heads,
 /// head_dim, scale_bits, causal, use_decode_params]`.
-/// Dispatch: `(1, num_kv_heads, query_len.div_ceil(4))`.
+/// Dispatch: `(2, num_kv_heads, query_len.div_ceil(4))`.
 #[must_use]
 #[expect(
     clippy::too_many_lines,
-    reason = "Builds BQ=4 multi-query FlashAttention prefill shader with cooperative KV staging."
+    reason = "Builds BQ=4 GQA-3/wave multi-query FlashAttention prefill shader with cooperative KV staging."
 )]
 pub fn attn_flash_gqa6_prefill_bq4_f16kv_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 9);
@@ -10726,15 +10741,19 @@ pub fn attn_flash_gqa6_prefill_bq4_f16kv_with_subgroup(use_subgroup_shuffle: boo
     let params_buf = b.storage_buffer(4, ElemType::U32, AccessMode::ReadOnly);
 
     let smem_kv = b.workgroup_uvec4_array(ATTN_FLASH_GQA6_BQ4_SMEM_KV_UVEC4S);
-    let smem_probs = b.workgroup_f32_array(ATTN_FLASH_GQA6_BQ4_SMEM_PROBS_F32S);
+    let smem_probs =
+        (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(ATTN_FLASH_GQA6_BQ4_SMEM_PROBS_F32S));
     let wg_reduce = (!use_subgroup_shuffle).then(|| {
-        b.workgroup_f32_array(ATTN_FLASH_GQA6_BQ4_Q_TILE * ATTN_FUSED_GQA6_RATIO * WORKGROUP_X)
+        b.workgroup_f32_array(
+            ATTN_FLASH_GQA6_BQ4_Q_TILE * ATTN_FLASH_GQA6_BQ4_HEADS_PER_WG * WORKGROUP_X,
+        )
     });
 
     let lid_vec = b.local_invocation_id();
     let wid_vec = b.workgroup_id();
     let lid_x = b.load_input_component(lid_vec, 0);
     let lid_y = b.load_input_component(lid_vec, 1);
+    let head_half = b.load_input_component(wid_vec, 0);
     let kv_h = b.load_input_component(wid_vec, 1);
     let q_tile = b.load_input_component(wid_vec, 2);
 
@@ -10755,8 +10774,8 @@ pub fn attn_flash_gqa6_prefill_bq4_f16kv_with_subgroup(use_subgroup_shuffle: boo
     let c3 = b.const_u32(3);
     let c6 = b.const_u32(ATTN_FUSED_GQA6_RATIO);
     let c64 = b.const_u32(WORKGROUP_X);
-    let c_prob_q_stride = b.const_u32(ATTN_FUSED_GQA6_RATIO * ATTN_FLASH_GQA6_BQ4_BK);
-    let c_red_q_stride = b.const_u32(ATTN_FUSED_GQA6_RATIO * WORKGROUP_X);
+    let c_prob_q_stride = b.const_u32(ATTN_FLASH_GQA6_BQ4_HEADS_PER_WG * ATTN_FLASH_GQA6_BQ4_BK);
+    let c_red_q_stride = b.const_u32(ATTN_FLASH_GQA6_BQ4_HEADS_PER_WG * WORKGROUP_X);
     let f_zero = b.const_f32(0.0);
     let f_one = b.const_f32(1.0);
     let f_neg_inf = b.const_f32(-1e38_f32);
@@ -10799,10 +10818,12 @@ pub fn attn_flash_gqa6_prefill_bq4_f16kv_with_subgroup(use_subgroup_shuffle: boo
     let my_d0 = b.ushl(lid_x, c2);
     let load_q_ok = b.logical_and(qi_ok, my_in_dim);
 
-    let h_group_start = b.umul(kv_h, c6);
+    let g_offset = b.umul(head_half, c3);
+    let kv_group_start = b.umul(kv_h, c6);
+    let h_group_start = b.uadd(kv_group_start, g_offset);
     let qh = b.umul(qi, num_heads);
     let group_row_base = b.uadd(qh, h_group_start);
-    let q_regs = [0_u32, 1, 2, 3, 4, 5].map(|g| {
+    let q_regs = [0_u32, 1, 2].map(|g| {
         let g_c = b.const_u32(g);
         let row_head = b.uadd(group_row_base, g_c);
         let head_q_off = b.umul(row_head, head_dim);
@@ -10822,11 +10843,11 @@ pub fn attn_flash_gqa6_prefill_bq4_f16kv_with_subgroup(use_subgroup_shuffle: boo
         r_vars.map(|rv| b.load_var_f32(rv))
     });
 
-    let o_vars = [0_u8; 6].map(|_| [0_u8; 4].map(|_| b.local_f32_var()));
-    let m_vars = [0_u8; 6].map(|_| b.local_f32_var());
-    let l_vars = [0_u8; 6].map(|_| b.local_f32_var());
-    let score_vars = [0_u8; 6].map(|_| b.local_f32_var());
-    for g in 0_usize..6 {
+    let o_vars = [0_u8; 3].map(|_| [0_u8; 4].map(|_| b.local_f32_var()));
+    let m_vars = [0_u8; 3].map(|_| b.local_f32_var());
+    let l_vars = [0_u8; 3].map(|_| b.local_f32_var());
+    let score_vars = [0_u8; 3].map(|_| b.local_f32_var());
+    for g in 0_usize..3 {
         for &ov in &o_vars[g] {
             b.store_var(ov, f_zero);
         }
@@ -10837,11 +10858,11 @@ pub fn attn_flash_gqa6_prefill_bq4_f16kv_with_subgroup(use_subgroup_shuffle: boo
 
     let prob_q_off = b.umul(lid_y, c_prob_q_stride);
     let red_q_off = b.umul(lid_y, c_red_q_stride);
-    let prob_bases = [0_u32, 1, 2, 3, 4, 5].map(|g| {
+    let prob_bases = [0_u32, 1, 2].map(|g| {
         let g_off = b.const_u32(g * ATTN_FLASH_GQA6_BQ4_BK);
         b.uadd(prob_q_off, g_off)
     });
-    let reduce_bases = [0_u32, 1, 2, 3, 4, 5].map(|g| {
+    let reduce_bases = [0_u32, 1, 2].map(|g| {
         let g_off = b.const_u32(g * WORKGROUP_X);
         b.uadd(red_q_off, g_off)
     });
@@ -10877,7 +10898,7 @@ pub fn attn_flash_gqa6_prefill_bq4_f16kv_with_subgroup(use_subgroup_shuffle: boo
     });
 
     b.emit_if(load_q_ok, |b| {
-        for g in 0_usize..6 {
+        for g in 0_usize..3 {
             let g_c = b.const_u32(u32::try_from(g).unwrap_or(0));
             let row_head = b.uadd(group_row_base, g_c);
             let o_base = b.umul(row_head, head_dim);
@@ -10945,7 +10966,8 @@ fn emit_attn_flash_gqa6_decode_splitk(use_subgroup_shuffle: bool, use_uvec4_kv: 
     let partial_buf = b.storage_buffer(3, ElemType::F32, AccessMode::ReadWrite);
     let params_buf = b.storage_buffer(4, ElemType::U32, AccessMode::ReadOnly);
 
-    let smem_probs = b.workgroup_f32_array(ATTN_FUSED_GQA6_RATIO * WORKGROUP_X);
+    let smem_probs = (!use_uvec4_kv || !use_subgroup_shuffle)
+        .then(|| b.workgroup_f32_array(ATTN_FUSED_GQA6_RATIO * WORKGROUP_X));
     let wg_reduce =
         (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(ATTN_FUSED_GQA6_RATIO * WORKGROUP_X));
 
@@ -11002,7 +11024,7 @@ fn emit_attn_flash_gqa6_decode_splitk(use_subgroup_shuffle: bool, use_uvec4_kv: 
             q_buf,
             k_buf,
             v_buf,
-            smem_probs,
+            smem_probs.unwrap_or(0),
             wg_reduce,
             lid,
             kv_h,
@@ -11147,7 +11169,16 @@ fn emit_attn_flash_gqa6_decode_splitk(use_subgroup_shuffle: bool, use_uvec4_kv: 
                 });
                 let dots =
                     emit_gqa6_reduce_64_vals(b, wg_reduce, &reduce_bases, lid, partials, false);
-                if b.uses_subgroup_shuffle() {
+                if let Some(smem_p) = smem_probs {
+                    let is_t0 = b.u_eq(lid, c0);
+                    b.emit_if(is_t0, |b| {
+                        for (&dot, &s_base) in dots.iter().zip(&score_bases) {
+                            let scaled = b.fmul_nc(dot, scale);
+                            let dst = b.uadd(s_base, tk);
+                            b.store_wg_f32(smem_p, dst, scaled);
+                        }
+                    });
+                } else {
                     let is_my_tk = b.u_eq(lid, tk);
                     b.emit_if(is_my_tk, |b| {
                         for (&dot, &sv) in dots.iter().zip(&score_vars) {
@@ -11155,73 +11186,65 @@ fn emit_attn_flash_gqa6_decode_splitk(use_subgroup_shuffle: bool, use_uvec4_kv: 
                             b.store_var(sv, scaled);
                         }
                     });
-                } else {
-                    let is_t0 = b.u_eq(lid, c0);
-                    b.emit_if(is_t0, |b| {
-                        for (&dot, &s_base) in dots.iter().zip(&score_bases) {
-                            let scaled = b.fmul_nc(dot, scale);
-                            let dst = b.uadd(s_base, tk);
-                            b.store_wg_f32(smem_probs, dst, scaled);
-                        }
-                    });
                 }
             });
 
-            if !b.uses_subgroup_shuffle() {
+            if smem_probs.is_some() {
                 b.workgroup_barrier();
             }
 
             let active_tk = b.u_lt(lid, tile_len);
-            let raw_scores = if b.uses_subgroup_shuffle() {
-                score_vars.map(|sv| {
-                    let s = b.load_var_f32(sv);
-                    b.select(b.f32_t, active_tk, s, f_neg_inf)
-                })
-            } else {
-                score_bases.map(|s_base| {
-                    let s_idx = b.uadd(s_base, lid);
-                    let loaded = b.load_wg_f32(smem_probs, s_idx);
-                    b.select(b.f32_t, active_tk, loaded, f_neg_inf)
-                })
-            };
-
-            let tile_max =
-                emit_gqa6_reduce_64_vals(b, wg_reduce, &reduce_bases, lid, raw_scores, true);
-            let mut alphas = [f_zero; 6];
-            let mut new_maxs = [f_neg_inf; 6];
-            let mut exps = [f_zero; 6];
             for g in 0_usize..6 {
+                let raw_score = if let Some(smem_p) = smem_probs {
+                    let s_idx = b.uadd(score_bases[g], lid);
+                    let loaded = b.load_wg_f32(smem_p, s_idx);
+                    b.select(b.f32_t, active_tk, loaded, f_neg_inf)
+                } else {
+                    let s = b.load_var_f32(score_vars[g]);
+                    b.select(b.f32_t, active_tk, s, f_neg_inf)
+                };
+                let tile_max = emit_gqa_reduce_n_vals(
+                    b,
+                    wg_reduce,
+                    &[reduce_bases[g]],
+                    lid,
+                    [raw_score],
+                    true,
+                )[0];
+
                 let m_old = b.load_var_f32(m_vars[g]);
-                let max_cand = b.glsl2(b.f32_t, GLSL_FMAX, m_old, tile_max[g]);
-                let m_new = b.select(b.f32_t, is_first_tile, tile_max[g], max_cand);
-                new_maxs[g] = m_new;
+                let max_cand = b.glsl2(b.f32_t, GLSL_FMAX, m_old, tile_max);
+                let m_new = b.select(b.f32_t, is_first_tile, tile_max, max_cand);
                 let diff_m = b.fsub_nc(m_old, m_new);
                 let alpha_raw = b.glsl1(b.f32_t, GLSL_EXP, diff_m);
                 let alpha = b.select(b.f32_t, is_first_tile, f_zero, alpha_raw);
-                alphas[g] = alpha;
+                b.store_var(m_vars[g], m_new);
 
-                let shifted = b.fsub_nc(raw_scores[g], m_new);
+                let shifted = b.fsub_nc(raw_score, m_new);
                 let e_raw = b.glsl1(b.f32_t, GLSL_EXP, shifted);
                 let e = b.select(b.f32_t, active_tk, e_raw, f_zero);
-                exps[g] = e;
-                let dst = b.uadd(score_bases[g], lid);
-                b.store_wg_f32(smem_probs, dst, e);
-            }
+                if let Some(smem_p) = smem_probs {
+                    let dst = b.uadd(score_bases[g], lid);
+                    b.store_wg_f32(smem_p, dst, e);
+                } else {
+                    b.store_var(score_vars[g], e);
+                }
 
-            let tile_sum = emit_gqa6_reduce_64_vals(b, wg_reduce, &reduce_bases, lid, exps, false);
-            for g in 0_usize..6 {
-                b.store_var(m_vars[g], new_maxs[g]);
+                let tile_sum =
+                    emit_gqa_reduce_n_vals(b, wg_reduce, &[reduce_bases[g]], lid, [e], false)[0];
                 let l_old = b.load_var_f32(l_vars[g]);
-                let l_scaled = b.fmul_nc(l_old, alphas[g]);
-                let l_new = b.fadd_nc(l_scaled, tile_sum[g]);
+                let l_scaled = b.fmul_nc(l_old, alpha);
+                let l_new = b.fadd_nc(l_scaled, tile_sum);
                 b.store_var(l_vars[g], l_new);
                 for &ov in &o_vars[g] {
                     let cur_o = b.load_var_f32(ov);
-                    let rescaled = b.fmul_nc(cur_o, alphas[g]);
+                    let rescaled = b.fmul_nc(cur_o, alpha);
                     b.store_var(ov, rescaled);
                 }
             }
-            b.workgroup_barrier();
+            if smem_probs.is_some() {
+                b.workgroup_barrier();
+            }
 
             b.emit_for_range(c0, tile_len, c1, |b, tk| {
                 let k_idx = b.uadd(k_start, tk);
@@ -11229,8 +11252,13 @@ fn emit_attn_flash_gqa6_decode_splitk(use_subgroup_shuffle: bool, use_uvec4_kv: 
                 let v_vec_base = b.uadd(v_off, kv_head_vec_off);
                 let v_vals = load_kv_uvec4(b, v_buf, v_vec_base);
                 for g in 0_usize..6 {
-                    let p_idx = b.uadd(score_bases[g], tk);
-                    let p = b.load_wg_f32(smem_probs, p_idx);
+                    let p = if let Some(smem_p) = smem_probs {
+                        let p_idx = b.uadd(score_bases[g], tk);
+                        b.load_wg_f32(smem_p, p_idx)
+                    } else {
+                        let prob_lane = b.load_var_f32(score_vars[g]);
+                        b.subgroup_shuffle(b.f32_t, prob_lane, tk)
+                    };
                     for (&ov, &vv) in o_vars[g].iter().zip(&v_vals) {
                         let prod = b.fmul_nc(p, vv);
                         let prev = b.load_var_f32(ov);
@@ -11240,11 +11268,13 @@ fn emit_attn_flash_gqa6_decode_splitk(use_subgroup_shuffle: bool, use_uvec4_kv: 
                 }
             });
 
-            let next_start = b.uadd(k_start, c64);
-            let has_more = b.u_lt(next_start, split_end);
-            b.emit_if(has_more, |b| {
-                b.workgroup_barrier();
-            });
+            if smem_probs.is_some() {
+                let next_start = b.uadd(k_start, c64);
+                let has_more = b.u_lt(next_start, split_end);
+                b.emit_if(has_more, |b| {
+                    b.workgroup_barrier();
+                });
+            }
         });
     });
 
@@ -17681,6 +17711,12 @@ mod tests {
         assert_eq!(
             count_barriers(&attn_flash_gqa6_prefill_bq4_f16kv_with_subgroup(true)),
             4
+        );
+        assert_eq!(
+            count_barriers(&attn_flash_gqa6_decode_splitk_uvec4_f16kv_with_subgroup(
+                true
+            )),
+            0
         );
         assert_eq!(count_barriers(&attn_flash_decode_combine_f32()), 1);
         Ok(())

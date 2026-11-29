@@ -18,7 +18,7 @@ pub(super) trait Host {
         index: Option<usize>,
         replacement: Value,
     ) -> Result<()>;
-    fn force(&mut self, value: Value) -> Result<Value>;
+    fn resolve_native_value(&mut self, value: Value) -> Result<Value>;
 }
 
 #[derive(Debug)]
@@ -100,17 +100,17 @@ impl<'a> Interpreter<'a> {
         Ok(Value::Function(name.into()))
     }
 
-    pub(super) fn forced(&mut self, value: Value) -> Result<Value> {
+    pub(super) fn resolve_value(&mut self, value: Value) -> Result<Value> {
         match value {
-            Value::Reference(place) => self.forced(place.get().map_err(invalid)?),
-            Value::NativeInteger { .. } => self.host.force(value),
+            Value::Reference(place) => self.resolve_value(place.get().map_err(invalid)?),
+            Value::NativeInteger { .. } => self.host.resolve_native_value(value),
             value => Ok(value),
         }
     }
 
     fn condition(&mut self, expression: &Expression) -> Result<bool> {
         let value = self.eval(expression)?;
-        self.forced(value)?.truth().map_err(invalid)
+        self.resolve_value(value)?.truth().map_err(invalid)
     }
 
     pub(super) fn instantiate(&mut self, geometry: &Geometry) -> Result<()> {
@@ -251,7 +251,10 @@ impl<'a> Interpreter<'a> {
             }
             let count = if let Some(dimension) = &dimensions[0] {
                 let count = self.eval(dimension)?;
-                self.forced(count)?.number().map_err(invalid)?.as_u64() as usize
+                self.resolve_value(count)?
+                    .number()
+                    .map_err(invalid)?
+                    .as_u64() as usize
             } else {
                 value
                     .as_ref()
@@ -282,7 +285,7 @@ impl<'a> Interpreter<'a> {
             value
         };
         let value = if clean == "std::string" {
-            let value = self.forced(value)?;
+            let value = self.resolve_value(value)?;
             super::standard::call(self, "std::string", &[value])?
                 .ok_or_else(|| invalid("source string constructor unavailable"))?
         } else if kind.contains('&') {
@@ -315,7 +318,7 @@ impl<'a> Interpreter<'a> {
                 values.push(Value::Reference(place));
             } else {
                 let value = self.eval(expression)?;
-                values.push(self.forced(value)?.copy_value());
+                values.push(self.resolve_value(value)?.copy_value());
             }
         }
         Ok(values)
@@ -439,7 +442,11 @@ impl<'a> Interpreter<'a> {
             }
             Expression::Index { object, index } => {
                 let index = self.eval(index)?;
-                let index = self.forced(index)?.number().map_err(invalid)?.as_u64() as usize;
+                let index = self
+                    .resolve_value(index)?
+                    .number()
+                    .map_err(invalid)?
+                    .as_u64() as usize;
                 if let Expression::Member { object: base, name } = object.as_ref() {
                     let base = self.eval(base)?;
                     if matches!(base, Value::Handle(_)) {
@@ -507,7 +514,7 @@ impl<'a> Interpreter<'a> {
             };
         }
         let value = self.eval(expression)?;
-        let value = self.forced(value)?;
+        let value = self.resolve_value(value)?;
         match op {
             "*" => value.index(0).map_err(invalid),
             "!" => Ok(Value::Bool(!value.truth().map_err(invalid)?)),
@@ -547,8 +554,8 @@ impl<'a> Interpreter<'a> {
     }
 
     pub(super) fn binary_value(&mut self, op: &str, a: Value, b: Value) -> Result<Value> {
-        let a = self.forced(a)?;
-        let b = self.forced(b)?;
+        let a = self.resolve_value(a)?;
+        let b = self.resolve_value(b)?;
         if matches!(
             (&a, &b),
             (
@@ -619,7 +626,11 @@ impl<'a> Interpreter<'a> {
             Expression::Index { object, index } => {
                 let object = self.eval(object)?;
                 let index = self.eval(index)?;
-                let index = self.forced(index)?.number().map_err(invalid)?.as_u64() as usize;
+                let index = self
+                    .resolve_value(index)?
+                    .number()
+                    .map_err(invalid)?
+                    .as_u64() as usize;
                 object.index(index).map_err(invalid)
             }
             Expression::Call { callee, args } => self.call_expression(callee, args),
@@ -632,7 +643,7 @@ impl<'a> Interpreter<'a> {
             }
             Expression::Cast { kind, value } => {
                 let value = self.eval(value)?;
-                let value = self.forced(value)?;
+                let value = self.resolve_value(value)?;
                 super::standard::cast(value, kind)
             }
             Expression::Lambda { params, body } => {
@@ -857,7 +868,7 @@ mod tests {
                 "synthetic language guard must not mutate production metadata",
             ))
         }
-        fn force(&mut self, value: Value) -> Result<Value> {
+        fn resolve_native_value(&mut self, value: Value) -> Result<Value> {
             Ok(value)
         }
     }
@@ -1087,7 +1098,7 @@ mod tests {
         ) -> Result<()> {
             LanguageOnly.write(value, name, index, replacement)
         }
-        fn force(&mut self, value: Value) -> Result<Value> {
+        fn resolve_native_value(&mut self, value: Value) -> Result<Value> {
             if let Value::NativeInteger { argument, .. } = value {
                 if argument != json!({"Scalar":1}) {
                     return Err(invalid("non-string initializer must remain deferred"));
@@ -1218,7 +1229,7 @@ mod tests {
         ) -> Result<()> {
             LanguageOnly.write(value, name, index, replacement)
         }
-        fn force(&mut self, value: Value) -> Result<Value> {
+        fn resolve_native_value(&mut self, value: Value) -> Result<Value> {
             Ok(value)
         }
     }

@@ -575,7 +575,7 @@ fn layer(name: &str) -> i32 {
         .count();
     value[..count].parse().unwrap_or(-1)
 }
-fn selected(engine: &Engine, model: &Model) -> Result<(Vec<String>, Vec<usize>)> {
+fn quantizable_tensors(engine: &Engine, model: &Model) -> Result<(Vec<String>, Vec<usize>)> {
     let values = model_results(engine, model, &json!([{"Op":"allows"}]), 1)?;
     exact_fields(&values[0], &["Allowed", "Names"])?;
     let allowed = array(&values[0], "Allowed")?;
@@ -657,7 +657,7 @@ pub(super) fn run_quantization(engine: &Engine) -> Result<Value> {
                 "complete pinned schema section/override extent mismatch",
             ));
         }
-        let (names, indices) = selected(engine, &model)?;
+        let (names, indices) = quantizable_tensors(engine, &model)?;
         let actions = sections
             .iter()
             .map(|section| json!({"Op":"types","Ftype":section.ftype,"TensorIndices":indices}))
@@ -737,7 +737,7 @@ pub(super) fn generate(engine: &Engine, directory: &Path, confirmed: bool) -> Re
     let mut written = Vec::new();
     for &(repo, quant, file, _) in &MODELS {
         let model = required(&mut provider, &cache, repo, quant)?;
-        let (names, indices) = selected(engine, &model)?;
+        let (names, indices) = quantizable_tensors(engine, &model)?;
         let ftypes = (0..1024)
             .filter(|&id| {
                 inventory.defaults[id] != inventory.count

@@ -3,8 +3,8 @@
 
 use super::super::engine::Engine;
 use super::super::{Result, invalid};
-use super::graph::Plan;
-use super::host::Production;
+use super::graph::GraphPlan;
+use super::host::BackendHost;
 use super::prepare::{Mode, Prepared, prepare};
 use super::program::{self, Geometry, Program, SOURCE_SHA256};
 use super::transport;
@@ -45,7 +45,7 @@ pub(super) fn partition(index: usize, count: usize) -> Result<()> {
 }
 
 pub(super) fn receipt(
-    host: &Production<'_, '_>,
+    host: &BackendHost<'_, '_>,
     prepared: &Prepared,
     geometry: &Geometry,
     index: usize,
@@ -88,8 +88,8 @@ pub(super) fn plan(
         let directory =
             engine.evidence_path(&format!("backend-{}-plan-{case_index:05}", mode.name()))?;
         let observed = partition.with_session(&directory, |session| {
-            let mut host = Production::new(
-                Plan::new(session),
+            let mut host = BackendHost::new(
+                GraphPlan::new(session),
                 program,
                 case_index as u64,
                 threads,

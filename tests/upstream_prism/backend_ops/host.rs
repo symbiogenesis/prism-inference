@@ -2,7 +2,7 @@
 //! Production observations for the Rust source interpreter; all decisions remain in Rust.
 
 use super::super::{Result, invalid};
-use super::graph::Plan;
+use super::graph::GraphPlan;
 use super::inputs::Inputs;
 use super::interpreter::Host;
 use super::metrics;
@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::rc::Rc;
 
-pub(super) struct Production<'a, 'b> {
-    pub(super) graph: Plan<'a>,
+pub(super) struct BackendHost<'a, 'b> {
+    pub(super) graph: GraphPlan<'a>,
     pub(super) program: &'b Program,
     pub(super) inputs: Inputs,
     pub(super) crt: CrtRandom,
@@ -132,9 +132,9 @@ fn write_bytes(destination: &Value, bytes: &[u8]) -> Result<()> {
     }
 }
 
-impl<'a, 'b> Production<'a, 'b> {
+impl<'a, 'b> BackendHost<'a, 'b> {
     pub(super) const fn new(
-        graph: Plan<'a>,
+        graph: GraphPlan<'a>,
         program: &'b Program,
         seed: u64,
         threads: usize,
@@ -278,7 +278,7 @@ fn decode_hex(text: &str) -> Result<Vec<u8>> {
     hex::decode(text).map_err(|_| invalid("production hex digit differs"))
 }
 
-impl Host for Production<'_, '_> {
+impl Host for BackendHost<'_, '_> {
     #[expect(
         clippy::too_many_lines,
         reason = "Source helper dispatch explicitly separates Rust-owned policy from raw production calls."
@@ -500,7 +500,7 @@ impl Host for Production<'_, '_> {
         Ok(())
     }
 
-    fn force(&mut self, value: Value) -> Result<Value> {
+    fn resolve_native_value(&mut self, value: Value) -> Result<Value> {
         if let Value::NativeInteger { kind, argument } = value {
             let value = self.graph.resolve_integer(&argument)?;
             if let Value::Number(number) = value {

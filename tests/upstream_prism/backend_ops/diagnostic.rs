@@ -6,8 +6,8 @@ use super::super::{Result, invalid};
 use super::value::Scope;
 use super::{
     complete, driver, evaluate, gradient,
-    graph::Plan,
-    host::Production,
+    graph::GraphPlan,
+    host::BackendHost,
     interpreter::Interpreter,
     performance, planner,
     prepare::{self, Mode},
@@ -24,7 +24,7 @@ const KINDS: [&str; 7] = [
     "backend-options",
     "backend-benchmark",
 ];
-fn keys(request: &Json, required: &[&str], optional: &[&str]) -> Result<()> {
+fn validate_request_keys(request: &Json, required: &[&str], optional: &[&str]) -> Result<()> {
     let object = request
         .as_object()
         .ok_or_else(|| invalid("backend diagnostic must be a JSON object"))?;
@@ -37,19 +37,19 @@ fn keys(request: &Json, required: &[&str], optional: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-fn text<'a>(request: &'a Json, name: &str) -> Result<&'a str> {
+fn required_text<'a>(request: &'a Json, name: &str) -> Result<&'a str> {
     request[name]
         .as_str()
         .ok_or_else(|| invalid(format!("backend diagnostic {name} must be a string")))
 }
-fn optional<'a>(request: &'a Json, name: &str) -> Result<Option<&'a str>> {
+fn optional_text<'a>(request: &'a Json, name: &str) -> Result<Option<&'a str>> {
     if request.get(name).is_none_or(Json::is_null) {
         Ok(None)
     } else {
-        text(request, name).map(Some)
+        required_text(request, name).map(Some)
     }
 }
-fn index(request: &Json, name: &str) -> Result<usize> {
+fn required_usize(request: &Json, name: &str) -> Result<usize> {
     usize::try_from(request[name].as_u64().ok_or_else(|| {
         invalid(format!(
             "backend diagnostic {name} must be an unsigned integer"
@@ -57,7 +57,7 @@ fn index(request: &Json, name: &str) -> Result<usize> {
     })?)
     .map_err(Into::into)
 }
-fn array<'a>(request: &'a Json, name: &str) -> Result<&'a [Json]> {
+fn required_array<'a>(request: &'a Json, name: &str) -> Result<&'a [Json]> {
     request[name]
         .as_array()
         .map(Vec::as_slice)
@@ -65,7 +65,7 @@ fn array<'a>(request: &'a Json, name: &str) -> Result<&'a [Json]> {
 }
 
 pub(super) fn dispatch(engine: &Engine, request: &Json) -> Result<Json> {
-    let kind = text(request, "Kind")?;
+    let kind = required_text(request, "Kind")?;
     if !KINDS.contains(&kind) {
         return Err(invalid("unknown backend diagnostic Kind"));
     }
@@ -74,49 +74,49 @@ pub(super) fn dispatch(engine: &Engine, request: &Json) -> Result<Json> {
     }
     match kind {
         "backend-plan" => {
-            keys(request, &["Kind", "Index", "Count", "Mode"], &[])?;
+            validate_request_keys(request, &["Kind", "Index", "Count", "Mode"], &[])?;
             planner::plan(
                 engine,
-                index(request, "Index")?,
-                index(request, "Count")?,
-                Mode::parse(text(request, "Mode")?)?,
+                required_usize(request, "Index")?,
+                required_usize(request, "Count")?,
+                Mode::parse(required_text(request, "Mode")?)?,
                 None,
             )
         }
         "backend-aggregate-plans" => {
-            keys(request, &["Kind", "Plans"], &[])?;
-            planner::aggregate(array(request, "Plans")?)
+            validate_request_keys(request, &["Kind", "Plans"], &[])?;
+            planner::aggregate(required_array(request, "Plans")?)
         }
         "backend-run" => {
-            keys(request, &["Kind", "Index", "Count", "Mode", "Plan"], &[])?;
+            validate_request_keys(request, &["Kind", "Index", "Count", "Mode", "Plan"], &[])?;
             driver::run(
                 engine,
-                index(request, "Index")?,
-                index(request, "Count")?,
-                Mode::parse(text(request, "Mode")?)?,
+                required_usize(request, "Index")?,
+                required_usize(request, "Count")?,
+                Mode::parse(required_text(request, "Mode")?)?,
                 &request["Plan"],
             )
         }
         "backend-aggregate" => {
-            keys(request, &["Kind", "Reports", "Plan"], &[])?;
-            driver::aggregate(array(request, "Reports")?, &request["Plan"])
+            validate_request_keys(request, &["Kind", "Reports", "Plan"], &[])?;
+            driver::aggregate(required_array(request, "Reports")?, &request["Plan"])
         }
         "backend-source-aggregate" => {
-            keys(request, &["Kind", "Modes"], &[])?;
-            complete::aggregate(array(request, "Modes")?)
+            validate_request_keys(request, &["Kind", "Modes"], &[])?;
+            complete::aggregate(required_array(request, "Modes")?)
         }
-        "backend-benchmark" => match text(request, "Phase")? {
+        "backend-benchmark" => match required_text(request, "Phase")? {
             "full" => {
-                keys(request, &["Kind", "Phase"], &[])?;
+                validate_request_keys(request, &["Kind", "Phase"], &[])?;
                 benchmark(engine)
             }
             "aggregate" => {
-                keys(request, &["Kind", "Phase", "Reports", "Plan"], &[])?;
-                aggregate_benchmarks(array(request, "Reports")?, &request["Plan"])
+                validate_request_keys(request, &["Kind", "Phase", "Reports", "Plan"], &[])?;
+                aggregate_benchmarks(required_array(request, "Reports")?, &request["Plan"])
             }
             _ => Err(invalid("backend benchmark Phase must be full or aggregate")),
         },
-        "backend-options" => options(engine, request),
+        "backend-options" => run_with_options(engine, request),
         _ => Err(invalid("unknown backend diagnostic Kind")),
     }
 }
@@ -243,13 +243,13 @@ fn pattern(pattern: &str) -> Result<fancy_regex::Regex> {
         .map_err(|error| invalid(format!("invalid or unsupported diagnostic regex: {error}")))
 }
 
-fn diagnostic_vars(host: &mut Production<'_, '_>, geometry: &program::Geometry) -> Result<String> {
+fn diagnostic_vars(host: &mut BackendHost<'_, '_>, geometry: &program::Geometry) -> Result<String> {
     let source = host.program;
     let mut runtime = Interpreter::new(source, &geometry.class, host)?;
     runtime.fields = Scope::new();
     runtime.instantiate(geometry)?;
     let value = runtime.call("vars", Vec::new())?;
-    let value = runtime.forced(value)?;
+    let value = runtime.resolve_value(value)?;
     if let super::value::Value::Bytes(bytes) = value {
         String::from_utf8(bytes).map_err(Into::into)
     } else {
@@ -261,26 +261,26 @@ fn diagnostic_vars(host: &mut Production<'_, '_>, geometry: &program::Geometry) 
     clippy::too_many_lines,
     reason = "The diagnostic preserves constructor/parameter filter, graph/operation filter and source CRT sequencing in one ordered transaction."
 )]
-fn options(engine: &Engine, request: &Json) -> Result<Json> {
-    keys(
+fn run_with_options(engine: &Engine, request: &Json) -> Result<Json> {
+    validate_request_keys(
         request,
         &["Kind", "Mode", "Index", "Count"],
         &["OperationFilter", "ParametersFilter", "TestFileText"],
     )?;
-    let mode = Mode::parse(text(request, "Mode")?)?;
+    let mode = Mode::parse(required_text(request, "Mode")?)?;
     if mode == Mode::Perf {
         performance::require_ci()?;
     }
-    let count = index(request, "Count")?;
-    let partition_index = index(request, "Index")?;
+    let count = required_usize(request, "Count")?;
+    let partition_index = required_usize(request, "Index")?;
     planner::partition(partition_index, count)?;
     if count != 1 {
         return Ok(
             json!({"Status":"unsupported-diagnostic","Reason":"filtered/test-file diagnostics preserve one source-order CRT stream; use the planner and complete prefix manifests for full default matrix sharding","CorrectnessSourceCount":0}),
         );
     }
-    let operation_filter = optional(request, "OperationFilter")?;
-    let parameter_filter = optional(request, "ParametersFilter")?;
+    let operation_filter = optional_text(request, "OperationFilter")?;
+    let parameter_filter = optional_text(request, "ParametersFilter")?;
     let matcher = if let Some(pattern_text) = parameter_filter {
         match pattern(pattern_text) {
             Ok(matcher) => Some(matcher),
@@ -294,7 +294,7 @@ fn options(engine: &Engine, request: &Json) -> Result<Json> {
         None
     };
     let (program, defaults, _) = planner::extent(mode)?;
-    let text = optional(request, "TestFileText")?;
+    let text = optional_text(request, "TestFileText")?;
     let loaded = text.map(|text| reload::parse(program, text)).transpose()?;
     let geometries = loaded.as_deref().unwrap_or(defaults);
     let threads = std::thread::available_parallelism()?.get();
@@ -308,8 +308,8 @@ fn options(engine: &Engine, request: &Json) -> Result<Json> {
             mode.name()
         ))?;
         let observed = transport::with_session(engine, &directory, |session| {
-            let mut host = Production::new(
-                Plan::new(session),
+            let mut host = BackendHost::new(
+                GraphPlan::new(session),
                 program,
                 case_index as u64,
                 threads,

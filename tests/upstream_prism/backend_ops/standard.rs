@@ -212,7 +212,7 @@ fn format_special(
             let nb =
                 member(&input, "nb")?.ok_or_else(|| invalid("source input_tensor nb missing"))?;
             let name = runtime.call("ggml_type_name", vec![kind])?;
-            let mut text = String::from_utf8(text(&runtime.forced(name)?)?)?;
+            let mut text = String::from_utf8(text(&runtime.resolve_value(name)?)?)?;
             text.push_str(&format_value(runtime, ne, "std::array<int64_t,4>")?);
             let noncontiguous = runtime
                 .call("is_non_contiguous", vec![input])?
@@ -231,7 +231,7 @@ fn format_special(
 }
 
 fn format_value(runtime: &mut Interpreter<'_>, value: Value, kind: &str) -> Result<String> {
-    let value = runtime.forced(value)?;
+    let value = runtime.resolve_value(value)?;
     if let Some(formatted) = format_special(runtime, &value, kind)? {
         return Ok(formatted);
     }
@@ -249,7 +249,7 @@ fn format_value(runtime: &mut Interpreter<'_>, value: Value, kind: &str) -> Resu
     let clean = kind.replace("const", "");
     if clean == "ggml_type" {
         let value = runtime.call("ggml_type_name", vec![value])?;
-        return String::from_utf8(text(&runtime.forced(value)?)?).map_err(Into::into);
+        return String::from_utf8(text(&runtime.resolve_value(value)?)?).map_err(Into::into);
     }
     if clean == "ggml_prec" {
         return Ok(if value.number().map_err(invalid)?.as_i64()
@@ -945,7 +945,7 @@ mod tests {
                 "pointer-container guard must not mutate production",
             ))
         }
-        fn force(&mut self, value: Value) -> Result<Value> {
+        fn resolve_native_value(&mut self, value: Value) -> Result<Value> {
             Ok(value)
         }
     }

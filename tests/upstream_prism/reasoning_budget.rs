@@ -523,7 +523,7 @@ impl Script {
             .push(json!({"Kind":"accept", "Sampler":sampler, "Token":token}));
     }
 
-    fn forced(&mut self, sampler: u32, token: i32) -> Result<()> {
+    fn expect_forced_token(&mut self, sampler: u32, token: i32) -> Result<()> {
         self.observe(apply(sampler, 102)?, Expected::Forced(token));
         Ok(())
     }
@@ -532,7 +532,7 @@ impl Script {
         self.observe(json!({"Kind":"state", "Sampler":0}), Expected::State(state));
     }
 
-    fn force(&mut self, forced: bool) {
+    fn expect_force_result(&mut self, forced: bool) {
         self.observe(
             json!({"Kind":"force", "Sampler":0}),
             Expected::Force(forced),
@@ -565,16 +565,16 @@ fn clone_scripts() -> Result<Vec<Script>> {
         .actions
         .push(json!({"Kind":"clone", "Sampler":0, "Target":1}));
     counting.accept(1, 51);
-    counting.forced(1, 102)?;
+    counting.expect_forced_token(1, 102)?;
     counting.free(1);
     counting.free(0);
     let mut forcing = Script::new("clone mid forcing", 0, FORCING);
-    forcing.forced(0, 102)?;
+    forcing.expect_forced_token(0, 102)?;
     forcing.accept(0, 102);
     forcing
         .actions
         .push(json!({"Kind":"clone", "Sampler":0, "Target":1}));
-    forcing.forced(1, 101)?;
+    forcing.expect_forced_token(1, 101)?;
     forcing.free(1);
     forcing.free(0);
     Ok(vec![counting, forcing])
@@ -585,31 +585,31 @@ fn manual_scripts() -> Result<Vec<Script>> {
     counting.accept(0, 100);
     counting.accept(0, 50);
     counting.state(COUNTING);
-    counting.force(true);
+    counting.expect_force_result(true);
     counting.state(FORCING);
-    counting.forced(0, 102)?;
+    counting.expect_forced_token(0, 102)?;
     counting.accept(0, 102);
-    counting.forced(0, 101)?;
+    counting.expect_forced_token(0, 101)?;
     counting.accept(0, 101);
     counting.state(DONE);
     counting.free(0);
     let mut idle = Script::new("manual force idle", 5, IDLE);
-    idle.force(false);
+    idle.expect_force_result(false);
     idle.state(IDLE);
     idle.free(0);
     let mut done = Script::new("manual force done", 5, IDLE);
     done.accept(0, 100);
     done.accept(0, 101);
     done.state(DONE);
-    done.force(false);
+    done.expect_force_result(false);
     done.state(DONE);
     done.free(0);
     let mut forcing = Script::new("manual force already forcing", 0, FORCING);
-    forcing.forced(0, 102)?;
+    forcing.expect_forced_token(0, 102)?;
     forcing.accept(0, 102);
-    forcing.force(false);
+    forcing.expect_force_result(false);
     forcing.state(FORCING);
-    forcing.forced(0, 101)?;
+    forcing.expect_forced_token(0, 101)?;
     forcing.free(0);
     let mut null = Script::empty("manual force null");
     null.observe(

@@ -524,8 +524,8 @@ impl Partition {
 mod tests {
     use super::super::super::{
         evaluate,
-        graph::Plan,
-        host::Production,
+        graph::GraphPlan,
+        host::BackendHost,
         planner,
         prepare::{Mode, prepare},
     };
@@ -606,8 +606,8 @@ mod tests {
     ) -> Result<(Value, Value, Vec<Value>, Vec<u32>)> {
         let (program, geometries, _) = planner::extent(Mode::Eval)?;
         let geometry = &geometries[index];
-        let mut host = Production::new(
-            Plan::new(session),
+        let mut host = BackendHost::new(
+            GraphPlan::new(session),
             program,
             index as u64,
             1,

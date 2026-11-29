@@ -133,7 +133,7 @@ fn id(expression: &Expression) -> Option<&str> {
     }
 }
 
-fn one(expression: &Expression) -> bool {
+fn is_integer_one(expression: &Expression) -> bool {
     let Expression::Literal { value, number_kind } = expression else {
         return false;
     };
@@ -399,8 +399,8 @@ impl Compiler<'_, '_> {
         if add != "+="
             || shift != ">>="
             || mask != "&"
-            || !one(bit)
-            || !one(amount)
+            || !is_integer_one(bit)
+            || !is_integer_one(amount)
             || id(condition)? != id(source)?
             || id(condition)? != id(shifted)?
         {
@@ -628,7 +628,7 @@ mod tests {
             Err(invalid("focused source must not mutate native metadata"))
         }
 
-        fn force(&mut self, value: Value) -> Result<Value> {
+        fn resolve_native_value(&mut self, value: Value) -> Result<Value> {
             Ok(value)
         }
     }
@@ -918,12 +918,12 @@ mod tests {
                 .all(|&byte| byte == 0)
         );
         for kind in ["f32", "f64", "float", "double"] {
-            assert!(!one(&Expression::Literal {
+            assert!(!is_integer_one(&Expression::Literal {
                 value: json!(1),
                 number_kind: Some(kind.into())
             }));
         }
-        assert!(one(&Expression::Literal {
+        assert!(is_integer_one(&Expression::Literal {
             value: json!(1),
             number_kind: Some("integer".into())
         }));

@@ -4,19 +4,24 @@
 
 use super::super::{Result, invalid};
 use super::evaluate::{self, graph_value};
-use super::host::Production;
+use super::host::BackendHost;
 use super::metrics;
 use super::prepare::{Prepared, invoke};
 use super::program::Geometry;
 use serde_json::{Value as Json, json};
 use std::fs;
 
-fn scalar_read(host: &mut Production<'_, '_>, output: u32, path: &std::path::Path, index: usize) {
+fn queue_scalar_read(
+    host: &mut BackendHost<'_, '_>,
+    output: u32,
+    path: &std::path::Path,
+    index: usize,
+) {
     host.graph.push(json!({"Op":"tensor-get","Tensor":output,"File":path,"FileOffset":index*4,"TensorOffset":0,"Bytes":4,"Truncate":index==0}));
 }
 
-fn perturb(
-    host: &mut Production<'_, '_>,
+fn queue_parameter_write(
+    host: &mut BackendHost<'_, '_>,
     parameter: u32,
     input: &std::path::Path,
     input_index: usize,
@@ -30,7 +35,7 @@ fn perturb(
     reason = "The ordered per-parameter and per-coordinate loop preserves the source's early returns, restores and two/four-point arithmetic."
 )]
 pub(super) fn evaluate(
-    host: &mut Production<'_, '_>,
+    host: &mut BackendHost<'_, '_>,
     prepared: &mut Prepared,
     geometry: &Geometry,
 ) -> Result<Json> {
@@ -158,9 +163,9 @@ pub(super) fn evaluate(
         for coordinate in 0..count {
             for position in 0..width {
                 let index = coordinate * width + position;
-                perturb(host, id, &perturbation_path, index, coordinate);
+                queue_parameter_write(host, id, &perturbation_path, index, coordinate);
                 evaluate::compute(host, prepared.backend, forward)?;
-                scalar_read(host, output, &output_path, index);
+                queue_scalar_read(host, output, &output_path, index);
             }
             evaluate::restore(host, id, &original_path, metadata.bytes)?;
             coordinates += 1;

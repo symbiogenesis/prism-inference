@@ -485,7 +485,7 @@ const BENCHMARKS: &[Case] = &[
     ),
 ];
 
-fn selected(case: Option<&'static Case>) -> impl Iterator<Item = &'static Case> {
+fn selected_cases(case: Option<&'static Case>) -> impl Iterator<Item = &'static Case> {
     CASES
         .iter()
         .filter(move |candidate| case.is_none_or(|case| candidate.id == case.id))
@@ -513,7 +513,7 @@ fn absolute_path(value: std::ffi::OsString, option: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn options() -> Result<Options> {
+fn parse_options() -> Result<Options> {
     let mut target = None;
     let mut case = None;
     let mut benchmark = None;
@@ -662,7 +662,7 @@ fn read_diagnostic(config: &std::path::Path) -> Result<Value> {
     Ok(value)
 }
 
-fn diagnostic(engine: &Engine, config: &std::path::Path) -> Result<Value> {
+fn run_diagnostic(engine: &Engine, config: &std::path::Path) -> Result<Value> {
     let value = read_diagnostic(config)?;
     match value["Kind"].as_str() {
         Some(
@@ -797,7 +797,7 @@ fn tokenizer_diagnostic(engine: &Engine, value: &Value) -> Result<Value> {
 }
 
 fn main() -> Result<()> {
-    let options = options()?;
+    let options = parse_options()?;
     let engine = Engine::new(
         options.target,
         options.evidence_directory,
@@ -805,11 +805,11 @@ fn main() -> Result<()> {
         options.asset_directory,
     )?;
     let cases = if let Some(config) = &options.diagnostic {
-        vec![diagnostic(&engine, config)?]
+        vec![run_diagnostic(&engine, config)?]
     } else if let Some(benchmark) = options.benchmark {
         vec![(benchmark.run)(&engine)?]
     } else {
-        selected(options.case)
+        selected_cases(options.case)
             .map(|case| (case.run)(&engine))
             .collect::<Result<Vec<_>>>()?
     };
@@ -826,7 +826,7 @@ fn main() -> Result<()> {
     if matches!(options.target, Target::Cpp)
         && options.benchmark.is_none()
         && options.diagnostic.is_none()
-        && selected(options.case).any(|case| reference_provider::supports(case.id))
+        && selected_cases(options.case).any(|case| reference_provider::supports(case.id))
     {
         // `cpp` remains the historic reference-arm selector. This migrated
         // sources execute independent providers even in complete owning CI.

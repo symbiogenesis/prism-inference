@@ -4,7 +4,7 @@
 
 use super::super::{Result, invalid};
 use super::evaluate::{self, backend_value, context_value, graph_value, integer, tensor_value};
-use super::host::Production;
+use super::host::BackendHost;
 use super::interpreter::Host;
 use super::prepare::{Prepared, invoke};
 use super::program::Geometry;
@@ -22,14 +22,14 @@ pub(super) fn require_ci() -> Result<()> {
     Ok(())
 }
 
-fn numeric(host: &mut Production<'_, '_>, value: Value) -> Result<u64> {
-    host.force(value)?
+fn numeric(host: &mut BackendHost<'_, '_>, value: Value) -> Result<u64> {
+    host.resolve_native_value(value)?
         .number()
         .map_err(invalid)
         .map(super::number::Number::as_u64)
 }
 fn property(
-    host: &mut Production<'_, '_>,
+    host: &mut BackendHost<'_, '_>,
     prepared: &mut Prepared,
     geometry: &Geometry,
     name: &str,
@@ -47,7 +47,7 @@ fn property(
     .map(super::number::Number::as_u64)
 }
 
-fn interval(host: &mut Production<'_, '_>, backend: u32, graph: u32) -> Result<i64> {
+fn interval(host: &mut BackendHost<'_, '_>, backend: u32, graph: u32) -> Result<i64> {
     let _ = host.graph.flush()?;
     host.graph.push(json!({"Op":"clock"}));
     let status = host.graph.call(
@@ -75,7 +75,11 @@ fn interval(host: &mut Production<'_, '_>, backend: u32, graph: u32) -> Result<i
     let end = observed[2]["Microseconds"]
         .as_i64()
         .ok_or_else(|| invalid("native performance end clock missing"))?;
-    let code = host.force(status)?.number().map_err(invalid)?.as_i64();
+    let code = host
+        .resolve_native_value(status)?
+        .number()
+        .map_err(invalid)?
+        .as_i64();
     if Some(code) != host.program.constants["GGML_STATUS_SUCCESS"].as_i64() {
         return Err(invalid(format!(
             "original timed compute-success check failed: {code}"
@@ -92,7 +96,7 @@ fn interval(host: &mut Production<'_, '_>, backend: u32, graph: u32) -> Result<i
     reason = "The original warmup, graph duplication, memory accounting and minimum-duration loop are preserved in source order."
 )]
 pub(super) fn evaluate(
-    host: &mut Production<'_, '_>,
+    host: &mut BackendHost<'_, '_>,
     prepared: &mut Prepared,
     geometry: &Geometry,
 ) -> Result<Json> {

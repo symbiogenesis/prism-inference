@@ -245,7 +245,7 @@ fn handle(value: &Value, name: &str) -> Result<u64> {
         .map(|n| n + 1)
         .ok_or_else(|| invalid(format!("source null {name}")))
 }
-fn one(engine: &Engine, options: &Options, label: &str) -> Result<Value> {
+fn export_graph_branch(engine: &Engine, options: &Options, label: &str) -> Result<Value> {
     let Some(session) = ModelSession::open(engine, &format!("export-graph-{label}"))? else {
         return Err(invalid("production graph reservation API unavailable"));
     };
@@ -353,8 +353,8 @@ fn one(engine: &Engine, options: &Options, label: &str) -> Result<Value> {
 )]
 pub(super) fn run(engine: &Engine) -> Result<Value> {
     let execute = (|| -> Result<Value> {
-        let local = one(engine, &Options::default(), "local")?;
-        let hf = one(
+        let local = export_graph_branch(engine, &Options::default(), "local")?;
+        let hf = export_graph_branch(
             engine,
             &Options {
                 hf_repo: Some("ggml-org/Qwen3-0.6B-GGUF:Q8_0".into()),
@@ -377,7 +377,7 @@ pub(super) fn run(engine: &Engine) -> Result<Value> {
 }
 pub(super) fn diagnostic(engine: &Engine, value: &Value) -> Result<Value> {
     super::llama_grammar::exact_fields(value, &["Kind", "Options"])?;
-    one(
+    export_graph_branch(
         engine,
         &serde_json::from_value(value["Options"].clone())?,
         "diagnostic",

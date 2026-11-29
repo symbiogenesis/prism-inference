@@ -5,8 +5,8 @@ use super::super::engine::Engine;
 use super::super::{Result, invalid};
 use super::evaluate;
 use super::gradient;
-use super::graph::Plan;
-use super::host::Production;
+use super::graph::GraphPlan;
+use super::host::BackendHost;
 use super::performance;
 use super::planner;
 use super::prepare::{Mode, prepare};
@@ -20,11 +20,11 @@ use std::path::Path;
 const ITEM_FORMAT_VERSION: u32 = 1;
 const MAX_ITEM_BYTES: usize = 1024;
 
-fn successful(status: &Json, mode: Mode) -> bool {
+fn status_passes_mode(status: &Json, mode: Mode) -> bool {
     matches!(status.as_str(), Some("pass" | "skip")) || (mode == Mode::Perf && status == "measured")
 }
 
-fn sha256_text(value: &Json) -> bool {
+fn is_sha256_hex(value: &Json) -> bool {
     value.as_str().is_some_and(|value| {
         value.len() == 64
             && value
@@ -33,7 +33,7 @@ fn sha256_text(value: &Json) -> bool {
     })
 }
 
-fn validate_compact(row: &Json) -> Result<()> {
+fn validate_compact_receipt(row: &Json) -> Result<()> {
     const FIELDS: [&str; 8] = [
         "Index",
         "Class",
@@ -69,8 +69,8 @@ fn validate_compact(row: &Json) -> Result<()> {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         })
-        || !sha256_text(&row["ArgumentsSha256"])
-        || !sha256_text(&row["ResultSha256"])
+        || !is_sha256_hex(&row["ArgumentsSha256"])
+        || !is_sha256_hex(&row["ResultSha256"])
         || !matches!(
             row["Status"].as_str(),
             Some("pass" | "skip" | "measured" | "fail" | "error")
@@ -85,7 +85,7 @@ fn validate_compact(row: &Json) -> Result<()> {
     Ok(())
 }
 
-fn compact_result(row: &Json, directory: &Path) -> Result<Json> {
+fn build_compact_receipt(row: &Json, directory: &Path) -> Result<Json> {
     let directory = directory
         .file_name()
         .and_then(|name| name.to_str())
@@ -97,7 +97,7 @@ fn compact_result(row: &Json, directory: &Path) -> Result<Json> {
         "ResultSha256":planner::hash(&serde_json::to_vec(row)?)?,
         "CaseReceipt":format!("{directory}/case-receipt.json")
     });
-    validate_compact(&compact)?;
+    validate_compact_receipt(&compact)?;
     Ok(compact)
 }
 
@@ -122,7 +122,7 @@ pub(super) fn cleanup(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-fn one(
+fn run_geometry(
     partition: &transport::Partition,
     index: usize,
     geometry: &Geometry,
@@ -145,8 +145,8 @@ fn one(
         .as_u64()
         .ok_or_else(|| invalid("backend planned CRT offset missing"))?;
     partition.with_session(directory, |session| {
-        let mut host = Production::new(
-            Plan::new(session),
+        let mut host = BackendHost::new(
+            GraphPlan::new(session),
             program,
             index as u64,
             threads,
@@ -242,7 +242,7 @@ pub(super) fn run(
     {
         let directory =
             engine.evidence_path(&format!("backend-{}-run-{case_index:05}", mode.name()))?;
-        let observed = one(
+        let observed = run_geometry(
             &partition,
             case_index,
             geometry,
@@ -278,7 +278,7 @@ pub(super) fn run(
                 serde_json::to_vec_pretty(&observed)?,
             )?;
         }
-        items.push(compact_result(&observed, &directory)?);
+        items.push(build_compact_receipt(&observed, &directory)?);
         if !partition.healthy() {
             return Err(invalid(
                 "backend native transport failed; retained the failed geometry and aborted the partition",
@@ -286,7 +286,9 @@ pub(super) fn run(
         }
     }
     partition.finish()?;
-    let passed = items.iter().all(|item| successful(&item["Status"], mode));
+    let passed = items
+        .iter()
+        .all(|item| status_passes_mode(&item["Status"], mode));
     Ok(
         json!({"SchemaVersion":1,"ItemFormatVersion":ITEM_FORMAT_VERSION,"SourceId":"test-backend-ops","SourceSha256":SOURCE_SHA256,"GeometrySha256":geometry_hash,"Mode":mode.name(),"CpuSelection":"explicit CPU","Partition":{"Index":index,"Count":count},"Status":if passed{"pass"}else{"fail"},"PlanSha256":plan["PlanSha256"],"ExpectedGeometries":geometries.len(),"Items":items}),
     )
@@ -360,7 +362,7 @@ pub(super) fn aggregate(reports: &[Json], plan: &Json) -> Result<Json> {
             ));
         }
         for (row, &expected_index) in selected.iter().zip(&expected) {
-            validate_compact(row)?;
+            validate_compact_receipt(row)?;
             if row["Index"] != expected_index
                 || row["Class"] != geometries[expected_index].class
                 || row["ArgumentsSha256"] != rows[expected_index]["ArgumentsSha256"]
@@ -379,7 +381,7 @@ pub(super) fn aggregate(reports: &[Json], plan: &Json) -> Result<Json> {
                     "performance measurement cannot satisfy a correctness geometry",
                 ));
             }
-            passed &= successful(&row["Status"], mode);
+            passed &= status_passes_mode(&row["Status"], mode);
             if items.insert(expected_index, row.clone()).is_some() {
                 return Err(invalid("duplicate backend result geometry"));
             }
@@ -434,7 +436,7 @@ mod tests {
             "ArtifactRetention":{"ReceiptSha256":"c".repeat(64)}
         });
         let directory = Path::new("backend-perf-run-00000-1-1");
-        let compact = compact_result(&full, directory)?;
+        let compact = build_compact_receipt(&full, directory)?;
         assert_eq!(
             compact["ResultSha256"],
             planner::hash(&serde_json::to_vec(&full)?)?
@@ -455,7 +457,7 @@ mod tests {
         assert!(6 * source_count.div_ceil(16) * MAX_ITEM_BYTES < 16 * 1024 * 1024);
         full["ArtifactRetention"]["ReceiptSha256"] = json!("d".repeat(64));
         assert_ne!(
-            compact_result(&full, directory)?["ResultSha256"],
+            build_compact_receipt(&full, directory)?["ResultSha256"],
             compact["ResultSha256"]
         );
         for (field, value) in [
@@ -469,7 +471,7 @@ mod tests {
         ] {
             let mut invalid = compact.clone();
             invalid[field] = value;
-            assert!(validate_compact(&invalid).is_err());
+            assert!(validate_compact_receipt(&invalid).is_err());
         }
         Ok(())
     }
@@ -500,7 +502,7 @@ mod tests {
             let full = json!({"Index":index,"Class":geometry.class,"ArgumentsSha256":arguments,"CrtOffset":offset,"CrtDraws":draws,"Status":status,"SyntheticMetadataOnly":true,"FullMetrics":{"MeasuredMicroseconds":17,"InputAndOutputReceipts":["input-only synthetic hash"]}});
             digests.push(planner::hash(&serde_json::to_vec(&full)?)?);
             let directory = format!("backend-{}-run-{index:05}-1-1", mode.name());
-            items[index % 2].push(compact_result(&full, Path::new(&directory))?);
+            items[index % 2].push(build_compact_receipt(&full, Path::new(&directory))?);
             offset += draws;
         }
         let mut plan = json!({"SchemaVersion":1,"SourceId":"test-backend-ops","SourceSha256":SOURCE_SHA256,"GeometrySha256":geometry_hash,"Mode":mode.name(),"CpuSelection":"explicit CPU","Seed":1,"Status":"planned-complete","ExpectedGeometries":geometries.len(),"Filter":null,"Threads":1,"Items":rows,"TotalCrtDraws":offset});

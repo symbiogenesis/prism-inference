@@ -3,7 +3,7 @@
 //! Exact source graph preparation, support/skip decisions and CRT input planning.
 
 use super::super::{Result, invalid};
-use super::host::Production;
+use super::host::BackendHost;
 use super::interpreter::{Host, Interpreter};
 use super::number::Number;
 use super::program::{Geometry, Program};
@@ -123,7 +123,7 @@ fn numbers(value: &Value) -> Result<Vec<f32>> {
 }
 
 pub(super) fn invoke(
-    host: &mut Production<'_, '_>,
+    host: &mut BackendHost<'_, '_>,
     class: &str,
     fields: &mut Scope,
     name: &str,
@@ -134,12 +134,12 @@ pub(super) fn invoke(
     runtime.fields = std::mem::take(fields);
     let result = runtime
         .call(name, arguments)
-        .and_then(|value| runtime.forced(value));
+        .and_then(|value| runtime.resolve_value(value));
     *fields = std::mem::take(&mut runtime.fields);
     result
 }
 fn number(
-    host: &mut Production<'_, '_>,
+    host: &mut BackendHost<'_, '_>,
     class: &str,
     fields: &mut Scope,
     name: &str,
@@ -150,7 +150,7 @@ fn number(
         .map_err(invalid)
 }
 fn truth(
-    host: &mut Production<'_, '_>,
+    host: &mut BackendHost<'_, '_>,
     class: &str,
     fields: &mut Scope,
     name: &str,
@@ -208,7 +208,7 @@ const fn integer(value: i64) -> Value {
 }
 
 fn supports(
-    host: &mut Production<'_, '_>,
+    host: &mut BackendHost<'_, '_>,
     backend: u32,
     tensors: &[u32],
     stop: bool,
@@ -244,7 +244,7 @@ fn supports(
     clippy::too_many_lines,
     reason = "The original gradient preparation includes ordered support checks, graph construction and parameter assertions which are kept together for review."
 )]
-fn gradients(host: &mut Production<'_, '_>, prepared: &mut Prepared, class: &str) -> Result<()> {
+fn gradients(host: &mut BackendHost<'_, '_>, prepared: &mut Prepared, class: &str) -> Result<()> {
     let output = prepared
         .output
         .ok_or_else(|| invalid("gradient output missing"))?;
@@ -399,7 +399,7 @@ fn gradients(host: &mut Production<'_, '_>, prepared: &mut Prepared, class: &str
     reason = "Preparation follows the four original lifecycle branches in source order; no numerical work is performed here."
 )]
 pub(super) fn prepare(
-    host: &mut Production<'_, '_>,
+    host: &mut BackendHost<'_, '_>,
     geometry: &Geometry,
     mode: Mode,
     filter: Option<&str>,
@@ -479,7 +479,7 @@ pub(super) fn prepare(
     .as_u64();
     let tensor_overhead = host.graph.call("ggml_tensor_overhead", &[])?;
     let tensor_overhead = host
-        .force(tensor_overhead)?
+        .resolve_native_value(tensor_overhead)?
         .number()
         .map_err(invalid)?
         .as_u64();
@@ -497,7 +497,7 @@ pub(super) fn prepare(
         )?
     };
     let graph_overhead = host
-        .force(graph_overhead)?
+        .resolve_native_value(graph_overhead)?
         .number()
         .map_err(invalid)?
         .as_u64();
@@ -666,7 +666,7 @@ fn field_index(fields: &Scope, name: &str, index: usize) -> Result<Number> {
         .map_err(invalid)
 }
 fn crt_draws(
-    host: &mut Production<'_, '_>,
+    host: &mut BackendHost<'_, '_>,
     class: &str,
     fields: &Scope,
     context: u32,

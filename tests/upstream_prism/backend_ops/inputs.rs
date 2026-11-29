@@ -3,7 +3,7 @@
 //! Source input helpers. Only `random_device` entropy is replaced by a recorded seed ledger.
 
 use super::super::{Result, invalid};
-use super::graph::Plan;
+use super::graph::GraphPlan;
 use super::program::Program;
 use super::random::{Mt19937, SeedLedger};
 use super::tensor::Tensor;
@@ -47,7 +47,7 @@ impl Inputs {
         }
     }
 
-    pub(super) fn name(&mut self, plan: &Plan<'_>, purpose: &str) -> Result<PathBuf> {
+    pub(super) fn name(&mut self, plan: &GraphPlan<'_>, purpose: &str) -> Result<PathBuf> {
         let serial = self.serial;
         self.serial += 1;
         let path = plan
@@ -87,7 +87,7 @@ impl Inputs {
 
     pub(super) fn stage(
         &mut self,
-        plan: &Plan<'_>,
+        plan: &GraphPlan<'_>,
         bytes: &[u8],
         purpose: &str,
     ) -> Result<PathBuf> {
@@ -109,7 +109,7 @@ impl Inputs {
 
     pub(super) fn stage_floats(
         &mut self,
-        plan: &Plan<'_>,
+        plan: &GraphPlan<'_>,
         values: &[f32],
         purpose: &str,
     ) -> Result<PathBuf> {
@@ -127,7 +127,7 @@ impl Inputs {
     }
 
     pub(super) fn set_file(
-        plan: &mut Plan<'_>,
+        plan: &mut GraphPlan<'_>,
         tensor: u32,
         path: &Path,
         offset: u64,
@@ -140,7 +140,7 @@ impl Inputs {
 
     pub(super) fn set(
         &mut self,
-        plan: &mut Plan<'_>,
+        plan: &mut GraphPlan<'_>,
         tensor: u32,
         bytes: &[u8],
         offset: u64,
@@ -150,7 +150,7 @@ impl Inputs {
         Self::set_file(plan, tensor, &path, offset, bytes.len() as u64)
     }
 
-    fn info(plan: &mut Plan<'_>, kind: i32) -> Result<Json> {
+    fn info(plan: &mut GraphPlan<'_>, kind: i32) -> Result<Json> {
         plan.push(json!({"Op":"type-info","Type":kind}));
         plan.flush()?
             .into_iter()
@@ -160,7 +160,7 @@ impl Inputs {
 
     pub(super) fn quantize(
         &mut self,
-        plan: &mut Plan<'_>,
+        plan: &mut GraphPlan<'_>,
         tensor: &Tensor,
         values: &[f32],
         importance: Option<&[f32]>,
@@ -225,7 +225,7 @@ impl Inputs {
     )]
     pub(super) fn uniform(
         &mut self,
-        plan: &mut Plan<'_>,
+        plan: &mut GraphPlan<'_>,
         program: &Program,
         id: u32,
         minimum: f32,
@@ -293,7 +293,7 @@ impl Inputs {
 
     pub(super) fn mask(
         &mut self,
-        plan: &mut Plan<'_>,
+        plan: &mut GraphPlan<'_>,
         program: &Program,
         id: u32,
         minimum: f32,
@@ -340,7 +340,7 @@ impl Inputs {
 
     pub(super) fn triangular(
         &mut self,
-        plan: &mut Plan<'_>,
+        plan: &mut GraphPlan<'_>,
         program: &Program,
         id: u32,
         minimum: f32,

@@ -330,7 +330,7 @@ impl Harness {
             })
         }
     }
-    fn successful(&mut self, value: &Forward) -> Result<()> {
+    fn check_forward_succeeded(&mut self, value: &Forward) -> Result<()> {
         self.check(
             value.exception.is_null(),
             "forward threw an unexpected production exception",
@@ -611,7 +611,7 @@ fn tier1(
         width,
     };
     let actual = h.forward(context, &input, depth, false)?;
-    h.successful(&actual)?;
+    h.check_forward_succeeded(&actual)?;
     let traces = trace
         .map(|id| h.traces(id))
         .transpose()?
@@ -909,7 +909,7 @@ fn runtime_ab(h: &mut Harness, path: &Path, options: &ForwardOptions) -> Result<
                         (Vec::new(), ids)
                     } else {
                         let value = h.forward(context, &input, depth, ids_only)?;
-                        h.successful(&value)?;
+                        h.check_forward_succeeded(&value)?;
                         let ids = if ids_only {
                             value.ids
                         } else {
@@ -1052,7 +1052,7 @@ fn prefix_ab(h: &mut Harness, path: &Path, options: &ForwardOptions) -> Result<V
         for rep in 0..3 {
             clear(&h.client, baseline)?;
             let value = h.forward(baseline, &input, block, false)?;
-            h.successful(&value)?;
+            h.check_forward_succeeded(&value)?;
             if rep == 0 {
                 reference = value.logits;
             } else {
@@ -1088,7 +1088,7 @@ fn prefix_ab(h: &mut Harness, path: &Path, options: &ForwardOptions) -> Result<V
                         draft(h, spec, &input, i32::try_from(keep)?)?
                     } else {
                         let value = h.forward(context, &input, keep, variant == 1)?;
-                        h.successful(&value)?;
+                        h.check_forward_succeeded(&value)?;
                         if variant == 0 {
                             h.exact(expected, &value.logits, "prefix changed retained logits")?;
                         }
@@ -1312,7 +1312,7 @@ fn tier2(
         options.no_flash_attention,
     )?;
     let actual = h.forward(context, &data.input, data.input.tokens.len(), false)?;
-    h.successful(&actual)?;
+    h.check_forward_succeeded(&actual)?;
     release(&h.client, "context", context)?;
     release(&h.client, "model", model)?;
     if actual.logits.len() != data.reference.len() {

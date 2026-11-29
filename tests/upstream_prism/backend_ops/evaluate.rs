@@ -3,7 +3,7 @@
 //! Source allocation, initialization and optimized/reference comparison contracts.
 
 use super::super::{Result, invalid};
-use super::host::Production;
+use super::host::BackendHost;
 use super::inputs::Inputs;
 use super::interpreter::Host;
 use super::metrics;
@@ -45,7 +45,7 @@ fn truth(fields: &Scope, name: &str) -> Result<bool> {
 }
 
 pub(super) fn allocate(
-    host: &mut Production<'_, '_>,
+    host: &mut BackendHost<'_, '_>,
     prepared: &mut Prepared,
     geometry: &Geometry,
     mode: Mode,
@@ -112,12 +112,16 @@ pub(super) fn allocate(
     Ok(())
 }
 
-pub(super) fn compute(host: &mut Production<'_, '_>, backend: u32, graph: u32) -> Result<()> {
+pub(super) fn compute(host: &mut BackendHost<'_, '_>, backend: u32, graph: u32) -> Result<()> {
     let status = host.graph.call(
         "ggml_backend_graph_compute",
         &[backend_value(backend), graph_value(graph)],
     )?;
-    let status = host.force(status)?.number().map_err(invalid)?.as_i64();
+    let status = host
+        .resolve_native_value(status)?
+        .number()
+        .map_err(invalid)?
+        .as_i64();
     let success = host.program.constants["GGML_STATUS_SUCCESS"]
         .as_i64()
         .ok_or_else(|| invalid("source compute-success constant missing"))?;
@@ -130,7 +134,7 @@ pub(super) fn compute(host: &mut Production<'_, '_>, backend: u32, graph: u32) -
 }
 
 pub(super) fn capture(
-    host: &mut Production<'_, '_>,
+    host: &mut BackendHost<'_, '_>,
     id: u32,
     purpose: &str,
 ) -> Result<(Tensor, PathBuf)> {
@@ -143,13 +147,13 @@ pub(super) fn capture(
     Ok((tensor, path))
 }
 
-pub(super) fn floats(host: &mut Production<'_, '_>, id: u32, purpose: &str) -> Result<Vec<f32>> {
+pub(super) fn floats(host: &mut BackendHost<'_, '_>, id: u32, purpose: &str) -> Result<Vec<f32>> {
     let (tensor, path) = capture(host, id, purpose)?;
     tensor::tensor_to_float(host.graph.session, host.program, &tensor, &path, purpose)
 }
 
 fn metric(
-    host: &mut Production<'_, '_>,
+    host: &mut BackendHost<'_, '_>,
     prepared: &Prepared,
     geometry: &Geometry,
     a: &[f32],
@@ -202,7 +206,7 @@ fn metric(
     }
 }
 
-fn raw_equal(host: &Production<'_, '_>, a: &Path, b: &Path, bytes: u64) -> Result<bool> {
+fn raw_equal(host: &BackendHost<'_, '_>, a: &Path, b: &Path, bytes: u64) -> Result<bool> {
     let a = host.graph.session.checked_file(a)?;
     let b = host.graph.session.checked_file(b)?;
     if fs::metadata(&a)?.len() != bytes || fs::metadata(&b)?.len() != bytes {
@@ -230,7 +234,7 @@ fn raw_equal(host: &Production<'_, '_>, a: &Path, b: &Path, bytes: u64) -> Resul
     reason = "Every original callback branch and early-return condition is kept in source order in one comparison loop."
 )]
 pub(super) fn evaluate(
-    host: &mut Production<'_, '_>,
+    host: &mut BackendHost<'_, '_>,
     prepared: &mut Prepared,
     geometry: &Geometry,
 ) -> Result<Json> {
@@ -371,7 +375,7 @@ pub(super) fn evaluate(
 }
 
 pub(super) fn restore(
-    host: &mut Production<'_, '_>,
+    host: &mut BackendHost<'_, '_>,
     tensor: u32,
     path: &Path,
     bytes: u64,

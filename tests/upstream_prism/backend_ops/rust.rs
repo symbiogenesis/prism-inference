@@ -358,8 +358,8 @@ mod tests {
     fn rust_backend_first_original_geometry_preserves_source_controller() -> Result<()> {
         use super::super::{
             evaluate,
-            graph::Plan,
-            host::Production,
+            graph::GraphPlan,
+            host::BackendHost,
             prepare::{self, Mode},
             program,
         };
@@ -373,7 +373,8 @@ mod tests {
         let (program, geometries) = program::load().map_err(invalid)?;
         let geometry = &geometries.eval[0];
         let outcome = transport::with_session(&engine, &directory, |session| {
-            let mut host = Production::new(Plan::new(session), program, 0, 1, Mode::Eval.code());
+            let mut host =
+                BackendHost::new(GraphPlan::new(session), program, 0, 1, Mode::Eval.code());
             let mut prepared = prepare::prepare(&mut host, geometry, Mode::Eval, None)?;
             assert!(prepared.supported);
             assert!(prepared.initialize);
@@ -394,8 +395,8 @@ mod tests {
     fn rust_backend_original_quantized_cpy_has_zero_crt_draws() -> Result<()> {
         use super::super::{
             evaluate,
-            graph::Plan,
-            host::Production,
+            graph::GraphPlan,
+            host::BackendHost,
             prepare::{self, Mode},
             program,
         };
@@ -415,8 +416,8 @@ mod tests {
         assert_eq!(geometry.arguments[0], 2);
         assert_eq!(geometry.arguments[1], 2);
         let outcome = transport::with_session(&engine, &directory, |session| {
-            let mut host = Production::new(
-                Plan::new(session),
+            let mut host = BackendHost::new(
+                GraphPlan::new(session),
                 program,
                 INDEX as u64,
                 1,
@@ -443,8 +444,8 @@ mod tests {
     fn rust_backend_hosted_argsort_geometry_preserves_original_crt_stream() -> Result<()> {
         use super::super::{
             evaluate,
-            graph::Plan,
-            host::Production,
+            graph::GraphPlan,
+            host::BackendHost,
             prepare::{self, Mode},
             program,
         };
@@ -465,8 +466,8 @@ mod tests {
         let geometry = &geometries.eval[INDEX];
         assert_eq!(geometry.class, "test_argsort");
         let outcome = transport::with_session(&engine, &directory, |session| {
-            let mut host = Production::new(
-                Plan::new(session),
+            let mut host = BackendHost::new(
+                GraphPlan::new(session),
                 program,
                 INDEX as u64,
                 1,

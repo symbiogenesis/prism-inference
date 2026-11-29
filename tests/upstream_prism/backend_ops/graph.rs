@@ -240,7 +240,7 @@ fn argument(value: &Value, kind: &str) -> Result<Json> {
         .wire())
 }
 
-pub(super) struct Plan<'a> {
+pub(super) struct GraphPlan<'a> {
     pub(super) session: &'a mut Session,
     pending: Vec<Json>,
     pub(super) tensors: BTreeMap<u32, Tensor>,
@@ -257,7 +257,7 @@ pub(super) struct Plan<'a> {
     next_scalar: u32,
 }
 
-impl<'a> Plan<'a> {
+impl<'a> GraphPlan<'a> {
     pub(super) const fn new(session: &'a mut Session) -> Self {
         Self {
             session,

@@ -41,11 +41,11 @@ try {
         [IO.File]::Copy($checker, (Join-Path $policy 'Check-SourceSnapshot.ps1'))
         Write-ControlSource -Directory $candidate -Path '.github/ci/Test-Workflow.ps1' -Text "throw 'Candidate checking policy must never execute.'`n"
         Write-ControlSource -Directory $policy -Path 'Test-Workflow.ps1' -Text 'param([string]$Root); [IO.File]::WriteAllText((Join-Path $PSScriptRoot "observed-root.txt"), $Root); $global:LASTEXITCODE = 0'
-        [IO.File]::WriteAllText($paths, '[".github/workflows/deleted.yml"]')
+        [IO.File]::WriteAllText($paths, '[]')
         $previousLinter = $env:PRISM_ACTIONLINT_PATH
         try {
             [Environment]::SetEnvironmentVariable('PRISM_ACTIONLINT_PATH', [NullString]::Value)
-            & (Join-Path $policy 'Check-SourceSnapshot.ps1') -Root $candidate -PathsFile $paths
+            & (Join-Path $policy 'Check-SourceSnapshot.ps1') -Root $candidate -PathsFile $paths -CheckWorkflows
         } finally {
             if ($null -eq $previousLinter) { [Environment]::SetEnvironmentVariable('PRISM_ACTIONLINT_PATH', [NullString]::Value) }
             else { $env:PRISM_ACTIONLINT_PATH = $previousLinter }

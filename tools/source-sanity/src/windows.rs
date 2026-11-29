@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bonsai_windows_process::{OwnedProcess, ToolProcessSpec};
@@ -289,6 +289,7 @@ impl Work {
     }
 
     fn checks(&mut self, source: &Path, policy: &Path, paths: &[String]) -> Result<()> {
+        let shell = ShellChecks::select(paths)?;
         // Check formatting before calling any interpreter. The candidate contributes
         // source and configuration, while checking scripts come from trusted HEAD.
         if super::rust_selected(paths) {
@@ -337,32 +338,81 @@ impl Work {
             )?
             .success("cargo fmt --all --check")?;
         }
-        let paths_file = self.directory.join("changed-paths.json");
+        if shell.scripts.is_empty() && !shell.workflows {
+            return Ok(());
+        }
+        let paths_file = self.directory.join("script-paths.json");
         fs::write(
             &paths_file,
-            serde_json::to_vec(paths).map_err(|error| error.to_string())?,
+            serde_json::to_vec(&shell.scripts).map_err(|error| error.to_string())?,
         )
         .map_err(|error| error.to_string())?;
-        self.command(
-            source,
-            "pwsh.exe",
-            &[
-                "-NoLogo".into(),
-                "-NoProfile".into(),
-                "-NonInteractive".into(),
-                "-File".into(),
-                policy
-                    .join(".github/ci/Check-SourceSnapshot.ps1")
-                    .into_os_string(),
-                "-Root".into(),
-                source.as_os_str().into(),
-                "-PathsFile".into(),
-                paths_file.into_os_string(),
-            ],
-            BTreeMap::new(),
-        )?
-        .success("trusted Check-SourceSnapshot.ps1")?;
+        let mut arguments = vec![
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-File".into(),
+            policy
+                .join(".github/ci/Check-SourceSnapshot.ps1")
+                .into_os_string(),
+            "-Root".into(),
+            source.as_os_str().into(),
+            "-PathsFile".into(),
+            paths_file.into_os_string(),
+        ];
+        if shell.workflows {
+            arguments.push("-CheckWorkflows".into());
+        }
+        self.command(source, "pwsh.exe", &arguments, BTreeMap::new())?
+            .success("trusted Check-SourceSnapshot.ps1")?;
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ShellChecks<'a> {
+    scripts: Vec<&'a str>,
+    workflows: bool,
+}
+
+impl<'a> ShellChecks<'a> {
+    fn select(paths: &'a [String]) -> Result<Self> {
+        let mut checks = Self::default();
+        for path in paths {
+            let relative = Path::new(path);
+            if path.is_empty()
+                || !relative
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+            {
+                return Err(format!("Invalid snapshot source path: {path:?}."));
+            }
+            let extension = relative
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.rsplit_once('.').map(|(_, extension)| extension));
+            // Leave Unicode and control characters to PowerShell's comparisons.
+            if path.bytes().any(|byte| !matches!(byte, b' '..=b'~'))
+                || extension.is_some_and(|extension| {
+                    ["ps1", "psm1", "psd1"]
+                        .iter()
+                        .any(|pattern| extension.eq_ignore_ascii_case(pattern))
+                })
+            {
+                checks.scripts.push(path);
+            }
+            checks.workflows |= matches!(
+                path.as_str(),
+                ".github/ci/Test-Workflow.ps1" | ".github/ci/Check-SourceSnapshot.ps1"
+            ) || path
+                .strip_suffix('\n')
+                .unwrap_or(path)
+                .rsplit_once('.')
+                .is_some_and(|(_, extension)| {
+                    extension.eq_ignore_ascii_case("yml") || extension.eq_ignore_ascii_case("yaml")
+                });
+        }
+        Ok(checks)
     }
 }
 
@@ -619,6 +669,9 @@ mod tests {
                 "function broken {"
             );
             assert!(snapshot.join(".git").is_dir());
+            let before = work.sequence;
+            work.checks(&snapshot, &root, &["untouched.md".into()])?;
+            assert_eq!(work.sequence, before);
             assert_eq!(
                 fs::read_to_string(root.join("file with spaces.ps1"))
                     .map_err(|error| error.to_string())?,
@@ -632,5 +685,42 @@ mod tests {
     #[test]
     fn rejects_non_utf8_git_paths() {
         assert!(paths(&[b'a', 0, 0xff]).is_err());
+    }
+
+    #[test]
+    fn selects_only_the_required_shell_checks() -> Result<()> {
+        let paths = ["README.md".into(), "src/lib.rs".into()];
+        let checks = ShellChecks::select(&paths)?;
+        assert!(checks.scripts.is_empty());
+        assert!(!checks.workflows);
+
+        let paths = [
+            "scripts/file with spaces.PS1".into(),
+            "scripts/.psm1".into(),
+            "scripts/check.p\u{ad}s1".into(),
+            "docs/caf\u{e9}.md".into(),
+        ];
+        let checks = ShellChecks::select(&paths)?;
+        assert_eq!(
+            checks.scripts,
+            [
+                "scripts/file with spaces.PS1",
+                "scripts/.psm1",
+                "scripts/check.p\u{ad}s1",
+                "docs/caf\u{e9}.md",
+            ]
+        );
+        assert!(!checks.workflows);
+
+        for path in [
+            ".github/workflows/deleted.YAML",
+            ".github/workflows/deleted.yml\n",
+            ".github/ci/Test-Workflow.ps1",
+            ".github/ci/Check-SourceSnapshot.ps1",
+        ] {
+            assert!(ShellChecks::select(&[path.into()])?.workflows);
+        }
+        assert!(ShellChecks::select(&["../escaped.md".into()]).is_err());
+        Ok(())
     }
 }

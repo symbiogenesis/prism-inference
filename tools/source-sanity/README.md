@@ -54,8 +54,10 @@ outgoing snapshot's dated compiler pin and its resolved Rustfmt executable.
 Toolchain auto-installation and Cargo network access are disabled. Formatting
 precedes the trusted PowerShell policy, which parses selected PowerShell files
 without executing candidate scripts and routes workflow changes through Prism's
-existing workflow validator. Workflow checks require its pinned actionlint;
-Python and model work are never invoked by this guard.
+existing workflow validator. The native checker skips PowerShell when ASCII paths
+select neither check. Non-ASCII paths use PowerShell's native comparisons.
+Workflow checks require its pinned actionlint; Python and model work are never
+invoked by this guard.
 
 Native child processes and descendants enter an owned Windows Job before
 execution. The original bootstrap elapsed time shares a 270-second admission

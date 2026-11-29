@@ -462,13 +462,14 @@ pub(super) fn portable_scaled_8x_tokens<const FUSED: bool>(
     if !valid_scaled_8x_tokens(rows, tokens) {
         return None;
     }
-    *out = [[0.0_f32; 8]; 8];
+    let mut staged = [[0.0_f32; 8]; 8];
     for (tok, activation) in tokens.iter().enumerate() {
         let col = portable_validated::<8, FUSED>(rows, activation)?;
         for (row, &val) in col.iter().enumerate() {
-            out[row][tok] = val;
+            staged[row][tok] = val;
         }
     }
+    *out = staged;
     Some(())
 }
 
@@ -1837,6 +1838,9 @@ mod tests {
                         &mut out,
                     )
                     .is_none()
+            );
+            assert!(
+                super::portable_scaled_8x_tokens::<true>(bad_refs, &tok_slices, &mut out).is_none()
             );
             for r in 0..8 {
                 assert_eq!(out[r].map(f32::to_bits), sentinel[r].map(f32::to_bits));

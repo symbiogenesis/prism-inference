@@ -225,7 +225,14 @@ fn changed(root: &Path, comparison: &[&str]) -> Result<BTreeSet<String>> {
         .collect())
 }
 
-fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
+struct Workspace<'a> {
+    packages: BTreeSet<&'a str>,
+    manifests: BTreeSet<String>,
+    owners: Vec<(String, &'a str)>,
+    consumers: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+fn workspace<'a>(meta: &'a Metadata, config: &Config) -> Result<Workspace<'a>> {
     let mut packages = BTreeMap::new();
     let mut directories = BTreeMap::new();
     let mut manifests = BTreeSet::new();
@@ -266,7 +273,7 @@ fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
         owners.push((relative, name));
     }
     owners.sort_by_key(|(directory, _)| std::cmp::Reverse(directory.len()));
-    let mut reverse = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut consumers = BTreeMap::<_, BTreeSet<_>>::new();
     for (&consumer, package) in &packages {
         for dependency in &package.dependencies {
             if let Some(name) = dependency
@@ -274,7 +281,7 @@ fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
                 .as_deref()
                 .and_then(|path| directories.get(path))
             {
-                reverse.entry(*name).or_default().insert(consumer);
+                consumers.entry(*name).or_default().insert(consumer);
             }
         }
     }
@@ -299,7 +306,48 @@ fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
     {
         return Err("CI input map references an unknown workspace package".into());
     }
+    Ok(Workspace {
+        packages: packages.into_keys().collect(),
+        manifests,
+        owners,
+        consumers,
+    })
+}
 
+fn owning_package<'a>(
+    path: &str,
+    owners: &[(String, &'a str)],
+    config: &Config,
+) -> Option<&'a str> {
+    owners.iter().find_map(|(directory, name)| {
+        let owns_path = if let Some(patterns) = config.package_paths.get(*name) {
+            matches(path, patterns)
+        } else if directory.is_empty() {
+            matches(
+                path,
+                &[
+                    "src/**",
+                    "tests/**/*.rs",
+                    "examples/**",
+                    "benches/**",
+                    "build.rs",
+                ],
+            )
+        } else {
+            path.strip_prefix(directory.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        owns_path.then_some(*name)
+    })
+}
+
+fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
+    let Workspace {
+        packages,
+        manifests,
+        owners,
+        consumers,
+    } = workspace(meta, config)?;
     let mut affected = BTreeSet::new();
     let mut selected: Selections = config
         .groups
@@ -315,32 +363,9 @@ fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
             plan.full = true;
             plan.reason = "added or removed workspace manifest".into();
         }
-        let owner = owners.iter().find(|(directory, name)| {
-            config.package_paths.get(*name).map_or_else(
-                || {
-                    if directory.is_empty() {
-                        matches(
-                            path,
-                            &[
-                                "src/**",
-                                "tests/**/*.rs",
-                                "examples/**",
-                                "benches/**",
-                                "build.rs",
-                            ],
-                        )
-                    } else {
-                        path.strip_prefix(directory)
-                            .is_some_and(|rest| rest.starts_with('/'))
-                    }
-                },
-                |patterns| matches(path, patterns),
-            )
-        });
+        let owner = owning_package(path, &owners, config);
         let mut known = owner.is_some();
-        if let Some((_, name)) = owner {
-            affected.insert(*name);
-        }
+        affected.extend(owner);
         for (name, patterns) in &config.package_inputs {
             if matches(path, patterns) {
                 affected.insert(name);
@@ -362,7 +387,7 @@ fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
 
     let mut pending: Vec<_> = affected.iter().copied().collect();
     while let Some(name) = pending.pop() {
-        if let Some(consumers) = reverse.get(name) {
+        if let Some(consumers) = consumers.get(name) {
             for &consumer in consumers {
                 if affected.insert(consumer) {
                     pending.push(consumer);
@@ -397,7 +422,7 @@ fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
         }
     }
     if plan.full {
-        affected = packages.keys().copied().collect();
+        affected = packages;
         selected.values_mut().for_each(|value| *value = true);
     }
     plan.packages = Some(affected.into_iter().map(ToOwned::to_owned).collect());
@@ -408,6 +433,7 @@ fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
 fn write_environment_file(variable: &str, content: &str) -> Result<()> {
     if let Some(path) = env::var_os(variable) {
         OpenOptions::new()
+            .create(true)
             .append(true)
             .open(path)
             .and_then(|mut file| file.write_all(content.as_bytes()))
@@ -594,6 +620,9 @@ fn source_plan(mut plan: Plan, event: &str, reference: &str) -> Plan {
 }
 
 fn pull_request_paths(root: &Path) -> Result<BTreeSet<String>> {
+    if !env::var("GITHUB_SHA").is_ok_and(|revision| valid_sha(&revision)) {
+        return Err("A complete checkout revision is required".into());
+    }
     let path = env::var_os("GITHUB_EVENT_PATH").ok_or("Missing pull-request event payload")?;
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
     let event: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;

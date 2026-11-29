@@ -215,6 +215,42 @@ fn dot_pair_two_rows(
 }
 
 #[inline]
+fn dot_two_rows_four_tokens_half<const HALF: usize>(
+    neon: Neon,
+    st0_chunks: &[[f32; 16]],
+    st1_chunks: &[[f32; 16]],
+    vec_chunks: [&[[f32; 16]]; 4],
+) -> [[[f32x4<Neon>; 2]; 4]; 2] {
+    let zero = f32x4::splat(neon, 0.0);
+    let mut acc = [[[zero; 2]; 4]; 2];
+    let off0 = HALF * 8;
+    let off1 = off0 + 4;
+    let [vc0, vc1, vc2, vc3] = vec_chunks;
+    for (((((st0_block, st1_block), b0), b1), b2), b3) in st0_chunks
+        .iter()
+        .zip(st1_chunks)
+        .zip(vc0)
+        .zip(vc1)
+        .zip(vc2)
+        .zip(vc3)
+    {
+        let v0_0 = f32x4::from_slice(neon, &st0_block[off0..off1]);
+        let v0_1 = f32x4::from_slice(neon, &st0_block[off1..off1 + 4]);
+        let v1_0 = f32x4::from_slice(neon, &st1_block[off0..off1]);
+        let v1_1 = f32x4::from_slice(neon, &st1_block[off1..off1 + 4]);
+        for (t, vb) in [b0, b1, b2, b3].into_iter().enumerate() {
+            let x0 = f32x4::from_slice(neon, &vb[off0..off1]);
+            let x1 = f32x4::from_slice(neon, &vb[off1..off1 + 4]);
+            acc[0][t][0] = v0_0.mul_add_precise(x0, acc[0][t][0]);
+            acc[0][t][1] = v0_1.mul_add_precise(x1, acc[0][t][1]);
+            acc[1][t][0] = v1_0.mul_add_precise(x0, acc[1][t][0]);
+            acc[1][t][1] = v1_1.mul_add_precise(x1, acc[1][t][1]);
+        }
+    }
+    acc
+}
+
+#[inline]
 #[expect(
     clippy::suboptimal_flops,
     reason = "Pinned scalar remainder retains separate multiply/add rounding."
@@ -228,53 +264,27 @@ fn dot_pair_two_rows_four_tokens(
 ) -> ([[f32; 4]; 2], [[f32; 4]; 2]) {
     let len = keys[0].len();
     let vectorized = len / 16 * 16;
-    let zero = f32x4::splat(neon, 0.0);
-    let mut fk = [[[zero; 4]; 4]; 2];
-    let mut sq = [[[zero; 4]; 4]; 2];
     let st0_chunks = st0[..vectorized].as_chunks::<16>().0;
     let st1_chunks = st1[..vectorized].as_chunks::<16>().0;
     let k_chunks = keys.map(|row| row[..vectorized].as_chunks::<16>().0);
     let q_chunks = queries.map(|row| row[..vectorized].as_chunks::<16>().0);
-    for (b, (st0_block, st1_block)) in st0_chunks.iter().zip(st1_chunks).enumerate() {
-        for half in 0..2 {
-            let off0 = half * 8;
-            let off1 = off0 + 4;
-            let l0 = half * 2;
-            let l1 = l0 + 1;
-            let v0_0 = f32x4::from_slice(neon, &st0_block[off0..off1]);
-            let v0_1 = f32x4::from_slice(neon, &st0_block[off1..off1 + 4]);
-            let v1_0 = f32x4::from_slice(neon, &st1_block[off0..off1]);
-            let v1_1 = f32x4::from_slice(neon, &st1_block[off1..off1 + 4]);
-            for t in 0..4 {
-                let kb = &k_chunks[t][b];
-                let k0 = f32x4::from_slice(neon, &kb[off0..off1]);
-                let k1 = f32x4::from_slice(neon, &kb[off1..off1 + 4]);
-                fk[0][t][l0] = v0_0.mul_add_precise(k0, fk[0][t][l0]);
-                fk[0][t][l1] = v0_1.mul_add_precise(k1, fk[0][t][l1]);
-                fk[1][t][l0] = v1_0.mul_add_precise(k0, fk[1][t][l0]);
-                fk[1][t][l1] = v1_1.mul_add_precise(k1, fk[1][t][l1]);
-            }
-            for t in 0..4 {
-                let qb = &q_chunks[t][b];
-                let q0 = f32x4::from_slice(neon, &qb[off0..off1]);
-                let q1 = f32x4::from_slice(neon, &qb[off1..off1 + 4]);
-                sq[0][t][l0] = v0_0.mul_add_precise(q0, sq[0][t][l0]);
-                sq[0][t][l1] = v0_1.mul_add_precise(q1, sq[0][t][l1]);
-                sq[1][t][l0] = v1_0.mul_add_precise(q0, sq[1][t][l0]);
-                sq[1][t][l1] = v1_1.mul_add_precise(q1, sq[1][t][l1]);
-            }
-        }
-    }
+
+    let fk01 = dot_two_rows_four_tokens_half::<0>(neon, st0_chunks, st1_chunks, k_chunks);
+    let fk23 = dot_two_rows_four_tokens_half::<1>(neon, st0_chunks, st1_chunks, k_chunks);
     let mut out_k: [[f32; 4]; 2] = std::array::from_fn(|r| {
         std::array::from_fn(|t| {
-            ((fk[r][t][0] + fk[r][t][2]) + (fk[r][t][1] + fk[r][t][3])).reduce_sum()
+            ((fk01[r][t][0] + fk23[r][t][0]) + (fk01[r][t][1] + fk23[r][t][1])).reduce_sum()
         })
     });
+
+    let sq01 = dot_two_rows_four_tokens_half::<0>(neon, st0_chunks, st1_chunks, q_chunks);
+    let sq23 = dot_two_rows_four_tokens_half::<1>(neon, st0_chunks, st1_chunks, q_chunks);
     let mut out_q: [[f32; 4]; 2] = std::array::from_fn(|r| {
         std::array::from_fn(|t| {
-            ((sq[r][t][0] + sq[r][t][2]) + (sq[r][t][1] + sq[r][t][3])).reduce_sum()
+            ((sq01[r][t][0] + sq23[r][t][0]) + (sq01[r][t][1] + sq23[r][t][1])).reduce_sum()
         })
     });
+
     for idx in vectorized..len {
         let a = st0[idx];
         let b = st1[idx];
@@ -2462,6 +2472,111 @@ mod two_row_provisional_tests {
             )
             .ok_or_else(|| crate::invalid("expected provisional path"))?;
             assert!(res.is_err());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pinned_gdn_neon_tokens_zero_ulp_tests {
+    use super::super::dot_scalar;
+    use super::{
+        dot_pair_eight_rows, dot_pair_eight_rows_tokens, dot_pair_eight_rows_tokens_major,
+    };
+    use crate::{Result, invalid};
+
+    fn pattern_values(count: usize, seed_init: u32) -> Vec<f32> {
+        let mut seed = seed_init;
+        (0..count)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let val = f32::from_bits((seed & 0x807f_ffff) | 0x3d00_0000);
+                if i % 3 == 0 { -val } else { val }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pinned_gdn_dot_pair_tokens_and_major_preserve_zero_ulp_with_tails() -> Result<()> {
+        for width in [1_usize, 7, 15, 16, 17, 31, 32, 63, 128, 131, 255] {
+            let mut state_buf = pattern_values(8 * width, 0x9e37_79b9);
+            state_buf[0] = -0.0;
+            state_buf[8 * width - 1] = f32::from_bits(1);
+            if width > 1 {
+                state_buf[4 * width] = -f32::MIN_POSITIVE;
+            }
+            let states: [&[f32]; 8] =
+                std::array::from_fn(|r| &state_buf[r * width..(r + 1) * width]);
+            let keys: Vec<Vec<f32>> = (0..32_u32)
+                .map(|t| {
+                    let mut v = pattern_values(width, 0x1234_5678 ^ t.wrapping_mul(0x27d4_eb2d));
+                    v[0] = if t.is_multiple_of(2) { -0.0 } else { 0.0 };
+                    v
+                })
+                .collect();
+            let queries: Vec<Vec<f32>> = (0..32_u32)
+                .map(|t| {
+                    let mut v = pattern_values(width, 0x8765_4321 ^ t.wrapping_mul(0x1656_67b1));
+                    v[width - 1] = -f32::from_bits(1);
+                    v
+                })
+                .collect();
+            let pairs: Vec<(&[f32], &[f32])> = keys
+                .iter()
+                .zip(&queries)
+                .map(|(k, q)| (k.as_slice(), q.as_slice()))
+                .collect();
+
+            for count in [1_usize, 2, 3, 4, 5, 7, 13, 16, 29, 32] {
+                let mut row_major_k = [[f32::NAN; 32]; 8];
+                let mut row_major_q = [[f32::NAN; 32]; 8];
+                assert!(dot_pair_eight_rows_tokens(
+                    states,
+                    &pairs[..count],
+                    &mut row_major_k,
+                    &mut row_major_q,
+                ));
+
+                let mut tok_major_k = [[f32::NAN; 8]; 32];
+                let mut tok_major_q = [[f32::NAN; 8]; 32];
+                assert!(dot_pair_eight_rows_tokens_major(
+                    states,
+                    &pairs[..count],
+                    &mut tok_major_k,
+                    &mut tok_major_q,
+                ));
+
+                for token in 0..count {
+                    let single = dot_pair_eight_rows(states, &keys[token], &queries[token])
+                        .ok_or_else(|| invalid("baseline NEON was unavailable"))?;
+                    for row in 0..8 {
+                        let scalar_k = dot_scalar(states[row], &keys[token])?;
+                        let scalar_q = dot_scalar(states[row], &queries[token])?;
+                        assert_eq!(
+                            row_major_k[row][token].to_bits(),
+                            single[row].0.to_bits(),
+                            "row_major k vs single width={width} count={count} tok={token} row={row}"
+                        );
+                        assert_eq!(
+                            row_major_q[row][token].to_bits(),
+                            single[row].1.to_bits(),
+                            "row_major q vs single width={width} count={count} tok={token} row={row}"
+                        );
+                        assert_eq!(
+                            tok_major_k[token][row].to_bits(),
+                            single[row].0.to_bits(),
+                            "tok_major k vs single width={width} count={count} tok={token} row={row}"
+                        );
+                        assert_eq!(
+                            tok_major_q[token][row].to_bits(),
+                            single[row].1.to_bits(),
+                            "tok_major q vs single width={width} count={count} tok={token} row={row}"
+                        );
+                        assert_eq!(row_major_k[row][token].to_bits(), scalar_k.to_bits());
+                        assert_eq!(row_major_q[row][token].to_bits(), scalar_q.to_bits());
+                    }
+                }
+            }
         }
         Ok(())
     }

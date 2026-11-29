@@ -16644,6 +16644,106 @@ pub fn lora_b_accum_batched_f32() -> Vec<u32> {
     b.finish()
 }
 
+/// Emits GPU in-place unit-direction residual output projection SPIR-V 1.6 words.
+///
+/// Computes `y[row, :] -= alpha * dot(y[row, :], d) * d`, with optional exact L2 norm preservation.
+/// Bindings: `0` read-write `y` (`f32`, `[rows, dim]`), `1` read-only `d` (`f32`, `[dim]`).
+/// Push constants (`4 × u32`): `[dim, alpha_bits, norm_preserving_flag, d_norm_sq_bits]`.
+/// Dispatch: `(1, rows, 1)`.
+#[must_use]
+pub fn residual_project_f32_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 4);
+    let push_var = push_var.unwrap_or(0);
+    let y_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadWrite);
+    let d_buf = b.storage_buffer(1, ElemType::F32, AccessMode::ReadOnly);
+    let wg_dot = (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(WORKGROUP_X));
+    let wg_nsq = (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(WORKGROUP_X));
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lid = b.load_input_component(lid_vec, 0);
+    let row = b.load_input_component(wid_vec, 1);
+
+    let dim = b.load_push(push_var, 0);
+    let alpha_bits = b.load_push(push_var, 1);
+    let np_flag = b.load_push(push_var, 2);
+    let d_norm_sq_bits = b.load_push(push_var, 3);
+    let alpha = b.bitcast(b.f32_t, alpha_bits);
+    let d_norm_sq = b.bitcast(b.f32_t, d_norm_sq_bits);
+
+    let c0 = b.const_u32(0);
+    let c64 = b.const_u32(WORKGROUP_X);
+    let f_zero = b.const_f32(0.0);
+    let f_one = b.const_f32(1.0);
+    let f_two = b.const_f32(2.0);
+    let f_floor = b.const_f32(1e-24);
+
+    let dim_ok = b.u_ne(dim, c0);
+    b.emit_if(dim_ok, |b| {
+        let base = b.umul(row, dim);
+        let dot_var = b.local_f32_var();
+        let nsq_var = b.local_f32_var();
+        b.store_var(dot_var, f_zero);
+        b.store_var(nsq_var, f_zero);
+
+        b.emit_for_range(lid, dim, c64, |b, i| {
+            let idx = b.uadd(base, i);
+            let yv = b.load_sb_f32(y_buf, idx);
+            let dv = b.load_sb_f32(d_buf, i);
+            let yd = b.fmul_nc(yv, dv);
+            let yy = b.fmul_nc(yv, yv);
+            let prev_d = b.load_var_f32(dot_var);
+            let next_d = b.fadd_nc(prev_d, yd);
+            b.store_var(dot_var, next_d);
+            let prev_n = b.load_var_f32(nsq_var);
+            let next_n = b.fadd_nc(prev_n, yy);
+            b.store_var(nsq_var, next_n);
+        });
+
+        let dot_partial = b.load_var_f32(dot_var);
+        let nsq_partial = b.load_var_f32(nsq_var);
+        let dot_yd = emit_wg_reduce_64_val(b, wg_dot, lid, dot_partial, false);
+        let norm_sq_before = emit_wg_reduce_64_val(b, wg_nsq, lid, nsq_partial, false);
+
+        let coeff = b.fmul_nc(alpha, dot_yd);
+        let rescale_var = b.local_f32_var();
+        b.store_var(rescale_var, f_one);
+
+        let want_np = b.u_ne(np_flag, c0);
+        b.emit_if(want_np, |b| {
+            let dot_sq = b.fmul_nc(dot_yd, dot_yd);
+            let two_a = b.fmul_nc(f_two, alpha);
+            let sub_term = b.fmul_nc(two_a, dot_sq);
+            let aa = b.fmul_nc(alpha, alpha);
+            let aa_dot_sq = b.fmul_nc(aa, dot_sq);
+            let add_term = b.fmul_nc(aa_dot_sq, d_norm_sq);
+            let rem = b.fsub_nc(norm_sq_before, sub_term);
+            let norm_sq_after = b.fadd_nc(rem, add_term);
+            let after_ok = b.f_gt(norm_sq_after, f_floor);
+            let before_ok = b.f_gt(norm_sq_before, f_zero);
+            let both_ok = b.logical_and(after_ok, before_ok);
+            b.emit_if(both_ok, |b| {
+                let ratio = b.fdiv(norm_sq_before, norm_sq_after);
+                let rs = b.f_sqrt(ratio);
+                b.store_var(rescale_var, rs);
+            });
+        });
+
+        let rescale = b.load_var_f32(rescale_var);
+        b.emit_for_range(lid, dim, c64, |b, i| {
+            let idx = b.uadd(base, i);
+            let yv = b.load_sb_f32(y_buf, idx);
+            let dv = b.load_sb_f32(d_buf, i);
+            let sub = b.fmul_nc(coeff, dv);
+            let diff = b.fsub_nc(yv, sub);
+            let updated = b.fmul_nc(diff, rescale);
+            b.store_sb_f32(y_buf, idx, updated);
+        });
+    });
+
+    b.finish()
+}
+
 /// Emits packed `F16` matrix-vector multiplication (`UnpackHalf2x16`) with optional wave64 subgroup shuffle reduction.
 ///
 /// Bindings: `0` read-only packed `f16x2` weights (`u32`, `[rows, cols.div_ceil(2)]`),
@@ -19052,6 +19152,20 @@ mod tests {
             shader_digest(&pq2_q8_0_gemm_16tok_coalesced_with_acc_sat(true, false))?,
             shader_digest(&pq2_q8_0_gemm_16tok_coalesced_with_acc_sat(true, true))?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn residual_project_f32_emits_valid_spirv_variants() -> Result<(), Error> {
+        let no_sub = residual_project_f32_with_subgroup(false);
+        let with_sub = residual_project_f32_with_subgroup(true);
+        assert_valid_spirv_structure(&no_sub, Some(false));
+        assert_valid_spirv_structure(&with_sub, Some(false));
+        assert_eq!(extract_local_size(&no_sub)?, [WORKGROUP_X, 1, 1]);
+        assert_eq!(extract_local_size(&with_sub)?, [WORKGROUP_X, 1, 1]);
+        assert_ne!(shader_digest(&no_sub)?, shader_digest(&with_sub)?);
+        assert_eq!(count_opcode(&no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR), 0);
+        assert!(count_opcode(&with_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
         Ok(())
     }
 }

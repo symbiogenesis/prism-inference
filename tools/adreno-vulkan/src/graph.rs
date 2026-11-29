@@ -18,7 +18,10 @@ use bonsai_prism_runtime::{
     kernels::{row_into, validate_tensor},
     model::{
         Model, Tensor,
-        lora::{MultiRankAdapter, MultiRankPolicy},
+        lora::{
+            MultiRankAdapter, MultiRankPolicy, ResidualProjection, ResidualProjectionConfig,
+            ResidualProjectionSite,
+        },
         swift::{BONSAI_2_5_PQ2_SHA256, BONSAI_2_5_PTQ1_SHA256},
     },
     sampling::FiniteLogits,
@@ -208,11 +211,32 @@ pub struct VulkanMultiRankAdapterSpec<'a> {
     pub scale: f32,
 }
 
-/// Optional GPU-resident multi-rank `LoRA` adapters attached at executor construction.
+/// Runtime residual-stream direction projection input for [`VulkanBatchedGraphExecutor`].
+#[derive(Clone, Copy)]
+pub struct VulkanResidualProjectionSpec<'a> {
+    /// Loaded and verified unit-norm direction vector matching model hidden dimension.
+    pub projection: &'a ResidualProjection,
+    /// Projection scale, norm-preservation, and optional layer/site gating configuration.
+    pub config: ResidualProjectionConfig,
+}
+
+impl std::fmt::Debug for VulkanResidualProjectionSpec<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VulkanResidualProjectionSpec")
+            .field("dim", &self.projection.dim())
+            .field("raw_sha256", &self.projection.raw_sha256())
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+/// Optional GPU-resident adapters attached at executor construction.
 #[derive(Debug, Default)]
 pub struct VulkanBatchedAdapters<'a> {
     /// Optional stackable multi-rank `LoRA` adapter (`F16`/`F32`).
     pub multi_rank: Option<VulkanMultiRankAdapterSpec<'a>>,
+    /// Optional runtime residual-stream orthogonal projection (`y' = y - alpha * (y . d) * d`).
+    pub residual_projection: Option<VulkanResidualProjectionSpec<'a>>,
 }
 
 /// Configuration for constructing [`VulkanBatchedGraphExecutor`].
@@ -389,6 +413,7 @@ pub struct VulkanLayerPipelines {
     copy_slice_offset: PipelineId,
     vocab_argmax_stage1: PipelineId,
     vocab_argmax_stage2: PipelineId,
+    residual_project: PipelineId,
     use_sdot: bool,
     use_sdot_acc_sat: bool,
     attn_qk_digest: String,
@@ -407,7 +432,7 @@ struct PreparedLayerShaders {
     use_sdot_acc_sat: bool,
     use_wave64: bool,
     proj: PreparedProjectionShaders,
-    modules: [PreparedShaderSpec; 116],
+    modules: [PreparedShaderSpec; 117],
     shader_digests_sha256: String,
 }
 
@@ -1196,6 +1221,12 @@ impl VulkanLayerPipelines {
                 2,
                 1,
             )?,
+            make_spec(
+                b"residual_project_f32",
+                spirv::residual_project_f32_with_subgroup(use_wave64_shuffle),
+                2,
+                4,
+            )?,
         ];
 
         let digest_bytes = hasher
@@ -1364,7 +1395,8 @@ impl VulkanLayerPipelines {
             copy_slice_offset,
             vocab_argmax_stage1,
             vocab_argmax_stage2,
-        ]: [PipelineId; 116] = ids
+            residual_project,
+        ]: [PipelineId; 117] = ids
             .try_into()
             .map_err(|_| Error::InvalidInput("layer pipeline count mismatch".to_owned()))?;
 
@@ -1486,6 +1518,7 @@ impl VulkanLayerPipelines {
             copy_slice_offset,
             vocab_argmax_stage1,
             vocab_argmax_stage2,
+            residual_project,
             use_sdot: prepared.use_sdot,
             use_sdot_acc_sat: prepared.use_sdot_acc_sat,
             attn_qk_digest,
@@ -1875,6 +1908,10 @@ struct UploadedAdapters {
     max_rank: usize,
     content_sha256: String,
     multi_rank_scale: Option<f32>,
+    residual_direction_span: Option<BufferSpan>,
+    residual_direction_sha256: Option<String>,
+    residual_d_norm_sq_bits: Option<u32>,
+    residual_config: Option<ResidualProjectionConfig>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2095,6 +2132,7 @@ impl TileOutputTarget<'_> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 struct DecodeCbCacheKey {
     has_active_lora: bool,
+    has_active_residual: bool,
     splitk_bucket: u32,
     output_mode: LogitOutputMode,
 }
@@ -2190,6 +2228,10 @@ pub struct VulkanBatchedGraphExecutor {
     staging_bank_in_flight: [bool; 2],
     next_staging_bank: usize,
     multi_rank_scale: Option<f32>,
+    residual_direction_span: Option<BufferSpan>,
+    residual_direction_sha256: Option<String>,
+    residual_d_norm_sq_bits: Option<u32>,
+    residual_config: Option<ResidualProjectionConfig>,
     base_provenance_sha256: String,
     provenance_nonce: u64,
     kv_tracker: KvPrefixTracker,
@@ -2531,8 +2573,11 @@ impl VulkanBatchedGraphExecutor {
             &pipelines,
             &uploaded_adapters.content_sha256,
         )?;
-        let identity_sha256 =
-            compute_executor_identity(&base_provenance_sha256, uploaded_adapters.multi_rank_scale)?;
+        let identity_sha256 = compute_executor_identity(
+            &base_provenance_sha256,
+            uploaded_adapters.multi_rank_scale,
+            uploaded_adapters.residual_config,
+        )?;
 
         let _ = min_align;
         validate_state_and_scratch_isolation(&layers, &scratch)?;
@@ -2564,6 +2609,10 @@ impl VulkanBatchedGraphExecutor {
             staging_bank_in_flight: [false; 2],
             next_staging_bank: 0,
             multi_rank_scale: uploaded_adapters.multi_rank_scale,
+            residual_direction_span: uploaded_adapters.residual_direction_span,
+            residual_direction_sha256: uploaded_adapters.residual_direction_sha256,
+            residual_d_norm_sq_bits: uploaded_adapters.residual_d_norm_sq_bits,
+            residual_config: uploaded_adapters.residual_config,
             base_provenance_sha256,
             provenance_nonce: 0,
             kv_tracker: KvPrefixTracker::new(),
@@ -2778,6 +2827,42 @@ impl VulkanBatchedGraphExecutor {
         self.set_adapter_scales(Some(scale))
     }
 
+    /// Returns the active residual-projection configuration when a direction vector is loaded.
+    #[must_use]
+    pub const fn residual_projection_config(&self) -> Option<ResidualProjectionConfig> {
+        self.residual_config
+    }
+
+    /// Returns the SHA-256 hex digest of the loaded residual projection vector, if any.
+    #[must_use]
+    pub fn residual_projection_sha256(&self) -> Option<&str> {
+        self.residual_direction_sha256.as_deref()
+    }
+
+    /// Updates the loaded residual-projection configuration and invalidates prior checkpoints.
+    ///
+    /// # Errors
+    /// Rejects updates when no residual direction vector is loaded, when `config` fails layer
+    /// validation, or if identity hashing fails.
+    pub fn set_residual_projection_config(
+        &mut self,
+        config: ResidualProjectionConfig,
+    ) -> Result<(), Error> {
+        let resolved_rp = self.validate_residual_config_update(Some(config))?;
+        let new_identity = compute_executor_identity(
+            &self.base_provenance_sha256,
+            self.multi_rank_scale,
+            resolved_rp,
+        )?;
+        if self.residual_config != resolved_rp {
+            self.invalidate_decode_cb_cache();
+        }
+        self.residual_config = resolved_rp;
+        self.identity_sha256 = new_identity;
+        self.provenance_nonce = self.provenance_nonce.wrapping_add(1);
+        Ok(())
+    }
+
     /// Updates the loaded multi-rank `LoRA` scale and invalidates identity and prior checkpoints.
     ///
     /// # Errors
@@ -2785,7 +2870,11 @@ impl VulkanBatchedGraphExecutor {
     /// or identity hashing failures without mutating existing scales.
     pub fn set_adapter_scales(&mut self, multi_rank_scale: Option<f32>) -> Result<(), Error> {
         let resolved_mr = self.validate_adapter_scale_update(multi_rank_scale)?;
-        let new_identity = compute_executor_identity(&self.base_provenance_sha256, resolved_mr)?;
+        let new_identity = compute_executor_identity(
+            &self.base_provenance_sha256,
+            resolved_mr,
+            self.residual_config,
+        )?;
         if self.multi_rank_scale != resolved_mr {
             self.invalidate_decode_cb_cache();
         }
@@ -2819,12 +2908,42 @@ impl VulkanBatchedGraphExecutor {
         multi_rank_scale: Option<f32>,
     ) -> Result<(), Error> {
         let resolved_mr = self.validate_adapter_scale_update(multi_rank_scale)?;
-        let new_identity = compute_executor_identity(&self.base_provenance_sha256, resolved_mr)?;
+        let new_identity = compute_executor_identity(
+            &self.base_provenance_sha256,
+            resolved_mr,
+            self.residual_config,
+        )?;
         self.reset()?;
         if self.multi_rank_scale != resolved_mr {
             self.invalidate_decode_cb_cache();
         }
         self.multi_rank_scale = resolved_mr;
+        self.identity_sha256 = new_identity;
+        self.provenance_nonce = self.provenance_nonce.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Atomically resets all GPU recurrent/KV state to position `0`, updates loaded multi-rank and
+    /// residual-projection settings, and invalidates prior checkpoints.
+    ///
+    /// # Errors
+    /// Rejects updates that do not match the loaded adapters, invalid scales/layer bounds,
+    /// identity hashing failures, or Vulkan reset errors.
+    pub fn reset_with_adapters(
+        &mut self,
+        multi_rank_scale: Option<f32>,
+        residual_config: Option<ResidualProjectionConfig>,
+    ) -> Result<(), Error> {
+        let resolved_mr = self.validate_optional_mr_scale_update(multi_rank_scale)?;
+        let resolved_rp = self.validate_residual_config_update(residual_config)?;
+        let new_identity =
+            compute_executor_identity(&self.base_provenance_sha256, resolved_mr, resolved_rp)?;
+        self.reset()?;
+        if self.multi_rank_scale != resolved_mr || self.residual_config != resolved_rp {
+            self.invalidate_decode_cb_cache();
+        }
+        self.multi_rank_scale = resolved_mr;
+        self.residual_config = resolved_rp;
         self.identity_sha256 = new_identity;
         self.provenance_nonce = self.provenance_nonce.wrapping_add(1);
         Ok(())
@@ -2839,6 +2958,13 @@ impl VulkanBatchedGraphExecutor {
                 "adapter scale update requires a loaded multi-rank LoRA adapter".to_owned(),
             ));
         }
+        self.validate_optional_mr_scale_update(multi_rank_scale)
+    }
+
+    fn validate_optional_mr_scale_update(
+        &self,
+        multi_rank_scale: Option<f32>,
+    ) -> Result<Option<f32>, Error> {
         match (self.multi_rank_scale, multi_rank_scale) {
             (Some(_), Some(scale)) => {
                 MultiRankAdapter::validate_scale(scale)
@@ -2851,6 +2977,26 @@ impl VulkanBatchedGraphExecutor {
             (None, None) => Ok(None),
             (None, Some(_)) => Err(Error::InvalidInput(
                 "multi-rank scale provided without a loaded multi-rank adapter".to_owned(),
+            )),
+        }
+    }
+
+    fn validate_residual_config_update(
+        &self,
+        residual_config: Option<ResidualProjectionConfig>,
+    ) -> Result<Option<ResidualProjectionConfig>, Error> {
+        match (self.residual_direction_span.is_some(), residual_config) {
+            (true, Some(cfg)) => cfg
+                .validate(self.layers.len())
+                .map(Some)
+                .map_err(|err| Error::InvalidInput(err.to_string())),
+            (true, None) => Err(Error::InvalidInput(
+                "residual projection config update requires an explicit configuration when loaded"
+                    .to_owned(),
+            )),
+            (false, None) => Ok(None),
+            (false, Some(_)) => Err(Error::InvalidInput(
+                "residual projection config provided without a loaded direction vector".to_owned(),
             )),
         }
     }
@@ -3622,6 +3768,9 @@ impl VulkanBatchedGraphExecutor {
         };
         Ok(Some(DecodeCbCacheKey {
             has_active_lora: self.multi_rank_scale.is_some_and(|s| s != 0.0),
+            has_active_residual: self
+                .residual_config
+                .is_some_and(ResidualProjectionConfig::is_active),
             splitk_bucket,
             output_mode,
         }))
@@ -3765,6 +3914,12 @@ impl VulkanBatchedGraphExecutor {
                 if this.transforms.inverse_embedding {
                     this.record_inverse_embedding_transform_tokens(t_len)?;
                 }
+                this.record_residual_projection_tokens(
+                    this.scratch.hidden,
+                    t_len,
+                    0,
+                    ResidualProjectionSite::TokenEmbd,
+                )?;
                 Ok(())
             };
 
@@ -3988,6 +4143,54 @@ impl VulkanBatchedGraphExecutor {
             return run_result;
         }
 
+        Ok(())
+    }
+
+    fn record_residual_projection_tokens(
+        &mut self,
+        buffer: BufferId,
+        tokens: usize,
+        layer_idx: usize,
+        site: ResidualProjectionSite,
+    ) -> Result<(), Error> {
+        if tokens == 0 {
+            return Ok(());
+        }
+        let Some(config) = self.residual_config else {
+            return Ok(());
+        };
+        let active = match site {
+            ResidualProjectionSite::TokenEmbd => config.applies_to_embedding(),
+            ResidualProjectionSite::AttnOutput
+            | ResidualProjectionSite::SsmOut
+            | ResidualProjectionSite::FfnDown => config.applies_to_layer(layer_idx, site),
+        };
+        if !active {
+            return Ok(());
+        }
+        let (Some(dir_span), Some(d_norm_sq_bits)) =
+            (self.residual_direction_span, self.residual_d_norm_sq_bits)
+        else {
+            return Err(Error::InvalidInput(
+                "residual projection configured without an uploaded direction vector".to_owned(),
+            ));
+        };
+        let dim_u32 = u32::try_from(self.geometry.embedding)
+            .map_err(|_| Error::ResourceLimit("embedding exceeds u32".to_owned()))?;
+        let tokens_u32 = u32::try_from(tokens).map_err(|_| {
+            Error::ResourceLimit("residual projection token count exceeds u32".to_owned())
+        })?;
+        self.batch_recorder.push_barrier(
+            self.pipelines.residual_project,
+            &[BufferSpan::whole(buffer), dir_span],
+            &[
+                dim_u32,
+                config.alpha.to_bits(),
+                u32::from(config.norm_preserving),
+                d_norm_sq_bits,
+            ],
+            checked_grid(&self.device, [1, tokens_u32, 1])?,
+        );
         Ok(())
     }
 
@@ -4379,6 +4582,17 @@ impl VulkanBatchedGraphExecutor {
         } else {
             tokens
         };
+        let attn_site = if is_recurrent {
+            ResidualProjectionSite::SsmOut
+        } else {
+            ResidualProjectionSite::AttnOutput
+        };
+        self.record_residual_projection_tokens(
+            self.scratch.delta,
+            post_tokens,
+            layer_idx,
+            attn_site,
+        )?;
         let post_tokens_u32 = u32::try_from(post_tokens)
             .map_err(|_| Error::ResourceLimit("post_tokens exceed u32".to_owned()))?;
         let ffn_targets = [
@@ -6159,6 +6373,21 @@ impl VulkanBatchedGraphExecutor {
     }
 
     fn record_ffn_tokens(
+        &mut self,
+        layer_idx: usize,
+        tokens: usize,
+        prequantized: Option<PreQuantizedBasis>,
+    ) -> Result<(), Error> {
+        self.record_ffn_tokens_inner(layer_idx, tokens, prequantized)?;
+        self.record_residual_projection_tokens(
+            self.scratch.delta,
+            tokens,
+            layer_idx,
+            ResidualProjectionSite::FfnDown,
+        )
+    }
+
+    fn record_ffn_tokens_inner(
         &mut self,
         layer_idx: usize,
         tokens: usize,
@@ -8309,15 +8538,19 @@ struct PreparedAdapters {
     max_rank: usize,
     content_sha256: String,
     multi_rank_scale: Option<f32>,
+    residual_direction_words: Option<Vec<u32>>,
+    residual_direction_sha256: Option<String>,
+    residual_d_norm_sq_bits: Option<u32>,
+    residual_config: Option<ResidualProjectionConfig>,
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Validates, repacks/packs F32/F16 LoRA adapters, and hashes adapter content SHA-256."
+    reason = "Validates, repacks/packs F32/F16 LoRA and residual-projection adapters, and hashes adapter content SHA-256."
 )]
 fn prepare_adapters_upload(
     base_model: &Model,
-    _geometry: &GraphGeometry,
+    geometry: &GraphGeometry,
     recurrent_flags: &[bool],
     _has_separate_output: bool,
     adapters: VulkanBatchedAdapters<'_>,
@@ -8427,6 +8660,42 @@ fn prepare_adapters_upload(
         hash_bytes(&mut hasher, b"mr-none")?;
     }
 
+    if let Some(spec) = adapters.residual_projection {
+        if spec.projection.dim() != geometry.embedding {
+            return Err(Error::InvalidInput(format!(
+                "residual projection dimension {} does not match model embedding {}",
+                spec.projection.dim(),
+                geometry.embedding,
+            )));
+        }
+        let validated_cfg = spec
+            .config
+            .validate(recurrent_flags.len())
+            .map_err(|err| Error::InvalidInput(err.to_string()))?;
+        let d_norm_sq_f32 = f64_to_f32_ieee(spec.projection.d_norm_sq());
+        if !d_norm_sq_f32.is_finite() || d_norm_sq_f32 <= 0.0 {
+            return Err(Error::InvalidInput(
+                "residual projection direction squared norm must be positive finite in f32"
+                    .to_owned(),
+            ));
+        }
+        hash_str(&mut hasher, b"rp-id:", spec.projection.execution_identity())?;
+        hash_usize(&mut hasher, spec.projection.dim())?;
+        prepared.residual_direction_words = Some(
+            spec.projection
+                .direction()
+                .iter()
+                .copied()
+                .map(f32::to_bits)
+                .collect(),
+        );
+        prepared.residual_direction_sha256 = Some(spec.projection.raw_sha256().to_owned());
+        prepared.residual_d_norm_sq_bits = Some(d_norm_sq_f32.to_bits());
+        prepared.residual_config = Some(validated_cfg);
+    } else {
+        hash_bytes(&mut hasher, b"rp-none")?;
+    }
+
     let digest = hasher
         .finish()
         .map_err(|err| Error::InvalidInput(err.to_string()))?;
@@ -8449,10 +8718,19 @@ fn parse_and_upload_adapters(
         has_separate_output,
         adapters,
     )?;
+    let residual_direction_span = prepared
+        .residual_direction_words
+        .as_deref()
+        .map(|words| upload_arena_words(words, guard))
+        .transpose()?;
     let mut uploaded = UploadedAdapters {
         max_rank: prepared.max_rank,
         content_sha256: prepared.content_sha256,
         multi_rank_scale: prepared.multi_rank_scale,
+        residual_direction_span,
+        residual_direction_sha256: prepared.residual_direction_sha256,
+        residual_d_norm_sq_bits: prepared.residual_d_norm_sq_bits,
+        residual_config: prepared.residual_config,
         ..UploadedAdapters::default()
     };
     for (target, factor) in prepared.multi_rank_linear {
@@ -9334,6 +9612,7 @@ fn transpose_f32_matrix(src: &[f32], src_rows: usize, src_cols: usize, dst: &mut
 fn compute_executor_identity(
     base_provenance_sha256: &str,
     multi_rank_scale: Option<f32>,
+    residual_config: Option<ResidualProjectionConfig>,
 ) -> Result<String, Error> {
     let mut hasher = Hasher::new().map_err(|err| Error::InvalidInput(err.to_string()))?;
     hash_str(
@@ -9345,6 +9624,26 @@ fn compute_executor_identity(
         Some(scale) => {
             hash_bytes(&mut hasher, &[1])?;
             hash_u32(&mut hasher, scale.to_bits())?;
+        }
+        None => hash_bytes(&mut hasher, &[0])?,
+    }
+    match residual_config {
+        Some(cfg) => {
+            let norm_alpha = if cfg.alpha == 0.0 { 0.0_f32 } else { cfg.alpha };
+            hash_bytes(&mut hasher, &[1, cfg.identity_flags()])?;
+            hash_u32(&mut hasher, norm_alpha.to_bits())?;
+            hash_u32(
+                &mut hasher,
+                cfg.layer_min
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(u32::MAX),
+            )?;
+            hash_u32(
+                &mut hasher,
+                cfg.layer_max
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(u32::MAX),
+            )?;
         }
         None => hash_bytes(&mut hasher, &[0])?,
     }
@@ -9771,14 +10070,28 @@ mod tests {
     #[test]
     fn executor_identity_changes_with_adapter_scales() -> Result<(), Error> {
         let base = "base-prov-123";
-        let id_none = compute_executor_identity(base, None)?;
-        let id_mr_1 = compute_executor_identity(base, Some(1.0))?;
-        let id_mr_0 = compute_executor_identity(base, Some(0.0))?;
-        let id_mr_half = compute_executor_identity(base, Some(0.5))?;
+        let id_none = compute_executor_identity(base, None, None)?;
+        let id_mr_1 = compute_executor_identity(base, Some(1.0), None)?;
+        let id_mr_0 = compute_executor_identity(base, Some(0.0), None)?;
+        let id_mr_half = compute_executor_identity(base, Some(0.5), None)?;
         assert_ne!(id_none, id_mr_1);
         assert_ne!(id_mr_1, id_mr_0);
         assert_ne!(id_mr_1, id_mr_half);
-        assert_eq!(id_mr_1, compute_executor_identity(base, Some(1.0))?);
+        assert_eq!(id_mr_1, compute_executor_identity(base, Some(1.0), None)?);
+
+        let rp_on = ResidualProjectionConfig {
+            alpha: 1.0,
+            ..ResidualProjectionConfig::default()
+        };
+        let rp_np = ResidualProjectionConfig {
+            alpha: 1.0,
+            norm_preserving: true,
+            ..ResidualProjectionConfig::default()
+        };
+        let id_rp_on = compute_executor_identity(base, Some(1.0), Some(rp_on))?;
+        let id_rp_np = compute_executor_identity(base, Some(1.0), Some(rp_np))?;
+        assert_ne!(id_mr_1, id_rp_on);
+        assert_ne!(id_rp_on, id_rp_np);
         Ok(())
     }
 
@@ -9985,6 +10298,7 @@ mod tests {
                         policy: MultiRankPolicy::NpuFriendly,
                         scale: 0.5,
                     }),
+                    residual_projection: None,
                 },
             )
         };
@@ -11103,8 +11417,8 @@ mod tests {
         let p_wave = VulkanLayerPipelines::prepare(false, false, true)?;
         let p_both = VulkanLayerPipelines::prepare(true, true, true)?;
 
-        assert_eq!(p_base.modules.len(), 116);
-        assert_eq!(p_both.modules.len(), 116);
+        assert_eq!(p_base.modules.len(), 117);
+        assert_eq!(p_both.modules.len(), 117);
         assert_eq!(
             p_both.shader_digests_sha256,
             VulkanLayerPipelines::prepare(true, true, true)?.shader_digests_sha256
@@ -11173,6 +11487,7 @@ mod tests {
             b"mul_sigmoid_hadamard1024_q8_0_pinned_native".as_slice(),
             b"vocab_argmax_stage1".as_slice(),
             b"vocab_argmax_stage2".as_slice(),
+            b"residual_project_f32".as_slice(),
         ] {
             assert!(
                 tags.contains(&expected),
@@ -11180,6 +11495,115 @@ mod tests {
                 String::from_utf8_lossy(expected)
             );
         }
+        Ok(())
+    }
+
+    fn unit_residual_projection(dim: usize) -> Result<ResidualProjection, Error> {
+        let mut raw_dir = Vec::with_capacity(dim * 4);
+        for i in 0..dim {
+            let v = if i == 0 { 1.0_f32 } else { 0.0_f32 };
+            raw_dir.extend_from_slice(&v.to_le_bytes());
+        }
+        ResidualProjection::from_bytes(&raw_dir, dim)
+            .map_err(|err| Error::InvalidInput(err.to_string()))
+    }
+
+    #[test]
+    fn prepare_adapters_upload_validates_and_encodes_residual_projection() -> Result<(), Error> {
+        let geometry = GraphGeometry {
+            embedding: 16,
+            feed_forward: 32,
+            vocabulary: 8,
+            heads: 2,
+            kv_heads: 1,
+            head: 16,
+            rope: 8,
+            rope_sections: [4, 0, 0, 0],
+            rope_base: 10_000.0,
+            epsilon: 1e-6,
+            ssm_head: 8,
+            ssm_keys: 1,
+            ssm_values: 2,
+            convolution: 2,
+            context_limit: 32,
+        };
+        let base_model = test_heterogeneous_base_model(&geometry);
+        let recurrent_flags = [true, true, true, false];
+        let proj = unit_residual_projection(geometry.embedding)?;
+        let wrong_proj = unit_residual_projection(8)?;
+
+        let dim_err = prepare_adapters_upload(
+            &base_model,
+            &geometry,
+            &recurrent_flags,
+            true,
+            VulkanBatchedAdapters {
+                multi_rank: None,
+                residual_projection: Some(VulkanResidualProjectionSpec {
+                    projection: &wrong_proj,
+                    config: ResidualProjectionConfig::default(),
+                }),
+            },
+        );
+        assert!(dim_err.is_err());
+
+        let range_err = prepare_adapters_upload(
+            &base_model,
+            &geometry,
+            &recurrent_flags,
+            true,
+            VulkanBatchedAdapters {
+                multi_rank: None,
+                residual_projection: Some(VulkanResidualProjectionSpec {
+                    projection: &proj,
+                    config: ResidualProjectionConfig {
+                        layer_max: Some(4),
+                        ..ResidualProjectionConfig::default()
+                    },
+                }),
+            },
+        );
+        assert!(range_err.is_err());
+
+        let base_none = prepare_adapters_upload(
+            &base_model,
+            &geometry,
+            &recurrent_flags,
+            true,
+            VulkanBatchedAdapters::default(),
+        )?;
+        let prepared = prepare_adapters_upload(
+            &base_model,
+            &geometry,
+            &recurrent_flags,
+            true,
+            VulkanBatchedAdapters {
+                multi_rank: None,
+                residual_projection: Some(VulkanResidualProjectionSpec {
+                    projection: &proj,
+                    config: ResidualProjectionConfig {
+                        alpha: 1.0,
+                        norm_preserving: true,
+                        layer_min: Some(1),
+                        layer_max: Some(2),
+                        ..ResidualProjectionConfig::default()
+                    },
+                }),
+            },
+        )?;
+        assert_ne!(base_none.content_sha256, prepared.content_sha256);
+        assert_eq!(
+            prepared.residual_direction_sha256.as_deref(),
+            Some(proj.raw_sha256())
+        );
+        assert_eq!(prepared.residual_d_norm_sq_bits, Some(1.0_f32.to_bits()));
+        let words = prepared
+            .residual_direction_words
+            .as_ref()
+            .ok_or_else(|| Error::InvalidInput("missing uploaded direction words".to_owned()))?;
+        assert_eq!(words.len(), geometry.embedding);
+        assert_eq!(words[0], 1.0_f32.to_bits());
+        assert!(words[1..].iter().all(|&w| w == 0.0_f32.to_bits()));
         Ok(())
     }
 
@@ -12036,16 +12460,19 @@ mod tests {
 
         let k_direct = DecodeCbCacheKey {
             has_active_lora: false,
+            has_active_residual: false,
             splitk_bucket: 1,
             output_mode: LogitOutputMode::Logits,
         };
         let k_split2 = DecodeCbCacheKey {
             has_active_lora: false,
+            has_active_residual: false,
             splitk_bucket: 2,
             output_mode: LogitOutputMode::Logits,
         };
         let k_lora = DecodeCbCacheKey {
             has_active_lora: true,
+            has_active_residual: false,
             splitk_bucket: 1,
             output_mode: LogitOutputMode::Logits,
         };

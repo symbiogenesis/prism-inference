@@ -1275,6 +1275,7 @@ fn live_lora_multi_rank_and_dynamic_scale_match_cpu_qwen35() -> TestResult {
                 policy: MultiRankPolicy::AnyLinear,
                 scale: 1.25,
             }),
+            residual_projection: None,
         },
     )?;
     assert_eq!(gpu.multi_rank_scale(), Some(1.25));
@@ -1369,6 +1370,7 @@ fn live_lora_multi_rank_and_dynamic_scale_match_cpu_qwen35() -> TestResult {
                 policy: MultiRankPolicy::AnyLinear,
                 scale: 1.25,
             }),
+            residual_projection: None,
         },
     )?;
     let cpu_f32_t0 = cpu_mr_f32.evaluate(0)?;
@@ -1594,6 +1596,7 @@ fn live_batched_prefill_odd128_q8_0_lora_subtile_and_cancellation() -> TestResul
             policy: MultiRankPolicy::AnyLinear,
             scale: 1.25,
         }),
+        residual_projection: None,
     };
 
     let mut seq_exec = VulkanBatchedGraphExecutor::open_with_adapters(
@@ -3727,6 +3730,7 @@ fn live_add_rms_norm_hadamard1024_decode_with_lora_parity() -> TestResult {
                 policy: MultiRankPolicy::AnyLinear,
                 scale: 1.25,
             }),
+            residual_projection: None,
         },
     )?;
 
@@ -3831,6 +3835,7 @@ fn live_fused_ffn_gate_up_swiglu_decode_and_4tok_parity() -> TestResult {
                 policy: MultiRankPolicy::AnyLinear,
                 scale: 1.0,
             }),
+            residual_projection: None,
         },
     )?;
     cpu_lora.ingest(1)?;

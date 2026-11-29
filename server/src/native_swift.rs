@@ -13,6 +13,7 @@ use bonsai_prism_runtime::{
     swift_chat::ReasoningEffort,
     swift_session::{PreparedChat, RichTextEvent, SwiftRequestOptions, SwiftSession, TextEvent},
 };
+use serde::Deserialize;
 
 use crate::{AdmittedChat, PendingChat, Rejection};
 
@@ -64,21 +65,14 @@ fn parse_f32_or_default(
     key: &str,
     default: f32,
 ) -> Result<f32, Rejection> {
-    let Some(raw) = value.get(key) else {
-        return Ok(default);
-    };
-    let val = serde_json::from_value::<f32>(raw.clone()).map_err(|_| Rejection::ChatSchema)?;
-    if !val.is_finite() || (val == 0.0 && val.is_sign_negative()) {
-        return Err(Rejection::ChatSchema);
-    }
-    Ok(val)
+    Ok(parse_optional_f32(value, key)?.unwrap_or(default))
 }
 
 fn parse_optional_f32(value: &serde_json::Value, key: &str) -> Result<Option<f32>, Rejection> {
     let Some(raw) = value.get(key) else {
         return Ok(None);
     };
-    let val = serde_json::from_value::<f32>(raw.clone()).map_err(|_| Rejection::ChatSchema)?;
+    let val = f32::deserialize(raw).map_err(|_| Rejection::ChatSchema)?;
     if !val.is_finite() || (val == 0.0 && val.is_sign_negative()) {
         return Err(Rejection::ChatSchema);
     }
@@ -140,8 +134,9 @@ pub(crate) fn parse_canonical_request(
     let multi_rank_scale = parse_adapter_scales(value, has_multi_rank)?;
     let residual_projection = parse_residual_projection(value, has_residual_projection)?;
     let speculative_max_draft = parse_speculative_max_draft(value)?;
+    let defaults = SwiftSamplerConfig::default();
     let top_k = match value.get("top_k") {
-        None => SwiftSamplerConfig::default().top_k,
+        None => defaults.top_k,
         Some(raw) => raw
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
@@ -165,7 +160,6 @@ pub(crate) fn parse_canonical_request(
         (None | Some(false), None) => None,
         (None | Some(false), Some(_)) => return Err(Rejection::ChatSchema),
     };
-    let defaults = SwiftSamplerConfig::default();
     let mut sampler = SwiftSamplerConfig {
         temperature: parse_f32_or_default(value, "temperature", defaults.temperature)?,
         top_p: parse_f32_or_default(value, "top_p", defaults.top_p)?,
@@ -249,8 +243,8 @@ pub fn prepare(session: &SwiftSession, pending: PendingChat) -> Result<NativeCha
 }
 
 fn parse_scale_value(raw_val: &serde_json::Value) -> Result<f32, Rejection> {
-    let raw = serde_json::from_value::<f64>(raw_val.clone()).map_err(|_| Rejection::ChatSchema)?;
-    if !raw.is_finite() || !(0.0..=f64::from(f32::MAX)).contains(&raw) {
+    let raw = f64::deserialize(raw_val).map_err(|_| Rejection::ChatSchema)?;
+    if !(0.0..=f64::from(f32::MAX)).contains(&raw) {
         return Err(Rejection::ChatSchema);
     }
     #[expect(
@@ -259,24 +253,7 @@ fn parse_scale_value(raw_val: &serde_json::Value) -> Result<f32, Rejection> {
         reason = "Scale is validated finite and within [0.0, f32::MAX] before narrowing to binary32."
     )]
     let scale = raw as f32;
-    if !scale.is_finite() || scale < 0.0 {
-        return Err(Rejection::ChatSchema);
-    }
     Ok(scale)
-}
-
-#[cfg(test)]
-fn parse_adapter_scale(value: &serde_json::Value) -> Result<Option<f32>, Rejection> {
-    let Some(lora) = value.get("lora") else {
-        return Ok(None);
-    };
-    let Some(entries) = lora.as_array() else {
-        return Err(Rejection::ChatSchema);
-    };
-    if entries.len() != 1 {
-        return Err(Rejection::ChatSchema);
-    }
-    Ok(Some(parse_scale_value(&entries[0]["scale"])?))
 }
 
 pub(crate) fn parse_adapter_scales(
@@ -451,10 +428,7 @@ pub fn warm_prefix(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        classify_preparation_error, parse_adapter_scale, parse_adapter_scales,
-        parse_canonical_request,
-    };
+    use super::{classify_preparation_error, parse_adapter_scales, parse_canonical_request};
     use crate::Rejection;
     use serde_json::json;
 
@@ -484,28 +458,27 @@ mod tests {
 
     #[test]
     fn parse_adapter_scale_validates_f64_before_binary32_narrowing() {
-        assert_eq!(parse_adapter_scale(&json!({})), Ok(None));
         assert_eq!(
-            parse_adapter_scale(&json!({"lora": [{"scale": 0.0}]})),
+            parse_adapter_scales(&json!({"lora": [{"id": 0, "scale": 0.0}]}), true),
             Ok(Some(0.0))
         );
         assert_eq!(
-            parse_adapter_scale(&json!({"lora": [{"scale": 1.25}]})),
+            parse_adapter_scales(&json!({"lora": [{"id": 0, "scale": 1.25}]}), true),
             Ok(Some(1.25))
         );
         for invalid in [
             json!({"lora": null}),
             json!({"lora": []}),
-            json!({"lora": [{}]}),
-            json!({"lora": [{"scale": null}]}),
-            json!({"lora": [{"scale": "1.0"}]}),
-            json!({"lora": [{"scale": -0.001}]}),
-            json!({"lora": [{"scale": -1.0}]}),
-            json!({"lora": [{"scale": 1e39}]}),
-            json!({"lora": [{"scale": 3.402_823_6e38_f64}]}),
+            json!({"lora": [{"id": 0}]}),
+            json!({"lora": [{"id": 0, "scale": null}]}),
+            json!({"lora": [{"id": 0, "scale": "1.0"}]}),
+            json!({"lora": [{"id": 0, "scale": -0.001}]}),
+            json!({"lora": [{"id": 0, "scale": -1.0}]}),
+            json!({"lora": [{"id": 0, "scale": 1e39}]}),
+            json!({"lora": [{"id": 0, "scale": 3.402_823_6e38_f64}]}),
         ] {
             assert_eq!(
-                parse_adapter_scale(&invalid),
+                parse_adapter_scales(&invalid, true),
                 Err(Rejection::ChatSchema),
                 "unexpected acceptance for {invalid}"
             );

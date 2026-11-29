@@ -89,11 +89,6 @@ pub(super) trait Engine: Send + 'static {
     ) -> Result<ProjectionStartup, NativeBackendError> {
         self.initialize_worker_thread_for_placement(placement)
     }
-    fn set_prefill_row_parallelism(
-        &mut self,
-        _parallelism: bonsai_prism_runtime::kernels::RowParallelism,
-    ) {
-    }
     fn prefill_row_workers(&self) -> Option<usize> {
         None
     }
@@ -108,14 +103,6 @@ pub(super) trait Engine: Send + 'static {
     ) -> Result<usize, NativeBackendError> {
         Err(NativeBackendError::Configuration)
     }
-}
-
-fn initialize_with_options(
-    engine: &mut impl Engine,
-    placement: Placement,
-    options: &WorkerOptions,
-) -> Result<ProjectionStartup, NativeBackendError> {
-    engine.initialize_worker_thread_with_options(placement, options)
 }
 
 impl Engine for SwiftSession {
@@ -222,12 +209,6 @@ impl Engine for SwiftSession {
     }
     fn reset(&mut self) -> bonsai_prism_runtime::Result<()> {
         Self::reset(self)
-    }
-    fn set_prefill_row_parallelism(
-        &mut self,
-        parallelism: bonsai_prism_runtime::kernels::RowParallelism,
-    ) {
-        Self::set_prefill_row_parallelism(self, parallelism);
     }
     fn prefill_row_workers(&self) -> Option<usize> {
         Some(Self::prefill_row_workers(self))
@@ -1702,15 +1683,16 @@ impl Worker {
                 };
                 // Publish no readiness until the model owner finishes native
                 // setup and verifies its complete immutable placement facts.
-                let observation =
-                    initialize_with_options(&mut state.engine, placement, &worker_options)
-                        .and_then(|observation| {
-                            if observation.valid(placement) {
-                                Ok(observation)
-                            } else {
-                                Err(NativeBackendError::Configuration)
-                            }
-                        });
+                let observation = state
+                    .engine
+                    .initialize_worker_thread_with_options(placement, &worker_options)
+                    .and_then(|observation| {
+                        if observation.valid(placement) {
+                            Ok(observation)
+                        } else {
+                            Err(NativeBackendError::Configuration)
+                        }
+                    });
                 let succeeded = observation.is_ok();
                 if initialized.send(observation).is_err() || !succeeded {
                     return;

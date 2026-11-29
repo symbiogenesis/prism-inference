@@ -61,7 +61,6 @@ struct Config {
     branch_checkpoints: BranchCheckpoints,
     kv_cache: KvCachePolicy,
     cpu_prefill: Option<CpuPrefill>,
-    requested_prefill_tokens: Option<usize>,
     cpu_speculation: Option<CpuSpeculation>,
     capacity: Option<(usize, u64)>,
     hexagon_arena_cache: Option<PathBuf>,
@@ -351,8 +350,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let resolved_row_workers =
         row_workers.unwrap_or_else(|| cpu_family.map_or(1, CpuFamily::default_row_workers));
     let resolved_prefill_row_workers = prefill_row_workers.unwrap_or(resolved_row_workers);
-    let (cpu_prefill, requested_prefill_tokens) =
-        parse_prefill(prefill_tokens, prefill_scratch, prefill_gdn)?;
+    let cpu_prefill = parse_prefill(prefill_tokens, prefill_scratch, prefill_gdn)?;
     let config = Config {
         placement: resolved_placement,
         model: model.ok_or_else(invalid)?,
@@ -371,7 +369,6 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
         branch_checkpoints: parse_branch_checkpoints(reuse_checkpoints, reuse_checkpoint_bytes)?,
         kv_cache: resolved_kv_cache,
         cpu_prefill,
-        requested_prefill_tokens,
         cpu_speculation: resolve_speculation(
             spec_type,
             draft_max,
@@ -558,13 +555,13 @@ fn parse_prefill(
     tokens: Option<OsString>,
     scratch: Option<OsString>,
     chunkwise_gdn: Option<bool>,
-) -> io::Result<(Option<CpuPrefill>, Option<usize>)> {
+) -> io::Result<Option<CpuPrefill>> {
     match (tokens, scratch) {
         (None, None) => {
             if chunkwise_gdn.is_some() {
                 return Err(invalid());
             }
-            Ok((None, None))
+            Ok(None)
         }
         (Some(tokens), Some(scratch)) => {
             let tokens = tokens
@@ -583,7 +580,7 @@ fn parse_prefill(
             } else {
                 prefill
             };
-            Ok((Some(prefill), Some(tokens)))
+            Ok(Some(prefill))
         }
         _ => Err(invalid()),
     }
@@ -1000,18 +997,6 @@ async fn serve_prepared_backend(
 }
 
 fn load_prepared_backend(config: &Config) -> io::Result<PreparedBackend> {
-    if config
-        .requested_prefill_tokens
-        .is_some_and(|requested| config.cpu_prefill.map(CpuPrefill::tokens) != Some(requested))
-    {
-        return Err(startup::at(
-            Stage::Arguments,
-            &io::Error::new(
-                io::ErrorKind::Unsupported,
-                "requested CPU prefill tile size requires runtime support",
-            ),
-        ));
-    }
     let context_tokens = config.capacity.map_or(
         bonsai_prism_runtime::model::swift::CONTEXT_TOKENS,
         |(tokens, _)| tokens,
@@ -1067,7 +1052,7 @@ fn load_prepared_backend(config: &Config) -> io::Result<PreparedBackend> {
         config.branch_checkpoints,
     )
     .map_err(|error| startup::at(Stage::Model, error.as_ref()))?;
-    crate::native_backend::set_swift_prefill_row_parallelism(&mut session, prefill_parallelism);
+    session.set_prefill_row_parallelism(prefill_parallelism);
     if let Some(ref mmproj) = config.mmproj {
         session
             .load_vision(mmproj, config.image_max_tokens)
@@ -2866,8 +2851,7 @@ mod tests {
             .map(OsString::from),
         );
         let tile64_cfg = parse(tile64.clone())?;
-        assert_eq!(tile64_cfg.requested_prefill_tokens, Some(64));
-        assert!(tile64_cfg.cpu_prefill.is_some());
+        assert_eq!(tile64_cfg.cpu_prefill.map(CpuPrefill::tokens), Some(64));
 
         // Zero scratch still fails even with `--cpu-prefill-tokens 64`.
         let last = tile64.len() - 1;

@@ -9,6 +9,7 @@
 
 mod diagnostics;
 mod profile;
+#[cfg(windows)]
 mod vulkan_session;
 mod worker;
 
@@ -48,13 +49,6 @@ use worker::{Event, Input, Output, Worker};
 pub(crate) struct WorkerOptions {
     /// Opt-in directory holding verified `"SB2HQ2C1"` Hexagon native Q2 arena caches.
     pub(crate) hexagon_arena_cache: Option<PathBuf>,
-}
-
-pub(crate) fn set_swift_prefill_row_parallelism(
-    session: &mut SwiftSession,
-    parallelism: bonsai_prism_runtime::kernels::RowParallelism,
-) {
-    worker::Engine::set_prefill_row_parallelism(session, parallelism);
 }
 
 /// Immutable projection placement requested by the trusted private child owner.

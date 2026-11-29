@@ -1974,6 +1974,271 @@ mod native {
         true
     }
 
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn dot_tile_widened_pair<const G: usize>(
+        values: float32x4_t,
+        widened0_tile: &[[float64x2_t; 2]; G],
+        widened1_tile: &[[float64x2_t; 2]; G],
+        low0: &mut [float64x2_t; G],
+        high0: &mut [float64x2_t; G],
+        low1: &mut [float64x2_t; G],
+        high1: &mut [float64x2_t; G],
+    ) {
+        let values_low = vcvt_f64_f32(vget_low_f32(values));
+        let values_high = vcvt_high_f64_f32(values);
+        for head in 0..G {
+            let [q0_lo, q0_hi] = widened0_tile[head];
+            low0[head] = vaddq_f64(low0[head], vmulq_f64(values_low, q0_lo));
+            high0[head] = vaddq_f64(high0[head], vmulq_f64(values_high, q0_hi));
+            let [q1_lo, q1_hi] = widened1_tile[head];
+            low1[head] = vaddq_f64(low1[head], vmulq_f64(values_low, q1_lo));
+            high1[head] = vaddq_f64(high1[head], vmulq_f64(values_high, q1_hi));
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn score_row_pair_direct<const BITS: u8, const G: usize>(
+        row: &[u8],
+        tables4: Option<FourBitTables>,
+        tables3: Option<ThreeBitTables>,
+        widened0: &[[[float64x2_t; 2]; G]; 64],
+        widened1: &[[[float64x2_t; 2]; G]; 64],
+        out0: &mut [f32; G],
+        out1: &mut [f32; G],
+    ) -> bool {
+        let mut low0 = [vdupq_n_f64(0.0); G];
+        let mut high0 = [vdupq_n_f64(0.0); G];
+        let mut low1 = [vdupq_n_f64(0.0); G];
+        let mut high1 = [vdupq_n_f64(0.0); G];
+        if BITS == 4 {
+            let Some(tables) = tables4 else {
+                return false;
+            };
+            for chunk_idx in 0..8 {
+                let byte_off = chunk_idx * 16;
+                let tile_base = chunk_idx * 8;
+                // SAFETY: caller ensures `row` has 128 bytes (`byte_off + 16 <= 128`).
+                let packed_bytes = unsafe { vld1q_u8(row[byte_off..].as_ptr()) };
+                let low_codes = vandq_u8(vshlq_n_u8::<2>(packed_bytes), tables.mask_3c);
+                let high_codes = vandq_u8(vshrq_n_u8::<2>(packed_bytes), tables.mask_3c);
+                let first_16 = expand_4bit_16(
+                    vzip1q_u8(low_codes, high_codes),
+                    tables.table,
+                    tables.offsets,
+                );
+                for (tile_idx, values) in first_16.into_iter().enumerate() {
+                    let tile = tile_base + tile_idx;
+                    dot_tile_widened_pair(
+                        values,
+                        &widened0[tile],
+                        &widened1[tile],
+                        &mut low0,
+                        &mut high0,
+                        &mut low1,
+                        &mut high1,
+                    );
+                }
+                let second_16 = expand_4bit_16(
+                    vzip2q_u8(low_codes, high_codes),
+                    tables.table,
+                    tables.offsets,
+                );
+                for (tile_idx, values) in second_16.into_iter().enumerate() {
+                    let tile = tile_base + 4 + tile_idx;
+                    dot_tile_widened_pair(
+                        values,
+                        &widened0[tile],
+                        &widened1[tile],
+                        &mut low0,
+                        &mut high0,
+                        &mut low1,
+                        &mut high1,
+                    );
+                }
+            }
+        } else {
+            let Some(tables) = tables3 else {
+                return false;
+            };
+            for (chunk_idx, chunk_arr) in row.as_chunks::<48>().0.iter().take(2).enumerate() {
+                let chunk_base = chunk_idx * 32;
+                let pairs = unpack_3bit_128(chunk_arr, tables.mask_1c);
+                for (pair_idx, pair) in pairs.into_iter().enumerate() {
+                    let tiles = expand_3bit_32(pair, tables.table, tables.offsets);
+                    let pair_base = chunk_base + pair_idx * 8;
+                    for (tile_idx, values) in tiles.into_iter().enumerate() {
+                        let tile = pair_base + tile_idx;
+                        dot_tile_widened_pair(
+                            values,
+                            &widened0[tile],
+                            &widened1[tile],
+                            &mut low0,
+                            &mut high0,
+                            &mut low1,
+                            &mut high1,
+                        );
+                    }
+                }
+            }
+        }
+        store_reduced_rows(&[low0], &[high0], 0, core::slice::from_mut(out0))
+            && store_reduced_rows(&[low1], &[high1], 0, core::slice::from_mut(out1))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn decode_row_tiles<const BITS: u8>(
+        row: &[u8],
+        tables4: Option<FourBitTables>,
+        tables3: Option<ThreeBitTables>,
+        decoded: &mut [float32x4_t; 64],
+    ) -> bool {
+        if BITS == 4 {
+            let Some(tables) = tables4 else {
+                return false;
+            };
+            for chunk_idx in 0..8 {
+                let byte_off = chunk_idx * 16;
+                let tile_base = chunk_idx * 8;
+                // SAFETY: caller ensures `row` has 128 bytes (`byte_off + 16 <= 128`).
+                let packed_bytes = unsafe { vld1q_u8(row[byte_off..].as_ptr()) };
+                let low_codes = vandq_u8(vshlq_n_u8::<2>(packed_bytes), tables.mask_3c);
+                let high_codes = vandq_u8(vshrq_n_u8::<2>(packed_bytes), tables.mask_3c);
+                let first_16 = expand_4bit_16(
+                    vzip1q_u8(low_codes, high_codes),
+                    tables.table,
+                    tables.offsets,
+                );
+                for (tile_idx, values) in first_16.into_iter().enumerate() {
+                    decoded[tile_base + tile_idx] = values;
+                }
+                let second_16 = expand_4bit_16(
+                    vzip2q_u8(low_codes, high_codes),
+                    tables.table,
+                    tables.offsets,
+                );
+                for (tile_idx, values) in second_16.into_iter().enumerate() {
+                    decoded[tile_base + 4 + tile_idx] = values;
+                }
+            }
+        } else {
+            let Some(tables) = tables3 else {
+                return false;
+            };
+            for (chunk_idx, chunk_arr) in row.as_chunks::<48>().0.iter().take(2).enumerate() {
+                let chunk_base = chunk_idx * 32;
+                let pairs = unpack_3bit_128(chunk_arr, tables.mask_1c);
+                for (pair_idx, pair) in pairs.into_iter().enumerate() {
+                    let tiles = expand_3bit_32(pair, tables.table, tables.offsets);
+                    let pair_base = chunk_base + pair_idx * 8;
+                    for (tile_idx, values) in tiles.into_iter().enumerate() {
+                        decoded[pair_base + tile_idx] = values;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    fn score_decoded_row_sub<const G: usize, const H: usize>(
+        decoded: &[float32x4_t; 64],
+        widened: &[[[float64x2_t; 2]; G]; 64],
+        head_start: usize,
+        out: &mut [f32; G],
+    ) -> bool {
+        let mut low_sums = [vdupq_n_f64(0.0); H];
+        let mut high_sums = [vdupq_n_f64(0.0); H];
+        for (tile_idx, &values) in decoded.iter().enumerate() {
+            dot_tile_widened(
+                values,
+                &widened[tile_idx],
+                head_start,
+                &mut low_sums,
+                &mut high_sums,
+            );
+        }
+        store_reduced_rows(
+            &[low_sums],
+            &[high_sums],
+            head_start,
+            core::slice::from_mut(out),
+        )
+    }
+
+    #[target_feature(enable = "neon")]
+    fn score_decoded_row<const G: usize>(
+        decoded: &[float32x4_t; 64],
+        widened: &[[[float64x2_t; 2]; G]; 64],
+        out: &mut [f32; G],
+    ) -> bool {
+        let mut head_start = 0_usize;
+        while head_start < G {
+            let step = (G - head_start).min(6);
+            let ok = match step {
+                1 => score_decoded_row_sub::<G, 1>(decoded, widened, head_start, out),
+                2 => score_decoded_row_sub::<G, 2>(decoded, widened, head_start, out),
+                3 => score_decoded_row_sub::<G, 3>(decoded, widened, head_start, out),
+                4 => score_decoded_row_sub::<G, 4>(decoded, widened, head_start, out),
+                5 => score_decoded_row_sub::<G, 5>(decoded, widened, head_start, out),
+                _ => score_decoded_row_sub::<G, 6>(decoded, widened, head_start, out),
+            };
+            if !ok {
+                return false;
+            }
+            head_start += step;
+        }
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    fn score_rows_batched<const BITS: u8, const G: usize, const R: usize>(
+        packed_rows: &[u8],
+        tables4: Option<FourBitTables>,
+        tables3: Option<ThreeBitTables>,
+        widened: &[[[float64x2_t; 2]; G]; 64],
+        out: &mut [[f32; G]],
+    ) -> bool {
+        let row_bytes = if BITS == 4 { 128 } else { 96 };
+        let batch_bytes = R * row_bytes;
+        let pf_batches = if R == 1 { 4 } else { 2 };
+        let mut row_idx = 0_usize;
+        let mut batches = packed_rows.chunks_exact(batch_bytes);
+        for (batch_idx, chunk) in batches.by_ref().enumerate() {
+            let pf_off = (batch_idx + pf_batches) * batch_bytes;
+            if pf_off + row_bytes <= packed_rows.len() {
+                prefetch_l1(packed_rows[pf_off..].as_ptr());
+                prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
+            }
+            let rows: [&[u8]; R] =
+                std::array::from_fn(|r| &chunk[r * row_bytes..(r + 1) * row_bytes]);
+            if !score_rows_dispatch_heads::<BITS, G, R>(
+                rows,
+                tables4,
+                tables3,
+                widened,
+                &mut out[row_idx..row_idx + R],
+            ) {
+                return false;
+            }
+            row_idx += R;
+        }
+        for row in batches.remainder().chunks_exact(row_bytes) {
+            if !score_rows_dispatch_heads::<BITS, G, 1>(
+                [row],
+                tables4,
+                tables3,
+                widened,
+                &mut out[row_idx..=row_idx],
+            ) {
+                return false;
+            }
+            row_idx += 1;
+        }
+        true
+    }
+
     #[target_feature(enable = "neon")]
     fn score_rows_with_widened<const BITS: u8, const G: usize>(
         packed_rows: &[u8],
@@ -1981,7 +2246,6 @@ mod native {
         widened: &[[[float64x2_t; 2]; G]; 64],
         out: &mut [[f32; G]],
     ) -> bool {
-        let row_bytes = if BITS == 4 { 128 } else { 96 };
         let offsets = tile_offsets();
         let tables4 = (BITS == 4).then(|| FourBitTables {
             table: codebook_bytes(centroids),
@@ -1993,80 +2257,13 @@ mod native {
             mask_1c: vdupq_n_u8(0x1c),
             offsets,
         });
-        let mut row_idx = 0_usize;
         if G <= 2 {
-            let batch_bytes = 4 * row_bytes;
-            let mut batches = packed_rows.chunks_exact(batch_bytes);
-            for (batch_idx, chunk) in batches.by_ref().enumerate() {
-                let pf_off = (batch_idx + 2) * batch_bytes;
-                if pf_off + row_bytes <= packed_rows.len() {
-                    prefetch_l1(packed_rows[pf_off..].as_ptr());
-                    prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
-                }
-                let rows = [
-                    &chunk[..row_bytes],
-                    &chunk[row_bytes..2 * row_bytes],
-                    &chunk[2 * row_bytes..3 * row_bytes],
-                    &chunk[3 * row_bytes..4 * row_bytes],
-                ];
-                if !score_rows_dispatch_heads::<BITS, G, 4>(
-                    rows,
-                    tables4,
-                    tables3,
-                    widened,
-                    &mut out[row_idx..row_idx + 4],
-                ) {
-                    return false;
-                }
-                row_idx += 4;
-            }
-            for row in batches.remainder().chunks_exact(row_bytes) {
-                if !score_rows_dispatch_heads::<BITS, G, 1>(
-                    [row],
-                    tables4,
-                    tables3,
-                    widened,
-                    &mut out[row_idx..=row_idx],
-                ) {
-                    return false;
-                }
-                row_idx += 1;
-            }
+            score_rows_batched::<BITS, G, 4>(packed_rows, tables4, tables3, widened, out)
+        } else if G <= 4 {
+            score_rows_batched::<BITS, G, 2>(packed_rows, tables4, tables3, widened, out)
         } else {
-            let batch_bytes = 2 * row_bytes;
-            let mut batches = packed_rows.chunks_exact(batch_bytes);
-            for (batch_idx, chunk) in batches.by_ref().enumerate() {
-                let pf_off = (batch_idx + 2) * batch_bytes;
-                if pf_off + row_bytes <= packed_rows.len() {
-                    prefetch_l1(packed_rows[pf_off..].as_ptr());
-                    prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
-                }
-                let rows = [&chunk[..row_bytes], &chunk[row_bytes..2 * row_bytes]];
-                if !score_rows_dispatch_heads::<BITS, G, 2>(
-                    rows,
-                    tables4,
-                    tables3,
-                    widened,
-                    &mut out[row_idx..row_idx + 2],
-                ) {
-                    return false;
-                }
-                row_idx += 2;
-            }
-            for row in batches.remainder().chunks_exact(row_bytes) {
-                if !score_rows_dispatch_heads::<BITS, G, 1>(
-                    [row],
-                    tables4,
-                    tables3,
-                    widened,
-                    &mut out[row_idx..=row_idx],
-                ) {
-                    return false;
-                }
-                row_idx += 1;
-            }
+            score_rows_batched::<BITS, G, 1>(packed_rows, tables4, tables3, widened, out)
         }
-        true
     }
 
     pub(super) fn score_rows_group<const G: usize>(
@@ -2144,17 +2341,57 @@ mod native {
         let widened0 = widen_queries(first_queries);
         let widened1 = widen_queries(second_queries);
         let row_bytes = if BITS == 4 { 128 } else { 96 };
-        let chunk_bytes = 64 * row_bytes;
-        for ((row_chunk, out0_chunk), out1_chunk) in packed_rows
-            .chunks(chunk_bytes)
-            .zip(out0.chunks_mut(64))
-            .zip(out1.chunks_mut(64))
-        {
-            if !score_rows_with_widened::<BITS, G>(row_chunk, centroids, &widened0, out0_chunk) {
-                return false;
+        let offsets = tile_offsets();
+        let tables4 = (BITS == 4).then(|| FourBitTables {
+            table: codebook_bytes(centroids),
+            mask_3c: vdupq_n_u8(0x3c),
+            offsets,
+        });
+        let tables3 = (BITS == 3).then(|| ThreeBitTables {
+            table: codebook_bytes_3(centroids),
+            mask_1c: vdupq_n_u8(0x1c),
+            offsets,
+        });
+        if G <= 3 {
+            for (row_idx, ((row, dst0), dst1)) in packed_rows
+                .chunks_exact(row_bytes)
+                .zip(out0.iter_mut())
+                .zip(out1.iter_mut())
+                .enumerate()
+            {
+                let pf_off = (row_idx + 4) * row_bytes;
+                if pf_off + row_bytes <= packed_rows.len() {
+                    prefetch_l1(packed_rows[pf_off..].as_ptr());
+                    prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
+                }
+                if !score_row_pair_direct::<BITS, G>(
+                    row, tables4, tables3, &widened0, &widened1, dst0, dst1,
+                ) {
+                    return false;
+                }
             }
-            if !score_rows_with_widened::<BITS, G>(row_chunk, centroids, &widened1, out1_chunk) {
-                return false;
+        } else {
+            let mut decoded = [vdupq_n_f32(0.0); 64];
+            for (row_idx, ((row, dst0), dst1)) in packed_rows
+                .chunks_exact(row_bytes)
+                .zip(out0.iter_mut())
+                .zip(out1.iter_mut())
+                .enumerate()
+            {
+                let pf_off = (row_idx + 4) * row_bytes;
+                if pf_off + row_bytes <= packed_rows.len() {
+                    prefetch_l1(packed_rows[pf_off..].as_ptr());
+                    prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
+                }
+                if !decode_row_tiles::<BITS>(row, tables4, tables3, &mut decoded) {
+                    return false;
+                }
+                if !score_decoded_row(&decoded, &widened0, dst0) {
+                    return false;
+                }
+                if !score_decoded_row(&decoded, &widened1, dst1) {
+                    return false;
+                }
             }
         }
         true
@@ -2753,14 +2990,11 @@ mod native {
         true
     }
 
+    #[inline]
     #[target_feature(enable = "neon")]
-    fn accumulate_rows_group_neon<const BITS: u8, const G: usize>(
-        packed_rows: &[u8],
+    fn build_strip_tables<const BITS: u8>(
         centroids: &[f32; 16],
-        scales: &[[f32; G]],
-        outputs: &mut [[f32; DIMENSION]; G],
-    ) -> bool {
-        let row_bytes = if BITS == 4 { 128 } else { 96 };
+    ) -> (Option<FourBitTables>, Option<ThreeBitStripTables>) {
         let offsets = tile_offsets();
         let tables4 = (BITS == 4).then(|| FourBitTables {
             table: codebook_bytes(centroids),
@@ -2777,8 +3011,265 @@ mod native {
             mul_04: vdupq_n_u32(0x0404_0404),
             offsets,
         });
+        (tables4, tables3)
+    }
+
+    #[target_feature(enable = "neon")]
+    fn accumulate_rows_group_neon<const BITS: u8, const G: usize>(
+        packed_rows: &[u8],
+        centroids: &[f32; 16],
+        scales: &[[f32; G]],
+        outputs: &mut [[f32; DIMENSION]; G],
+    ) -> bool {
+        let row_bytes = if BITS == 4 { 128 } else { 96 };
+        let (tables4, tables3) = build_strip_tables::<BITS>(centroids);
         for (row_chunk, scale_chunk) in packed_rows.chunks(64 * row_bytes).zip(scales.chunks(64)) {
             if !accumulate_chunk_neon::<BITS, G>(row_chunk, scale_chunk, tables4, tables3, outputs)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    fn accumulate_strip_batch_pair<const BITS: u8, const G: usize, const TILES: usize>(
+        row_chunk: &[u8],
+        scales0: &[[f32; G]],
+        scales1: &[[f32; G]],
+        tables4: Option<FourBitTables>,
+        tables3: Option<ThreeBitStripTables>,
+        outputs: &mut [[[f32; DIMENSION]; G]; 2],
+    ) -> bool {
+        let row_bytes = if BITS == 4 { 128 } else { 96 };
+        let strip_chans = TILES * 4;
+        let strip_bytes = if BITS == 4 {
+            strip_chans / 2
+        } else {
+            (strip_chans * 3) / 8
+        };
+        let strips = DIMENSION / strip_chans;
+        let magnitude = vdupq_n_u32(0x7fff_ffff);
+        let infinity = vdupq_n_u32(0x7f80_0000);
+        for strip in 0..strips {
+            let chan_base = strip * strip_chans;
+            let byte_off = strip * strip_bytes;
+            let mut acc0: [[float32x4_t; TILES]; G] = std::array::from_fn(|h| {
+                std::array::from_fn(|t| {
+                    // SAFETY: chan_base + t * 4 + 4 <= DIMENSION.
+                    unsafe { vld1q_f32(outputs[0][h][chan_base + t * 4..].as_ptr()) }
+                })
+            });
+            let mut acc1: [[float32x4_t; TILES]; G] = std::array::from_fn(|h| {
+                std::array::from_fn(|t| {
+                    // SAFETY: chan_base + t * 4 + 4 <= DIMENSION.
+                    unsafe { vld1q_f32(outputs[1][h][chan_base + t * 4..].as_ptr()) }
+                })
+            });
+            for (r, ((row, s0), s1)) in row_chunk
+                .chunks_exact(row_bytes)
+                .zip(scales0)
+                .zip(scales1)
+                .enumerate()
+            {
+                if r + 4 < scales0.len() {
+                    prefetch_l1(row_chunk[(r + 4) * row_bytes + byte_off..].as_ptr());
+                }
+                let slice = &row[byte_off..byte_off + strip_bytes];
+                let tiles: [float32x4_t; TILES] = if BITS == 4 {
+                    let Some(t4) = tables4 else {
+                        return false;
+                    };
+                    if TILES == 4 {
+                        let unpacked = unpack_4bit_16(slice, t4);
+                        std::array::from_fn(|t| unpacked[t])
+                    } else {
+                        let unpacked = unpack_4bit_8(slice, t4);
+                        std::array::from_fn(|t| unpacked[t])
+                    }
+                } else {
+                    let Some(t3) = tables3 else {
+                        return false;
+                    };
+                    if TILES == 4 {
+                        let unpacked = unpack_3bit_16(slice, t3);
+                        std::array::from_fn(|t| unpacked[t])
+                    } else {
+                        let unpacked = unpack_3bit_8(slice, t3);
+                        std::array::from_fn(|t| unpacked[t])
+                    }
+                };
+                for h in 0..G {
+                    let first_scale_vec = vdupq_n_f32(s0[h]);
+                    for t in 0..TILES {
+                        acc0[h][t] = vaddq_f32(acc0[h][t], vmulq_f32(first_scale_vec, tiles[t]));
+                    }
+                    let second_scale_vec = vdupq_n_f32(s1[h]);
+                    for t in 0..TILES {
+                        acc1[h][t] = vaddq_f32(acc1[h][t], vmulq_f32(second_scale_vec, tiles[t]));
+                    }
+                }
+            }
+            let mut strip_finite = vdupq_n_u32(u32::MAX);
+            for head_acc in acc0.iter().chain(acc1.iter()) {
+                for &vec in head_acc {
+                    let abs = vandq_u32(vreinterpretq_u32_f32(vec), magnitude);
+                    strip_finite = vandq_u32(strip_finite, vcltq_u32(abs, infinity));
+                }
+            }
+            if vminvq_u32(strip_finite) == 0 {
+                return false;
+            }
+            for (h, head_acc) in acc0.iter().enumerate() {
+                for (t, &vec) in head_acc.iter().enumerate() {
+                    // SAFETY: chan_base + t * 4 + 4 <= DIMENSION.
+                    unsafe {
+                        vst1q_f32(outputs[0][h][chan_base + t * 4..].as_mut_ptr(), vec);
+                    }
+                }
+            }
+            for (h, head_acc) in acc1.iter().enumerate() {
+                for (t, &vec) in head_acc.iter().enumerate() {
+                    // SAFETY: chan_base + t * 4 + 4 <= DIMENSION.
+                    unsafe {
+                        vst1q_f32(outputs[1][h][chan_base + t * 4..].as_mut_ptr(), vec);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    fn accumulate_buffered_strip_heads<const G: usize, const H: usize>(
+        strip_buf: &[[float32x4_t; 2]],
+        scales: &[[f32; G]],
+        chan_base: usize,
+        head_start: usize,
+        outputs: &mut [[f32; DIMENSION]; G],
+    ) -> bool {
+        let magnitude = vdupq_n_u32(0x7fff_ffff);
+        let infinity = vdupq_n_u32(0x7f80_0000);
+        let mut acc: [[float32x4_t; 2]; H] = std::array::from_fn(|h| {
+            std::array::from_fn(|t| {
+                // SAFETY: chan_base + t * 4 + 4 <= DIMENSION.
+                unsafe { vld1q_f32(outputs[head_start + h][chan_base + t * 4..].as_ptr()) }
+            })
+        });
+        for (tiles, row_scales) in strip_buf.iter().zip(scales) {
+            for h in 0..H {
+                let scale_vec = vdupq_n_f32(row_scales[head_start + h]);
+                acc[h][0] = vaddq_f32(acc[h][0], vmulq_f32(scale_vec, tiles[0]));
+                acc[h][1] = vaddq_f32(acc[h][1], vmulq_f32(scale_vec, tiles[1]));
+            }
+        }
+        let mut strip_finite = vdupq_n_u32(u32::MAX);
+        for head_acc in &acc {
+            for &vec in head_acc {
+                let abs = vandq_u32(vreinterpretq_u32_f32(vec), magnitude);
+                strip_finite = vandq_u32(strip_finite, vcltq_u32(abs, infinity));
+            }
+        }
+        if vminvq_u32(strip_finite) == 0 {
+            return false;
+        }
+        for (h, head_acc) in acc.iter().enumerate() {
+            for (t, &vec) in head_acc.iter().enumerate() {
+                // SAFETY: chan_base + t * 4 + 4 <= DIMENSION.
+                unsafe {
+                    vst1q_f32(
+                        outputs[head_start + h][chan_base + t * 4..].as_mut_ptr(),
+                        vec,
+                    );
+                }
+            }
+        }
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    fn accumulate_buffered_strip_dispatch<const G: usize>(
+        strip_buf: &[[float32x4_t; 2]],
+        scales: &[[f32; G]],
+        chan_base: usize,
+        outputs: &mut [[f32; DIMENSION]; G],
+    ) -> bool {
+        let mut head_start = 0_usize;
+        while head_start < G {
+            let step = (G - head_start).min(6);
+            let ok = match step {
+                1 => accumulate_buffered_strip_heads::<G, 1>(
+                    strip_buf, scales, chan_base, head_start, outputs,
+                ),
+                2 => accumulate_buffered_strip_heads::<G, 2>(
+                    strip_buf, scales, chan_base, head_start, outputs,
+                ),
+                3 => accumulate_buffered_strip_heads::<G, 3>(
+                    strip_buf, scales, chan_base, head_start, outputs,
+                ),
+                4 => accumulate_buffered_strip_heads::<G, 4>(
+                    strip_buf, scales, chan_base, head_start, outputs,
+                ),
+                5 => accumulate_buffered_strip_heads::<G, 5>(
+                    strip_buf, scales, chan_base, head_start, outputs,
+                ),
+                _ => accumulate_buffered_strip_heads::<G, 6>(
+                    strip_buf, scales, chan_base, head_start, outputs,
+                ),
+            };
+            if !ok {
+                return false;
+            }
+            head_start += step;
+        }
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    fn accumulate_strip_pair_buffered<const BITS: u8, const G: usize>(
+        row_chunk: &[u8],
+        scales0: &[[f32; G]],
+        scales1: &[[f32; G]],
+        tables4: Option<FourBitTables>,
+        tables3: Option<ThreeBitStripTables>,
+        outputs: &mut [[[f32; DIMENSION]; G]; 2],
+    ) -> bool {
+        let row_bytes = if BITS == 4 { 128 } else { 96 };
+        let strip_chans = 8_usize;
+        let strip_bytes = if BITS == 4 { 4 } else { 3 };
+        let strips = DIMENSION / strip_chans;
+        let row_count = scales0.len();
+        let mut strip_buf = [[vdupq_n_f32(0.0); 2]; 64];
+        for strip in 0..strips {
+            let chan_base = strip * strip_chans;
+            let byte_off = strip * strip_bytes;
+            for (r, (dst, row)) in strip_buf
+                .iter_mut()
+                .zip(row_chunk.chunks_exact(row_bytes))
+                .enumerate()
+            {
+                if r + 4 < row_count {
+                    prefetch_l1(row_chunk[(r + 4) * row_bytes + byte_off..].as_ptr());
+                }
+                let slice = &row[byte_off..byte_off + strip_bytes];
+                *dst = if BITS == 4 {
+                    let Some(t4) = tables4 else {
+                        return false;
+                    };
+                    unpack_4bit_8(slice, t4)
+                } else {
+                    let Some(t3) = tables3 else {
+                        return false;
+                    };
+                    unpack_3bit_8(slice, t3)
+                };
+            }
+            let active_buf = &strip_buf[..row_count];
+            if !accumulate_buffered_strip_dispatch(active_buf, scales0, chan_base, &mut outputs[0])
+            {
+                return false;
+            }
+            if !accumulate_buffered_strip_dispatch(active_buf, scales1, chan_base, &mut outputs[1])
             {
                 return false;
             }
@@ -2829,25 +3320,26 @@ mod native {
     ) -> bool {
         let row_bytes = if BITS == 4 { 128 } else { 96 };
         let chunk_bytes = 64 * row_bytes;
+        let (tables4, tables3) = build_strip_tables::<BITS>(centroids);
         for ((row_chunk, s0_chunk), s1_chunk) in packed_rows
             .chunks(chunk_bytes)
             .zip(scales0.chunks(64))
             .zip(scales1.chunks(64))
         {
-            if !accumulate_rows_group_neon::<BITS, G>(
-                row_chunk,
-                centroids,
-                s0_chunk,
-                &mut outputs[0],
-            ) {
-                return false;
-            }
-            if !accumulate_rows_group_neon::<BITS, G>(
-                row_chunk,
-                centroids,
-                s1_chunk,
-                &mut outputs[1],
-            ) {
+            let ok = if G <= 2 {
+                accumulate_strip_batch_pair::<BITS, G, 4>(
+                    row_chunk, s0_chunk, s1_chunk, tables4, tables3, outputs,
+                )
+            } else if G == 3 {
+                accumulate_strip_batch_pair::<BITS, G, 2>(
+                    row_chunk, s0_chunk, s1_chunk, tables4, tables3, outputs,
+                )
+            } else {
+                accumulate_strip_pair_buffered::<BITS, G>(
+                    row_chunk, s0_chunk, s1_chunk, tables4, tables3, outputs,
+                )
+            };
+            if !ok {
                 return false;
             }
         }
@@ -4244,7 +4736,90 @@ mod tests {
             verify_batched_group_and_pair::<1>(bits)?;
             verify_batched_group_and_pair::<2>(bits)?;
             verify_batched_group_and_pair::<3>(bits)?;
+            verify_batched_group_and_pair::<4>(bits)?;
             verify_batched_group_and_pair::<6>(bits)?;
+        }
+        Ok(())
+    }
+
+    fn verify_g6_multichunk_len(bits: u8, len: usize) -> Result<(), &'static str> {
+        use super::{PreparedQueryGroup, PreparedQueryPair};
+
+        let centroids = codebook();
+        let row_bytes = DIMENSION * usize::from(bits) / 8;
+        let queries0: [[f32; DIMENSION]; 6] = make_pair_queries(11, 5, 0.03125);
+        let queries1: [[f32; DIMENSION]; 6] = make_pair_queries(17, 7, 0.0625);
+        let refs0: [&[f32; DIMENSION]; 6] = std::array::from_fn(|head| &queries0[head]);
+        let refs1: [&[f32; DIMENSION]; 6] = std::array::from_fn(|head| &queries1[head]);
+        let group_query =
+            PreparedQueryGroup::new(bits, &centroids, refs0).ok_or("finite g6 group query")?;
+        let pair_query =
+            PreparedQueryPair::new(bits, &centroids, refs0, refs1).ok_or("finite g6 pair query")?;
+
+        let mut packed_rows = Vec::with_capacity(len * row_bytes);
+        let mut scales0: Vec<[f32; 6]> = Vec::with_capacity(len);
+        let mut scales1: Vec<[f32; 6]> = Vec::with_capacity(len);
+        for row_idx in 0..len {
+            let offset = u8::try_from((row_idx * 7 + 3) & 0xff).unwrap_or(0);
+            packed_rows.extend_from_slice(&packed(&codes(bits, offset), bits));
+            scales0.push(std::array::from_fn(|head| {
+                let signed = i16::try_from((row_idx * 3 + head * 5) % 19).unwrap_or(0) - 9;
+                f32::from(signed) * 0.0625
+            }));
+            scales1.push(std::array::from_fn(|head| {
+                let signed = i16::try_from((row_idx * 5 + head * 7) % 17).unwrap_or(0) - 8;
+                f32::from(signed) * 0.03125
+            }));
+        }
+
+        let mut actual_scores = vec![[0.0_f32; 6]; len];
+        let mut oracle_scores = vec![[0.0_f32; 6]; len];
+        assert!(group_query.score_rows(&packed_rows, &mut actual_scores));
+        assert!(super::portable_score_rows_group(
+            &packed_rows,
+            bits,
+            &centroids,
+            &refs0,
+            &mut oracle_scores,
+        ));
+        for (actual, expected) in actual_scores.iter().zip(&oracle_scores) {
+            assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+        }
+
+        let mut actual_p0 = vec![[0.0_f32; 6]; len];
+        let mut actual_p1 = vec![[0.0_f32; 6]; len];
+        let mut oracle_p0 = vec![[0.0_f32; 6]; len];
+        let mut oracle_p1 = vec![[0.0_f32; 6]; len];
+        assert!(pair_query.score_rows(&packed_rows, &mut actual_p0, &mut actual_p1));
+        assert!(super::portable_score_rows_pair(
+            &packed_rows,
+            bits,
+            &centroids,
+            &refs0,
+            &refs1,
+            &mut oracle_p0,
+            &mut oracle_p1,
+        ));
+        for ((a0, e0), (a1, e1)) in actual_p0
+            .iter()
+            .zip(&oracle_p0)
+            .zip(actual_p1.iter().zip(&oracle_p1))
+        {
+            assert_eq!(a0.map(f32::to_bits), e0.map(f32::to_bits));
+            assert_eq!(a1.map(f32::to_bits), e1.map(f32::to_bits));
+        }
+
+        verify_batched_value_accumulators(bits, &centroids, &packed_rows, &scales0, &scales1)
+    }
+
+    #[test]
+    fn batched_g6_and_multichunk_match_scalar_oracle_bit_for_bit() -> Result<(), &'static str> {
+        for bits in [3_u8, 4_u8] {
+            verify_batched_group_and_pair::<5>(bits)?;
+            verify_batched_group_and_pair::<8>(bits)?;
+            for len in [4_usize, 5, 127, 128, 129] {
+                verify_g6_multichunk_len(bits, len)?;
+            }
         }
         Ok(())
     }

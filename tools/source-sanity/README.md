@@ -4,7 +4,7 @@
 It is adapted from Runner's native push guard at
 [`20c4064`](https://github.com/symbiogenesis/SwiftBonsai2Runner/tree/20c4064ddf840c79d4bcc06fa46a2ba24c1414b8/tools/ci/src),
 under the same Apache-2.0 license. Prism uses its own workspace, compiler pin and
-workflow policy; Runner's application and owned-language rules do not apply.
+workflow policy. Prism's owned tooling uses Rust and PowerShell 7.6 or later.
 
 The tracked `.githooks/pre-push` invokes
 [Check-PushSanity.ps1](../../.github/ci/Check-PushSanity.ps1). The owner handles
@@ -81,3 +81,20 @@ This screen does not compile candidate application code, run Clippy, run complet
 tests, audit dependencies, benchmark inference or qualify models. Foundation and
 the other owning CI lanes retain those verdicts. Local hooks are bypassable by
 an owner and do not enforce remote repository policy.
+
+## Hosted validation helpers
+
+The Foundation and source-check workflows build helpers from the checked-out
+revision. `prism-ci-policy` selects affected checks and verifies their aggregate
+results. `prism-foundation-shards` binds correctness coverage to Cargo's exact
+test-unit graph. `prism-ci-command` records child status and named Rust test
+receipts, retaining nonblank failure output for diagnosis.
+
+`prism-release-check` verifies the release versions and the Windows executable
+headers and imports. The `source-package`, `inference-efficiency` and
+`runtime-regression` features select the respective hosted helpers and their
+dependencies. The push checker uses its default dependency set.
+
+Prism's source-check workflow audits the complete `Cargo.lock` against a fresh
+RustSec database. Vulnerabilities and yanked entries fail the selected audit job.
+The audit reports upstream maintenance notices for review.

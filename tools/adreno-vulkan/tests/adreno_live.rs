@@ -488,6 +488,10 @@ fn pq2_q8_0_and_ptq1_exact_zero_ulp_parity_sdot_and_portable() -> TestResult {
 
 #[test]
 #[ignore = "Requires live Qualcomm Adreno Vulkan hardware."]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exercises PQ2_0, PTQ1_0, and Q8_0 ceiling cases across 1-token and 64-token paths in one fixture."
+)]
 fn adversarial_accumulator_ceiling_parity_sdot_and_portable() -> TestResult {
     // 1. PQ2_0 x Q8_K integer ceilings (-32_768, +32_512, +16_384) and +-2^24 / (2^24 - 1) FP32 ceilings.
     let cols_pq2 = 768_usize;

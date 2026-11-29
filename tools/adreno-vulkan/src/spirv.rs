@@ -4891,7 +4891,13 @@ pub fn pq2_q8k_gemm_16tok_coalesced_with_acc_sat(
     fused: bool,
     has_residual: bool,
 ) -> Vec<u32> {
-    emit_pq2_q8k_ntok_gemm::<2>(use_sdot, use_sdot_acc_sat, fused, has_residual, false)
+    emit_pq2_q8k_ntok_gemm::<2>(
+        use_sdot,
+        use_sdot_acc_sat,
+        fused,
+        has_residual,
+        NtokTileOrder::RowFirst,
+    )
 }
 
 /// Emits 16-token double-buffered `uvec4` shared-weight `Q8_0` × `Q8_0` prefill GEMM SPIR-V 1.6 words (`(64, 8, 1)`).
@@ -4911,7 +4917,7 @@ pub fn q8_0_q8_0_gemm_16tok_coalesced_with_acc_sat(
     use_sdot: bool,
     use_sdot_acc_sat: bool,
 ) -> Vec<u32> {
-    emit_q8_0_q8_0_ntok_gemm::<2>(use_sdot, use_sdot_acc_sat, false)
+    emit_q8_0_q8_0_ntok_gemm::<2>(use_sdot, use_sdot_acc_sat, NtokTileOrder::RowFirst)
 }
 
 /// Emits 16-token double-buffered `uvec4` shared-weight `PTQ1_0` × `Q8_0` prefill GEMM SPIR-V 1.6 words (`(64, 8, 1)`).
@@ -4932,7 +4938,12 @@ pub fn ptq1_q8_0_gemm_16tok_coalesced_with_acc_sat(
     use_sdot_acc_sat: bool,
     pinned_4lane: bool,
 ) -> Vec<u32> {
-    emit_ptq1_q8_0_ntok_gemm::<2>(use_sdot, use_sdot_acc_sat, pinned_4lane, false)
+    emit_ptq1_q8_0_ntok_gemm::<2>(
+        use_sdot,
+        use_sdot_acc_sat,
+        pinned_4lane,
+        NtokTileOrder::RowFirst,
+    )
 }
 
 struct WorkgroupMultiTokIds<const K: usize> {
@@ -4949,25 +4960,58 @@ struct WorkgroupMultiTokIds<const K: usize> {
     tks: [u32; K],
 }
 
+/// Default row-tile band width (`8` x 64-row tiles = `512` rows) for L2-resident 32-token GEMMs.
+pub const GEMM_L2_ROW_TILE_BAND: u32 = 8;
+
+/// Bijective workgroup remap for L2-banded `[tok_tiles, row_tiles, 1]` dispatches.
+///
+/// Converts `(wid_x, wid_y)` into `(tok_tile, rg)` swept in row-bands of `band_width`
+/// row-tiles so weight and activation strips stay L2-resident across token tiles.
+#[must_use]
+pub const fn banded_tile_coords(
+    wid_x: u32,
+    wid_y: u32,
+    row_tiles: u32,
+    tok_tiles: u32,
+    band_width: u32,
+) -> (u32, u32) {
+    let row_tiles = if row_tiles == 0 { 1 } else { row_tiles };
+    let tok_tiles = if tok_tiles == 0 { 1 } else { tok_tiles };
+    let band_width = if band_width == 0 { 1 } else { band_width };
+    let linear = wid_y * tok_tiles + wid_x;
+    let band_wgs = band_width * tok_tiles;
+    let band = linear / band_wgs;
+    let in_band = linear - band * band_wgs;
+    let band_rg_base = band * band_width;
+    let rem_rgs = if band_rg_base < row_tiles {
+        row_tiles - band_rg_base
+    } else {
+        1
+    };
+    let band_rows = if rem_rgs < band_width {
+        rem_rgs
+    } else {
+        band_width
+    };
+    let tok_tile = in_band / band_rows;
+    let rg = band_rg_base + (in_band - tok_tile * band_rows);
+    (tok_tile, rg)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NtokTileOrder {
+    RowFirst,
+    RowBanded(u32),
+}
+
 fn setup_ntok_workgroup<const K: usize>(
     b: &mut ShaderBuilder,
     push_var: u32,
     tile_words: u32,
-    tok_first_wid: bool,
+    tile_order: NtokTileOrder,
 ) -> WorkgroupMultiTokIds<K> {
     let wid = b.workgroup_id();
     let lid = b.local_invocation_id();
-    let (tok_tile, rg) = if tok_first_wid {
-        (
-            b.load_input_component(wid, 0),
-            b.load_input_component(wid, 1),
-        )
-    } else {
-        (
-            b.load_input_component(wid, 1),
-            b.load_input_component(wid, 0),
-        )
-    };
     let lane = b.load_input_component(lid, 0);
     let wy = b.load_input_component(lid, 1);
 
@@ -4980,6 +5024,50 @@ fn setup_ntok_workgroup<const K: usize>(
     let c_k = b.const_u32(k_u32);
     let c_tok_tile_stride = b.const_u32(8 * k_u32);
     let c64 = b.const_u32(64);
+
+    let (tok_tile, rg) = match tile_order {
+        NtokTileOrder::RowFirst => (
+            b.load_input_component(wid, 1),
+            b.load_input_component(wid, 0),
+        ),
+        NtokTileOrder::RowBanded(band_width) => {
+            let wid_x = b.load_input_component(wid, 0);
+            let wid_y = b.load_input_component(wid, 1);
+            let c1 = b.const_u32(1);
+            let c6 = b.const_u32(6);
+            let c63 = b.const_u32(63);
+            let c_band = b.const_u32(band_width.max(1));
+            let c_tok_m1 = b.const_u32(8 * k_u32 - 1);
+
+            let rows_p = b.uadd(rows, c63);
+            let raw_row_tiles = b.ushr(rows_p, c6);
+            let row_tiles_zero = b.u_lt(raw_row_tiles, c1);
+            let row_tiles = b.select(b.u32_t, row_tiles_zero, c1, raw_row_tiles);
+
+            let toks_p = b.uadd(tokens, c_tok_m1);
+            let raw_tok_tiles = b.udiv(toks_p, c_tok_tile_stride);
+            let tok_tiles_zero = b.u_lt(raw_tok_tiles, c1);
+            let tok_tiles = b.select(b.u32_t, tok_tiles_zero, c1, raw_tok_tiles);
+
+            let y_times_t = b.umul(wid_y, tok_tiles);
+            let linear = b.uadd(y_times_t, wid_x);
+            let band_wgs = b.umul(c_band, tok_tiles);
+            let band = b.udiv(linear, band_wgs);
+            let band_offset = b.umul(band, band_wgs);
+            let in_band = b.usub(linear, band_offset);
+            let band_rg_base = b.umul(band, c_band);
+            let rem_raw = b.usub(row_tiles, band_rg_base);
+            let has_rem = b.u_lt(band_rg_base, row_tiles);
+            let rem_rgs = b.select(b.u32_t, has_rem, rem_raw, c1);
+            let rem_lt_band = b.u_lt(rem_rgs, c_band);
+            let band_rows = b.select(b.u32_t, rem_lt_band, rem_rgs, c_band);
+            let tok_tile = b.udiv(in_band, band_rows);
+            let tok_times_br = b.umul(tok_tile, band_rows);
+            let rg_in_band = b.usub(in_band, tok_times_br);
+            let rg = b.uadd(band_rg_base, rg_in_band);
+            (tok_tile, rg)
+        }
+    };
 
     let tid_hi = b.umul(wy, c64);
     let tid = b.uadd(tid_hi, lane);
@@ -5292,7 +5380,7 @@ fn emit_pq2_q8k_ntok_gemm<const K: usize>(
     use_sdot_acc_sat: bool,
     fused: bool,
     has_residual: bool,
-    tok_first_wid: bool,
+    tile_order: NtokTileOrder,
 ) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
@@ -5302,7 +5390,7 @@ fn emit_pq2_q8k_ntok_gemm<const K: usize>(
     let res_buf = has_residual.then(|| b.storage_buffer(3, ElemType::F32, AccessMode::ReadOnly));
 
     let smem_w = b.workgroup_uvec4_array(2 * 136);
-    let ids = setup_ntok_workgroup::<K>(&mut b, push_var, 544, tok_first_wid);
+    let ids = setup_ntok_workgroup::<K>(&mut b, push_var, 544, tile_order);
 
     b.emit_if(ids.wg_ok, |b| {
         let acc_vars: [u32; K] = std::array::from_fn(|_| b.local_f32_var());
@@ -5366,7 +5454,13 @@ pub fn pq2_q8k_gemm_32tok_coalesced_with_acc_sat(
     fused: bool,
     has_residual: bool,
 ) -> Vec<u32> {
-    emit_pq2_q8k_ntok_gemm::<4>(use_sdot, use_sdot_acc_sat, fused, has_residual, true)
+    emit_pq2_q8k_ntok_gemm::<4>(
+        use_sdot,
+        use_sdot_acc_sat,
+        fused,
+        has_residual,
+        NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND),
+    )
 }
 
 #[expect(
@@ -5432,7 +5526,7 @@ fn emit_q8_0_q8_0_ntok_block<const K: usize>(
 fn emit_q8_0_q8_0_ntok_gemm<const K: usize>(
     use_sdot: bool,
     use_sdot_acc_sat: bool,
-    tok_first_wid: bool,
+    tile_order: NtokTileOrder,
 ) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
@@ -5441,7 +5535,7 @@ fn emit_q8_0_q8_0_ntok_gemm<const K: usize>(
     let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
 
     let smem_w = b.workgroup_uvec4_array(2 * 136);
-    let ids = setup_ntok_workgroup::<K>(&mut b, push_var, 544, tok_first_wid);
+    let ids = setup_ntok_workgroup::<K>(&mut b, push_var, 544, tile_order);
 
     b.emit_if(ids.wg_ok, |b| {
         let acc_vars: [u32; K] = std::array::from_fn(|_| b.local_f32_var());
@@ -5498,7 +5592,11 @@ pub fn q8_0_q8_0_gemm_32tok_coalesced_with_acc_sat(
     use_sdot: bool,
     use_sdot_acc_sat: bool,
 ) -> Vec<u32> {
-    emit_q8_0_q8_0_ntok_gemm::<4>(use_sdot, use_sdot_acc_sat, true)
+    emit_q8_0_q8_0_ntok_gemm::<4>(
+        use_sdot,
+        use_sdot_acc_sat,
+        NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND),
+    )
 }
 
 #[expect(
@@ -5592,7 +5690,7 @@ fn emit_pq2_q8_0_ntok_block<const K: usize>(
 fn emit_pq2_q8_0_ntok_gemm<const K: usize>(
     use_sdot: bool,
     use_sdot_acc_sat: bool,
-    tok_first_wid: bool,
+    tile_order: NtokTileOrder,
 ) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
@@ -5601,7 +5699,7 @@ fn emit_pq2_q8_0_ntok_gemm<const K: usize>(
     let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
 
     let smem_w = b.workgroup_uvec4_array(2 * 136);
-    let ids = setup_ntok_workgroup::<K>(&mut b, push_var, 544, tok_first_wid);
+    let ids = setup_ntok_workgroup::<K>(&mut b, push_var, 544, tile_order);
 
     b.emit_if(ids.wg_ok, |b| {
         let acc_vars: [u32; K] = std::array::from_fn(|_| b.local_f32_var());
@@ -5658,7 +5756,7 @@ pub fn pq2_q8_0_gemm_16tok_coalesced_with_acc_sat(
     use_sdot: bool,
     use_sdot_acc_sat: bool,
 ) -> Vec<u32> {
-    emit_pq2_q8_0_ntok_gemm::<2>(use_sdot, use_sdot_acc_sat, false)
+    emit_pq2_q8_0_ntok_gemm::<2>(use_sdot, use_sdot_acc_sat, NtokTileOrder::RowFirst)
 }
 
 /// Emits 32-token double-buffered `uvec4` shared-weight `PQ2_0` × `Q8_0` prefill GEMM SPIR-V 1.6 (`(64, 8, 1)`).
@@ -5678,7 +5776,11 @@ pub fn pq2_q8_0_gemm_32tok_coalesced_with_acc_sat(
     use_sdot: bool,
     use_sdot_acc_sat: bool,
 ) -> Vec<u32> {
-    emit_pq2_q8_0_ntok_gemm::<4>(use_sdot, use_sdot_acc_sat, true)
+    emit_pq2_q8_0_ntok_gemm::<4>(
+        use_sdot,
+        use_sdot_acc_sat,
+        NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND),
+    )
 }
 
 #[expect(
@@ -5823,15 +5925,11 @@ fn emit_ptq1_q8_0_ntok_block<const K: usize>(
     }
 }
 
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "Internal kernel specialization flags shared across 16tok and 32tok variants."
-)]
 fn emit_ptq1_q8_0_ntok_gemm<const K: usize>(
     use_sdot: bool,
     use_sdot_acc_sat: bool,
     pinned_4lane: bool,
-    tok_first_wid: bool,
+    tile_order: NtokTileOrder,
 ) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
@@ -5840,7 +5938,7 @@ fn emit_ptq1_q8_0_ntok_gemm<const K: usize>(
     let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
 
     let smem_w = b.workgroup_uvec4_array(2 * 112);
-    let ids = setup_ntok_workgroup::<K>(&mut b, push_var, 448, tok_first_wid);
+    let ids = setup_ntok_workgroup::<K>(&mut b, push_var, 448, tile_order);
 
     b.emit_if(ids.wg_ok, |b| {
         let f_zero = b.const_f32(0.0);
@@ -5915,7 +6013,12 @@ pub fn ptq1_q8_0_gemm_32tok_coalesced_with_acc_sat(
     use_sdot_acc_sat: bool,
     pinned_4lane: bool,
 ) -> Vec<u32> {
-    emit_ptq1_q8_0_ntok_gemm::<4>(use_sdot, use_sdot_acc_sat, pinned_4lane, true)
+    emit_ptq1_q8_0_ntok_gemm::<4>(
+        use_sdot,
+        use_sdot_acc_sat,
+        pinned_4lane,
+        NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND),
+    )
 }
 
 struct SplitKGemvIds {
@@ -19166,6 +19269,95 @@ mod tests {
         assert_ne!(shader_digest(&no_sub)?, shader_digest(&with_sub)?);
         assert_eq!(count_opcode(&no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR), 0);
         assert!(count_opcode(&with_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn banded_tile_coords_is_exact_bijection_with_tail_bands() {
+        for row_tiles in [1_u32, 2, 3, 7, 8, 9, 10, 17, 25] {
+            for tok_tiles in [1_u32, 2, 3, 4, 8] {
+                for band_width in [1_u32, 4, 8] {
+                    let total = usize::try_from(row_tiles * tok_tiles).unwrap_or(0);
+                    let mut seen = vec![false; total];
+                    let mut prev_band = 0_u32;
+                    for wid_y in 0..row_tiles {
+                        for wid_x in 0..tok_tiles {
+                            let (tok_tile, rg) =
+                                banded_tile_coords(wid_x, wid_y, row_tiles, tok_tiles, band_width);
+                            assert!(tok_tile < tok_tiles);
+                            assert!(rg < row_tiles);
+                            let idx = usize::try_from(rg * tok_tiles + tok_tile).unwrap_or(0);
+                            assert!(
+                                !seen[idx],
+                                "duplicate ({tok_tile}, {rg}) for {row_tiles}x{tok_tiles} B={band_width}"
+                            );
+                            seen[idx] = true;
+                            if tok_tiles == 1 {
+                                assert_eq!((tok_tile, rg), (0, wid_y));
+                            }
+                            let band = rg / band_width;
+                            assert!(band >= prev_band);
+                            prev_band = band;
+                        }
+                    }
+                    assert!(seen.into_iter().all(|v| v));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn banded_32tok_gemm_spirv_contracts() -> Result<(), Error> {
+        let mut gemm32_specs: Vec<(Vec<u32>, bool, u32)> = Vec::new();
+        for &(use_sdot, use_acc_sat) in &[(false, false), (true, false), (true, true)] {
+            for &pinned in &[false, true] {
+                gemm32_specs.push((
+                    pq2_q8k_gemm_32tok_coalesced_with_acc_sat(
+                        use_sdot,
+                        use_acc_sat,
+                        pinned,
+                        pinned,
+                    ),
+                    use_sdot,
+                    272,
+                ));
+                gemm32_specs.push((
+                    ptq1_q8_0_gemm_32tok_coalesced_with_acc_sat(use_sdot, use_acc_sat, pinned),
+                    use_sdot,
+                    224,
+                ));
+            }
+            gemm32_specs.push((
+                pq2_q8_0_gemm_32tok_coalesced_with_acc_sat(use_sdot, use_acc_sat),
+                use_sdot,
+                272,
+            ));
+            gemm32_specs.push((
+                q8_0_q8_0_gemm_32tok_coalesced_with_acc_sat(use_sdot, use_acc_sat),
+                use_sdot,
+                272,
+            ));
+        }
+        for (words, use_sdot, expected_uvec4_smem) in gemm32_specs {
+            assert_valid_spirv_structure(&words, Some(use_sdot));
+            assert_eq!(shader_digest(&words)?.len(), 64);
+            assert_eq!(extract_local_size(&words)?, [64, 8, 1]);
+            assert_eq!(count_spirv_barriers(&words), 2);
+            let (f32_lens, _, _, uvec4_lens) = workgroup_array_lens_by_elem(&words);
+            assert!(
+                f32_lens.is_empty(),
+                "double-buffered banded 32tok GEMM should not allocate f32 smem_act: {f32_lens:?}"
+            );
+            assert_eq!(uvec4_lens, vec![expected_uvec4_smem]);
+        }
+        assert_ne!(
+            shader_digest(&pq2_q8k_gemm_32tok_coalesced(false, true, false))?,
+            shader_digest(&pq2_q8k_gemm_32tok_coalesced(true, true, false))?
+        );
+        assert_ne!(
+            shader_digest(&pq2_q8_0_gemm_32tok_coalesced_with_acc_sat(true, false))?,
+            shader_digest(&pq2_q8_0_gemm_32tok_coalesced_with_acc_sat(true, true))?
+        );
         Ok(())
     }
 }

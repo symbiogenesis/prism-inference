@@ -4404,14 +4404,11 @@ mod tests {
             bonsai_ternary::PQ2_Q8_0_GROUP_BOUNDS,
             bonsai_ternary::Q8_0_Q8_0_BLOCK_BOUNDS,
         ] {
-            let range = bounds.dot_range().expect("block bounds must not overflow");
             assert!(
-                range.fits_i32(),
-                "shader i32 accumulator must hold {range:?}"
-            );
-            assert!(
-                range.fits_f32_exact_int(),
-                "per-block sum must convert to binary32 exactly: {range:?}"
+                bounds
+                    .dot_range()
+                    .is_some_and(|range| range.fits_i32() && range.fits_f32_exact_int()),
+                "block bounds must fit shader i32 accumulator and exact binary32 conversion"
             );
         }
     }

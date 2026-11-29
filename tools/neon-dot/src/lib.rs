@@ -12,7 +12,7 @@
 mod scaled;
 pub use scaled::{
     Pq2Activation, Pq2I8mmPairBlock, Ptq1Activation, Ptq1PinnedI8mmPairBlock, Q8ActivationBlock,
-    Q8ActivationView,
+    Q8ActivationView, Q8I8mmPairBlock,
 };
 
 pub use bonsai_ternary::{
@@ -1721,6 +1721,82 @@ impl Q8Dotprod {
         })
     }
 
+    /// Returns whether runtime CPU/OS detection enabled `I8MM` (`SMMLA`) on this capability.
+    #[inline]
+    #[must_use]
+    pub const fn has_i8mm(self) -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.i8mm
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            false
+        }
+    }
+
+    /// Appends pre-packed `SMMLA` panels ([`Q8I8mmPairBlock`]) for `(t0, t1)` into `out`
+    /// without clearing prior panels.
+    ///
+    /// Returns `None` for empty, mismatched, or overflowing extents, or nonfinite scales.
+    #[inline]
+    #[must_use]
+    pub fn append_i8mm_pair_blocks<A: Q8ActivationView>(
+        self,
+        t0: &[A],
+        t1: &[A],
+        out: &mut Vec<Q8I8mmPairBlock>,
+    ) -> Option<()> {
+        let _ = self;
+        if !Self::valid_pair_block_inputs(t0, t1) {
+            return None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            aarch64::q8_append_i8mm_pair_blocks(t0, t1, out);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            scaled::portable_append_q8_i8mm_pair_blocks(t0, t1, out);
+        }
+        Some(())
+    }
+
+    /// Pre-packs `SMMLA` panels ([`Q8I8mmPairBlock`]) for `(t0, t1)` into a pre-sized
+    /// destination slice `out`, allowing parallel packing across independent token pairs.
+    ///
+    /// Returns `None` for empty, mismatched, or overflowing extents, or nonfinite scales.
+    #[inline]
+    #[must_use]
+    pub fn pack_i8mm_pair_blocks_into<A: Q8ActivationView>(
+        self,
+        t0: &[A],
+        t1: &[A],
+        out: &mut [Q8I8mmPairBlock],
+    ) -> Option<()> {
+        let _ = self;
+        if out.len() != t0.len() || !Self::valid_pair_block_inputs(t0, t1) {
+            return None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            aarch64::q8_pack_i8mm_pair_blocks_into(t0, t1, out);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            scaled::portable_pack_q8_i8mm_pair_blocks_into(t0, t1, out);
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn valid_pair_block_inputs<A: Q8ActivationView>(t0: &[A], t1: &[A]) -> bool {
+        !t0.is_empty()
+            && t0.len() == t1.len()
+            && t0.len().checked_mul(34).is_some()
+            && t0.iter().chain(t1.iter()).all(|b| b.scale().is_finite())
+    }
+
     /// Consumes `1`, `4`, `8`, or `16` complete 34-byte `Q8_0` weight rows inside one
     /// full-K invocation using [`Q8ActivationBlock`] slices.
     ///
@@ -1809,6 +1885,46 @@ impl Q8Dotprod {
         }
     }
 
+    /// Consumes `8` complete 34-byte `Q8_0` weight rows across `1..=8` tokens using
+    /// pre-packed `(2p, 2p+1)` `I8MM` token-pair panels ([`Q8I8mmPairBlock`]) for pairs
+    /// `0..(tokens.len() / 2)` when `I8MM` is active.
+    ///
+    /// Preserves exact `0 ULP` non-FMA parity and falls back cleanly when `I8MM` is absent
+    /// or `tokens.len() == 1`. Columns `tokens.len()..8` in `out` are zeroed. Returns `None`
+    /// for invalid geometry, panel mismatch, or nonfinite scales/outputs.
+    #[inline]
+    #[must_use]
+    pub fn dot_scaled_8x_tokens_with_panels<A: Q8ActivationView>(
+        &self,
+        rows: [&[u8]; 8],
+        tokens: &[&[A]],
+        panels: &[&[Q8I8mmPairBlock]],
+        out: &mut [[f32; 8]; 8],
+    ) -> Option<()> {
+        if !scaled::valid_q8_0_8x_tokens(rows, tokens) {
+            return None;
+        }
+        let block_count = tokens[0].len();
+        if panels.len() != tokens.len() / 2
+            || !panels
+                .iter()
+                .all(|pair_blocks| pair_blocks.len() == block_count)
+        {
+            return None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            aarch64::q8_0_detected_dot_scaled_8x_tokens_with_panels(
+                *self, rows, tokens, panels, out,
+            )
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = self;
+            scaled::portable_q8_0_8x_tokens_validated(rows, tokens, out)
+        }
+    }
+
     /// Consumes `8` complete 34-byte `Q8_0` weight rows across `1..=4` eight-token
     /// chunks (`8..=32` tokens) inside a single full-K invocation over any
     /// [`Q8ActivationView`] slices, preserving exact `0 ULP` non-FMA parity.
@@ -1861,6 +1977,50 @@ impl Q8Dotprod {
         #[cfg(target_arch = "aarch64")]
         {
             aarch64::q8_0_detected_dot_scaled_8x8_chunks::<A>(self, rows, chunks, outputs)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = self;
+            for (c, o) in chunks.chunks(4).zip(outputs.chunks_mut(4)) {
+                scaled::portable_q8_0_8x8_chunks_validated::<A>(rows, c, o)?;
+            }
+            Some(())
+        }
+    }
+
+    /// Consumes complete `Q8_0` rows across `1..=8` aligned eight-token chunks (`8..=64`
+    /// tokens) using pre-packed `(2p, 2p+1)` `I8MM` token-pair panels ([`Q8I8mmPairBlock`])
+    /// when `I8MM` is active.
+    ///
+    /// Preserves exact `0 ULP` non-FMA parity and falls back cleanly when `I8MM` is absent.
+    /// Returns `None` for unsupported geometry, panel mismatch, or nonfinite scales/outputs.
+    #[inline]
+    #[must_use]
+    pub fn dot_scaled_8x8_chunks_with_panels<A: Q8ActivationView>(
+        self,
+        rows: [&[u8]; 8],
+        chunks: &[[&[A]; 8]],
+        panels: &[[&[Q8I8mmPairBlock]; 4]],
+        outputs: &mut [[[f32; 8]; 8]],
+    ) -> Option<()> {
+        let block_count = scaled::valid_q8_0_8x8_chunks_up_to_8(rows, chunks, outputs.len())?;
+        if panels.len() != chunks.len()
+            || !panels
+                .iter()
+                .flatten()
+                .all(|pair_blocks| pair_blocks.len() == block_count)
+        {
+            return None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if self.i8mm {
+                aarch64::q8_0_detected_dot_scaled_8x8_chunks_with_panels(
+                    self, rows, panels, outputs,
+                )
+            } else {
+                aarch64::q8_0_detected_dot_scaled_8x8_chunks::<A>(self, rows, chunks, outputs)
+            }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {

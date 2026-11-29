@@ -208,6 +208,38 @@ pub(crate) struct ProjectionTile {
         target_feature = "neon"
     ))]
     ptq1_panels_valid: bool,
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    q8_panels: Vec<bonsai_neon_dot::Q8I8mmPairBlock>,
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    q8_panels_tokens: usize,
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    q8_panels_blocks: usize,
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    q8_panels_valid: bool,
 }
 
 impl ProjectionTile {
@@ -468,6 +500,7 @@ impl ProjectionTile {
             if !reuse_prepared {
                 self.pq2_panels_valid = false;
                 self.ptq1_panels_valid = false;
+                self.q8_panels_valid = false;
             }
             #[cfg(all(
                 feature = "experimental-neon",
@@ -563,6 +596,51 @@ impl ProjectionTile {
                         self.ptq1_panels_groups = q8_len;
                     } else {
                         self.ptq1_panels_valid = false;
+                    }
+                }
+            }
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            if tensor.kind == Q8_0
+                && inputs.len() >= 2
+                && columns.is_multiple_of(32)
+                && !matches!(self.backend, MatvecBackend::Scalar)
+                && rows >= 8
+            {
+                let q8_blocks = columns / 32;
+                if self.preparations[..inputs.len()]
+                    .iter()
+                    .all(|scratch| scratch.q8.len() >= q8_blocks)
+                    && let Some(q8_dotprod) = bonsai_neon_dot::Q8Dotprod::detect()
+                    && q8_dotprod.has_i8mm()
+                    && (!self.q8_panels_valid
+                        || self.q8_panels_tokens != inputs.len()
+                        || self.q8_panels_blocks != q8_blocks)
+                {
+                    let total_pairs = inputs.len() / 2;
+                    let preparations = &self.preparations[..inputs.len()];
+                    if pack_pair_panels(
+                        &self.row_parallelism,
+                        &mut self.q8_panels,
+                        bonsai_neon_dot::Q8I8mmPairBlock::zeroed(),
+                        total_pairs,
+                        q8_blocks,
+                        |pair_idx, dst_pair| {
+                            let t0 = &preparations[pair_idx * 2].q8[..q8_blocks];
+                            let t1 = &preparations[pair_idx * 2 + 1].q8[..q8_blocks];
+                            q8_dotprod.pack_i8mm_pair_blocks_into(t0, t1, dst_pair)
+                        },
+                    ) {
+                        self.q8_panels_valid = true;
+                        self.q8_panels_tokens = inputs.len();
+                        self.q8_panels_blocks = q8_blocks;
+                    } else {
+                        self.q8_panels_valid = false;
                     }
                 }
             }
@@ -810,6 +888,25 @@ impl ProjectionTile {
                 let preparations = &self.preparations[..inputs.len()];
                 let mut unused_blocks = 0_u64;
                 if matches!(tensor.kind, Q4_0 | Q8_0) {
+                    #[cfg(all(
+                        feature = "experimental-neon",
+                        target_arch = "aarch64",
+                        target_os = "windows",
+                        target_env = "msvc",
+                        target_feature = "neon"
+                    ))]
+                    let q8_panels_opt = if tensor.kind == Q8_0
+                        && backend != MatvecBackend::Scalar
+                        && columns.is_multiple_of(32)
+                        && self.q8_panels_valid
+                        && self.q8_panels_tokens == inputs.len()
+                        && self.q8_panels_blocks == columns / 32
+                        && self.q8_panels.len() >= (inputs.len() / 2) * (columns / 32)
+                    {
+                        Some(self.q8_panels.as_slice())
+                    } else {
+                        None
+                    };
                     let dot_quant_one =
                         |row: &[u8], decoded: &mut u64| -> Result<[f32; MAX_TILE_TOKENS]> {
                             dot_quantized_tile_row(tensor.kind, row, preparations, backend, decoded)
@@ -821,6 +918,23 @@ impl ProjectionTile {
                         &mut unused_blocks,
                         check,
                         |rows8, decoded| {
+                            #[cfg(all(
+                                feature = "experimental-neon",
+                                target_arch = "aarch64",
+                                target_os = "windows",
+                                target_env = "msvc",
+                                target_feature = "neon"
+                            ))]
+                            if let Some(q8_panels) = q8_panels_opt
+                                && let Some(res) =
+                                    super::neon::dot_q8_0_eight_rows_tile_with_panels::<
+                                        MAX_TILE_TOKENS,
+                                    >(
+                                        rows8, preparations, q8_panels, columns / 32
+                                    )
+                            {
+                                return res;
+                            }
                             if let Some(res) = dot::dot_quantized_eight_rows::<MAX_TILE_TOKENS>(
                                 tensor.kind,
                                 rows8,
@@ -3031,6 +3145,65 @@ mod tests {
                     for (a, b) in serial_tile.ptq1_panels.iter().zip(&par_tile.ptq1_panels) {
                         assert_eq!(a.planes, b.planes);
                         assert_eq!(a.scales.map(f32::to_bits), b.scales.map(f32::to_bits));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_panel_token_counts_match_scalar_bits() -> Result<()> {
+        let columns = 256_usize;
+        let rows = 16_usize;
+        for kind in [PQ2, PTQ1, Q8_0] {
+            let block_width = if kind == Q8_0 { 32 } else { 128 };
+            let blocks_per_row = columns / block_width;
+            let mut data = Vec::new();
+            for row in 0..rows {
+                for blk in 0..blocks_per_row {
+                    let mut raw = [0_u8; 34];
+                    let scale = u16::try_from(0x3400_usize + ((row * 5 + blk) % 16) * 0x10)?;
+                    raw[..2].copy_from_slice(&scale.to_le_bytes());
+                    for (idx, slot) in raw[2..].iter_mut().enumerate() {
+                        *slot = if kind == PTQ1 {
+                            [0x00, 0x55, 0x66, 0x99, 0xaa][(row + blk + idx) % 5]
+                        } else {
+                            u8::try_from((row * 29 + blk * 13 + idx * 7) & 0xff)?
+                        };
+                    }
+                    if kind == PTQ1 {
+                        data.extend_from_slice(&bonsai_ternary::pack_ptq(&raw)?);
+                    } else {
+                        data.extend_from_slice(&raw);
+                    }
+                }
+            }
+            let tensor = Tensor {
+                name: format!("panel-toks-{kind}"),
+                dimensions: vec![columns, rows],
+                kind,
+                data: Arc::<[u8]>::from(data).into(),
+            };
+            let pinned_modes: &[bool] = if kind == Q8_0 {
+                &[false]
+            } else {
+                &[false, true]
+            };
+            for tok_count in [2_usize, 3, 5, 7, 8, 9, 16, 32] {
+                let inputs = make_f32_inputs(tok_count, columns, 73 + tok_count);
+                for &pinned in pinned_modes {
+                    let mut scalar_tile = ProjectionTile::with_backend(MatvecBackend::Scalar);
+                    let mut neon_tile =
+                        ProjectionTile::with_backend(MatvecBackend::ExperimentalNeon);
+                    let mut expected = vec![Vec::new(); tok_count];
+                    let mut actual = vec![Vec::new(); tok_count];
+                    scalar_tile.project(&tensor, &inputs, &mut expected, pinned, &|| Ok(()))?;
+                    neon_tile.project(&tensor, &inputs, &mut actual, pinned, &|| Ok(()))?;
+                    for (exp_tok, act_tok) in expected.iter().zip(&actual) {
+                        let eb: Vec<u32> = exp_tok.iter().copied().map(f32::to_bits).collect();
+                        let ab: Vec<u32> = act_tok.iter().copied().map(f32::to_bits).collect();
+                        assert_eq!(eb, ab, "kind={kind} tok_count={tok_count} pinned={pinned}");
                     }
                 }
             }

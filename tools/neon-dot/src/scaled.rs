@@ -120,6 +120,35 @@ impl Ptq1PinnedI8mmPairBlock {
     }
 }
 
+/// Pre-packed two-token `I8MM` (`SMMLA`) activation panel for one 32-element `Q8_0` block.
+///
+/// Interleaves token pairs `(2p, 2p+1)` once per projection tile via `pair_s8_lo_hi`
+/// so inner `SMMLA` loops consume contiguous 16-byte halves with zero permutes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Q8I8mmPairBlock {
+    /// Four pre-interleaved `(h0_lo, h0_hi, h1_lo, h1_hi)` 16-byte `SMMLA` panels.
+    pub planes: [[i8; 16]; 4],
+    /// Original `f32` activation scales `[t0.scale(), t1.scale()]` for the token pair.
+    pub scales: [f32; 2],
+}
+
+const _: () = assert!(size_of::<Q8I8mmPairBlock>() == 72);
+const _: () = assert!(core::mem::offset_of!(Q8I8mmPairBlock, planes) == 0);
+const _: () = assert!(core::mem::offset_of!(Q8I8mmPairBlock, scales) == 64);
+
+impl Q8I8mmPairBlock {
+    /// Returns a zeroed [`Q8I8mmPairBlock`].
+    #[inline]
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            planes: [[0_i8; 16]; 4],
+            scales: [0.0; 2],
+        }
+    }
+}
+
 impl Ptq1Activation {
     /// Returns a zeroed [`Ptq1Activation`] block.
     #[inline]
@@ -585,6 +614,48 @@ pub(super) fn portable_pack_ptq1_pinned_i8mm_pair_blocks_into<A: Q8ActivationVie
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
+fn portable_pack_q8_i8mm_pair_block<A: Q8ActivationView>(b0: &A, b1: &A) -> Q8I8mmPairBlock {
+    let v0 = b0.values();
+    let v1 = b1.values();
+    let mut planes = [[0_i8; 16]; 4];
+    planes[0][..8].copy_from_slice(&v0[0..8]);
+    planes[0][8..].copy_from_slice(&v1[0..8]);
+    planes[1][..8].copy_from_slice(&v0[8..16]);
+    planes[1][8..].copy_from_slice(&v1[8..16]);
+    planes[2][..8].copy_from_slice(&v0[16..24]);
+    planes[2][8..].copy_from_slice(&v1[16..24]);
+    planes[3][..8].copy_from_slice(&v0[24..32]);
+    planes[3][8..].copy_from_slice(&v1[24..32]);
+    Q8I8mmPairBlock {
+        planes,
+        scales: [b0.scale(), b1.scale()],
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub(super) fn portable_append_q8_i8mm_pair_blocks<A: Q8ActivationView>(
+    t0: &[A],
+    t1: &[A],
+    out: &mut Vec<Q8I8mmPairBlock>,
+) {
+    out.reserve(t0.len());
+    for (b0, b1) in t0.iter().zip(t1.iter()) {
+        out.push(portable_pack_q8_i8mm_pair_block(b0, b1));
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub(super) fn portable_pack_q8_i8mm_pair_blocks_into<A: Q8ActivationView>(
+    t0: &[A],
+    t1: &[A],
+    out: &mut [Q8I8mmPairBlock],
+) {
+    for (dst, (b0, b1)) in out.iter_mut().zip(t0.iter().zip(t1.iter())) {
+        *dst = portable_pack_q8_i8mm_pair_block(b0, b1);
+    }
+}
+
 pub(super) fn valid_q8_0_activation<A: Q8ActivationView>(activation: &[A]) -> Option<usize> {
     let block_count = activation.len();
     if block_count == 0
@@ -645,6 +716,23 @@ pub(super) fn valid_q8_0_8x8_chunks<A: Q8ActivationView>(
         && chunks.iter().flatten().all(|tok| {
             tok.len() == block_count && tok.iter().all(|block| block.scale().is_finite())
         })
+}
+
+pub(super) fn valid_q8_0_8x8_chunks_up_to_8<A: Q8ActivationView>(
+    rows: [&[u8]; 8],
+    chunks: &[[&[A]; 8]],
+    outputs_len: usize,
+) -> Option<usize> {
+    let first_blocks = chunks.first().map(|chunk| chunk[0].len())?;
+    if chunks.len() > 8
+        || outputs_len != chunks.len()
+        || !chunks
+            .chunks(4)
+            .all(|c| c[0][0].len() == first_blocks && valid_q8_0_8x8_chunks(rows, c, c.len()))
+    {
+        return None;
+    }
+    Some(first_blocks)
 }
 
 #[cfg(any(test, not(target_arch = "aarch64")))]
@@ -3935,6 +4023,178 @@ mod tests {
             for (out_r, sen_r) in out_c.iter().zip(sen_c.iter()) {
                 assert_eq!(out_r.map(f32::to_bits), sen_r.map(f32::to_bits));
             }
+        }
+    }
+
+    #[test]
+    fn x1_q8_0_i8mm_panels_match_portable_across_tokens_and_chunks() {
+        let Some(caps) = q8_0_test_caps() else {
+            return;
+        };
+
+        for (seed, block_count) in [1_usize, 3, 8, 9, 16, 40].into_iter().enumerate() {
+            let (rows, acts) = sample_q8_0_fixture(block_count, 32, seed + 17);
+            let row_refs: [&[u8]; 8] = std::array::from_fn(|r| rows[r].as_slice());
+            let act_refs: [&[super::Q8ActivationBlock]; 8] =
+                std::array::from_fn(|t| acts[t].as_slice());
+
+            for tok_count in 1..=8_usize {
+                let slice = &act_refs[..tok_count];
+                let mut exp = [[0.0_f32; 8]; 8];
+                assert!(portable_q8_0_8x_tokens_validated(row_refs, slice, &mut exp).is_some());
+
+                for &cap in &caps {
+                    let pair_count = tok_count / 2;
+                    let mut packed =
+                        vec![super::Q8I8mmPairBlock::zeroed(); pair_count * block_count];
+                    for p in 0..pair_count {
+                        let start = p * block_count;
+                        assert!(
+                            cap.pack_i8mm_pair_blocks_into(
+                                slice[2 * p],
+                                slice[2 * p + 1],
+                                &mut packed[start..start + block_count],
+                            )
+                            .is_some()
+                        );
+                    }
+                    let panel_refs: Vec<&[super::Q8I8mmPairBlock]> = (0..pair_count)
+                        .map(|p| &packed[p * block_count..(p + 1) * block_count])
+                        .collect();
+
+                    let mut got = [[f32::NAN; 8]; 8];
+                    assert!(
+                        cap.dot_scaled_8x_tokens_with_panels(
+                            row_refs,
+                            slice,
+                            &panel_refs,
+                            &mut got
+                        )
+                        .is_some()
+                    );
+                    for r in 0..8 {
+                        assert_eq!(exp[r].map(f32::to_bits), got[r].map(f32::to_bits));
+                        assert!(got[r][tok_count..].iter().all(|v| v.to_bits() == 0));
+                    }
+                }
+            }
+
+            let chunk_slices: [[&[super::Q8ActivationBlock]; 8]; 8] = std::array::from_fn(|c| {
+                std::array::from_fn(|t| acts[(c * 8 + t) % acts.len()].as_slice())
+            });
+            for count in [1_usize, 2, 4, 8] {
+                let active_chunks = &chunk_slices[..count];
+                let mut expected = vec![[[0.0_f32; 8]; 8]; count];
+                for (c_chunk, e_chunk) in active_chunks.chunks(4).zip(expected.chunks_mut(4)) {
+                    assert!(
+                        super::portable_q8_0_8x8_chunks_validated(row_refs, c_chunk, e_chunk)
+                            .is_some()
+                    );
+                }
+
+                for &cap in &caps {
+                    let mut packed = Vec::new();
+                    for chunk in active_chunks {
+                        for p in 0..4 {
+                            assert!(
+                                cap.append_i8mm_pair_blocks(
+                                    chunk[2 * p],
+                                    chunk[2 * p + 1],
+                                    &mut packed,
+                                )
+                                .is_some()
+                            );
+                        }
+                    }
+                    let panel_chunks: Vec<[&[super::Q8I8mmPairBlock]; 4]> = (0..count)
+                        .map(|c| {
+                            std::array::from_fn(|p| {
+                                let start = (c * 4 + p) * block_count;
+                                &packed[start..start + block_count]
+                            })
+                        })
+                        .collect();
+                    let mut actual = vec![[[f32::NAN; 8]; 8]; count];
+                    assert!(
+                        cap.dot_scaled_8x8_chunks_with_panels(
+                            row_refs,
+                            active_chunks,
+                            &panel_chunks,
+                            &mut actual,
+                        )
+                        .is_some()
+                    );
+                    for (e, a) in expected.iter().zip(actual.iter()) {
+                        for r in 0..8 {
+                            assert_eq!(e[r].map(f32::to_bits), a[r].map(f32::to_bits));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn x1_q8_0_i8mm_panels_reject_bad_scales_and_mismatch() {
+        let Some(caps) = q8_0_test_caps() else {
+            return;
+        };
+        let block_count = 3;
+        let (rows, acts) = sample_q8_0_fixture(block_count, 16, 77);
+        let row_refs: [&[u8]; 8] = std::array::from_fn(|r| rows[r].as_slice());
+        let tok_slices: [&[super::Q8ActivationBlock]; 7] =
+            std::array::from_fn(|t| acts[t].as_slice());
+        let mut packed = vec![super::Q8I8mmPairBlock::zeroed(); 3 * block_count];
+        for p in 0..3 {
+            assert!(
+                caps[0]
+                    .pack_i8mm_pair_blocks_into(
+                        tok_slices[2 * p],
+                        tok_slices[2 * p + 1],
+                        &mut packed[p * block_count..(p + 1) * block_count],
+                    )
+                    .is_some()
+            );
+        }
+        let panel_refs: [&[super::Q8I8mmPairBlock]; 3] = [
+            &packed[..block_count],
+            &packed[block_count..2 * block_count],
+            &packed[2 * block_count..3 * block_count],
+        ];
+        let sentinel = [[33.25_f32; 8]; 8];
+        for bad_f16 in [0x7e00_u16, 0x7c00, 0xfc00] {
+            let mut bad_rows = rows.clone();
+            bad_rows[5][34..36].copy_from_slice(&bad_f16.to_le_bytes());
+            let bad_refs: [&[u8]; 8] = std::array::from_fn(|r| bad_rows[r].as_slice());
+            for &cap in &caps {
+                let mut out = sentinel;
+                assert!(
+                    cap.dot_scaled_8x_tokens_with_panels(
+                        bad_refs,
+                        &tok_slices,
+                        &panel_refs,
+                        &mut out,
+                    )
+                    .is_none()
+                );
+                for r in 0..8 {
+                    assert_eq!(out[r].map(f32::to_bits), sentinel[r].map(f32::to_bits));
+                }
+            }
+        }
+        let mut out = sentinel;
+        assert!(
+            caps[0]
+                .dot_scaled_8x_tokens_with_panels(
+                    row_refs,
+                    &tok_slices,
+                    &panel_refs[..2],
+                    &mut out,
+                )
+                .is_none()
+        );
+        for r in 0..8 {
+            assert_eq!(out[r].map(f32::to_bits), sentinel[r].map(f32::to_bits));
         }
     }
 }

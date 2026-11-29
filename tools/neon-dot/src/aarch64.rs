@@ -9228,6 +9228,67 @@ pub(super) fn ptq1_detected_dot_scaled_8x8_chunks<
 }
 
 #[inline]
+#[target_feature(enable = "neon")]
+fn pack_q8_i8mm_pair_block<A: super::Q8ActivationView>(b0: &A, b1: &A) -> super::Q8I8mmPairBlock {
+    let h0 = b0.values().as_chunks::<16>().0;
+    let h1 = b1.values().as_chunks::<16>().0;
+    let (a_h0_lo, a_h0_hi) = pair_s8_lo_hi(load_s8x16(&h0[0]), load_s8x16(&h1[0]));
+    let (a_h1_lo, a_h1_hi) = pair_s8_lo_hi(load_s8x16(&h0[1]), load_s8x16(&h1[1]));
+    let mut planes = [[0_i8; 16]; 4];
+    store_s8x16(a_h0_lo, &mut planes[0]);
+    store_s8x16(a_h0_hi, &mut planes[1]);
+    store_s8x16(a_h1_lo, &mut planes[2]);
+    store_s8x16(a_h1_hi, &mut planes[3]);
+    super::Q8I8mmPairBlock {
+        planes,
+        scales: [b0.scale(), b1.scale()],
+    }
+}
+
+#[inline]
+pub(super) fn q8_append_i8mm_pair_blocks<A: super::Q8ActivationView>(
+    t0: &[A],
+    t1: &[A],
+    out: &mut Vec<super::Q8I8mmPairBlock>,
+) {
+    // SAFETY: Baseline NEON is mandatory on `aarch64` targets and caller verified matching extents.
+    unsafe { append_q8_i8mm_pair_blocks_neon(t0, t1, out) };
+}
+
+#[inline]
+pub(super) fn q8_pack_i8mm_pair_blocks_into<A: super::Q8ActivationView>(
+    t0: &[A],
+    t1: &[A],
+    out: &mut [super::Q8I8mmPairBlock],
+) {
+    // SAFETY: Baseline NEON is mandatory on `aarch64` targets and caller verified matching extents.
+    unsafe { pack_q8_i8mm_pair_blocks_into_neon(t0, t1, out) };
+}
+
+#[target_feature(enable = "neon")]
+fn append_q8_i8mm_pair_blocks_neon<A: super::Q8ActivationView>(
+    t0: &[A],
+    t1: &[A],
+    out: &mut Vec<super::Q8I8mmPairBlock>,
+) {
+    out.reserve(t0.len());
+    for (b0, b1) in t0.iter().zip(t1.iter()) {
+        out.push(pack_q8_i8mm_pair_block(b0, b1));
+    }
+}
+
+#[target_feature(enable = "neon")]
+fn pack_q8_i8mm_pair_blocks_into_neon<A: super::Q8ActivationView>(
+    t0: &[A],
+    t1: &[A],
+    out: &mut [super::Q8I8mmPairBlock],
+) {
+    for (dst, (b0, b1)) in out.iter_mut().zip(t0.iter().zip(t1.iter())) {
+        *dst = pack_q8_i8mm_pair_block(b0, b1);
+    }
+}
+
+#[inline]
 #[target_feature(enable = "neon,i8mm")]
 fn load_q8_0_row_pair_packed(b0: &[u8; 34], b1: &[u8; 34]) -> [int8x16_t; 4] {
     let h0 = b0[2..34].as_chunks::<16>().0;
@@ -9245,59 +9306,53 @@ fn load_q8_0_row_pair_packed(b0: &[u8; 34], b1: &[u8; 34]) -> [int8x16_t; 4] {
 
 #[inline]
 #[target_feature(enable = "neon,i8mm")]
-fn q8_0_row_pair_i8mm<const PAIRS: usize, const HAS_ODD: bool, A: super::Q8ActivationView>(
-    pair_blocks: [&[u8; 34]; 2],
-    pair_scales: [f32; 2],
-    tokens: &[&[A]],
-    block_idx: usize,
-    mut acc_pairs: [core::arch::aarch64::float32x4_t; PAIRS],
-    mut acc_odd: core::arch::aarch64::float32x4_t,
-) -> (
-    [core::arch::aarch64::float32x4_t; PAIRS],
-    core::arch::aarch64::float32x4_t,
-) {
-    use core::arch::aarch64::{vcvtq_f32_s32, vdupq_n_s8, vmulq_f32};
-    let [w_h0_lo, w_h0_hi, w_h1_lo, w_h1_hi] =
-        load_q8_0_row_pair_packed(pair_blocks[0], pair_blocks[1]);
-    let rs = load_f32x4_neon(&[
-        pair_scales[0],
-        pair_scales[0],
-        pair_scales[1],
-        pair_scales[1],
-    ]);
-    for p in 0..PAIRS {
-        let act0 = &tokens[2 * p][block_idx];
-        let act1 = &tokens[2 * p + 1][block_idx];
-        let a0_halves = act0.values().as_chunks::<16>().0;
-        let a1_halves = act1.values().as_chunks::<16>().0;
-        let (a_h0_lo, a_h0_hi) =
-            pair_s8_lo_hi(load_s8x16(&a0_halves[0]), load_s8x16(&a1_halves[0]));
-        let mut int_dot = smmla_s32(vdupq_n_s32(0), w_h0_lo, a_h0_lo);
-        int_dot = smmla_s32(int_dot, w_h0_hi, a_h0_hi);
-        let (a_h1_lo, a_h1_hi) =
-            pair_s8_lo_hi(load_s8x16(&a0_halves[1]), load_s8x16(&a1_halves[1]));
-        int_dot = smmla_s32(int_dot, w_h1_lo, a_h1_lo);
-        int_dot = smmla_s32(int_dot, w_h1_hi, a_h1_hi);
-        let as0 = act0.scale();
-        let as1 = act1.scale();
-        let d = vmulq_f32(rs, load_f32x4_neon(&[as0, as1, as0, as1]));
-        acc_pairs[p] = f32x4_scale_step::<false>(acc_pairs[p], d, vcvtq_f32_s32(int_dot));
-    }
-    if HAS_ODD {
-        let odd_act = &tokens[PAIRS * 2][block_idx];
-        let a_halves = odd_act.values().as_chunks::<16>().0;
-        let zero = vdupq_n_s8(0);
-        let (a_h0_lo, a_h0_hi) = pair_s8_lo_hi(load_s8x16(&a_halves[0]), zero);
-        let mut int_dot = smmla_s32(vdupq_n_s32(0), w_h0_lo, a_h0_lo);
-        int_dot = smmla_s32(int_dot, w_h0_hi, a_h0_hi);
-        let (a_h1_lo, a_h1_hi) = pair_s8_lo_hi(load_s8x16(&a_halves[1]), zero);
-        int_dot = smmla_s32(int_dot, w_h1_lo, a_h1_lo);
-        int_dot = smmla_s32(int_dot, w_h1_hi, a_h1_hi);
-        let as_odd = odd_act.scale();
-        let d = vmulq_f32(rs, load_f32x4_neon(&[as_odd, 0.0, as_odd, 0.0]));
-        acc_odd = f32x4_scale_step::<false>(acc_odd, d, vcvtq_f32_s32(int_dot));
-    }
-    (acc_pairs, acc_odd)
+fn q8_0_pair_smmla_step(
+    w_packed: [int8x16_t; 4],
+    a_planes: [int8x16_t; 4],
+    as_vec: core::arch::aarch64::float32x4_t,
+    rs: core::arch::aarch64::float32x4_t,
+    zero_s32: int32x4_t,
+    acc: core::arch::aarch64::float32x4_t,
+) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::{vcvtq_f32_s32, vmulq_f32};
+    let mut int_dot = smmla_s32(zero_s32, w_packed[0], a_planes[0]);
+    int_dot = smmla_s32(int_dot, w_packed[1], a_planes[1]);
+    int_dot = smmla_s32(int_dot, w_packed[2], a_planes[2]);
+    int_dot = smmla_s32(int_dot, w_packed[3], a_planes[3]);
+    let d = vmulq_f32(rs, as_vec);
+    f32x4_scale_step::<false>(acc, d, vcvtq_f32_s32(int_dot))
+}
+
+#[inline]
+#[target_feature(enable = "neon,i8mm")]
+fn q8_0_pair_load_token_planes<A: super::Q8ActivationView>(
+    act0: &A,
+    act1: &A,
+) -> ([int8x16_t; 4], core::arch::aarch64::float32x4_t) {
+    let a0_halves = act0.values().as_chunks::<16>().0;
+    let a1_halves = act1.values().as_chunks::<16>().0;
+    let (a_h0_lo, a_h0_hi) = pair_s8_lo_hi(load_s8x16(&a0_halves[0]), load_s8x16(&a1_halves[0]));
+    let (a_h1_lo, a_h1_hi) = pair_s8_lo_hi(load_s8x16(&a0_halves[1]), load_s8x16(&a1_halves[1]));
+    (
+        [a_h0_lo, a_h0_hi, a_h1_lo, a_h1_hi],
+        load_f32x2_dup_neon(&[act0.scale(), act1.scale()]),
+    )
+}
+
+#[inline]
+#[target_feature(enable = "neon,i8mm")]
+fn q8_0_pair_load_panel_planes(
+    panel: &super::Q8I8mmPairBlock,
+) -> ([int8x16_t; 4], core::arch::aarch64::float32x4_t) {
+    (
+        [
+            load_s8x16(&panel.planes[0]),
+            load_s8x16(&panel.planes[1]),
+            load_s8x16(&panel.planes[2]),
+            load_s8x16(&panel.planes[3]),
+        ],
+        load_f32x2_dup_neon(&panel.scales),
+    )
 }
 
 #[inline]
@@ -9325,6 +9380,116 @@ fn store_q8_0_pair_outputs<const PAIRS: usize, const HAS_ODD: bool>(
 }
 
 #[target_feature(enable = "neon,i8mm")]
+fn q8_0_scaled_8x_pairs_impl_i8mm<
+    const PAIRS: usize,
+    const HAS_ODD: bool,
+    const USE_PANELS: bool,
+    A: super::Q8ActivationView,
+>(
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    panels: &[&[super::Q8I8mmPairBlock]],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    use core::arch::aarch64::{
+        vand_u16, vcvt_f32_f16, vdup_n_u16, vdupq_n_f32, vdupq_n_s8, vmax_u16, vmaxv_u16,
+        vreinterpret_f16_u16, vzip1q_f32, vzip2q_f32,
+    };
+    let block_count = tokens[0].len();
+    let row_chunks = rows.map(|row| row.as_chunks::<34>().0);
+    let mut tmp = [[0.0_f32; 8]; 8];
+    let zero_s32 = vdupq_n_s32(0);
+    let zero_s8 = vdupq_n_s8(0);
+    let mask_7fff = vdup_n_u16(0x7fff);
+    let mut umax_scales = vdup_n_u16(0);
+
+    for row_half in 0..2 {
+        let rbase = row_half * 4;
+        let half_chunks: [&[[u8; 34]]; 4] = [
+            row_chunks[rbase],
+            row_chunks[rbase + 1],
+            row_chunks[rbase + 2],
+            row_chunks[rbase + 3],
+        ];
+        let mut acc0 = [vdupq_n_f32(0.0); PAIRS];
+        let mut acc1 = [vdupq_n_f32(0.0); PAIRS];
+        let mut odd0 = vdupq_n_f32(0.0);
+        let mut odd1 = vdupq_n_f32(0.0);
+
+        for block_idx in 0..block_count {
+            prefetch_row_blocks(&half_chunks, block_idx, block_count);
+            let blocks = [
+                &half_chunks[0][block_idx],
+                &half_chunks[1][block_idx],
+                &half_chunks[2][block_idx],
+                &half_chunks[3][block_idx],
+            ];
+            let scale_u16 = load_f16_scales_x4_pq2(blocks);
+            umax_scales = vmax_u16(umax_scales, vand_u16(scale_u16, mask_7fff));
+            let row_scales = vcvt_f32_f16(vreinterpret_f16_u16(scale_u16));
+            let rs01 = vzip1q_f32(row_scales, row_scales);
+            let rs23 = vzip2q_f32(row_scales, row_scales);
+            let w0 = load_q8_0_row_pair_packed(blocks[0], blocks[1]);
+            let w1 = load_q8_0_row_pair_packed(blocks[2], blocks[3]);
+
+            for p in 0..PAIRS {
+                let (a_planes, as_vec) = if USE_PANELS {
+                    if block_idx + 2 < block_count {
+                        let ptr = panels[p][block_idx + 2].planes.as_ptr().cast::<u8>();
+                        prefetch_l1(ptr);
+                        prefetch_l1(ptr.wrapping_add(64));
+                    }
+                    q8_0_pair_load_panel_planes(&panels[p][block_idx])
+                } else {
+                    if block_idx + 2 < block_count {
+                        prefetch_l1(tokens[2 * p][block_idx + 2].values().as_ptr().cast::<u8>());
+                        prefetch_l1(
+                            tokens[2 * p + 1][block_idx + 2]
+                                .values()
+                                .as_ptr()
+                                .cast::<u8>(),
+                        );
+                    }
+                    q8_0_pair_load_token_planes(
+                        &tokens[2 * p][block_idx],
+                        &tokens[2 * p + 1][block_idx],
+                    )
+                };
+                acc0[p] = q8_0_pair_smmla_step(w0, a_planes, as_vec, rs01, zero_s32, acc0[p]);
+                acc1[p] = q8_0_pair_smmla_step(w1, a_planes, as_vec, rs23, zero_s32, acc1[p]);
+            }
+            if HAS_ODD {
+                let odd_act = &tokens[PAIRS * 2][block_idx];
+                if block_idx + 2 < block_count {
+                    prefetch_l1(
+                        tokens[PAIRS * 2][block_idx + 2]
+                            .values()
+                            .as_ptr()
+                            .cast::<u8>(),
+                    );
+                }
+                let a_halves = odd_act.values().as_chunks::<16>().0;
+                let (a_h0_lo, a_h0_hi) = pair_s8_lo_hi(load_s8x16(&a_halves[0]), zero_s8);
+                let (a_h1_lo, a_h1_hi) = pair_s8_lo_hi(load_s8x16(&a_halves[1]), zero_s8);
+                let a_planes = [a_h0_lo, a_h0_hi, a_h1_lo, a_h1_hi];
+                let as_odd = odd_act.scale();
+                let as_vec = load_f32x4_neon(&[as_odd, 0.0, as_odd, 0.0]);
+                odd0 = q8_0_pair_smmla_step(w0, a_planes, as_vec, rs01, zero_s32, odd0);
+                odd1 = q8_0_pair_smmla_step(w1, a_planes, as_vec, rs23, zero_s32, odd1);
+            }
+        }
+        store_q8_0_pair_outputs::<PAIRS, HAS_ODD>(rbase, acc0, odd0, &mut tmp);
+        store_q8_0_pair_outputs::<PAIRS, HAS_ODD>(rbase + 2, acc1, odd1, &mut tmp);
+    }
+
+    if vmaxv_u16(umax_scales) >= 0x7c00 || !tmp.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    *out = tmp;
+    Some(())
+}
+
+#[target_feature(enable = "neon,i8mm")]
 fn q8_0_scaled_8x_pairs_i8mm<
     const PAIRS: usize,
     const HAS_ODD: bool,
@@ -9334,63 +9499,27 @@ fn q8_0_scaled_8x_pairs_i8mm<
     tokens: &[&[A]],
     out: &mut [[f32; 8]; 8],
 ) -> Option<()> {
-    use core::arch::aarch64::vdupq_n_f32;
-    let block_count = tokens[0].len();
-    let row_chunks = rows.map(|row| row.as_chunks::<34>().0);
-    let mut acc0 = [vdupq_n_f32(0.0); PAIRS];
-    let mut acc1 = [vdupq_n_f32(0.0); PAIRS];
-    let mut acc2 = [vdupq_n_f32(0.0); PAIRS];
-    let mut acc3 = [vdupq_n_f32(0.0); PAIRS];
-    let mut odd0 = vdupq_n_f32(0.0);
-    let mut odd1 = vdupq_n_f32(0.0);
-    let mut odd2 = vdupq_n_f32(0.0);
-    let mut odd3 = vdupq_n_f32(0.0);
-    for (block_idx, _) in row_chunks[0].iter().enumerate().take(block_count) {
-        let blocks: [&[u8; 34]; 8] = std::array::from_fn(|r| &row_chunks[r][block_idx]);
-        let [rs_lo, rs_hi] = widen_row_scales_f16(&blocks)?;
-        (acc0, odd0) = q8_0_row_pair_i8mm::<PAIRS, HAS_ODD, A>(
-            [blocks[0], blocks[1]],
-            [rs_lo[0], rs_lo[1]],
-            tokens,
-            block_idx,
-            acc0,
-            odd0,
-        );
-        (acc1, odd1) = q8_0_row_pair_i8mm::<PAIRS, HAS_ODD, A>(
-            [blocks[2], blocks[3]],
-            [rs_lo[2], rs_lo[3]],
-            tokens,
-            block_idx,
-            acc1,
-            odd1,
-        );
-        (acc2, odd2) = q8_0_row_pair_i8mm::<PAIRS, HAS_ODD, A>(
-            [blocks[4], blocks[5]],
-            [rs_hi[0], rs_hi[1]],
-            tokens,
-            block_idx,
-            acc2,
-            odd2,
-        );
-        (acc3, odd3) = q8_0_row_pair_i8mm::<PAIRS, HAS_ODD, A>(
-            [blocks[6], blocks[7]],
-            [rs_hi[2], rs_hi[3]],
-            tokens,
-            block_idx,
-            acc3,
-            odd3,
-        );
+    q8_0_scaled_8x_pairs_impl_i8mm::<PAIRS, HAS_ODD, false, A>(rows, tokens, &[], out)
+}
+
+#[target_feature(enable = "neon,i8mm")]
+fn q8_0_scaled_8x_tokens_panels_i8mm<A: super::Q8ActivationView>(
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    panels: &[&[super::Q8I8mmPairBlock]],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    match tokens.len() {
+        1 => q8_0_scaled_8x_pairs_impl_i8mm::<0, true, false, A>(rows, tokens, panels, out),
+        2 => q8_0_scaled_8x_pairs_impl_i8mm::<1, false, true, A>(rows, tokens, panels, out),
+        3 => q8_0_scaled_8x_pairs_impl_i8mm::<1, true, true, A>(rows, tokens, panels, out),
+        4 => q8_0_scaled_8x_pairs_impl_i8mm::<2, false, true, A>(rows, tokens, panels, out),
+        5 => q8_0_scaled_8x_pairs_impl_i8mm::<2, true, true, A>(rows, tokens, panels, out),
+        6 => q8_0_scaled_8x_pairs_impl_i8mm::<3, false, true, A>(rows, tokens, panels, out),
+        7 => q8_0_scaled_8x_pairs_impl_i8mm::<3, true, true, A>(rows, tokens, panels, out),
+        8 => q8_0_scaled_8x_pairs_impl_i8mm::<4, false, true, A>(rows, tokens, panels, out),
+        _ => None,
     }
-    let mut tmp = [[0.0_f32; 8]; 8];
-    store_q8_0_pair_outputs::<PAIRS, HAS_ODD>(0, acc0, odd0, &mut tmp);
-    store_q8_0_pair_outputs::<PAIRS, HAS_ODD>(2, acc1, odd1, &mut tmp);
-    store_q8_0_pair_outputs::<PAIRS, HAS_ODD>(4, acc2, odd2, &mut tmp);
-    store_q8_0_pair_outputs::<PAIRS, HAS_ODD>(6, acc3, odd3, &mut tmp);
-    if !tmp.iter().flatten().all(|v| v.is_finite()) {
-        return None;
-    }
-    *out = tmp;
-    Some(())
 }
 
 #[target_feature(enable = "neon,i8mm")]
@@ -10106,6 +10235,251 @@ pub(super) fn q8_0_detected_dot_scaled_8x_tokens<A: super::Q8ActivationView>(
         unsafe { q8_0_scaled_8x_tokens_dotprod::<A>(rows, tokens, out) }
     } else {
         None
+    }
+}
+
+#[inline]
+pub(super) fn q8_0_detected_dot_scaled_8x_tokens_with_panels<A: super::Q8ActivationView>(
+    detected: super::Q8Dotprod,
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    panels: &[&[super::Q8I8mmPairBlock]],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    if detected.i8mm && tokens.len() >= 2 {
+        // SAFETY: `detected.i8mm` was established by `has_i8mm()` and baseline `neon` on AArch64;
+        // the safe caller validated row/token/panel extents and finite scales.
+        unsafe { q8_0_scaled_8x_tokens_panels_i8mm::<A>(rows, tokens, panels, out) }
+    } else {
+        q8_0_detected_dot_scaled_8x_tokens(detected, rows, tokens, out)
+    }
+}
+
+#[target_feature(enable = "neon,i8mm")]
+fn q8_0_scaled_8x8_chunk1_panels_i8mm(
+    rows: [&[u8]; 8],
+    chunk_panels: &[&[super::Q8I8mmPairBlock]; 4],
+    output: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    use core::arch::aarch64::{
+        vand_u16, vcvt_f32_f16, vdup_n_u16, vdupq_n_f32, vmax_u16, vmaxv_u16, vreinterpret_f16_u16,
+        vzip1q_f32, vzip2q_f32,
+    };
+
+    let block_count = chunk_panels[0].len();
+    let row_chunks = rows.map(|row| row.as_chunks::<34>().0);
+    let mut out_buf = [[0.0_f32; 8]; 8];
+    let zero_s32 = vdupq_n_s32(0);
+    let mask_7fff = vdup_n_u16(0x7fff);
+    let mut umax_scales = vdup_n_u16(0);
+
+    for row_half in 0..2 {
+        let rbase = row_half * 4;
+        let half_chunks: [&[[u8; 34]]; 4] = [
+            row_chunks[rbase],
+            row_chunks[rbase + 1],
+            row_chunks[rbase + 2],
+            row_chunks[rbase + 3],
+        ];
+        let mut acc0 = [vdupq_n_f32(0.0); 4];
+        let mut acc1 = [vdupq_n_f32(0.0); 4];
+
+        for block_idx in 0..block_count {
+            prefetch_row_blocks(&half_chunks, block_idx, block_count);
+            let blocks = [
+                &half_chunks[0][block_idx],
+                &half_chunks[1][block_idx],
+                &half_chunks[2][block_idx],
+                &half_chunks[3][block_idx],
+            ];
+            let scale_u16 = load_f16_scales_x4_pq2(blocks);
+            umax_scales = vmax_u16(umax_scales, vand_u16(scale_u16, mask_7fff));
+            let row_scales = vcvt_f32_f16(vreinterpret_f16_u16(scale_u16));
+            let rs01 = vzip1q_f32(row_scales, row_scales);
+            let rs23 = vzip2q_f32(row_scales, row_scales);
+            let w0 = load_q8_0_row_pair_packed(blocks[0], blocks[1]);
+            let w1 = load_q8_0_row_pair_packed(blocks[2], blocks[3]);
+
+            for (p, pair_slice) in chunk_panels.iter().enumerate() {
+                if block_idx + 2 < block_count {
+                    let ptr = pair_slice[block_idx + 2].planes.as_ptr().cast::<u8>();
+                    prefetch_l1(ptr);
+                    prefetch_l1(ptr.wrapping_add(64));
+                }
+                let (a_planes, as_vec) = q8_0_pair_load_panel_planes(&pair_slice[block_idx]);
+                acc0[p] = q8_0_pair_smmla_step(w0, a_planes, as_vec, rs01, zero_s32, acc0[p]);
+                acc1[p] = q8_0_pair_smmla_step(w1, a_planes, as_vec, rs23, zero_s32, acc1[p]);
+            }
+        }
+        store_q8_0_pair_outputs::<4, false>(rbase, acc0, vdupq_n_f32(0.0), &mut out_buf);
+        store_q8_0_pair_outputs::<4, false>(rbase + 2, acc1, vdupq_n_f32(0.0), &mut out_buf);
+    }
+
+    if vmaxv_u16(umax_scales) >= 0x7c00 || !out_buf.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    *output = out_buf;
+    Some(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "K-tiled Q8_0 8x8 I8MM panel kernel processes two 4-row halves (8 FP32 accumulators) with deferred umax scale check."
+)]
+#[target_feature(enable = "neon,i8mm")]
+fn q8_0_scaled_8x8_chunks_panels_i8mm<const CHUNKS: usize>(
+    rows: [&[u8]; 8],
+    panels: &[[&[super::Q8I8mmPairBlock]; 4]],
+    outputs: &mut [[[f32; 8]; 8]],
+) -> Option<()> {
+    use core::arch::aarch64::{
+        vand_u16, vcvt_f32_f16, vdup_n_u16, vdupq_n_f32, vdupq_n_s8, vmax_u16, vmaxv_u16,
+        vreinterpret_f16_u16, vzip1q_f32, vzip2q_f32,
+    };
+
+    const K_TILE: usize = 8;
+    let block_count = panels[0][0].len();
+    let row_chunks = rows.map(|row| row.as_chunks::<34>().0);
+    let mut acc_buf = [[[[0.0_f32; 4]; 4]; 4]; CHUNKS];
+    let mut out_buf = [[[0.0_f32; 8]; 8]; CHUNKS];
+    let zero_s32 = vdupq_n_s32(0);
+    let mask_7fff = vdup_n_u16(0x7fff);
+    let mut umax_scales = vdup_n_u16(0);
+
+    for k_base in (0..block_count).step_by(K_TILE) {
+        let tile_len = (block_count - k_base).min(K_TILE);
+        let is_first = k_base == 0;
+        let is_last = k_base + tile_len == block_count;
+
+        for row_half in 0..2 {
+            let rbase = row_half * 4;
+            let half_chunks: [&[[u8; 34]]; 4] = [
+                row_chunks[rbase],
+                row_chunks[rbase + 1],
+                row_chunks[rbase + 2],
+                row_chunks[rbase + 3],
+            ];
+            let mut wp_tile = [[[vdupq_n_s8(0); 4]; 2]; K_TILE];
+            let mut rs_tile = [[vdupq_n_f32(0.0); 2]; K_TILE];
+
+            for k_off in 0..tile_len {
+                let block_idx = k_base + k_off;
+                prefetch_row_blocks(&half_chunks, block_idx, block_count);
+                let blocks = [
+                    &half_chunks[0][block_idx],
+                    &half_chunks[1][block_idx],
+                    &half_chunks[2][block_idx],
+                    &half_chunks[3][block_idx],
+                ];
+                let scale_u16 = load_f16_scales_x4_pq2(blocks);
+                umax_scales = vmax_u16(umax_scales, vand_u16(scale_u16, mask_7fff));
+                let row_scales = vcvt_f32_f16(vreinterpret_f16_u16(scale_u16));
+                rs_tile[k_off] = [
+                    vzip1q_f32(row_scales, row_scales),
+                    vzip2q_f32(row_scales, row_scales),
+                ];
+                wp_tile[k_off] = [
+                    load_q8_0_row_pair_packed(blocks[0], blocks[1]),
+                    load_q8_0_row_pair_packed(blocks[2], blocks[3]),
+                ];
+            }
+
+            let rp0 = row_half * 2;
+            let rp1 = rp0 + 1;
+            for (c, chunk_panels) in panels.iter().take(CHUNKS).enumerate() {
+                let mut acc0: [core::arch::aarch64::float32x4_t; 4] = if is_first {
+                    [vdupq_n_f32(0.0); 4]
+                } else {
+                    std::array::from_fn(|p| load_f32x4_neon(&acc_buf[c][p][rp0]))
+                };
+                let mut acc1: [core::arch::aarch64::float32x4_t; 4] = if is_first {
+                    [vdupq_n_f32(0.0); 4]
+                } else {
+                    std::array::from_fn(|p| load_f32x4_neon(&acc_buf[c][p][rp1]))
+                };
+
+                for k_off in 0..tile_len {
+                    let block_idx = k_base + k_off;
+                    let [w0, w1] = wp_tile[k_off];
+                    let [rs01, rs23] = rs_tile[k_off];
+                    for (p, pair_slice) in chunk_panels.iter().enumerate() {
+                        if k_off + 2 < tile_len {
+                            let ptr = pair_slice[block_idx + 2].planes.as_ptr().cast::<u8>();
+                            prefetch_l1(ptr);
+                            prefetch_l1(ptr.wrapping_add(64));
+                        }
+                        let (a_planes, as_vec) =
+                            q8_0_pair_load_panel_planes(&pair_slice[block_idx]);
+                        acc0[p] =
+                            q8_0_pair_smmla_step(w0, a_planes, as_vec, rs01, zero_s32, acc0[p]);
+                        acc1[p] =
+                            q8_0_pair_smmla_step(w1, a_planes, as_vec, rs23, zero_s32, acc1[p]);
+                    }
+                }
+
+                if is_last {
+                    store_q8_0_pair_outputs::<4, false>(
+                        rbase,
+                        acc0,
+                        vdupq_n_f32(0.0),
+                        &mut out_buf[c],
+                    );
+                    store_q8_0_pair_outputs::<4, false>(
+                        rbase + 2,
+                        acc1,
+                        vdupq_n_f32(0.0),
+                        &mut out_buf[c],
+                    );
+                } else {
+                    for p in 0..4 {
+                        store_f32x4_neon(acc0[p], &mut acc_buf[c][p][rp0]);
+                        store_f32x4_neon(acc1[p], &mut acc_buf[c][p][rp1]);
+                    }
+                }
+            }
+        }
+    }
+
+    if vmaxv_u16(umax_scales) >= 0x7c00
+        || !out_buf.iter().flatten().flatten().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    for (dst, src) in outputs.iter_mut().zip(out_buf.iter()) {
+        *dst = *src;
+    }
+    Some(())
+}
+
+#[inline]
+pub(super) fn q8_0_detected_dot_scaled_8x8_chunks_with_panels(
+    detected: super::Q8Dotprod,
+    rows: [&[u8]; 8],
+    panels: &[[&[super::Q8I8mmPairBlock]; 4]],
+    outputs: &mut [[[f32; 8]; 8]],
+) -> Option<()> {
+    if !detected.i8mm {
+        return None;
+    }
+    match panels.len() {
+        // SAFETY: `detected.i8mm` was established by `has_i8mm()` and baseline `neon` on AArch64;
+        // the safe caller validated row/panel extents and finite activation scales.
+        1 => unsafe { q8_0_scaled_8x8_chunk1_panels_i8mm(rows, &panels[0], &mut outputs[0]) },
+        // SAFETY: see arm `1` above.
+        2 => unsafe { q8_0_scaled_8x8_chunks_panels_i8mm::<2>(rows, panels, outputs) },
+        // SAFETY: see arm `1` above.
+        3 => unsafe { q8_0_scaled_8x8_chunks_panels_i8mm::<3>(rows, panels, outputs) },
+        // SAFETY: see arm `1` above.
+        4 => unsafe { q8_0_scaled_8x8_chunks_panels_i8mm::<4>(rows, panels, outputs) },
+        // SAFETY: see arm `1` above.
+        5 => unsafe { q8_0_scaled_8x8_chunks_panels_i8mm::<5>(rows, panels, outputs) },
+        // SAFETY: see arm `1` above.
+        6 => unsafe { q8_0_scaled_8x8_chunks_panels_i8mm::<6>(rows, panels, outputs) },
+        // SAFETY: see arm `1` above.
+        7 => unsafe { q8_0_scaled_8x8_chunks_panels_i8mm::<7>(rows, panels, outputs) },
+        // SAFETY: see arm `1` above.
+        8 => unsafe { q8_0_scaled_8x8_chunks_panels_i8mm::<8>(rows, panels, outputs) },
+        _ => None,
     }
 }
 

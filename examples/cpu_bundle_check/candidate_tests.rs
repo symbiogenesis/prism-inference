@@ -61,7 +61,10 @@ fn source_candidate_selection_requires_explicit_bounded_profile() -> Result<()> 
     input[7] = "k4-v3".into();
     assert!(selection(&input, started, now).is_err());
     input = arguments();
-    input[1] = input[0].clone();
+    input[1] = std::env::temp_dir()
+        .join("unused-adapter.gguf")
+        .to_string_lossy()
+        .into_owned();
     assert!(selection(&input, started, now).is_err());
     input = arguments();
     assert!(selection(&input[..7], started, now).is_err());

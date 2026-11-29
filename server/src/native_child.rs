@@ -82,7 +82,7 @@ impl CpuFamily {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SpecType {
+enum SpeculationMode {
     None,
     Suffix,
 }
@@ -120,7 +120,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let mut placement = None;
     let mut hexagon_arena_cache = None;
     let (mut prefill_tokens, mut prefill_scratch, mut prefill_gdn) = (None, None, None);
-    let (mut spec_type, mut draft_max) = (None, None);
+    let (mut speculation_mode, mut draft_max) = (None, None);
     let (mut speculative_tokens, mut verification_scratch, mut speculative_checkpoint) =
         (None, None, None);
     let (mut context_tokens, mut memory_limit_bytes) = (None, None);
@@ -267,10 +267,10 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
                     _ => return Err(invalid()),
                 });
             }
-            Some("--spec-type") if spec_type.is_none() => {
-                spec_type = Some(match value.to_str() {
-                    Some("none") => SpecType::None,
-                    Some("suffix") => SpecType::Suffix,
+            Some("--spec-type") if speculation_mode.is_none() => {
+                speculation_mode = Some(match value.to_str() {
+                    Some("none") => SpeculationMode::None,
+                    Some("suffix") => SpeculationMode::Suffix,
                     _ => return Err(invalid()),
                 });
             }
@@ -370,7 +370,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
         kv_cache: resolved_kv_cache,
         cpu_prefill,
         cpu_speculation: resolve_speculation(
-            spec_type,
+            speculation_mode,
             draft_max,
             speculative_tokens,
             verification_scratch,
@@ -515,7 +515,7 @@ fn resolve_verified_artifact_config(
 }
 
 fn resolve_speculation(
-    spec_type: Option<SpecType>,
+    speculation_mode: Option<SpeculationMode>,
     draft_max: Option<OsString>,
     speculative_tokens: Option<OsString>,
     verification_scratch: Option<OsString>,
@@ -524,11 +524,11 @@ fn resolve_speculation(
     if draft_max.is_some() && speculative_tokens.is_some() {
         return Err(invalid());
     }
-    if draft_max.is_some() && spec_type != Some(SpecType::Suffix) {
+    if draft_max.is_some() && speculation_mode != Some(SpeculationMode::Suffix) {
         return Err(invalid());
     }
-    match spec_type {
-        Some(SpecType::None) => {
+    match speculation_mode {
+        Some(SpeculationMode::None) => {
             if speculative_tokens.is_some()
                 || verification_scratch.is_some()
                 || speculative_checkpoint.is_some()
@@ -537,7 +537,7 @@ fn resolve_speculation(
             }
             Ok(None)
         }
-        Some(SpecType::Suffix) => {
+        Some(SpeculationMode::Suffix) => {
             let tokens = draft_max
                 .or(speculative_tokens)
                 .unwrap_or_else(|| OsString::from("4"));
@@ -764,16 +764,16 @@ fn verify_broker_pipe_sections(
     expected_count: usize,
 ) -> io::Result<()> {
     let expected = expected_verified_sections(config)
-        .map_err(|error| startup::at(Stage::Arguments, &error))?;
+        .map_err(|error| startup::classify_at_stage(Stage::Arguments, &error))?;
     if expected.len() != expected_count {
-        return Err(startup::at(Stage::Arguments, &invalid()));
+        return Err(startup::classify_at_stage(Stage::Arguments, &invalid()));
     }
     endpoint
         .wait_for_verified_sections(expected_count, std::time::Duration::from_secs(15))
-        .map_err(|error| startup::at(Stage::Model, &error))?;
+        .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
     let received = endpoint.verified_sections();
     if received.len() != expected.len() {
-        return Err(startup::at(
+        return Err(startup::classify_at_stage(
             Stage::Model,
             &io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -786,7 +786,7 @@ fn verify_broker_pipe_sections(
             .iter()
             .find(|descriptor| descriptor.slot == slot)
             .ok_or_else(|| {
-                startup::at(
+                startup::classify_at_stage(
                     Stage::Model,
                     &io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -795,7 +795,7 @@ fn verify_broker_pipe_sections(
                 )
             })?;
         if matched.handle == 0 || matched.byte_len != byte_len || matched.sha256 != sha256 {
-            return Err(startup::at(
+            return Err(startup::classify_at_stage(
                 Stage::Model,
                 &io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -826,7 +826,7 @@ fn prepare_transport(transport: &ChildTransport) -> io::Result<PreparedTransport
             key: key_path,
         } => {
             let (guard, key) = crate::configuration::read_key(key_path)
-                .map_err(|error| startup::at(Stage::Key, &error))?;
+                .map_err(|error| startup::classify_at_stage(Stage::Key, &error))?;
             Ok(PreparedTransport::Loopback {
                 port: *port,
                 guard,
@@ -835,14 +835,14 @@ fn prepare_transport(transport: &ChildTransport) -> io::Result<PreparedTransport
         }
         ChildTransport::BrokerPipe => {
             let (endpoint, key) = crate::broker_pipe::ServerEndpoint::accept_stdio()
-                .map_err(|error| startup::at(Stage::Key, &error))?;
+                .map_err(|error| startup::classify_at_stage(Stage::Key, &error))?;
             Ok(PreparedTransport::BrokerPipe { endpoint, key })
         }
     }
 }
 
 fn memory_limit_overflow() -> io::Error {
-    startup::at(
+    startup::classify_at_stage(
         Stage::Memory,
         &io::Error::other("native Swift startup memory limit overflow"),
     )
@@ -864,7 +864,8 @@ fn required_memory_bytes(config: &Config) -> io::Result<u64> {
             .ok_or_else(memory_limit_overflow)?
     };
     let vision_reserve_bytes = if config.mmproj.is_some() {
-        u64::try_from(MMPROJ_MEMORY_BYTES).map_err(|_| startup::at(Stage::Arguments, &invalid()))?
+        u64::try_from(MMPROJ_MEMORY_BYTES)
+            .map_err(|_| startup::classify_at_stage(Stage::Arguments, &invalid()))?
     } else {
         0
     };
@@ -933,7 +934,7 @@ async fn serve_prepared_backend(
         PreparedTransport::Loopback { port, guard, key } => {
             let listener = bound_loopback_socket(port)
                 .and_then(|socket| socket.listen(1))
-                .map_err(|error| startup::at(Stage::Listener, &error))?;
+                .map_err(|error| startup::classify_at_stage(Stage::Listener, &error))?;
             let result = match backend {
                 PreparedBackend::Cpu { session, placement } => {
                     Box::pin(crate::native_backend::serve_with_prefill_workers(
@@ -989,7 +990,7 @@ async fn serve_prepared_backend(
         },
     };
     served.map_err(|_| {
-        startup::at(
+        startup::classify_at_stage(
             Stage::Backend,
             &io::Error::other("native Swift backend admission closed"),
         )
@@ -1030,12 +1031,12 @@ fn load_prepared_backend(config: &Config) -> io::Result<PreparedBackend> {
             config.prompt_reuse,
             config.branch_checkpoints,
         )
-        .map_err(|error| startup::at(Stage::Model, error.as_ref()))?;
+        .map_err(|error| startup::classify_at_stage(Stage::Model, error.as_ref()))?;
         return Ok(PreparedBackend::Vulkan(Box::new(session)));
     }
     let (parallelism, prefill_parallelism) =
         RowParallelism::new_pair(config.row_workers, config.prefill_row_workers)
-            .map_err(|error| startup::at(Stage::Arguments, error.as_ref()))?;
+            .map_err(|error| startup::classify_at_stage(Stage::Arguments, error.as_ref()))?;
     let mut session = SwiftSession::load_profile_with_all_adapters(
         &config.model,
         config.representation,
@@ -1051,12 +1052,12 @@ fn load_prepared_backend(config: &Config) -> io::Result<PreparedBackend> {
         config.prompt_reuse,
         config.branch_checkpoints,
     )
-    .map_err(|error| startup::at(Stage::Model, error.as_ref()))?;
+    .map_err(|error| startup::classify_at_stage(Stage::Model, error.as_ref()))?;
     session.set_prefill_row_parallelism(prefill_parallelism);
     if let Some(ref mmproj) = config.mmproj {
         session
             .load_vision(mmproj, config.image_max_tokens)
-            .map_err(|error| startup::at(Stage::Model, error.as_ref()))?;
+            .map_err(|error| startup::classify_at_stage(Stage::Model, error.as_ref()))?;
     }
     Ok(PreparedBackend::Cpu {
         session: Box::new(session),
@@ -1074,12 +1075,13 @@ fn load_prepared_backend(config: &Config) -> io::Result<PreparedBackend> {
 /// Rejects arguments, environment overrides, low startup memory, key access,
 /// verified model loading, listener setup and backend lifecycle failures.
 pub fn run(arguments: impl IntoIterator<Item = OsString>) -> io::Result<()> {
-    let config = parse(arguments).map_err(|error| startup::at(Stage::Arguments, &error))?;
+    let config =
+        parse(arguments).map_err(|error| startup::classify_at_stage(Stage::Arguments, &error))?;
     if matches!(config.transport, ChildTransport::BrokerPipe)
         && !bonsai_windows_credentials::is_app_container()
-            .map_err(|error| startup::at(Stage::Environment, &error))?
+            .map_err(|error| startup::classify_at_stage(Stage::Environment, &error))?
     {
-        return Err(startup::at(
+        return Err(startup::classify_at_stage(
             Stage::Environment,
             &io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1091,13 +1093,13 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> io::Result<()> {
         crate::native_backend::register_hexagon_model_path(&config.model);
     }
     crate::configuration::validate_environment(std::env::vars_os().map(|(name, _)| name))
-        .map_err(|error| startup::at(Stage::Environment, &error))?;
+        .map_err(|error| startup::classify_at_stage(Stage::Environment, &error))?;
     let required_available_bytes = required_memory_bytes(&config)?;
     if bonsai_windows_process::available_memory_bytes()
-        .map_err(|error| startup::at(Stage::Memory, &error))?
+        .map_err(|error| startup::classify_at_stage(Stage::Memory, &error))?
         < required_available_bytes
     {
-        return Err(startup::at(
+        return Err(startup::classify_at_stage(
             Stage::Memory,
             &io::Error::other("native Swift startup memory admission rejected"),
         ));
@@ -1112,7 +1114,7 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| startup::at(Stage::Runtime, &error))?;
+        .map_err(|error| startup::classify_at_stage(Stage::Runtime, &error))?;
     let options = WorkerOptions {
         hexagon_arena_cache: config.hexagon_arena_cache,
     };

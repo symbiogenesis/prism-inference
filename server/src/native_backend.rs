@@ -17,7 +17,7 @@ use crate::{
     BackendChat, ClientSpeculative, CognitiveControlInput, MAX_BODY_BYTES, MAX_COMPLETION_TOKENS,
     MAX_HEADER_BYTES, MAX_HEADERS, Message, Object, PendingChat, Rejection, RequestPolicy,
     native_response::NativeResponse,
-    reception::{HEADER_TIMEOUT, INTAKE_TIMEOUT},
+    request_deadlines::{HEADER_TIMEOUT, INTAKE_TIMEOUT},
     response::{CLIENT_WRITE_TIMEOUT, ResponseError},
     singleton, validate_cognitive_controls, wire,
 };
@@ -472,7 +472,7 @@ enum Route {
     Warm,
     Reset,
 }
-struct Received {
+struct ReceivedRequest {
     route: Route,
     pending: Option<PendingChat>,
 }
@@ -512,7 +512,7 @@ async fn serve_connection<C: ConnectionStream>(
     deadline: impl Into<Option<Instant>>,
 ) -> Result<(), NativeBackendError> {
     let deadline = deadline.into();
-    let received = match receive(&mut client, policy, &worker.profile, deadline).await {
+    let request = match receive_request(&mut client, policy, &worker.profile, deadline).await {
         Ok(value) => value,
         Err(error) => {
             client.close_read();
@@ -531,7 +531,7 @@ async fn serve_connection<C: ConnectionStream>(
             return Err(error);
         }
     };
-    match received.route {
+    match request.route {
         Route::Health => {
             return write_json(&mut client, 200, &json!({"status":"ok"}), deadline).await;
         }
@@ -554,10 +554,10 @@ async fn serve_connection<C: ConnectionStream>(
         }
         _ => {}
     }
-    let input = match received.route {
-        Route::Count => Input::Count(received.pending.ok_or(NativeBackendError::Schema)?),
-        Route::Generate => Input::Generate(received.pending.ok_or(NativeBackendError::Schema)?),
-        Route::Warm => Input::Warm(received.pending.ok_or(NativeBackendError::Schema)?),
+    let input = match request.route {
+        Route::Count => Input::Count(request.pending.ok_or(NativeBackendError::Schema)?),
+        Route::Generate => Input::Generate(request.pending.ok_or(NativeBackendError::Schema)?),
+        Route::Warm => Input::Warm(request.pending.ok_or(NativeBackendError::Schema)?),
         Route::Reset => Input::Reset,
         Route::Health | Route::Models | Route::CompositePlacement => {
             return Err(NativeBackendError::Configuration);
@@ -736,12 +736,12 @@ async fn deliver<W: AsyncWrite + Unpin>(
     Err(NativeBackendError::Engine)
 }
 
-async fn receive<C: AsyncRead + Unpin>(
+async fn receive_request<C: AsyncRead + Unpin>(
     client: &mut C,
     policy: &RequestPolicy,
     profile: &ModelProfile,
     deadline: Option<Instant>,
-) -> Result<Received, NativeBackendError> {
+) -> Result<ReceivedRequest, NativeBackendError> {
     let start = Instant::now();
     let header_deadline = deadline.map_or(start + HEADER_TIMEOUT, |limit| {
         limit.min(start + HEADER_TIMEOUT)
@@ -764,7 +764,7 @@ async fn receive<C: AsyncRead + Unpin>(
             break previous + end + 4;
         }
     };
-    let (route, length) = parse_head(&bytes[..head], policy)?;
+    let (route, length) = parse_request_head(&bytes[..head], policy)?;
     if used - head > length {
         return Err(NativeBackendError::Configuration);
     }
@@ -789,14 +789,17 @@ async fn receive<C: AsyncRead + Unpin>(
         &bytes[..]
     };
     let pending = if matches!(route, Route::Count | Route::Generate | Route::Warm) {
-        Some(canonical_for_profile(body, profile)?)
+        Some(parse_canonical_chat_for_profile(body, profile)?)
     } else {
         None
     };
-    Ok(Received { route, pending })
+    Ok(ReceivedRequest { route, pending })
 }
 
-fn parse_head(bytes: &[u8], policy: &RequestPolicy) -> Result<(Route, usize), NativeBackendError> {
+fn parse_request_head(
+    bytes: &[u8],
+    policy: &RequestPolicy,
+) -> Result<(Route, usize), NativeBackendError> {
     if bytes.starts_with(b"\r\n") || !wire::valid_line_endings(bytes) {
         return Err(NativeBackendError::Configuration);
     }
@@ -996,11 +999,11 @@ fn validate_canonical_residual_projection(
 }
 
 #[cfg(test)]
-fn canonical(bytes: &[u8]) -> Result<PendingChat, NativeBackendError> {
-    canonical_for_profile(bytes, &ModelProfile::default())
+fn parse_canonical_chat(bytes: &[u8]) -> Result<PendingChat, NativeBackendError> {
+    parse_canonical_chat_for_profile(bytes, &ModelProfile::default())
 }
 
-fn canonical_for_profile(
+fn parse_canonical_chat_for_profile(
     bytes: &[u8],
     profile: &ModelProfile,
 ) -> Result<PendingChat, NativeBackendError> {

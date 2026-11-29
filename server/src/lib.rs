@@ -10,7 +10,7 @@ pub mod native_backend;
 pub mod native_child;
 pub mod native_response;
 pub mod native_swift;
-mod reception;
+mod request_deadlines;
 pub mod response;
 #[cfg(windows)]
 mod service;

@@ -7,13 +7,13 @@ use bonsai_prism_runtime::{
 use bonsai_ternary::{Q8KBlock, decode_ptq_trits};
 use hexagon_native_rpc::{HmxQ2ProjectionLimits, HmxQ2Submitter};
 
-use crate::guarded::{finite, scale, zeroed};
+use crate::guarded::{finite, scale, try_filled_vec};
 use crate::{ProjectionStatistics, Result, invalid};
 
 const PQ2: u32 = 142;
 const PTQ1: u32 = 143;
 
-fn geometry(tensor: &Tensor) -> Option<(usize, usize, usize)> {
+fn q8_tensor_geometry(tensor: &Tensor) -> Option<(usize, usize, usize)> {
     if tensor.dimensions.len() != 2 {
         return None;
     }
@@ -115,7 +115,7 @@ impl<'a> HmxQ8Executor<'a> {
             return Err(invalid("Q8_0 HMX executor requires terminal teardown"));
         }
         let (columns, rows, block_bytes) =
-            geometry(tensor).ok_or_else(|| invalid("unsupported Q8_0 HMX tensor"))?;
+            q8_tensor_geometry(tensor).ok_or_else(|| invalid("unsupported Q8_0 HMX tensor"))?;
         if !self.supports_q8(tensor) || activation.len() != columns / 32 {
             return Err(invalid("unsupported Q8_0 HMX projection contract"));
         }
@@ -125,12 +125,12 @@ impl<'a> HmxQ8Executor<'a> {
         for block in activation {
             finite(block.scale)?;
         }
-        let mut pending = zeroed(rows, [0.0_f32; 4])?;
+        let mut pending = try_filled_vec(rows, [0.0_f32; 4])?;
         let tile_rows = rows.min(self.maximum_rows);
         let mapped = (tile_rows * 4).next_multiple_of(32);
-        let mut weights = zeroed(mapped * 36, 0_u8)?;
-        let mut dots = zeroed(mapped * 8, 0.0_f32)?;
-        let mut block_sums = zeroed(tile_rows, 0.0_f32)?;
+        let mut weights = try_filled_vec(mapped * 36, 0_u8)?;
+        let mut dots = try_filled_vec(mapped * 8, 0.0_f32)?;
+        let mut block_sums = try_filled_vec(tile_rows, 0.0_f32)?;
         let blocks = columns / 128;
         let native_lanes = pinned && tensor.kind == PTQ1;
         for row_start in (0..rows).step_by(self.maximum_rows) {
@@ -143,7 +143,7 @@ impl<'a> HmxQ8Executor<'a> {
                 let codes = std::array::from_fn(|index| {
                     activation[block_index * 4 + index / 32].values[index % 32]
                 });
-                let planes = planes(&codes);
+                let planes = activation_planes(&codes);
                 for group in 0..4 {
                     initialize_weights(weights);
                     for row in 0..active {
@@ -176,7 +176,7 @@ impl<'a> HmxQ8Executor<'a> {
                     for row in 0..active {
                         let mut integers = [0.0_f32; 4];
                         for (lane, value) in integers.iter_mut().enumerate() {
-                            *value = integer(dots, mapped, row * 4 + lane)?;
+                            *value = reconstruct_lane_dot(dots, mapped, row * 4 + lane)?;
                         }
                         let offset = ((row_start + row) * blocks + block_index) * block_bytes;
                         let d =
@@ -228,7 +228,7 @@ impl Pq2ProjectionExecutor for HmxQ8Executor<'_> {
     }
 
     fn operation_count(&self, tensor: &Tensor) -> Option<u64> {
-        let (columns, rows, _) = geometry(tensor)?;
+        let (columns, rows, _) = q8_tensor_geometry(tensor)?;
         u64::try_from((columns / 32).checked_mul(rows.div_ceil(self.maximum_rows))?).ok()
     }
 
@@ -249,7 +249,7 @@ impl Pq2ProjectionExecutor for HmxQ8Executor<'_> {
     }
 
     fn supports_q8(&self, tensor: &Tensor) -> bool {
-        geometry(tensor).is_some_and(|(_, rows, _)| {
+        q8_tensor_geometry(tensor).is_some_and(|(_, rows, _)| {
             self.payload_bytes(rows)
                 .is_some_and(|bytes| bytes <= self.maximum_owned_payload_bytes)
         })
@@ -272,7 +272,7 @@ impl Pq2ProjectionExecutor for HmxQ8Executor<'_> {
     }
 }
 
-fn planes(codes: &[i8; 128]) -> [[f32; 128]; 8] {
+fn activation_planes(codes: &[i8; 128]) -> [[f32; 128]; 8] {
     std::array::from_fn(|bit| {
         std::array::from_fn(|lane| f32::from((codes[lane].cast_unsigned() >> bit) & 1))
     })
@@ -314,7 +314,7 @@ fn pack_lanes(block: &[u8], kind: u32, group: usize, row: usize, output: &mut [u
     clippy::cast_precision_loss,
     reason = "Validated integral planes reconstruct a bounded exact i32 lane dot."
 )]
-fn integer(dots: &[f32], rows: usize, row: usize) -> Result<f32> {
+fn reconstruct_lane_dot(dots: &[f32], rows: usize, row: usize) -> Result<f32> {
     let value = (0..8)
         .map(|plane| {
             let coefficient = if plane == 7 { -128 } else { 1 << plane };

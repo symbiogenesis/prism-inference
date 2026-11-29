@@ -176,18 +176,18 @@ pub fn solve_unary_kparams_for_profile(
         return Err(Error::Contract);
     }
     let mut kp = [0_u8; 64];
-    put32(&mut kp, 0, n_threads);
-    put32(&mut kp, 4, 0); // nrows_per_chunk = 0 when all rows fit in VTCM.
-    put32(&mut kp, 8, nrows_per_thread);
-    put32(&mut kp, 12, bcast_src1);
-    put32(&mut kp, 16, 1); // contiguous src0.
-    put32(&mut kp, 20, 1); // contiguous dst/src1.
-    put32(&mut kp, 24, per_thread_vtcm);
-    put32(&mut kp, 28, 1); // n_chunks = 1.
-    put64(&mut kp, 32, htp_fastdiv(rows));
-    put64(&mut kp, 40, htp_fastdiv(1));
-    put64(&mut kp, 48, htp_fastdiv(rows));
-    put64(&mut kp, 56, htp_fastdiv(1));
+    write_u32_le(&mut kp, 0, n_threads);
+    write_u32_le(&mut kp, 4, 0); // nrows_per_chunk = 0 when all rows fit in VTCM.
+    write_u32_le(&mut kp, 8, nrows_per_thread);
+    write_u32_le(&mut kp, 12, bcast_src1);
+    write_u32_le(&mut kp, 16, 1); // contiguous src0.
+    write_u32_le(&mut kp, 20, 1); // contiguous dst/src1.
+    write_u32_le(&mut kp, 24, per_thread_vtcm);
+    write_u32_le(&mut kp, 28, 1); // n_chunks = 1.
+    write_u64_le(&mut kp, 32, htp_fastdiv(rows));
+    write_u64_le(&mut kp, 40, htp_fastdiv(1));
+    write_u64_le(&mut kp, 48, htp_fastdiv(rows));
+    write_u64_le(&mut kp, 56, htp_fastdiv(1));
     Ok(kp)
 }
 
@@ -250,9 +250,9 @@ pub fn solve_glu_kparams_for_profile(
         .checked_mul(chunk_rows)
         .ok_or(Error::Contract)?;
     let mut kp = [0_u8; 12];
-    put32(&mut kp, 0, n_threads);
-    put32(&mut kp, 4, chunk_rows);
-    put32(&mut kp, 8, vtcm_size);
+    write_u32_le(&mut kp, 0, n_threads);
+    write_u32_le(&mut kp, 4, chunk_rows);
+    write_u32_le(&mut kp, 8, vtcm_size);
     Ok(kp)
 }
 
@@ -316,17 +316,17 @@ pub fn solve_binary_kparams_for_profile(
     kp[0] = 6; // Flat contiguous F32 binary kernel.
     kp[4] = 2;
     kp[5] = u8::from(total_elems == 1);
-    put32(&mut kp, 8, if n_chunks > 1 { n_threads } else { 1 });
-    put32(&mut kp, 12, 1);
-    put32(&mut kp, 16, row_bytes);
-    put32(&mut kp, 20, if total_elems == 1 { 0 } else { row_bytes });
-    put32(&mut kp, 24, row_bytes);
-    put32(&mut kp, 28, 0);
-    put32(&mut kp, 36, vtcm_size);
-    put32(&mut kp, 40, target);
-    put32(&mut kp, 44, chunk_bytes);
+    write_u32_le(&mut kp, 8, if n_chunks > 1 { n_threads } else { 1 });
+    write_u32_le(&mut kp, 12, 1);
+    write_u32_le(&mut kp, 16, row_bytes);
+    write_u32_le(&mut kp, 20, if total_elems == 1 { 0 } else { row_bytes });
+    write_u32_le(&mut kp, 24, row_bytes);
+    write_u32_le(&mut kp, 28, 0);
+    write_u32_le(&mut kp, 36, vtcm_size);
+    write_u32_le(&mut kp, 40, target);
+    write_u32_le(&mut kp, 44, chunk_bytes);
     for offset in [48, 56, 64, 72, 80, 88] {
-        put64(&mut kp, offset, htp_fastdiv(1));
+        write_u64_le(&mut kp, offset, htp_fastdiv(1));
     }
     Ok(kp)
 }
@@ -342,10 +342,10 @@ pub fn solve_binary_kparams(op: HtpOpCode, columns: u32, rows: u32) -> Result<[u
     solve_binary_kparams_for_profile(crate::HtpArchProfile::v81(), op, columns, rows)
 }
 
-fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+fn write_u32_le(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
-fn put64(bytes: &mut [u8], offset: usize, value: u64) {
+fn write_u64_le(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 

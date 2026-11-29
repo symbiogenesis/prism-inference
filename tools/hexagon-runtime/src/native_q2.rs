@@ -27,7 +27,7 @@ use hexagon_native_rpc::{
     NativeQ2WeightHandle, is_supported_htp_architecture,
 };
 
-use crate::guarded::{finite, scale, zeroed};
+use crate::guarded::{finite, scale, try_filled_vec};
 use crate::{HmxResidencyStatistics, ProjectionStatistics, Result, invalid};
 
 #[inline]
@@ -660,7 +660,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         if let Some(index) = cache.find(tensor) {
             return Ok(Some(index));
         }
-        let (columns, rows) = native_dimensions(tensor)?;
+        let (columns, rows) = source_tensor_dimensions(tensor)?;
         let col_tiles = columns.div_ceil(self.maximum_columns);
         let row_tiles = rows.div_ceil(self.maximum_rows);
         let operations = col_tiles
@@ -770,9 +770,9 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             && let Some(index) = cache.find(tensor)
             && cache.projections[index].host_released
         {
-            return native_dimensions_released(tensor);
+            return released_tensor_dimensions(tensor);
         }
-        native_dimensions(tensor)
+        source_tensor_dimensions(tensor)
     }
 
     fn prewarm_tensor_with_scratch(
@@ -1026,8 +1026,8 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                 output,
             );
         }
-        let mut pending = zeroed(rows, 0.0_f32)?;
-        let mut chunk_output = zeroed(max_mapped_rows, 0.0_f32)?;
+        let mut pending = try_filled_vec(rows, 0.0_f32)?;
+        let mut chunk_output = try_filled_vec(max_mapped_rows, 0.0_f32)?;
         let mut operation = 0;
         for row_start in (0..rows).step_by(self.maximum_rows) {
             let active_rows = (rows - row_start).min(self.maximum_rows);
@@ -1526,7 +1526,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             1
         };
         let scratch_tokens = batch_limit.min(activations.len());
-        let mut chunk_output = zeroed(max_mapped_rows * scratch_tokens, f32::NAN)?;
+        let mut chunk_output = try_filled_vec(max_mapped_rows * scratch_tokens, f32::NAN)?;
         for output in outputs.iter_mut() {
             if output.len() == rows {
                 output.fill(0.0);
@@ -3405,7 +3405,7 @@ fn validate_source_scales(tensor: &Tensor) -> Result<()> {
     Ok(())
 }
 
-fn native_dimensions_geometry(tensor: &Tensor) -> Result<(usize, usize, usize)> {
+fn source_tensor_geometry(tensor: &Tensor) -> Result<(usize, usize, usize)> {
     let Some(block_bytes) = source_block_bytes(tensor.kind) else {
         return Err(invalid("unsupported Hexagon native Q2 tensor type or rank"));
     };
@@ -3429,8 +3429,8 @@ fn native_dimensions_geometry(tensor: &Tensor) -> Result<(usize, usize, usize)> 
     Ok((columns, rows, expected_bytes))
 }
 
-fn native_dimensions(tensor: &Tensor) -> Result<(usize, usize)> {
-    let (columns, rows, expected_bytes) = native_dimensions_geometry(tensor)?;
+fn source_tensor_dimensions(tensor: &Tensor) -> Result<(usize, usize)> {
+    let (columns, rows, expected_bytes) = source_tensor_geometry(tensor)?;
     if tensor.data.len() != expected_bytes {
         return Err(invalid(
             "invalid Hexagon native Q2 tensor geometry or extent",
@@ -3439,8 +3439,8 @@ fn native_dimensions(tensor: &Tensor) -> Result<(usize, usize)> {
     Ok((columns, rows))
 }
 
-fn native_dimensions_released(tensor: &Tensor) -> Result<(usize, usize)> {
-    let (columns, rows, _) = native_dimensions_geometry(tensor)?;
+fn released_tensor_dimensions(tensor: &Tensor) -> Result<(usize, usize)> {
+    let (columns, rows, _) = source_tensor_geometry(tensor)?;
     if !tensor.data.is_empty() {
         return Err(invalid(
             "invalid Hexagon native Q2 tensor geometry or extent",
@@ -3810,7 +3810,7 @@ fn cache_tensor_geometry(
     max_columns: usize,
     max_rows: usize,
 ) -> Result<(usize, usize, usize, usize)> {
-    let (columns, rows) = native_dimensions(tensor)?;
+    let (columns, rows) = source_tensor_dimensions(tensor)?;
     let mapped_rows = rows.next_multiple_of(32);
     if columns > max_columns || mapped_rows > max_rows {
         return Err(invalid(
@@ -4415,7 +4415,7 @@ fn collect_planned_layers(model: &Model) -> Result<Vec<Vec<PlannedProjection>>> 
         if !is_canonical_layer_projection_suffix(suffix) {
             return Err(invalid("unrecognized quantized decoder projection suffix"));
         }
-        let (columns, rows) = native_dimensions(tensor)?;
+        let (columns, rows) = source_tensor_dimensions(tensor)?;
         let padded_rows = rows.next_multiple_of(32);
         let blocks = columns / 128;
         let packed_bytes = padded_rows
@@ -6120,7 +6120,7 @@ mod tests {
         tensor: &Tensor,
         refused_residency: bool,
     ) -> Result<NativeQ2Executor<TransientTokenCapture>> {
-        let (columns, rows) = native_dimensions(tensor)?;
+        let (columns, rows) = source_tensor_dimensions(tensor)?;
         let mut expected_weights = vec![0_u8; rows * 36 * (columns / 128)];
         // Build the native layout one two-bit digit at a time, independently
         // of the production word-swap permutation and row-group packer.

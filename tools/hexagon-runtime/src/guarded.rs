@@ -152,10 +152,10 @@ impl<'a> GuardedQ2Executor<'a> {
         for block in activation {
             finite(block.scale)?;
         }
-        let mut pending = zeroed(rows, 0.0_f32)?;
+        let mut pending = try_filled_vec(rows, 0.0_f32)?;
         let padded_rows = rows.min(self.maximum_rows).next_multiple_of(TILE_ROWS);
-        let mut weights = zeroed(padded_rows * 72, 0_u8)?;
-        let mut dots = zeroed(padded_rows * 2, 0.0_f32)?;
+        let mut weights = try_filled_vec(padded_rows * 72, 0_u8)?;
+        let mut dots = try_filled_vec(padded_rows * 2, 0.0_f32)?;
         let blocks = columns / 128;
         for row_start in (0..rows).step_by(self.maximum_rows) {
             let active_rows = (rows - row_start).min(self.maximum_rows);
@@ -253,7 +253,7 @@ impl Pq2ProjectionExecutor for GuardedQ2Executor<'_> {
     }
 }
 
-pub(crate) fn zeroed<T: Clone>(count: usize, value: T) -> Result<Vec<T>> {
+pub(crate) fn try_filled_vec<T: Clone>(count: usize, value: T) -> Result<Vec<T>> {
     let mut result = Vec::new();
     result.try_reserve_exact(count)?;
     result.resize(count, value);

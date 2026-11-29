@@ -172,7 +172,7 @@ impl<D: Decoder> Runtime<D> {
                 reserved: rollback.bytes,
                 slot: &mut prompt_end,
             };
-            let (completion, stats) = self.sampled_suffix_inner(
+            let (completion, stats) = self.generate_sampled_suffix_from_prompt(
                 prompt,
                 options,
                 prefill,
@@ -240,7 +240,7 @@ impl<D: Decoder> Runtime<D> {
         clippy::too_many_lines,
         reason = "The request checkpoint reservation accompanies explicit generation effects."
     )]
-    fn sampled_suffix_inner(
+    fn generate_sampled_suffix_from_prompt(
         &mut self,
         prompt: &[u32],
         options: &Generation,
@@ -252,7 +252,7 @@ impl<D: Decoder> Runtime<D> {
         prompt_end: &mut PromptEndCapture<'_, D::Checkpoint>,
     ) -> Result<(Completion, SpeculativeStats)> {
         check()?;
-        let reused = self.prepare(prompt, check)?;
+        let reused = self.prepare_prompt_prefix(prompt, check)?;
         check()?;
         let remaining = prompt.len() - reused;
         let capacity = self
@@ -447,11 +447,11 @@ impl<D: Decoder> Runtime<D> {
         };
         row.clear();
         check()?;
-        let res = self
+        let evaluation = self
             .decoder
             .evaluate_finite_into(token, &mut row)
             .map(|logits| (logits.as_slice().as_ptr(), logits.as_slice().len()));
-        match res {
+        match evaluation {
             Ok((pointer, length)) => {
                 if length != self.decoder.vocab_size()
                     || length != row.len()
@@ -462,8 +462,8 @@ impl<D: Decoder> Runtime<D> {
                     return Err(invalid("native decoder returned invalid anchor logits"));
                 }
                 check()?;
-                let prev = std::mem::replace(&mut self.logits, Arc::new(row));
-                self.recycle_logits(prev);
+                let previous_logits = std::mem::replace(&mut self.logits, Arc::new(row));
+                self.recycle_logits(previous_logits);
                 self.recycle_batch_rows(rows);
                 Ok(())
             }
@@ -549,14 +549,15 @@ impl<D: Decoder> Runtime<D> {
             self.recycle_batch_rows(rows);
             return Err(error);
         }
-        if super::verification::invalid_batched_logits(&self.decoder, &rows, block.len()) {
+        if super::verification::has_invalid_batch_logits(&self.decoder, &rows, block.len()) {
             self.recycle_batch_rows(rows);
             return Err(invalid("folded batched decoder returned invalid logits"));
         }
 
         if anchor_len == 1 {
-            let prev = std::mem::replace(&mut self.logits, Arc::new(std::mem::take(&mut rows[0])));
-            self.recycle_logits(prev);
+            let previous_logits =
+                std::mem::replace(&mut self.logits, Arc::new(std::mem::take(&mut rows[0])));
+            self.recycle_logits(previous_logits);
         }
 
         let mut accepted = 0_usize;
@@ -599,11 +600,11 @@ impl<D: Decoder> Runtime<D> {
                 return Ok((SampledRound { emitted, stopped }, accepted));
             }
             self.tokens.push(candidate);
-            let prev = std::mem::replace(
+            let previous_logits = std::mem::replace(
                 &mut self.logits,
                 Arc::new(std::mem::take(&mut rows[anchor_len + index])),
             );
-            self.recycle_logits(prev);
+            self.recycle_logits(previous_logits);
             accepted += 1;
             Self::sampled_suffix_emit(candidate, check, &mut effects.emit)?;
         }
@@ -720,7 +721,7 @@ impl<D: Decoder> Runtime<D> {
         self.decoder.evaluate_batch_into(draft, &mut rows, check)?;
         self.record_batch_row_witness(&row_caps_before, &rows);
         check()?;
-        if super::verification::invalid_batched_logits(&self.decoder, &rows, draft.len()) {
+        if super::verification::has_invalid_batch_logits(&self.decoder, &rows, draft.len()) {
             self.recycle_snapshot(checkpoint);
             self.recycle_batch_rows(rows);
             return Err(invalid("batched decoder returned invalid logits"));

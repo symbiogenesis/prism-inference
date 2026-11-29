@@ -937,7 +937,7 @@ impl<D: Decoder> Runtime<D> {
         let mut periodic_snapshots = Vec::new();
         let result = (|| -> Result<(usize, Option<Snapshot<D::Checkpoint>>)> {
             let (reused, _) =
-                self.prepare_with_spans_for_boundary(prefix, &[], false, None, check)?;
+                self.prepare_prompt_prefix_with_media(prefix, &[], false, None, check)?;
             let remaining = prefix.len() - reused;
             self.decoder.admit_work(remaining, 0)?;
             check()?;
@@ -1522,7 +1522,7 @@ impl<D: Decoder> Runtime<D> {
                 slot: &mut boundary_snapshot,
                 periodic: &mut periodic_snapshots,
             };
-            let completion = self.generate_inner(
+            let completion = self.generate_from_prompt(
                 prompt,
                 chunks,
                 options,
@@ -1660,8 +1660,8 @@ impl<D: Decoder> Runtime<D> {
         bytes: usize,
         check: &impl Fn() -> Result<()>,
     ) -> Result<Snapshot<D::Checkpoint>> {
-        let tokens = copy(&self.tokens)?;
-        let media_spans = copy(&self.media_spans)?;
+        let tokens = try_copy_slice(&self.tokens)?;
+        let media_spans = try_copy_slice(&self.media_spans)?;
         // Invalid/empty output needs no retained backing storage. Keep its
         // dormant allocation unique so reset-only requests can reuse it.
         let logits = if self.logits.is_empty() {
@@ -1930,8 +1930,12 @@ impl<D: Decoder> Runtime<D> {
         }
     }
 
-    fn prepare(&mut self, prompt: &[u32], check: &impl Fn() -> Result<()>) -> Result<usize> {
-        let (reused, _) = self.prepare_with_spans_for_boundary(prompt, &[], true, None, check)?;
+    fn prepare_prompt_prefix(
+        &mut self,
+        prompt: &[u32],
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<usize> {
+        let (reused, _) = self.prepare_prompt_prefix_with_media(prompt, &[], true, None, check)?;
         Ok(reused)
     }
 
@@ -2081,7 +2085,7 @@ impl<D: Decoder> Runtime<D> {
         }
     }
 
-    fn prepare_with_spans_for_boundary(
+    fn prepare_prompt_prefix_with_media(
         &mut self,
         prompt: &[u32],
         incoming_spans: &[MediaSpan],
@@ -2570,7 +2574,7 @@ impl<D: Decoder> Runtime<D> {
         clippy::too_many_arguments,
         reason = "Text and multimodal execution share one guarded transaction sequence."
     )]
-    fn generate_inner(
+    fn generate_from_prompt(
         &mut self,
         prompt: &[u32],
         chunks: &[MultimodalChunk<'_>],
@@ -2593,7 +2597,7 @@ impl<D: Decoder> Runtime<D> {
             GenerationPhase::PrefixPreparation,
             0,
             || {
-                self.prepare_with_spans_for_boundary(
+                self.prepare_prompt_prefix_with_media(
                     prompt,
                     &incoming_spans,
                     true,
@@ -2762,7 +2766,7 @@ impl<D: Decoder> Runtime<D> {
         limits: VerificationLimits<'_>,
         cancellation: &Cancellation,
     ) -> Result<(Vec<u32>, SpeculativeStats)> {
-        self.verify_draft_block_inner(draft, limits, cancellation)
+        self.verify_draft_with_limits(draft, limits, cancellation)
     }
 
     /// Speculatively advance and verify a short draft chain (`1..=8` tokens) against
@@ -2777,7 +2781,7 @@ impl<D: Decoder> Runtime<D> {
         draft: &[u32],
         cancellation: &Cancellation,
     ) -> Result<(Vec<u32>, SpeculativeStats)> {
-        self.verify_draft_block_inner(
+        self.verify_draft_with_limits(
             draft,
             VerificationLimits {
                 max_new_tokens: usize::MAX,
@@ -2787,7 +2791,7 @@ impl<D: Decoder> Runtime<D> {
         )
     }
 
-    fn verify_draft_block_inner(
+    fn verify_draft_with_limits(
         &mut self,
         draft: &[u32],
         limits: VerificationLimits<'_>,
@@ -2991,7 +2995,7 @@ impl<D: Decoder> Runtime<D> {
                 slot: &mut boundary_snapshot,
                 periodic: &mut periodic_snapshots,
             };
-            let (completion, stats) = self.generate_speculative_inner(
+            let (completion, stats) = self.generate_speculative_from_prompt(
                 prompt,
                 options,
                 prefill,
@@ -3045,7 +3049,7 @@ impl<D: Decoder> Runtime<D> {
         clippy::too_many_arguments,
         reason = "Keep suffix configuration and transactional prompt-end capture explicit."
     )]
-    fn generate_speculative_inner(
+    fn generate_speculative_from_prompt(
         &mut self,
         prompt: &[u32],
         options: &Generation,
@@ -3058,7 +3062,7 @@ impl<D: Decoder> Runtime<D> {
     ) -> Result<(Completion, SpeculativeStats)> {
         check()?;
         let (reused, boundary) =
-            self.prepare_with_spans_for_boundary(prompt, &[], true, None, check)?;
+            self.prepare_prompt_prefix_with_media(prompt, &[], true, None, check)?;
         check()?;
         let remaining = prompt.len() - reused;
         let evaluations = options
@@ -3357,7 +3361,7 @@ fn mutable_logits(logits: &mut Arc<Vec<f32>>) -> &mut Vec<f32> {
     Arc::make_mut(logits)
 }
 
-fn copy<T: Copy>(source: &[T]) -> Result<Vec<T>> {
+fn try_copy_slice<T: Copy>(source: &[T]) -> Result<Vec<T>> {
     let mut output = Vec::new();
     output.try_reserve_exact(source.len())?;
     output.extend_from_slice(source);
@@ -3372,14 +3376,16 @@ pub fn greedy(logits: &[f32]) -> Result<u32> {
     if logits.is_empty() || logits.len() > 1_048_576 {
         return Err(invalid("greedy sampling requires nonempty finite logits"));
     }
-    Ok(u32::try_from(greedy_inner::<true>(logits)?)?)
+    Ok(u32::try_from(greedy_token_index::<true>(logits)?)?)
 }
 
 pub(crate) fn greedy_finite(logits: FiniteLogits<'_>) -> Result<u32> {
-    Ok(u32::try_from(greedy_inner::<false>(logits.as_slice())?)?)
+    Ok(u32::try_from(greedy_token_index::<false>(
+        logits.as_slice(),
+    )?)?)
 }
 
-fn greedy_inner<const VALIDATE: bool>(logits: &[f32]) -> Result<usize> {
+fn greedy_token_index<const VALIDATE: bool>(logits: &[f32]) -> Result<usize> {
     let mut best = 0;
     let mut maximum = logits[0];
     if VALIDATE && !maximum.is_finite() {
@@ -3387,7 +3393,7 @@ fn greedy_inner<const VALIDATE: bool>(logits: &[f32]) -> Result<usize> {
     }
     let (blocks, remainder) = logits.as_chunks::<16>();
     for (block_index, block) in blocks.iter().enumerate() {
-        let mut lanes = crate::sampling::selection::candidate_lanes::<VALIDATE>(block, maximum);
+        let mut lanes = crate::sampling::selection::candidate_lane_mask::<VALIDATE>(block, maximum);
         let base = block_index * 16;
         while lanes != 0 {
             let offset = usize::try_from(lanes.trailing_zeros())?;

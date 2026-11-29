@@ -352,6 +352,16 @@ pub struct VulkanLayerPipelines {
     add_rms_norm_hadamard1024_q8_0_source: PipelineId,
     add_rms_norm_hadamard1024_q8_0_pinned: PipelineId,
     add_rms_norm_hadamard1024_q8_0_pinned_native: PipelineId,
+    gated_rms_norm_hadamard1024_q8k_pinned: PipelineId,
+    gated_rms_norm_hadamard1024_q8k_unpinned: PipelineId,
+    gated_rms_norm_hadamard1024_q8_0_source: PipelineId,
+    gated_rms_norm_hadamard1024_q8_0_pinned: PipelineId,
+    gated_rms_norm_hadamard1024_q8_0_pinned_native: PipelineId,
+    mul_sigmoid_hadamard1024_q8k_pinned: PipelineId,
+    mul_sigmoid_hadamard1024_q8k_unpinned: PipelineId,
+    mul_sigmoid_hadamard1024_q8_0_source: PipelineId,
+    mul_sigmoid_hadamard1024_q8_0_pinned: PipelineId,
+    mul_sigmoid_hadamard1024_q8_0_pinned_native: PipelineId,
     hadamard_batched: PipelineId,
     f32_matvec: PipelineId,
     f32_matvec_vec4: PipelineId,
@@ -389,7 +399,7 @@ struct PreparedLayerShaders {
     use_sdot_acc_sat: bool,
     use_wave64: bool,
     proj: PreparedProjectionShaders,
-    modules: [PreparedShaderSpec; 98],
+    modules: [PreparedShaderSpec; 108],
     shader_digests_sha256: String,
 }
 
@@ -935,6 +945,88 @@ impl VulkanLayerPipelines {
                 5,
             )?,
             make_spec(
+                b"gated_rms_norm_hadamard1024_q8k_pinned",
+                spirv::gated_rms_norm_hadamard1024_q8k_4plane_with_subgroup(
+                    true,
+                    use_wave64_shuffle,
+                ),
+                5,
+                8,
+            )?,
+            make_spec(
+                b"gated_rms_norm_hadamard1024_q8k_unpinned",
+                spirv::gated_rms_norm_hadamard1024_q8k_4plane_with_subgroup(
+                    false,
+                    use_wave64_shuffle,
+                ),
+                5,
+                8,
+            )?,
+            make_spec(
+                b"gated_rms_norm_hadamard1024_q8_0_source",
+                spirv::gated_rms_norm_hadamard1024_q8_0_with_subgroup(
+                    false,
+                    false,
+                    use_wave64_shuffle,
+                ),
+                5,
+                8,
+            )?,
+            make_spec(
+                b"gated_rms_norm_hadamard1024_q8_0_pinned",
+                spirv::gated_rms_norm_hadamard1024_q8_0_with_subgroup(
+                    true,
+                    false,
+                    use_wave64_shuffle,
+                ),
+                5,
+                8,
+            )?,
+            make_spec(
+                b"gated_rms_norm_hadamard1024_q8_0_pinned_native",
+                spirv::gated_rms_norm_hadamard1024_q8_0_with_subgroup(
+                    true,
+                    true,
+                    use_wave64_shuffle,
+                ),
+                5,
+                8,
+            )?,
+            make_spec(
+                b"mul_sigmoid_hadamard1024_q8k_pinned",
+                spirv::mul_sigmoid_hadamard1024_q8k_4plane_with_subgroup(true, use_wave64_shuffle),
+                5,
+                4,
+            )?,
+            make_spec(
+                b"mul_sigmoid_hadamard1024_q8k_unpinned",
+                spirv::mul_sigmoid_hadamard1024_q8k_4plane_with_subgroup(false, use_wave64_shuffle),
+                5,
+                4,
+            )?,
+            make_spec(
+                b"mul_sigmoid_hadamard1024_q8_0_source",
+                spirv::mul_sigmoid_hadamard1024_q8_0_with_subgroup(
+                    false,
+                    false,
+                    use_wave64_shuffle,
+                ),
+                5,
+                4,
+            )?,
+            make_spec(
+                b"mul_sigmoid_hadamard1024_q8_0_pinned",
+                spirv::mul_sigmoid_hadamard1024_q8_0_with_subgroup(true, false, use_wave64_shuffle),
+                5,
+                4,
+            )?,
+            make_spec(
+                b"mul_sigmoid_hadamard1024_q8_0_pinned_native",
+                spirv::mul_sigmoid_hadamard1024_q8_0_with_subgroup(true, true, use_wave64_shuffle),
+                5,
+                4,
+            )?,
+            make_spec(
                 b"ffn_hadamard_batched_f32",
                 spirv::ffn_hadamard_batched_f32(),
                 2,
@@ -1159,6 +1251,16 @@ impl VulkanLayerPipelines {
             add_rms_norm_hadamard1024_q8_0_source,
             add_rms_norm_hadamard1024_q8_0_pinned,
             add_rms_norm_hadamard1024_q8_0_pinned_native,
+            gated_rms_norm_hadamard1024_q8k_pinned,
+            gated_rms_norm_hadamard1024_q8k_unpinned,
+            gated_rms_norm_hadamard1024_q8_0_source,
+            gated_rms_norm_hadamard1024_q8_0_pinned,
+            gated_rms_norm_hadamard1024_q8_0_pinned_native,
+            mul_sigmoid_hadamard1024_q8k_pinned,
+            mul_sigmoid_hadamard1024_q8k_unpinned,
+            mul_sigmoid_hadamard1024_q8_0_source,
+            mul_sigmoid_hadamard1024_q8_0_pinned,
+            mul_sigmoid_hadamard1024_q8_0_pinned_native,
             hadamard_batched,
             f32_matvec,
             f32_matvec_vec4,
@@ -1178,7 +1280,7 @@ impl VulkanLayerPipelines {
             copy_slice_offset,
             vocab_argmax_stage1,
             vocab_argmax_stage2,
-        ]: [PipelineId; 98] = ids
+        ]: [PipelineId; 108] = ids
             .try_into()
             .map_err(|_| Error::InvalidInput("layer pipeline count mismatch".to_owned()))?;
 
@@ -1263,6 +1365,16 @@ impl VulkanLayerPipelines {
             add_rms_norm_hadamard1024_q8_0_source,
             add_rms_norm_hadamard1024_q8_0_pinned,
             add_rms_norm_hadamard1024_q8_0_pinned_native,
+            gated_rms_norm_hadamard1024_q8k_pinned,
+            gated_rms_norm_hadamard1024_q8k_unpinned,
+            gated_rms_norm_hadamard1024_q8_0_source,
+            gated_rms_norm_hadamard1024_q8_0_pinned,
+            gated_rms_norm_hadamard1024_q8_0_pinned_native,
+            mul_sigmoid_hadamard1024_q8k_pinned,
+            mul_sigmoid_hadamard1024_q8k_unpinned,
+            mul_sigmoid_hadamard1024_q8_0_source,
+            mul_sigmoid_hadamard1024_q8_0_pinned,
+            mul_sigmoid_hadamard1024_q8_0_pinned_native,
             hadamard_batched,
             f32_matvec,
             f32_matvec_vec4,
@@ -4571,6 +4683,46 @@ impl VulkanBatchedGraphExecutor {
             tokens
         };
 
+        let has_active_lora =
+            output_w.multi_rank.is_some() && self.multi_rank_scale.is_some_and(|s| s != 0.0);
+        if self.can_fuse_gated_rms_norm_h1024(output_w, val_width, has_active_lora) {
+            let out_tokens_u32 = u32::try_from(out_tokens)
+                .map_err(|_| Error::ResourceLimit("GDN out_tokens exceed u32".to_owned()))?;
+            let blocks1024 = u32::try_from(val_width / 1024)
+                .map_err(|_| Error::ResourceLimit("Hadamard1024 grid exceeds u32".to_owned()))?;
+            let (sign_buf, basis_push) =
+                self.fused_hadamard1024_push(val_width, output_w.grouped_ssm)?;
+            let [cols_u32, norm_bits, has_signs, use_permute, kh, rep, _] = basis_push;
+            let (pipe, act_buf) = self.select_gated_rms_norm_h1024_pipe(output_w.encoding);
+            self.batch_recorder.push_barrier(
+                pipe,
+                &[
+                    BufferSpan::whole(gdn_out_buf),
+                    BufferSpan::whole(norm_w),
+                    BufferSpan::whole(proj_gate_buf),
+                    BufferSpan::whole(sign_buf),
+                    BufferSpan::whole(act_buf),
+                ],
+                &[
+                    cols_u32,
+                    self.geometry.epsilon.to_bits(),
+                    norm_bits,
+                    has_signs,
+                    use_permute,
+                    kh,
+                    rep,
+                    ssm_head_u32,
+                ],
+                checked_grid(&self.device, [blocks1024, out_tokens_u32, 1])?,
+            );
+            return self.dispatch_projection_weights(
+                gdn_out_buf,
+                val_width,
+                &[(output_w, self.scratch.delta)],
+                out_tokens,
+            );
+        }
+
         let norm_rows = u32::try_from(out_tokens * self.geometry.ssm_values)
             .map_err(|_| Error::ResourceLimit("GDN norm rows exceed u32".to_owned()))?;
         let gated_buf = self.scratch.proj_c;
@@ -4826,6 +4978,48 @@ impl VulkanBatchedGraphExecutor {
             q_width,
             min_align,
         )?;
+
+        if self.can_fuse_mul_sigmoid_h1024(output_w, q_width) {
+            let blocks1024 = u32::try_from(q_width / 1024)
+                .map_err(|_| Error::ResourceLimit("Hadamard1024 grid exceeds u32".to_owned()))?;
+            let (sign_buf, has_signs) =
+                if let Some(&sb) = self.transforms.sign_buffers.get(&q_width) {
+                    (sb, 1_u32)
+                } else {
+                    (self.scratch.dummy_state, 0_u32)
+                };
+            let has_active_lora =
+                output_w.multi_rank.is_some() && self.multi_rank_scale.is_some_and(|s| s != 0.0);
+            let write_mid = u32::from(has_active_lora);
+            let mid_buf = self.scratch.proj_c;
+            let (pipe, act_buf) = self.select_mul_sigmoid_h1024_pipe(output_w.encoding);
+            self.batch_recorder.push_barrier(
+                pipe,
+                &[
+                    BufferSpan::whole(attended_buf),
+                    BufferSpan::whole(gate_buf),
+                    BufferSpan::whole(sign_buf),
+                    BufferSpan::whole(act_buf),
+                    BufferSpan::whole(mid_buf),
+                ],
+                &[q_width_u32, hadamard_norm_bits(1024), has_signs, write_mid],
+                checked_grid(&self.device, [blocks1024, q_tokens_u32, 1])?,
+            );
+            self.dispatch_projection_weights(
+                mid_buf,
+                q_width,
+                &[(output_w, self.scratch.delta)],
+                q_tokens,
+            )?;
+            if has_active_lora {
+                self.record_projection_group_adapters_tokens(
+                    mid_buf,
+                    &[(output_w, self.scratch.delta)],
+                    q_tokens,
+                )?;
+            }
+            return Ok(());
+        }
 
         let total_q_u32 = u32::try_from(q_tokens * q_width)
             .map_err(|_| Error::ResourceLimit("batched q_width exceeds u32".to_owned()))?;
@@ -5512,29 +5706,90 @@ impl VulkanBatchedGraphExecutor {
         Ok(())
     }
 
-    const fn select_swiglu_h1024_pipe(&self, encoding: WeightEncoding) -> (PipelineId, BufferId) {
+    const fn select_h1024_quant_pipe(
+        &self,
+        encoding: WeightEncoding,
+        pipes: [PipelineId; 5],
+    ) -> (PipelineId, BufferId) {
+        let [
+            q8k_pinned,
+            q8k_unpinned,
+            q8_0_source,
+            q8_0_pinned,
+            q8_0_pinned_native,
+        ] = pipes;
         match (encoding, self.resolved_pinned_arithmetic) {
-            (WeightEncoding::Pq2Q8k, true) => (
-                self.pipelines.swiglu_hadamard1024_q8k_pinned,
-                self.scratch.act_q8k,
-            ),
-            (WeightEncoding::Pq2Q8k, false) => (
-                self.pipelines.swiglu_hadamard1024_q8k_unpinned,
-                self.scratch.act_q8k,
-            ),
-            (_, false) => (
-                self.pipelines.swiglu_hadamard1024_q8_0_source,
-                self.scratch.act_q8_0,
-            ),
-            (WeightEncoding::Ptq1Q8_0, true) => (
-                self.pipelines.swiglu_hadamard1024_q8_0_pinned_native,
-                self.scratch.act_q8_0,
-            ),
-            (_, true) => (
-                self.pipelines.swiglu_hadamard1024_q8_0_pinned,
-                self.scratch.act_q8_0,
-            ),
+            (WeightEncoding::Pq2Q8k, true) => (q8k_pinned, self.scratch.act_q8k),
+            (WeightEncoding::Pq2Q8k, false) => (q8k_unpinned, self.scratch.act_q8k),
+            (_, false) => (q8_0_source, self.scratch.act_q8_0),
+            (WeightEncoding::Ptq1Q8_0, true) => (q8_0_pinned_native, self.scratch.act_q8_0),
+            (_, true) => (q8_0_pinned, self.scratch.act_q8_0),
         }
+    }
+
+    const fn select_swiglu_h1024_pipe(&self, encoding: WeightEncoding) -> (PipelineId, BufferId) {
+        self.select_h1024_quant_pipe(
+            encoding,
+            [
+                self.pipelines.swiglu_hadamard1024_q8k_pinned,
+                self.pipelines.swiglu_hadamard1024_q8k_unpinned,
+                self.pipelines.swiglu_hadamard1024_q8_0_source,
+                self.pipelines.swiglu_hadamard1024_q8_0_pinned,
+                self.pipelines.swiglu_hadamard1024_q8_0_pinned_native,
+            ],
+        )
+    }
+
+    const fn select_gated_rms_norm_h1024_pipe(
+        &self,
+        encoding: WeightEncoding,
+    ) -> (PipelineId, BufferId) {
+        self.select_h1024_quant_pipe(
+            encoding,
+            [
+                self.pipelines.gated_rms_norm_hadamard1024_q8k_pinned,
+                self.pipelines.gated_rms_norm_hadamard1024_q8k_unpinned,
+                self.pipelines.gated_rms_norm_hadamard1024_q8_0_source,
+                self.pipelines.gated_rms_norm_hadamard1024_q8_0_pinned,
+                self.pipelines
+                    .gated_rms_norm_hadamard1024_q8_0_pinned_native,
+            ],
+        )
+    }
+
+    const fn select_mul_sigmoid_h1024_pipe(
+        &self,
+        encoding: WeightEncoding,
+    ) -> (PipelineId, BufferId) {
+        self.select_h1024_quant_pipe(
+            encoding,
+            [
+                self.pipelines.mul_sigmoid_hadamard1024_q8k_pinned,
+                self.pipelines.mul_sigmoid_hadamard1024_q8k_unpinned,
+                self.pipelines.mul_sigmoid_hadamard1024_q8_0_source,
+                self.pipelines.mul_sigmoid_hadamard1024_q8_0_pinned,
+                self.pipelines.mul_sigmoid_hadamard1024_q8_0_pinned_native,
+            ],
+        )
+    }
+
+    fn can_fuse_gated_rms_norm_h1024(
+        &self,
+        output_w: GpuMatrixWeight,
+        val_width: usize,
+        has_active_lora: bool,
+    ) -> bool {
+        can_fuse_gated_rms_norm_hadamard1024(
+            self.transforms.block,
+            &self.geometry,
+            output_w,
+            val_width,
+            has_active_lora,
+        )
+    }
+
+    fn can_fuse_mul_sigmoid_h1024(&self, output_w: GpuMatrixWeight, q_width: usize) -> bool {
+        can_fuse_mul_sigmoid_hadamard1024(self.transforms.block, &self.geometry, output_w, q_width)
     }
 
     const fn select_fused_ffn_gate_up_swiglu_pipe(
@@ -6363,21 +6618,7 @@ impl VulkanBatchedGraphExecutor {
         cols: usize,
         group: &[(GpuMatrixWeight, BufferId)],
     ) -> bool {
-        let (rotated, grouped_ssm) = basis;
-        if !rotated
-            || self.transforms.block != 1024
-            || !cols.is_multiple_of(1024)
-            || group.iter().any(|(w, _)| w.encoding == WeightEncoding::F32)
-        {
-            return false;
-        }
-        if grouped_ssm {
-            let kh = self.geometry.ssm_keys;
-            let rep = self.geometry.ssm_values.checked_div(kh).unwrap_or(0);
-            let hd = self.geometry.ssm_head;
-            return kh > 0 && rep > 0 && hd > 0 && kh * rep * hd == cols;
-        }
-        true
+        can_fuse_hadamard_1024_for(self.transforms.block, &self.geometry, basis, cols, group)
     }
 
     fn fused_hadamard1024_push(
@@ -9057,6 +9298,65 @@ fn record_and_submit_layer_chunks<C, E>(
     Ok(submitted)
 }
 
+fn can_fuse_hadamard_1024_for(
+    transform_block: usize,
+    geometry: &GraphGeometry,
+    basis: (bool, bool),
+    cols: usize,
+    group: &[(GpuMatrixWeight, BufferId)],
+) -> bool {
+    let (rotated, grouped_ssm) = basis;
+    if !rotated
+        || transform_block != 1024
+        || cols == 0
+        || !cols.is_multiple_of(1024)
+        || group.iter().any(|(w, _)| w.encoding == WeightEncoding::F32)
+    {
+        return false;
+    }
+    if grouped_ssm {
+        let kh = geometry.ssm_keys;
+        let rep = geometry.ssm_values.checked_div(kh).unwrap_or(0);
+        let hd = geometry.ssm_head;
+        return kh > 0 && rep > 0 && hd > 0 && kh * rep * hd == cols;
+    }
+    true
+}
+
+fn can_fuse_gated_rms_norm_hadamard1024(
+    transform_block: usize,
+    geometry: &GraphGeometry,
+    output_w: GpuMatrixWeight,
+    val_width: usize,
+    has_active_lora: bool,
+) -> bool {
+    !has_active_lora
+        && can_fuse_hadamard_1024_for(
+            transform_block,
+            geometry,
+            output_w.basis(),
+            val_width,
+            &[(output_w, BufferId(0))],
+        )
+        && geometry.ssm_head >= 4
+        && 1024_usize.is_multiple_of(geometry.ssm_head)
+}
+
+fn can_fuse_mul_sigmoid_hadamard1024(
+    transform_block: usize,
+    geometry: &GraphGeometry,
+    output_w: GpuMatrixWeight,
+    q_width: usize,
+) -> bool {
+    can_fuse_hadamard_1024_for(
+        transform_block,
+        geometry,
+        output_w.basis(),
+        q_width,
+        &[(output_w, BufferId(0))],
+    ) && !output_w.grouped_ssm
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10544,8 +10844,8 @@ mod tests {
         let p_wave = VulkanLayerPipelines::prepare(false, false, true)?;
         let p_both = VulkanLayerPipelines::prepare(true, true, true)?;
 
-        assert_eq!(p_base.modules.len(), 98);
-        assert_eq!(p_both.modules.len(), 98);
+        assert_eq!(p_base.modules.len(), 108);
+        assert_eq!(p_both.modules.len(), 108);
         assert_eq!(
             p_both.shader_digests_sha256,
             VulkanLayerPipelines::prepare(true, true, true)?.shader_digests_sha256
@@ -10594,6 +10894,16 @@ mod tests {
             b"add_rms_norm_hadamard1024_q8_0_source".as_slice(),
             b"add_rms_norm_hadamard1024_q8_0_pinned".as_slice(),
             b"add_rms_norm_hadamard1024_q8_0_pinned_native".as_slice(),
+            b"gated_rms_norm_hadamard1024_q8k_pinned".as_slice(),
+            b"gated_rms_norm_hadamard1024_q8k_unpinned".as_slice(),
+            b"gated_rms_norm_hadamard1024_q8_0_source".as_slice(),
+            b"gated_rms_norm_hadamard1024_q8_0_pinned".as_slice(),
+            b"gated_rms_norm_hadamard1024_q8_0_pinned_native".as_slice(),
+            b"mul_sigmoid_hadamard1024_q8k_pinned".as_slice(),
+            b"mul_sigmoid_hadamard1024_q8k_unpinned".as_slice(),
+            b"mul_sigmoid_hadamard1024_q8_0_source".as_slice(),
+            b"mul_sigmoid_hadamard1024_q8_0_pinned".as_slice(),
+            b"mul_sigmoid_hadamard1024_q8_0_pinned_native".as_slice(),
             b"vocab_argmax_stage1".as_slice(),
             b"vocab_argmax_stage2".as_slice(),
         ] {
@@ -10842,5 +11152,468 @@ mod tests {
         assert!(sync_after_unrotated.src_barrier_emitted);
         assert!(!sync_after_unrotated.used_q8k);
         assert!(sync_after_unrotated.used_q8_0);
+    }
+
+    fn bonsai_27b_test_geometry() -> GraphGeometry {
+        GraphGeometry {
+            embedding: 5120,
+            feed_forward: 17408,
+            heads: 24,
+            kv_heads: 4,
+            head: 256,
+            rope: 64,
+            rope_sections: [16, 16, 16, 16],
+            rope_base: 1_000_000.0,
+            vocabulary: 248_320,
+            context_limit: 4096,
+            ssm_head: 128,
+            ssm_keys: 16,
+            ssm_values: 48,
+            convolution: 4,
+            epsilon: 1e-6,
+        }
+    }
+
+    fn dummy_h1024_weight(
+        encoding: WeightEncoding,
+        rotated: bool,
+        grouped_ssm: bool,
+        cols: usize,
+    ) -> GpuMatrixWeight {
+        GpuMatrixWeight {
+            span: BufferSpan::whole(BufferId(1)),
+            rows: 5120,
+            cols,
+            encoding,
+            rotated,
+            grouped_ssm,
+            multi_rank: None,
+        }
+    }
+
+    #[test]
+    fn gated_rms_norm_hadamard1024_eligibility_matches_contracts() {
+        let geom = bonsai_27b_test_geometry();
+        for enc in [
+            WeightEncoding::Pq2Q8k,
+            WeightEncoding::Pq2Q8_0,
+            WeightEncoding::Ptq1Q8_0,
+            WeightEncoding::Q8_0,
+        ] {
+            let ssm_out = dummy_h1024_weight(enc, true, true, 6144);
+            assert!(can_fuse_gated_rms_norm_hadamard1024(
+                1024, &geom, ssm_out, 6144, false
+            ));
+            let ungrouped = dummy_h1024_weight(enc, true, false, 6144);
+            assert!(can_fuse_gated_rms_norm_hadamard1024(
+                1024, &geom, ungrouped, 6144, false
+            ));
+            assert!(!can_fuse_gated_rms_norm_hadamard1024(
+                1024, &geom, ssm_out, 6144, true
+            ));
+            assert!(!can_fuse_gated_rms_norm_hadamard1024(
+                1024,
+                &geom,
+                dummy_h1024_weight(enc, false, true, 6144),
+                6144,
+                false
+            ));
+            assert!(!can_fuse_gated_rms_norm_hadamard1024(
+                256, &geom, ssm_out, 6144, false
+            ));
+            assert!(!can_fuse_gated_rms_norm_hadamard1024(
+                1024, &geom, ssm_out, 512, false
+            ));
+        }
+        assert!(!can_fuse_gated_rms_norm_hadamard1024(
+            1024,
+            &geom,
+            dummy_h1024_weight(WeightEncoding::F32, true, true, 6144),
+            6144,
+            false
+        ));
+
+        for bad_hd in [2_usize, 96, 192, 2048] {
+            let mut bad_geom = geom;
+            bad_geom.ssm_head = bad_hd;
+            let val_width = bad_geom.value_width();
+            let ssm_out = dummy_h1024_weight(WeightEncoding::Pq2Q8k, true, true, val_width);
+            assert!(
+                !can_fuse_gated_rms_norm_hadamard1024(1024, &bad_geom, ssm_out, val_width, false),
+                "ssm_head={bad_hd} must fall back"
+            );
+        }
+    }
+
+    #[test]
+    fn mul_sigmoid_hadamard1024_eligibility_matches_contracts() {
+        let geom = bonsai_27b_test_geometry();
+        for enc in [
+            WeightEncoding::Pq2Q8k,
+            WeightEncoding::Pq2Q8_0,
+            WeightEncoding::Ptq1Q8_0,
+            WeightEncoding::Q8_0,
+        ] {
+            let attn_out = dummy_h1024_weight(enc, true, false, 6144);
+            assert!(can_fuse_mul_sigmoid_hadamard1024(
+                1024, &geom, attn_out, 6144
+            ));
+            assert!(!can_fuse_mul_sigmoid_hadamard1024(
+                1024,
+                &geom,
+                dummy_h1024_weight(enc, false, false, 6144),
+                6144
+            ));
+            assert!(!can_fuse_mul_sigmoid_hadamard1024(
+                1024,
+                &geom,
+                dummy_h1024_weight(enc, true, true, 6144),
+                6144
+            ));
+            assert!(!can_fuse_mul_sigmoid_hadamard1024(
+                256, &geom, attn_out, 6144
+            ));
+            assert!(!can_fuse_mul_sigmoid_hadamard1024(
+                1024, &geom, attn_out, 512
+            ));
+        }
+        assert!(!can_fuse_mul_sigmoid_hadamard1024(
+            1024,
+            &geom,
+            dummy_h1024_weight(WeightEncoding::F32, true, false, 6144),
+            6144
+        ));
+    }
+
+    #[test]
+    #[ignore = "Requires live Qualcomm Adreno Vulkan hardware."]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Live Adreno parity check for fused gated_rms_norm_hadamard1024 and mul_sigmoid_hadamard1024 against decomposed 2-dispatch baselines."
+    )]
+    fn live_fused_gated_rms_norm_and_mul_sigmoid_hadamard1024_match_decomposed() -> Result<(), Error>
+    {
+        let mut dev = AdrenoVulkanDevice::open()?;
+        let use_subgroup = dev.capabilities().wave64_subgroup_shuffle;
+        let norm_bits = hadamard_norm_bits(1024);
+        let eps_bits = 1e-6_f32.to_bits();
+
+        // Check both GDN grouped_ssm=true (27B geometry: ssm_head=128, kh=16, v=48, cols=6144)
+        // and ungrouped ssm_head=64, cols=2048 across 2 tokens.
+        for &(cols, ssm_head, kh, rep, use_permute, tokens) in &[
+            (6144_usize, 128_usize, 16_usize, 3_usize, 1_u32, 2_usize),
+            (2048_usize, 64_usize, 8_usize, 4_usize, 0_u32, 2_usize),
+        ] {
+            let total = cols * tokens;
+            let pat = |len: usize, mul: usize, add: usize, m: usize, sub: i16, scale: f32| {
+                (0..len)
+                    .map(|i| {
+                        f32::from(i16::try_from((i * mul + add) % m).unwrap_or(0) - sub) * scale
+                    })
+                    .collect::<Vec<f32>>()
+            };
+            let vals = pat(total, 17, 5, 31, 15, 0.04);
+            let gate = pat(total, 23, 3, 29, 14, 0.05);
+            let norm_w = pat(ssm_head, 11, 7, 19, 9, 0.12);
+            let signs: Vec<f32> = (0..cols)
+                .map(|i| if (i * 7 + 3) % 2 == 0 { 1.0 } else { -1.0 })
+                .collect();
+
+            let in_buf = dev.create_storage_buffer(f32_slice_bytes(total)?)?;
+            let w_buf = dev.create_storage_buffer(f32_slice_bytes(ssm_head)?)?;
+            let gate_buf = dev.create_storage_buffer(f32_slice_bytes(total)?)?;
+            let sign_buf = dev.create_storage_buffer(f32_slice_bytes(cols)?)?;
+            let mid_ref_buf = dev.create_storage_buffer(f32_slice_bytes(total)?)?;
+            let mid_fused_buf = dev.create_storage_buffer(f32_slice_bytes(total)?)?;
+            let q8k_bytes = tokens * (cols / 128) * Q8K_4PLANE_WORDS_PER_HALF * 4;
+            let q8_0_bytes = tokens * (cols / 32) * Q8_0_WORDS_PER_BLOCK * 4;
+            let q8k_bytes_u64 = u64::try_from(q8k_bytes)
+                .map_err(|_| Error::ResourceLimit("q8k buffer overflow".to_owned()))?;
+            let q8_0_bytes_u64 = u64::try_from(q8_0_bytes)
+                .map_err(|_| Error::ResourceLimit("q8_0 buffer overflow".to_owned()))?;
+            let ref_q8k_buf = dev.create_storage_buffer(q8k_bytes_u64)?;
+            let fused_q8k_buf = dev.create_storage_buffer(q8k_bytes_u64)?;
+            let ref_q8_0_buf = dev.create_storage_buffer(q8_0_bytes_u64)?;
+            let fused_q8_0_buf = dev.create_storage_buffer(q8_0_bytes_u64)?;
+
+            dev.write_buffer_f32(in_buf, &vals)?;
+            dev.write_buffer_f32(w_buf, &norm_w)?;
+            dev.write_buffer_f32(gate_buf, &gate)?;
+            dev.write_buffer_f32(sign_buf, &signs)?;
+
+            let cols_u =
+                u32::try_from(cols).map_err(|_| Error::ResourceLimit("cols".to_owned()))?;
+            let tok_u =
+                u32::try_from(tokens).map_err(|_| Error::ResourceLimit("tokens".to_owned()))?;
+            let blk1024_u = cols_u / 1024;
+            let hd_u =
+                u32::try_from(ssm_head).map_err(|_| Error::ResourceLimit("head".to_owned()))?;
+            let kh_u = u32::try_from(kh).map_err(|_| Error::ResourceLimit("kh".to_owned()))?;
+            let rep_u = u32::try_from(rep).map_err(|_| Error::ResourceLimit("rep".to_owned()))?;
+            let norm_rows_u = tok_u * (cols_u / hd_u);
+
+            for &pinned in &[false, true] {
+                let p_gated = dev.create_compute_pipeline(
+                    &spirv::gated_rms_norm_f32_with_subgroup(pinned, use_subgroup),
+                    4,
+                    2,
+                )?;
+                let p_h1024_q8k = dev.create_compute_pipeline(
+                    &spirv::fused_basis_hadamard1024_q8k_4plane_with_subgroup(pinned, use_subgroup),
+                    3,
+                    7,
+                )?;
+                let p_fused_gated_q8k = dev.create_compute_pipeline(
+                    &spirv::gated_rms_norm_hadamard1024_q8k_4plane_with_subgroup(
+                        pinned,
+                        use_subgroup,
+                    ),
+                    5,
+                    8,
+                )?;
+
+                dev.submit_compute(
+                    p_gated,
+                    &[in_buf, w_buf, gate_buf, mid_ref_buf],
+                    &[hd_u, eps_bits],
+                    [1, norm_rows_u, 1],
+                )?;
+                dev.submit_compute(
+                    p_h1024_q8k,
+                    &[mid_ref_buf, sign_buf, ref_q8k_buf],
+                    &[cols_u, norm_bits, 1, use_permute, kh_u, rep_u, hd_u],
+                    [blk1024_u, tok_u, 1],
+                )?;
+                dev.submit_compute(
+                    p_fused_gated_q8k,
+                    &[in_buf, w_buf, gate_buf, sign_buf, fused_q8k_buf],
+                    &[
+                        cols_u,
+                        eps_bits,
+                        norm_bits,
+                        1,
+                        use_permute,
+                        kh_u,
+                        rep_u,
+                        hd_u,
+                    ],
+                    [blk1024_u, tok_u, 1],
+                )?;
+
+                let (mut ref_b, mut fused_b) = (vec![0_u8; q8k_bytes], vec![0_u8; q8k_bytes]);
+                dev.read_buffer_bytes(ref_q8k_buf, &mut ref_b)?;
+                dev.read_buffer_bytes(fused_q8k_buf, &mut fused_b)?;
+                assert_quant_blocks_close(
+                    &ref_b,
+                    &fused_b,
+                    Q8K_4PLANE_WORDS_PER_HALF * 4,
+                    &format!(
+                        "gated_rms_norm_hadamard1024 Q8K cols={cols} hd={ssm_head} pinned={pinned}"
+                    ),
+                );
+
+                for &native_scale in &[false, true] {
+                    if !pinned && native_scale {
+                        continue;
+                    }
+                    let p_h1024_q8 = dev.create_compute_pipeline(
+                        &spirv::fused_basis_hadamard1024_q8_0_with_subgroup(
+                            pinned,
+                            native_scale,
+                            use_subgroup,
+                        ),
+                        3,
+                        7,
+                    )?;
+                    let p_fused_gated_q8 = dev.create_compute_pipeline(
+                        &spirv::gated_rms_norm_hadamard1024_q8_0_with_subgroup(
+                            pinned,
+                            native_scale,
+                            use_subgroup,
+                        ),
+                        5,
+                        8,
+                    )?;
+
+                    dev.submit_compute(
+                        p_h1024_q8,
+                        &[mid_ref_buf, sign_buf, ref_q8_0_buf],
+                        &[cols_u, norm_bits, 1, use_permute, kh_u, rep_u, hd_u],
+                        [blk1024_u, tok_u, 1],
+                    )?;
+                    dev.submit_compute(
+                        p_fused_gated_q8,
+                        &[in_buf, w_buf, gate_buf, sign_buf, fused_q8_0_buf],
+                        &[
+                            cols_u,
+                            eps_bits,
+                            norm_bits,
+                            1,
+                            use_permute,
+                            kh_u,
+                            rep_u,
+                            hd_u,
+                        ],
+                        [blk1024_u, tok_u, 1],
+                    )?;
+
+                    let (mut ref8, mut fused8) = (vec![0_u8; q8_0_bytes], vec![0_u8; q8_0_bytes]);
+                    dev.read_buffer_bytes(ref_q8_0_buf, &mut ref8)?;
+                    dev.read_buffer_bytes(fused_q8_0_buf, &mut fused8)?;
+                    assert_quant_blocks_close(
+                        &ref8,
+                        &fused8,
+                        Q8_0_WORDS_PER_BLOCK * 4,
+                        &format!(
+                            "gated_rms_norm_hadamard1024 Q8_0 cols={cols} hd={ssm_head} pinned={pinned} native={native_scale}"
+                        ),
+                    );
+                }
+            }
+
+            // Full-attention mul_sigmoid_hadamard1024 parity (including write_mid=1).
+            if use_permute == 1 {
+                let p_ms = dev.create_compute_pipeline(&spirv::mul_sigmoid_f32(), 2, 1)?;
+                let total_u =
+                    u32::try_from(total).map_err(|_| Error::ResourceLimit("total".to_owned()))?;
+                dev.write_buffer_f32(mid_ref_buf, &vals)?;
+                dev.submit_compute(
+                    p_ms,
+                    &[mid_ref_buf, gate_buf],
+                    &[total_u],
+                    [total_u.div_ceil(WORKGROUP_X), 1, 1],
+                )?;
+
+                for &pinned in &[false, true] {
+                    let p_h1024_q8k = dev.create_compute_pipeline(
+                        &spirv::fused_basis_hadamard1024_q8k_4plane_with_subgroup(
+                            pinned,
+                            use_subgroup,
+                        ),
+                        3,
+                        7,
+                    )?;
+                    let p_ms_q8k = dev.create_compute_pipeline(
+                        &spirv::mul_sigmoid_hadamard1024_q8k_4plane_with_subgroup(
+                            pinned,
+                            use_subgroup,
+                        ),
+                        5,
+                        4,
+                    )?;
+
+                    dev.submit_compute(
+                        p_h1024_q8k,
+                        &[mid_ref_buf, sign_buf, ref_q8k_buf],
+                        &[cols_u, norm_bits, 1, 0, 1, 1, 1],
+                        [blk1024_u, tok_u, 1],
+                    )?;
+                    dev.submit_compute(
+                        p_ms_q8k,
+                        &[in_buf, gate_buf, sign_buf, fused_q8k_buf, mid_fused_buf],
+                        &[cols_u, norm_bits, 1, 1],
+                        [blk1024_u, tok_u, 1],
+                    )?;
+
+                    let (mut mid_r, mut mid_f) = (vec![0.0_f32; total], vec![0.0_f32; total]);
+                    dev.read_buffer_f32(mid_ref_buf, &mut mid_r)?;
+                    dev.read_buffer_f32(mid_fused_buf, &mut mid_f)?;
+                    let mid_diff = mid_r
+                        .iter()
+                        .zip(&mid_f)
+                        .map(|(&a, &b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    assert!(
+                        mid_diff <= 1e-6,
+                        "mul_sigmoid write_mid diff={mid_diff} pinned={pinned}"
+                    );
+                    let (mut ref_b, mut fused_b) = (vec![0_u8; q8k_bytes], vec![0_u8; q8k_bytes]);
+                    dev.read_buffer_bytes(ref_q8k_buf, &mut ref_b)?;
+                    dev.read_buffer_bytes(fused_q8k_buf, &mut fused_b)?;
+                    assert_quant_blocks_close(
+                        &ref_b,
+                        &fused_b,
+                        Q8K_4PLANE_WORDS_PER_HALF * 4,
+                        &format!("mul_sigmoid_hadamard1024 Q8K pinned={pinned}"),
+                    );
+
+                    for &native_scale in &[false, true] {
+                        if !pinned && native_scale {
+                            continue;
+                        }
+                        let p_h1024_q8 = dev.create_compute_pipeline(
+                            &spirv::fused_basis_hadamard1024_q8_0_with_subgroup(
+                                pinned,
+                                native_scale,
+                                use_subgroup,
+                            ),
+                            3,
+                            7,
+                        )?;
+                        let p_ms_q8 = dev.create_compute_pipeline(
+                            &spirv::mul_sigmoid_hadamard1024_q8_0_with_subgroup(
+                                pinned,
+                                native_scale,
+                                use_subgroup,
+                            ),
+                            5,
+                            4,
+                        )?;
+
+                        dev.submit_compute(
+                            p_h1024_q8,
+                            &[mid_ref_buf, sign_buf, ref_q8_0_buf],
+                            &[cols_u, norm_bits, 1, 0, 1, 1, 1],
+                            [blk1024_u, tok_u, 1],
+                        )?;
+                        dev.submit_compute(
+                            p_ms_q8,
+                            &[in_buf, gate_buf, sign_buf, fused_q8_0_buf, mid_fused_buf],
+                            &[cols_u, norm_bits, 1, 1],
+                            [blk1024_u, tok_u, 1],
+                        )?;
+
+                        let (mut ref8, mut fused8) =
+                            (vec![0_u8; q8_0_bytes], vec![0_u8; q8_0_bytes]);
+                        dev.read_buffer_bytes(ref_q8_0_buf, &mut ref8)?;
+                        dev.read_buffer_bytes(fused_q8_0_buf, &mut fused8)?;
+                        assert_quant_blocks_close(
+                            &ref8,
+                            &fused8,
+                            Q8_0_WORDS_PER_BLOCK * 4,
+                            &format!(
+                                "mul_sigmoid_hadamard1024 Q8_0 pinned={pinned} native={native_scale}"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_quant_blocks_close(expected: &[u8], actual: &[u8], stride: usize, label: &str) {
+        assert_eq!(expected.len(), actual.len(), "{label}: length mismatch");
+        for (blk_idx, (eb, ab)) in expected
+            .chunks_exact(stride)
+            .zip(actual.chunks_exact(stride))
+            .enumerate()
+        {
+            let e_scale = f32::from_le_bytes([eb[0], eb[1], eb[2], eb[3]]);
+            let a_scale = f32::from_le_bytes([ab[0], ab[1], ab[2], ab[3]]);
+            assert!(
+                (e_scale - a_scale).abs() <= 1e-5,
+                "{label} blk={blk_idx}: scale mismatch e={e_scale} a={a_scale}"
+            );
+            for (byte_idx, (&ev, &av)) in eb[16..].iter().zip(&ab[16..]).enumerate() {
+                let diff = (i16::from(ev.cast_signed()) - i16::from(av.cast_signed())).abs();
+                assert!(
+                    diff <= 1,
+                    "{label} blk={blk_idx} byte={byte_idx}: i8 diff={diff} (e={} a={})",
+                    ev.cast_signed(),
+                    av.cast_signed()
+                );
+            }
+        }
     }
 }

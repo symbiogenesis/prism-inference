@@ -74,7 +74,7 @@ dependencies = [
  "ash",
  "bonsai-gguf",
  "bonsai-hexagon-runtime",
- "bonsai-native-hash",
+ "bonsai-native-hash 0.1.11",
  "bonsai-ternary",
  "hex",
  "prism-inference",
@@ -93,9 +93,9 @@ dependencies = [
 
 [[package]]
 name = "bonsai-gguf"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
- "bonsai-native-hash",
+ "bonsai-native-hash 0.1.11",
  "bonsai-ternary",
  "hex",
  "serde_json",
@@ -111,7 +111,7 @@ version = "0.1.0"
 dependencies = [
  "bonsai-gguf",
  "bonsai-hexagon-native",
- "bonsai-native-hash",
+ "bonsai-native-hash 0.1.11",
  "bonsai-ternary",
  "bonsai-windows-process",
  "hex",
@@ -123,6 +123,16 @@ dependencies = [
 [[package]]
 name = "bonsai-native-hash"
 version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc50bcbd031e3fcc4ec0a8c07f79159239efbbd625534877e9019ced3727a920"
+dependencies = [
+ "sha2",
+ "windows-sys",
+]
+
+[[package]]
+name = "bonsai-native-hash"
+version = "0.1.11"
 dependencies = [
  "sha2",
  "windows-sys",
@@ -130,14 +140,14 @@ dependencies = [
 
 [[package]]
 name = "bonsai-neon-dot"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "bonsai-ternary",
 ]
 
 [[package]]
 name = "bonsai-prism"
-version = "0.1.12"
+version = "0.1.13"
 
 [[package]]
 name = "bonsai-rust-trial"
@@ -145,7 +155,7 @@ version = "0.1.0"
 
 [[package]]
 name = "bonsai-ternary"
-version = "0.1.9"
+version = "0.1.10"
 
 [[package]]
 name = "bonsai-windows-credentials"
@@ -153,7 +163,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfba10fa2dc216386c482552662c7818dd72279ba42291d28f5638bd4fa1be8c"
 dependencies = [
- "bonsai-native-hash",
+ "bonsai-native-hash 0.1.10",
  "hex",
  "windows-sys",
  "zeroize",
@@ -606,7 +616,7 @@ dependencies = [
 name = "prism-conformance-policy"
 version = "0.1.0"
 dependencies = [
- "bonsai-native-hash",
+ "bonsai-native-hash 0.1.11",
  "hex",
  "serde",
  "serde_json",
@@ -614,12 +624,12 @@ dependencies = [
 
 [[package]]
 name = "prism-inference"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "aho-corasick",
  "base64ct",
  "bonsai-gguf",
- "bonsai-native-hash",
+ "bonsai-native-hash 0.1.11",
  "bonsai-neon-dot",
  "bonsai-prism",
  "bonsai-ternary",
@@ -637,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "prism-inference-server"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "bonsai-adreno-vulkan",
  "bonsai-hexagon-native",

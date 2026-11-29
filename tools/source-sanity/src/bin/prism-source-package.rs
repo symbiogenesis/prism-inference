@@ -297,6 +297,7 @@ fn extract_archive(path: &Path, output: &Path, package: &str) -> Result<(u64, St
     let gzip = flate2::read::GzDecoder::new(file).take(MAX_TAR_BYTES + 1);
     let mut archive = tar::Archive::new(gzip);
     let mut seen = BTreeSet::new();
+    let mut directory_spellings = BTreeMap::new();
     let mut total = 0_u64;
     for (index, entry) in archive.entries()?.enumerate() {
         let mut entry = entry?;
@@ -307,6 +308,16 @@ fn extract_archive(path: &Path, output: &Path, package: &str) -> Result<(u64, St
         let name = entry.path_bytes();
         let name = std::str::from_utf8(&name)?;
         let relative = archive_member(name, package, kind.is_dir())?;
+        let name = name.strip_suffix('/').unwrap_or(name);
+        let directories = name.match_indices('/').map(|(end, _)| &name[..end]);
+        for directory in directories.chain(kind.is_dir().then_some(name)) {
+            let spelling = directory_spellings
+                .entry(directory.to_lowercase())
+                .or_insert_with(|| directory.to_owned());
+            if spelling != directory {
+                return Err("Cargo archive uses conflicting directory spellings.".into());
+            }
+        }
         let destination = output.join(relative);
         if kind.is_dir() {
             fs::create_dir_all(destination)?;
@@ -468,6 +479,9 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn archive_members_cannot_escape_or_use_windows_devices() -> Result<()> {
@@ -502,6 +516,65 @@ mod tests {
             assert!(normalized_manifest(&format!("{header}{tail}"), "fixture", "0.1.0").is_err());
         }
         assert!(normalized_manifest(header, "fixture", "0.1.1").is_err());
+        Ok(())
+    }
+
+    fn write_archive(path: &Path, members: &[(&str, &[u8])]) -> Result<()> {
+        let compressed = GzEncoder::new(File::create_new(path)?, Compression::fast());
+        let mut archive = tar::Builder::new(compressed);
+        for &(name, data) in members {
+            let mut header = tar::Header::new_ustar();
+            header.set_mode(0o644);
+            header.set_size(u64::try_from(data.len())?);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_cksum();
+            archive.append_data(&mut header, name, data)?;
+        }
+        archive.into_inner()?.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_package_binds_archive_bytes_and_rejects_directory_aliases() -> Result<()> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let scratch = env::temp_dir().canonicalize()?.join(format!(
+            "prism-source-package-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&scratch)?;
+        let package = "fixture-0.1.0";
+        let manifest = b"[package]\nname = 'fixture'\nversion = '0.1.0'\n";
+        let archive = scratch.join("fixture.crate");
+        let output = scratch.join("valid");
+        fs::create_dir(&output)?;
+        write_archive(&archive, &[("fixture-0.1.0/Cargo.toml", manifest)])?;
+        let bytes = fs::read(&archive)?;
+        assert_eq!(
+            extract_archive(&archive, &output, package)?,
+            (
+                u64::try_from(bytes.len())?,
+                hex::encode(bonsai_native_hash::hash_bytes(&bytes)?)
+            )
+        );
+        let extracted = fs::read_to_string(output.join(package).join("Cargo.toml"))?;
+        normalized_manifest(&extracted, "fixture", "0.1.0")?;
+
+        let aliases = scratch.join("aliases.crate");
+        let output = scratch.join("aliases");
+        fs::create_dir(&output)?;
+        write_archive(
+            &aliases,
+            &[
+                ("fixture-0.1.0/src/lib.rs", b""),
+                ("fixture-0.1.0/SRC/other.rs", b""),
+            ],
+        )?;
+        assert!(
+            extract_archive(&aliases, &output, package).is_err_and(|error| error
+                .to_string()
+                .contains("conflicting directory spellings"))
+        );
+        fs::remove_dir_all(scratch)?;
         Ok(())
     }
 }

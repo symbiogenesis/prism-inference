@@ -383,15 +383,15 @@ impl ProjectionPipelines {
         clippy::too_many_lines,
         reason = "Emits and digests all 1-tok, Split-K, 4-tok, 16-tok, 32-tok shared-memory GEMM, quantization, and helper SPIR-V modules sequentially."
     )]
-    pub(crate) fn prepare_with_sdot_acc_sat(
+    pub(crate) fn prepare(
         use_sdot: bool,
-        use_sdot_acc_sat: bool,
         use_wave64_shuffle: bool,
     ) -> Result<PreparedProjectionShaders, Error> {
         let mut hasher = Hasher::new().map_err(|err| Error::InvalidInput(err.to_string()))?;
         hash_bytes(&mut hasher, b"projection-pipelines-v7:")?;
         hash_u32(&mut hasher, u32::from(use_sdot))?;
-        hash_u32(&mut hasher, u32::from(use_sdot_acc_sat))?;
+        // Preserve the v7 digest field for the retired shader variant.
+        hash_u32(&mut hasher, 0)?;
         hash_u32(&mut hasher, u32::from(use_wave64_shuffle))?;
         let mut make_spec = |tag: &'static [u8],
                              words: Vec<u32>,
@@ -413,335 +413,240 @@ impl ProjectionPipelines {
         let modules = [
             make_spec(
                 b"pq2_q8k_fused",
-                spirv::pq2_q8k_gemv_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat, true, false),
+                spirv::pq2_q8k_gemv_coalesced(use_sdot, true, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_unfused",
-                spirv::pq2_q8k_gemv_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                    false,
-                ),
+                spirv::pq2_q8k_gemv_coalesced(use_sdot, false, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_fused_res",
-                spirv::pq2_q8k_gemv_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat, true, true),
+                spirv::pq2_q8k_gemv_coalesced(use_sdot, true, true),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_unfused_res",
-                spirv::pq2_q8k_gemv_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat, false, true),
+                spirv::pq2_q8k_gemv_coalesced(use_sdot, false, true),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_4tok_fused",
-                spirv::pq2_q8k_gemm_4tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    true,
-                    false,
-                ),
+                spirv::pq2_q8k_gemm_4tok_coalesced(use_sdot, true, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_4tok_unfused",
-                spirv::pq2_q8k_gemm_4tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                    false,
-                ),
+                spirv::pq2_q8k_gemm_4tok_coalesced(use_sdot, false, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_4tok_fused_res",
-                spirv::pq2_q8k_gemm_4tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    true,
-                    true,
-                ),
+                spirv::pq2_q8k_gemm_4tok_coalesced(use_sdot, true, true),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_4tok_unfused_res",
-                spirv::pq2_q8k_gemm_4tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                    true,
-                ),
+                spirv::pq2_q8k_gemm_4tok_coalesced(use_sdot, false, true),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_16tok_fused",
-                spirv::pq2_q8k_gemm_16tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    true,
-                    false,
-                ),
+                spirv::pq2_q8k_gemm_16tok_coalesced(use_sdot, true, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_16tok_unfused",
-                spirv::pq2_q8k_gemm_16tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                    false,
-                ),
+                spirv::pq2_q8k_gemm_16tok_coalesced(use_sdot, false, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_16tok_fused_res",
-                spirv::pq2_q8k_gemm_16tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    true,
-                    true,
-                ),
+                spirv::pq2_q8k_gemm_16tok_coalesced(use_sdot, true, true),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_16tok_unfused_res",
-                spirv::pq2_q8k_gemm_16tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                    true,
-                ),
+                spirv::pq2_q8k_gemm_16tok_coalesced(use_sdot, false, true),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_32tok_fused",
-                spirv::pq2_q8k_gemm_32tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    true,
-                    false,
-                ),
+                spirv::pq2_q8k_gemm_32tok_coalesced(use_sdot, true, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_32tok_unfused",
-                spirv::pq2_q8k_gemm_32tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                    false,
-                ),
+                spirv::pq2_q8k_gemm_32tok_coalesced(use_sdot, false, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_32tok_fused_res",
-                spirv::pq2_q8k_gemm_32tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    true,
-                    true,
-                ),
+                spirv::pq2_q8k_gemm_32tok_coalesced(use_sdot, true, true),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_32tok_unfused_res",
-                spirv::pq2_q8k_gemm_32tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                    true,
-                ),
+                spirv::pq2_q8k_gemm_32tok_coalesced(use_sdot, false, true),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_splitk_fused",
-                spirv::pq2_q8k_gemv_splitk_with_acc_sat(use_sdot, use_sdot_acc_sat, true, false),
+                spirv::pq2_q8k_gemv_splitk(use_sdot, true, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_splitk_unfused",
-                spirv::pq2_q8k_gemv_splitk_with_acc_sat(use_sdot, use_sdot_acc_sat, false, false),
+                spirv::pq2_q8k_gemv_splitk(use_sdot, false, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_splitk_fused_res",
-                spirv::pq2_q8k_gemv_splitk_with_acc_sat(use_sdot, use_sdot_acc_sat, true, true),
+                spirv::pq2_q8k_gemv_splitk(use_sdot, true, true),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_splitk_unfused_res",
-                spirv::pq2_q8k_gemv_splitk_with_acc_sat(use_sdot, use_sdot_acc_sat, false, true),
+                spirv::pq2_q8k_gemv_splitk(use_sdot, false, true),
                 4,
                 4,
             )?,
-            make_spec(
-                b"pq2_q8_0",
-                spirv::pq2_q8_0_gemv_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat),
-                3,
-                4,
-            )?,
+            make_spec(b"pq2_q8_0", spirv::pq2_q8_0_gemv_coalesced(use_sdot), 3, 4)?,
             make_spec(
                 b"pq2_q8_0_4tok",
-                spirv::pq2_q8_0_gemm_4tok_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat),
+                spirv::pq2_q8_0_gemm_4tok_coalesced(use_sdot),
                 3,
                 4,
             )?,
             make_spec(
                 b"pq2_q8_0_16tok",
-                spirv::pq2_q8_0_gemm_16tok_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat),
+                spirv::pq2_q8_0_gemm_16tok_coalesced(use_sdot),
                 3,
                 4,
             )?,
             make_spec(
                 b"pq2_q8_0_32tok",
-                spirv::pq2_q8_0_gemm_32tok_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat),
+                spirv::pq2_q8_0_gemm_32tok_coalesced(use_sdot),
                 3,
                 4,
             )?,
             make_spec(
                 b"pq2_q8_0_splitk",
-                spirv::pq2_q8_0_gemv_splitk_with_acc_sat(use_sdot, use_sdot_acc_sat),
+                spirv::pq2_q8_0_gemv_splitk(use_sdot),
                 3,
                 4,
             )?,
             make_spec(
                 b"ptq1_q8_0",
-                spirv::ptq1_q8_0_gemv_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat, false),
+                spirv::ptq1_q8_0_gemv_coalesced(use_sdot, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"ptq1_q8_0_pinned",
-                spirv::ptq1_q8_0_gemv_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat, true),
+                spirv::ptq1_q8_0_gemv_coalesced(use_sdot, true),
                 3,
                 4,
             )?,
             make_spec(
                 b"ptq1_q8_0_4tok",
-                spirv::ptq1_q8_0_gemm_4tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                ),
+                spirv::ptq1_q8_0_gemm_4tok_coalesced(use_sdot, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"ptq1_q8_0_4tok_pinned",
-                spirv::ptq1_q8_0_gemm_4tok_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat, true),
+                spirv::ptq1_q8_0_gemm_4tok_coalesced(use_sdot, true),
                 3,
                 4,
             )?,
             make_spec(
                 b"ptq1_q8_0_16tok",
-                spirv::ptq1_q8_0_gemm_16tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                ),
+                spirv::ptq1_q8_0_gemm_16tok_coalesced(use_sdot, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"ptq1_q8_0_16tok_pinned",
-                spirv::ptq1_q8_0_gemm_16tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    true,
-                ),
+                spirv::ptq1_q8_0_gemm_16tok_coalesced(use_sdot, true),
                 3,
                 4,
             )?,
             make_spec(
                 b"ptq1_q8_0_32tok",
-                spirv::ptq1_q8_0_gemm_32tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                ),
+                spirv::ptq1_q8_0_gemm_32tok_coalesced(use_sdot, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"ptq1_q8_0_32tok_pinned",
-                spirv::ptq1_q8_0_gemm_32tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    true,
-                ),
+                spirv::ptq1_q8_0_gemm_32tok_coalesced(use_sdot, true),
                 3,
                 4,
             )?,
             make_spec(
                 b"ptq1_q8_0_splitk",
-                spirv::ptq1_q8_0_gemv_splitk_with_acc_sat(use_sdot, use_sdot_acc_sat, false),
+                spirv::ptq1_q8_0_gemv_splitk(use_sdot, false),
                 3,
                 4,
             )?,
             make_spec(
                 b"ptq1_q8_0_splitk_pinned",
-                spirv::ptq1_q8_0_gemv_splitk_with_acc_sat(use_sdot, use_sdot_acc_sat, true),
+                spirv::ptq1_q8_0_gemv_splitk(use_sdot, true),
                 3,
                 4,
             )?,
             make_spec(
                 b"q8_0_q8_0",
-                spirv::q8_0_q8_0_gemv_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat),
+                spirv::q8_0_q8_0_gemv_coalesced(use_sdot),
                 3,
                 4,
             )?,
             make_spec(
                 b"q8_0_q8_0_4tok",
-                spirv::q8_0_q8_0_gemm_4tok_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat),
+                spirv::q8_0_q8_0_gemm_4tok_coalesced(use_sdot),
                 3,
                 4,
             )?,
             make_spec(
                 b"q8_0_q8_0_16tok",
-                spirv::q8_0_q8_0_gemm_16tok_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat),
+                spirv::q8_0_q8_0_gemm_16tok_coalesced(use_sdot),
                 3,
                 4,
             )?,
             make_spec(
                 b"q8_0_q8_0_32tok",
-                spirv::q8_0_q8_0_gemm_32tok_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat),
+                spirv::q8_0_q8_0_gemm_32tok_coalesced(use_sdot),
                 3,
                 4,
             )?,
             make_spec(
                 b"q8_0_q8_0_splitk",
-                spirv::q8_0_q8_0_gemv_splitk_with_acc_sat(use_sdot, use_sdot_acc_sat),
+                spirv::q8_0_q8_0_gemv_splitk(use_sdot),
                 3,
                 4,
             )?,
-            make_spec(
-                b"ptq1_q8k",
-                spirv::ptq1_q8k_gemv_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat),
-                3,
-                4,
-            )?,
+            make_spec(b"ptq1_q8k", spirv::ptq1_q8k_gemv_coalesced(use_sdot), 3, 4)?,
             make_spec(
                 b"quant_q8k_pinned",
                 spirv::quantize_f32_to_q8k_4plane_with_subgroup(true, use_wave64_shuffle),
@@ -1041,10 +946,8 @@ impl VulkanPq2Executor {
         max_cached_weight_bytes: usize,
     ) -> Result<Self, Error> {
         let use_sdot = spirv::path_uses_sdot(kernel_path);
-        let use_sdot_acc_sat = use_sdot && device.integer_dot_product_acc_sat_enabled();
         let use_wave64 = device.capabilities().wave64_subgroup_shuffle;
-        let prepared =
-            ProjectionPipelines::prepare_with_sdot_acc_sat(use_sdot, use_sdot_acc_sat, use_wave64)?;
+        let prepared = ProjectionPipelines::prepare(use_sdot, use_wave64)?;
         let pipes = ProjectionPipelines::compile_prepared(&mut device, prepared)?;
         let weight_arena = WeightArena::new(&device);
         let caps = device.capabilities();
@@ -4320,21 +4223,21 @@ mod tests {
     #[test]
     fn prepared_projection_shaders_includes_pq2_q8_0_16tok_and_distinct_digests()
     -> Result<(), Error> {
-        let p_port = ProjectionPipelines::prepare_with_sdot_acc_sat(false, false, false)?;
-        let p_sdot = ProjectionPipelines::prepare_with_sdot_acc_sat(true, false, false)?;
-        let p_sat = ProjectionPipelines::prepare_with_sdot_acc_sat(true, true, true)?;
+        let p_port = ProjectionPipelines::prepare(false, false)?;
+        let p_sdot = ProjectionPipelines::prepare(true, false)?;
+        let p_wave = ProjectionPipelines::prepare(true, true)?;
 
         assert_eq!(p_port.modules.len(), 47);
         assert_eq!(p_sdot.modules.len(), 47);
         assert_eq!(
-            p_sat.digest_sha256,
-            ProjectionPipelines::prepare_with_sdot_acc_sat(true, true, true)?.digest_sha256
+            p_wave.digest_sha256,
+            ProjectionPipelines::prepare(true, true)?.digest_sha256
         );
         assert_ne!(p_port.digest_sha256, p_sdot.digest_sha256);
-        assert_ne!(p_sdot.digest_sha256, p_sat.digest_sha256);
+        assert_ne!(p_sdot.digest_sha256, p_wave.digest_sha256);
 
         let tags: BTreeMap<&[u8], &PreparedShaderSpec> =
-            p_sat.modules.iter().map(|m| (m.tag, m)).collect();
+            p_wave.modules.iter().map(|m| (m.tag, m)).collect();
         assert_eq!(tags.len(), 47);
         let pq2_16 = tags
             .get(b"pq2_q8_0_16tok".as_slice())

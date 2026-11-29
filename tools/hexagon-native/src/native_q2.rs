@@ -1198,14 +1198,6 @@ pub(crate) fn start_wire_for_profile(
     Ok(result)
 }
 
-#[allow(
-    dead_code,
-    reason = "Default v81 wrapper retained for existing unit tests"
-)]
-pub(crate) fn start_wire(queue_id: u64, allocation: usize) -> Result<[u8; 48], Error> {
-    start_wire_for_profile(crate::HtpArchProfile::v81(), queue_id, allocation)
-}
-
 /// Specialization of `htp_kparams_solve_matmul` (`0x1800282F0`) and
 /// `htp_kparams_solve_hvx_mv` (`0x1800322DC` + `0x180029EB0`) at pinned
 /// `19cce691` for `src0 = HTP_TYPE_Q2_0 (42)`, `src1 = F32`, `dst = F32`,
@@ -1256,14 +1248,6 @@ pub(crate) fn hvx_mv_params_for_profile(
         n_prefetch >>= 1;
     }
     Err(Error::Contract)
-}
-
-#[allow(
-    dead_code,
-    reason = "Default v81 wrapper retained for existing unit tests"
-)]
-pub(crate) fn hvx_mv_params(columns: usize, rows: usize) -> Result<(u8, u32, u32), Error> {
-    hvx_mv_params_for_profile(crate::HtpArchProfile::v81(), columns, rows)
 }
 
 pub(crate) fn validate_inputs(
@@ -1456,31 +1440,6 @@ pub(crate) fn image_for_profile(
     )?;
     bytes[weights_offset..weights_offset + weights.len()].copy_from_slice(weights);
     Ok(active)
-}
-
-#[allow(
-    dead_code,
-    reason = "Default v81 wrapper retained for existing unit tests"
-)]
-pub(crate) fn image(
-    bytes: &mut [u8],
-    base: u64,
-    fd: u32,
-    columns: usize,
-    rows: usize,
-    weights: &[u8],
-    activation: &[f32],
-) -> Result<projection::Layout, Error> {
-    image_for_profile(
-        crate::HtpArchProfile::v81(),
-        bytes,
-        base,
-        fd,
-        columns,
-        rows,
-        weights,
-        activation,
-    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1998,34 +1957,6 @@ pub(crate) fn image_ffn_swiglu_resident_for_profile(
     })
 }
 
-#[allow(
-    dead_code,
-    clippy::too_many_arguments,
-    reason = "Default v81 wrapper retained for existing unit tests"
-)]
-pub(crate) fn image_ffn_swiglu_resident(
-    bytes: &mut [u8],
-    base: u64,
-    fd: u32,
-    arena_start: usize,
-    extra_arenas: &[HtpBufferDesc],
-    gate_handle: &NativeQ2WeightHandle,
-    up_handle: &NativeQ2WeightHandle,
-    activation: &[f32],
-) -> Result<FfnSwigluLayout, Error> {
-    image_ffn_swiglu_resident_for_profile(
-        crate::HtpArchProfile::v81(),
-        bytes,
-        base,
-        fd,
-        arena_start,
-        extra_arenas,
-        gate_handle,
-        up_handle,
-        activation,
-    )
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct FfnSwigluMulti2Layout {
     pub(crate) output_offsets: [usize; 2],
@@ -2217,34 +2148,6 @@ pub(crate) fn image_ffn_swiglu_multi2_resident_for_profile(
     })
 }
 
-#[allow(
-    dead_code,
-    clippy::too_many_arguments,
-    reason = "Default v81 wrapper retained for existing unit tests"
-)]
-pub(crate) fn image_ffn_swiglu_multi2_resident(
-    bytes: &mut [u8],
-    base: u64,
-    fd: u32,
-    arena_start: usize,
-    extra_arenas: &[HtpBufferDesc],
-    gate_handle: &NativeQ2WeightHandle,
-    up_handle: &NativeQ2WeightHandle,
-    activations: [&[f32]; 2],
-) -> Result<FfnSwigluMulti2Layout, Error> {
-    image_ffn_swiglu_multi2_resident_for_profile(
-        crate::HtpArchProfile::v81(),
-        bytes,
-        base,
-        fd,
-        arena_start,
-        extra_arenas,
-        gate_handle,
-        up_handle,
-        activations,
-    )
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(
     dead_code,
@@ -2397,40 +2300,6 @@ pub(crate) fn image_ffn_full_chain_resident_lora_for_profile(
     })
 }
 
-#[allow(
-    dead_code,
-    clippy::too_many_arguments,
-    reason = "Default v81 wrapper retained for existing unit tests"
-)]
-pub(crate) fn image_ffn_full_chain_resident(
-    bytes: &mut [u8],
-    base: u64,
-    fd: u32,
-    arena_start: usize,
-    extra_arenas: &[HtpBufferDesc],
-    gate_handle: &NativeQ2WeightHandle,
-    up_handle: &NativeQ2WeightHandle,
-    down_handle: &NativeQ2WeightHandle,
-    activation: &[f32],
-    residual: Option<&[f32]>,
-    hadamard_block_size: Option<u32>,
-) -> Result<FfnFullChainLayout, Error> {
-    image_ffn_full_chain_resident_for_profile(
-        crate::HtpArchProfile::v81(),
-        bytes,
-        base,
-        fd,
-        arena_start,
-        extra_arenas,
-        gate_handle,
-        up_handle,
-        down_handle,
-        activation,
-        residual,
-        hadamard_block_size,
-    )
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FfnFullChainBatchLayout<const B: usize> {
     pub(crate) output_offsets: [usize; B],
@@ -2471,36 +2340,6 @@ pub(crate) fn image_ffn_full_chain_resident_multi2_for_profile(
         residuals,
         hadamard_block_size,
         None,
-    )
-}
-
-#[allow(
-    dead_code,
-    clippy::too_many_arguments,
-    reason = "Default v81 wrapper retained for existing unit tests"
-)]
-pub(crate) fn image_ffn_full_chain_resident_multi2(
-    bytes: &mut [u8],
-    base: u64,
-    fd: u32,
-    arena_start: usize,
-    extra_arenas: &[HtpBufferDesc],
-    handles: [&NativeQ2WeightHandle; 3],
-    activations: [&[f32]; 2],
-    residuals: [Option<&[f32]>; 2],
-    hadamard_block_size: Option<u32>,
-) -> Result<FfnFullChainBatchLayout<2>, Error> {
-    image_ffn_full_chain_resident_multi2_for_profile(
-        crate::HtpArchProfile::v81(),
-        bytes,
-        base,
-        fd,
-        arena_start,
-        extra_arenas,
-        handles,
-        activations,
-        residuals,
-        hadamard_block_size,
     )
 }
 
@@ -3605,7 +3444,8 @@ mod tests {
                 (Some(64), true, 6, 17),
             ] {
                 let mut paired = vec![0_u8; arena_start + 16_384];
-                let pair = image_ffn_full_chain_resident_multi2(
+                let pair = image_ffn_full_chain_resident_multi2_for_profile(
+                    crate::HtpArchProfile::v81(),
                     &mut paired,
                     0x1000_0000,
                     7,
@@ -3638,7 +3478,8 @@ mod tests {
                     let residual =
                         add.then_some([residual0.as_slice(), residual1.as_slice()][token]);
                     let mut single = vec![0_u8; paired.len()];
-                    let original = image_ffn_full_chain_resident(
+                    let original = image_ffn_full_chain_resident_for_profile(
+                        crate::HtpArchProfile::v81(),
                         &mut single,
                         0x1000_0000,
                         7,
@@ -3709,7 +3550,8 @@ mod tests {
                 }
                 let mut insufficient = vec![0_u8; 8192 + 16_384];
                 assert!(
-                    image_ffn_full_chain_resident_multi2(
+                    image_ffn_full_chain_resident_multi2_for_profile(
+                        crate::HtpArchProfile::v81(),
                         &mut insufficient,
                         0x1000_0000,
                         7,
@@ -4035,7 +3877,8 @@ mod tests {
                     .map(|lane| [0.0, -0.0, f32::from_bits(1), -1.5][lane % 4])
                     .collect();
                 let mut expected = vec![0xa5_u8; active.allocation];
-                image(
+                image_for_profile(
+                    crate::HtpArchProfile::v81(),
                     &mut expected,
                     0x1_0000,
                     17,
@@ -4076,24 +3919,27 @@ mod tests {
 
     #[test]
     fn hvx_mv_params_matches_signed_ggml_hexagon_solver() -> Result<(), Error> {
-        let (prefetch_128, row_128, vtcm_128) = hvx_mv_params(128, 17_408)?;
+        let profile = crate::HtpArchProfile::v81();
+        let (prefetch_128, row_128, vtcm_128) = hvx_mv_params_for_profile(profile, 128, 17_408)?;
         assert_eq!(prefetch_128, 16);
         assert_eq!(row_128, 5_120);
         assert_eq!(vtcm_128, 238_592);
 
-        let (prefetch_5120, row_5120, vtcm_5120) = hvx_mv_params(5120, 17_408)?;
+        let (prefetch_5120, row_5120, vtcm_5120) =
+            hvx_mv_params_for_profile(profile, 5120, 17_408)?;
         assert_eq!(prefetch_5120, 4);
         assert_eq!(row_5120, 204_800);
         assert_eq!(vtcm_5120, 1_912_832);
         assert!(vtcm_5120 <= HMX_Q2_VTCM_REQUEST_BYTES);
 
-        let (prefetch_6144, row_6144, vtcm_6144) = hvx_mv_params(6144, 5120)?;
+        let (prefetch_6144, row_6144, vtcm_6144) = hvx_mv_params_for_profile(profile, 6144, 5120)?;
         assert_eq!(prefetch_6144, 2);
         assert_eq!(row_6144, 245_760);
         assert_eq!(vtcm_6144, 1_249_280);
         assert!(vtcm_6144 <= HMX_Q2_VTCM_REQUEST_BYTES);
 
-        let (prefetch_17408, row_17408, vtcm_17408) = hvx_mv_params(17_408, 5120)?;
+        let (prefetch_17408, row_17408, vtcm_17408) =
+            hvx_mv_params_for_profile(profile, 17_408, 5120)?;
         assert_eq!(prefetch_17408, 2);
         assert_eq!(row_17408, 696_320);
         assert_eq!(vtcm_17408, 3_502_080);
@@ -4411,7 +4257,8 @@ mod tests {
         assert_eq!(multi8.output_offsets[0], 5120);
         assert_eq!(multi8.output_end, 5120 + 8 * 128);
 
-        let swiglu = image_ffn_swiglu_resident(
+        let swiglu = image_ffn_swiglu_resident_for_profile(
+            crate::HtpArchProfile::v81(),
             &mut arena,
             0x1000_0000,
             7,
@@ -4461,7 +4308,8 @@ mod tests {
                 .bits()
         );
 
-        let swiglu_multi2 = image_ffn_swiglu_multi2_resident(
+        let swiglu_multi2 = image_ffn_swiglu_multi2_resident_for_profile(
+            crate::HtpArchProfile::v81(),
             &mut arena8,
             0x1000_0000,
             7,
@@ -4500,7 +4348,8 @@ mod tests {
             size: 32_768,
             fd: 9,
         }];
-        let chain = image_ffn_full_chain_resident(
+        let chain = image_ffn_full_chain_resident_for_profile(
+            crate::HtpArchProfile::v81(),
             &mut arena8,
             0x1000_0000,
             7,

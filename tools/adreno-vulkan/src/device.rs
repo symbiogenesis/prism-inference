@@ -710,22 +710,11 @@ enum StageSpans<'a> {
     Spans(&'a [BufferSpan]),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum IntegerDotSupport {
-    Disabled,
-    Basic,
-    #[expect(
-        dead_code,
-        reason = "Retained for future Adreno driver versions whose QGLC implements signed OpSDotAccSat correctly."
-    )]
-    AccumulatingSaturating,
-}
-
 /// Self-contained native Qualcomm Adreno Vulkan compute device and resource owner.
 pub struct AdrenoVulkanDevice {
     capabilities: VulkanDeviceCapabilities,
     min_storage_buffer_offset_alignment: u64,
-    sdot_support: IntegerDotSupport,
+    sdot_enabled: bool,
     buffers: Vec<Option<OwnedBuffer>>,
     uncertain_buffers: Vec<OwnedBuffer>,
     pipelines: Vec<OwnedPipeline>,
@@ -1098,16 +1087,8 @@ impl AdrenoVulkanDevice {
         };
 
         // SAFETY: Querying initial adapter selection handles.
-        let Some((
-            phys,
-            queue_family,
-            caps,
-            pipeline_cache_uuid,
-            _ext_set,
-            mem_properties,
-            min_offset_align,
-            sdot_acc_sat_supported,
-        )) = select_native_adreno(&entry, &instance, &physical_devices)
+        let Some((phys, queue_family, caps, pipeline_cache_uuid, mem_properties, min_offset_align)) =
+            select_native_adreno(&entry, &instance, &physical_devices)
         else {
             // SAFETY: No suitable Adreno adapter found; clean up instance.
             unsafe { instance.destroy_instance(None) };
@@ -1151,16 +1132,6 @@ impl AdrenoVulkanDevice {
                     return Err(err);
                 }
             };
-        // Qualcomm Adreno X2-90 Vulkan driver (2151018496) advertises
-        // `integerDotProductAccumulatingSaturating4x8BitPackedSignedAccelerated = VK_TRUE`,
-        // but QGLC compiles SPIR-V `OpSDotAccSat` (4454) as unsigned `u8 x u8`
-        // (`dot(0x01010101, 0xFFFFFFFF, 0) == 1020` instead of `-4`), violating 0-ULP parity.
-        let _ = sdot_acc_sat_supported;
-        let sdot_support = if sdot_enabled {
-            IntegerDotSupport::Basic
-        } else {
-            IntegerDotSupport::Disabled
-        };
 
         Self::create_runtime_objects(
             entry,
@@ -1171,7 +1142,7 @@ impl AdrenoVulkanDevice {
             caps,
             pipeline_cache_uuid,
             initial_pipeline_cache,
-            sdot_support,
+            sdot_enabled,
             &mem_properties,
             min_offset_align,
         )
@@ -1191,7 +1162,7 @@ impl AdrenoVulkanDevice {
         capabilities: VulkanDeviceCapabilities,
         pipeline_cache_uuid: [u8; vk::UUID_SIZE],
         initial_pipeline_cache: Option<&[u8]>,
-        sdot_support: IntegerDotSupport,
+        sdot_enabled: bool,
         mem_properties: &vk::PhysicalDeviceMemoryProperties,
         min_storage_buffer_offset_alignment: u64,
     ) -> Result<Self, Error> {
@@ -1263,7 +1234,7 @@ impl AdrenoVulkanDevice {
         Ok(Self {
             capabilities,
             min_storage_buffer_offset_alignment,
-            sdot_support,
+            sdot_enabled,
             buffers: Vec::new(),
             uncertain_buffers: Vec::new(),
             pipelines: Vec::new(),
@@ -1398,14 +1369,7 @@ impl AdrenoVulkanDevice {
     /// Returns `true` if `VK_KHR_shader_integer_dot_product` was enabled on the logical device.
     #[must_use]
     pub const fn integer_dot_product_enabled(&self) -> bool {
-        !matches!(self.sdot_support, IntegerDotSupport::Disabled)
-    }
-
-    /// Returns `true` if `OpSDotAccSat` (`integerDotProductAccumulatingSaturating4x8BitPackedSignedAccelerated`)
-    /// is supported and enabled on the logical device.
-    #[must_use]
-    pub const fn integer_dot_product_acc_sat_enabled(&self) -> bool {
-        matches!(self.sdot_support, IntegerDotSupport::AccumulatingSaturating)
+        self.sdot_enabled
     }
 
     /// Returns `true` if a timeout or device loss latched a terminal fault state.
@@ -3284,10 +3248,8 @@ type SelectedAdapter = (
     u32,
     VulkanDeviceCapabilities,
     [u8; vk::UUID_SIZE],
-    BTreeSet<String>,
     vk::PhysicalDeviceMemoryProperties,
     u64,
-    bool,
 );
 
 fn is_adreno_6xx_device_name(name: &str) -> bool {
@@ -3429,20 +3391,14 @@ fn inspect_adreno_candidate(
         memory_heaps,
         identity_sha256: String::new(),
     };
-    let sdot_acc_sat_supported = integer_dot_product
-        && sdot_props.integer_dot_product_accumulating_saturating4x8_bit_packed_signed_accelerated
-            == vk::TRUE;
-
     caps.recompute_identity_sha256().ok()?;
     Some((
         phys,
         compute_family,
         caps,
         props.pipeline_cache_uuid,
-        ext_set,
         mem_properties,
         props.limits.min_storage_buffer_offset_alignment.max(1),
-        sdot_acc_sat_supported,
     ))
 }
 

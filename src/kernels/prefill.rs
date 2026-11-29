@@ -526,7 +526,7 @@ impl ProjectionTile {
             ))]
             if tensor.kind == PTQ1
                 && pinned
-                && inputs.len() >= 8
+                && inputs.len() >= 2
                 && columns.is_multiple_of(128)
                 && !matches!(self.backend, MatvecBackend::Scalar)
                 && (rows >= 8
@@ -544,13 +544,13 @@ impl ProjectionTile {
                         || self.ptq1_panels_tokens != inputs.len()
                         || self.ptq1_panels_groups != q8_len)
                 {
-                    let chunks8_len = inputs.len() / 8;
+                    let total_pairs = inputs.len() / 2;
                     let preparations = &self.preparations[..inputs.len()];
                     if pack_pair_panels(
                         &self.row_parallelism,
                         &mut self.ptq1_panels,
                         bonsai_neon_dot::Ptq1PinnedI8mmPairBlock::zeroed(),
-                        chunks8_len * 4,
+                        total_pairs,
                         q8_len,
                         |pair_idx, dst_pair| {
                             let t0 = &preparations[pair_idx * 2].q8[..q8_len];
@@ -1055,13 +1055,29 @@ impl ProjectionTile {
                 target_env = "msvc",
                 target_feature = "neon"
             ))]
+            let mut ptq1_rem_panels: [&[bonsai_neon_dot::Ptq1PinnedI8mmPairBlock]; 3] = [&[]; 3];
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            let ptq1_total_pairs = inputs.len() / 2;
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
             let ptq1_pinned_dotprod = if tensor.kind == PTQ1
                 && pinned
                 && backend != MatvecBackend::Scalar
                 && columns.is_multiple_of(128)
                 && ptq1_panels_valid
-                && !pq2_chunks8.is_empty()
-                && ptq1_panels_slice.len() >= pq2_chunks8.len() * 4 * ptq1_q8_len
+                && ptq1_total_pairs > 0
+                && ptq1_panels_slice.len() >= ptq1_total_pairs * ptq1_q8_len
                 && preparations
                     .iter()
                     .all(|scratch| scratch.q8.len() >= ptq1_q8_len)
@@ -1082,6 +1098,12 @@ impl ProjectionTile {
                         let start = (c * 4 + p) * ptq1_q8_len;
                         *slot = &ptq1_panels_slice[start..start + ptq1_q8_len];
                     }
+                }
+                let rem_pair_base = pq2_chunks8.len() * 4;
+                let rem_pairs = pq2_rem8.len() / 2;
+                for (p, slot) in ptq1_rem_panels[..rem_pairs].iter_mut().enumerate() {
+                    let start = (rem_pair_base + p) * ptq1_q8_len;
+                    *slot = &ptq1_panels_slice[start..start + ptq1_q8_len];
                 }
                 Some(dotprod)
             } else {
@@ -1288,29 +1310,42 @@ impl ProjectionTile {
                 ))]
                 if let Some(ptq1_dotprod) = ptq1_pinned_dotprod {
                     let mut sums = [[0.0_f32; MAX_TILE_TOKENS]; 8];
-                    let mut out_buf = [[[0.0_f32; 8]; 8]; 8];
-                    let out_slice = &mut out_buf[..pq2_chunks8.len()];
-                    let Some(()) = ptq1_dotprod.dot_scaled_8x8_chunks_with_pinned_panels(
-                        rows8,
-                        &ptq1_arg_chunks[..pq2_chunks8.len()],
-                        &ptq1_panel_chunks[..pq2_chunks8.len()],
-                        out_slice,
-                    ) else {
-                        return Err(invalid("nonfinite tensor or activation value"));
-                    };
-                    for (c, chunk_out) in out_slice.iter().enumerate() {
-                        let base = c * 8;
-                        for row in 0..8 {
-                            sums[row][base..base + 8].copy_from_slice(&chunk_out[row]);
+                    if !pq2_chunks8.is_empty() {
+                        let mut out_buf = [[[0.0_f32; 8]; 8]; 8];
+                        let out_slice = &mut out_buf[..pq2_chunks8.len()];
+                        let Some(()) = ptq1_dotprod.dot_scaled_8x8_chunks_with_pinned_panels(
+                            rows8,
+                            &ptq1_arg_chunks[..pq2_chunks8.len()],
+                            &ptq1_panel_chunks[..pq2_chunks8.len()],
+                            out_slice,
+                        ) else {
+                            return Err(invalid("nonfinite tensor or activation value"));
+                        };
+                        for (c, chunk_out) in out_slice.iter().enumerate() {
+                            let base = c * 8;
+                            for row in 0..8 {
+                                sums[row][base..base + 8].copy_from_slice(&chunk_out[row]);
+                            }
                         }
                     }
                     if !pq2_rem8.is_empty() {
                         let mut rem_out = [[0.0_f32; 8]; 8];
-                        let Some(()) = ptq1_dotprod.dot_scaled_8x_tokens_view::<true, _>(
-                            rows8,
-                            &ptq1_rem_acts[..pq2_rem8.len()],
-                            &mut rem_out,
-                        ) else {
+                        let rem_pairs = pq2_rem8.len() / 2;
+                        let ok = if rem_pairs > 0 {
+                            ptq1_dotprod.dot_scaled_8x_tokens_with_pinned_panels(
+                                rows8,
+                                &ptq1_rem_acts[..pq2_rem8.len()],
+                                &ptq1_rem_panels[..rem_pairs],
+                                &mut rem_out,
+                            )
+                        } else {
+                            ptq1_dotprod.dot_scaled_8x_tokens_view::<true, _>(
+                                rows8,
+                                &ptq1_rem_acts[..pq2_rem8.len()],
+                                &mut rem_out,
+                            )
+                        };
+                        let Some(()) = ok else {
                             return Err(invalid("nonfinite tensor or activation value"));
                         };
                         let base = pq2_chunks8.len() * 8;

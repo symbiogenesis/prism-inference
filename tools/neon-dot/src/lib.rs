@@ -1419,6 +1419,45 @@ impl Ptq1Dotprod {
         }
     }
 
+    /// Consumes `8` complete 28-byte `PTQ1_0` rows across `1..=8` tokens in `PinnedSwift`
+    /// mode using pre-packed lane-deinterleaved `SMMLA` panels ([`Ptq1PinnedI8mmPairBlock`])
+    /// for token pairs `0..(tokens.len() / 2)` when `I8MM` is active.
+    ///
+    /// Preserves exact `0 ULP` parity and falls back cleanly when `I8MM` is absent or
+    /// `tokens.len() == 1`. Columns `tokens.len()..8` in `out` are zeroed. Returns `None`
+    /// for empty or `> 8` token slices, panel mismatch, unsupported geometry, or nonfinite
+    /// scales/outputs.
+    #[inline]
+    #[must_use]
+    pub fn dot_scaled_8x_tokens_with_pinned_panels<A: Q8ActivationView>(
+        &self,
+        rows: [&[u8]; 8],
+        tokens: &[&[A]],
+        panels: &[&[Ptq1PinnedI8mmPairBlock]],
+        out: &mut [[f32; 8]; 8],
+    ) -> Option<()> {
+        if !scaled::valid_ptq1_8x_tokens(rows, tokens) {
+            return None;
+        }
+        let q8_len = tokens[0].len();
+        if panels.len() != tokens.len() / 2
+            || !panels.iter().all(|pair_blocks| pair_blocks.len() == q8_len)
+        {
+            return None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            aarch64::ptq1_detected_dot_scaled_8x_tokens_with_pinned_panels(
+                *self, rows, tokens, panels, out,
+            )
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = self;
+            scaled::portable_ptq1_8x_tokens_validated::<true, A>(rows, tokens, out)
+        }
+    }
+
     /// Consumes `8` complete 28-byte `PTQ1_0` rows across `1..=4` eight-token
     /// chunks (`8..=32` tokens) inside a single full-K invocation over any
     /// [`Q8ActivationView`] slices, preserving exact `0 ULP` parity.

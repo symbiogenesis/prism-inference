@@ -7638,24 +7638,336 @@ fn ptq1_scaled_8x_n_source_dotprod<const N_TOK: usize, A: super::Q8ActivationVie
     out.iter().flatten().all(|v| v.is_finite()).then_some(())
 }
 
+#[inline]
+#[target_feature(enable = "neon")]
+fn ptq1_pinned_reduce_odd_acc(
+    acc_odd: [core::arch::aarch64::float32x4_t; 2],
+    r0: usize,
+    odd_token_idx: usize,
+    out_buf: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    for (dr, lane_vec) in acc_odd.into_iter().enumerate() {
+        let mut l = [0.0_f32; 4];
+        store_f32x4_neon(lane_vec, &mut l);
+        let val = (l[0] + l[1]) + (l[2] + l[3]);
+        if !val.is_finite() {
+            return None;
+        }
+        out_buf[r0 + dr][odd_token_idx] = val;
+    }
+    Some(())
+}
+
+#[inline]
+#[target_feature(enable = "neon,i8mm,dotprod")]
+fn ptq1_pinned_pair_half_row_pair_i8mm<
+    const PAIR_START: usize,
+    const PAIR_COUNT: usize,
+    const HAS_ODD: bool,
+    const USE_PANELS: bool,
+    const CHECK_SCALES: bool,
+    A: super::Q8ActivationView,
+>(
+    row_pair: &[&[[u8; 28]]; 2],
+    tokens: &[&[A]],
+    panels: &[&[super::Ptq1PinnedI8mmPairBlock]],
+    r0: usize,
+    odd_token_idx: usize,
+    out_buf: &mut [[f32; 8]; 8],
+    umax_scales: &mut core::arch::aarch64::uint16x4_t,
+) -> Option<()> {
+    use core::arch::aarch64::{
+        vand_u16, vcvt_f32_f16, vcvtq_f32_s32, vdup_n_u16, vdupq_laneq_f32, vdupq_n_f32, vfmaq_f32,
+        vld1_u16, vmax_u16, vmulq_f32, vreinterpret_f16_u16,
+    };
+
+    let block_count = row_pair[0].len();
+    let mut acc_pairs = [[vdupq_n_f32(0.0); 4]; PAIR_COUNT];
+    let mut acc_odd = [vdupq_n_f32(0.0); 2];
+    let zero_s32 = vdupq_n_s32(0);
+    let mask_7fff = vdup_n_u16(0x7fff);
+
+    for block_idx in 0..block_count {
+        prefetch_row_blocks(row_pair, block_idx, block_count);
+        let b0 = &row_pair[0][block_idx];
+        let b1 = &row_pair[1][block_idx];
+        let s_arr = [
+            ptq1_scale_u16(b0),
+            ptq1_scale_u16(b0),
+            ptq1_scale_u16(b1),
+            ptq1_scale_u16(b1),
+        ];
+        // SAFETY: `s_arr` is an initialized four-element `u16` array.
+        let raw = unsafe { vld1_u16(s_arr.as_ptr()) };
+        if CHECK_SCALES {
+            *umax_scales = vmax_u16(*umax_scales, vand_u16(raw, mask_7fff));
+        }
+        let rs = vcvt_f32_f16(vreinterpret_f16_u16(raw));
+        let [t0_0, t0_1, t0_2, t0_3, t0_4, t0_5, t0_6, t0_7] = unpack_ptq1_vectors(b0);
+        let [t1_0, t1_1, t1_2, t1_3, t1_4, t1_5, t1_6, t1_7] = unpack_ptq1_vectors(b1);
+        let groups = [
+            (t0_0, t0_1, t1_0, t1_1),
+            (t0_2, t0_3, t1_2, t1_3),
+            (t0_4, t0_5, t1_4, t1_5),
+            (t0_6, t0_7, t1_6, t1_7),
+        ];
+        let act_base = block_idx * 4;
+        for (group, (w0_a, w0_b, w1_a, w1_b)) in groups.into_iter().enumerate() {
+            let act_idx = act_base + group;
+            if PAIR_COUNT > 0 {
+                let w = pack_pinned_lane_pair(w0_a, w0_b, w1_a, w1_b);
+                for (dp, acc_slot) in acc_pairs.iter_mut().enumerate().take(PAIR_COUNT) {
+                    let p = PAIR_START + dp;
+                    if USE_PANELS {
+                        if block_idx + 1 < block_count {
+                            prefetch_l1(panels[p][act_idx + 4].planes.as_ptr().cast::<u8>());
+                        }
+                        ptq1_pinned_smmla_step(w, &panels[p][act_idx], rs, zero_s32, acc_slot);
+                    } else {
+                        let a0 = &tokens[2 * p][act_idx];
+                        let a1 = &tokens[2 * p + 1][act_idx];
+                        let a0_h = a0.values().as_chunks::<16>().0;
+                        let a1_h = a1.values().as_chunks::<16>().0;
+                        let packed_act = pack_pinned_lane_pair(
+                            load_s8x16(&a0_h[0]),
+                            load_s8x16(&a0_h[1]),
+                            load_s8x16(&a1_h[0]),
+                            load_s8x16(&a1_h[1]),
+                        );
+                        ptq1_pinned_smmla_planes(
+                            w,
+                            packed_act,
+                            load_f32x2_dup_neon(&[a0.scale(), a1.scale()]),
+                            rs,
+                            zero_s32,
+                            acc_slot,
+                        );
+                    }
+                }
+            }
+            if HAS_ODD {
+                let odd_block = &tokens[odd_token_idx][act_idx];
+                if block_idx + 1 < block_count {
+                    prefetch_l1(
+                        tokens[odd_token_idx][act_idx + 4]
+                            .values()
+                            .as_ptr()
+                            .cast::<u8>(),
+                    );
+                }
+                let ao_h = odd_block.values().as_chunks::<16>().0;
+                let ao0 = load_s8x16(&ao_h[0]);
+                let ao1 = load_s8x16(&ao_h[1]);
+                let d_odd0 = sdot32_vec(w0_a, w0_b, ao0, ao1);
+                let d_odd1 = sdot32_vec(w1_a, w1_b, ao0, ao1);
+                let as_odd = vdupq_n_f32(odd_block.scale());
+                let rs0 = vdupq_laneq_f32::<0>(rs);
+                let rs1 = vdupq_laneq_f32::<2>(rs);
+                acc_odd[0] = vfmaq_f32(acc_odd[0], vcvtq_f32_s32(d_odd0), vmulq_f32(rs0, as_odd));
+                acc_odd[1] = vfmaq_f32(acc_odd[1], vcvtq_f32_s32(d_odd1), vmulq_f32(rs1, as_odd));
+            }
+        }
+    }
+
+    for (dp, pair_acc) in acc_pairs.iter().enumerate() {
+        ptq1_pinned_reduce_pair_acc(pair_acc, r0, PAIR_START + dp, out_buf)?;
+    }
+    if HAS_ODD {
+        ptq1_pinned_reduce_odd_acc(acc_odd, r0, odd_token_idx, out_buf)?;
+    }
+    Some(())
+}
+
+#[inline]
+#[target_feature(enable = "neon,i8mm,dotprod")]
+fn ptq1_pinned_dispatch_row_pair_i8mm<const USE_PANELS: bool, A: super::Q8ActivationView>(
+    tokens_len: usize,
+    row_pair: &[&[[u8; 28]]; 2],
+    tokens: &[&[A]],
+    panels: &[&[super::Ptq1PinnedI8mmPairBlock]],
+    r0: usize,
+    out_buf: &mut [[f32; 8]; 8],
+    umax_scales: &mut core::arch::aarch64::uint16x4_t,
+) -> Option<()> {
+    let odd_tok = tokens_len - 1;
+    match tokens_len {
+        2 => ptq1_pinned_pair_half_row_pair_i8mm::<0, 1, false, USE_PANELS, true, A>(
+            row_pair,
+            tokens,
+            panels,
+            r0,
+            odd_tok,
+            out_buf,
+            umax_scales,
+        ),
+        3 => ptq1_pinned_pair_half_row_pair_i8mm::<0, 1, true, USE_PANELS, true, A>(
+            row_pair,
+            tokens,
+            panels,
+            r0,
+            odd_tok,
+            out_buf,
+            umax_scales,
+        ),
+        4 => ptq1_pinned_pair_half_row_pair_i8mm::<0, 2, false, USE_PANELS, true, A>(
+            row_pair,
+            tokens,
+            panels,
+            r0,
+            odd_tok,
+            out_buf,
+            umax_scales,
+        ),
+        5 => ptq1_pinned_pair_half_row_pair_i8mm::<2, 0, true, USE_PANELS, false, A>(
+            row_pair,
+            tokens,
+            panels,
+            r0,
+            odd_tok,
+            out_buf,
+            umax_scales,
+        ),
+        6 => ptq1_pinned_pair_half_row_pair_i8mm::<2, 1, false, USE_PANELS, false, A>(
+            row_pair,
+            tokens,
+            panels,
+            r0,
+            odd_tok,
+            out_buf,
+            umax_scales,
+        ),
+        7 => ptq1_pinned_pair_half_row_pair_i8mm::<2, 1, true, USE_PANELS, false, A>(
+            row_pair,
+            tokens,
+            panels,
+            r0,
+            odd_tok,
+            out_buf,
+            umax_scales,
+        ),
+        _ => ptq1_pinned_pair_half_row_pair_i8mm::<2, 2, false, USE_PANELS, false, A>(
+            row_pair,
+            tokens,
+            panels,
+            r0,
+            odd_tok,
+            out_buf,
+            umax_scales,
+        ),
+    }
+}
+
+#[target_feature(enable = "neon,i8mm,dotprod")]
+fn ptq1_scaled_8x_pairs_pinned_i8mm<
+    const TOKENS: usize,
+    const USE_PANELS: bool,
+    A: super::Q8ActivationView,
+>(
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    panels: &[&[super::Ptq1PinnedI8mmPairBlock]],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    use core::arch::aarch64::{vdup_n_u16, vmaxv_u16};
+
+    let row_chunks = rows.map(|row| row.as_chunks::<28>().0);
+    let mut out_buf = [[0.0_f32; 8]; 8];
+    let mut umax_scales = vdup_n_u16(0);
+
+    if TOKENS <= 4 {
+        for (rp, row_pair) in row_chunks.as_chunks::<2>().0.iter().enumerate() {
+            ptq1_pinned_dispatch_row_pair_i8mm::<USE_PANELS, A>(
+                TOKENS,
+                row_pair,
+                tokens,
+                panels,
+                rp * 2,
+                &mut out_buf,
+                &mut umax_scales,
+            )?;
+        }
+        if vmaxv_u16(umax_scales) >= 0x7c00 {
+            return None;
+        }
+    } else {
+        let odd_tok = TOKENS - 1;
+        for (rp, row_pair) in row_chunks.as_chunks::<2>().0.iter().enumerate() {
+            ptq1_pinned_pair_half_row_pair_i8mm::<0, 2, false, USE_PANELS, true, A>(
+                row_pair,
+                tokens,
+                panels,
+                rp * 2,
+                odd_tok,
+                &mut out_buf,
+                &mut umax_scales,
+            )?;
+        }
+        if vmaxv_u16(umax_scales) >= 0x7c00 {
+            return None;
+        }
+        for (rp, row_pair) in row_chunks.as_chunks::<2>().0.iter().enumerate() {
+            ptq1_pinned_dispatch_row_pair_i8mm::<USE_PANELS, A>(
+                TOKENS,
+                row_pair,
+                tokens,
+                panels,
+                rp * 2,
+                &mut out_buf,
+                &mut umax_scales,
+            )?;
+        }
+    }
+
+    *out = out_buf;
+    Some(())
+}
+
+#[target_feature(enable = "neon,i8mm,dotprod")]
+fn ptq1_scaled_8x_tokens_pinned_panels_i8mm<A: super::Q8ActivationView>(
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    panels: &[&[super::Ptq1PinnedI8mmPairBlock]],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    match tokens.len() {
+        2 => ptq1_scaled_8x_pairs_pinned_i8mm::<2, true, A>(rows, tokens, panels, out),
+        3 => ptq1_scaled_8x_pairs_pinned_i8mm::<3, true, A>(rows, tokens, panels, out),
+        4 => ptq1_scaled_8x_pairs_pinned_i8mm::<4, true, A>(rows, tokens, panels, out),
+        5 => ptq1_scaled_8x_pairs_pinned_i8mm::<5, true, A>(rows, tokens, panels, out),
+        6 => ptq1_scaled_8x_pairs_pinned_i8mm::<6, true, A>(rows, tokens, panels, out),
+        7 => ptq1_scaled_8x_pairs_pinned_i8mm::<7, true, A>(rows, tokens, panels, out),
+        8 => ptq1_scaled_8x_pairs_pinned_i8mm::<8, true, A>(rows, tokens, panels, out),
+        _ => None,
+    }
+}
+
 #[target_feature(enable = "neon,i8mm,dotprod")]
 fn ptq1_scaled_8x_tokens_i8mm<const PINNED: bool, A: super::Q8ActivationView>(
     rows: [&[u8]; 8],
     tokens: &[&[A]],
     out: &mut [[f32; 8]; 8],
 ) -> Option<()> {
+    if tokens.len() == 1 {
+        let col = ptq1_scaled_rows_dotprod::<8, PINNED, A>(rows, tokens[0])?;
+        *out = [[0.0_f32; 8]; 8];
+        for (dst, &val) in out.iter_mut().zip(col.iter()) {
+            dst[0] = val;
+        }
+        return Some(());
+    }
     if PINNED {
-        return ptq1_scaled_8x_tokens_dotprod::<true, A>(rows, tokens, out);
+        return match tokens.len() {
+            2 => ptq1_scaled_8x_pairs_pinned_i8mm::<2, false, A>(rows, tokens, &[], out),
+            3 => ptq1_scaled_8x_pairs_pinned_i8mm::<3, false, A>(rows, tokens, &[], out),
+            4 => ptq1_scaled_8x_pairs_pinned_i8mm::<4, false, A>(rows, tokens, &[], out),
+            5 => ptq1_scaled_8x_pairs_pinned_i8mm::<5, false, A>(rows, tokens, &[], out),
+            6 => ptq1_scaled_8x_pairs_pinned_i8mm::<6, false, A>(rows, tokens, &[], out),
+            7 => ptq1_scaled_8x_pairs_pinned_i8mm::<7, false, A>(rows, tokens, &[], out),
+            8 => ptq1_scaled_8x_pairs_pinned_i8mm::<8, false, A>(rows, tokens, &[], out),
+            _ => None,
+        };
     }
     match tokens.len() {
-        1 => {
-            let col = ptq1_scaled_rows_dotprod::<8, false, A>(rows, tokens[0])?;
-            *out = [[0.0_f32; 8]; 8];
-            for (dst, &val) in out.iter_mut().zip(col.iter()) {
-                dst[0] = val;
-            }
-            Some(())
-        }
         2 => ptq1_scaled_8x_pairs_source_i8mm::<1, false, A>(rows, tokens, out),
         3 => ptq1_scaled_8x_pairs_source_i8mm::<1, true, A>(rows, tokens, out),
         4 => ptq1_scaled_8x_pairs_source_i8mm::<2, false, A>(rows, tokens, out),
@@ -7739,7 +8051,7 @@ pub(super) fn ptq1_detected_dot_scaled_8x_tokens<const PINNED: bool, A: super::Q
     tokens: &[&[A]],
     out: &mut [[f32; 8]; 8],
 ) -> Option<()> {
-    if detected.i8mm && !PINNED {
+    if detected.i8mm {
         // SAFETY: `detected.i8mm` was established by `has_dotprod() && has_i8mm()`,
         // and the safe parent checked token/row extents and finite activation scales.
         unsafe { ptq1_scaled_8x_tokens_i8mm::<PINNED, A>(rows, tokens, out) }
@@ -7747,6 +8059,23 @@ pub(super) fn ptq1_detected_dot_scaled_8x_tokens<const PINNED: bool, A: super::Q
         // SAFETY: constructing `Ptq1Dotprod` verified CPU/OS `dotprod` and baseline `neon`,
         // and the safe parent checked all slice invariants.
         unsafe { ptq1_scaled_8x_tokens_dotprod::<PINNED, A>(rows, tokens, out) }
+    }
+}
+
+#[inline]
+pub(super) fn ptq1_detected_dot_scaled_8x_tokens_with_pinned_panels<A: super::Q8ActivationView>(
+    detected: super::Ptq1Dotprod,
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    panels: &[&[super::Ptq1PinnedI8mmPairBlock]],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    if detected.i8mm && tokens.len() >= 2 {
+        // SAFETY: `detected.i8mm` was established by `has_dotprod() && has_i8mm()`,
+        // and the safe parent checked token/panel/row extents and finite activation scales.
+        unsafe { ptq1_scaled_8x_tokens_pinned_panels_i8mm(rows, tokens, panels, out) }
+    } else {
+        ptq1_detected_dot_scaled_8x_tokens::<true, A>(detected, rows, tokens, out)
     }
 }
 
@@ -8228,6 +8557,29 @@ fn pack_ptq1_pinned_i8mm_pair_blocks_into_neon<A: super::Q8ActivationView>(
 
 #[inline]
 #[target_feature(enable = "neon,i8mm")]
+fn ptq1_pinned_smmla_planes(
+    w: [int8x16_t; 4],
+    planes: [int8x16_t; 4],
+    as_vec: core::arch::aarch64::float32x4_t,
+    rs: core::arch::aarch64::float32x4_t,
+    zero_s32: int32x4_t,
+    acc: &mut [core::arch::aarch64::float32x4_t; 4],
+) {
+    use core::arch::aarch64::{vcvtq_f32_s32, vfmaq_laneq_f32, vmulq_f32};
+    let d0 = smmla_s32(zero_s32, w[0], planes[0]);
+    let d1 = smmla_s32(zero_s32, w[1], planes[1]);
+    let d2 = smmla_s32(zero_s32, w[2], planes[2]);
+    let d3 = smmla_s32(zero_s32, w[3], planes[3]);
+    let [r0t0, r0t1, r1t0, r1t1] = transpose_4x4_s32(d0, d1, d2, d3);
+    let d = vmulq_f32(rs, as_vec);
+    acc[0] = vfmaq_laneq_f32::<0>(acc[0], vcvtq_f32_s32(r0t0), d);
+    acc[1] = vfmaq_laneq_f32::<1>(acc[1], vcvtq_f32_s32(r0t1), d);
+    acc[2] = vfmaq_laneq_f32::<2>(acc[2], vcvtq_f32_s32(r1t0), d);
+    acc[3] = vfmaq_laneq_f32::<3>(acc[3], vcvtq_f32_s32(r1t1), d);
+}
+
+#[inline]
+#[target_feature(enable = "neon,i8mm")]
 fn ptq1_pinned_smmla_step(
     w: [int8x16_t; 4],
     panel: &super::Ptq1PinnedI8mmPairBlock,
@@ -8235,18 +8587,20 @@ fn ptq1_pinned_smmla_step(
     zero_s32: int32x4_t,
     acc: &mut [core::arch::aarch64::float32x4_t; 4],
 ) {
-    use core::arch::aarch64::{vcvtq_f32_s32, vfmaq_laneq_f32, vmulq_f32};
-    let d0 = smmla_s32(zero_s32, w[0], load_s8x16(&panel.planes[0]));
-    let d1 = smmla_s32(zero_s32, w[1], load_s8x16(&panel.planes[1]));
-    let d2 = smmla_s32(zero_s32, w[2], load_s8x16(&panel.planes[2]));
-    let d3 = smmla_s32(zero_s32, w[3], load_s8x16(&panel.planes[3]));
-    let [r0t0, r0t1, r1t0, r1t1] = transpose_4x4_s32(d0, d1, d2, d3);
-    let as_vec = load_f32x2_dup_neon(&panel.scales);
-    let d = vmulq_f32(rs, as_vec);
-    acc[0] = vfmaq_laneq_f32::<0>(acc[0], vcvtq_f32_s32(r0t0), d);
-    acc[1] = vfmaq_laneq_f32::<1>(acc[1], vcvtq_f32_s32(r0t1), d);
-    acc[2] = vfmaq_laneq_f32::<2>(acc[2], vcvtq_f32_s32(r1t0), d);
-    acc[3] = vfmaq_laneq_f32::<3>(acc[3], vcvtq_f32_s32(r1t1), d);
+    let planes = [
+        load_s8x16(&panel.planes[0]),
+        load_s8x16(&panel.planes[1]),
+        load_s8x16(&panel.planes[2]),
+        load_s8x16(&panel.planes[3]),
+    ];
+    ptq1_pinned_smmla_planes(
+        w,
+        planes,
+        load_f32x2_dup_neon(&panel.scales),
+        rs,
+        zero_s32,
+        acc,
+    );
 }
 
 #[inline]

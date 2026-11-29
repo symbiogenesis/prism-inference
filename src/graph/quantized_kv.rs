@@ -1465,7 +1465,7 @@ struct TileContext<'a> {
 }
 
 impl<'a> TileContext<'a> {
-    fn make_input(&self, token: usize) -> Result<PackedAttention<'a>> {
+    fn attention_at_token(&self, token: usize) -> Result<PackedAttention<'a>> {
         let position = self.base + token;
         Ok(PackedAttention {
             keys: self.keys,
@@ -1489,24 +1489,24 @@ impl<'a> TileContext<'a> {
         score_scratch: &mut [f32],
     ) -> std::result::Result<(), (usize, usize, crate::Error)> {
         let input = self
-            .make_input(token)
+            .attention_at_token(token)
             .map_err(|err| (token, kv_head, err))?;
         let stride = input.history_tokens + 1;
-        let base_kv_head = kv_head * self.heads_per_kv;
+        let first_query_head = kv_head * self.heads_per_kv;
         let group_elems = G * HEAD_DIM;
-        for (group_idx, out_group) in output.chunks_exact_mut(group_elems).enumerate() {
-            let group_head = base_kv_head + group_idx * G;
-            let res = if G == 1 {
-                input.attend_head(group_head, out_group, &mut score_scratch[..stride])
+        for (group_idx, group_output) in output.chunks_exact_mut(group_elems).enumerate() {
+            let group_head = first_query_head + group_idx * G;
+            let result = if G == 1 {
+                input.attend_head(group_head, group_output, &mut score_scratch[..stride])
             } else {
                 input.attend_chunk_fixed_scores::<G>(
                     group_head,
-                    out_group,
+                    group_output,
                     &mut score_scratch[..G * stride],
                     stride,
                 )
             };
-            if let Err(err) = res {
+            if let Err(err) = result {
                 return Err((token, kv_head, err));
             }
         }
@@ -1524,8 +1524,8 @@ impl<'a> TileContext<'a> {
         let kv_out_len = self.heads_per_kv * HEAD_DIM;
         let (out0, out1) = output.split_at_mut(kv_out_len);
         let pair_res = (|| -> Result<()> {
-            let input0 = self.make_input(token0)?;
-            let input1 = self.make_input(token1)?;
+            let input0 = self.attention_at_token(token0)?;
+            let input1 = self.attention_at_token(token1)?;
             let stride0 = input0.history_tokens + 1;
             let stride1 = input1.history_tokens + 1;
             let needed0 = checked_product(&[G, stride0])?;
@@ -1537,7 +1537,7 @@ impl<'a> TileContext<'a> {
             let scores1_flat = &mut tail[..needed1];
             let mut score_rows0 = split_mut_slices::<G>(scores0_flat, stride0)?;
             let mut score_rows1 = split_mut_slices::<G>(scores1_flat, stride1)?;
-            let base_kv_head = kv_head * self.heads_per_kv;
+            let first_query_head = kv_head * self.heads_per_kv;
             let group_elems = G * HEAD_DIM;
             for (group_idx, (out0_group, out1_group)) in out0
                 .chunks_exact_mut(group_elems)
@@ -1548,7 +1548,7 @@ impl<'a> TileContext<'a> {
                 let mut head_outputs1 = split_mut_slices::<G>(out1_group, HEAD_DIM)?;
                 attend_group_pair::<G>(
                     [&input0, &input1],
-                    base_kv_head + group_idx * G,
+                    first_query_head + group_idx * G,
                     [&mut head_outputs0, &mut head_outputs1],
                     [&mut score_rows0, &mut score_rows1],
                 )?;

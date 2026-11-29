@@ -1,0 +1,50 @@
+name: Publish Prism crates
+run-name: Publish Prism crates ${{ inputs.version }}
+on:
+  workflow_dispatch:
+    inputs:
+      expected_revision:
+        description: Exact reviewed Prism main commit
+        type: string
+        required: true
+      version:
+        description: Prism version from the root Cargo manifest
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: prism-crates-${{ inputs.version }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  publish:
+    if: github.repository == 'symbiogenesis/prism-inference' && github.ref == 'refs/heads/main'
+    runs-on: windows-11-arm
+    environment: crates-io
+    env:
+      EXPECTED_REVISION: ${{ inputs.expected_revision }}
+      PRISM_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Bind the operation to the reviewed main commit
+        run: |
+          if ($env:EXPECTED_REVISION -cnotmatch '^[a-f0-9]{40}$' -or $env:GITHUB_SHA -cne $env:EXPECTED_REVISION) {
+            throw 'Dispatched source differs from the reviewed release commit.'
+          }
+          "CARGO_HOME=$(Join-Path $env:RUNNER_TEMP 'prism-crates-cargo')" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'prism-crates-target')" >> $env:GITHUB_ENV
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the source-bound crates.io publisher
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked --package prism-source-sanity --bin publish-crates
+      - name: Verify and publish all crates.io workspace packages
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          & (Join-Path $env:CARGO_TARGET_DIR 'debug/publish-crates.exe') $env:EXPECTED_REVISION $env:PRISM_VERSION

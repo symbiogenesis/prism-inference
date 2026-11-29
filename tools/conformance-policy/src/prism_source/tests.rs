@@ -234,16 +234,10 @@ fn artifact_reads_are_bounded_and_reject_git_storage() -> Result<()> {
     fs::write(&path, b"{\"a\":1}").map_err(|error| error.to_string())?;
     let mut inputs = Inputs::new();
     assert!(inputs.read(&path, 6).is_err());
-    assert_eq!(inputs.read(&path, 7)?.0, json!({"a":1}));
+    assert_eq!(parse_artifact(&inputs.read(&path, 7)?)?, json!({"a":1}));
     drop(inputs);
     fs::write(&path, [0xff, 0xfe, 0xff]).map_err(|error| error.to_string())?;
-    assert!(
-        Inputs {
-            handles: Vec::new()
-        }
-        .read(&path, 32)
-        .is_err()
-    );
+    assert!(parse_artifact(&Inputs::new().read(&path, 32)?).is_err());
     fs::create_dir(root.join(".git")).map_err(|error| error.to_string())?;
     assert!(external_path(&path).is_err());
     assert!(expanded_path(Path::new("relative.json")).is_err());
@@ -303,10 +297,9 @@ fn artifact_bom_encodings_preserve_valid_unicode_and_original_bytes() -> Result<
     }
     for bytes in encodings {
         fs::write(&path, &bytes).map_err(|error| error.to_string())?;
-        let (value, digest) = Inputs::new().read(&path, 1024)?;
-        assert_eq!(value["Detail"], "\u{4e2d}\u{1f600}");
-        let expected = hex::encode(hash_bytes(&bytes).map_err(|error| error.to_string())?);
-        assert_eq!(digest, expected);
+        let original = Inputs::new().read(&path, 1024)?;
+        assert_eq!(original, bytes);
+        assert_eq!(parse_artifact(&original)?["Detail"], "\u{4e2d}\u{1f600}");
     }
     for invalid in [
         vec![0xff, 0xfe, 0x22],

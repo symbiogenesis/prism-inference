@@ -172,7 +172,7 @@ impl Inputs {
         }
     }
 
-    fn read(&mut self, path: &Path, maximum: u64) -> Result<(Value, String)> {
+    fn read(&mut self, path: &Path, maximum: u64) -> Result<Vec<u8>> {
         let full = external_path(path)?;
         #[cfg(windows)]
         {
@@ -225,14 +225,17 @@ impl Inputs {
             u64::try_from(bytes.len()).map_err(|error| error.to_string())? <= maximum,
             "Prism source artifact exceeds its byte bound.",
         )?;
-        let digest = hex::encode(hash_bytes(&bytes).map_err(|error| error.to_string())?);
-        let text = decode_text(&bytes)?;
-        let value: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
-        bounded_depth(&value, 100)?;
-        object(&value)?;
         self.handles.push(file);
-        Ok((value, digest))
+        Ok(bytes)
     }
+}
+
+fn parse_artifact(bytes: &[u8]) -> Result<Value> {
+    let text = decode_text(bytes)?;
+    let value: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    bounded_depth(&value, 100)?;
+    object(&value)?;
+    Ok(value)
 }
 
 fn decode_text(bytes: &[u8]) -> Result<Cow<'_, str>> {
@@ -391,18 +394,20 @@ fn merge(request: &Value) -> Result<Value> {
     let mut results = [BTreeMap::new(), BTreeMap::new()];
     for index in 0..4 {
         let directory = root.join(format!("prism-ordinary-results-{index}"));
-        let (receipt, digest) = inputs.read(&directory.join("receipt.json"), RECEIPT_LIMIT)?;
+        let bytes = inputs.read(&directory.join("receipt.json"), RECEIPT_LIMIT)?;
+        let receipt = parse_artifact(&bytes)?;
         validate_receipt(&receipt, request, index)?;
+        let digest = hex::encode(hash_bytes(&bytes).map_err(|error| error.to_string())?);
         let expected: BTreeSet<_> = ids
             .iter()
             .copied()
             .filter(|id| partition(id) == index)
             .collect();
         for (target, result) in ["cpp", "rust"].into_iter().zip(&mut results) {
-            let (report, _) = inputs.read(
+            let report = parse_artifact(&inputs.read(
                 &directory.join(format!("{target}-results.json")),
                 REPORT_LIMIT,
-            )?;
+            )?)?;
             let cases = array(&report, "Cases")?;
             require(
                 report["SchemaVersion"].as_u64() == Some(1)

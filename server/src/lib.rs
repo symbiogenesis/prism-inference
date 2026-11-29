@@ -21,6 +21,17 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{borrow::Cow, fmt, marker::PhantomData};
 use subtle::ConstantTimeEq;
 
+// The registry credential helper still pins native hash 0.1.10 alongside the
+// workspace's 0.1.11. Bind the server-only exception to its hashed source.
+const _: () = assert!(
+    matches!(
+        include_bytes!("../clippy.toml").as_slice(),
+        b"allowed-duplicate-crates = [\"windows-sys\", \"syn\", \"bonsai-native-hash\"]\n"
+            | b"allowed-duplicate-crates = [\"windows-sys\", \"syn\", \"bonsai-native-hash\"]\r\n"
+    ),
+    "server/clippy.toml must match the source-bound dependency policy"
+);
+
 /// Largest accepted text-only client request body in bytes.
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Largest accepted multimodal client request body in bytes.

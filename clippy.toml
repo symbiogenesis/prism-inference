@@ -6,9 +6,6 @@
 # serde_derive 1.0.229 requires syn 3, while the same pinned containment route's
 # windows-core 0.62.2 uses windows-implement 0.60.2 and windows-interface 0.59.3,
 # both requiring syn 2.0. Their incompatible major requirements cannot unify
-# without changing reviewed dependency pins.
-#
-# Registry bonsai-windows-credentials 0.1.11 pins bonsai-native-hash 0.1.10,
-# while this workspace owns 0.1.11. Both are needed until the credential
-# dependency is updated. Retain multiple-crate-versions checks for other crates.
-allowed-duplicate-crates = ["windows-sys", "syn", "bonsai-native-hash"]
+# without changing reviewed dependency pins. Permit only these two named
+# duplicates; retain every other multiple-crate-versions diagnostic.
+allowed-duplicate-crates = ["windows-sys", "syn"]

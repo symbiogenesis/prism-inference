@@ -1,0 +1,1 @@
+allowed-duplicate-crates = ["windows-sys", "syn", "bonsai-native-hash"]

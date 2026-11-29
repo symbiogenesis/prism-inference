@@ -345,7 +345,7 @@ pub(crate) const fn supports_32tok_gemm(device: &AdrenoVulkanDevice) -> bool {
     limits.max_compute_work_group_invocations >= 512
         && limits.max_compute_work_group_size[0] >= 64
         && limits.max_compute_work_group_size[1] >= 8
-        && limits.max_compute_shared_memory_size >= 16_640
+        && limits.max_compute_shared_memory_size >= 4_352
 }
 
 pub(crate) const fn supports_splitk_gemv(device: &AdrenoVulkanDevice) -> bool {

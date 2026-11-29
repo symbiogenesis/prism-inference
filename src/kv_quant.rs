@@ -32,6 +32,12 @@ const FORMAT_VERSION: u32 = 1;
 const FITTED_SCALE_VERSION: u32 = 2;
 const COOPTIMIZED_SCALE_VERSION: u32 = 3;
 
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc"
+))]
 const MAX_STRIDED_SPAN_BATCH: usize = 64;
 
 fn validate_strided_rows(
@@ -245,6 +251,18 @@ pub(crate) struct PreparedQueryGroupScanner<'a, const G: usize> {
 
 impl<'a, const G: usize> PreparedQueryGroup<'a, G> {
     /// Materializes cached widened queries and NEON tables once before scanning KV pages.
+    #[cfg_attr(
+        not(all(
+            feature = "experimental-neon",
+            target_arch = "aarch64",
+            target_os = "windows",
+            target_env = "msvc"
+        )),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "Native NEON scanner construction cannot be const when experimental-neon is enabled."
+        )
+    )]
     pub(crate) fn scanner(&self) -> PreparedQueryGroupScanner<'a, G> {
         PreparedQueryGroupScanner {
             quantizer: self.quantizer,
@@ -428,6 +446,18 @@ pub(crate) struct PreparedQueryPairScanner<'a, const G: usize> {
 
 impl<'a, const G: usize> PreparedQueryPair<'a, G> {
     /// Materializes cached widened query pairs and NEON tables once before scanning KV pages.
+    #[cfg_attr(
+        not(all(
+            feature = "experimental-neon",
+            target_arch = "aarch64",
+            target_os = "windows",
+            target_env = "msvc"
+        )),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "Native NEON scanner construction cannot be const when experimental-neon is enabled."
+        )
+    )]
     pub(crate) fn scanner(&self) -> PreparedQueryPairScanner<'a, G> {
         PreparedQueryPairScanner {
             quantizer: self.quantizer,

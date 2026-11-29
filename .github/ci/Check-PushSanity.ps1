@@ -66,11 +66,20 @@ try {
     }
     $head = (git -C $Root rev-parse --verify HEAD).Trim()
     $inputs = @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/source-sanity')
-    $objects = @(git -C $Root rev-parse @($inputs | ForEach-Object { '{0}:{1}' -f $head, $_ }))
-    if ($objects.Count -ne $inputs.Count -or @($objects | Where-Object { $_ -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$' }).Count) { throw 'Push blocked: committed checker input identities are incomplete.' }
-    $configuration = @(git -C $Root ls-tree $head -- .cargo)
-    if ($configuration.Count -gt 1 -or ($configuration.Count -eq 1 -and $configuration[0] -cnotmatch '^[0-9]+ tree [0-9a-f]{40}(?:[0-9a-f]{24})?\t\.cargo$')) { throw 'Push blocked: unexpected committed Cargo configuration.' }
-    $objects += if ($configuration.Count) { ($configuration[0] -split '\s+')[2] } else { 'absent:.cargo' }
+    $entries = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in (git -C $Root ls-tree $head -- @inputs .cargo)) {
+        if ($entry -cnotmatch '^[0-9]+ (blob|tree) ([0-9a-f]{40}(?:[0-9a-f]{24})?)\t(.+)$') { throw 'Push blocked: invalid committed checker input.' }
+        $type, $object, $path = $Matches[1], $Matches[2], $Matches[3]
+        if ($path -cin @('tools/source-sanity', '.cargo')) {
+            if ($type -cne 'tree') { throw 'Push blocked: expected a committed checker input directory.' }
+        } elseif ($path -cnotin $inputs -or $type -cne 'blob') { throw 'Push blocked: unexpected committed checker input.' }
+        $entries.Add($path, $object)
+    }
+    $objects = foreach ($path in $inputs) {
+        if (-not $entries.ContainsKey($path)) { throw 'Push blocked: committed checker input identities are incomplete.' }
+        $entries[$path]
+    }
+    $objects += if ($entries.ContainsKey('.cargo')) { $entries['.cargo'] } else { 'absent:.cargo' }
     $sourceId = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($objects -join "`n")))).ToLowerInvariant()
     if (-not $Prepare -and -not (Test-PushCheckerReceipt -Path $receipt -Image $tool -SourceIdentity $sourceId)) {
         throw 'Push blocked: native checker is missing, stale or corrupt. Run .github/ci/Check-PushSanity.ps1 -Prepare in a declared source-build allowance under native process-tree supervision.'

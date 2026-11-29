@@ -143,6 +143,89 @@ impl Tl1BlockLut {
         }
         sums
     }
+
+    /// Certifies each 32-element (`8`-byte) group directly from the constructed nibble tables
+    /// against [`bonsai_ternary::PQ2_Q8_0_GROUP_BOUNDS`].
+    ///
+    /// # Errors
+    /// Returns an error if any group's tight table range exceeds `PQ2_Q8_0_GROUP_BOUNDS`,
+    /// `i16`, or exact `binary32` integer representation.
+    pub fn certify_group_bounds(&self) -> Result<[bonsai_ternary::CertifiedDotRange; 4]> {
+        let contract = bonsai_ternary::PQ2_Q8_0_GROUP_BOUNDS
+            .dot_range()
+            .ok_or_else(|| invalid("PQ2_Q8_0_GROUP_BOUNDS overflow"))?;
+        let mut ranges = [bonsai_ternary::CertifiedDotRange { min: 0, max: 0 }; 4];
+        for (group_idx, range) in ranges.iter_mut().enumerate() {
+            let start = group_idx * 8;
+            let mut min_sum = 0_i64;
+            let mut max_sum = 0_i64;
+            for byte_idx in start..start + 8 {
+                let (lo_min, lo_max) = nibble_min_max(&self.low_nibbles[byte_idx]);
+                let (hi_min, hi_max) = nibble_min_max(&self.high_nibbles[byte_idx]);
+                min_sum += lo_min + hi_min;
+                max_sum += lo_max + hi_max;
+            }
+            let certified = bonsai_ternary::CertifiedDotRange {
+                min: min_sum,
+                max: max_sum,
+            };
+            if !certified.fits_i16()
+                || !certified.fits_f32_exact_int()
+                || certified.min < contract.min
+                || certified.max > contract.max
+            {
+                return Err(invalid(
+                    "TL1 LUT group table exceeded certified PQ2_Q8_0 exactness bounds",
+                ));
+            }
+            *range = certified;
+        }
+        Ok(ranges)
+    }
+
+    /// Certifies the complete 128-element nibble lookup table directly from its stored entries
+    /// against [`bonsai_ternary::PQ2_Q8K_BLOCK_BOUNDS`].
+    ///
+    /// # Errors
+    /// Returns an error if the table's tight sum range exceeds `PQ2_Q8K_BLOCK_BOUNDS`,
+    /// `i16`, or exact `binary32` integer representation.
+    pub fn certify_bounds(&self) -> Result<bonsai_ternary::CertifiedDotRange> {
+        let contract = bonsai_ternary::PQ2_Q8K_BLOCK_BOUNDS
+            .dot_range()
+            .ok_or_else(|| invalid("PQ2_Q8K_BLOCK_BOUNDS overflow"))?;
+        let groups = self.certify_group_bounds()?;
+        let mut min_sum = 0_i64;
+        let mut max_sum = 0_i64;
+        for group in groups {
+            min_sum += group.min;
+            max_sum += group.max;
+        }
+        let certified = bonsai_ternary::CertifiedDotRange {
+            min: min_sum,
+            max: max_sum,
+        };
+        if !certified.fits_i16()
+            || !certified.fits_f32_exact_int()
+            || certified.min < contract.min
+            || certified.max > contract.max
+        {
+            return Err(invalid(
+                "TL1 LUT block table exceeded certified PQ2_Q8K exactness bounds",
+            ));
+        }
+        Ok(certified)
+    }
+}
+
+fn nibble_min_max(entries: &[i16; 16]) -> (i64, i64) {
+    let mut min_val = i64::from(entries[0]);
+    let mut max_val = min_val;
+    for &entry in &entries[1..] {
+        let v = i64::from(entry);
+        min_val = min_val.min(v);
+        max_val = max_val.max(v);
+    }
+    (min_val, max_val)
 }
 
 fn codes(kind: u32, block: &[u8]) -> [i16; 256] {

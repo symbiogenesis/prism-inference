@@ -6,8 +6,11 @@
 )]
 
 use bonsai_ternary::{
-    Error, Pq2Block, Q8KBlock, checked_float_to_half, float_to_half, half_to_float, pack_ptq,
-    unpack_ptq, unpack_q4_k_scale_min,
+    CertifiedDotRange, EpilogueOrder, Error, ExactDotBounds, FP32_EXACT_INT_CEILING,
+    PQ2_Q8_0_GROUP_BOUNDS, PQ2_Q8K_BLOCK_BOUNDS, PQ2_TERNARY_Q8K_BLOCK_BOUNDS,
+    PQ2_UNCORRECTED_CODE_Q8K_BOUNDS, Pq2Block, Q8_0_Q8_0_BLOCK_BOUNDS, Q8KBlock,
+    checked_float_to_half, float_to_half, half_to_float, pack_ptq, unpack_ptq,
+    unpack_q4_k_scale_min,
 };
 
 fn zeros(scale: u16) -> Pq2Block {
@@ -221,4 +224,96 @@ fn unpack_q4_k_scale_min_round_trips_all_eight_six_bit_groups() {
             }
         }
     }
+}
+
+#[test]
+fn exact_dot_bounds_certify_asymmetric_ranges_caps_slabs_and_epilogue_order() {
+    assert_eq!(
+        PQ2_Q8K_BLOCK_BOUNDS.dot_range(),
+        Some(CertifiedDotRange {
+            min: -32_768,
+            max: 32_512,
+        })
+    );
+    assert_eq!(
+        PQ2_TERNARY_Q8K_BLOCK_BOUNDS.dot_range(),
+        Some(CertifiedDotRange {
+            min: -16_384,
+            max: 16_384,
+        })
+    );
+    assert_eq!(
+        PQ2_Q8_0_GROUP_BOUNDS.dot_range(),
+        Some(CertifiedDotRange {
+            min: -8_192,
+            max: 8_128,
+        })
+    );
+    assert_eq!(
+        Q8_0_Q8_0_BLOCK_BOUNDS.dot_range(),
+        Some(CertifiedDotRange {
+            min: -520_192,
+            max: 524_288,
+        })
+    );
+    assert_eq!(
+        PQ2_UNCORRECTED_CODE_Q8K_BOUNDS.dot_range(),
+        Some(CertifiedDotRange {
+            min: -49_152,
+            max: 48_768,
+        })
+    );
+    assert_eq!(PQ2_Q8K_BLOCK_BOUNDS.dot_range().unwrap().max_abs(), 32_768);
+    assert!(PQ2_Q8K_BLOCK_BOUNDS.dot_range().unwrap().fits_i16());
+    assert!(!Q8_0_Q8_0_BLOCK_BOUNDS.dot_range().unwrap().fits_i16());
+    assert!(
+        Q8_0_Q8_0_BLOCK_BOUNDS
+            .dot_range()
+            .unwrap()
+            .fits_f32_exact_int()
+    );
+    assert!(
+        !PQ2_UNCORRECTED_CODE_Q8K_BOUNDS
+            .dot_range()
+            .unwrap()
+            .fits_i16()
+    );
+
+    // Trimming -128 to -127 gives strict accumulation headroom under i16/i32 limits.
+    let untrimmed_q8 = ExactDotBounds::new(-128, 127, -128, 127, 4096).unwrap();
+    let trimmed_q8 = ExactDotBounds::new(-127, 127, -127, 127, 4096).unwrap();
+    let cap_untrimmed = untrimmed_q8
+        .accumulation_cap(-FP32_EXACT_INT_CEILING, FP32_EXACT_INT_CEILING)
+        .unwrap();
+    let cap_trimmed = trimmed_q8
+        .accumulation_cap(-FP32_EXACT_INT_CEILING, FP32_EXACT_INT_CEILING)
+        .unwrap();
+    assert_eq!(cap_untrimmed, 1024);
+    assert_eq!(cap_trimmed, 1040);
+    assert!(cap_trimmed > cap_untrimmed);
+    assert_eq!(
+        untrimmed_q8.slab_k(-FP32_EXACT_INT_CEILING, FP32_EXACT_INT_CEILING),
+        Some(1024)
+    );
+
+    // Epilogue ordering: ReduceThenCombine stays within i16 where CombineThenReduce overflows.
+    assert!(PQ2_Q8_0_GROUP_BOUNDS.epilogue_fits(
+        EpilogueOrder::ReduceThenCombine,
+        4,
+        16,
+        i64::from(i16::MIN),
+        i64::from(i16::MAX),
+    ));
+    assert!(!PQ2_Q8_0_GROUP_BOUNDS.epilogue_fits(
+        EpilogueOrder::CombineThenReduce,
+        4,
+        16,
+        i64::from(i16::MIN),
+        i64::from(i16::MAX),
+    ));
+
+    // Rejected invalid specifications.
+    assert_eq!(ExactDotBounds::new(1, 0, -1, 1, 32), None);
+    assert_eq!(ExactDotBounds::new(-1, 1, 1, 0, 32), None);
+    assert_eq!(ExactDotBounds::new(-1, 1, -1, 1, 0), None);
 }

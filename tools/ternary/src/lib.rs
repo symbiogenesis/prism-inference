@@ -14,6 +14,352 @@
 use std::error;
 use std::fmt;
 
+/// Largest integer magnitude `2^24` represented without rounding error in IEEE 754 `binary32`.
+pub const FP32_EXACT_INT_CEILING: i64 = 1_i64 << 24;
+
+/// Order in which multi-group or multi-channel low-bit dot products are reduced and combined.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EpilogueOrder {
+    /// Reduce each group/channel into `[0, m)` or its scaled form before combining across groups.
+    ReduceThenCombine,
+    /// Combine unreduced integer group sums with their weights before reducing/scaling at the end.
+    CombineThenReduce,
+}
+
+/// Exact tight `[min, max]` integer range certified for a bounded low-bit dot product.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CertifiedDotRange {
+    /// Tight inclusive lower bound.
+    pub min: i64,
+    /// Tight inclusive upper bound.
+    pub max: i64,
+}
+
+impl CertifiedDotRange {
+    /// Largest absolute magnitude `max(|min|, |max|)` inside the certified range.
+    #[must_use]
+    pub const fn max_abs(self) -> u64 {
+        let min_abs = self.min.unsigned_abs();
+        let max_abs = self.max.unsigned_abs();
+        if min_abs > max_abs { min_abs } else { max_abs }
+    }
+
+    /// Returns `true` when every representable dot product fits inside signed `i16`.
+    #[must_use]
+    pub const fn fits_i16(self) -> bool {
+        self.min >= -32_768 && self.max <= 32_767
+    }
+
+    /// Returns `true` when every representable dot product fits inside signed `i32`.
+    #[must_use]
+    pub const fn fits_i32(self) -> bool {
+        self.min >= -2_147_483_648 && self.max <= 2_147_483_647
+    }
+
+    /// Returns `true` when every representable integer dot product is exact in IEEE 754 `binary32`.
+    #[must_use]
+    pub const fn fits_f32_exact_int(self) -> bool {
+        self.min >= -FP32_EXACT_INT_CEILING && self.max <= FP32_EXACT_INT_CEILING
+    }
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_wrap,
+    reason = "Const-checked usize to i64 conversion guarded by explicit bit-width and range checks."
+)]
+const fn usize_to_i64(value: usize) -> Option<i64> {
+    if usize::BITS > 63 && value > 9_223_372_036_854_775_807_usize {
+        None
+    } else {
+        Some(value as i64)
+    }
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "Const-checked u64 to usize conversion guarded by usize::MAX bound."
+)]
+const fn u64_to_usize(value: u64) -> Option<usize> {
+    if value > usize::MAX as u64 {
+        None
+    } else {
+        Some(value as usize)
+    }
+}
+
+/// Asymmetric per-operand exactness specification for a length-`k` integer dot product.
+///
+/// Separates per-product bounds, accumulation capacity (`kappa_acc`), slab splitting (`K_t`),
+/// and epilogue ordering (`R |> C` vs `C |> R`) directly from operand intervals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExactDotBounds {
+    /// Minimum signed integer weight value.
+    pub weight_min: i64,
+    /// Maximum signed integer weight value.
+    pub weight_max: i64,
+    /// Minimum signed integer activation value.
+    pub activation_min: i64,
+    /// Maximum signed integer activation value.
+    pub activation_max: i64,
+    /// Inner product length `K`.
+    pub k: usize,
+}
+
+impl ExactDotBounds {
+    /// Constructs a validated asymmetric dot-product bound specification.
+    ///
+    /// Returns `None` if either operand interval is inverted or `k == 0`.
+    #[must_use]
+    pub const fn new(
+        weight_min: i64,
+        weight_max: i64,
+        activation_min: i64,
+        activation_max: i64,
+        k: usize,
+    ) -> Option<Self> {
+        if weight_min > weight_max || activation_min > activation_max || k == 0 {
+            return None;
+        }
+        Some(Self {
+            weight_min,
+            weight_max,
+            activation_min,
+            activation_max,
+            k,
+        })
+    }
+
+    /// Tight single-term product range `[min(w*a), max(w*a)]` across all four interval corners.
+    #[must_use]
+    pub const fn product_range(self) -> Option<CertifiedDotRange> {
+        let Some(p00) = self.weight_min.checked_mul(self.activation_min) else {
+            return None;
+        };
+        let Some(p01) = self.weight_min.checked_mul(self.activation_max) else {
+            return None;
+        };
+        let Some(p10) = self.weight_max.checked_mul(self.activation_min) else {
+            return None;
+        };
+        let Some(p11) = self.weight_max.checked_mul(self.activation_max) else {
+            return None;
+        };
+        let mut min = p00;
+        let mut max = p00;
+        if p01 < min {
+            min = p01;
+        }
+        if p10 < min {
+            min = p10;
+        }
+        if p11 < min {
+            min = p11;
+        }
+        if p01 > max {
+            max = p01;
+        }
+        if p10 > max {
+            max = p10;
+        }
+        if p11 > max {
+            max = p11;
+        }
+        Some(CertifiedDotRange { min, max })
+    }
+
+    /// Tight `k`-term integer dot-product range `[k * min_prod, k * max_prod]`.
+    #[must_use]
+    pub const fn dot_range(self) -> Option<CertifiedDotRange> {
+        let Some(prod) = self.product_range() else {
+            return None;
+        };
+        let Some(k_i64) = usize_to_i64(self.k) else {
+            return None;
+        };
+        let Some(min) = prod.min.checked_mul(k_i64) else {
+            return None;
+        };
+        let Some(max) = prod.max.checked_mul(k_i64) else {
+            return None;
+        };
+        Some(CertifiedDotRange { min, max })
+    }
+
+    /// Maximum inner dimension `kappa_acc` guaranteed exact inside `[lambda_neg, lambda_pos]`.
+    ///
+    /// Returns `None` if `lambda_neg > 0`, `lambda_pos < 0`, or products overflow `i64`.
+    #[must_use]
+    pub const fn accumulation_cap(self, lambda_neg: i64, lambda_pos: i64) -> Option<usize> {
+        if lambda_neg > 0 || lambda_pos < 0 {
+            return None;
+        }
+        let Some(prod) = self.product_range() else {
+            return None;
+        };
+        let neg_cap = if prod.min < 0 {
+            Some(lambda_neg.unsigned_abs() / prod.min.unsigned_abs())
+        } else {
+            None
+        };
+        let pos_cap = if prod.max > 0 {
+            Some(lambda_pos.unsigned_abs() / prod.max.unsigned_abs())
+        } else {
+            None
+        };
+        let cap = match (neg_cap, pos_cap) {
+            (Some(a), Some(b)) => {
+                if a < b {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return Some(usize::MAX),
+        };
+        u64_to_usize(cap)
+    }
+
+    /// Largest slab width `K_t <= self.k` guaranteed exact inside `[lambda_neg, lambda_pos]`.
+    ///
+    /// Returns `None` when even a single term (`K_t = 1`) cannot fit the accumulator bounds.
+    #[must_use]
+    pub const fn slab_k(self, lambda_neg: i64, lambda_pos: i64) -> Option<usize> {
+        let Some(cap) = self.accumulation_cap(lambda_neg, lambda_pos) else {
+            return None;
+        };
+        if cap == 0 {
+            return None;
+        }
+        if self.k < cap {
+            Some(self.k)
+        } else {
+            Some(cap)
+        }
+    }
+
+    /// Checks whether an epilogue combining `group_count` groups with weights up to
+    /// `max_group_weight` stays exact within `[lambda_neg, lambda_pos]`.
+    #[must_use]
+    pub const fn epilogue_fits(
+        self,
+        order: EpilogueOrder,
+        group_count: usize,
+        max_group_weight: i64,
+        lambda_neg: i64,
+        lambda_pos: i64,
+    ) -> bool {
+        if group_count == 0 || max_group_weight < 0 || lambda_neg > 0 || lambda_pos < 0 {
+            return false;
+        }
+        let Some(groups_i64) = usize_to_i64(group_count) else {
+            return false;
+        };
+        match order {
+            EpilogueOrder::ReduceThenCombine => {
+                let Some(max_mag) = groups_i64.checked_mul(max_group_weight) else {
+                    return false;
+                };
+                max_mag <= lambda_pos && -max_mag >= lambda_neg
+            }
+            EpilogueOrder::CombineThenReduce => {
+                let Some(range) = self.dot_range() else {
+                    return false;
+                };
+                let Some(total_scale) = groups_i64.checked_mul(max_group_weight) else {
+                    return false;
+                };
+                let Some(min_sum) = range.min.checked_mul(total_scale) else {
+                    return false;
+                };
+                let Some(max_sum) = range.max.checked_mul(total_scale) else {
+                    return false;
+                };
+                min_sum >= lambda_neg && max_sum <= lambda_pos
+            }
+        }
+    }
+}
+
+/// Exactness specification for generic 128-weight `PQ2_0` (`-1..=2`) x `Q8_K` (`-128..=127`).
+pub const PQ2_Q8K_BLOCK_BOUNDS: ExactDotBounds = ExactDotBounds {
+    weight_min: -1,
+    weight_max: 2,
+    activation_min: -128,
+    activation_max: 127,
+    k: 128,
+};
+
+/// Exactness specification for ternary-only 128-weight `PQ2_0` / `PTQ1_0` (`-1..=1`) x `Q8_K`.
+pub const PQ2_TERNARY_Q8K_BLOCK_BOUNDS: ExactDotBounds = ExactDotBounds {
+    weight_min: -1,
+    weight_max: 1,
+    activation_min: -128,
+    activation_max: 127,
+    k: 128,
+};
+
+/// Exactness specification for generic 32-weight `PQ2_0` (`-1..=2`) x `Q8_0` (`-128..=127`) group.
+pub const PQ2_Q8_0_GROUP_BOUNDS: ExactDotBounds = ExactDotBounds {
+    weight_min: -1,
+    weight_max: 2,
+    activation_min: -128,
+    activation_max: 127,
+    k: 32,
+};
+
+/// Exactness specification for 32-weight `Q8_0` (`-128..=127`) x `Q8_0` (`-128..=127`) block.
+pub const Q8_0_Q8_0_BLOCK_BOUNDS: ExactDotBounds = ExactDotBounds {
+    weight_min: -128,
+    weight_max: 127,
+    activation_min: -128,
+    activation_max: 127,
+    k: 32,
+};
+
+/// Exactness specification for uncorrected 128-weight `0..=3` unsigned codes x `Q8_K`.
+pub const PQ2_UNCORRECTED_CODE_Q8K_BOUNDS: ExactDotBounds = ExactDotBounds {
+    weight_min: 0,
+    weight_max: 3,
+    activation_min: -128,
+    activation_max: 127,
+    k: 128,
+};
+
+const _: () = {
+    let Some(pq2_q8k) = PQ2_Q8K_BLOCK_BOUNDS.dot_range() else {
+        panic!("PQ2_Q8K_BLOCK_BOUNDS overflow");
+    };
+    assert!(pq2_q8k.min == -32_768 && pq2_q8k.max == 32_512);
+    assert!(pq2_q8k.fits_i16() && pq2_q8k.fits_i32() && pq2_q8k.fits_f32_exact_int());
+
+    let Some(ternary_q8k) = PQ2_TERNARY_Q8K_BLOCK_BOUNDS.dot_range() else {
+        panic!("PQ2_TERNARY_Q8K_BLOCK_BOUNDS overflow");
+    };
+    assert!(ternary_q8k.min == -16_384 && ternary_q8k.max == 16_384);
+    assert!(ternary_q8k.fits_i16());
+
+    let Some(pq2_q8_0) = PQ2_Q8_0_GROUP_BOUNDS.dot_range() else {
+        panic!("PQ2_Q8_0_GROUP_BOUNDS overflow");
+    };
+    assert!(pq2_q8_0.min == -8_192 && pq2_q8_0.max == 8_128);
+    assert!(pq2_q8_0.fits_i16());
+
+    let Some(q8_q8) = Q8_0_Q8_0_BLOCK_BOUNDS.dot_range() else {
+        panic!("Q8_0_Q8_0_BLOCK_BOUNDS overflow");
+    };
+    assert!(q8_q8.min == -520_192 && q8_q8.max == 524_288);
+    assert!(!q8_q8.fits_i16() && q8_q8.fits_i32() && q8_q8.fits_f32_exact_int());
+
+    let Some(uncorrected) = PQ2_UNCORRECTED_CODE_Q8K_BOUNDS.dot_range() else {
+        panic!("PQ2_UNCORRECTED_CODE_Q8K_BOUNDS overflow");
+    };
+    assert!(uncorrected.min == -49_152 && uncorrected.max == 48_768);
+    assert!(!uncorrected.fits_i16() && uncorrected.fits_i32());
+};
+
 /// One native PQ2 group: a scale and 128 two-bit ternary symbols.
 pub type Pq2Block = [u8; 34];
 

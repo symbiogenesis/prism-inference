@@ -73,13 +73,15 @@ impl Pq2LutExecutor {
         Ok(())
     }
 
-    fn push(&mut self, values: &[i8; 128]) {
-        self.tables
-            .push(Tl1BlockLut::from_contiguous_activations(values));
+    fn push(&mut self, values: &[i8; 128]) -> Result<()> {
+        let table = Tl1BlockLut::from_contiguous_activations(values);
+        let _ = table.certify_bounds()?;
+        self.tables.push(table);
         #[cfg(test)]
         {
             self.preparations += 1;
         }
+        Ok(())
     }
 
     fn finish(&mut self, result: Result<()>, output: &mut Vec<f32>) -> Result<()> {
@@ -123,7 +125,7 @@ impl Pq2ProjectionExecutor for Pq2LutExecutor {
             for block in activation {
                 finite(block.scale)?;
                 for values in block.values.as_chunks::<128>().0 {
-                    self.push(values);
+                    self.push(values)?;
                 }
             }
             let tables = &self.tables;
@@ -178,7 +180,7 @@ impl Pq2ProjectionExecutor for Pq2LutExecutor {
                     finite(block.scale)?;
                     destination.copy_from_slice(&block.values);
                 }
-                self.push(&values);
+                self.push(&values)?;
             }
             let tables = &self.tables;
             self.parallelism.fill(

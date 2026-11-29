@@ -160,3 +160,51 @@ fn lut_tables_cover_every_pq2_symbol_and_integer_boundary() {
         }
     }
 }
+
+#[test]
+fn lut_table_certification_computes_exact_tight_bounds_and_narrow_headroom() -> Result<()> {
+    let min_act = [-128_i8; 128];
+    let min_lut = Tl1BlockLut::from_contiguous_activations(&min_act);
+    let min_range = min_lut.certify_bounds()?;
+    assert_eq!(
+        min_range,
+        bonsai_ternary::CertifiedDotRange {
+            min: -32_768,
+            max: 16_384,
+        }
+    );
+    let min_groups = min_lut.certify_group_bounds()?;
+    assert_eq!(
+        min_groups,
+        [bonsai_ternary::CertifiedDotRange {
+            min: -8_192,
+            max: 4_096,
+        }; 4]
+    );
+
+    let max_act = [127_i8; 128];
+    let max_lut = Tl1BlockLut::from_contiguous_activations(&max_act);
+    assert_eq!(
+        max_lut.certify_bounds()?,
+        bonsai_ternary::CertifiedDotRange {
+            min: -16_256,
+            max: 32_512,
+        }
+    );
+
+    let zero_lut = Tl1BlockLut::from_contiguous_activations(&[0_i8; 128]);
+    assert_eq!(
+        zero_lut.certify_bounds()?,
+        bonsai_ternary::CertifiedDotRange { min: 0, max: 0 }
+    );
+
+    let trimmed_lut = Tl1BlockLut::from_contiguous_activations(&[-127_i8; 128]);
+    assert_eq!(
+        trimmed_lut.certify_bounds()?,
+        bonsai_ternary::CertifiedDotRange {
+            min: -32_512,
+            max: 16_256,
+        }
+    );
+    Ok(())
+}

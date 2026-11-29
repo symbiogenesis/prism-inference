@@ -14,7 +14,7 @@ use bonsai_prism_runtime::tokenization::{
 };
 use bonsai_prism_runtime::{Error, Result};
 
-struct Startup {
+struct StartupOptions {
     model: PathBuf,
     bytes: u64,
     sha256: String,
@@ -28,7 +28,7 @@ fn invalid_options() -> Error {
     io::Error::new(io::ErrorKind::InvalidInput, "invalid token worker options").into()
 }
 
-fn number<T: std::str::FromStr>(value: OsString) -> Result<T> {
+fn parse_unsigned_decimal<T: std::str::FromStr>(value: OsString) -> Result<T> {
     let value = value.into_string().map_err(|_| invalid_options())?;
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(invalid_options());
@@ -38,7 +38,7 @@ fn number<T: std::str::FromStr>(value: OsString) -> Result<T> {
 
 // Every option is required exactly once. No text or request data is accepted on
 // the command line, and all failures are rendered using a static safe diagnostic.
-fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Startup> {
+fn parse_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<StartupOptions> {
     let mut arguments = arguments.into_iter();
     let mut model = None;
     let mut bytes = None;
@@ -55,7 +55,9 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Startup> {
             Some("--model") if model.is_none() && !value.is_empty() => {
                 model = Some(PathBuf::from(value));
             }
-            Some("--bytes") if bytes.is_none() => bytes = Some(number::<u64>(value)?),
+            Some("--bytes") if bytes.is_none() => {
+                bytes = Some(parse_unsigned_decimal::<u64>(value)?)
+            }
             Some("--sha256") if sha256.is_none() => {
                 let value = value.into_string().map_err(|_| invalid_options())?;
                 if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -64,14 +66,16 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Startup> {
                 sha256 = Some(value);
             }
             Some("--memory-bytes") if memory_bytes.is_none() => {
-                memory_bytes = Some(number::<usize>(value)?);
+                memory_bytes = Some(parse_unsigned_decimal::<usize>(value)?);
             }
-            Some("--context") if context.is_none() => context = Some(number::<usize>(value)?),
+            Some("--context") if context.is_none() => {
+                context = Some(parse_unsigned_decimal::<usize>(value)?)
+            }
             Some("--reserved-output-tokens") if reserved_output_tokens.is_none() => {
-                reserved_output_tokens = Some(number::<usize>(value)?);
+                reserved_output_tokens = Some(parse_unsigned_decimal::<usize>(value)?);
             }
             Some("--max-frame-bytes") if max_frame_bytes.is_none() => {
-                max_frame_bytes = Some(number::<usize>(value)?);
+                max_frame_bytes = Some(parse_unsigned_decimal::<usize>(value)?);
             }
             Some("--special-input") if special_input.is_none() => {
                 special_input = Some(match value.to_str() {
@@ -90,7 +94,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Startup> {
             _ => return Err(invalid_options()),
         }
     }
-    let startup = Startup {
+    let startup = StartupOptions {
         model: model.ok_or_else(invalid_options)?,
         bytes: bytes
             .filter(|&value| value > 0)
@@ -118,10 +122,10 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Startup> {
     Ok(startup)
 }
 
-fn load(
+fn load_session(
     arguments: impl IntoIterator<Item = OsString>,
 ) -> Result<(TokenizationSession, WorkerConfig)> {
-    let startup = parse(arguments)?;
+    let startup = parse_arguments(arguments)?;
     let session = TokenizationSession::load(
         &startup.model,
         startup.bytes,
@@ -140,7 +144,7 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    let Ok((session, config)) = load(arguments) else {
+    let Ok((session, config)) = load_session(arguments) else {
         let _ = io::stderr()
             .lock()
             .write_all(b"token worker startup failed\n");

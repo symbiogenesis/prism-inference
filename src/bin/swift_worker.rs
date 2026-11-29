@@ -28,11 +28,11 @@ mod delivery;
 use delivery::{Delivery, write_record};
 const USAGE: &[u8] = b"Usage: bonsai-swift-worker --model <absolute-pinned-swift-gguf> --seed <u32> [--backend <auto|scalar>] [--row-workers <1..16>] [--kv-cache <f16|rsq4|rsq4vf|rsq4k3v>]\nDevelopment default: rsq4 K4/V4 KV. Use --kv-cache f16 for explicit comparison/recovery.\nJSONL: {\"op\":\"count\",\"id\":1,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":16}\nUse op=complete with timeout_seconds (1..600), or {\"op\":\"reset\",\"id\":2}.\nInput frames require LF and are bounded to 1 MiB. Output is flushed JSONL.\nDeltas are provisional until complete. Close the worker for transport cancellation;\nlibrary owners can also cancel cooperatively through the session Cancellation.\nExisting process admission and ownership policies must wrap this worker.\nFull-model correctness and device qualification require retained comparison evidence.\n";
 
-fn bad() -> bonsai_prism_runtime::Error {
+fn invalid_options() -> bonsai_prism_runtime::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "invalid Swift worker options").into()
 }
 
-fn load() -> Result<SwiftSession> {
+fn load_session() -> Result<SwiftSession> {
     let mut args = std::env::args_os().skip(1);
     let mut model = None;
     let mut seed = None;
@@ -40,21 +40,26 @@ fn load() -> Result<SwiftSession> {
     let mut row_workers = None;
     let mut kv_cache = None;
     while let Some(key) = args.next() {
-        let value = args.next().ok_or_else(bad)?;
+        let value = args.next().ok_or_else(invalid_options)?;
         match key.to_str() {
             Some("--model") if model.is_none() => model = Some(PathBuf::from(value)),
             Some("--seed") if seed.is_none() => {
-                seed = Some(value.to_str().ok_or_else(bad)?.parse::<u32>()?);
+                seed = Some(value.to_str().ok_or_else(invalid_options)?.parse::<u32>()?);
             }
             Some("--backend") if backend.is_none() => {
                 backend = Some(match value.to_str() {
                     Some("auto") => MatvecBackend::Auto,
                     Some("scalar") => MatvecBackend::Scalar,
-                    _ => return Err(bad()),
+                    _ => return Err(invalid_options()),
                 });
             }
             Some("--row-workers") if row_workers.is_none() => {
-                row_workers = Some(value.to_str().ok_or_else(bad)?.parse::<usize>()?);
+                row_workers = Some(
+                    value
+                        .to_str()
+                        .ok_or_else(invalid_options)?
+                        .parse::<usize>()?,
+                );
             }
             Some("--kv-cache") if kv_cache.is_none() => {
                 kv_cache = Some(match value.to_str() {
@@ -62,25 +67,27 @@ fn load() -> Result<SwiftSession> {
                     Some("rsq4") => KvCachePolicy::Rotated4,
                     Some("rsq4vf") => KvCachePolicy::Rotated4FittedValues,
                     Some("rsq4k3v") => KvCachePolicy::Rotated4Keys3Values,
-                    _ => return Err(bad()),
+                    _ => return Err(invalid_options()),
                 });
             }
-            _ => return Err(bad()),
+            _ => return Err(invalid_options()),
         }
     }
-    let model = model.filter(|path| path.is_absolute()).ok_or_else(bad)?;
+    let model = model
+        .filter(|path| path.is_absolute())
+        .ok_or_else(invalid_options)?;
     let parallelism = RowParallelism::new(row_workers.unwrap_or(1))?;
     SwiftSession::load_profile_with_kv_cache(
         &model,
         swift::Representation::Bonsai25Pq2,
         backend.unwrap_or(MatvecBackend::Auto),
-        seed.ok_or_else(bad)?,
+        seed.ok_or_else(invalid_options)?,
         parallelism,
         kv_cache.unwrap_or(bonsai_prism_runtime::swift_session::DEFAULT_KV_CACHE),
     )
 }
 
-fn frame(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> Result<bool> {
+fn read_request_frame(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> Result<bool> {
     bonsai_prism_runtime::token_worker::read_bounded_jsonl_frame(
         input,
         bytes,
@@ -188,13 +195,13 @@ fn serve_request(
 
 fn serve_with_cancellation(
     session: &mut SwiftSession,
-    rx: &mpsc::Receiver<Result<Vec<u8>>>,
+    request_rx: &mpsc::Receiver<Result<Vec<u8>>>,
     recycle_tx: &mpsc::SyncSender<Vec<u8>>,
     cancellation: &Cancellation,
     output: &mut impl Write,
 ) -> Result<()> {
     write_readiness(session, output)?;
-    while let Ok(frame_result) = rx.recv() {
+    while let Ok(frame_result) = request_rx.recv() {
         let mut bytes = frame_result?;
         serve_request(session, output, &bytes, cancellation)?;
         bytes.clear();
@@ -211,11 +218,11 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    let result = load().and_then(|mut session| {
+    let result = load_session().and_then(|mut session| {
         let cancellation = Cancellation::default();
-        let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>>>(1);
+        let (request_tx, request_rx) = mpsc::sync_channel::<Result<Vec<u8>>>(1);
         let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(2);
-        let reader_cancel = cancellation.clone();
+        let reader_cancellation = cancellation.clone();
         let handle = std::thread::Builder::new()
             .name("swift-stdin".to_owned())
             .spawn(move || {
@@ -227,20 +234,20 @@ fn main() -> ExitCode {
                     {
                         bytes = recycled;
                     }
-                    match frame(&mut input, &mut bytes) {
+                    match read_request_frame(&mut input, &mut bytes) {
                         Ok(true) => {
                             let frame_bytes = std::mem::take(&mut bytes);
-                            if tx.send(Ok(frame_bytes)).is_err() {
+                            if request_tx.send(Ok(frame_bytes)).is_err() {
                                 break;
                             }
                         }
                         Ok(false) => {
-                            reader_cancel.cancel();
+                            reader_cancellation.cancel();
                             break;
                         }
                         Err(err) => {
-                            reader_cancel.cancel();
-                            let _ = tx.send(Err(err));
+                            reader_cancellation.cancel();
+                            let _ = request_tx.send(Err(err));
                             break;
                         }
                     }
@@ -248,12 +255,12 @@ fn main() -> ExitCode {
             })?;
         let outcome = serve_with_cancellation(
             &mut session,
-            &rx,
+            &request_rx,
             &recycle_tx,
             &cancellation,
             &mut io::stdout().lock(),
         );
-        drop(rx);
+        drop(request_rx);
         if handle.is_finished() {
             let _ = handle.join();
         }

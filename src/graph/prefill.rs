@@ -731,7 +731,7 @@ impl Qwen35 {
     fn rollback_failed_folded_block(
         &mut self,
         folded: &mut FoldedVerificationState,
-        tile: &mut TiledPrefill,
+        tile: &TiledPrefill,
         start_position: usize,
         start_mrope: usize,
     ) {
@@ -837,7 +837,7 @@ impl Qwen35 {
         })();
         if result.is_err() {
             output.clear();
-            self.rollback_failed_folded_block(&mut folded, &mut tile, start_position, start_mrope);
+            self.rollback_failed_folded_block(&mut folded, &tile, start_position, start_mrope);
         }
         tile.folded = Some(folded);
         self.projection_executor = executor;

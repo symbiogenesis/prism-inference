@@ -1818,7 +1818,7 @@ fn recurrent_tile_with_tape<'a>(
             let head_outputs = &tile.gdn_head_outputs;
             let parallelism = tile.projector.row_parallelism();
             if count > 1 {
-                let single_worker = crate::kernels::RowParallelism::default();
+                let single_worker = RowParallelism::default();
                 parallelism.update_chunks(
                     &mut tile.transformed[..count],
                     1,

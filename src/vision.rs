@@ -1013,8 +1013,8 @@ fn build_vit_rope_cache(
     }
     let theta_scale = VIT_ROPE_FREQ_BASE.powf(-2.0_f32 / (n_dims as f32));
     let mut cache = Vec::with_capacity(coords.len() * n_dims);
-    for &(py, px) in coords {
-        for coordinate in [py, px] {
+    for &coord in coords {
+        for coordinate in <[usize; 2]>::from(coord) {
             let mut angle = coordinate as f32;
             for _ in 0..half {
                 cache.push((angle.cos(), angle.sin()));

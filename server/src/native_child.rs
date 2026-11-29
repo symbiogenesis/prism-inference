@@ -811,7 +811,6 @@ enum PreparedTransport {
     Loopback {
         port: u16,
         guard: bonsai_windows_credentials::RetainedCredential,
-        key: String,
     },
     BrokerPipe {
         endpoint: crate::broker_pipe::ServerEndpoint,
@@ -825,13 +824,9 @@ fn prepare_transport(transport: &ChildTransport) -> io::Result<PreparedTransport
             port,
             key: key_path,
         } => {
-            let (guard, key) = crate::configuration::read_key(key_path)
+            let guard = crate::configuration::read_key(key_path)
                 .map_err(|error| startup::classify_at_stage(Stage::Key, &error))?;
-            Ok(PreparedTransport::Loopback {
-                port: *port,
-                guard,
-                key,
-            })
+            Ok(PreparedTransport::Loopback { port: *port, guard })
         }
         ChildTransport::BrokerPipe => {
             let (endpoint, key) = crate::broker_pipe::ServerEndpoint::accept_stdio()
@@ -931,7 +926,7 @@ async fn serve_prepared_backend(
     prefill_row_workers: Option<usize>,
 ) -> io::Result<()> {
     let served = match prepared_transport {
-        PreparedTransport::Loopback { port, guard, key } => {
+        PreparedTransport::Loopback { port, guard } => {
             let listener = bound_loopback_socket(port)
                 .and_then(|socket| socket.listen(1))
                 .map_err(|error| startup::classify_at_stage(Stage::Listener, &error))?;
@@ -940,7 +935,7 @@ async fn serve_prepared_backend(
                     Box::pin(crate::native_backend::serve_with_prefill_workers(
                         listener,
                         *session,
-                        key,
+                        guard.as_hex(),
                         placement,
                         options,
                         prefill_row_workers,
@@ -951,7 +946,7 @@ async fn serve_prepared_backend(
                     Box::pin(crate::native_backend::serve_vulkan_with_prefill_workers(
                         listener,
                         *session,
-                        key,
+                        guard.as_hex(),
                         options,
                         prefill_row_workers,
                     ))

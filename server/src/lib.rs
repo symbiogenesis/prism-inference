@@ -20,6 +20,7 @@ mod wire;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{borrow::Cow, fmt, marker::PhantomData};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 // The registry credential helper still pins native hash 0.1.10 alongside the
 // workspace's 0.1.11. Bind the server-only exception to its hashed source.
@@ -86,7 +87,7 @@ pub enum Rejection {
 pub struct RequestPolicy {
     authority: String,
     origin: String,
-    authorization: [u8; 71], // "Bearer " + 64 lowercase hex characters
+    authorization: Zeroizing<[u8; 71]>, // "Bearer " + 64 lowercase hex characters
     vision: bool,
 }
 
@@ -101,7 +102,7 @@ impl RequestPolicy {
             return Err(Rejection::Configuration);
         }
         let authority = format!("127.0.0.1:{port}");
-        let mut authorization = [0; 71];
+        let mut authorization = Zeroizing::new([0; 71]);
         authorization[..7].copy_from_slice(b"Bearer ");
         authorization[7..].copy_from_slice(key.as_bytes());
         Ok(Self {

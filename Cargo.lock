@@ -660,6 +660,7 @@ dependencies = [
  "serde_json",
  "subtle",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

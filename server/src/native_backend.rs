@@ -43,6 +43,7 @@ pub(crate) use vulkan_session::VulkanSwiftSession;
 #[cfg(windows)]
 pub(super) use worker::register_hexagon_model_path;
 use worker::{Event, Input, Output, Worker};
+use zeroize::Zeroizing;
 
 /// Optional worker initialization controls supplied by the trusted private child CLI.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -140,10 +141,11 @@ pub async fn serve_with_placement(
     key: String,
     placement: Placement,
 ) -> Result<(), NativeBackendError> {
+    let key = Zeroizing::new(key);
     Box::pin(serve_with_options(
         listener,
         session,
-        key,
+        &key,
         placement,
         WorkerOptions::default(),
     ))
@@ -153,7 +155,7 @@ pub async fn serve_with_placement(
 pub(crate) async fn serve_with_options(
     listener: TcpListener,
     session: SwiftSession,
-    key: String,
+    key: &str,
     placement: Placement,
     options: WorkerOptions,
 ) -> Result<(), NativeBackendError> {
@@ -166,7 +168,7 @@ pub(crate) async fn serve_with_options(
 pub(crate) async fn serve_with_prefill_workers(
     listener: TcpListener,
     mut session: SwiftSession,
-    key: String,
+    key: &str,
     placement: Placement,
     options: WorkerOptions,
     prefill_row_workers: Option<usize>,
@@ -191,7 +193,7 @@ pub(crate) async fn serve_with_prefill_workers(
 pub(crate) async fn serve_vulkan_with_prefill_workers(
     listener: TcpListener,
     session: VulkanSwiftSession,
-    key: String,
+    key: &str,
     options: WorkerOptions,
     prefill_row_workers: Option<usize>,
 ) -> Result<(), NativeBackendError> {
@@ -212,7 +214,7 @@ async fn serve_engine_with_options<E: worker::Engine>(
     listener: TcpListener,
     engine: E,
     seed: u32,
-    key: String,
+    key: &str,
     placement: Placement,
     options: WorkerOptions,
     prefill_row_workers: Option<usize>,
@@ -227,7 +229,7 @@ async fn serve_engine_with_options<E: worker::Engine>(
         return Err(NativeBackendError::Configuration);
     }
     let base_policy =
-        RequestPolicy::new(address.port(), &key).map_err(|_| NativeBackendError::Configuration)?;
+        RequestPolicy::new(address.port(), key).map_err(|_| NativeBackendError::Configuration)?;
     let mut worker =
         Worker::with_prefill_options(engine, seed, placement, &options, prefill_row_workers)?;
     let policy = base_policy.with_vision(worker.profile.vision);

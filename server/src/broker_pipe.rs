@@ -26,6 +26,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::mpsc,
 };
+use zeroize::Zeroize as _;
 
 /// Fixed host-header authority port used when serving requests over broker pipes.
 pub(crate) const BROKER_PIPE_HOST_PORT: u16 = 1024;
@@ -50,13 +51,6 @@ const VERIFIED_SECTION_PAYLOAD_BYTES: usize = 52;
 const MAX_VERIFIED_SECTIONS: usize = 8;
 
 static STDIO_CLAIMED: AtomicBool = AtomicBool::new(false);
-
-fn scrub_bytes(bytes: &mut [u8]) {
-    for byte in bytes {
-        *byte = std::hint::black_box(0);
-    }
-    std::sync::atomic::compiler_fence(Ordering::SeqCst);
-}
 
 struct BufferPool(Mutex<Vec<Vec<u8>>>);
 
@@ -88,7 +82,7 @@ impl BufferPool {
 
     fn recycle(&self, mut buf: Vec<u8>) {
         if !buf.is_empty() {
-            scrub_bytes(&mut buf);
+            buf.as_mut_slice().zeroize();
             buf.clear();
         }
         if !(MAX_FRAME_PAYLOAD..=MAX_FRAME_PAYLOAD * 2).contains(&buf.capacity()) {
@@ -124,7 +118,7 @@ struct ScrubSlice<'a>(&'a mut [u8]);
 
 impl Drop for ScrubSlice<'_> {
     fn drop(&mut self) {
-        scrub_bytes(self.0);
+        self.0.zeroize();
     }
 }
 
@@ -142,7 +136,7 @@ impl ScrubbedKey {
 
 impl Drop for ScrubbedKey {
     fn drop(&mut self) {
-        scrub_bytes(self.0.as_mut_slice());
+        self.0.as_mut_slice().zeroize();
     }
 }
 

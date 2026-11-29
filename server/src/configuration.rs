@@ -44,12 +44,8 @@ fn invalid() -> io::Error {
 }
 
 #[cfg(windows)]
-pub(super) fn read_key(
-    path: &Path,
-) -> io::Result<(bonsai_windows_credentials::RetainedCredential, String)> {
-    let credential = bonsai_windows_credentials::RetainedCredential::open(path)?;
-    let key = credential.as_hex().to_owned();
-    Ok((credential, key))
+pub(super) fn read_key(path: &Path) -> io::Result<bonsai_windows_credentials::RetainedCredential> {
+    bonsai_windows_credentials::RetainedCredential::open(path)
 }
 
 #[cfg(all(test, windows))]
@@ -60,9 +56,14 @@ mod tests {
     fn read_key_retains_the_verified_private_reader_and_rejects_invalid_files() -> io::Result<()> {
         let credentials =
             bonsai_windows_credentials::PrivateCredentials::create(&std::env::temp_dir())?;
-        let (_reader, key) = read_key(credentials.backend_path())?;
+        let reader = read_key(credentials.backend_path())?;
         // Equality failures must not print either credential.
-        assert!(key.bytes().eq(credentials.backend_key().bytes()));
+        assert!(
+            reader
+                .as_hex()
+                .bytes()
+                .eq(credentials.backend_key().bytes())
+        );
         assert!(
             std::fs::OpenOptions::new()
                 .write(true)

@@ -10,26 +10,34 @@ The tracked `.githooks/pre-push` invokes
 [Check-PushSanity.ps1](../../.github/ci/Check-PushSanity.ps1). The owner handles
 pushes and CI. Installing the hook or preparing the helper authorizes neither.
 
-## Prepare and use
+## Use the push hook
 
-Prerequisites are native Windows ARM64, stable PowerShell 7.6 or later, Git,
-the repository's pinned Rust toolchain and locked dependencies already cached.
-The native process boundary is the existing published
-`bonsai-windows-process` dependency. Initial preparation compiles the helper
-from committed `HEAD`; declare its source-build allowance and supervise that
-build externally before invoking:
+Prerequisites are native Windows ARM64, PowerShell 7.6 or later, Git, the pinned
+Rust toolchain and cached locked dependencies. Enable the tracked hook once:
 
 ```powershell
-pwsh -NoLogo -NoProfile -File .github/ci/Check-PushSanity.ps1 -Prepare
 git config core.hooksPath .githooks
 ```
 
-Preparation retains a receipt binding the ordered committed build inputs and
-the executable's SHA-256. Missing, stale or modified receipts or helper bytes
-block checking until explicit preparation succeeds. No automatic compilation
-runs during a push. A preparation receipt is not a source-check verdict.
+When the checker and its receipt match committed `HEAD`, the hook extracts only
+the checking policy. If the cache is missing, stale or corrupt, the hook makes
+one offline rebuild of just the checker from committed `HEAD`, using the local
+Cargo cache. It verifies the executable's SHA-256 and source receipt before
+checking the original outgoing refs. Repair and checking share the original
+push allowance. A repair failure blocks the push.
 
-For a read-only full-tree check of a specific commit, use its full object ID:
+Automatic repair uses Runner's prebuilt `bonsai-tools.exe` as the native
+process-tree supervisor. The hook discovers the Runner maintenance install or
+an executable on `PATH`. `BONSAI_TOOLS_PATH` selects an absolute executable
+path explicitly. For manual cache preparation, declare a source-build allowance
+and run this command under external native process-tree supervision:
+
+```powershell
+pwsh -NoLogo -NoProfile -File .github/ci/Check-PushSanity.ps1 -Prepare
+```
+
+For a read-only full-tree check with a prepared cache, use the commit's full
+object ID:
 
 ```powershell
 pwsh -NoLogo -NoProfile -File .github/ci/Check-PushSanity.ps1 -Commit <full-object-id>

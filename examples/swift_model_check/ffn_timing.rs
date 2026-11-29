@@ -278,8 +278,7 @@ mod tests {
             multi_rank_adapter_max_rank: Some(4),
             ..Observation::default()
         };
-        let mr_record =
-            super::build_receipt(&mr_selection, &mr_observation, Some(true), Instant::now());
+        let mr_record = build_receipt(&mr_selection, &mr_observation, Some(true), Instant::now());
         assert_eq!(mr_record["weightRepresentation"], "NariQ-3.0bpw");
         assert_eq!(mr_record["multiRankAdapterSha256"], "b".repeat(64));
         assert_eq!(mr_record["multiRankAdapterMaxRank"], 4);

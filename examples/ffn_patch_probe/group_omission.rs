@@ -189,7 +189,7 @@ pub(super) fn capture(
 
 #[cfg(test)]
 mod tests {
-    use super::prefix;
+    use super::token_prefix_sha256;
     use crate::Result;
 
     #[test]

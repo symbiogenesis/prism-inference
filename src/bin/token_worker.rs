@@ -56,7 +56,7 @@ fn parse_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Star
                 model = Some(PathBuf::from(value));
             }
             Some("--bytes") if bytes.is_none() => {
-                bytes = Some(parse_unsigned_decimal::<u64>(value)?)
+                bytes = Some(parse_unsigned_decimal::<u64>(value)?);
             }
             Some("--sha256") if sha256.is_none() => {
                 let value = value.into_string().map_err(|_| invalid_options())?;
@@ -69,7 +69,7 @@ fn parse_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Star
                 memory_bytes = Some(parse_unsigned_decimal::<usize>(value)?);
             }
             Some("--context") if context.is_none() => {
-                context = Some(parse_unsigned_decimal::<usize>(value)?)
+                context = Some(parse_unsigned_decimal::<usize>(value)?);
             }
             Some("--reserved-output-tokens") if reserved_output_tokens.is_none() => {
                 reserved_output_tokens = Some(parse_unsigned_decimal::<usize>(value)?);

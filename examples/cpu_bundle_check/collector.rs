@@ -404,7 +404,7 @@ fn build_receipt(
     record["output_sha256"] = json!(
         observation
             .request_milliseconds
-            .map(|_| hash_bytes(observation.output.text.as_bytes()).map(hex))
+            .map(|_| hash_bytes(observation.output.text.as_bytes()).map(encode_digest))
             .transpose()?
     );
     record["output_committed"] = json!(succeeded);

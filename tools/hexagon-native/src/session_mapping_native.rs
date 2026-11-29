@@ -1,6 +1,6 @@
 //! Fixed signed-module open followed by one established-session FD-map cycle.
 
-use super::{Driver, GetProcAddress, last_error, mapping, no_reparse, session_native};
+use super::{Driver, RawExport, mapping, no_reparse, session_native};
 use crate::{Capability, Error, MAP_FD, SessionMappingReport, SessionPreparationReport};
 use std::ffi::{CStr, c_char, c_void};
 use std::fs::{File, OpenOptions};
@@ -28,14 +28,8 @@ struct Functions {
     unmap: Unmap,
 }
 
-fn symbol(driver: &Driver, name: &CStr) -> Result<*mut c_void, Error> {
-    // SAFETY: the retained driver owns the live DLL and fixed terminated name.
-    let pointer = unsafe { GetProcAddress(driver.library.as_ptr(), name.as_ptr()) };
-    if pointer.is_null() {
-        Err(last_error("session-mapping-export"))
-    } else {
-        Ok(pointer)
-    }
+fn symbol(driver: &Driver, name: &CStr) -> Result<RawExport, Error> {
+    driver.library.export(name, "session-mapping-export")
 }
 
 fn functions(driver: &Driver) -> Result<Functions, Error> {
@@ -47,19 +41,19 @@ fn functions(driver: &Driver) -> Result<Functions, Error> {
     let map = symbol(driver, c"fastrpc_mmap")?;
     let unmap = symbol(driver, c"fastrpc_munmap")?;
     // SAFETY: the pinned public remote.h declares const char*, uint64* -> int.
-    let open = unsafe { std::mem::transmute::<*mut c_void, Open>(open) };
+    let open = unsafe { std::mem::transmute::<RawExport, Open>(open) };
     // SAFETY: the public vendor header declares uint64 handle -> int.
-    let close = unsafe { std::mem::transmute::<*mut c_void, Close>(close) };
+    let close = unsafe { std::mem::transmute::<RawExport, Close>(close) };
     // SAFETY: the pinned rpcmem.h declares int,uint32,int -> void*.
-    let alloc = unsafe { std::mem::transmute::<*mut c_void, Alloc>(alloc) };
+    let alloc = unsafe { std::mem::transmute::<RawExport, Alloc>(alloc) };
     // SAFETY: only the pointer returned by this same allocator is freed.
-    let free = unsafe { std::mem::transmute::<*mut c_void, Free>(free) };
+    let free = unsafe { std::mem::transmute::<RawExport, Free>(free) };
     // SAFETY: rpcmem_to_fd accepts an allocation from the same retained library.
-    let to_fd = unsafe { std::mem::transmute::<*mut c_void, ToFd>(to_fd) };
+    let to_fd = unsafe { std::mem::transmute::<RawExport, ToFd>(to_fd) };
     // SAFETY: remote.h pins domain,fd,void*,offset,size_t,32-bit enum -> int.
-    let map = unsafe { std::mem::transmute::<*mut c_void, Map>(map) };
+    let map = unsafe { std::mem::transmute::<RawExport, Map>(map) };
     // SAFETY: remote.h pins domain,fd,void*,size_t -> int.
-    let unmap = unsafe { std::mem::transmute::<*mut c_void, Unmap>(unmap) };
+    let unmap = unsafe { std::mem::transmute::<RawExport, Unmap>(unmap) };
     Ok(Functions {
         open,
         close,

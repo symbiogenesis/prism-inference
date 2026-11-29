@@ -1,6 +1,6 @@
 //! One terminal scratch registration attempt; no DSP module or compute call.
 
-use super::{Driver, GetProcAddress, last_error};
+use super::{Driver, RawExport};
 use crate::{Error, MappingProbeReport};
 use std::ffi::{CStr, c_void};
 use std::mem::ManuallyDrop;
@@ -33,15 +33,8 @@ pub(super) fn admit_terminal() -> Result<(), Error> {
         .map_err(|_| Error::Contract)
 }
 
-fn symbol(driver: &Driver, name: &CStr) -> Result<*mut c_void, Error> {
-    // SAFETY: the live retained driver owns its loader handle and the fixed
-    // CStr export names are NUL terminated. No function pointer escapes here.
-    let pointer = unsafe { GetProcAddress(driver.library.as_ptr(), name.as_ptr()) };
-    if pointer.is_null() {
-        Err(last_error("mapping-export"))
-    } else {
-        Ok(pointer)
-    }
+fn symbol(driver: &Driver, name: &CStr) -> Result<RawExport, Error> {
+    driver.library.export(name, "mapping-export")
 }
 
 fn memory_functions(driver: &Driver) -> Result<MemoryFunctions, Error> {
@@ -52,15 +45,15 @@ fn memory_functions(driver: &Driver) -> Result<MemoryFunctions, Error> {
     let unmap = symbol(driver, c"fastrpc_munmap")?;
     // SAFETY: each fixed export has the exact C signature in the pinned public
     // Qualcomm headers and the matching signed-reference host-driver source.
-    let alloc = unsafe { std::mem::transmute::<*mut c_void, Alloc>(alloc) };
+    let alloc = unsafe { std::mem::transmute::<RawExport, Alloc>(alloc) };
     // SAFETY: rpcmem_free accepts a pointer from the same live rpcmem allocator.
-    let free = unsafe { std::mem::transmute::<*mut c_void, Free>(free) };
+    let free = unsafe { std::mem::transmute::<RawExport, Free>(free) };
     // SAFETY: rpcmem_to_fd accepts a pointer from the same live rpcmem allocator.
-    let to_fd = unsafe { std::mem::transmute::<*mut c_void, ToFd>(to_fd) };
+    let to_fd = unsafe { std::mem::transmute::<RawExport, ToFd>(to_fd) };
     // SAFETY: fastrpc_mmap's pinned C ABI includes size_t and a 32-bit enum.
-    let map = unsafe { std::mem::transmute::<*mut c_void, Map>(map) };
+    let map = unsafe { std::mem::transmute::<RawExport, Map>(map) };
     // SAFETY: fastrpc_munmap uses the exact domain/fd/address/length tuple.
-    let unmap = unsafe { std::mem::transmute::<*mut c_void, Unmap>(unmap) };
+    let unmap = unsafe { std::mem::transmute::<RawExport, Unmap>(unmap) };
     Ok(MemoryFunctions {
         alloc,
         free,

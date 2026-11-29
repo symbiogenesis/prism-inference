@@ -5,7 +5,7 @@
 //! No failed/expired submission frees or reuses its allocation. Only a complete
 //! correlated numeric reply followed by stop/close/unmap permits normal free.
 
-use super::{Driver, GetProcAddress, last_error, mapping, session_mapping_native, session_native};
+use super::{Driver, RawExport, mapping, session_mapping_native, session_native};
 use crate::{Capability, Error, QueueComputeReport, SessionPreparationReport, compute};
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::ManuallyDrop;
@@ -175,14 +175,8 @@ impl Calls {
     }
 }
 
-fn symbol(driver: &Driver, name: &CStr) -> Result<*mut c_void, Error> {
-    // SAFETY: the driver retains its live module and the fixed export is terminated.
-    let pointer = unsafe { GetProcAddress(driver.library.as_ptr(), name.as_ptr()) };
-    if pointer.is_null() {
-        Err(last_error("compute-export"))
-    } else {
-        Ok(pointer)
-    }
+fn symbol(driver: &Driver, name: &CStr) -> Result<RawExport, Error> {
+    driver.library.export(name, "compute-export")
 }
 
 fn calls(driver: &Driver, fixture: compute::ComputeFixture) -> Result<Calls, Error> {
@@ -205,40 +199,40 @@ fn calls(driver: &Driver, fixture: compute::ComputeFixture) -> Result<Calls, Err
         // SAFETY: the pinned public header and independent C prototype mock
         // specify exactly six arguments and no timeout for this separate API.
         WriteCall::Nonblocking(unsafe {
-            std::mem::transmute::<*mut c_void, QueueWriteNoBlock>(write)
+            std::mem::transmute::<RawExport, QueueWriteNoBlock>(write)
         })
     } else {
         let write = symbol(driver, c"dspqueue_write")?;
         // SAFETY: the independently checked timed-write API has seven arguments.
-        WriteCall::Timed(unsafe { std::mem::transmute::<*mut c_void, QueueWrite>(write) })
+        WriteCall::Timed(unsafe { std::mem::transmute::<RawExport, QueueWrite>(write) })
     };
     let read = symbol(driver, c"dspqueue_read_noblock")?;
     // SAFETY: public remote.h pins const char*, uint64* -> int.
-    let open = unsafe { std::mem::transmute::<*mut c_void, Open>(open) };
+    let open = unsafe { std::mem::transmute::<RawExport, Open>(open) };
     // SAFETY: authoritative remote_handle64_close takes uint64, not uint32.
-    let close = unsafe { std::mem::transmute::<*mut c_void, Close>(close) };
+    let close = unsafe { std::mem::transmute::<RawExport, Close>(close) };
     // SAFETY: only remote_arg.buf is used with independently checked explicit
     // pointer/size_t/u64 widths. Windows ARM64 is LLP64, not LP64.
-    let invoke = unsafe { std::mem::transmute::<*mut c_void, Invoke>(invoke) };
+    let invoke = unsafe { std::mem::transmute::<RawExport, Invoke>(invoke) };
     // SAFETY: public rpcmem_alloc takes int, uint32, int and returns void*.
-    let alloc = unsafe { std::mem::transmute::<*mut c_void, Alloc>(alloc) };
+    let alloc = unsafe { std::mem::transmute::<RawExport, Alloc>(alloc) };
     // SAFETY: public rpcmem_free accepts its own live allocation.
-    let free = unsafe { std::mem::transmute::<*mut c_void, Free>(free) };
+    let free = unsafe { std::mem::transmute::<RawExport, Free>(free) };
     // SAFETY: public rpcmem_to_fd accepts its own live allocation.
-    let to_fd = unsafe { std::mem::transmute::<*mut c_void, ToFd>(to_fd) };
+    let to_fd = unsafe { std::mem::transmute::<RawExport, ToFd>(to_fd) };
     // SAFETY: pinned fastrpc_mmap takes int,int,void*,int,size_t,int.
-    let map = unsafe { std::mem::transmute::<*mut c_void, Map>(map) };
+    let map = unsafe { std::mem::transmute::<RawExport, Map>(map) };
     // SAFETY: pinned fastrpc_munmap takes int,int,void*,size_t.
-    let unmap = unsafe { std::mem::transmute::<*mut c_void, Unmap>(unmap) };
+    let unmap = unsafe { std::mem::transmute::<RawExport, Unmap>(unmap) };
     // SAFETY: pinned public dspqueue.h and independent Windows prototype control
     // specify these eight arguments; callbacks/context are always null here.
-    let queue_create = unsafe { std::mem::transmute::<*mut c_void, QueueCreate>(create) };
+    let queue_create = unsafe { std::mem::transmute::<RawExport, QueueCreate>(create) };
     // SAFETY: public dspqueue_export takes queue pointer and writable uint64*.
-    let queue_export = unsafe { std::mem::transmute::<*mut c_void, QueueExport>(export) };
+    let queue_export = unsafe { std::mem::transmute::<RawExport, QueueExport>(export) };
     // SAFETY: public dspqueue_close takes one queue pointer.
-    let queue_close = unsafe { std::mem::transmute::<*mut c_void, QueueClose>(qclose) };
+    let queue_close = unsafe { std::mem::transmute::<RawExport, QueueClose>(qclose) };
     // SAFETY: the no-block read has eight arguments and no timeout argument.
-    let queue_read = unsafe { std::mem::transmute::<*mut c_void, QueueRead>(read) };
+    let queue_read = unsafe { std::mem::transmute::<RawExport, QueueRead>(read) };
     Ok(Calls {
         open,
         close,

@@ -106,6 +106,7 @@ name = "bonsai-hexagon-native"
 version = "0.1.0"
 dependencies = [
  "bonsai-windows-process",
+ "windows-sys",
 ]
 
 [[package]]

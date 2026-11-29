@@ -15,6 +15,15 @@ name = "hexagon_native_rpc"
 
 [target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
 bonsai-windows-process.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+] }
 
 [lints]
 workspace = true

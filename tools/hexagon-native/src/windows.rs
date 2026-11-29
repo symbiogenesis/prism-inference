@@ -1,7 +1,7 @@
 //! Native calls are deliberately limited to SCM, signature, loader and query.
 
 use super::{CDSP_DOMAIN, Capability, CapabilityRequest, Error, GET_DSP_INFO};
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_void};
 use std::fs::{File, OpenOptions};
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt as _;
@@ -11,6 +11,26 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{NonNull, null, null_mut};
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
+use windows_sys::Win32::{
+    Foundation::{FreeLibrary, GetLastError},
+    Security::WinTrust::{
+        WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+        WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+        WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
+    },
+    Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ},
+    System::{
+        LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+            LoadLibraryExW,
+        },
+        Services::{
+            CloseServiceHandle, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
+            QueryServiceConfigW, SC_MANAGER_CONNECT, SERVICE_QUERY_CONFIG,
+        },
+        SystemInformation::GetWindowsDirectoryW,
+    },
+};
 
 #[path = "compute_native.rs"]
 mod compute_native;
@@ -81,83 +101,10 @@ pub(super) fn open_native_q2_session(
     compute_native::open_native_q2_session(driver, package, limits)
 }
 
-type Handle = *mut c_void;
 type Control = unsafe extern "C" fn(u32, *mut c_void, u32) -> i32;
+type RawExport = unsafe extern "system" fn() -> isize;
 
 static DRIVER_LEASE: Mutex<()> = Mutex::new(());
-
-#[repr(C)]
-struct ServiceConfig {
-    service_type: u32,
-    start_type: u32,
-    error_control: u32,
-    binary_path: *mut u16,
-    load_order: *mut u16,
-    tag_id: u32,
-    dependencies: *mut u16,
-    start_name: *mut u16,
-    display_name: *mut u16,
-}
-
-#[repr(C)]
-struct Guid {
-    data1: u32,
-    data2: u16,
-    data3: u16,
-    data4: [u8; 8],
-}
-
-#[repr(C)]
-struct TrustFile {
-    size: u32,
-    path: *const u16,
-    file: Handle,
-    subject: *mut Guid,
-}
-
-#[repr(C)]
-struct TrustData {
-    size: u32,
-    policy: *mut c_void,
-    sip: *mut c_void,
-    ui: u32,
-    revocation: u32,
-    choice: u32,
-    file: *mut TrustFile,
-    action: u32,
-    state: Handle,
-    url: *mut u16,
-    flags: u32,
-    context: u32,
-    signature_settings: *mut c_void,
-}
-
-#[link(name = "advapi32")]
-unsafe extern "system" {
-    fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> Handle;
-    fn OpenServiceW(manager: Handle, name: *const u16, access: u32) -> Handle;
-    fn QueryServiceConfigW(
-        service: Handle,
-        config: *mut ServiceConfig,
-        size: u32,
-        needed: *mut u32,
-    ) -> i32;
-    fn CloseServiceHandle(handle: Handle) -> i32;
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetLastError() -> u32;
-    fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
-    fn LoadLibraryExW(path: *const u16, file: Handle, flags: u32) -> Handle;
-    fn GetProcAddress(module: Handle, name: *const c_char) -> *mut c_void;
-    fn FreeLibrary(module: Handle) -> i32;
-}
-
-#[link(name = "wintrust")]
-unsafe extern "system" {
-    fn WinVerifyTrust(window: Handle, action: *mut Guid, data: *mut c_void) -> i32;
-}
 
 fn last_error(stage: &'static str) -> Error {
     // SAFETY: GetLastError takes no pointers and preserves the last native code.
@@ -201,11 +148,11 @@ fn windows_directory() -> Result<PathBuf, Error> {
 
 fn service_binary() -> Result<String, Error> {
     // SAFETY: null machine/database select the local active SCM; access is query-only.
-    let manager = unsafe { OpenSCManagerW(null(), null(), 1) };
+    let manager = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
     let manager = ServiceHandle(NonNull::new(manager).ok_or_else(|| last_error("scm-open"))?);
     let name: Vec<u16> = "qcnspmcdm\0".encode_utf16().collect();
     // SAFETY: manager is live and the service name is a terminated UTF-16 string.
-    let service = unsafe { OpenServiceW(manager.0.as_ptr(), name.as_ptr(), 1) };
+    let service = unsafe { OpenServiceW(manager.0.as_ptr(), name.as_ptr(), SERVICE_QUERY_CONFIG) };
     let service = ServiceHandle(NonNull::new(service).ok_or_else(|| last_error("service-open"))?);
     let mut needed = 0;
     // SAFETY: this is the documented zero-buffer size query; needed is writable.
@@ -218,13 +165,13 @@ fn service_binary() -> Result<String, Error> {
         .map_err(|_| Error::InvalidDriverPath)?
         .div_ceil(size_of::<usize>());
     let mut storage = vec![0_usize; words];
-    let config = storage.as_mut_ptr().cast::<ServiceConfig>();
+    let config = storage.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
     // SAFETY: storage is aligned, writable and at least needed bytes long.
     if unsafe { QueryServiceConfigW(service.0.as_ptr(), config, needed, &raw mut needed) } == 0 {
         return Err(last_error("service-config"));
     }
     // SAFETY: successful QueryServiceConfigW initializes the header in storage.
-    let binary = unsafe { (*config).binary_path };
+    let binary = unsafe { (*config).lpBinaryPathName };
     let start = storage.as_ptr().addr();
     let end = start + storage.len() * size_of::<usize>();
     if binary.is_null()
@@ -247,7 +194,7 @@ fn service_binary() -> Result<String, Error> {
 fn no_reparse(path: &Path) -> Result<(), Error> {
     for ancestor in path.ancestors() {
         let metadata = std::fs::symlink_metadata(ancestor).map_err(Error::File)?;
-        if metadata.file_attributes() & 0x400 != 0 {
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(Error::InvalidDriverPath);
         }
     }
@@ -313,33 +260,25 @@ pub(super) fn inspect_system() -> Result<PathBuf, Error> {
 
 fn verify_signature(path: &Path, file: &File) -> Result<(), Error> {
     let wide = wide(path)?;
-    let mut info = TrustFile {
-        size: 32,
-        path: wide.as_ptr(),
-        file: file.as_raw_handle(),
-        subject: null_mut(),
+    let mut info = WINTRUST_FILE_INFO {
+        cbStruct: u32::try_from(size_of::<WINTRUST_FILE_INFO>()).map_err(|_| Error::Contract)?,
+        pcwszFilePath: wide.as_ptr(),
+        hFile: file.as_raw_handle(),
+        pgKnownSubject: null_mut(),
     };
-    let mut data = TrustData {
-        size: 88,
-        policy: null_mut(),
-        sip: null_mut(),
-        ui: 2,
-        revocation: 0,
-        choice: 1,
-        file: &raw mut info,
-        action: 1,
-        state: null_mut(),
-        url: null_mut(),
-        flags: 0x1000,
-        context: 0,
-        signature_settings: null_mut(),
+    let mut data = WINTRUST_DATA {
+        cbStruct: u32::try_from(size_of::<WINTRUST_DATA>()).map_err(|_| Error::Contract)?,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 {
+            pFile: &raw mut info,
+        },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+        ..WINTRUST_DATA::default()
     };
-    let mut action = Guid {
-        data1: 0x00aa_c56b,
-        data2: 0xcd44,
-        data3: 0x11d0,
-        data4: [0x8c, 0xc2, 0, 0xc0, 0x4f, 0xc2, 0x95, 0xee],
-    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     // SAFETY: all documented WINTRUST_DATA/FILE_INFO pointers stay live; no UI
     // or network retrieval is permitted and the file handle denies mutation.
     let result = unsafe {
@@ -349,7 +288,7 @@ fn verify_signature(path: &Path, file: &File) -> Result<(), Error> {
             (&raw mut data).cast(),
         )
     };
-    data.action = 2;
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
     // SAFETY: close uses the same live state and input objects after verification.
     let close = unsafe {
         WinVerifyTrust(
@@ -375,7 +314,7 @@ fn verify_signature(path: &Path, file: &File) -> Result<(), Error> {
     reason = "The raw native owner is intentionally restricted to its safe parent API"
 )]
 pub(super) struct Driver {
-    library: NonNull<c_void>,
+    library: DriverLibrary,
     control: Control,
     _file: File,
     // The vendor control API has no established concurrent-call contract here.
@@ -394,7 +333,7 @@ impl Driver {
         no_reparse(path)?;
         let file = OpenOptions::new()
             .read(true)
-            .share_mode(1)
+            .share_mode(FILE_SHARE_READ)
             .open(path)
             .map_err(Error::File)?;
         if file.metadata().map_err(Error::File)?.len() > 16 * 1024 * 1024 {
@@ -404,20 +343,18 @@ impl Driver {
         let wide = wide(path)?;
         // SAFETY: this absolute, validated, signed DriverStore DLL is retained
         // deny-write/delete. Dependencies search only its directory and System32.
-        let library = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), 0x100 | 0x800) };
-        let library = NonNull::new(library).ok_or_else(|| last_error("vendor-driver-load"))?;
-        // SAFETY: library is live; the fixed ASCII export name is NUL terminated.
-        let symbol = unsafe { GetProcAddress(library.as_ptr(), c"remote_handle_control".as_ptr()) };
-        if symbol.is_null() {
-            let error = last_error("capability-export");
-            // SAFETY: no pointers escaped and this owns the one successful load.
-            unsafe {
-                FreeLibrary(library.as_ptr());
-            }
-            return Err(error);
-        }
+        let library = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        let library =
+            DriverLibrary(NonNull::new(library).ok_or_else(|| last_error("vendor-driver-load"))?);
+        let symbol = library.export(c"remote_handle_control", "capability-export")?;
         // SAFETY: pinned vendor/ggml sources establish the exact C function ABI.
-        let control = unsafe { std::mem::transmute::<*mut c_void, Control>(symbol) };
+        let control = unsafe { std::mem::transmute::<RawExport, Control>(symbol) };
         Ok(Self {
             library,
             control,
@@ -552,20 +489,30 @@ pub(super) fn reference_queue_q2_noblock_probe(
     )
 }
 
-impl Drop for Driver {
+struct DriverLibrary(NonNull<c_void>);
+
+impl DriverLibrary {
+    fn export(&self, name: &CStr, stage: &'static str) -> Result<RawExport, Error> {
+        // SAFETY: this owner retains its loader handle and CStr supplies a NUL-terminated name.
+        unsafe { GetProcAddress(self.0.as_ptr(), name.as_ptr().cast()) }
+            .ok_or_else(|| last_error(stage))
+    }
+}
+
+impl Drop for DriverLibrary {
     fn drop(&mut self) {
         // SAFETY: this owner completed only fixed queries or pre-mapping cleanup.
         // Terminal mapping owners never reach Drop after a mapping attempt;
         // their DLL/file lease remains pinned until supervised process death.
         unsafe {
-            FreeLibrary(self.library.as_ptr());
+            FreeLibrary(self.0.as_ptr());
         }
     }
 }
 
-const _: () = assert!(size_of::<TrustFile>() == 32);
-const _: () = assert!(size_of::<TrustData>() == 88);
-const _: () = assert!(size_of::<ServiceConfig>() == 64);
+const _: () = assert!(size_of::<WINTRUST_FILE_INFO>() == 32);
+const _: () = assert!(size_of::<WINTRUST_DATA>() == 88);
+const _: () = assert!(size_of::<QUERY_SERVICE_CONFIGW>() == 64);
 
 #[cfg(test)]
 mod tests {

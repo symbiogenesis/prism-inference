@@ -1,6 +1,6 @@
 //! Two fixed session-metadata controls; no remote handle or mapping is created.
 
-use super::{Driver, GetProcAddress, last_error};
+use super::{Driver, RawExport};
 use crate::{Capability, Error, SessionPreparationReport, session};
 use std::ffi::{c_char, c_void};
 
@@ -55,14 +55,11 @@ pub(super) fn prepare_with_uri(
 }
 
 pub(super) fn session_control(driver: &Driver) -> Result<SessionControl, Error> {
-    // SAFETY: the retained driver owns the DLL and the fixed export is NUL terminated.
-    let symbol =
-        unsafe { GetProcAddress(driver.library.as_ptr(), c"remote_session_control".as_ptr()) };
-    if symbol.is_null() {
-        return Err(last_error("session-metadata-export"));
-    }
+    let symbol = driver
+        .library
+        .export(c"remote_session_control", "session-metadata-export")?;
     // SAFETY: the pinned vendor header specifies this exact C function signature.
-    Ok(unsafe { std::mem::transmute::<*mut c_void, SessionControl>(symbol) })
+    Ok(unsafe { std::mem::transmute::<RawExport, SessionControl>(symbol) })
 }
 
 fn prepare_fixed_metadata(

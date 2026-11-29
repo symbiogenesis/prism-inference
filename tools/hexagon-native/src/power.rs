@@ -29,7 +29,7 @@ pub struct PowerStatus {
 pub fn power_status() -> Result<PowerStatus, Error> {
     #[cfg(all(windows, target_arch = "aarch64"))]
     {
-        crate::windows::power_status()
+        map_snapshot(bonsai_windows_process::power_status())
     }
     #[cfg(not(all(windows, target_arch = "aarch64")))]
     {
@@ -37,49 +37,36 @@ pub fn power_status() -> Result<PowerStatus, Error> {
     }
 }
 
-#[cfg_attr(
-    not(all(windows, target_arch = "aarch64")),
-    allow(
-        dead_code,
-        reason = "Native decoder also has model-free hosted controls."
-    )
-)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "Only the audited native sibling and model-free controls consume the decoder."
-)]
-pub(super) const fn decode(ac: u8, percent: u8, saver: u8) -> Result<PowerStatus, Error> {
-    let ac_connected = match ac {
-        0 => Some(false),
-        1 => Some(true),
-        255 => None,
-        _ => return Err(Error::Contract),
-    };
-    let battery_percent = match percent {
-        0..=100 => Some(percent),
-        255 => None,
-        _ => return Err(Error::Contract),
-    };
-    let battery_saver = match saver {
-        0 => false,
-        1 => true,
-        _ => return Err(Error::Contract),
-    };
+#[cfg(all(windows, target_arch = "aarch64"))]
+fn map_snapshot(
+    result: std::io::Result<bonsai_windows_process::PowerStatus>,
+) -> Result<PowerStatus, Error> {
+    let status = result.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData && error.raw_os_error().is_none() {
+            Error::Contract
+        } else {
+            Error::File(error)
+        }
+    })?;
     Ok(PowerStatus {
-        ac_connected,
-        battery_saver,
-        battery_percent,
+        ac_connected: status.ac_online,
+        battery_saver: status.battery_saver,
+        battery_percent: status.battery_percent,
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows, target_arch = "aarch64"))]
 mod tests {
     use super::*;
 
     #[test]
-    fn snapshots_preserve_unknown_and_refuse_undocumented_fields() -> Result<(), Error> {
+    fn snapshots_preserve_observations_and_query_error_kinds() -> Result<(), Error> {
         assert_eq!(
-            decode(255, 255, 0)?,
+            map_snapshot(Ok(bonsai_windows_process::PowerStatus {
+                ac_online: None,
+                battery_percent: None,
+                battery_saver: false,
+            }))?,
             PowerStatus {
                 ac_connected: None,
                 battery_percent: None,
@@ -87,16 +74,25 @@ mod tests {
             }
         );
         assert_eq!(
-            decode(1, 100, 1)?,
+            map_snapshot(Ok(bonsai_windows_process::PowerStatus {
+                ac_online: Some(true),
+                battery_percent: Some(100),
+                battery_saver: true,
+            }))?,
             PowerStatus {
                 ac_connected: Some(true),
                 battery_percent: Some(100),
                 battery_saver: true
             }
         );
-        for (ac, percent, saver) in [(2, 100, 0), (1, 101, 0), (1, 100, 2)] {
-            assert!(decode(ac, percent, saver).is_err());
-        }
+        assert!(matches!(
+            map_snapshot(Err(std::io::ErrorKind::InvalidData.into())),
+            Err(Error::Contract)
+        ));
+        assert!(matches!(
+            map_snapshot(Err(std::io::Error::from_raw_os_error(13))),
+            Err(Error::File(error)) if error.raw_os_error() == Some(13)
+        ));
         Ok(())
     }
 }

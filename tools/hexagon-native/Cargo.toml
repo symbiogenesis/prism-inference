@@ -13,5 +13,8 @@ categories = ["hardware-support"]
 [lib]
 name = "hexagon_native_rpc"
 
+[target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
+bonsai-windows-process.workspace = true
+
 [lints]
 workspace = true

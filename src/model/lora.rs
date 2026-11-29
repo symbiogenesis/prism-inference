@@ -5,6 +5,10 @@ use crate::kernels::{MatvecBackend, MatvecScratch};
 
 mod multi_rank;
 pub use multi_rank::{MultiRankAdapter, MultiRankPolicy};
+mod residual_projection;
+pub use residual_projection::{
+    ResidualProjection, ResidualProjectionConfig, ResidualProjectionSite, ResidualProjectionSites,
+};
 
 /// Reusable bounded correction storage, independent of base projection scratch.
 #[derive(Default)]

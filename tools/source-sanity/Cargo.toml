@@ -11,7 +11,19 @@ description = "Bounded native source checks for immutable Prism outgoing Git tip
 keywords = ["prism", "git", "validation"]
 categories = ["development-tools"]
 
+[features]
+ci-policy = ["dep:serde"]
+
+[[bin]]
+name = "prism-ci-policy"
+required-features = ["ci-policy"]
+
+[[bin]]
+name = "prism-foundation-shards"
+required-features = ["ci-policy"]
+
 [dependencies]
+serde = { workspace = true, optional = true, features = ["derive"] }
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]

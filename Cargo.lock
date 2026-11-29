@@ -667,6 +667,7 @@ name = "prism-source-sanity"
 version = "0.1.0"
 dependencies = [
  "bonsai-windows-process",
+ "serde",
  "serde_json",
 ]
 

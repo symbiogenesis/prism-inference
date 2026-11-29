@@ -564,6 +564,50 @@ mod tests {
     }
 
     #[test]
+    fn ledger_retains_only_nonblank_failure_logs_outside_the_workspace() -> Result<()> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let scratch = env::temp_dir()
+            .canonicalize()?
+            .join(format!("prism-ci-command-{}-{nonce}", std::process::id()));
+        fs::create_dir(&scratch)?;
+        let workspace = scratch.join("checkout");
+        let directory = scratch.join("evidence");
+        fs::create_dir(&workspace)?;
+        assert!(Evidence::prepare(Path::new("relative-evidence"), &workspace).is_err());
+        assert!(Evidence::prepare(&workspace.join("inside"), &workspace).is_err());
+        assert!(!workspace.join("inside").exists());
+
+        for (code, output) in [(0, "successful build\n"), (23, PASS), (4, "  \r\n")] {
+            let mut evidence = Evidence::prepare(&directory, &workspace)?;
+            evidence.file.write_all(output.as_bytes())?;
+            let failure = (code != 0).then(|| format!("Command exited with status {code}"));
+            let mut result = json!({
+                "exit_code": code,
+                "failure": failure,
+                "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "run_attempt": "2"
+            });
+            evidence.record(&mut result, "synthetic compiler", !output.trim().is_empty())?;
+            if code == 23 {
+                let log = result["failure_log"]
+                    .as_str()
+                    .ok_or("Missing failed command log.")?;
+                assert_eq!(fs::read_to_string(directory.join(log))?, PASS);
+            } else {
+                assert!(result.get("failure_log").is_none());
+            }
+        }
+        let ledger: Value =
+            serde_json::from_slice(&fs::read(directory.join("command-results.json"))?)?;
+        assert_eq!(ledger["schema_version"], 1);
+        assert_eq!(ledger["commands"][1]["exit_code"], 23);
+        assert_eq!(ledger["commands"][1]["run_attempt"], "2");
+        assert_eq!(fs::read_dir(&directory)?.count(), 2);
+        fs::remove_dir_all(scratch)?;
+        Ok(())
+    }
+
+    #[test]
     fn utc_retains_ledger_timestamp_format() {
         assert_eq!(
             utc(Duration::from_millis(123)).as_deref(),

@@ -338,7 +338,7 @@ fn context(label: &str, command: &[OsString]) -> Value {
 }
 
 fn failure_summary(result: &Value) -> Result<()> {
-    let Some(path) = env::var_os("GITHUB_STEP_SUMMARY") else {
+    let Some(path) = env::var_os("GITHUB_STEP_SUMMARY").filter(|path| !path.is_empty()) else {
         return Ok(());
     };
     let mut summary = OpenOptions::new().create(true).append(true).open(path)?;

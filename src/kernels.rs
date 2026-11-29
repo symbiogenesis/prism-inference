@@ -7804,9 +7804,10 @@ mod tests {
                         };
                         matvec_into(tensor, &input, out, &mut seq)?;
                     }
-                    let mut workers_to_test = vec![1_usize];
                     #[cfg(feature = "parallel-rows")]
-                    workers_to_test.push(4);
+                    let workers_to_test = [1, 4];
+                    #[cfg(not(feature = "parallel-rows"))]
+                    let workers_to_test = [1];
                     for workers in workers_to_test {
                         let mut scratch = if pinned {
                             MatvecScratch::with_pinned_backend(backend)

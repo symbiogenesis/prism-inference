@@ -133,10 +133,10 @@ fn hash_file(path: &Path, deadline: &Deadline) -> Result<String> {
         }
         hash.update(&buffer[..count])?;
     }
-    hex(hash.finish()?)
+    encode_digest(hash.finish()?)
 }
 
-fn hex(bytes: [u8; 32]) -> Result<String> {
+fn encode_digest(bytes: [u8; 32]) -> Result<String> {
     let mut hex_bytes = [0_u8; 64];
     hex::encode_to_slice(bytes, &mut hex_bytes).map_err(|_| reject("sha256 digest length"))?;
     let mut result = String::new();
@@ -157,7 +157,7 @@ fn path_basename(path: &Path) -> String {
 fn bytes_sha256(bytes: &[u8]) -> Result<String> {
     let mut hash = Hasher::new()?;
     hash.update(bytes)?;
-    hex(hash.finish()?)
+    encode_digest(hash.finish()?)
 }
 
 fn capture_artifact_summary(role: &str, path: &Path, bytes: &[u8]) -> Result<Value> {
@@ -360,7 +360,7 @@ const fn lower_hex(value: u8) -> bool {
     value.is_ascii_digit() || matches!(value, b'a'..=b'f')
 }
 
-fn identifier(value: &str) -> bool {
+fn is_capture_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
@@ -417,8 +417,8 @@ fn validate(request: &Request) -> Result<Representation> {
             .iter()
             .copied()
             .collect::<BTreeSet<_>>();
-        if !identifier(&sequence.sample_id)
-            || !identifier(&sequence.group_id)
+        if !is_capture_id(&sequence.sample_id)
+            || !is_capture_id(&sequence.group_id)
             || !samples.insert(&sequence.sample_id)
             || match request.capture_kind {
                 CaptureKind::HiddenPatch => {
@@ -675,7 +675,7 @@ fn run() -> Result<Value> {
         return Err(reject("serialized FFN capture exceeds its byte bound"));
     }
     deadline.check()?;
-    publish(&request.capture_path, &bytes)?;
+    write_capture(&request.capture_path, &bytes)?;
     Ok(json!({
         "event": "ffn-probe-captured",
         "rows": row_count,
@@ -685,7 +685,7 @@ fn run() -> Result<Value> {
     }))
 }
 
-fn factor(value: &Value, expected: usize) -> Result<Vec<f32>> {
+fn parse_factor(value: &Value, expected: usize) -> Result<Vec<f32>> {
     let values = value
         .as_array()
         .filter(|values| values.len() == expected)
@@ -702,12 +702,12 @@ fn factor(value: &Value, expected: usize) -> Result<Vec<f32>> {
         .collect()
 }
 
-fn factor_hash(values: &[f32]) -> Result<String> {
+fn f32_le_sha256(values: &[f32]) -> Result<String> {
     let mut hash = Hasher::new()?;
     for value in values {
         hash.update(&value.to_le_bytes())?;
     }
-    hex(hash.finish()?)
+    encode_digest(hash.finish()?)
 }
 
 fn read_patch(artifact_path: &Path, source: &Value, site: &Value) -> Result<FfnPatch> {
@@ -737,10 +737,10 @@ fn read_patch(artifact_path: &Path, source: &Value, site: &Value) -> Result<FfnP
     if gap > tolerance {
         return Err(reject("patch did not meet its optimization tolerance"));
     }
-    let a = factor(&patch["factors"]["a"], 17408)?;
-    let b = factor(&patch["factors"]["b"], 5120)?;
-    if patch["factors"]["aSha256"] != factor_hash(&a)?
-        || patch["factors"]["bSha256"] != factor_hash(&b)?
+    let a = parse_factor(&patch["factors"]["a"], 17408)?;
+    let b = parse_factor(&patch["factors"]["b"], 5120)?;
+    if patch["factors"]["aSha256"] != f32_le_sha256(&a)?
+        || patch["factors"]["bSha256"] != f32_le_sha256(&b)?
     {
         return Err(reject(
             "patch factor hashes do not match exact binary32 payload",
@@ -749,7 +749,7 @@ fn read_patch(artifact_path: &Path, source: &Value, site: &Value) -> Result<FfnP
     FfnPatch::new(a, b, 1.0)
 }
 
-fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_capture(path: &Path, bytes: &[u8]) -> Result<()> {
     let temporary = path.with_file_name(format!(
         ".ffn-capture-{}-{}.pending",
         std::process::id(),

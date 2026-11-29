@@ -16,14 +16,14 @@ use std::{
     time::{Instant, SystemTime},
 };
 
-fn operation(timing: OperationTiming) -> Value {
+fn operation_timing_json(timing: OperationTiming) -> Value {
     json!({"attempted":timing.attempted,"completed":timing.completed,
         "milliseconds":timing.attempted.then_some(timing.elapsed.as_secs_f64()*1000.0)})
 }
 
-fn token(timing: &TokenTimings) -> Value {
+fn token_timings_json(timing: &TokenTimings) -> Value {
     let layers: Vec<_> = timing.layers().iter().enumerate().map(|(layer, timing)| {
-        json!({"layer":layer,"attention":operation(timing.attention),"ffn":operation(timing.ffn)})
+        json!({"layer":layer,"attention":operation_timing_json(timing.attention),"ffn":operation_timing_json(timing.ffn)})
     }).collect();
     json!({"entered":timing.entered,"committed":timing.succeeded,
         "evaluationMilliseconds":timing.entered.then_some(timing.elapsed.as_secs_f64()*1000.0),
@@ -54,7 +54,7 @@ struct Selection<'a> {
     deadline: Instant,
 }
 
-fn record(
+fn build_receipt(
     selection: &Selection<'_>,
     observation: &Observation,
     success: Option<bool>,
@@ -100,7 +100,7 @@ fn execute(selection: &Selection<'_>, observation: &mut Observation) -> Result<(
     observation.stage = "executable-identity";
     observation.executable_sha256 = Some(request_timing::executable_hash(selection.deadline)?);
     observation.stage = "model-loading";
-    request_timing::check(selection.deadline)?;
+    request_timing::check_deadline(selection.deadline)?;
     let (_, backend) = evidence_backend(selection.arguments)?;
     let started = Instant::now();
     let (mut graph, multi_meta) = load_graph_with_adapters(
@@ -121,15 +121,15 @@ fn execute(selection: &Selection<'_>, observation: &mut Observation) -> Result<(
     let mut logits = Vec::new();
     let mut timings = TokenTimings::default();
     for input in tokens {
-        request_timing::check(selection.deadline)?;
+        request_timing::check_deadline(selection.deadline)?;
         let result = graph.evaluate_with_timings_into(input, &mut logits, &mut timings);
-        observation.tokens.push(token(&timings));
+        observation.tokens.push(token_timings_json(&timings));
         result?;
-        request_timing::check(selection.deadline)?;
+        request_timing::check_deadline(selection.deadline)?;
     }
     drop(graph);
     observation.stage = "original-deadline-check";
-    request_timing::check(selection.deadline)?;
+    request_timing::check_deadline(selection.deadline)?;
     observation.stage = "complete";
     Ok(())
 }
@@ -193,13 +193,13 @@ fn capture(
     };
     serde_json::to_writer_pretty(
         &mut initial,
-        &record(selection, &observation, None, started),
+        &build_receipt(selection, &observation, None, started),
     )?;
     initial.flush()?;
     let result = execute(selection, &mut observation);
     serde_json::to_writer_pretty(
         &mut terminal,
-        &record(selection, &observation, Some(result.is_ok()), started),
+        &build_receipt(selection, &observation, Some(result.is_ok()), started),
     )?;
     terminal.flush()?;
     result.map_err(|_| reject("FFN attribution failed; inspect the retained fixed-stage receipt"))
@@ -278,7 +278,8 @@ mod tests {
             multi_rank_adapter_max_rank: Some(4),
             ..Observation::default()
         };
-        let mr_record = super::record(&mr_selection, &mr_observation, Some(true), Instant::now());
+        let mr_record =
+            super::build_receipt(&mr_selection, &mr_observation, Some(true), Instant::now());
         assert_eq!(mr_record["weightRepresentation"], "NariQ-3.0bpw");
         assert_eq!(mr_record["multiRankAdapterSha256"], "b".repeat(64));
         assert_eq!(mr_record["multiRankAdapterMaxRank"], 4);

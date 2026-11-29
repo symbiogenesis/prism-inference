@@ -62,7 +62,7 @@ fn reject(message: &str) -> bonsai_prism_runtime::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into()
 }
 
-fn check(deadline: Instant) -> Result<()> {
+fn check_deadline(deadline: Instant) -> Result<()> {
     if Instant::now() >= deadline {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -107,7 +107,7 @@ fn bounded_deadline(value: &str, started: Instant, now: SystemTime) -> Result<(u
     Ok((milliseconds, started + remaining))
 }
 
-fn selection(arguments: &[String], started: Instant, now: SystemTime) -> Result<Selection> {
+fn parse_selection(arguments: &[String], started: Instant, now: SystemTime) -> Result<Selection> {
     if arguments.len() < 7 {
         return Err(reject(USAGE));
     }
@@ -145,23 +145,23 @@ fn selection(arguments: &[String], started: Instant, now: SystemTime) -> Result<
     })
 }
 
-fn hex(digest: impl AsRef<[u8]>) -> String {
+fn encode_digest(digest: impl AsRef<[u8]>) -> String {
     hex::encode(digest)
 }
 
 fn read_input(path: &Path, deadline: Instant) -> Result<(Vec<u8>, String)> {
-    check(deadline)?;
+    check_deadline(deadline)?;
     let file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(reject("messages must be a regular file"));
     }
     let mut bytes = Vec::new();
     file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
-    check(deadline)?;
+    check_deadline(deadline)?;
     if bytes.len() > usize::try_from(MAX_INPUT_BYTES)? {
         return Err(reject("public messages exceed the fixed byte bound"));
     }
-    let digest = hex(hash_bytes(&bytes)?);
+    let digest = encode_digest(hash_bytes(&bytes)?);
     Ok((bytes, digest))
 }
 
@@ -174,7 +174,7 @@ fn executable_hash(deadline: Instant) -> Result<String> {
     let mut bytes = 0_u64;
     let mut buffer = [0_u8; 8192];
     loop {
-        check(deadline)?;
+        check_deadline(deadline)?;
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
@@ -185,7 +185,7 @@ fn executable_hash(deadline: Instant) -> Result<String> {
         }
         digest.update(&buffer[..count])?;
     }
-    Ok(hex(digest.finish()?))
+    Ok(encode_digest(digest.finish()?))
 }
 
 impl CapturedOutput {
@@ -237,7 +237,7 @@ fn complete_request(
     if !(1..=MAX_PROMPT_TOKENS).contains(&prepared.prompt_tokens()) {
         return Err(reject("rendered prompt exceeds the fixed comparison bound"));
     }
-    check(selection.generation_deadline)?;
+    check_deadline(selection.generation_deadline)?;
     observation.stage = "session-generation";
     let mut output = CapturedOutput::default();
     let started = Instant::now();
@@ -282,17 +282,17 @@ fn execute(selection: &Selection, observation: &mut Observation) -> Result<()> {
     if session.row_workers() != 4
         || session.requested_backend() != MatvecBackend::ExperimentalNeon
         || session.prompt_reuse() != PromptReuse::Disabled
-        || !profile_matches(selection, &session)
+        || !session_matches_profile(selection, &session)
     {
         return Err(reject(
             "constructed CPU session disagrees with the fixed profile",
         ));
     }
-    check(selection.generation_deadline)?;
+    check_deadline(selection.generation_deadline)?;
     complete_request(&mut session, selection, &messages, observation)?;
     observation.stage = "session-drop";
     drop(session);
-    check(selection.generation_deadline)?;
+    check_deadline(selection.generation_deadline)?;
     observation.stage = "complete";
     Ok(())
 }
@@ -364,10 +364,10 @@ fn identity_record(selection: &Selection, observation: &Observation) -> Value {
         "original_deadline_unix_milliseconds":selection.deadline_unix_milliseconds,
         "receipt_reserve_milliseconds":RECEIPT_RESERVE.as_millis(),
     });
-    extend_identity(selection, identity)
+    add_profile_identity(selection, identity)
 }
 
-fn record(
+fn build_receipt(
     selection: &Selection,
     observation: &Observation,
     succeeded: bool,
@@ -458,17 +458,18 @@ fn capture(
         stage: "started",
         ..Observation::default()
     };
-    let (start_name, final_name) = receipt_names();
+    let (start_name, final_name) = receipt_filenames();
     write_record(
         &selection.evidence.join(start_name),
-        &record(selection, &observation, false, started.elapsed())?,
+        &build_receipt(selection, &observation, false, started.elapsed())?,
     )?;
-    let result =
-        execute(selection, &mut observation).and_then(|()| check(selection.generation_deadline));
-    let mut final_record = record(selection, &observation, result.is_ok(), started.elapsed())?;
+    let result = execute(selection, &mut observation)
+        .and_then(|()| check_deadline(selection.generation_deadline));
+    let mut final_record =
+        build_receipt(selection, &observation, result.is_ok(), started.elapsed())?;
     final_record["error"] = json!(result.as_ref().err().map(ToString::to_string));
     write_record(&selection.evidence.join(final_name), &final_record)?;
-    check(selection.deadline)?;
+    check_deadline(selection.deadline)?;
     result
 }
 
@@ -480,7 +481,7 @@ fn run(arguments: &[String]) -> Result<()> {
         return Ok(());
     }
     let started = Instant::now();
-    let selection = selection(arguments, started, SystemTime::now())?;
+    let selection = parse_selection(arguments, started, SystemTime::now())?;
     capture(&selection, started, execute)
 }
 

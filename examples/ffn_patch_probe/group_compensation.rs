@@ -7,7 +7,7 @@ use bonsai_prism_runtime::graph::weight_patch::{
 };
 use serde::Deserialize;
 
-use super::{Hasher, Result, Value, hex, read_bounded, reject};
+use super::{Hasher, Result, Value, encode_digest, read_bounded, reject};
 
 // Rank sixteen has 163,840 F32 numbers; pretty JSON exceeds rank-one's 4 MiB.
 const MAX_RECOVERY_BYTES: u64 = 8 * 1024 * 1024;
@@ -92,7 +92,7 @@ fn sign_binding(source: &Value, site: &Value, omission: &Value) -> Result<String
     )?;
     hash.update(&11_264_u32.to_le_bytes())?;
     hash.update(&17_408_u32.to_le_bytes())?;
-    hex(hash.finish()?)
+    encode_digest(hash.finish()?)
 }
 
 fn matrix_hash(values: &[Vec<f32>]) -> Result<String> {
@@ -100,7 +100,7 @@ fn matrix_hash(values: &[Vec<f32>]) -> Result<String> {
     for value in values.iter().flatten() {
         hash.update(&value.to_le_bytes())?;
     }
-    hex(hash.finish()?)
+    encode_digest(hash.finish()?)
 }
 
 fn fixed_screen(screen: &Value) -> bool {
@@ -206,5 +206,5 @@ pub(super) fn read(
     let factors = admit(&bytes, source, site, omission, omitted_graph)?;
     let mut hash = Hasher::new()?;
     hash.update(&bytes)?;
-    Ok((factors, hex(hash.finish()?)?))
+    Ok((factors, encode_digest(hash.finish()?)?))
 }

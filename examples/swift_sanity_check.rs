@@ -113,7 +113,7 @@ impl Request {
     }
 }
 
-fn check(deadline: Instant) -> Result<()> {
+fn check_deadline(deadline: Instant) -> Result<()> {
     if Instant::now() >= deadline {
         return Err(reject("The original factual-smoke deadline expired."));
     }
@@ -132,7 +132,7 @@ fn timing_record(timings: &GenerationTimings) -> Value {
 fn execute(request: &Request, deadline: Instant, record: &mut Value) -> Result<()> {
     record["stage"] = json!("executable-identity");
     record["executableSha256"] = json!(hash_file(&std::env::current_exe()?)?);
-    check(deadline)?;
+    check_deadline(deadline)?;
     record["stage"] = json!("model-load");
     let started = Instant::now();
     let session = SwiftSession::load_profile_with_context(
@@ -156,7 +156,7 @@ fn execute(request: &Request, deadline: Instant, record: &mut Value) -> Result<(
     record["adapterStorage"] = Value::Null;
     record["graphIdentity"] = json!(session.decoder_identity());
     for (id, prompt, expected) in CASES {
-        check(deadline)?;
+        check_deadline(deadline)?;
         record["stage"] = json!(id);
         session.reset()?;
         let messages = json!([{"role":"user", "content":prompt}]);
@@ -223,7 +223,7 @@ fn execute(request: &Request, deadline: Instant, record: &mut Value) -> Result<(
         "recurrentPayloadBytes":memory.recurrent_payload_bytes,
         "liveStateStorageBytes":memory.live_state_storage_bytes});
     drop(session);
-    check(deadline)?;
+    check_deadline(deadline)?;
     record["stage"] = json!("complete");
     record["armCompleted"] = json!(true);
     Ok(())

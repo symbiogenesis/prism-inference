@@ -87,7 +87,7 @@ pub(super) fn bounded_deadline(
     clippy::redundant_pub_crate,
     reason = "Shared only by this example's two timing commands."
 )]
-pub(super) fn check(deadline: Instant) -> Result<()> {
+pub(super) fn check_deadline(deadline: Instant) -> Result<()> {
     if Instant::now() >= deadline {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -98,7 +98,7 @@ pub(super) fn check(deadline: Instant) -> Result<()> {
     Ok(())
 }
 
-fn hex(digest: impl AsRef<[u8]>) -> String {
+fn encode_digest(digest: impl AsRef<[u8]>) -> String {
     hex::encode(digest)
 }
 
@@ -107,19 +107,19 @@ fn hex(digest: impl AsRef<[u8]>) -> String {
     reason = "Shared only by this example's two timing commands."
 )]
 pub(super) fn read_input(path: &Path, deadline: Instant) -> Result<(Vec<u8>, String)> {
-    check(deadline)?;
+    check_deadline(deadline)?;
     let input = File::open(path)?;
     if !input.metadata()?.is_file() {
         return Err(reject("messages input must be a regular file"));
     }
     let mut bytes = Vec::new();
     input.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
-    check(deadline)?;
+    check_deadline(deadline)?;
     if bytes.len() > usize::try_from(MAX_INPUT_BYTES)? {
         return Err(reject("messages input exceeds its byte bound"));
     }
     // The exact same captured bytes are hashed before parsing; no reread race.
-    let digest = hex(hash_bytes(&bytes)?);
+    let digest = encode_digest(hash_bytes(&bytes)?);
     Ok((bytes, digest))
 }
 
@@ -136,7 +136,7 @@ pub(super) fn executable_hash(deadline: Instant) -> Result<String> {
     let mut bytes = 0_u64;
     let mut buffer = [0_u8; 8_192];
     loop {
-        check(deadline)?;
+        check_deadline(deadline)?;
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
@@ -147,7 +147,7 @@ pub(super) fn executable_hash(deadline: Instant) -> Result<String> {
         }
         digest.update(&buffer[..count])?;
     }
-    Ok(hex(digest.finish()?))
+    Ok(encode_digest(digest.finish()?))
 }
 
 fn execute(selection: &Selection<'_>, observation: &mut Observation) -> Result<()> {
@@ -158,10 +158,10 @@ fn execute(selection: &Selection<'_>, observation: &mut Observation) -> Result<(
     observation.stage = "executable-identity";
     observation.executable_sha256 = Some(executable_hash(selection.deadline)?);
     observation.stage = "session-loading";
-    check(selection.deadline)?;
+    check_deadline(selection.deadline)?;
     let multi_rank_identity = if let Some(multi_rank) = selection.multi_rank_adapter {
         let (bytes, sha256) = hash_adapter_file(&multi_rank.path)?;
-        check(selection.deadline)?;
+        check_deadline(selection.deadline)?;
         observation.multi_rank_adapter_sha256 = Some(sha256.clone());
         Some((multi_rank.path.as_path(), bytes, sha256))
     } else {
@@ -198,7 +198,7 @@ fn execute(selection: &Selection<'_>, observation: &mut Observation) -> Result<(
     observation.model_loaded = true;
     observation.effective_row_workers = Some(session.row_workers());
     observation.multi_rank_adapter_max_rank = session.secondary_adapter_max_rank();
-    check(selection.deadline)?;
+    check_deadline(selection.deadline)?;
     observation.stage = "request-preparation";
     let started = Instant::now();
     let prepared = session.prepare_with_adapter_scales(
@@ -215,7 +215,7 @@ fn execute(selection: &Selection<'_>, observation: &mut Observation) -> Result<(
         ));
     }
     observation.request_prepared = true;
-    check(selection.deadline)?;
+    check_deadline(selection.deadline)?;
     observation.stage = "session-generation";
     let started = Instant::now();
     let completion = session.complete_with_timings(
@@ -267,7 +267,7 @@ fn identity_record(selection: &Selection<'_>, observation: &Observation) -> Valu
     })
 }
 
-fn record(
+fn build_receipt(
     selection: &Selection<'_>,
     observation: &Observation,
     succeeded: bool,
@@ -382,7 +382,7 @@ fn capture(
     };
     serde_json::to_writer_pretty(
         &mut started_file,
-        &record(selection, &observation, false, started.elapsed()),
+        &build_receipt(selection, &observation, false, started.elapsed()),
     )?;
     started_file.flush()?;
     let result = execute(selection, &mut observation).and_then(|()| {
@@ -390,13 +390,13 @@ fn capture(
         // Receipt writing and external containment cleanup use the owner's
         // separately retained reserve; they never create another model budget.
         observation.stage = "original-deadline-check";
-        check(selection.deadline)?;
+        check_deadline(selection.deadline)?;
         observation.stage = "complete";
         Ok(())
     });
     serde_json::to_writer_pretty(
         &mut final_file,
-        &record(selection, &observation, result.is_ok(), started.elapsed()),
+        &build_receipt(selection, &observation, result.is_ok(), started.elapsed()),
     )?;
     final_file.flush()?;
     result.map_err(|_| {
@@ -451,7 +451,7 @@ mod tests {
             stage: "session-loading",
             ..Observation::default()
         };
-        let record = record(&selection, &observation, false, Duration::ZERO);
+        let record = build_receipt(&selection, &observation, false, Duration::ZERO);
         assert_eq!(record["runtime_entered"], false);
         assert!(record["prompt_tokens"].is_null());
         assert!(record["runtime_committed_generated_tokens"].is_null());
@@ -472,7 +472,7 @@ mod tests {
             }),
             ..Observation::default()
         };
-        let record = record(&selection(), &observation, false, Duration::ZERO);
+        let record = build_receipt(&selection(), &observation, false, Duration::ZERO);
         assert_eq!(record["session_succeeded"], true);
         assert_eq!(record["diagnostic_succeeded"], false);
         assert_eq!(record["session_committed_generated_tokens"], 1);
@@ -538,7 +538,7 @@ mod tests {
             multi_rank_adapter_max_rank: Some(6),
             ..Observation::default()
         };
-        let rec = record(&sel, &observation, true, Duration::from_millis(5));
+        let rec = build_receipt(&sel, &observation, true, Duration::from_millis(5));
         assert_eq!(rec["weight_representation"], "NariQ-2.5bpw");
         assert_eq!(rec["multiRankAdapterSha256"], "a".repeat(64));
         assert_eq!(rec["multiRankAdapterMaxRank"], 6);

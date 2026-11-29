@@ -60,7 +60,7 @@ fn load_session(selection: &Selection) -> Result<SwiftSession> {
     )
 }
 
-fn profile_matches(selection: &Selection, session: &SwiftSession) -> bool {
+fn session_matches_profile(selection: &Selection, session: &SwiftSession) -> bool {
     session.kv_cache_policy() == selection.profile.cache
         && session.cpu_prefill() == selection.profile.prefill
         && session.cpu_speculation().is_none()
@@ -68,7 +68,7 @@ fn profile_matches(selection: &Selection, session: &SwiftSession) -> bool {
         && session.context_tokens() == bonsai_prism_runtime::model::swift::CONTEXT_TOKENS
 }
 
-fn extend_identity(selection: &Selection, mut identity: Value) -> Value {
+fn add_profile_identity(selection: &Selection, mut identity: Value) -> Value {
     identity["schema_version"] = json!(3);
     identity["kind"] = json!("swift-cpu-source-candidate-arm");
     identity["adapter_scale_bits"] = Value::Null;
@@ -91,7 +91,7 @@ fn extend_identity(selection: &Selection, mut identity: Value) -> Value {
     identity
 }
 
-const fn receipt_names() -> (&'static str, &'static str) {
+const fn receipt_filenames() -> (&'static str, &'static str) {
     ("cpu-candidate-started.json", "cpu-candidate.json")
 }
 

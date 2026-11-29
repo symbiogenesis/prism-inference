@@ -71,18 +71,18 @@ fn selection_rejects_relative_paths_bad_commit_and_output_overflow() {
     ];
     let started = Instant::now();
     let now = UNIX_EPOCH + Duration::from_secs(1000);
-    assert!(selection(&arguments, started, now).is_ok());
+    assert!(parse_selection(&arguments, started, now).is_ok());
     arguments[0] = "relative-model".to_owned();
-    assert!(selection(&arguments, started, now).is_err());
+    assert!(parse_selection(&arguments, started, now).is_err());
     arguments[0] = input_path.to_string_lossy().into_owned();
     arguments[4] = "33".to_owned();
-    assert!(selection(&arguments, started, now).is_err());
+    assert!(parse_selection(&arguments, started, now).is_err());
     arguments[4] = "16".to_owned();
     arguments[6] = "A".repeat(40);
-    assert!(selection(&arguments, started, now).is_err());
+    assert!(parse_selection(&arguments, started, now).is_err());
     if cfg!(cpu_bundle_legacy_f16) {
         arguments[6] = "1".repeat(40);
-        assert!(selection(&arguments, started, now).is_err());
+        assert!(parse_selection(&arguments, started, now).is_err());
     }
     assert!(parse_profile(&["k4-v4".into(), "1".into(), "0".into()]).is_err());
     let identity = identity_record(&bounded_selection(), &Observation::default());
@@ -91,7 +91,7 @@ fn selection_rejects_relative_paths_bad_commit_and_output_overflow() {
     assert_eq!(identity["kv_cache"], "f16");
     assert!(identity.get("cpu_prefill_tokens").is_none());
     assert_eq!(
-        receipt_names(),
+        receipt_filenames(),
         ("cpu-bundle-started.json", "cpu-bundle.json")
     );
 }
@@ -141,7 +141,7 @@ fn first_text_event_timing_ignores_empty_failed_and_subsequent_deliveries() -> R
         first.map(f64::to_bits),
     );
     assert_eq!(output.text, "oak tree");
-    let receipt = record(
+    let receipt = build_receipt(
         &bounded_selection(),
         &Observation {
             output,
@@ -183,11 +183,11 @@ fn completion_requires_matching_terminal_runtime_counts_and_nonempty_output() ->
 fn records_hash_exact_utf8_and_keep_unentered_counts_unknown() -> Result<()> {
     let selection = bounded_selection();
     let observation = complete_observation();
-    let completed = record(&selection, &observation, true, Duration::from_secs(1))?;
+    let completed = build_receipt(&selection, &observation, true, Duration::from_secs(1))?;
     assert_eq!(completed["output_bytes"], "oak 🌳".len());
     assert_eq!(
         completed["output_sha256"],
-        hex(hash_bytes("oak 🌳".as_bytes())?)
+        encode_digest(hash_bytes("oak 🌳".as_bytes())?)
     );
     assert_eq!(completed["terminal_accounting_matches"], true);
     assert!(
@@ -195,7 +195,7 @@ fn records_hash_exact_utf8_and_keep_unentered_counts_unknown() -> Result<()> {
             .as_f64()
             .is_some_and(|value| (value - 1.0).abs() < f64::EPSILON)
     );
-    let unentered = record(&selection, &Observation::default(), false, Duration::ZERO)?;
+    let unentered = build_receipt(&selection, &Observation::default(), false, Duration::ZERO)?;
     for field in [
         "prompt_tokens",
         "generated_tokens",

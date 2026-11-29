@@ -45,16 +45,16 @@ fn load_session(selection: &Selection) -> Result<SwiftSession> {
     )
 }
 
-const fn profile_matches(selection: &Selection, _session: &SwiftSession) -> bool {
+const fn session_matches_profile(selection: &Selection, _session: &SwiftSession) -> bool {
     let Profile = selection.profile;
     true
 }
 
-const fn extend_identity(_selection: &Selection, identity: Value) -> Value {
+const fn add_profile_identity(_selection: &Selection, identity: Value) -> Value {
     identity
 }
 
-const fn receipt_names() -> (&'static str, &'static str) {
+const fn receipt_filenames() -> (&'static str, &'static str) {
     ("cpu-bundle-started.json", "cpu-bundle.json")
 }
 

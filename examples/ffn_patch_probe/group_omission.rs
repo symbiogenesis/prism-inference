@@ -8,17 +8,17 @@ use std::collections::BTreeMap;
 use super::{
     Deadline, Decoder, EXECUTION_PROFILE, FfnProbe, GROUP_OMISSION_PROFILE, Hasher,
     MAX_CAPTURE_BYTES, Qwen35, Representation, Request, Result, SURROGATE_INPUT_BASIS, Value,
-    factor_hash, hex, json, publish, reject,
+    encode_digest, f32_le_sha256, json, reject, write_capture,
 };
 
 fn digest(domain: &[u8], bytes: &[u8]) -> Result<String> {
     let mut hash = Hasher::new()?;
     hash.update(domain)?;
     hash.update(bytes)?;
-    hex(hash.finish()?)
+    encode_digest(hash.finish()?)
 }
 
-fn prefix(graph: &str, tokens: &[u32]) -> Result<String> {
+fn token_prefix_sha256(graph: &str, tokens: &[u32]) -> Result<String> {
     let mut hash = Hasher::new()?;
     hash.update(b"prism-ffn-capture-token-prefix-v1\0")?;
     hash.update(&u64::try_from(graph.len())?.to_le_bytes())?;
@@ -27,7 +27,7 @@ fn prefix(graph: &str, tokens: &[u32]) -> Result<String> {
     for token in tokens {
         hash.update(&token.to_le_bytes())?;
     }
-    hex(hash.finish()?)
+    encode_digest(hash.finish()?)
 }
 
 #[expect(
@@ -131,9 +131,9 @@ pub(super) fn capture(
                 let mut row = json!({
                     "sampleId":sequence.sample_id,"groupId":sequence.group_id,
                     "tokenIndex":index,"split":sequence.split,
-                    "sharedInputSha256":factor_hash(&observation.input)?,
-                    "studentPrefixSha256":prefix(&student_graph,&sequence.token_ids[..=index])?,
-                    "originalPrefixSha256":prefix(&original_graph,&sequence.token_ids[..=index])?,
+                    "sharedInputSha256":f32_le_sha256(&observation.input)?,
+                    "studentPrefixSha256":token_prefix_sha256(&student_graph,&sequence.token_ids[..=index])?,
+                    "originalPrefixSha256":token_prefix_sha256(&original_graph,&sequence.token_ids[..=index])?,
                     "input":observation.input,"teacherTarget":observation.teacher_target,
                     "retainedBranch":observation.retained_branch,"originalPrefixTeacherTarget":baseline,
                 });
@@ -176,7 +176,7 @@ pub(super) fn capture(
         ));
     }
     deadline.check()?;
-    publish(&request.capture_path, &bytes)?;
+    write_capture(&request.capture_path, &bytes)?;
     Ok(json!({"event":"ffn-probe-captured","rows":row_count,
         "captureArtifact":super::capture_artifact_summary("structured-ffn-capture", &request.capture_path, &bytes)?,
         "executionProfile":execution_profile,
@@ -194,16 +194,16 @@ mod tests {
 
     #[test]
     fn structured_prefix_hash_binds_graph_order_length_and_token_bits() -> Result<()> {
-        let baseline = prefix("teacher", &[1, 2])?;
+        let baseline = token_prefix_sha256("teacher", &[1, 2])?;
         for (graph, tokens) in [
             ("student", vec![1, 2]),
             ("teacher", vec![2, 1]),
             ("teacher", vec![1]),
             ("teacher", vec![1, 2, 0]),
         ] {
-            assert_ne!(baseline, prefix(graph, &tokens)?);
+            assert_ne!(baseline, token_prefix_sha256(graph, &tokens)?);
         }
-        assert_eq!(baseline, prefix("teacher", &[1, 2])?);
+        assert_eq!(baseline, token_prefix_sha256("teacher", &[1, 2])?);
         Ok(())
     }
 }

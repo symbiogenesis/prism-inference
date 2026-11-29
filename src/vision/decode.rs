@@ -176,6 +176,7 @@ pub fn decode_base64(encoded: &str, limit: usize) -> Result<Vec<u8>> {
 }
 
 /// Decodes a non-interlaced 8-bit `PNG` (Gray, `GrayAlpha`, RGB, or RGBA) to `RGB8`.
+/// Alpha channels and `tRNS` transparent colors are composited over white.
 ///
 /// # Errors
 /// Rejects malformed headers, unsupported bit depths/color types/interlacing,
@@ -199,6 +200,8 @@ fn decode_png_with_budget(
     let mut cursor = 8_usize;
     let mut header: Option<(usize, usize, u8)> = None;
     let mut idat = Vec::new();
+    let mut transparent_rgb = None;
+    let mut saw_idat = false;
     let mut saw_iend = false;
 
     while cursor < bytes.len() {
@@ -269,6 +272,19 @@ fn decode_png_with_budget(
                 }
                 header = Some((width, height, color_type));
             }
+            b"tRNS" => {
+                let (_, _, color_type) =
+                    header.ok_or_else(|| invalid("PNG must begin with IHDR"))?;
+                if transparent_rgb.is_some() || saw_idat {
+                    return Err(invalid("duplicate or misplaced PNG tRNS chunk"));
+                }
+                // For eight-bit samples, PNG uses only the low byte of each tRNS value.
+                transparent_rgb = Some(match (color_type, payload) {
+                    (0, [_, gray]) => [*gray; 3],
+                    (2, [_, red, _, green, _, blue]) => [*red, *green, *blue],
+                    _ => return Err(invalid("invalid PNG tRNS payload or color type")),
+                });
+            }
             b"IDAT" => {
                 if header.is_none()
                     || idat.len().saturating_add(payload.len()) > MAX_ENCODED_IMAGE_BYTES
@@ -277,6 +293,7 @@ fn decode_png_with_budget(
                 }
                 idat.try_reserve(payload.len())?;
                 idat.extend_from_slice(payload);
+                saw_idat = true;
             }
             b"IEND" => {
                 if header.is_none() || !payload.is_empty() {
@@ -321,7 +338,14 @@ fn decode_png_with_budget(
     if unfiltered_input.len() != expected_raw_len {
         return Err(invalid("PNG decompressed byte count mismatch"));
     }
-    let rgb = unfilter_to_rgb(&unfiltered_input, width, height, channels, row_bytes)?;
+    let mut rgb = unfilter_to_rgb(&unfiltered_input, width, height, channels, row_bytes)?;
+    if let Some(transparent) = transparent_rgb {
+        for pixel in rgb.as_chunks_mut::<3>().0 {
+            if *pixel == transparent {
+                *pixel = [255; 3];
+            }
+        }
+    }
     Ok(DecodedImage { width, height, rgb })
 }
 
@@ -721,6 +745,42 @@ mod tests {
         let last = png.len() - 1;
         png[last] ^= 1; // corrupt IEND CRC
         assert!(decode_png(&png).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn png_transparent_gray_and_rgb_samples_composite_over_white() -> Result<()> {
+        const END_OF_IHDR: usize = 33;
+        for (color_type, scanline, transparent, expected) in [
+            (
+                0,
+                &[0, 10, 20][..],
+                &[0, 10][..],
+                [255, 255, 255, 20, 20, 20],
+            ),
+            (
+                2,
+                &[0, 10, 20, 30, 40, 50, 60][..],
+                &[0, 10, 0, 20, 0, 30][..],
+                [255, 255, 255, 40, 50, 60],
+            ),
+        ] {
+            let original = build_test_png(2, 1, color_type, scanline)?;
+            let mut chunk = Vec::new();
+            write_chunk(&mut chunk, *b"tRNS", transparent)?;
+
+            let mut png = original.clone();
+            drop(png.splice(END_OF_IHDR..END_OF_IHDR, chunk.iter().copied()));
+            assert_eq!(decode_png(&png)?.rgb, expected);
+
+            drop(png.splice(END_OF_IHDR..END_OF_IHDR, chunk.iter().copied()));
+            assert!(decode_png(&png).is_err());
+
+            let mut misplaced = original;
+            let start_of_iend = misplaced.len() - 12;
+            drop(misplaced.splice(start_of_iend..start_of_iend, chunk));
+            assert!(decode_png(&misplaced).is_err());
+        }
         Ok(())
     }
 

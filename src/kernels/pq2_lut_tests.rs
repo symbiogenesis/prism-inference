@@ -242,6 +242,10 @@ fn assert_zero_ulp_slices(actual: &[f32], expected: &[f32], label: &str) {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exercises PQ2_0, Q8_0, and PTQ1_0 exact integer and +-2^24 FP32 accumulator ceilings across Scalar, Auto, and LUT backends."
+)]
 fn adversarial_accumulator_ceiling_parity_across_backends() -> Result<()> {
     // 1. PQ2_0 x Q8_K integer ceilings (-32_768, +32_512, +16_384) and +-2^24 / (2^24 - 1) FP32 ceilings.
     // Row 0: -2^24 = -16_777_216.0 (4 blocks * 128.0 * (-32_768) + 2 zero blocks)

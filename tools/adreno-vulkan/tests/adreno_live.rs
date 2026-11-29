@@ -1461,19 +1461,163 @@ fn attention_fused_decomposed_and_pipelined_match_cpu_f16_prob_oracle() -> TestR
     Ok(())
 }
 
-fn time_ms_stats<F: FnMut() -> TestResult>(
-    mut f: F,
-    iters: usize,
-) -> Result<(f64, f64, f64), Box<dyn std::error::Error + Send + Sync>> {
-    f()?;
-    let mut samples = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let start = Instant::now();
-        f()?;
-        samples.push(start.elapsed().as_secs_f64() * 1000.0);
+#[derive(Clone, Copy, Debug)]
+struct TimingSummary {
+    min: f64,
+    median: f64,
+    max: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PairedRatioSummary {
+    min: f64,
+    median: f64,
+    max: f64,
+}
+
+struct DualProjectionCtx {
+    sdot_exec: VulkanPq2Executor,
+    port_exec: VulkanPq2Executor,
+    sdot_out: Vec<f32>,
+    port_out: Vec<f32>,
+    cpu_out: Vec<f32>,
+}
+
+struct VerifiedArm<'a, C> {
+    run: Box<dyn FnMut(&mut C) -> TestResult + 'a>,
+    verify: Box<dyn FnMut(&C) -> TestResult + 'a>,
+}
+
+impl<'a, C> VerifiedArm<'a, C> {
+    fn new(
+        run: impl FnMut(&mut C) -> TestResult + 'a,
+        verify: impl FnMut(&C) -> TestResult + 'a,
+    ) -> Self {
+        Self {
+            run: Box::new(run),
+            verify: Box::new(verify),
+        }
     }
-    samples.sort_by(f64::total_cmp);
-    Ok((samples[0], samples[iters / 2], samples[iters - 1]))
+}
+
+fn summarize_samples(
+    samples: &[f64],
+) -> Result<TimingSummary, Box<dyn std::error::Error + Send + Sync>> {
+    if samples.is_empty() {
+        return Err("benchmark requires at least one sample".into());
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    Ok(TimingSummary {
+        min: sorted[0],
+        median: sorted[sorted.len() / 2],
+        max: sorted[sorted.len() - 1],
+    })
+}
+
+fn summarize_paired_ratios(
+    baseline_samples: &[f64],
+    candidate_samples: &[f64],
+) -> Result<PairedRatioSummary, Box<dyn std::error::Error + Send + Sync>> {
+    if baseline_samples.is_empty() || baseline_samples.len() != candidate_samples.len() {
+        return Err("paired speedup summary requires equal non-empty round counts".into());
+    }
+    let mut ratios = Vec::with_capacity(baseline_samples.len());
+    for (&base, &cand) in baseline_samples.iter().zip(candidate_samples) {
+        let denom = cand.max(1e-12);
+        ratios.push(base / denom);
+    }
+    ratios.sort_by(f64::total_cmp);
+    Ok(PairedRatioSummary {
+        min: ratios[0],
+        median: ratios[ratios.len() / 2],
+        max: ratios[ratios.len() - 1],
+    })
+}
+
+fn interleaved_verified_arms<C>(
+    ctx: &mut C,
+    arms: &mut [VerifiedArm<'_, C>],
+    rounds: usize,
+) -> Result<Vec<Vec<f64>>, Box<dyn std::error::Error + Send + Sync>> {
+    if arms.is_empty() || rounds == 0 {
+        return Err("interleaved benchmark requires >= 1 arm and >= 1 round".into());
+    }
+    for arm in arms.iter_mut() {
+        (arm.run)(ctx)?;
+        (arm.verify)(ctx)?;
+    }
+    let mut samples = vec![Vec::with_capacity(rounds); arms.len()];
+    for round in 0..rounds {
+        let forward = round.is_multiple_of(2);
+        for offset in 0..arms.len() {
+            let idx = if forward {
+                offset
+            } else {
+                arms.len() - 1 - offset
+            };
+            let start = Instant::now();
+            (arms[idx].run)(ctx)?;
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            (arms[idx].verify)(ctx)?;
+            samples[idx].push(elapsed_ms);
+        }
+    }
+    Ok(samples)
+}
+
+#[test]
+fn interleaved_verified_bench_alternates_order_and_rejects_unverified_samples() -> TestResult {
+    struct BenchState {
+        order: Vec<usize>,
+        fail_verify: bool,
+    }
+    let mut state = BenchState {
+        order: Vec::new(),
+        fail_verify: false,
+    };
+    let mut arms = [
+        VerifiedArm::new(
+            |s: &mut BenchState| {
+                s.order.push(0);
+                Ok(())
+            },
+            |_s: &BenchState| Ok(()),
+        ),
+        VerifiedArm::new(
+            |s: &mut BenchState| {
+                s.order.push(1);
+                Ok(())
+            },
+            |s: &BenchState| {
+                if s.fail_verify {
+                    Err("verification failed".into())
+                } else {
+                    Ok(())
+                }
+            },
+        ),
+    ];
+    let samples = interleaved_verified_arms(&mut state, &mut arms, 4)?;
+    // Warmup [0, 1], round 0 [0, 1], round 1 [1, 0], round 2 [0, 1], round 3 [1, 0]
+    assert_eq!(state.order, vec![0, 1, 0, 1, 1, 0, 0, 1, 1, 0]);
+    assert_eq!(samples.len(), 2);
+    assert_eq!(samples[0].len(), 4);
+    assert_eq!(samples[1].len(), 4);
+
+    let summary = summarize_samples(&[3.0, 1.0, 2.0])?;
+    assert!((summary.min - 1.0).abs() < 1e-12);
+    assert!((summary.median - 2.0).abs() < 1e-12);
+    assert!((summary.max - 3.0).abs() < 1e-12);
+
+    let ratios = summarize_paired_ratios(&[10.0, 20.0, 30.0], &[5.0, 5.0, 10.0])?;
+    assert!((ratios.min - 2.0).abs() < 1e-12);
+    assert!((ratios.median - 3.0).abs() < 1e-12);
+    assert!((ratios.max - 4.0).abs() < 1e-12);
+
+    state.fail_verify = true;
+    assert!(interleaved_verified_arms(&mut state, &mut arms, 2).is_err());
+    Ok(())
 }
 
 #[test]
@@ -1481,33 +1625,69 @@ fn time_ms_stats<F: FnMut() -> TestResult>(
 fn bench_arm1_pq2_q8k() -> TestResult {
     let tensor = build_pq2_tensor("bench.pq2.5120x17408", 5120, 17408, true);
     let act = build_q8k_activations(5120, 1, 1);
+    let expected = cpu_pq2_q8k_reference(&tensor, &act, false);
 
-    let mut sdot_exec = VulkanPq2Executor::open_with_path(
-        ProjectionKernelPath::IntegerDotPacked4x8,
-        64 * 1024 * 1024,
-    )?;
-    let mut port_exec = VulkanPq2Executor::open_with_path(
-        ProjectionKernelPath::PortableIntegerFallback,
-        64 * 1024 * 1024,
-    )?;
-    let mut out = Vec::new();
-
-    let (s_min, s_med, s_max) =
-        time_ms_stats(|| sdot_exec.project(&tensor, &act, false, &mut out), 5)?;
-    let (p_min, p_med, p_max) =
-        time_ms_stats(|| port_exec.project(&tensor, &act, false, &mut out), 5)?;
-    let (c_min, c_med, c_max) = time_ms_stats(
-        || {
-            std::hint::black_box(cpu_pq2_q8k_reference(&tensor, &act, false));
-            Ok(())
-        },
-        5,
-    )?;
+    let mut ctx = DualProjectionCtx {
+        sdot_exec: VulkanPq2Executor::open_with_path(
+            ProjectionKernelPath::IntegerDotPacked4x8,
+            64 * 1024 * 1024,
+        )?,
+        port_exec: VulkanPq2Executor::open_with_path(
+            ProjectionKernelPath::PortableIntegerFallback,
+            64 * 1024 * 1024,
+        )?,
+        sdot_out: Vec::new(),
+        port_out: Vec::new(),
+        cpu_out: Vec::new(),
+    };
+    let mut arms = [
+        VerifiedArm::new(
+            |c: &mut DualProjectionCtx| c.sdot_exec.project(&tensor, &act, false, &mut c.sdot_out),
+            |c: &DualProjectionCtx| {
+                assert_zero_ulp(&c.sdot_out, &expected, "arm1 sdot");
+                Ok(())
+            },
+        ),
+        VerifiedArm::new(
+            |c: &mut DualProjectionCtx| c.port_exec.project(&tensor, &act, false, &mut c.port_out),
+            |c: &DualProjectionCtx| {
+                assert_zero_ulp(&c.port_out, &expected, "arm1 portable");
+                Ok(())
+            },
+        ),
+        VerifiedArm::new(
+            |c: &mut DualProjectionCtx| {
+                c.cpu_out = std::hint::black_box(cpu_pq2_q8k_reference(&tensor, &act, false));
+                Ok(())
+            },
+            |c: &DualProjectionCtx| {
+                assert_zero_ulp(&c.cpu_out, &expected, "arm1 cpu");
+                Ok(())
+            },
+        ),
+    ];
+    let samples = interleaved_verified_arms(&mut ctx, &mut arms, 5)?;
+    let sdot_stats = summarize_samples(&samples[0])?;
+    let port_stats = summarize_samples(&samples[1])?;
+    let cpu_stats = summarize_samples(&samples[2])?;
+    let ratio = summarize_paired_ratios(&samples[2], &samples[0])?;
 
     let mut stdout = std::io::stdout().lock();
     writeln!(
         stdout,
-        "ARM1_PQ2_Q8K_5120x17408 sdot_ms={s_med:.3} (min={s_min:.3}, max={s_max:.3}) portable_ms={p_med:.3} (min={p_min:.3}, max={p_max:.3}) cpu_scalar_ms={c_med:.3} (min={c_min:.3}, max={c_max:.3})"
+        "ARM1_PQ2_Q8K_5120x17408 sdot_ms={:.3} (min={:.3}, max={:.3}) portable_ms={:.3} (min={:.3}, max={:.3}) cpu_scalar_ms={:.3} (min={:.3}, max={:.3}) sdot_vs_cpu_x={:.2} (min={:.2}, max={:.2})",
+        sdot_stats.median,
+        sdot_stats.min,
+        sdot_stats.max,
+        port_stats.median,
+        port_stats.min,
+        port_stats.max,
+        cpu_stats.median,
+        cpu_stats.min,
+        cpu_stats.max,
+        ratio.median,
+        ratio.min,
+        ratio.max,
     )?;
     Ok(())
 }
@@ -1517,41 +1697,94 @@ fn bench_arm1_pq2_q8k() -> TestResult {
 fn bench_arm2_ptq1_q8_0() -> TestResult {
     let tensor = build_ptq1_tensor("bench.ptq1.5120x17408", 5120, 17408)?;
     let act = build_q8_activations(5120, 2);
+    let expected = cpu_ptq1_q8_0_reference(&tensor, &act, true);
 
-    let mut sdot_exec = VulkanPq2Executor::open_with_path(
-        ProjectionKernelPath::IntegerDotPacked4x8,
-        64 * 1024 * 1024,
-    )?;
-    let mut port_exec = VulkanPq2Executor::open_with_path(
-        ProjectionKernelPath::PortableIntegerFallback,
-        64 * 1024 * 1024,
-    )?;
-    let mut out = Vec::new();
-
-    let (s_min, s_med, s_max) =
-        time_ms_stats(|| sdot_exec.project_q8(&tensor, &act, true, &mut out), 5)?;
-    let (p_min, p_med, p_max) =
-        time_ms_stats(|| port_exec.project_q8(&tensor, &act, true, &mut out), 5)?;
-    let (c_min, c_med, c_max) = time_ms_stats(
-        || {
-            std::hint::black_box(cpu_ptq1_q8_0_reference(&tensor, &act, true));
-            Ok(())
-        },
-        5,
-    )?;
+    let mut ctx = DualProjectionCtx {
+        sdot_exec: VulkanPq2Executor::open_with_path(
+            ProjectionKernelPath::IntegerDotPacked4x8,
+            64 * 1024 * 1024,
+        )?,
+        port_exec: VulkanPq2Executor::open_with_path(
+            ProjectionKernelPath::PortableIntegerFallback,
+            64 * 1024 * 1024,
+        )?,
+        sdot_out: Vec::new(),
+        port_out: Vec::new(),
+        cpu_out: Vec::new(),
+    };
+    let mut arms = [
+        VerifiedArm::new(
+            |c: &mut DualProjectionCtx| {
+                c.sdot_exec.project_q8(&tensor, &act, true, &mut c.sdot_out)
+            },
+            |c: &DualProjectionCtx| {
+                assert_zero_ulp(&c.sdot_out, &expected, "arm2 sdot");
+                Ok(())
+            },
+        ),
+        VerifiedArm::new(
+            |c: &mut DualProjectionCtx| {
+                c.port_exec.project_q8(&tensor, &act, true, &mut c.port_out)
+            },
+            |c: &DualProjectionCtx| {
+                assert_zero_ulp(&c.port_out, &expected, "arm2 portable");
+                Ok(())
+            },
+        ),
+        VerifiedArm::new(
+            |c: &mut DualProjectionCtx| {
+                c.cpu_out = std::hint::black_box(cpu_ptq1_q8_0_reference(&tensor, &act, true));
+                Ok(())
+            },
+            |c: &DualProjectionCtx| {
+                assert_zero_ulp(&c.cpu_out, &expected, "arm2 cpu");
+                Ok(())
+            },
+        ),
+    ];
+    let samples = interleaved_verified_arms(&mut ctx, &mut arms, 5)?;
+    let sdot_stats = summarize_samples(&samples[0])?;
+    let port_stats = summarize_samples(&samples[1])?;
+    let cpu_stats = summarize_samples(&samples[2])?;
+    let ratio = summarize_paired_ratios(&samples[2], &samples[0])?;
 
     let mut stdout = std::io::stdout().lock();
     writeln!(
         stdout,
-        "ARM2_PTQ1_Q8_0_PINNED_5120x17408 sdot_ms={s_med:.3} (min={s_min:.3}, max={s_max:.3}) portable_ms={p_med:.3} (min={p_min:.3}, max={p_max:.3}) cpu_scalar_ms={c_med:.3} (min={c_min:.3}, max={c_max:.3})"
+        "ARM2_PTQ1_Q8_0_PINNED_5120x17408 sdot_ms={:.3} (min={:.3}, max={:.3}) portable_ms={:.3} (min={:.3}, max={:.3}) cpu_scalar_ms={:.3} (min={:.3}, max={:.3}) sdot_vs_cpu_x={:.2} (min={:.2}, max={:.2})",
+        sdot_stats.median,
+        sdot_stats.min,
+        sdot_stats.max,
+        port_stats.median,
+        port_stats.min,
+        port_stats.max,
+        cpu_stats.median,
+        cpu_stats.min,
+        cpu_stats.max,
+        ratio.median,
+        ratio.min,
+        ratio.max,
     )?;
     Ok(())
 }
 
 #[test]
 #[ignore = "Predeclared bounded AC-logged owner-device timing comparison."]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Interleaves verified fused vs decomposed attention arms across short and long sequences."
+)]
 fn bench_arm3_attention() -> TestResult {
-    let mut exec = VulkanAttentionExecutor::open(128 * 1024 * 1024)?;
+    struct Arm3Ctx {
+        exec: VulkanAttentionExecutor,
+        fused_out: Vec<f32>,
+        decomp_out: Vec<f32>,
+    }
+    let mut ctx = Arm3Ctx {
+        exec: VulkanAttentionExecutor::open(128 * 1024 * 1024)?,
+        fused_out: Vec::new(),
+        decomp_out: Vec::new(),
+    };
     let mut stdout = std::io::stdout().lock();
 
     for seq in [64_u32, 512, 2048] {
@@ -1569,45 +1802,82 @@ fn bench_arm3_attention() -> TestResult {
         let q = fill_f32_pattern(ql, 0.04);
         let k = fill_f32_pattern(kvl, 0.03);
         let v = fill_f32_pattern(kvl, 0.02);
+        let (cpu_ref, _) = cpu_attention_reference(&desc, &q, &k, &v)?;
 
         if seq <= 512 {
-            let (f_min, f_med, f_max) = time_ms_stats(
-                || {
-                    let _ = exec.execute(
-                        &desc,
-                        &q,
-                        &k,
-                        &v,
-                        AttentionStrategy::ForceFused,
-                        false,
-                        || false,
-                    )?;
-                    Ok(())
-                },
-                5,
-            )?;
-            let (d_min, d_med, d_max) = time_ms_stats(
-                || {
-                    let _ = exec.execute_pipelined_decomposed(&desc, &q, &k, &v)?;
-                    Ok(())
-                },
-                5,
-            )?;
+            let mut arms = [
+                VerifiedArm::new(
+                    |c: &mut Arm3Ctx| {
+                        c.fused_out = c
+                            .exec
+                            .execute(
+                                &desc,
+                                &q,
+                                &k,
+                                &v,
+                                AttentionStrategy::ForceFused,
+                                false,
+                                || false,
+                            )?
+                            .output;
+                        Ok(())
+                    },
+                    |c: &Arm3Ctx| {
+                        assert_close(&c.fused_out, &cpu_ref, 1e-4, "arm3 fused");
+                        Ok(())
+                    },
+                ),
+                VerifiedArm::new(
+                    |c: &mut Arm3Ctx| {
+                        c.decomp_out = c
+                            .exec
+                            .execute_pipelined_decomposed(&desc, &q, &k, &v)?
+                            .output;
+                        Ok(())
+                    },
+                    |c: &Arm3Ctx| {
+                        assert_close(&c.decomp_out, &cpu_ref, 1e-4, "arm3 decomposed");
+                        Ok(())
+                    },
+                ),
+            ];
+            let samples = interleaved_verified_arms(&mut ctx, &mut arms, 5)?;
+            let fused_stats = summarize_samples(&samples[0])?;
+            let decomp_stats = summarize_samples(&samples[1])?;
+            let ratio = summarize_paired_ratios(&samples[1], &samples[0])?;
             writeln!(
                 stdout,
-                "ARM3_ATTN seq={seq} fused_ms={f_med:.3} (min={f_min:.3}, max={f_max:.3}) decomposed_ms={d_med:.3} (min={d_min:.3}, max={d_max:.3})"
+                "ARM3_ATTN seq={seq} fused_ms={:.3} (min={:.3}, max={:.3}) decomposed_ms={:.3} (min={:.3}, max={:.3}) fused_vs_decomp_x={:.2} (min={:.2}, max={:.2})",
+                fused_stats.median,
+                fused_stats.min,
+                fused_stats.max,
+                decomp_stats.median,
+                decomp_stats.min,
+                decomp_stats.max,
+                ratio.median,
+                ratio.min,
+                ratio.max,
             )?;
         } else {
-            let (d_min, d_med, d_max) = time_ms_stats(
-                || {
-                    let _ = exec.execute_pipelined_decomposed(&desc, &q, &k, &v)?;
+            let mut arms = [VerifiedArm::new(
+                |c: &mut Arm3Ctx| {
+                    c.decomp_out = c
+                        .exec
+                        .execute_pipelined_decomposed(&desc, &q, &k, &v)?
+                        .output;
                     Ok(())
                 },
-                5,
-            )?;
+                |c: &Arm3Ctx| {
+                    assert_close(&c.decomp_out, &cpu_ref, 1e-4, "arm3 decomposed long");
+                    Ok(())
+                },
+            )];
+            let samples = interleaved_verified_arms(&mut ctx, &mut arms, 5)?;
+            let decomp_stats = summarize_samples(&samples[0])?;
             writeln!(
                 stdout,
-                "ARM3_ATTN seq={seq} decomposed_ms={d_med:.3} (min={d_min:.3}, max={d_max:.3})"
+                "ARM3_ATTN seq={seq} decomposed_ms={:.3} (min={:.3}, max={:.3})",
+                decomp_stats.median, decomp_stats.min, decomp_stats.max
             )?;
         }
     }
@@ -1616,60 +1886,117 @@ fn bench_arm3_attention() -> TestResult {
 
 #[test]
 #[ignore = "Predeclared bounded AC-logged owner-device timing comparison."]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Interleaves verified single-token and 4-token GEMV/FFN arms in one process."
+)]
 fn bench_arm4_coalesced_and_ffn_chain() -> TestResult {
+    struct Arm4Ctx {
+        exec: VulkanPq2Executor,
+        g1_out: Vec<f32>,
+        g4_out: Vec<Vec<f32>>,
+        c1_out: Vec<f32>,
+        c4_out: Vec<Vec<f32>>,
+    }
     let gate = build_pq2_tensor("bench.ffn_gate.5120x17408", 5120, 17408, true);
     let up = build_pq2_tensor("bench.ffn_up.5120x17408", 5120, 17408, true);
     let down = build_pq2_tensor("bench.ffn_down.17408x5120", 17408, 5120, true);
-    let mut exec = VulkanPq2Executor::open_default(512 * 1024 * 1024)?;
+    let mut ctx = Arm4Ctx {
+        exec: VulkanPq2Executor::open_default(512 * 1024 * 1024)?,
+        g1_out: Vec::new(),
+        g4_out: vec![Vec::new(); 4],
+        c1_out: Vec::new(),
+        c4_out: vec![Vec::new(); 4],
+    };
     let prewarm_start = Instant::now();
-    let warmed = exec.prewarm_tensors(&[&gate, &up, &down])?;
+    let warmed = ctx.exec.prewarm_tensors(&[&gate, &up, &down])?;
     let prewarm_ms = prewarm_start.elapsed().as_secs_f64() * 1000.0;
 
     let act1 = fill_f32_pattern(5120, 0.03125);
     let res1 = fill_f32_pattern(5120, 0.01);
     let acts4 = vec![act1.clone(); 4];
     let ress4 = vec![res1.clone(); 4];
-    let mut out1 = Vec::new();
-    let mut outs4 = vec![Vec::new(); 4];
 
-    let (g1_min, g1_med, g1_max) =
-        time_ms_stats(|| exec.project_f32(&gate, &act1, true, &mut out1), 5)?;
-    let (g4_min, g4_med, g4_max) = time_ms_stats(
-        || exec.project_f32_tokens(&gate, &acts4, true, &mut outs4),
-        5,
-    )?;
-    let (c1_min, c1_med, c1_max) = time_ms_stats(
-        || {
-            exec.project_f32_ffn_chain(
-                [&gate, &up, &down],
-                &act1,
-                Some(&res1),
-                Some(128),
-                true,
-                &mut out1,
-            )
-        },
-        5,
-    )?;
-    let (c4_min, c4_med, c4_max) = time_ms_stats(
-        || {
-            exec.project_f32_ffn_chain_tokens(
-                [&gate, &up, &down],
-                &acts4,
-                Some(&ress4),
-                Some(128),
-                true,
-                &mut outs4,
-            )
-        },
-        5,
-    )?;
+    let mut arms = [
+        VerifiedArm::new(
+            |c: &mut Arm4Ctx| c.exec.project_f32(&gate, &act1, true, &mut c.g1_out),
+            |c: &Arm4Ctx| {
+                assert_eq!(c.g1_out.len(), 17408);
+                assert!(c.g1_out.iter().all(|v| v.is_finite()));
+                Ok(())
+            },
+        ),
+        VerifiedArm::new(
+            |c: &mut Arm4Ctx| {
+                c.exec
+                    .project_f32_tokens(&gate, &acts4, true, &mut c.g4_out)
+            },
+            |c: &Arm4Ctx| {
+                for tok_out in &c.g4_out {
+                    assert_close(tok_out, &c.g1_out, 1e-4, "arm4 gemm4 vs gemv1");
+                }
+                Ok(())
+            },
+        ),
+        VerifiedArm::new(
+            |c: &mut Arm4Ctx| {
+                c.exec.project_f32_ffn_chain(
+                    [&gate, &up, &down],
+                    &act1,
+                    Some(&res1),
+                    Some(128),
+                    true,
+                    &mut c.c1_out,
+                )
+            },
+            |c: &Arm4Ctx| {
+                assert_eq!(c.c1_out.len(), 5120);
+                assert!(c.c1_out.iter().all(|v| v.is_finite()));
+                Ok(())
+            },
+        ),
+        VerifiedArm::new(
+            |c: &mut Arm4Ctx| {
+                c.exec.project_f32_ffn_chain_tokens(
+                    [&gate, &up, &down],
+                    &acts4,
+                    Some(&ress4),
+                    Some(128),
+                    true,
+                    &mut c.c4_out,
+                )
+            },
+            |c: &Arm4Ctx| {
+                for tok_out in &c.c4_out {
+                    assert_close(tok_out, &c.c1_out, 1e-4, "arm4 ffn4 vs ffn1");
+                }
+                Ok(())
+            },
+        ),
+    ];
+    let samples = interleaved_verified_arms(&mut ctx, &mut arms, 5)?;
+    let g1 = summarize_samples(&samples[0])?;
+    let g4 = summarize_samples(&samples[1])?;
+    let c1 = summarize_samples(&samples[2])?;
+    let c4 = summarize_samples(&samples[3])?;
 
     let mut stdout = std::io::stdout().lock();
     writeln!(
         stdout,
-        "ARM4_COALESCED_FFN warmed={warmed} cached_bytes={} prewarm_ms={prewarm_ms:.3} gemv1_5120x17408_ms={g1_med:.3} (min={g1_min:.3}, max={g1_max:.3}) gemm4_5120x17408_ms={g4_med:.3} (min={g4_min:.3}, max={g4_max:.3}) ffn_chain1_ms={c1_med:.3} (min={c1_min:.3}, max={c1_max:.3}) ffn_chain4_ms={c4_med:.3} (min={c4_min:.3}, max={c4_max:.3})",
-        exec.cached_weight_bytes()
+        "ARM4_COALESCED_FFN warmed={warmed} cached_bytes={} prewarm_ms={prewarm_ms:.3} gemv1_5120x17408_ms={:.3} (min={:.3}, max={:.3}) gemm4_5120x17408_ms={:.3} (min={:.3}, max={:.3}) ffn_chain1_ms={:.3} (min={:.3}, max={:.3}) ffn_chain4_ms={:.3} (min={:.3}, max={:.3})",
+        ctx.exec.cached_weight_bytes(),
+        g1.median,
+        g1.min,
+        g1.max,
+        g4.median,
+        g4.min,
+        g4.max,
+        c1.median,
+        c1.min,
+        c1.max,
+        c4.median,
+        c4.min,
+        c4.max,
     )?;
     Ok(())
 }

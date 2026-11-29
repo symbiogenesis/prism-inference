@@ -171,6 +171,85 @@ mod tests {
     fn error_text(result: Result<()>) -> std::result::Result<(), String> {
         result.map_err(|error| error.to_string())
     }
+
+    #[test]
+    fn static_decode_partitioning_bounds_chunks_and_matches_scalar_zero_ulp() -> Result<()> {
+        use super::{CHUNK_WORK_FACTOR, DECODE_ROW_ALIGN, MAX_ROW_WORKERS, aligned_chunk_rows};
+
+        assert_eq!(CHUNK_WORK_FACTOR, 1);
+        for workers in [1_usize, 2, 4, 12, MAX_ROW_WORKERS] {
+            for rows in [
+                1_usize,
+                3,
+                workers.saturating_sub(1).max(1),
+                workers,
+                workers + 1,
+                16 * workers - 1,
+                16 * workers,
+                16 * workers + 1,
+                16 * workers + 17,
+            ] {
+                let task_rows = aligned_chunk_rows(rows, workers, DECODE_ROW_ALIGN);
+                let chunk_count = rows.div_ceil(task_rows);
+                assert!(
+                    chunk_count <= workers,
+                    "rows={rows} workers={workers} task_rows={task_rows} chunks={chunk_count}"
+                );
+                if workers > 1 && rows >= workers * DECODE_ROW_ALIGN {
+                    assert_eq!(task_rows % DECODE_ROW_ALIGN, 0);
+                }
+            }
+        }
+
+        let columns = 256_usize;
+        let input: Vec<_> = (0..columns)
+            .map(|index| [1.5, -127.0, 0.25, -0.0, 63.5, -3.5][index % 6])
+            .collect();
+        let mut block = [0x66_u8; 34];
+        block[..2].copy_from_slice(&0x3555_u16.to_le_bytes());
+        for (idx, byte) in block[2..].iter_mut().enumerate() {
+            *byte = u8::try_from((idx * 29 + 7) % 256).unwrap_or(0);
+        }
+
+        for workers in [2_usize, 4, 12] {
+            let policy = RowParallelism::new(workers)?;
+            for rows in [
+                1_usize,
+                workers.saturating_sub(1).max(1),
+                workers + 3,
+                16 * workers - 3,
+                16 * workers,
+                16 * workers + 5,
+            ] {
+                let tensor = Tensor {
+                    name: "static-decode-partition".into(),
+                    dimensions: vec![columns, rows],
+                    kind: super::super::Q8_0,
+                    data: Arc::<[u8]>::from(block.repeat(columns / 32 * rows)).into(),
+                };
+                for backend in [MatvecBackend::Scalar, MatvecBackend::Auto] {
+                    let mut serial = MatvecScratch::with_pinned_backend(backend);
+                    let mut parallel = MatvecScratch::with_pinned_backend(backend);
+                    parallel.set_row_parallelism(policy.clone());
+                    let (mut expected, mut actual) = (Vec::new(), Vec::new());
+                    matvec_into(&tensor, &input, &mut expected, &mut serial)?;
+                    matvec_into(&tensor, &input, &mut actual, &mut parallel)?;
+                    assert_eq!(
+                        actual
+                            .iter()
+                            .map(|value| value.to_bits())
+                            .collect::<Vec<_>>(),
+                        expected
+                            .iter()
+                            .map(|value| value.to_bits())
+                            .collect::<Vec<_>>(),
+                        "workers={workers} rows={rows} backend={backend:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for RowParallelism {
@@ -808,7 +887,7 @@ impl RowParallelism {
 }
 
 #[cfg(feature = "parallel-rows")]
-const CHUNK_WORK_FACTOR: usize = 4;
+const CHUNK_WORK_FACTOR: usize = 1;
 
 #[cfg(feature = "parallel-rows")]
 const DECODE_ROW_ALIGN: usize = 16;

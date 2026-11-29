@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -348,7 +349,7 @@ fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
         owners,
         consumers,
     } = workspace(meta, config)?;
-    let mut affected = BTreeSet::new();
+    let mut affected = BTreeSet::<&str>::new();
     let mut selected: Selections = config
         .groups
         .keys()
@@ -368,7 +369,7 @@ fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
         affected.extend(owner);
         for (name, patterns) in &config.package_inputs {
             if matches(path, patterns) {
-                affected.insert(name);
+                affected.insert(name.as_str());
                 known = true;
             }
         }
@@ -448,10 +449,10 @@ fn output(plan: &Plan, config: &Config) -> Result<()> {
     let mut lines = format!("plan={json}\n");
     if let Some(packages) = &plan.packages {
         let array = serde_json::to_string(packages).map_err(|error| error.to_string())?;
-        lines.push_str(&format!("packages={array}\n"));
+        writeln!(lines, "packages={array}").map_err(|error| error.to_string())?;
     }
     for (name, selected) in &plan.groups {
-        lines.push_str(&format!("{name}={selected}\n"));
+        writeln!(lines, "{name}={selected}").map_err(|error| error.to_string())?;
     }
     for (name, choices) in &config.matrices {
         let mut selected = Vec::new();
@@ -465,7 +466,7 @@ fn output(plan: &Plan, config: &Config) -> Result<()> {
             }
         }
         let array = serde_json::to_string(&selected).map_err(|error| error.to_string())?;
-        lines.push_str(&format!("{name}={array}\n"));
+        writeln!(lines, "{name}={array}").map_err(|error| error.to_string())?;
     }
     write_environment_file("GITHUB_OUTPUT", &lines)?;
     let groups: Vec<_> = plan
@@ -476,18 +477,24 @@ fn output(plan: &Plan, config: &Config) -> Result<()> {
         .collect();
     let mut summary = String::new();
     if let Some(packages) = &plan.packages {
-        let packages = packages.iter().cloned().collect::<Vec<_>>().join(", ");
-        summary.push_str(&format!("Affected crates: {packages}\n\n"));
+        let packages = packages
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(summary, "Affected crates: {packages}\n").map_err(|error| error.to_string())?;
     }
     let selected = if groups.is_empty() {
         "none".to_owned()
     } else {
         groups.join(", ")
     };
-    summary.push_str(&format!(
-        "Selected groups: {selected}\n\nSelection: {}\n",
+    writeln!(
+        summary,
+        "Selected groups: {selected}\n\nSelection: {}",
         plan.reason
-    ));
+    )
+    .map_err(|error| error.to_string())?;
     write_environment_file("GITHUB_STEP_SUMMARY", &summary)
 }
 
@@ -736,17 +743,20 @@ pub(super) fn gate(root: &Path, workflow: &str) -> Result<()> {
     let mut summary = format!("CI aggregate: {}\n\n", summary_cell(&workflow)?);
     for key in ["GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"] {
         let value = env::var(key).unwrap_or_else(|_| "unknown".into());
-        summary.push_str(&format!("{key}: {}\n\n", summary_cell(&value)?));
+        writeln!(summary, "{key}: {}\n", summary_cell(&value)?)
+            .map_err(|error| error.to_string())?;
     }
     summary.push_str("| Dependency | Result |\n| --- | --- |\n");
     if let Some(needs) = needs.as_object() {
         for (name, outcome) in needs {
             let result = outcome["result"].as_str().unwrap_or("missing or malformed");
-            summary.push_str(&format!(
-                "| {} | {} |\n",
+            writeln!(
+                summary,
+                "| {} | {} |",
                 summary_cell(name)?,
                 summary_cell(&result)?
-            ));
+            )
+            .map_err(|error| error.to_string())?;
         }
     }
     let verdict = if errors.is_empty() {
@@ -754,7 +764,8 @@ pub(super) fn gate(root: &Path, workflow: &str) -> Result<()> {
     } else {
         "Rejected"
     };
-    summary.push_str(&format!("\n{verdict}: {}\n", summary_cell(&errors)?));
+    writeln!(summary, "\n{verdict}: {}", summary_cell(&errors)?)
+        .map_err(|error| error.to_string())?;
     summary.push_str(
         "\nOpen the first failed dependency for the original command and diagnostic. A selected skip, cancellation, or missing result also rejects the gate.\n",
     );
@@ -818,9 +829,12 @@ mod tests {
         assert!(!plan.full);
         assert_eq!(
             plan.groups,
-            [("check".into(), true), ("gate".into(), true)].into()
+            BTreeMap::from([("check".to_owned(), true), ("gate".to_owned(), true)])
         );
-        assert_eq!(plan.packages, Some(["app".into(), "core".into()].into()));
+        assert_eq!(
+            plan.packages,
+            Some(BTreeSet::from(["app".to_owned(), "core".to_owned()]))
+        );
         let unknown = select(
             &meta,
             &config,

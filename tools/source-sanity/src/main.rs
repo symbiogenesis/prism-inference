@@ -60,8 +60,9 @@ fn read_updates(input: impl std::io::Read) -> Result<Vec<Update>> {
     updates(&text)
 }
 
-fn rust_selected(paths: &[String]) -> bool {
-    paths.iter().any(|path| {
+#[cfg(any(windows, test))]
+fn rust_selected<'a>(paths: impl IntoIterator<Item = &'a String>) -> bool {
+    paths.into_iter().any(|path| {
         let path = Path::new(path);
         path.extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
@@ -79,9 +80,11 @@ fn rust_selected(paths: &[String]) -> bool {
     })
 }
 
+#[cfg(any(windows, test))]
 const TOOLCHAIN_ERROR: &str =
     "Push formatting requires the outgoing source's dated nightly compiler pin.";
 
+#[cfg(any(windows, test))]
 fn strip_comment(line: &str) -> &str {
     let mut quote: Option<u8> = None;
     for (index, byte) in line.bytes().enumerate() {
@@ -95,6 +98,7 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
+#[cfg(any(windows, test))]
 fn parse_quoted_value(value: &str) -> Result<&str> {
     let bytes = value.as_bytes();
     let Some(&quote) = bytes.first().filter(|&&byte| matches!(byte, b'\'' | b'"')) else {
@@ -114,6 +118,7 @@ fn parse_quoted_value(value: &str) -> Result<&str> {
     Ok(inner)
 }
 
+#[cfg(any(windows, test))]
 fn toolchain(text: &str) -> Result<String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut section: Option<&str> = None;
@@ -224,14 +229,7 @@ fn run(arguments: &[OsString]) -> Result<String> {
     return windows::check(&root, &policy, &updates, bootstrap);
     #[cfg(not(windows))]
     {
-        let _ = (
-            root,
-            policy,
-            updates,
-            bootstrap,
-            rust_selected(&[]),
-            toolchain(""),
-        );
+        let _ = (root, policy, bootstrap);
         Err("Push sanity requires native Windows ARM64 and pinned Rust/PowerShell tools.".into())
     }
 }

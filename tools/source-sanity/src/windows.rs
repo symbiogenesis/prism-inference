@@ -288,7 +288,7 @@ impl Work {
         Ok(source)
     }
 
-    fn checks(&mut self, source: &Path, policy: &Path, paths: &[String]) -> Result<()> {
+    fn checks(&mut self, source: &Path, policy: &Path, paths: &BTreeSet<String>) -> Result<()> {
         let shell = ShellChecks::select(paths)?;
         // Check formatting before calling any interpreter. The candidate contributes
         // source and configuration, while checking scripts come from trusted HEAD.
@@ -376,7 +376,7 @@ struct ShellChecks<'a> {
 }
 
 impl<'a> ShellChecks<'a> {
-    fn select(paths: &'a [String]) -> Result<Self> {
+    fn select(paths: impl IntoIterator<Item = &'a String>) -> Result<Self> {
         let mut checks = Self::default();
         for path in paths {
             let relative = Path::new(path);
@@ -463,7 +463,7 @@ pub(super) fn check(
         let commits = work.commits(root, updates)?;
         for (number, (commit, paths)) in commits.iter().enumerate() {
             let source = work.snapshot(root, commit, number)?;
-            work.checks(&source, policy, &paths.iter().cloned().collect::<Vec<_>>())?;
+            work.checks(&source, policy, paths)?;
         }
         Ok(format!(
             "Push sanity passed for {} immutable outgoing source tip(s); hosted compilation, analyzers and tests remain separate.",
@@ -670,7 +670,7 @@ mod tests {
             );
             assert!(snapshot.join(".git").is_dir());
             let before = work.sequence;
-            work.checks(&snapshot, &root, &["untouched.md".into()])?;
+            work.checks(&snapshot, &root, &BTreeSet::from(["untouched.md".into()]))?;
             assert_eq!(work.sequence, before);
             assert_eq!(
                 fs::read_to_string(root.join("file with spaces.ps1"))

@@ -5,7 +5,6 @@ fn bounded_selection() -> Selection {
     let deadline = generation_deadline + RECEIPT_RESERVE;
     Selection {
         model: PathBuf::from("model"),
-        adapter: PathBuf::from("adapter"),
         evidence: PathBuf::from("evidence"),
         messages: PathBuf::from("messages"),
         output_tokens: 16,

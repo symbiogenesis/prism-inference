@@ -7,7 +7,7 @@ fn arguments() -> Vec<String> {
         .into_owned();
     vec![
         absolute.clone(),
-        absolute.clone(),
+        "--no-adapter".into(),
         absolute.clone(),
         absolute,
         "16".into(),
@@ -61,6 +61,9 @@ fn source_candidate_selection_requires_explicit_bounded_profile() -> Result<()> 
     input[7] = "k4-v3".into();
     assert!(selection(&input, started, now).is_err());
     input = arguments();
+    input[1] = input[0].clone();
+    assert!(selection(&input, started, now).is_err());
+    input = arguments();
     assert!(selection(&input[..7], started, now).is_err());
     assert!(selection(&input[..9], started, now).is_err());
     input.push("extra".into());
@@ -88,8 +91,16 @@ fn source_candidate_receipts_separate_profile_and_unknown_observations() -> Resu
         UNIX_EPOCH + Duration::from_secs(1000),
     )?;
     let receipt = record(&selected, &Observation::default(), false, Duration::ZERO)?;
-    assert_eq!(receipt["schema_version"], 2);
+    assert_eq!(receipt["schema_version"], 3);
     assert_eq!(receipt["kind"], "swift-cpu-source-candidate-arm");
+    assert_eq!(receipt["weight_representation"], "Bonsai-2.5-PQ2_0");
+    for field in [
+        "adapter_sha256",
+        "observed_adapter_sha256",
+        "adapter_scale_bits",
+    ] {
+        assert_eq!(receipt.get(field), Some(&Value::Null));
+    }
     assert_eq!(receipt["kv_cache"], "k4-v4");
     assert_eq!(receipt["context_tokens"], 8192);
     assert_eq!(receipt["cpu_prefill_tokens"], 16);

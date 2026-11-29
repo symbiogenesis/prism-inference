@@ -7,12 +7,21 @@ include!("cpu_bundle_check/collector.rs");
 
 use bonsai_prism_runtime::{graph::KvCachePolicy, swift_session::CpuPrefill};
 
-const USAGE: &str = "cpu_candidate_check <absolute-original-PQ2> <absolute-approved-adapter> <existing-empty-evidence-directory> <absolute-public-messages.json> <output-1..32> <original-deadline-unix-ms> <source-commit> <f16|k4-v4> <1|8|16|32> <prefill-scratch-bytes>";
+const USAGE: &str = "cpu_candidate_check <absolute-Bonsai-2.5-PQ2> --no-adapter <existing-empty-evidence-directory> <absolute-public-messages.json> <output-1..32> <original-deadline-unix-ms> <source-commit> <f16|k4-v4> <1|8|16|32> <prefill-scratch-bytes>";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Profile {
     cache: KvCachePolicy,
     prefill: Option<CpuPrefill>,
+}
+
+fn validate_adapter_argument(value: &str) -> Result<()> {
+    if value != "--no-adapter" {
+        return Err(reject(
+            "current-source Bonsai 2.5 requires explicit --no-adapter",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_profile(arguments: &[String]) -> Result<Profile> {
@@ -55,12 +64,14 @@ fn profile_matches(selection: &Selection, session: &SwiftSession) -> bool {
     session.kv_cache_policy() == selection.profile.cache
         && session.cpu_prefill() == selection.profile.prefill
         && session.cpu_speculation().is_none()
+        && session.secondary_adapter_identity().is_none()
         && session.context_tokens() == bonsai_prism_runtime::model::swift::CONTEXT_TOKENS
 }
 
 fn extend_identity(selection: &Selection, mut identity: Value) -> Value {
-    identity["schema_version"] = json!(2);
+    identity["schema_version"] = json!(3);
     identity["kind"] = json!("swift-cpu-source-candidate-arm");
+    identity["adapter_scale_bits"] = Value::Null;
     identity["kv_cache"] = json!(if selection.profile.cache == KvCachePolicy::Rotated4 {
         "k4-v4"
     } else {

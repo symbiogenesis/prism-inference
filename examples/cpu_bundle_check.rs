@@ -10,6 +10,10 @@ const USAGE: &str = "cpu_bundle_check <absolute-original-PQ2> <absolute-approved
 #[derive(Default)]
 struct Profile;
 
+fn validate_adapter_argument(value: &str) -> Result<()> {
+    absolute_path(value).map(drop)
+}
+
 fn parse_profile(arguments: &[String]) -> Result<Profile> {
     if !arguments.is_empty() {
         return Err(reject(USAGE));

@@ -100,14 +100,14 @@ failures; discard scratch source trees, generated consumers and build chatter.
 
 ## Current-source CPU profiles
 
-The separate `cpu_candidate_check` example collects current-source ordinary CPU
-decode or exact 8/16/32-token prefill with explicitly selected FP16 or K4/V4 KV.
-It shares intake, deadlines, output accounting and create-new failure receipts
-with the frozen collector. Its profile loader is separate so copying the frozen
-collector sources into the reviewed legacy baseline requires no newer API.
+The separate `cpu_candidate_check` example collects ordinary CPU decode or exact
+8/16/32-token prefill with explicitly selected FP16 or K4/V4 KV on the pinned
+Ternary Bonsai 2.5 PQ2 model. It takes an explicit `--no-adapter` argument and
+checks that the loaded session has no secondary adapter. Frozen replay uses the
+original collector source and the original Swift-Bonsai-2/Orca artifacts.
 
 ```text
-cpu_candidate_check <absolute-original-PQ2> <absolute-approved-adapter> <existing-empty-evidence-dir> <absolute-public-messages.json> <output-1..32> <original-arm-deadline-unix-ms> <exact-source-commit> <f16|k4-v4> <1|8|16|32> <prefill-scratch-bytes>
+cpu_candidate_check <absolute-Bonsai-2.5-PQ2> --no-adapter <existing-empty-evidence-dir> <absolute-public-messages.json> <output-1..32> <original-arm-deadline-unix-ms> <exact-source-commit> <f16|k4-v4> <1|8|16|32> <prefill-scratch-bytes>
 ```
 
 All three profile arguments are mandatory. Ordinary ingestion uses `1 0`;
@@ -115,12 +115,13 @@ an explicit tile requires a nonzero reserve at most 256 MiB. This ceiling is
 not a geometry-specific minimum: graph loading independently rejects an
 insufficient reserve. The external owner must add the full selected scratch to
 its admission and Job allowance before loading; the collector grants no extra
-memory. Context remains 8,192, row workers four, adapter 1.3, seed 42, no prefix
+memory. Context remains 8,192, row workers four, seed 42, no prefix
 reuse or speculation, no projection executor, at most 128 rendered input tokens
 and at most 32 output tokens. This bounded collector does not cover long prefill.
 
-`cpu-candidate-started.json` and `cpu-candidate.json` use schema 2 and kind
+`cpu-candidate-started.json` and `cpu-candidate.json` use schema 3 and kind
 `swift-cpu-source-candidate-arm`, recording cache, context, tile and scratch.
+The adapter digest, observed adapter digest and adapter scale fields are null.
 The session's actual immutable profile must match before generation. Failure
 retains provisional output without committing it; missing final receipts remain
 unknown. Source revision is a declaration, and requires independent clean-source,

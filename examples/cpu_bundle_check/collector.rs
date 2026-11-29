@@ -24,8 +24,6 @@ const LEGACY_F16_SOURCE: &str = "055c7430cb4771dfddb24ddaa30494af6ad182da";
 
 struct Selection {
     model: PathBuf,
-    #[expect(dead_code, reason = "Retained for collector CLI signature parity.")]
-    adapter: PathBuf,
     evidence: PathBuf,
     messages: PathBuf,
     output_tokens: usize,
@@ -113,6 +111,7 @@ fn selection(arguments: &[String], started: Instant, now: SystemTime) -> Result<
     if arguments.len() < 7 {
         return Err(reject(USAGE));
     }
+    validate_adapter_argument(&arguments[1])?;
     let profile = parse_profile(&arguments[7..])?;
     let output_tokens = arguments[4].parse::<usize>()?;
     let source_commit = &arguments[6];
@@ -135,7 +134,6 @@ fn selection(arguments: &[String], started: Instant, now: SystemTime) -> Result<
         .ok_or_else(|| reject("deadline cannot reserve receipt time"))?;
     Ok(Selection {
         model: absolute_path(&arguments[0])?,
-        adapter: absolute_path(&arguments[1])?,
         evidence: absolute_path(&arguments[2])?,
         messages: absolute_path(&arguments[3])?,
         output_tokens,
@@ -231,12 +229,8 @@ fn complete_request(
 ) -> Result<()> {
     observation.stage = "request-preparation";
     let started = Instant::now();
-    let prepared = session.prepare_with_adapter_scales(
-        messages,
-        selection.output_tokens,
-        false,
-        None,
-    );
+    let prepared =
+        session.prepare_with_adapter_scales(messages, selection.output_tokens, false, None);
     observation.preparation_milliseconds = Some(started.elapsed().as_secs_f64() * 1000.0);
     let prepared = prepared?;
     observation.prompt_tokens = Some(prepared.prompt_tokens());
@@ -281,7 +275,7 @@ fn execute(selection: &Selection, observation: &mut Observation) -> Result<()> {
     let mut session = loaded?;
     observation.model_loaded = true;
     observation.effective_row_workers = Some(session.row_workers());
-    observation.observed_adapter_sha256 = None;
+    observation.observed_adapter_sha256 = session.secondary_adapter_identity().map(str::to_owned);
     // This direct source-bound session never installs a DSP/GPU executor.
     // Scalar fallback and optional NEON instructions are both CPU execution.
     session.set_projection_executor(None);

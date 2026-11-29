@@ -13,6 +13,7 @@ categories = ["development-tools"]
 
 [features]
 ci-policy = ["dep:serde"]
+inference-efficiency = ["dep:bonsai-native-hash", "dep:hex"]
 
 [[bin]]
 name = "prism-ci-policy"
@@ -22,7 +23,14 @@ required-features = ["ci-policy"]
 name = "prism-foundation-shards"
 required-features = ["ci-policy"]
 
+[[bin]]
+name = "prism-inference-efficiency"
+path = "src/bin/prism-inference-efficiency.rs"
+required-features = ["inference-efficiency"]
+
 [dependencies]
+bonsai-native-hash = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
 serde = { workspace = true, optional = true, features = ["derive"] }
 serde_json.workspace = true
 

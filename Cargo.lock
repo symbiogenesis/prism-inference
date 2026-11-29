@@ -671,7 +671,9 @@ dependencies = [
 name = "prism-source-sanity"
 version = "0.1.0"
 dependencies = [
+ "bonsai-native-hash 0.1.11",
  "bonsai-windows-process",
+ "hex",
  "serde",
  "serde_json",
 ]

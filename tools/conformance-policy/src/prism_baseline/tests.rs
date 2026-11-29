@@ -32,7 +32,7 @@ fn results(target_status: &str, reference_status: &str) -> Value {
 
 fn gate(report: &Value) -> Result<Value> {
     let catalog = catalog();
-    let digest = Catalog::parse(&catalog)?.digest()?;
+    let digest = Catalog::parse(&catalog)?.identity_sha256()?;
     run(json!({
         "Operation":"baseline", "Catalog":catalog, "Report":report,
         "Baseline":{

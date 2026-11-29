@@ -57,7 +57,7 @@ fn fixture() -> Result<(PathBuf, Value)> {
             }),
         )?;
         for target in ["cpp", "rust"] {
-            let cases: Vec<_> = IDS.iter().copied().filter(|id| *id != BACKEND && partition(id) == index)
+            let cases: Vec<_> = IDS.iter().copied().filter(|id| *id != BACKEND && source_partition(id) == index)
                 .map(|id| json!({"Id":id,"Status":if target == "cpp" {"pass"} else {"fail"},"Detail":"Synthetic outcome.","ExtraCase":[1,2]})).collect();
             write(
                 &directory.join(format!("{target}-results.json")),
@@ -124,7 +124,7 @@ fn fan_in_keeps_failures_order_extensions_and_exact_receipt_hashes() -> Result<(
     let merged = run(request)?;
     let expected: Vec<_> = IDS.iter().copied().filter(|id| *id != BACKEND).collect();
     for target in ["cpp", "rust"] {
-        let cases = array(&merged[target], "Cases")?;
+        let cases = require_array(&merged[target], "Cases")?;
         assert_eq!(
             cases
                 .iter()
@@ -145,7 +145,7 @@ fn fan_in_keeps_failures_order_extensions_and_exact_receipt_hashes() -> Result<(
         merged["Receipt"]["CaseRuns"],
         json!([{"Partition":0},{"Partition":1},{"Partition":2},{"Partition":3}])
     );
-    for (index, partition) in array(&merged["Receipt"], "SourcePartitions")?
+    for (index, partition) in require_array(&merged["Receipt"], "SourcePartitions")?
         .iter()
         .enumerate()
     {
@@ -232,14 +232,17 @@ fn artifact_reads_are_bounded_and_reject_git_storage() -> Result<()> {
     let root = scratch()?;
     let path = root.join("input.json");
     fs::write(&path, b"{\"a\":1}").map_err(|error| error.to_string())?;
-    let mut inputs = Inputs::new();
-    assert!(inputs.read(&path, 6).is_err());
-    assert_eq!(parse_artifact(&inputs.read(&path, 7)?)?, json!({"a":1}));
+    let mut inputs = RetainedArtifactInputs::new();
+    assert!(inputs.read_artifact(&path, 6).is_err());
+    assert_eq!(
+        parse_json_artifact(&inputs.read_artifact(&path, 7)?)?,
+        json!({"a":1})
+    );
     drop(inputs);
     fs::write(&path, [0xff, 0xfe, 0xff]).map_err(|error| error.to_string())?;
-    assert!(parse_artifact(&Inputs::new().read(&path, 32)?).is_err());
+    assert!(parse_json_artifact(&RetainedArtifactInputs::new().read_artifact(&path, 32)?).is_err());
     fs::create_dir(root.join(".git")).map_err(|error| error.to_string())?;
-    assert!(external_path(&path).is_err());
+    assert!(validate_external_path(&path).is_err());
     assert!(expanded_path(Path::new("relative.json")).is_err());
     Ok(())
 }
@@ -250,8 +253,8 @@ fn artifact_handles_deny_writes_and_replacement_until_merge_finishes() -> Result
     let root = scratch()?;
     let path = root.join("input.json");
     fs::write(&path, b"{}").map_err(|error| error.to_string())?;
-    let mut inputs = Inputs::new();
-    inputs.read(&path, 32)?;
+    let mut inputs = RetainedArtifactInputs::new();
+    inputs.read_artifact(&path, 32)?;
     assert!(OpenOptions::new().write(true).open(&path).is_err());
     assert!(fs::rename(&path, root.join("moved.json")).is_err());
     assert!(fs::rename(&root, root.with_extension("moved")).is_err());
@@ -297,9 +300,12 @@ fn artifact_bom_encodings_preserve_valid_unicode_and_original_bytes() -> Result<
     }
     for bytes in encodings {
         fs::write(&path, &bytes).map_err(|error| error.to_string())?;
-        let original = Inputs::new().read(&path, 1024)?;
+        let original = RetainedArtifactInputs::new().read_artifact(&path, 1024)?;
         assert_eq!(original, bytes);
-        assert_eq!(parse_artifact(&original)?["Detail"], "\u{4e2d}\u{1f600}");
+        assert_eq!(
+            parse_json_artifact(&original)?["Detail"],
+            "\u{4e2d}\u{1f600}"
+        );
     }
     for invalid in [
         vec![0xff, 0xfe, 0x22],

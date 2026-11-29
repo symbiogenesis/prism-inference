@@ -16,7 +16,11 @@ fn require(condition: bool, message: &str) -> Result<()> {
     }
 }
 
-fn object<'a>(value: &'a Value, fields: &[&str], context: &str) -> Result<&'a Map<String, Value>> {
+fn require_object<'a>(
+    value: &'a Value,
+    fields: &[&str],
+    context: &str,
+) -> Result<&'a Map<String, Value>> {
     let record = value
         .as_object()
         .ok_or_else(|| format!("{context} must be a JSON object."))?;
@@ -29,20 +33,20 @@ fn object<'a>(value: &'a Value, fields: &[&str], context: &str) -> Result<&'a Ma
     Ok(record)
 }
 
-fn text<'a>(value: &'a Value, field: &str, context: &str) -> Result<&'a str> {
+fn require_string<'a>(value: &'a Value, field: &str, context: &str) -> Result<&'a str> {
     value[field]
         .as_str()
         .ok_or_else(|| format!("{context}.{field} must be a string."))
 }
 
-fn array<'a>(value: &'a Value, field: &str, context: &str) -> Result<&'a [Value]> {
+fn require_array<'a>(value: &'a Value, field: &str, context: &str) -> Result<&'a [Value]> {
     value[field]
         .as_array()
         .map(Vec::as_slice)
         .ok_or_else(|| format!("{context}.{field} must be an array."))
 }
 
-fn integer(value: &Value, field: &str, minimum: u64, context: &str) -> Result<u64> {
+fn require_integer(value: &Value, field: &str, minimum: u64, context: &str) -> Result<u64> {
     value[field]
         .as_u64()
         .filter(|number| (minimum..=1_000_000).contains(number))
@@ -51,14 +55,14 @@ fn integer(value: &Value, field: &str, minimum: u64, context: &str) -> Result<u6
         })
 }
 
-fn hexadecimal(value: &str, length: usize) -> bool {
+fn is_lower_hex(value: &str, length: usize) -> bool {
     value.len() == length
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn identifier(value: &str) -> bool {
+fn is_test_source_id(value: &str) -> bool {
     let Some(path) = value.strip_prefix("tests/") else {
         return false;
     };
@@ -84,7 +88,7 @@ fn identifier(value: &str) -> bool {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct Source<'a> {
+struct CatalogCase<'a> {
     id: &'a str,
     source_sha256: &'a str,
 }
@@ -99,14 +103,14 @@ struct Catalog<'a> {
     test_cmake_source_sha256: &'a str,
     measure: &'a str,
     adapter_ids: Vec<&'a str>,
-    cases: Vec<Source<'a>>,
+    cases: Vec<CatalogCase<'a>>,
     #[serde(skip)]
     index: BTreeMap<&'a str, &'a str>,
 }
 
 impl<'a> Catalog<'a> {
     fn parse(value: &'a Value) -> Result<Self> {
-        object(
+        require_object(
             value,
             &[
                 "SchemaVersion",
@@ -119,40 +123,40 @@ impl<'a> Catalog<'a> {
             ],
             "Catalog",
         )?;
-        let schema_version = integer(value, "SchemaVersion", 1, "Catalog")?;
-        let upstream_commit = text(value, "UpstreamCommit", "Catalog")?;
-        let archive_sha256 = text(value, "ArchiveSha256", "Catalog")?;
-        let test_cmake_source_sha256 = text(value, "TestCMakeSourceSha256", "Catalog")?;
-        let measure = text(value, "Measure", "Catalog")?;
-        let raw_cases = array(value, "Cases", "Catalog")?;
+        let schema_version = require_integer(value, "SchemaVersion", 1, "Catalog")?;
+        let upstream_commit = require_string(value, "UpstreamCommit", "Catalog")?;
+        let archive_sha256 = require_string(value, "ArchiveSha256", "Catalog")?;
+        let test_cmake_source_sha256 = require_string(value, "TestCMakeSourceSha256", "Catalog")?;
+        let measure = require_string(value, "Measure", "Catalog")?;
+        let raw_cases = require_array(value, "Cases", "Catalog")?;
         require(
             schema_version == 1
                 && measure == "upstream-source-files"
-                && hexadecimal(upstream_commit, 40)
-                && hexadecimal(archive_sha256, 64)
-                && hexadecimal(test_cmake_source_sha256, 64)
+                && is_lower_hex(upstream_commit, 40)
+                && is_lower_hex(archive_sha256, 64)
+                && is_lower_hex(test_cmake_source_sha256, 64)
                 && !raw_cases.is_empty(),
             "Invalid Prism catalog contract.",
         )?;
         let mut cases = Vec::new();
         let mut index = BTreeMap::new();
         for raw in raw_cases {
-            object(raw, &["Id", "SourceSha256"], "Catalog case")?;
-            let id = text(raw, "Id", "Catalog case")?;
-            let source_sha256 = text(raw, "SourceSha256", "Catalog case")?;
+            require_object(raw, &["Id", "SourceSha256"], "Catalog case")?;
+            let id = require_string(raw, "Id", "Catalog case")?;
+            let source_sha256 = require_string(raw, "SourceSha256", "Catalog case")?;
             require(
-                identifier(id) && hexadecimal(source_sha256, 64),
+                is_test_source_id(id) && is_lower_hex(source_sha256, 64),
                 "Invalid Prism catalog case identity or source digest.",
             )?;
             require(
                 index.insert(id, source_sha256).is_none(),
                 &format!("Duplicate catalog ID: {id}"),
             )?;
-            cases.push(Source { id, source_sha256 });
+            cases.push(CatalogCase { id, source_sha256 });
         }
         let mut adapter_ids = Vec::new();
         let mut adapters = BTreeSet::new();
-        for value in array(value, "AdapterIds", "Catalog")? {
+        for value in require_array(value, "AdapterIds", "Catalog")? {
             let id = value
                 .as_str()
                 .ok_or("Catalog has an unknown or duplicate adapter ID.")?;
@@ -174,7 +178,7 @@ impl<'a> Catalog<'a> {
         })
     }
 
-    fn digest(&self) -> Result<String> {
+    fn identity_sha256(&self) -> Result<String> {
         // Field order matches PowerShell's ordered ConvertTo-Json contract. Every
         // canonical string is validated ASCII, with no escapable characters.
         let canonical = serde_json::to_vec(self).map_err(|error| error.to_string())?;
@@ -190,10 +194,10 @@ impl<'a> Catalog<'a> {
             return Ok(());
         }
         let mut discovered = BTreeSet::new();
-        for source in array(request, "SourceInventory", "Request")? {
-            object(source, &["Id", "Sha256"], "Source inventory entry")?;
-            let id = text(source, "Id", "Source inventory entry")?;
-            let digest = text(source, "Sha256", "Source inventory entry")?;
+        for source in require_array(request, "SourceInventory", "Request")? {
+            require_object(source, &["Id", "Sha256"], "Source inventory entry")?;
+            let id = require_string(source, "Id", "Source inventory entry")?;
+            let digest = require_string(source, "Sha256", "Source inventory entry")?;
             let expected = self
                 .index
                 .get(id)
@@ -212,13 +216,14 @@ impl<'a> Catalog<'a> {
             "The upstream source inventory is incomplete.",
         )?;
         require(
-            text(request, "TestCMakeSourceSha256", "Request")? == self.test_cmake_source_sha256,
+            require_string(request, "TestCMakeSourceSha256", "Request")?
+                == self.test_cmake_source_sha256,
             "Upstream tests/CMakeLists.txt differs from its catalog provenance.",
         )
     }
 }
 
-fn status(value: &str) -> bool {
+fn is_case_status(value: &str) -> bool {
     matches!(value, "pass" | "fail" | "skip" | "unsupported")
 }
 
@@ -228,37 +233,37 @@ struct Outcome<'a> {
     detail: &'a str,
 }
 
-fn result_index<'a>(
+fn index_report_outcomes<'a>(
     value: &'a Value,
     catalog: &Catalog<'_>,
     context: &str,
 ) -> Result<BTreeMap<&'a str, Outcome<'a>>> {
-    object(
+    require_object(
         value,
         &["SchemaVersion", "UpstreamCommit", "Cases"],
         context,
     )?;
     require(
-        integer(value, "SchemaVersion", 1, context)? == 1
-            && text(value, "UpstreamCommit", context)? == catalog.upstream_commit,
+        require_integer(value, "SchemaVersion", 1, context)? == 1
+            && require_string(value, "UpstreamCommit", context)? == catalog.upstream_commit,
         &format!("{context} schema or upstream revision does not match the catalog."),
     )?;
     let mut index = BTreeMap::new();
-    for case in array(value, "Cases", context)? {
-        object(
+    for case in require_array(value, "Cases", context)? {
+        require_object(
             case,
             &["Id", "Status", "Detail"],
             &format!("{context} case"),
         )?;
-        let id = text(case, "Id", context)?;
+        let id = require_string(case, "Id", context)?;
         require(
             catalog.index.contains_key(id),
             &format!("Unknown {context} case ID: {id}"),
         )?;
-        let status_value = text(case, "Status", context)?;
-        let detail = text(case, "Detail", context)?;
+        let status_value = require_string(case, "Status", context)?;
+        let detail = require_string(case, "Detail", context)?;
         require(
-            status(status_value),
+            is_case_status(status_value),
             &format!("Invalid {context} result for {id}."),
         )?;
         require(
@@ -279,7 +284,7 @@ fn result_index<'a>(
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct FullCase<'a> {
+struct ReportedCase<'a> {
     id: &'a str,
     source_sha256: &'a str,
     status: &'a str,
@@ -288,7 +293,7 @@ struct FullCase<'a> {
     reference_detail: &'a str,
 }
 
-fn summary(cases: &[FullCase<'_>]) -> Result<Value> {
+fn summarize_cases(cases: &[ReportedCase<'_>]) -> Result<Value> {
     let passed_ids: Vec<_> = cases
         .iter()
         .filter(|case| case.status == "pass")
@@ -322,9 +327,9 @@ fn summary(cases: &[FullCase<'_>]) -> Result<Value> {
     }))
 }
 
-fn report(request: &Value, catalog: &Catalog<'_>) -> Result<Value> {
-    let targets = result_index(&request["TargetResults"], catalog, "Target")?;
-    let references = result_index(&request["ReferenceResults"], catalog, "Reference")?;
+fn build_report(request: &Value, catalog: &Catalog<'_>) -> Result<Value> {
+    let targets = index_report_outcomes(&request["TargetResults"], catalog, "Target")?;
+    let references = index_report_outcomes(&request["ReferenceResults"], catalog, "Reference")?;
     for id in &catalog.adapter_ids {
         let (Some(target), Some(reference)) = (targets.get(id), references.get(id)) else {
             return Err(format!(
@@ -348,7 +353,7 @@ fn report(request: &Value, catalog: &Catalog<'_>) -> Result<Value> {
                 status: "unsupported",
                 detail: "No C++ reference adapter result was supplied.",
             });
-            FullCase {
+            ReportedCase {
                 id: source.id,
                 source_sha256: source.source_sha256,
                 status: target.status,
@@ -360,17 +365,17 @@ fn report(request: &Value, catalog: &Catalog<'_>) -> Result<Value> {
         .collect();
     Ok(json!({
         "SchemaVersion":1, "UpstreamCommit":catalog.upstream_commit,
-        "CatalogSha256":catalog.digest()?, "Measure":catalog.measure,
-        "Summary":summary(&cases)?, "Cases":cases,
+        "CatalogSha256":catalog.identity_sha256()?, "Measure":catalog.measure,
+        "Summary":summarize_cases(&cases)?, "Cases":cases,
     }))
 }
 
-fn full_report<'a>(
+fn validate_report_cases<'a>(
     value: &'a Value,
     catalog: &Catalog<'_>,
     digest: &str,
-) -> Result<Vec<FullCase<'a>>> {
-    object(
+) -> Result<Vec<ReportedCase<'a>>> {
+    require_object(
         value,
         &[
             "SchemaVersion",
@@ -382,16 +387,16 @@ fn full_report<'a>(
         "Report",
     )?;
     require(
-        integer(value, "SchemaVersion", 1, "Report")? == 1
-            && text(value, "UpstreamCommit", "Report")? == catalog.upstream_commit
-            && text(value, "CatalogSha256", "Report")? == digest
-            && text(value, "Measure", "Report")? == catalog.measure,
+        require_integer(value, "SchemaVersion", 1, "Report")? == 1
+            && require_string(value, "UpstreamCommit", "Report")? == catalog.upstream_commit
+            && require_string(value, "CatalogSha256", "Report")? == digest
+            && require_string(value, "Measure", "Report")? == catalog.measure,
         "Report does not match the catalog.",
     )?;
     let mut seen = BTreeSet::new();
     let mut cases = Vec::new();
-    for case in array(value, "Cases", "Report")? {
-        object(
+    for case in require_array(value, "Cases", "Report")? {
+        require_object(
             case,
             &[
                 "Id",
@@ -403,17 +408,19 @@ fn full_report<'a>(
             ],
             "Report case",
         )?;
-        let id = text(case, "Id", "Report case")?;
+        let id = require_string(case, "Id", "Report case")?;
         let expected = catalog
             .index
             .get(id)
             .ok_or("Report contains an unknown case ID.")?;
         require(seen.insert(id), &format!("Duplicate report case ID: {id}"))?;
-        let source_sha256 = text(case, "SourceSha256", "Report case")?;
-        let status_value = text(case, "Status", "Report case")?;
-        let reference_status = text(case, "ReferenceStatus", "Report case")?;
+        let source_sha256 = require_string(case, "SourceSha256", "Report case")?;
+        let status_value = require_string(case, "Status", "Report case")?;
+        let reference_status = require_string(case, "ReferenceStatus", "Report case")?;
         require(
-            source_sha256 == *expected && status(status_value) && status(reference_status),
+            source_sha256 == *expected
+                && is_case_status(status_value)
+                && is_case_status(reference_status),
             &format!("Invalid full report case: {id}"),
         )?;
         require(
@@ -421,13 +428,13 @@ fn full_report<'a>(
                 || (status_value != "unsupported" && reference_status != "unsupported"),
             &format!("Full report lost an implemented adapter: {id}"),
         )?;
-        cases.push(FullCase {
+        cases.push(ReportedCase {
             id,
             source_sha256,
             status: status_value,
-            detail: text(case, "Detail", "Report case")?,
+            detail: require_string(case, "Detail", "Report case")?,
             reference_status,
-            reference_detail: text(case, "ReferenceDetail", "Report case")?,
+            reference_detail: require_string(case, "ReferenceDetail", "Report case")?,
         });
     }
     require(
@@ -445,7 +452,7 @@ fn required_ids<'a>(
 ) -> Result<Vec<&'a str>> {
     let mut seen = BTreeSet::new();
     let mut ids = Vec::new();
-    for value in array(value, field, "Baseline")? {
+    for value in require_array(value, field, "Baseline")? {
         let id = value.as_str().ok_or(message)?;
         require(catalog.index.contains_key(id) && seen.insert(id), message)?;
         ids.push(id);
@@ -453,11 +460,11 @@ fn required_ids<'a>(
     Ok(ids)
 }
 
-fn baseline(request: &Value, catalog: &Catalog<'_>) -> Result<Value> {
-    let digest = catalog.digest()?;
-    let cases = full_report(&request["Report"], catalog, &digest)?;
+fn evaluate_baseline(request: &Value, catalog: &Catalog<'_>) -> Result<Value> {
+    let digest = catalog.identity_sha256()?;
+    let cases = validate_report_cases(&request["Report"], catalog, &digest)?;
     let policy = &request["Baseline"];
-    object(
+    require_object(
         policy,
         &[
             "SchemaVersion",
@@ -471,14 +478,14 @@ fn baseline(request: &Value, catalog: &Catalog<'_>) -> Result<Value> {
         ],
         "Baseline",
     )?;
-    let schema = integer(policy, "SchemaVersion", 1, "Baseline")?;
-    let total = integer(policy, "Total", 1, "Baseline")?;
-    let minimum = integer(policy, "MinimumPassed", 0, "Baseline")?;
+    let schema = require_integer(policy, "SchemaVersion", 1, "Baseline")?;
+    let total = require_integer(policy, "Total", 1, "Baseline")?;
+    let minimum = require_integer(policy, "MinimumPassed", 0, "Baseline")?;
     require(
         schema == 1
-            && text(policy, "UpstreamCommit", "Baseline")? == catalog.upstream_commit
-            && text(policy, "CatalogSha256", "Baseline")? == digest
-            && text(policy, "Measure", "Baseline")? == catalog.measure
+            && require_string(policy, "UpstreamCommit", "Baseline")? == catalog.upstream_commit
+            && require_string(policy, "CatalogSha256", "Baseline")? == digest
+            && require_string(policy, "Measure", "Baseline")? == catalog.measure
             && usize::try_from(total).map_err(|error| error.to_string())? == catalog.cases.len()
             && minimum <= total,
         "Baseline does not match the catalog or has an invalid minimum.",
@@ -517,7 +524,7 @@ fn baseline(request: &Value, catalog: &Catalog<'_>) -> Result<Value> {
             ));
         }
     }
-    let summary = summary(&cases)?;
+    let summary = summarize_cases(&cases)?;
     let passed = summary["Passed"]
         .as_u64()
         .ok_or("Invalid recomputed passed count.")?;
@@ -529,7 +536,7 @@ fn baseline(request: &Value, catalog: &Catalog<'_>) -> Result<Value> {
             "Green ratio fell below {minimum}/{total}: {passed}/{count}."
         ));
     }
-    for id in array(&summary, "ReferenceFailureIds", "Summary")? {
+    for id in require_array(&summary, "ReferenceFailureIds", "Summary")? {
         let id = id
             .as_str()
             .ok_or("Invalid recomputed reference failure ID.")?;
@@ -553,16 +560,16 @@ fn baseline(request: &Value, catalog: &Catalog<'_>) -> Result<Value> {
     reason = "Maintenance command dispatch transfers ownership through the shared command API."
 )]
 pub fn run(request: Value) -> Result<Value> {
-    object(
+    require_object(
         &request,
         &["Operation", "Catalog"],
         "Prism baseline request",
     )?;
     let catalog = Catalog::parse(&request["Catalog"])?;
-    match text(&request, "Operation", "Request")? {
+    match require_string(&request, "Operation", "Request")? {
         "catalog" => {
             catalog.source_inventory(&request)?;
-            let digest = catalog.digest()?;
+            let digest = catalog.identity_sha256()?;
             let mut result = request["Catalog"].clone();
             result
                 .as_object_mut()
@@ -570,8 +577,8 @@ pub fn run(request: Value) -> Result<Value> {
                 .insert("CatalogSha256".into(), json!(digest));
             Ok(result)
         }
-        "report" => report(&request, &catalog),
-        "baseline" => baseline(&request, &catalog),
+        "report" => build_report(&request, &catalog),
+        "baseline" => evaluate_baseline(&request, &catalog),
         _ => Err("Unknown Prism baseline operation.".into()),
     }
 }

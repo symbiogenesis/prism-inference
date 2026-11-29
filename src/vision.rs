@@ -1014,32 +1014,15 @@ fn build_vit_rope_cache(
     let theta_scale = VIT_ROPE_FREQ_BASE.powf(-2.0_f32 / (n_dims as f32));
     let mut cache = Vec::with_capacity(coords.len() * n_dims);
     for &(py, px) in coords {
-        let mut theta_y = py as f32;
-        let mut theta_x = px as f32;
-        for ic in 0..n_dims {
-            if ic == half {
-                theta_x = px as f32;
+        for coordinate in [py, px] {
+            let mut angle = coordinate as f32;
+            for _ in 0..half {
+                cache.push((angle.cos(), angle.sin()));
+                angle *= theta_scale;
             }
-            let angle = if ic < half { theta_y } else { theta_x };
-            cache.push((angle.cos(), angle.sin()));
-            theta_y *= theta_scale;
-            theta_x *= theta_scale;
         }
     }
     Ok(cache)
-}
-
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Retained for standalone RoPE unit test coverage alongside head-major apply_vit_rope_head."
-    )
-)]
-fn apply_vit_rope_patch(values: &mut [f32], num_heads: usize, d_head: usize, freqs: &[(f32, f32)]) {
-    for head in values.chunks_exact_mut(d_head).take(num_heads) {
-        apply_vit_rope_head(head, d_head, freqs);
-    }
 }
 
 fn apply_vit_rope_head(head: &mut [f32], d_head: usize, freqs: &[(f32, f32)]) {
@@ -2790,7 +2773,7 @@ mod tests {
             .map(|i| f32::from(u16::try_from(i).unwrap_or(0)).mul_add(0.1, 0.05))
             .collect::<Vec<_>>();
         let before_norm: f32 = head.iter().map(|v| v * v).sum();
-        apply_vit_rope_patch(&mut head, 1, 72, &rope);
+        apply_vit_rope_head(&mut head, 72, &rope);
         let after_norm: f32 = head.iter().map(|v| v * v).sum();
         assert!((before_norm - after_norm).abs() < 1e-3);
         Ok(())

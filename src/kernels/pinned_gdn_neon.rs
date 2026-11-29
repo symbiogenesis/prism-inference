@@ -301,40 +301,14 @@ fn dot_pair_two_rows_four_tokens(
 }
 
 /// Computes `(dot(states[r], key_t), dot(states[r], query_t))` across eight state rows for up
-/// to 32 tokens, batching two state rows by four tokens in a single contiguous vector pass
-/// (0-ULP bit-exact with `dot_pair_eight_rows`).
-#[inline]
-pub(super) fn dot_pair_eight_rows_tokens(
-    states: [&[f32]; 8],
-    tokens: &[(&[f32], &[f32])],
-    key_dots: &mut [[f32; 32]; 8],
-    query_dots: &mut [[f32; 32]; 8],
-) -> bool {
-    dot_pair_eight_rows_tokens_with(states, tokens, |token, row, k_val, q_val| {
-        key_dots[row][token] = k_val;
-        query_dots[row][token] = q_val;
-    })
-}
-
-/// Token-major variant of `dot_pair_eight_rows_tokens` writing `[token][row]` slices directly.
+/// to 32 tokens, batching two state rows by four tokens and writing `[token][row]` slices.
+/// Results are bit-exact with `dot_pair_eight_rows`.
 #[inline]
 pub(super) fn dot_pair_eight_rows_tokens_major(
     states: [&[f32]; 8],
     tokens: &[(&[f32], &[f32])],
     key_dots: &mut [[f32; 8]; 32],
     query_dots: &mut [[f32; 8]; 32],
-) -> bool {
-    dot_pair_eight_rows_tokens_with(states, tokens, |token, row, k_val, q_val| {
-        key_dots[token][row] = k_val;
-        query_dots[token][row] = q_val;
-    })
-}
-
-#[inline]
-fn dot_pair_eight_rows_tokens_with(
-    states: [&[f32]; 8],
-    tokens: &[(&[f32], &[f32])],
-    mut store: impl FnMut(usize, usize, f32, f32),
 ) -> bool {
     let Some(neon) = fearless_simd::Level::baseline().as_neon() else {
         return false;
@@ -349,8 +323,11 @@ fn dot_pair_eight_rows_tokens_with(
             let (out_k, out_q) =
                 dot_pair_two_rows_four_tokens(neon, states[r0], states[r0 + 1], keys, queries);
             for t in 0..4 {
-                store(base_t + t, r0, out_k[0][t], out_q[0][t]);
-                store(base_t + t, r0 + 1, out_k[1][t], out_q[1][t]);
+                let token = base_t + t;
+                key_dots[token][r0] = out_k[0][t];
+                query_dots[token][r0] = out_q[0][t];
+                key_dots[token][r0 + 1] = out_k[1][t];
+                query_dots[token][r0 + 1] = out_q[1][t];
             }
         }
     }
@@ -361,7 +338,8 @@ fn dot_pair_eight_rows_tokens_with(
             return false;
         };
         for (row, &(k_val, q_val)) in pairs.iter().enumerate() {
-            store(token, row, k_val, q_val);
+            key_dots[token][row] = k_val;
+            query_dots[token][row] = q_val;
         }
     }
     true
@@ -2480,9 +2458,7 @@ mod two_row_provisional_tests {
 #[cfg(test)]
 mod pinned_gdn_neon_tokens_zero_ulp_tests {
     use super::super::dot_scalar;
-    use super::{
-        dot_pair_eight_rows, dot_pair_eight_rows_tokens, dot_pair_eight_rows_tokens_major,
-    };
+    use super::{dot_pair_eight_rows, dot_pair_eight_rows_tokens_major};
     use crate::{Result, invalid};
 
     fn pattern_values(count: usize, seed_init: u32) -> Vec<f32> {
@@ -2497,7 +2473,7 @@ mod pinned_gdn_neon_tokens_zero_ulp_tests {
     }
 
     #[test]
-    fn pinned_gdn_dot_pair_tokens_and_major_preserve_zero_ulp_with_tails() -> Result<()> {
+    fn pinned_gdn_dot_pair_token_major_preserves_zero_ulp_with_tails() -> Result<()> {
         for width in [1_usize, 7, 15, 16, 17, 31, 32, 63, 128, 131, 255] {
             let mut state_buf = pattern_values(8 * width, 0x9e37_79b9);
             state_buf[0] = -0.0;
@@ -2528,15 +2504,6 @@ mod pinned_gdn_neon_tokens_zero_ulp_tests {
                 .collect();
 
             for count in [1_usize, 2, 3, 4, 5, 7, 13, 16, 29, 32] {
-                let mut row_major_k = [[f32::NAN; 32]; 8];
-                let mut row_major_q = [[f32::NAN; 32]; 8];
-                assert!(dot_pair_eight_rows_tokens(
-                    states,
-                    &pairs[..count],
-                    &mut row_major_k,
-                    &mut row_major_q,
-                ));
-
                 let mut tok_major_k = [[f32::NAN; 8]; 32];
                 let mut tok_major_q = [[f32::NAN; 8]; 32];
                 assert!(dot_pair_eight_rows_tokens_major(
@@ -2552,16 +2519,6 @@ mod pinned_gdn_neon_tokens_zero_ulp_tests {
                     for row in 0..8 {
                         let scalar_k = dot_scalar(states[row], &keys[token])?;
                         let scalar_q = dot_scalar(states[row], &queries[token])?;
-                        assert_eq!(
-                            row_major_k[row][token].to_bits(),
-                            single[row].0.to_bits(),
-                            "row_major k vs single width={width} count={count} tok={token} row={row}"
-                        );
-                        assert_eq!(
-                            row_major_q[row][token].to_bits(),
-                            single[row].1.to_bits(),
-                            "row_major q vs single width={width} count={count} tok={token} row={row}"
-                        );
                         assert_eq!(
                             tok_major_k[token][row].to_bits(),
                             single[row].0.to_bits(),

@@ -1608,35 +1608,23 @@ fn execute_chat_value(op: &Value) -> Result<Value> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(
-    dead_code,
-    reason = "Documents complete upstream common_chat_format enum discriminants"
-)]
 enum ChatFormat {
     ContentOnly = 0,
-    Generic = 1,
     MistralNemo = 2,
     Magistral = 3,
     Llama3X = 4,
-    Llama3XBuiltin = 5,
     DeepseekR1 = 6,
     FireFunctionV2 = 7,
     FunctionaryV32 = 8,
     FunctionaryV31 = 9,
     DeepseekV31 = 10,
-    Hermes2Pro = 11,
     CommandR7b = 12,
     Granite = 13,
     GptOss = 14,
-    SeedOss = 15,
     NemotronV2 = 16,
     Apriel15 = 17,
-    XiaomiMimo = 18,
-    SolarOpen = 19,
-    ExaoneMoe = 20,
     MinimaxM2 = 21,
     KimiK2 = 22,
-    Qwen3CoderXml = 23,
     Glm45 = 24,
     DeepseekV32 = 25,
     PegSimple = 26,
@@ -1656,29 +1644,21 @@ impl ChatFormat {
     const fn as_i32(self) -> i32 {
         match self {
             Self::ContentOnly => 0,
-            Self::Generic => 1,
             Self::MistralNemo => 2,
             Self::Magistral => 3,
             Self::Llama3X => 4,
-            Self::Llama3XBuiltin => 5,
             Self::DeepseekR1 => 6,
             Self::FireFunctionV2 => 7,
             Self::FunctionaryV32 => 8,
             Self::FunctionaryV31 => 9,
             Self::DeepseekV31 => 10,
-            Self::Hermes2Pro => 11,
             Self::CommandR7b => 12,
             Self::Granite => 13,
             Self::GptOss => 14,
-            Self::SeedOss => 15,
             Self::NemotronV2 => 16,
             Self::Apriel15 => 17,
-            Self::XiaomiMimo => 18,
-            Self::SolarOpen => 19,
-            Self::ExaoneMoe => 20,
             Self::MinimaxM2 => 21,
             Self::KimiK2 => 22,
-            Self::Qwen3CoderXml => 23,
             Self::Glm45 => 24,
             Self::DeepseekV32 => 25,
             Self::PegSimple => 26,
@@ -1857,10 +1837,7 @@ fn detect_special_format(src: &str, analysis: Option<&AutoAnalysis>) -> ChatForm
         if a.tools.format.mode == ToolFormatMode::TagWithTagged {
             return ChatFormat::PegConstructed;
         }
-        if matches!(
-            a.tools.format.mode,
-            ToolFormatMode::Json | ToolFormatMode::TagWithJsonArgs
-        ) {
+        if a.tools.format.mode == ToolFormatMode::Json {
             return ChatFormat::PegNative;
         }
         if a.reasoning.mode != ReasoningMode::None {

@@ -432,12 +432,6 @@ impl ChatTemplate {
     }
 }
 
-/// Computes the 9-field `JinjaCaps` of a chat template source string.
-#[allow(dead_code, reason = "Exposed for Stage 4 chat provider")]
-pub(super) fn original_caps(template: &str, bos_token: &str, eos_token: &str) -> JinjaCaps {
-    ChatTemplate::new(template, bos_token, eos_token).original_caps()
-}
-
 /// Renders `tmpl` under `base` and optional `modifier`, returning `None` if either fails.
 pub(super) fn compare_variants(
     tmpl: &ChatTemplate,
@@ -540,8 +534,7 @@ fn adapt_tool_call_entry(tc: JVal, want_object: bool) -> JVal {
     JVal::object(adapted)
 }
 
-#[allow(dead_code, reason = "Exposed for Stage 4 chat provider")]
-pub(super) fn adapt_messages_for_template(messages: &JVal, caps: JinjaCaps) -> JVal {
+fn adapt_messages_for_template(messages: &JVal, caps: JinjaCaps) -> JVal {
     let basic_caps = super::reference_chat_templates::TemplateCaps {
         supports_tools: caps.supports_tools,
         supports_tool_calls: caps.supports_tool_calls,
@@ -627,7 +620,7 @@ impl ContentMode {
     }
 }
 
-/// Tool call format mode (`0` = `None`, `1` = `Json`, `2` = `TagWithJsonArgs`, `3` = `TagWithTagged`).
+/// Detected tool call format with upstream numeric values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ToolFormatMode {
     /// No tool call format detected (`0`).
@@ -635,9 +628,6 @@ pub(super) enum ToolFormatMode {
     None = 0,
     /// Native JSON object/array tool calls (`1`).
     Json = 1,
-    /// Tag-based function wrapper with JSON arguments (`2`).
-    #[expect(dead_code, reason = "Retained for TagWithJsonArgs mode parity")]
-    TagWithJsonArgs = 2,
     /// Tag-constructed function and tagged argument calls (`3`).
     TagWithTagged = 3,
 }
@@ -647,13 +637,12 @@ impl ToolFormatMode {
         match self {
             Self::None => 0,
             Self::Json => 1,
-            Self::TagWithJsonArgs => 2,
             Self::TagWithTagged => 3,
         }
     }
 }
 
-/// Position of a non-JSON tool call ID (`0` = `None`, `1` = `BeforeName`, `2` = `AfterName`).
+/// Detected position of a non-JSON tool call ID with upstream numeric values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum CallIdPos {
     /// No call ID marker detected (`0`).
@@ -661,9 +650,6 @@ pub(super) enum CallIdPos {
     None = 0,
     /// Call ID precedes function name (`1`).
     BeforeName = 1,
-    /// Call ID follows function name (`2`).
-    #[allow(dead_code, reason = "Exposed for Stage 4 chat provider")]
-    AfterName = 2,
 }
 
 impl CallIdPos {
@@ -671,7 +657,6 @@ impl CallIdPos {
         match self {
             Self::None => 0,
             Self::BeforeName => 1,
-            Self::AfterName => 2,
         }
     }
 }
@@ -703,7 +688,7 @@ pub(super) struct ContentInfo {
 /// Tool section and JSON-key format metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ToolFormatInfo {
-    /// Tool format mode (`None`, `Json`, `Constructed`, `TagWithJsonArgs`).
+    /// Detected tool format mode.
     pub(super) mode: ToolFormatMode,
     /// Outer section opening delimiter.
     pub(super) section_start: String,
@@ -2090,7 +2075,7 @@ fn detect_tools_info(
         }
     }
 
-    // Check non-JSON call_id before or after function name.
+    // Check for a non-JSON call ID before the function name.
     if let Ok(out_diff_id) = tmpl.apply(&p_diff_id)
         && out_diff_id != out_one
         && let Some(id_pos) = per_call_before.find(PROBE_ID_1)
@@ -2574,7 +2559,7 @@ impl AutoParser {
                 parameter_order: &f.parameter_order,
                 allow_raw_arguments: false,
             }),
-            ToolFormatMode::TagWithTagged | ToolFormatMode::TagWithJsonArgs => {
+            ToolFormatMode::TagWithTagged => {
                 let fun = &self.analysis.tools.function;
                 let arg = &self.analysis.tools.arguments;
                 let mut markers = BTreeMap::new();

@@ -6,10 +6,9 @@ use crate::graph::{
     copy_into, finite, l2_norm, resize_into, sigmoid, small_float,
 };
 use crate::kernels::pinned_gdn::{ChunkInput as Input, StateStepInput};
-use crate::kernels::prefill::ProjectionTile;
 use crate::kernels::{
-    RmsNormWeights, add_scaled_slice_in_place, gdn_wy_update_eight_rows, gdn_wy_update_four_rows,
-    scale_slice_into,
+    RmsNormWeights, RowParallelism, add_scaled_slice_in_place, gdn_wy_update_eight_rows,
+    gdn_wy_update_four_rows, scale_slice_into,
 };
 use crate::model::lora::Scratch as AdapterScratch;
 use crate::{Result, invalid};
@@ -1108,47 +1107,36 @@ fn flush_carry_single_head(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Head replay consumes disjoint slices from the folded layer tape and parallel worker pool."
-)]
 fn flush_carry_heads(
     layer_tape: &FoldedRecurrentLayerTape,
     previous: &[f32],
     matrix: &mut [f32],
     geometry: &Geometry,
     arithmetic: Arithmetic,
-    projector: &ProjectionTile,
-    _head_outputs: &mut Vec<f32>,
+    row_parallelism: &RowParallelism,
     kept: usize,
 ) -> Result<()> {
     let width = geometry.ssm_head;
     let head_state_len = width * width;
     let num_heads = geometry.ssm_values;
 
-    if projector.row_parallelism().workers() > 1 && num_heads > 1 {
-        return projector.row_parallelism().update_chunks(
-            matrix,
-            head_state_len,
-            |base_head, matrix_chunk| {
-                for (offset, head_matrix) in
-                    matrix_chunk.chunks_exact_mut(head_state_len).enumerate()
-                {
-                    let head_index = base_head + offset;
-                    let prev_head =
-                        &previous[head_index * head_state_len..(head_index + 1) * head_state_len];
-                    flush_carry_single_head(
-                        layer_tape,
-                        head_index,
-                        kept,
-                        arithmetic,
-                        prev_head,
-                        head_matrix,
-                    )?;
-                }
-                Ok(())
-            },
-        );
+    if row_parallelism.workers() > 1 && num_heads > 1 {
+        return row_parallelism.update_chunks(matrix, head_state_len, |base_head, matrix_chunk| {
+            for (offset, head_matrix) in matrix_chunk.chunks_exact_mut(head_state_len).enumerate() {
+                let head_index = base_head + offset;
+                let prev_head =
+                    &previous[head_index * head_state_len..(head_index + 1) * head_state_len];
+                flush_carry_single_head(
+                    layer_tape,
+                    head_index,
+                    kept,
+                    arithmetic,
+                    prev_head,
+                    head_matrix,
+                )?;
+            }
+            Ok(())
+        });
     }
     for (head_index, head_matrix) in matrix.chunks_exact_mut(head_state_len).enumerate() {
         let range = head_index * head_state_len..(head_index + 1) * head_state_len;
@@ -1171,8 +1159,7 @@ pub(super) fn flush_recurrent_carry_layer(
     delta: &mut LayerDelta,
     geometry: &Geometry,
     arithmetic: Arithmetic,
-    projector: &ProjectionTile,
-    head_outputs: &mut Vec<f32>,
+    row_parallelism: &RowParallelism,
 ) -> Result<()> {
     let kept = layer_tape.carried_len;
     if kept == 0 {
@@ -1212,8 +1199,7 @@ pub(super) fn flush_recurrent_carry_layer(
         matrix,
         geometry,
         arithmetic,
-        projector,
-        head_outputs,
+        row_parallelism,
         kept,
     )?;
     finite(matrix, "folded GDN state matrix")?;
@@ -2480,23 +2466,18 @@ mod tests {
                     convolution: Vec::new(),
                     matrix: Vec::new(),
                 };
-                let mut projector =
-                    ProjectionTile::with_backend(crate::kernels::MatvecBackend::Scalar);
-                projector.set_row_parallelism(crate::kernels::RowParallelism::new(workers)?);
-                let mut scratch_out = Vec::new();
+                let row_parallelism = RowParallelism::new(workers)?;
                 flush_recurrent_carry_layer(
                     &mut test_tape,
                     &mut state,
                     &mut delta,
                     &geometry,
                     arithmetic,
-                    &projector,
-                    &mut scratch_out,
+                    &row_parallelism,
                 )?;
                 let LayerState::Recurrent { matrix, .. } = state else {
                     return Err(invalid("expected recurrent state"));
                 };
-                assert_eq!(scratch_out, Vec::<f32>::new());
                 assert_eq!(
                     matrix.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     ref_matrix.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -2549,16 +2530,13 @@ mod tests {
             convolution: Vec::new(),
             matrix: Vec::new(),
         };
-        let projector = ProjectionTile::with_backend(crate::kernels::MatvecBackend::Scalar);
-        let mut scratch_out = Vec::new();
         let Err(err) = flush_recurrent_carry_layer(
             &mut tape,
             &mut state,
             &mut delta,
             &geometry,
             Arithmetic::Source,
-            &projector,
-            &mut scratch_out,
+            &RowParallelism::default(),
         ) else {
             return Err(invalid("invalid decay must fail carry flush"));
         };

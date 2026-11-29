@@ -72,7 +72,6 @@ pub(super) struct ChatToolCall {
 
 /// Content part descriptor retained for downstream chat providers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code, reason = "Exposed for Stage 3-4 chat_auto/chat providers")]
 pub(super) struct ChatContentPart {
     /// Part type (e.g. `"text"`).
     pub(super) part_type: String,

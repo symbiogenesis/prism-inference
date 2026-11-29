@@ -756,8 +756,7 @@ impl Qwen35 {
                                 delta,
                                 &self.geometry,
                                 self.arithmetic,
-                                &tile.projector,
-                                &mut tile.gdn_head_outputs,
+                                tile.projector.row_parallelism(),
                             )?;
                         }
                         rec_idx += 1;
@@ -970,7 +969,7 @@ impl Qwen35 {
             &mut self.workspace.deltas,
             &self.geometry,
             self.arithmetic,
-            &mut tile,
+            tile.projector.row_parallelism(),
             &mut folded,
         );
         if result.is_err() {
@@ -988,14 +987,14 @@ impl Qwen35 {
         deltas: &mut [LayerDelta],
         geometry: &Geometry,
         arithmetic: Arithmetic,
-        tile: &mut TiledPrefill,
+        row_parallelism: &RowParallelism,
         folded: &mut FoldedVerificationState,
     ) -> Result<()> {
         let rec_count = layers
             .iter()
             .filter(|layer| matches!(layer.attention, Attention::Recurrent(_)))
             .count();
-        if tile.projector.row_parallelism().workers() > 1
+        if row_parallelism.workers() > 1
             && folded.layers.len() >= 4
             && folded.layers.len() == rec_count
         {
@@ -1009,24 +1008,15 @@ impl Qwen35 {
                     tasks.push((state, delta, layer_tape));
                 }
             }
-            tile.projector
-                .row_parallelism()
-                .update_chunks(&mut tasks, 1, |_, chunk| {
-                    let serial_projector = ProjectionTile::default();
-                    let mut unused_outputs = Vec::new();
-                    for (state, delta, layer_tape) in chunk {
-                        gdn::flush_recurrent_carry_layer(
-                            layer_tape,
-                            state,
-                            delta,
-                            geometry,
-                            arithmetic,
-                            &serial_projector,
-                            &mut unused_outputs,
-                        )?;
-                    }
-                    Ok(())
-                })?;
+            row_parallelism.update_chunks(&mut tasks, 1, |_, chunk| {
+                let serial = RowParallelism::default();
+                for (state, delta, layer_tape) in chunk {
+                    gdn::flush_recurrent_carry_layer(
+                        layer_tape, state, delta, geometry, arithmetic, &serial,
+                    )?;
+                }
+                Ok(())
+            })?;
         } else {
             let mut rec_idx = 0_usize;
             for ((layer, state), delta) in layers.iter().zip(states).zip(deltas) {
@@ -1041,8 +1031,7 @@ impl Qwen35 {
                         delta,
                         geometry,
                         arithmetic,
-                        &tile.projector,
-                        &mut tile.gdn_head_outputs,
+                        row_parallelism,
                     )?;
                 }
             }
@@ -1529,8 +1518,7 @@ impl Qwen35 {
                         delta,
                         geometry,
                         arithmetic,
-                        &tile.projector,
-                        &mut tile.gdn_head_outputs,
+                        tile.projector.row_parallelism(),
                     )?;
                     gdn::recurrent_tile_folded(
                         weights,

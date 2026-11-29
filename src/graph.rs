@@ -7200,20 +7200,6 @@ fn copy_into(input: &[f32], output: &mut Vec<f32>) -> Result<()> {
     Ok(())
 }
 
-// Retain the unqualified copy/decay candidate in model-free controls only.
-// The complete matrix must be reserved fallibly by its test caller. Production
-// retains the previously released copy-then-scale path pending device evidence.
-#[cfg(test)]
-fn append_decayed_head<'a>(
-    previous: &[f32],
-    decay: f32,
-    output: &'a mut Vec<f32>,
-) -> &'a mut [f32] {
-    let start = output.len();
-    output.extend(previous.iter().map(|&element| element * decay));
-    &mut output[start..]
-}
-
 fn capacity<T>(count: usize) -> Result<Vec<T>> {
     if count
         .checked_mul(size_of::<T>())
@@ -7745,8 +7731,8 @@ mod tests {
 
     use super::{
         Arithmetic, Geometry, KV_PAGE_TOKENS, KvCache, LayerState, MAX_STATE_BYTES,
-        ProjectionScratch, Transforms, append_decayed_head, copy_state, dot, dot_f16,
-        half_to_float, restore_state, rope, rope_frequencies, rope_frequencies_mrope,
+        ProjectionScratch, Transforms, copy_state, dot, dot_f16, half_to_float, restore_state,
+        rope, rope_frequencies, rope_frequencies_mrope,
     };
     use crate::Result;
     use crate::kernels::half_bits;
@@ -7860,21 +7846,25 @@ mod tests {
         ];
         let previous = values.repeat(3);
         let original: Vec<_> = previous.iter().map(|value| value.to_bits()).collect();
+        let key = [0.0; 12];
         let mut scratch = vec![f32::NAN; previous.len() + 7];
         let allocation = scratch.as_ptr();
+        super::resize_into(previous.len(), &mut scratch)?;
+        let arithmetic = Arithmetic::PinnedSwift;
         for decays in [[1.0, 0.5, 0.0], [0.0, 1.0, 0.5]] {
-            // Keep the prior copy-then-scale algorithm as a bitwise reference,
-            // with different decays per head and a partly filled old workspace.
+            // Compare the serving path with independent copy-then-scale arithmetic.
             let mut reference = previous.clone();
             for (head, decay) in reference.chunks_exact_mut(values.len()).zip(decays) {
                 for element in head {
                     *element *= decay;
                 }
             }
-            super::prepare(&mut scratch, previous.len())?;
-            for (head, decay) in previous.chunks_exact(values.len()).zip(decays) {
-                let staged = append_decayed_head(head, decay, &mut scratch);
-                assert_eq!(staged.len(), values.len());
+            for ((head, staged), decay) in previous
+                .chunks_exact(values.len())
+                .zip(scratch.chunks_exact_mut(values.len()))
+                .zip(decays)
+            {
+                arithmetic.gdn_decay_and_dot_from(head, staged, &key, decay)?;
             }
             assert_eq!(scratch.as_ptr(), allocation);
             assert_eq!(
@@ -7897,9 +7887,16 @@ mod tests {
         }
         // A later state-validation error may leave provisional scratch dirty;
         // the immutable committed matrix and a subsequent retry remain exact.
-        super::prepare(&mut scratch, previous.len())?;
-        append_decayed_head(&previous, f32::MAX, &mut scratch);
-        assert!(super::finite(&scratch, "provisional GDN state").is_err());
+        assert!(
+            arithmetic
+                .gdn_decay_and_dot_from(
+                    &previous[..values.len()],
+                    &mut scratch[..values.len()],
+                    &key,
+                    f32::MAX,
+                )
+                .is_err()
+        );
         assert_eq!(
             previous
                 .iter()
@@ -7907,8 +7904,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             original
         );
-        super::prepare(&mut scratch, previous.len())?;
-        append_decayed_head(&previous, 1.0, &mut scratch);
+        for (head, staged) in previous
+            .chunks_exact(values.len())
+            .zip(scratch.chunks_exact_mut(values.len()))
+        {
+            arithmetic.gdn_decay_and_dot_from(head, staged, &key, 1.0)?;
+        }
         assert_eq!(
             scratch
                 .iter()

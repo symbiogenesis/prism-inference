@@ -126,6 +126,13 @@ impl<'a, const G: usize> PreparedQueryGroup<'a, G> {
 
     /// Materializes widened binary64 query vectors and NEON codebook tables once
     /// on the caller's stack for repeated multi-page row scans.
+    #[cfg_attr(
+        not(target_arch = "aarch64"),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "Native NEON scanner construction prepares tables at runtime."
+        )
+    )]
     #[must_use]
     pub fn scanner(&self) -> PreparedQueryGroupScanner<'a, G> {
         PreparedQueryGroupScanner {
@@ -340,6 +347,13 @@ impl<'a, const G: usize> PreparedQueryPair<'a, G> {
 
     /// Materializes widened binary64 query pairs and NEON codebook tables once
     /// on the caller's stack for repeated multi-page row scans.
+    #[cfg_attr(
+        not(target_arch = "aarch64"),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "Native NEON scanner construction prepares tables at runtime."
+        )
+    )]
     #[must_use]
     pub fn scanner(&self) -> PreparedQueryPairScanner<'a, G> {
         PreparedQueryPairScanner {

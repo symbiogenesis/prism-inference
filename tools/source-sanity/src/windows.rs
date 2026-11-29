@@ -691,7 +691,7 @@ mod tests {
     fn selects_only_the_required_shell_checks() -> Result<()> {
         let paths = ["README.md".into(), "src/lib.rs".into()];
         let checks = ShellChecks::select(&paths)?;
-        assert!(checks.scripts.is_empty());
+        assert_eq!(checks.scripts, [] as [&str; 0]);
         assert!(!checks.workflows);
 
         let paths = [

@@ -145,6 +145,25 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
           key: ${{ steps.downloads.outputs.cache-primary-key }}
+      - name: Prepare exact workspace package selectors for Foundation Cargo
+        if: matrix.lane == 'checks' || startsWith(matrix.lane, 'correctness-')
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $cargo = (Get-Command cargo.exe -CommandType Application).Source
+          $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
+          $adapter = Join-Path $env:RUNNER_TEMP 'PrismFoundationCargo'
+          [void][IO.Directory]::CreateDirectory($adapter)
+          $metadata = Join-Path $adapter 'metadata.json'
+          & $cargo +nightly-2026-11-09 metadata --manifest-path $manifest --no-deps --format-version 1 --locked --offline |
+            Set-Content -LiteralPath $metadata -Encoding utf8NoBOM
+          & $cargo +nightly-2026-11-09 build --manifest-path $manifest --locked --offline --package prism-source-sanity --bin prism-ci-cargo --target $env:CARGO_BUILD_TARGET
+          Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "$env:CARGO_BUILD_TARGET/debug/prism-ci-cargo.exe") -Destination (Join-Path $adapter 'cargo.exe')
+          "PRISM_FOUNDATION_REAL_CARGO=$cargo" >> $env:GITHUB_ENV
+          "PRISM_FOUNDATION_CARGO_METADATA=$metadata" >> $env:GITHUB_ENV
+          "PRISM_FOUNDATION_CARGO_ADAPTER=$adapter" >> $env:GITHUB_ENV
       - name: Check affected Rust formatting, Clippy and documentation
         if: matrix.lane == 'checks'
         shell: pwsh
@@ -153,6 +172,8 @@ jobs:
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          $env:PRISM_FOUNDATION_ORIGINAL_PATH = $env:Path
+          $env:Path = "$env:PRISM_FOUNDATION_CARGO_ADAPTER;$env:Path"
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
           $packages = @($env:PRISM_PACKAGES | ConvertFrom-Json)
           $selection = @($packages | ForEach-Object { '--package'; $_ })
@@ -170,6 +191,8 @@ jobs:
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          $env:PRISM_FOUNDATION_ORIGINAL_PATH = $env:Path
+          $env:Path = "$env:PRISM_FOUNDATION_CARGO_ADAPTER;$env:Path"
           $index = [int]($env:PRISM_LANE -replace '^correctness-', '')
           Start-Transcript -LiteralPath (Join-Path $env:PRISM_CHECK_EVIDENCE 'correctness.log') | Out-Null
           try {

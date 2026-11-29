@@ -55,10 +55,10 @@ impl Layout {
 }
 
 #[derive(Debug)]
-struct Entry {
+struct CacheEntry {
     layout: Layout,
-    owner: usize,
-    bytes: Vec<u8>,
+    owner_identity: usize,
+    payload: Vec<u8>,
 }
 
 /// Bounded cache of immutable B-vector payloads and caller-owned identities.
@@ -74,7 +74,7 @@ struct Entry {
 /// `usize::MAX` rather than overflowing in extremely long-running callers.
 #[derive(Debug, Default)]
 pub struct Pool {
-    entries: Vec<Entry>,
+    entries: Vec<CacheEntry>,
     cached_bytes: usize,
     shared_tensors: usize,
     shared_bytes: usize,
@@ -107,14 +107,14 @@ impl Pool {
         if !layout.eligible() || bytes.len() != layout.byte_len {
             return None;
         }
-        let owner = self
+        let owner_identity = self
             .entries
             .iter()
-            .find(|entry| entry.layout == *layout && entry.bytes == bytes)?
-            .owner;
+            .find(|entry| entry.layout == *layout && entry.payload == bytes)?
+            .owner_identity;
         self.shared_tensors = self.shared_tensors.saturating_add(1);
         self.shared_bytes = self.shared_bytes.saturating_add(bytes.len());
-        Some(owner)
+        Some(owner_identity)
     }
 
     /// Retains an eligible owner if both cache budgets and allocations permit.
@@ -127,8 +127,8 @@ impl Pool {
     /// allocation failure. No sharing counters change. The payload is copied,
     /// so subsequent caller changes to the supplied slice do not affect it.
     #[must_use]
-    pub fn remember(&mut self, layout: &Layout, bytes: &[u8], owner: usize) -> bool {
-        if owner == 0
+    pub fn remember(&mut self, layout: &Layout, bytes: &[u8], owner_identity: usize) -> bool {
+        if owner_identity == 0
             || !layout.eligible()
             || bytes.len() != layout.byte_len
             || self.entries.len() >= MAX_ENTRIES
@@ -136,7 +136,7 @@ impl Pool {
             || self
                 .entries
                 .iter()
-                .any(|entry| entry.layout == *layout && entry.bytes == bytes)
+                .any(|entry| entry.layout == *layout && entry.payload == bytes)
         {
             return false;
         }
@@ -148,10 +148,10 @@ impl Pool {
             return false;
         }
         copy.extend_from_slice(bytes);
-        self.entries.push(Entry {
+        self.entries.push(CacheEntry {
             layout: *layout,
-            owner,
-            bytes: copy,
+            owner_identity,
+            payload: copy,
         });
         self.cached_bytes += bytes.len();
         true

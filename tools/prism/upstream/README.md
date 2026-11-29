@@ -21,7 +21,10 @@ safe Rust reference providers in `tests/upstream_prism/` (`0` checked-in C++ fil
 checked-in C files, and `0` CMake files remain in Prism). Generators, expected
 values, assertions and tolerances belong to the safe Rust harness. Protocols are
 defined in [PROTOCOL.md](PROTOCOL.md) and [common/PROTOCOL.md](common/PROTOCOL.md).
-These providers stay separate from production Prism code solely so conformance tests cannot share engine bugs; clean-room reimplementation against license-compatible upstream sources (MIT/Apache-2.0) is not required provided upstream notices are retained.
+These providers stay separate from production Prism code solely so conformance
+tests cannot share engine bugs; clean-room reimplementation against
+license-compatible upstream sources (MIT/Apache-2.0) is not required provided
+upstream notices are retained.
 
 `reference-patches.lock.json` binds historical patch digests
 by original/corrected/patch hashes. Only verified external translation units were

@@ -20,7 +20,6 @@ use bonsai_prism_runtime::{
 };
 use std::{path::Path, sync::Arc, time::Instant};
 
-#[cfg(windows)]
 mod platform {
     use super::{
         AdmittedChat, Arc, BranchCheckpoints, Cancellation, Completion, Engine, Instant,
@@ -303,9 +302,7 @@ mod platform {
     )]
     pub(crate) struct VulkanSwiftSession {
         owner: Arc<()>,
-        model_path: PathBuf,
         representation: Representation,
-        daisyrose_lora: Option<(PathBuf, u64, String)>,
         secondary_adapter_identity: Option<Arc<str>>,
         secondary_adapter_max_rank: Option<u16>,
         residual_projection_sha256: Option<Arc<str>>,
@@ -334,34 +331,6 @@ mod platform {
     }
 
     impl VulkanSwiftSession {
-        #[cfg(test)]
-        #[expect(
-            clippy::too_many_arguments,
-            reason = "Matches SwiftSession::load_profile_with_adapters configuration boundary cleanly."
-        )]
-        pub(crate) fn load_profile_with_adapters(
-            path: &Path,
-            representation: Representation,
-            multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
-            seed: u32,
-            row_workers: usize,
-            context_tokens: usize,
-            prompt_reuse: PromptReuse,
-            branch_checkpoints: BranchCheckpoints,
-        ) -> RuntimeResult<Self> {
-            Self::load_profile_with_all_adapters(
-                path,
-                representation,
-                multi_rank_adapter,
-                None,
-                seed,
-                row_workers,
-                context_tokens,
-                prompt_reuse,
-                branch_checkpoints,
-            )
-        }
-
         #[expect(
             clippy::too_many_arguments,
             reason = "Matches SwiftSession::load_profile_with_all_adapters configuration boundary cleanly."
@@ -410,19 +379,15 @@ mod platform {
                 .filter(|&dim| dim > 0)
                 .ok_or_else(|| runtime_invalid("missing valid token_embd.weight dimensions"))?;
 
-            let (
-                multi_rank_model,
-                daisyrose_lora,
-                secondary_adapter_identity,
-                secondary_adapter_max_rank,
-            ) = match multi_rank_adapter {
-                Some(spec) => {
-                    let (loaded, meta, id, max_rank) =
-                        load_verified_multi_rank_adapter(&model, spec)?;
-                    (Some(loaded), Some(meta), Some(id), Some(max_rank))
-                }
-                None => (None, None, None, None),
-            };
+            let (multi_rank_model, secondary_adapter_identity, secondary_adapter_max_rank) =
+                match multi_rank_adapter {
+                    Some(spec) => {
+                        let (loaded, id, max_rank) =
+                            load_verified_multi_rank_adapter(&model, spec)?;
+                        (Some(loaded), Some(id), Some(max_rank))
+                    }
+                    None => (None, None, None),
+                };
             let (residual_model, residual_projection_sha256) = match residual_projection {
                 Some(spec) => {
                     let loaded = ResidualProjection::from_file_verified(
@@ -445,9 +410,7 @@ mod platform {
 
             Ok(Self {
                 owner: Arc::new(()),
-                model_path: path.to_path_buf(),
                 representation,
-                daisyrose_lora,
                 secondary_adapter_identity,
                 secondary_adapter_max_rank,
                 residual_projection_sha256,
@@ -745,7 +708,6 @@ mod platform {
             if placement != Placement::Vulkan {
                 return Err(NativeBackendError::Configuration);
             }
-            let _ = (&self.model_path, &self.daisyrose_lora);
             WORKER_VULKAN_RUNTIME.with_borrow_mut(|slot| {
                 let _ = slot.take();
             });
@@ -1064,18 +1026,13 @@ mod platform {
         Ok(0)
     }
 
-    type VerifiedMultiRank = (Model, (PathBuf, u64, String), Arc<str>, u16);
-
     fn load_verified_multi_rank_adapter(
         model: &Model,
         spec: MultiRankAdapterSpec<'_>,
-    ) -> RuntimeResult<VerifiedMultiRank> {
-        if !spec.path.is_absolute()
-            || spec.bytes == 0
-            || MultiRankAdapter::DEFAULT_MEMORY_LIMIT == 0
-        {
+    ) -> RuntimeResult<(Model, Arc<str>, u16)> {
+        if !spec.path.is_absolute() || spec.bytes == 0 {
             return Err(runtime_invalid(
-                "multi-rank adapter requires an absolute path, positive byte length, and memory limit",
+                "multi-rank adapter requires an absolute path and a positive byte length",
             ));
         }
         let loaded = Model::load(
@@ -1087,8 +1044,7 @@ mod platform {
         let validated = MultiRankAdapter::from_model(model, &loaded, MultiRankPolicy::NpuFriendly)?;
         let id: Arc<str> = Arc::from(validated.identity());
         let max_rank = u16::try_from(validated.max_rank())?;
-        let meta = (spec.path.to_path_buf(), spec.bytes, spec.sha256.to_owned());
-        Ok((loaded, meta, id, max_rank))
+        Ok((loaded, id, max_rank))
     }
 
     fn default_vulkan_pipeline_cache_path() -> PathBuf {
@@ -1178,141 +1134,12 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
-mod platform {
-    use super::{
-        AdmittedChat, BranchCheckpoints, Cancellation, Completion, Engine, Instant, ModelProfile,
-        MultiRankAdapterSpec, NativeBackendError, Path, PendingChat, Placement, ProjectionStartup,
-        PromptReuse, Representation, ResidualProjectionSpec, TextEvent, WorkerOptions,
-    };
-
-    pub(in super::super) struct VulkanPreparedChat {
-        admitted: AdmittedChat,
-    }
-
-    #[expect(
-        clippy::redundant_pub_crate,
-        reason = "Crate-internal re-export to native_child satisfies unreachable_pub."
-    )]
-    pub(crate) struct VulkanSwiftSession;
-
-    impl VulkanSwiftSession {
-        #[expect(
-            clippy::too_many_arguments,
-            clippy::missing_const_for_fn,
-            reason = "Non-Windows stub matches the Windows VulkanSwiftSession loader signature."
-        )]
-        pub(crate) fn load_profile_with_adapters(
-            path: &Path,
-            representation: Representation,
-            multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
-            seed: u32,
-            row_workers: usize,
-            context_tokens: usize,
-            prompt_reuse: PromptReuse,
-            branch_checkpoints: BranchCheckpoints,
-        ) -> bonsai_prism_runtime::Result<Self> {
-            Self::load_profile_with_all_adapters(
-                path,
-                representation,
-                multi_rank_adapter,
-                None,
-                seed,
-                row_workers,
-                context_tokens,
-                prompt_reuse,
-                branch_checkpoints,
-            )
-        }
-
-        #[expect(
-            clippy::too_many_arguments,
-            clippy::missing_const_for_fn,
-            reason = "Non-Windows stub matches the Windows VulkanSwiftSession loader signature."
-        )]
-        pub(crate) fn load_profile_with_all_adapters(
-            _path: &Path,
-            _representation: Representation,
-            _multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
-            _residual_projection: Option<ResidualProjectionSpec<'_>>,
-            _seed: u32,
-            _row_workers: usize,
-            _context_tokens: usize,
-            _prompt_reuse: PromptReuse,
-            _branch_checkpoints: BranchCheckpoints,
-        ) -> bonsai_prism_runtime::Result<Self> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "Adreno Vulkan batched session requires Windows",
-            )
-            .into())
-        }
-
-        #[must_use]
-        pub(crate) const fn seed(&self) -> u32 {
-            0
-        }
-    }
-
-    impl Engine for VulkanSwiftSession {
-        type Prepared = VulkanPreparedChat;
-
-        fn profile(&self) -> Result<ModelProfile, NativeBackendError> {
-            Err(NativeBackendError::Configuration)
-        }
-
-        fn prepare(&self, _pending: PendingChat) -> Result<Self::Prepared, NativeBackendError> {
-            Err(NativeBackendError::Engine)
-        }
-
-        fn properties(prepared: &Self::Prepared) -> (usize, bool, bool, &[u8]) {
-            (
-                0,
-                prepared.admitted.streams_response(),
-                false,
-                prepared.admitted.backend_body(),
-            )
-        }
-
-        fn complete(
-            &mut self,
-            _prepared: &Self::Prepared,
-            _cancel: &Cancellation,
-            _deadline: Option<Instant>,
-            _emit: impl FnMut(TextEvent<'_>) -> bonsai_prism_runtime::Result<()>,
-        ) -> bonsai_prism_runtime::Result<Completion> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "Adreno Vulkan batched session requires Windows",
-            )
-            .into())
-        }
-
-        fn reset(&mut self) -> bonsai_prism_runtime::Result<()> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "Adreno Vulkan batched session requires Windows",
-            )
-            .into())
-        }
-
-        fn initialize_worker_thread_with_options(
-            &mut self,
-            _placement: Placement,
-            _options: &WorkerOptions,
-        ) -> Result<ProjectionStartup, NativeBackendError> {
-            Err(NativeBackendError::Configuration)
-        }
-    }
-}
-
-#[cfg(any(windows, test))]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "Crate-internal re-export to native_child satisfies unreachable_pub."
 )]
 pub(crate) use platform::VulkanSwiftSession;
-#[cfg(all(windows, test))]
+#[cfg(test)]
 pub(super) use platform::{
     AdapterScaleAction, compute_active_resident_weights, decide_adapter_scale_action,
 };

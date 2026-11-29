@@ -3706,9 +3706,10 @@ fn vulkan_session_load_rejects_invalid_profiles_without_gpu() {
 
     let missing_path = std::env::temp_dir().join("nonexistent-batched-vulkan-model.gguf");
     assert!(
-        VulkanSwiftSession::load_profile_with_adapters(
+        VulkanSwiftSession::load_profile_with_all_adapters(
             &missing_path,
             Representation::Bonsai25Pq2,
+            None,
             None,
             7,
             0,
@@ -3719,9 +3720,10 @@ fn vulkan_session_load_rejects_invalid_profiles_without_gpu() {
         .is_err()
     );
     assert!(
-        VulkanSwiftSession::load_profile_with_adapters(
+        VulkanSwiftSession::load_profile_with_all_adapters(
             &missing_path,
             Representation::Bonsai25Pq2,
+            None,
             None,
             7,
             1,
@@ -3732,9 +3734,10 @@ fn vulkan_session_load_rejects_invalid_profiles_without_gpu() {
         .is_err()
     );
     assert!(
-        VulkanSwiftSession::load_profile_with_adapters(
+        VulkanSwiftSession::load_profile_with_all_adapters(
             &missing_path,
             Representation::Bonsai25Pq2,
+            None,
             None,
             7,
             1,

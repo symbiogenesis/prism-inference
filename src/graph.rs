@@ -21,7 +21,10 @@ use crate::kernels::{
     rms_norm_pinned_into, round_f16_slice, row, row_into, scale_slice_into, silu,
     softmax_round_f16,
 };
-use crate::model::lora::{MultiRankAdapter, Scratch as AdapterScratch};
+use crate::model::lora::{
+    MultiRankAdapter, ResidualProjection, ResidualProjectionConfig, ResidualProjectionSite,
+    Scratch as AdapterScratch,
+};
 use crate::model::{Model, Tensor};
 use crate::{Decoder, Result, invalid};
 
@@ -1519,6 +1522,8 @@ struct Workspace {
 pub(super) struct ActiveAdapters<'a> {
     pub(super) multi_rank: Option<&'a MultiRankAdapter>,
     pub(super) multi_rank_scale: f32,
+    pub(super) residual_projection: Option<&'a ResidualProjection>,
+    pub(super) residual_projection_config: ResidualProjectionConfig,
 }
 
 impl ActiveAdapters<'_> {
@@ -1541,6 +1546,59 @@ impl ActiveAdapters<'_> {
 
     pub(super) fn affects_any(self, tensors: &[&Tensor]) -> bool {
         self.affects_multi_rank_any(tensors)
+    }
+
+    pub(super) const fn applies_residual_to_layer(
+        self,
+        layer_idx: usize,
+        site: ResidualProjectionSite,
+    ) -> bool {
+        self.residual_projection.is_some()
+            && self
+                .residual_projection_config
+                .applies_to_layer(layer_idx, site)
+    }
+
+    pub(super) fn apply_residual_layer(
+        self,
+        layer_idx: usize,
+        site: ResidualProjectionSite,
+        target: &mut [f32],
+    ) -> Result<()> {
+        if let Some(proj) = self.residual_projection
+            && self
+                .residual_projection_config
+                .applies_to_layer(layer_idx, site)
+        {
+            proj.apply_in_place(
+                target,
+                self.residual_projection_config.alpha,
+                self.residual_projection_config.norm_preserving,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_residual_layer_rows(
+        self,
+        layer_idx: usize,
+        site: ResidualProjectionSite,
+        rows: &mut [Vec<f32>],
+    ) -> Result<()> {
+        if let Some(proj) = self.residual_projection
+            && self
+                .residual_projection_config
+                .applies_to_layer(layer_idx, site)
+        {
+            for row in rows {
+                proj.apply_in_place(
+                    row,
+                    self.residual_projection_config.alpha,
+                    self.residual_projection_config.norm_preserving,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn apply_linear(
@@ -2630,6 +2688,8 @@ pub struct Qwen35 {
     transforms: Transforms,
     multi_rank_adapter: Option<MultiRankAdapter>,
     multi_rank_adapter_scale: f32,
+    residual_projection: Option<ResidualProjection>,
+    residual_projection_config: ResidualProjectionConfig,
     layers: Vec<Layer>,
     state: Vec<LayerState>,
     workspace: Workspace,
@@ -2826,6 +2886,8 @@ impl Qwen35 {
         ActiveAdapters {
             multi_rank: self.multi_rank_adapter.as_ref(),
             multi_rank_scale: self.multi_rank_adapter_scale,
+            residual_projection: self.residual_projection.as_ref(),
+            residual_projection_config: self.residual_projection_config,
         }
     }
 
@@ -2837,6 +2899,71 @@ impl Qwen35 {
         } else {
             None
         }
+    }
+
+    /// Current runtime residual projection configuration, or `None` when none is loaded.
+    #[must_use]
+    pub const fn residual_projection_config(&self) -> Option<ResidualProjectionConfig> {
+        if self.residual_projection.is_some() {
+            Some(self.residual_projection_config)
+        } else {
+            None
+        }
+    }
+
+    /// Current runtime residual projection scale, or `None` when none is loaded.
+    #[must_use]
+    pub const fn residual_projection_scale(&self) -> Option<f32> {
+        if self.residual_projection.is_some() {
+            Some(self.residual_projection_config.alpha)
+        } else {
+            None
+        }
+    }
+
+    /// Verified raw direction SHA-256 hex digest when a residual projection is attached.
+    #[must_use]
+    pub fn residual_projection_sha256(&self) -> Option<&str> {
+        self.residual_projection
+            .as_ref()
+            .map(ResidualProjection::raw_sha256)
+    }
+
+    /// Consumes an empty decoder and attaches a verified runtime [`ResidualProjection`].
+    ///
+    /// Preserves checkpoints isolation by binding the direction digest and validated
+    /// configuration into `identity` and renewing `provenance`.
+    ///
+    /// # Errors
+    /// Rejects nonempty/inconsistent graphs, embedding width mismatches, or invalid configs.
+    pub fn with_residual_projection(
+        mut self,
+        projection: ResidualProjection,
+        config: ResidualProjectionConfig,
+    ) -> Result<Self> {
+        if self.position != 0 || !self.state_consistent {
+            return Err(invalid(
+                "attaching a residual projection requires an empty consistent graph",
+            ));
+        }
+        if projection.dim() != self.geometry.embedding {
+            return Err(invalid(
+                "residual projection dimension does not match model embedding width",
+            ));
+        }
+        let validated = config.validate(self.layers.len())?;
+        let identity = self.build_extended_identity(
+            self.multi_rank_adapter
+                .as_ref()
+                .map(|adapter| (adapter, self.multi_rank_adapter_scale)),
+            Some((&projection, validated)),
+            self.transforms.compacted_ffn.identity_suffix.as_deref(),
+        )?;
+        self.residual_projection = Some(projection);
+        self.residual_projection_config = validated;
+        self.identity = identity;
+        self.provenance = Arc::new(());
+        Ok(self)
     }
 
     /// Net packed FFN weight bytes reclaimed by [`Self::with_compacted_ffn`].
@@ -2851,8 +2978,14 @@ impl Qwen35 {
                 "multi-rank graph identity is missing its adapter contract",
             ));
         }
+        if self.residual_projection.is_some() && !self.identity.contains(":residual-proj-v1:") {
+            return Err(invalid(
+                "residual projection graph identity is missing its adapter contract",
+            ));
+        }
         let cutoff = [
             ":multi-rank-lora-v1:",
+            ":residual-proj-v1:",
             ":w8-compacted-ffn-v1:",
             ":cpu-tiled-ffn-v1:",
         ]
@@ -2866,13 +2999,16 @@ impl Qwen35 {
     fn build_extended_identity(
         &self,
         multi_rank: Option<(&MultiRankAdapter, f32)>,
+        residual_projection: Option<(&ResidualProjection, ResidualProjectionConfig)>,
         compacted_suffix: Option<&str>,
     ) -> Result<String> {
         let base_identity = self.base_identity_before_extensions()?;
         let mr_extra = multi_rank.map_or(0, |(adapter, _)| adapter.execution_identity().len() + 32);
+        let rp_extra = residual_projection
+            .map_or(0, |(proj, _)| proj.execution_identity().len() + 64);
         let compact_extra = compacted_suffix.map_or(0, str::len);
         let mut identity = String::new();
-        identity.try_reserve_exact(base_identity.len() + mr_extra + compact_extra)?;
+        identity.try_reserve_exact(base_identity.len() + mr_extra + rp_extra + compact_extra)?;
         identity.push_str(base_identity);
         if let Some((adapter, scale)) = multi_rank {
             write!(
@@ -2880,6 +3016,21 @@ impl Qwen35 {
                 ":multi-rank-lora-v1:{}:{:08x}",
                 adapter.execution_identity(),
                 scale.to_bits()
+            )?;
+        }
+        if let Some((proj, cfg)) = residual_projection {
+            let layer_min = cfg
+                .layer_min
+                .map_or_else(|| "all".to_owned(), |value| value.to_string());
+            let layer_max = cfg
+                .layer_max
+                .map_or_else(|| "all".to_owned(), |value| value.to_string());
+            write!(
+                identity,
+                ":residual-proj-v1:{}:{:08x}:{:02x}:{layer_min}:{layer_max}",
+                proj.execution_identity(),
+                cfg.alpha.to_bits(),
+                cfg.identity_flags(),
             )?;
         }
         if let Some(suffix) = compacted_suffix {
@@ -3008,6 +3159,9 @@ impl Qwen35 {
             compacted_mr
                 .as_ref()
                 .map(|adapter| (adapter, self.multi_rank_adapter_scale)),
+            self.residual_projection
+                .as_ref()
+                .map(|proj| (proj, self.residual_projection_config)),
             Some(&compacted_suffix),
         )?;
 
@@ -3036,8 +3190,9 @@ impl Qwen35 {
 
     /// Clears all live state and updates the active multi-rank adapter scale.
     ///
-    /// Preserves loaded weights/factors and renews checkpoint provenance so prior
-    /// checkpoints cannot be restored across any adapter-scale transition.
+    /// Preserves loaded weights/factors and any active residual projection config,
+    /// and renews checkpoint provenance so prior checkpoints cannot be restored
+    /// across any adapter-scale transition.
     ///
     /// # Errors
     /// Rejects scale arguments that do not match the loaded adapter set, scales
@@ -3048,6 +3203,48 @@ impl Qwen35 {
                 "adapter scale requires a loaded multi-rank adapter",
             ));
         }
+        let residual_cfg = self
+            .residual_projection
+            .as_ref()
+            .map(|_| self.residual_projection_config);
+        self.reset_with_adapters(multi_rank_scale, residual_cfg)
+    }
+
+    /// Clears all live state and updates the active residual projection configuration.
+    ///
+    /// Preserves any loaded multi-rank adapter scale and renews checkpoint provenance.
+    ///
+    /// # Errors
+    /// Rejects when no residual projection is loaded or when `config` fails validation.
+    pub fn reset_with_residual_projection(
+        &mut self,
+        config: ResidualProjectionConfig,
+    ) -> Result<()> {
+        if self.residual_projection.is_none() {
+            return Err(invalid(
+                "residual projection config update requires a loaded direction",
+            ));
+        }
+        let mr_scale = self
+            .multi_rank_adapter
+            .as_ref()
+            .map(|_| self.multi_rank_adapter_scale);
+        self.reset_with_adapters(mr_scale, Some(config))
+    }
+
+    /// Clears all live state and updates both multi-rank `LoRA` and residual projection settings.
+    ///
+    /// # Errors
+    /// Rejects missing loaded adapters for supplied settings, out-of-range scales or layer bounds,
+    /// malformed graph identity, or allocation failures.
+    pub fn reset_with_adapters(
+        &mut self,
+        multi_rank_scale: Option<f32>,
+        residual_config: Option<ResidualProjectionConfig>,
+    ) -> Result<()> {
+        if self.multi_rank_adapter.is_none() && self.residual_projection.is_none() {
+            return Err(invalid("adapter scale requires a loaded adapter"));
+        }
         let resolved_mr = match (&self.multi_rank_adapter, multi_rank_scale) {
             (Some(_), Some(scale)) => {
                 MultiRankAdapter::validate_scale(scale)?;
@@ -3056,11 +3253,31 @@ impl Qwen35 {
             (Some(_), None) => {
                 return Err(invalid("multi-rank adapter requires a multi-rank scale"));
             }
-            (None, _) => None,
+            (None, Some(_)) => {
+                return Err(invalid(
+                    "multi-rank scale requires a loaded multi-rank adapter",
+                ));
+            }
+            (None, None) => None,
+        };
+        let resolved_rp = match (&self.residual_projection, residual_config) {
+            (Some(_), Some(cfg)) => Some(cfg.validate(self.layers.len())?),
+            (Some(_), None) => {
+                return Err(invalid(
+                    "residual projection requires a residual projection config",
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(invalid(
+                    "residual projection config requires a loaded residual direction",
+                ));
+            }
+            (None, None) => None,
         };
 
         let identity = self.build_extended_identity(
             self.multi_rank_adapter.as_ref().zip(resolved_mr),
+            self.residual_projection.as_ref().zip(resolved_rp),
             self.transforms.compacted_ffn.identity_suffix.as_deref(),
         )?;
         let provenance = Arc::new(());
@@ -3068,6 +3285,9 @@ impl Qwen35 {
         self.identity = identity;
         if let Some(scale) = resolved_mr {
             self.multi_rank_adapter_scale = scale;
+        }
+        if let Some(cfg) = resolved_rp {
+            self.residual_projection_config = cfg;
         }
         self.provenance = provenance;
         Ok(())
@@ -3565,6 +3785,8 @@ impl Qwen35 {
             transforms,
             multi_rank_adapter: None,
             multi_rank_adapter_scale: 0.0,
+            residual_projection: None,
+            residual_projection_config: ResidualProjectionConfig::disabled(),
             layers,
             state,
             workspace: Workspace {
@@ -3900,6 +4122,131 @@ impl Qwen35 {
     pub const fn mrope_position(&self) -> usize {
         self.mrope_position
     }
+}
+
+/// Per-layer cosine alignment `|<h_l, d>| / ||h_l||` captured during one token evaluation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResidualAlignmentTrace {
+    /// Cosine alignment on the residual stream immediately after token embedding lookup.
+    pub embedding: f32,
+    /// Cosine alignment at the end of each decoder block `0..num_layers`.
+    pub layers: Vec<f32>,
+}
+
+struct ResidualAlignmentCollector<'a> {
+    direction: &'a ResidualProjection,
+    layers: Vec<f32>,
+    combined_scratch: Vec<f32>,
+}
+
+impl<'a> ResidualAlignmentCollector<'a> {
+    fn new(direction: &'a ResidualProjection, num_layers: usize, width: usize) -> Result<Self> {
+        let mut layers = Vec::new();
+        layers.try_reserve_exact(num_layers)?;
+        let mut combined_scratch = Vec::new();
+        combined_scratch.try_reserve_exact(width)?;
+        Ok(Self {
+            direction,
+            layers,
+            combined_scratch,
+        })
+    }
+
+    fn record_residual(&mut self, hidden: &[f32], pending: Option<&[f32]>) -> Result<()> {
+        let cos = if let Some(delta) = pending {
+            self.combined_scratch.clear();
+            for (&h, &a) in hidden.iter().zip(delta.iter()) {
+                self.combined_scratch.push(h + a);
+            }
+            self.direction.cosine_alignment(&self.combined_scratch)?
+        } else {
+            self.direction.cosine_alignment(hidden)?
+        };
+        self.layers.push(cos);
+        Ok(())
+    }
+}
+
+impl Qwen35 {
+    /// Evaluates one token and records `|<h_l, d>| / ||h_l||` across embedding and every layer.
+    ///
+    /// # Errors
+    /// Rejects invalid tokens, mismatched direction width, failed evaluation, or state inconsistency.
+    pub fn evaluate_with_residual_alignment(
+        &mut self,
+        token: u32,
+        probe_dir: &ResidualProjection,
+        logits: Option<&mut Vec<f32>>,
+    ) -> Result<ResidualAlignmentTrace> {
+        if probe_dir.dim() != self.geometry.embedding {
+            return Err(invalid(
+                "residual alignment direction width does not match embedding dimension",
+            ));
+        }
+        if self.has_pending_folded_verification() {
+            return Err(invalid(
+                "folded verification state must be committed or flushed before alignment probe",
+            ));
+        }
+        if !self.state_consistent {
+            return Err(invalid(
+                "decoder state is inconsistent after failed evaluation and requires reset or restore",
+            ));
+        }
+        let token_idx = usize::try_from(token)?;
+        if token_idx >= self.vocabulary || self.position >= self.context_limit {
+            return Err(invalid(
+                "token is outside the vocabulary or context is exhausted",
+            ));
+        }
+        let mut collector = ResidualAlignmentCollector::new(
+            probe_dir,
+            self.layers.len(),
+            self.geometry.embedding,
+        )?;
+        let hidden = &mut self.workspace.hidden;
+        self.embedding
+            .row_into(token_idx, hidden, &mut self.workspace.projection.trellis.tmp)?;
+        if self.transforms.inverse_embedding {
+            self.transforms.rotate_with_parallelism(
+                hidden,
+                self.workspace.projection.matvec.row_parallelism(),
+            )?;
+            self.transforms.sign(hidden);
+        }
+        if let Some(proj) = &self.residual_projection
+            && self.residual_projection_config.applies_to_embedding()
+        {
+            proj.apply_in_place(
+                hidden,
+                self.residual_projection_config.alpha,
+                self.residual_projection_config.norm_preserving,
+            )?;
+        }
+        let embedding_cos = probe_dir.cosine_alignment(hidden)?;
+        let mrope = [
+            self.mrope_position,
+            self.mrope_position,
+            self.mrope_position,
+            0,
+        ];
+        let mut executor = self.projection_executor.take();
+        let result = self.evaluate_hidden_with_executor(
+            logits,
+            executor.as_mut().map(Self::coerce_executor),
+            None,
+            None,
+            Some(&mut collector),
+            mrope,
+            1,
+        );
+        self.projection_executor = executor;
+        result?;
+        Ok(ResidualAlignmentTrace {
+            embedding: embedding_cos,
+            layers: collector.layers,
+        })
+    }
 
     /// Ingest a spatially gridded sequence of projected vision patch embeddings
     /// causally using 3D interleaved `MRoPE` coordinates, advancing sequence
@@ -3974,6 +4321,7 @@ impl Qwen35 {
                 self.evaluate_hidden_with_executor(
                     patch_logits,
                     executor.as_mut().map(Self::coerce_executor),
+                    None,
                     None,
                     None,
                     [p0, p0 + y, p0 + x, 0],
@@ -4074,17 +4422,27 @@ impl Qwen35 {
             )?;
             self.transforms.sign(hidden);
         }
+        if let Some(proj) = &self.residual_projection
+            && self.residual_projection_config.applies_to_embedding()
+        {
+            proj.apply_in_place(
+                hidden,
+                self.residual_projection_config.alpha,
+                self.residual_projection_config.norm_preserving,
+            )?;
+        }
         let mrope = [
             self.mrope_position,
             self.mrope_position,
             self.mrope_position,
             0,
         ];
-        self.evaluate_hidden_with_executor(logits, executor, probe, timings, mrope, 1)
+        self.evaluate_hidden_with_executor(logits, executor, probe, timings, None, mrope, 1)
     }
 
     #[expect(
         clippy::too_many_lines,
+        clippy::too_many_arguments,
         reason = "Keep validation and transactional graph operation order auditable together across token and multimodal residuals."
     )]
     fn evaluate_hidden_with_executor(
@@ -4093,12 +4451,15 @@ impl Qwen35 {
         executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
         mut probe: Option<&mut weight_patch::Intervention<'_>>,
         mut timings: Option<&mut TokenTimings>,
+        mut alignment: Option<&mut ResidualAlignmentCollector<'_>>,
         mrope_positions: [usize; 4],
         mrope_advance: usize,
     ) -> Result<()> {
         let adapters = ActiveAdapters {
             multi_rank: self.multi_rank_adapter.as_ref(),
             multi_rank_scale: self.multi_rank_adapter_scale,
+            residual_projection: self.residual_projection.as_ref(),
+            residual_projection_config: self.residual_projection_config,
         };
         let Workspace {
             hidden,
@@ -4182,6 +4543,9 @@ impl Qwen35 {
                     _ => return Err(invalid("decoder layer/cache kind mismatch")),
                 }
                 timing::complete(attention_timer);
+                if let Some(collector) = alignment.as_deref_mut() {
+                    collector.record_residual(hidden, None)?;
+                }
                 continue;
             }
             match (&layer.attention, state) {
@@ -4195,6 +4559,11 @@ impl Qwen35 {
                         delta,
                         attention,
                     )?;
+                    evaluation.adapters.apply_residual_layer(
+                        layer_idx,
+                        ResidualProjectionSite::AttnOutput,
+                        attention,
+                    )?;
                 }
                 (
                     Attention::Recurrent(weights),
@@ -4202,15 +4571,22 @@ impl Qwen35 {
                         convolution,
                         matrix,
                     },
-                ) => evaluation.recurrent_attention(
-                    weights,
-                    normalized,
-                    convolution,
-                    matrix,
-                    attention_scratch,
-                    delta,
-                    attention,
-                )?,
+                ) => {
+                    evaluation.recurrent_attention(
+                        weights,
+                        normalized,
+                        convolution,
+                        matrix,
+                        attention_scratch,
+                        delta,
+                        attention,
+                    )?;
+                    evaluation.adapters.apply_residual_layer(
+                        layer_idx,
+                        ResidualProjectionSite::SsmOut,
+                        attention,
+                    )?;
+                }
                 _ => return Err(invalid("decoder layer/cache kind mismatch")),
             }
             timing::complete(attention_timer);
@@ -4228,6 +4604,9 @@ impl Qwen35 {
             let gate = &mut attention_scratch.gate;
             let selected_probe = probe.as_mut().filter(|probe| probe.layer == layer_idx);
             let compacted_layer = evaluation.transforms.is_compacted_layer(layer_idx);
+            let project_ffn_residual = evaluation
+                .adapters
+                .applies_residual_to_layer(layer_idx, ResidualProjectionSite::FfnDown);
             if selected_probe.is_none()
                 && !compacted_layer
                 && evaluation.try_project_ffn_chain_into(
@@ -4235,12 +4614,22 @@ impl Qwen35 {
                     &layer.up,
                     &layer.down,
                     normalized,
-                    Some(hidden.as_slice()),
+                    (!project_ffn_residual).then_some(hidden.as_slice()),
                     attention,
                 )?
             {
-                std::mem::swap(hidden, attention);
-                finite(hidden, "decoder layer output")?;
+                if project_ffn_residual {
+                    evaluation.adapters.apply_residual_layer(
+                        layer_idx,
+                        ResidualProjectionSite::FfnDown,
+                        attention,
+                    )?;
+                    finite(attention, "decoder layer branch output")?;
+                    pending_residual = true;
+                } else {
+                    std::mem::swap(hidden, attention);
+                    finite(hidden, "decoder layer output")?;
+                }
             } else {
                 if selected_probe.is_some() {
                     evaluation.project_group_into(
@@ -4285,6 +4674,11 @@ impl Qwen35 {
                     if let Some(observer) = &mut probe.surrogate_observer {
                         observer(normalized, attention)?;
                     }
+                    evaluation.adapters.apply_residual_layer(
+                        layer_idx,
+                        ResidualProjectionSite::FfnDown,
+                        attention,
+                    )?;
                     add_finite(hidden, attention, "decoder layer output")?;
                     (probe.observer)(weight_patch::FfnObservation {
                         layer: layer_idx,
@@ -4293,15 +4687,29 @@ impl Qwen35 {
                         residual: hidden,
                     })?;
                     timing::complete(ffn_timer);
+                    if let Some(collector) = alignment.as_deref_mut() {
+                        collector.record_residual(hidden, None)?;
+                    }
                     continue;
                 }
                 if let Some(compensation) = evaluation.transforms.compaction_compensation(layer_idx)
                 {
                     compensation.apply(normalized, attention)?;
                 }
+                evaluation.adapters.apply_residual_layer(
+                    layer_idx,
+                    ResidualProjectionSite::FfnDown,
+                    attention,
+                )?;
                 pending_residual = true;
             }
             timing::complete(ffn_timer);
+            if let Some(collector) = alignment.as_deref_mut() {
+                collector.record_residual(
+                    hidden,
+                    pending_residual.then_some(attention.as_slice()),
+                )?;
+            }
         }
         if let Some(logits) = logits {
             match &self.output {
@@ -11624,6 +12032,236 @@ mod tests {
             tensors,
         };
         assert!(Transforms::read(&model_dup, &geometry, 1, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Comprehensive parity sweep across zero/vanilla/norm-preserving/mid-band decode, tiled prefill, folded verification, alignment trace, and stacked DaisyRose."
+    )]
+    fn qwen35_residual_projection_decode_prefill_folded_trellis_and_daisyrose_parity() -> Result<()>
+    {
+        use crate::model::lora::{
+            MultiRankAdapter, MultiRankPolicy, ResidualProjection, ResidualProjectionConfig,
+            ResidualProjectionSites,
+        };
+
+        let emb = 32_usize;
+        let vocab = 64_usize;
+        let raw_vec: Vec<f32> = (0..emb)
+            .map(|idx| if idx % 3 == 0 { 1.0 } else { -0.5 })
+            .collect();
+        let norm = raw_vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let unit_bytes: Vec<u8> = raw_vec
+            .iter()
+            .flat_map(|&v| (v / norm).to_le_bytes())
+            .collect();
+        let residual_dir = ResidualProjection::from_bytes(&unit_bytes, emb)?;
+
+        let raw_mr = build_trellis_heterogeneous_multi_rank_model();
+
+        for banded_embed in [false, true] {
+            let (m_base, _) = build_four_layer_trellis_test_models(banded_embed)?;
+            let (m_rp, _) = build_four_layer_trellis_test_models(banded_embed)?;
+            let (m_tiled, _) = build_four_layer_trellis_test_models(banded_embed)?;
+            let (m_fold, _) = build_four_layer_trellis_test_models(banded_embed)?;
+            let (m_stacked_seq, _) = build_four_layer_trellis_test_models(banded_embed)?;
+            let (m_stacked_tiled, _) = build_four_layer_trellis_test_models(banded_embed)?;
+
+            let mr = MultiRankAdapter::from_model(
+                &m_stacked_seq,
+                &raw_mr,
+                MultiRankPolicy::NpuFriendly,
+            )?;
+
+            let mut base_dec = super::Qwen35::with_adapters_and_kv(
+                m_base,
+                32,
+                MAX_STATE_BYTES,
+                super::MatvecBackend::Auto,
+                None,
+                super::KvCachePolicy::Rotated4,
+            )?;
+            let mut rp_dec = super::Qwen35::with_adapters_and_kv(
+                m_rp,
+                32,
+                MAX_STATE_BYTES,
+                super::MatvecBackend::Auto,
+                None,
+                super::KvCachePolicy::Rotated4,
+            )?
+            .with_residual_projection(residual_dir.clone(), ResidualProjectionConfig::disabled())?;
+
+            // 1. alpha = 0.0 matches unadapted model bit-for-bit on sequential decode and tiled verify.
+            let base_logits = crate::Decoder::evaluate(&mut base_dec, 5)?;
+            let rp_zero_logits = crate::Decoder::evaluate(&mut rp_dec, 5)?;
+            assert_eq!(
+                base_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                rp_zero_logits
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+
+            // 2. Compare sequential decode vs tiled verification & folded verification for:
+            //    vanilla alpha=1.0, norm-preserving alpha=1.0, and mid-band layer 1..=2.
+            let configs = [
+                ResidualProjectionConfig {
+                    alpha: 1.0,
+                    norm_preserving: false,
+                    layer_min: None,
+                    layer_max: None,
+                    sites: ResidualProjectionSites::ALL,
+                },
+                ResidualProjectionConfig {
+                    alpha: 1.0,
+                    norm_preserving: true,
+                    layer_min: None,
+                    layer_max: None,
+                    sites: ResidualProjectionSites::ALL,
+                },
+                ResidualProjectionConfig {
+                    alpha: 1.0,
+                    norm_preserving: true,
+                    layer_min: Some(1),
+                    layer_max: Some(2),
+                    sites: ResidualProjectionSites::ALL,
+                },
+            ];
+
+            let mut tiled_base = super::Qwen35::with_adapters_and_kv(
+                m_tiled,
+                32,
+                MAX_STATE_BYTES,
+                super::MatvecBackend::Auto,
+                None,
+                super::KvCachePolicy::Rotated4,
+            )?
+            .with_residual_projection(residual_dir.clone(), ResidualProjectionConfig::disabled())?;
+            let scratch = tiled_base.tiled_prefill_scratch_bytes(8)?;
+            tiled_base = tiled_base.with_tiled_prefill(8, scratch)?;
+            let vscratch = tiled_base.tiled_verification_scratch_bytes()?;
+            let mut tiled_dec = tiled_base.with_tiled_verification(vscratch)?;
+
+            let mut fold_base = super::Qwen35::with_adapters_and_kv(
+                m_fold,
+                32,
+                MAX_STATE_BYTES,
+                super::MatvecBackend::Auto,
+                None,
+                super::KvCachePolicy::Rotated4,
+            )?
+            .with_residual_projection(residual_dir.clone(), ResidualProjectionConfig::disabled())?;
+            let fscratch = fold_base.tiled_prefill_scratch_bytes(8)?;
+            fold_base = fold_base.with_tiled_prefill(8, fscratch)?;
+            let fold_verify_scratch = fold_base.tiled_verification_scratch_bytes()?;
+            let mut fold_dec = fold_base.with_tiled_verification(fold_verify_scratch)?;
+
+            let prompt = [1_u32, 5, 19, 31, 42];
+            for cfg in configs {
+                rp_dec.reset_with_residual_projection(cfg)?;
+                tiled_dec.reset_with_residual_projection(cfg)?;
+                fold_dec.reset_with_residual_projection(cfg)?;
+
+                let mut seq_all = Vec::with_capacity(prompt.len());
+                for &tok in &prompt {
+                    seq_all.push(crate::Decoder::evaluate(&mut rp_dec, tok)?);
+                }
+
+                let mut tiled_rows = vec![Vec::new(); prompt.len()];
+                tiled_dec.evaluate_verification_block(&prompt, &mut tiled_rows, &|| Ok(()))?;
+
+                let mut fold_rows = Vec::new();
+                fold_dec.evaluate_verification_block_folded(
+                    &[],
+                    &prompt[..3],
+                    &mut fold_rows,
+                    &|| Ok(()),
+                )?;
+                fold_dec.commit_folded_verification(3)?;
+                fold_dec.flush_folded_verification(&|| Ok(()))?;
+                let fold_tail = crate::Decoder::evaluate(&mut fold_dec, prompt[3])?;
+
+                assert_eq!(seq_all[4].len(), vocab);
+                for (tok_idx, (seq_row, tiled_row)) in
+                    seq_all.iter().zip(tiled_rows.iter()).enumerate()
+                {
+                    for (i, (&s, &t)) in seq_row.iter().zip(tiled_row.iter()).enumerate() {
+                        assert!(
+                            (s - t).abs() <= 1e-3,
+                            "banded={banded_embed} tok_idx={tok_idx} logit={i}: seq={s} vs tiled={t}"
+                        );
+                    }
+                }
+                for (i, (&s, &f)) in seq_all[3].iter().zip(fold_tail.iter()).enumerate() {
+                    assert!(
+                        (s - f).abs() <= 1e-3,
+                        "banded={banded_embed} folded tail logit={i}: seq={s} vs fold={f}"
+                    );
+                }
+            }
+
+            // 3. Checkpoint isolation & stacked MultiRankAdapter + ResidualProjection parity.
+            rp_dec.reset_with_residual_projection(configs[0])?;
+            let cp_cfg0 = crate::Decoder::checkpoint(&rp_dec)?;
+            rp_dec.reset_with_residual_projection(configs[1])?;
+            assert!(crate::Decoder::restore(&mut rp_dec, &cp_cfg0).is_err());
+
+            let stacked_cfg = configs[1];
+            let mut stacked_seq = super::Qwen35::with_adapters_and_kv(
+                m_stacked_seq,
+                32,
+                MAX_STATE_BYTES,
+                super::MatvecBackend::Auto,
+                Some((mr.clone(), 1.0)),
+                super::KvCachePolicy::Rotated4,
+            )?
+            .with_residual_projection(residual_dir.clone(), stacked_cfg)?;
+            let mut stacked_tiled = super::Qwen35::with_adapters_and_kv(
+                m_stacked_tiled,
+                32,
+                MAX_STATE_BYTES,
+                super::MatvecBackend::Auto,
+                Some((mr, 1.0)),
+                super::KvCachePolicy::Rotated4,
+            )?
+            .with_residual_projection(residual_dir.clone(), stacked_cfg)?;
+            let stacked_scratch = stacked_tiled.tiled_prefill_scratch_bytes(8)?;
+            stacked_tiled = stacked_tiled.with_tiled_prefill(8, stacked_scratch)?;
+            let svscratch = stacked_tiled.tiled_verification_scratch_bytes()?;
+            let mut stacked_tiled = stacked_tiled.with_tiled_verification(svscratch)?;
+
+            for &tok in &prompt[..prompt.len() - 1] {
+                crate::Decoder::ingest(&mut stacked_seq, tok)?;
+            }
+            let seq_last = crate::Decoder::evaluate(&mut stacked_seq, prompt[prompt.len() - 1])?;
+            let mut tiled_last = vec![Vec::new(); prompt.len()];
+            stacked_tiled.evaluate_verification_block(&prompt, &mut tiled_last, &|| Ok(()))?;
+            for (i, (&s, &t)) in seq_last
+                .iter()
+                .zip(tiled_last[prompt.len() - 1].iter())
+                .enumerate()
+            {
+                assert!(
+                    (s - t).abs() <= 1e-3,
+                    "stacked MR+RP banded={banded_embed} logit={i}: seq={s} vs tiled={t}"
+                );
+            }
+
+            // 4. Alignment probe records embedding and all 4 layer alignments cleanly.
+            crate::Decoder::reset(&mut stacked_seq)?;
+            let mut probe_logits = Vec::new();
+            let trace = stacked_seq.evaluate_with_residual_alignment(
+                7,
+                &residual_dir,
+                Some(&mut probe_logits),
+            )?;
+            assert_eq!(trace.layers.len(), 4);
+            assert!(trace.embedding.is_finite());
+            assert!(trace.layers.iter().all(|v| v.is_finite() && *v <= 1.0001));
+            assert!(trace.layers[3] < 1e-4, "final projected residual should be ~orthogonal");
+        }
         Ok(())
     }
 }

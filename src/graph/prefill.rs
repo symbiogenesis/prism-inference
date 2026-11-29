@@ -15,7 +15,7 @@ use crate::kernels::{
     round_f16_slice,
 };
 use crate::model::Tensor;
-use crate::model::lora::Scratch as AdapterScratch;
+use crate::model::lora::{ResidualProjectionSite, Scratch as AdapterScratch};
 use crate::{MAX_PREFILL_BLOCK_TOKENS, Result, invalid};
 
 #[path = "prefill_gdn.rs"]
@@ -1309,6 +1309,15 @@ impl Qwen35 {
                     }
                 }
             }
+            if let Some(proj) = &self.residual_projection
+                && self.residual_projection_config.applies_to_embedding()
+            {
+                let alpha = self.residual_projection_config.alpha;
+                let norm_preserving = self.residual_projection_config.norm_preserving;
+                for hidden in &mut tile.hidden[..count] {
+                    proj.apply_in_place(hidden, alpha, norm_preserving)?;
+                }
+            }
             return Ok(());
         }
         for (token, hidden) in tokens.iter().zip(&mut tile.hidden) {
@@ -1323,13 +1332,23 @@ impl Qwen35 {
                     .rotate_with_parallelism(hidden, tile.projector.row_parallelism())?;
                 self.transforms.sign(hidden);
             }
+            if let Some(proj) = &self.residual_projection
+                && self.residual_projection_config.applies_to_embedding()
+            {
+                proj.apply_in_place(
+                    hidden,
+                    self.residual_projection_config.alpha,
+                    self.residual_projection_config.norm_preserving,
+                )?;
+            }
         }
         Ok(())
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Keep causal FFN range execution, compaction compensation and deferred residual flag explicit."
+        clippy::too_many_lines,
+        reason = "Keep causal FFN range execution, compaction compensation, residual projection and deferred residual flag explicit."
     )]
     fn run_tile_ffn_range(
         transforms: &Transforms,
@@ -1361,6 +1380,8 @@ impl Qwen35 {
         check()?;
         let compacted_layer = transforms.is_compacted_layer(layer_idx);
         let ffn_compensation = transforms.compaction_compensation(layer_idx);
+        let project_ffn_residual =
+            adapters.applies_residual_to_layer(layer_idx, ResidualProjectionSite::FfnDown);
         let chain_ran = !compacted_layer
             && ffn_compensation.is_none()
             && try_project_tile_ffn_chain(
@@ -1371,7 +1392,7 @@ impl Qwen35 {
                 post_norm_reuse,
                 [&layer.gate, &layer.up, &layer.down],
                 &tile.normalized[start..end],
-                Some(&tile.hidden[start..end]),
+                (!project_ffn_residual).then_some(&tile.hidden[start..end]),
                 &mut tile.attention[start..end],
                 &mut tile.transformed[start..end],
                 &tile.projector,
@@ -1379,6 +1400,17 @@ impl Qwen35 {
                 check,
             )?;
         if chain_ran {
+            if project_ffn_residual {
+                adapters.apply_residual_layer_rows(
+                    layer_idx,
+                    ResidualProjectionSite::FfnDown,
+                    &mut tile.attention[start..end],
+                )?;
+                for output in &tile.attention[start..end] {
+                    finite(output, "CPU tiled decoder layer branch output")?;
+                }
+                return Ok(true);
+            }
             for (hidden, output) in tile.hidden[start..end]
                 .iter_mut()
                 .zip(&mut tile.attention[start..end])
@@ -1432,6 +1464,11 @@ impl Qwen35 {
                 compensation.apply(norm_in, branch)?;
             }
         }
+        adapters.apply_residual_layer_rows(
+            layer_idx,
+            ResidualProjectionSite::FfnDown,
+            &mut tile.attention[start..end],
+        )?;
         Ok(true)
     }
 
@@ -1451,6 +1488,7 @@ impl Qwen35 {
         projection: &mut super::ProjectionScratch,
         adapter_scratch: &mut AdapterScratch,
         attention_scratch: &mut super::AttentionScratch,
+        layer_idx: usize,
         layer: &Layer,
         state: &mut LayerState,
         delta: &mut LayerDelta,
@@ -1529,6 +1567,11 @@ impl Qwen35 {
                         executor,
                     )?;
                 }
+                adapters.apply_residual_layer_rows(
+                    layer_idx,
+                    ResidualProjectionSite::SsmOut,
+                    &mut tile.attention[..count],
+                )?;
             }
             (Attention::Full(weights), LayerState::Full { keys, values }) => {
                 check()?;
@@ -1585,6 +1628,11 @@ impl Qwen35 {
                     executor,
                     check,
                 )?;
+                adapters.apply_residual_layer_rows(
+                    layer_idx,
+                    ResidualProjectionSite::AttnOutput,
+                    &mut tile.attention[..count],
+                )?;
             }
             _ => return Err(invalid("CPU tiled prefill layer/cache mismatch")),
         }
@@ -1625,6 +1673,7 @@ impl Qwen35 {
             projection,
             adapter_scratch,
             attention_scratch,
+            layer_idx,
             layer,
             state,
             delta,
@@ -1967,6 +2016,11 @@ impl Qwen35 {
                     executor.as_deref_mut(),
                     check,
                 )?;
+                adapters.apply_residual_layer_rows(
+                    last_idx,
+                    ResidualProjectionSite::AttnOutput,
+                    &mut tile.attention[last_tok..count],
+                )?;
             }
             (
                 Attention::Recurrent(weights),
@@ -2133,6 +2187,11 @@ impl Qwen35 {
                     executor.as_deref_mut(),
                     check,
                 )?;
+                adapters.apply_residual_layer_rows(
+                    last_idx,
+                    ResidualProjectionSite::SsmOut,
+                    &mut tile.attention[last_tok..count],
+                )?;
             }
             _ => return Err(invalid("CPU tiled prefill layer/cache mismatch")),
         }
@@ -2271,6 +2330,8 @@ impl Qwen35 {
         let adapters = ActiveAdapters {
             multi_rank: self.multi_rank_adapter.as_ref(),
             multi_rank_scale: self.multi_rank_adapter_scale,
+            residual_projection: self.residual_projection.as_ref(),
+            residual_projection_config: self.residual_projection_config,
         };
         let Some((last_layer, leading_layers)) = self.layers.split_last() else {
             return Err(invalid("CPU tiled prefill requires at least one layer"));
@@ -2390,6 +2451,8 @@ impl Qwen35 {
         let adapters = ActiveAdapters {
             multi_rank: self.multi_rank_adapter.as_ref(),
             multi_rank_scale: self.multi_rank_adapter_scale,
+            residual_projection: self.residual_projection.as_ref(),
+            residual_projection_config: self.residual_projection_config,
         };
         self.state_consistent = false;
         let mut frequencies_ready = false;

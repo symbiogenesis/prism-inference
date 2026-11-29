@@ -152,6 +152,7 @@ impl Fixture {
             adapters: ActiveAdapters {
                 multi_rank: Some(&self.adapter),
                 multi_rank_scale: scale,
+                ..ActiveAdapters::default()
             },
             adapter_scratch: &mut adapter_scratch,
             executor: None,
@@ -218,6 +219,7 @@ impl Fixture {
             ActiveAdapters {
                 multi_rank: Some(&self.adapter),
                 multi_rank_scale: scale,
+                ..ActiveAdapters::default()
             },
             &mut adapter_scratch,
             &mut projection_scratch,
@@ -246,6 +248,7 @@ impl Fixture {
             ActiveAdapters {
                 multi_rank: Some(&self.adapter),
                 multi_rank_scale: scale,
+                ..ActiveAdapters::default()
             },
             &mut adapter_scratch,
             &mut projection_scratch,
@@ -688,6 +691,7 @@ impl Pq2FfnFixture {
             adapters: ActiveAdapters {
                 multi_rank: adapter,
                 multi_rank_scale: scale,
+                ..ActiveAdapters::default()
             },
             adapter_scratch: &mut adapter_scratch,
             executor: executor.map(as_executor),
@@ -747,6 +751,7 @@ impl Pq2FfnFixture {
             ActiveAdapters {
                 multi_rank: adapter,
                 multi_rank_scale: scale,
+                ..ActiveAdapters::default()
             },
             TileReuse::default(),
             [&self.gate, &self.up, &self.down],
@@ -765,6 +770,7 @@ impl Pq2FfnFixture {
                 ActiveAdapters {
                     multi_rank: adapter,
                     multi_rank_scale: scale,
+                    ..ActiveAdapters::default()
                 },
                 &mut adapter_scratch,
                 &mut projection_scratch,
@@ -787,6 +793,7 @@ impl Pq2FfnFixture {
                 ActiveAdapters {
                     multi_rank: adapter,
                     multi_rank_scale: scale,
+                    ..ActiveAdapters::default()
                 },
                 &mut adapter_scratch,
                 &mut projection_scratch,
@@ -949,6 +956,7 @@ fn external_ffn_chain_and_swiglu_unlock_for_inactive_and_down_only_lora() -> Res
             adapters: ActiveAdapters {
                 multi_rank: Some(&fixture.down_adapter),
                 multi_rank_scale: 1.3,
+                ..ActiveAdapters::default()
             },
             adapter_scratch: &mut adapter_scratch,
             executor: Some(&mut untargeted_exec),
@@ -1308,6 +1316,7 @@ fn multi_rank_npu_friendly_keeps_chain_at_zero_and_swiglu_at_nonzero_and_matches
             adapters: ActiveAdapters {
                 multi_rank: Some(&multi_rank),
                 multi_rank_scale: mr_scale,
+                ..ActiveAdapters::default()
             },
             adapter_scratch: &mut adapter_scratch,
             executor: executor.as_deref_mut().map(as_executor),
@@ -1403,6 +1412,7 @@ fn multi_rank_npu_friendly_keeps_chain_at_zero_and_swiglu_at_nonzero_and_matches
         let adapters = ActiveAdapters {
             multi_rank: Some(&multi_rank),
             multi_rank_scale: 0.5,
+            ..ActiveAdapters::default()
         };
         let mut outputs = vec![Vec::new(); inputs.len()];
         let mut transformed = vec![Vec::new(); inputs.len()];
@@ -2009,6 +2019,7 @@ fn sparse_heterogeneous_multi_rank_keeps_omitted_chain_lora_and_matches_zero_ulp
             ActiveAdapters {
                 multi_rank: Some(&multi_rank),
                 multi_rank_scale: 0.5,
+                ..ActiveAdapters::default()
             },
             &inputs[0],
             None,
@@ -2078,6 +2089,7 @@ fn sparse_heterogeneous_multi_rank_keeps_omitted_chain_lora_and_matches_zero_ulp
                 ActiveAdapters {
                     multi_rank: Some(&multi_rank),
                     multi_rank_scale: 0.0,
+                    ..ActiveAdapters::default()
                 },
                 &inputs[0],
                 Some(&residuals[0]),
@@ -2094,6 +2106,7 @@ fn sparse_heterogeneous_multi_rank_keeps_omitted_chain_lora_and_matches_zero_ulp
             let active_adapters = ActiveAdapters {
                 multi_rank: Some(&multi_rank),
                 multi_rank_scale: 0.5,
+                ..ActiveAdapters::default()
             };
             let mut active_exec = RecordingFfnExecutor {
                 arithmetic,
@@ -2239,6 +2252,57 @@ fn sparse_heterogeneous_multi_rank_keeps_omitted_chain_lora_and_matches_zero_ulp
         &tiled_logits,
         &seq_logits,
         "4-layer graph scale=0.5 tiled prefill vs CPU decode",
+    );
+
+    // 4. ResidualProjection with external FFN chain passes residual=None, keeps all 4 layers on
+    //    external_ffn_chain when MultiRank is inactive, and matches CPU decode/tiled prefill 0-ULP.
+    let emb = geometry.embedding;
+    let raw_dir: Vec<f32> = (0..emb)
+        .map(|i| if i % 4 == 0 { 1.0 } else { -0.5 })
+        .collect();
+    let norm = raw_dir.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let dir_bytes: Vec<u8> = raw_dir
+        .iter()
+        .flat_map(|&v| (v / norm).to_le_bytes())
+        .collect();
+    let rp_dir = crate::model::lora::ResidualProjection::from_bytes(&dir_bytes, emb)?;
+    let rp_cfg = crate::model::lora::ResidualProjectionConfig {
+        alpha: 1.0,
+        norm_preserving: true,
+        layer_min: None,
+        layer_max: None,
+        sites: crate::model::lora::ResidualProjectionSites::ALL,
+    };
+
+    let mut rp_exec_graph = make_graph(None)?.with_residual_projection(rp_dir.clone(), rp_cfg)?;
+    rp_exec_graph.set_projection_executor(Some(Box::new(make_exec(true)?)));
+    rp_exec_graph.ingest(0)?;
+    rp_exec_graph.ingest(1)?;
+    let rp_exec_logits = rp_exec_graph.evaluate(2)?;
+    assert_eq!(
+        rp_exec_graph.fusion_statistics().external_ffn_chain.completed,
+        10
+    );
+
+    let mut rp_cpu_graph = make_graph(None)?.with_residual_projection(rp_dir.clone(), rp_cfg)?;
+    rp_cpu_graph.ingest(0)?;
+    rp_cpu_graph.ingest(1)?;
+    let rp_cpu_logits = rp_cpu_graph.evaluate(2)?;
+    same_bits(
+        &rp_exec_logits,
+        &rp_cpu_logits,
+        "ResidualProjection external_ffn_chain (residual=None) vs CPU decode",
+    );
+
+    let mut rp_tiled = make_graph(None)?.with_residual_projection(rp_dir, rp_cfg)?;
+    let rp_scratch = rp_tiled.tiled_prefill_scratch_bytes(8)?;
+    rp_tiled = rp_tiled.with_tiled_prefill(8, rp_scratch)?;
+    rp_tiled.ingest_block(&[0, 1], &|| Ok(()))?;
+    let rp_tiled_logits = rp_tiled.evaluate(2)?;
+    same_bits(
+        &rp_tiled_logits,
+        &rp_cpu_logits,
+        "ResidualProjection tiled prefill vs CPU decode",
     );
     Ok(())
 }

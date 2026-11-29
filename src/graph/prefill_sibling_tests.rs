@@ -181,6 +181,7 @@ impl Fixture {
                 ActiveAdapters {
                     multi_rank: Some(&self.adapter),
                     multi_rank_scale: 1.3,
+                    ..ActiveAdapters::default()
                 },
                 &mut adapter_scratch,
                 &mut projection,
@@ -208,6 +209,7 @@ impl Fixture {
                     ActiveAdapters {
                         multi_rank: Some(&self.adapter),
                         multi_rank_scale: 1.3,
+                        ..ActiveAdapters::default()
                     },
                     &mut adapter_scratch,
                     &mut projection,
@@ -229,6 +231,7 @@ impl Fixture {
                     ActiveAdapters {
                         multi_rank: Some(&self.adapter),
                         multi_rank_scale: 1.3,
+                        ..ActiveAdapters::default()
                     },
                     &mut adapter_scratch,
                     &mut projection,
@@ -253,6 +256,7 @@ impl Fixture {
                     ActiveAdapters {
                         multi_rank: Some(&self.adapter),
                         multi_rank_scale: 1.3,
+                        ..ActiveAdapters::default()
                     },
                     &mut adapter_scratch,
                     &mut projection,
@@ -286,6 +290,7 @@ impl Fixture {
             ActiveAdapters {
                 multi_rank: Some(&self.adapter),
                 multi_rank_scale: 1.3,
+                ..ActiveAdapters::default()
             },
             &mut adapter_scratch,
             &mut projection,

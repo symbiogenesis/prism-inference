@@ -559,6 +559,8 @@ mod tests {
             transforms: super::super::Transforms::default(),
             multi_rank_adapter: None,
             multi_rank_adapter_scale: 0.0,
+            residual_projection: None,
+            residual_projection_config: super::super::ResidualProjectionConfig::disabled(),
             layers: vec![super::super::Layer {
                 norm: vec![1.0; 128],
                 post_norm: vec![1.0; 128],

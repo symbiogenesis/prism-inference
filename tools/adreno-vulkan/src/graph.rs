@@ -36,8 +36,8 @@ use crate::{
         BatchTokenPath, KIND_PQ2, KIND_PTQ1, KIND_Q8_0, MIN_SCRATCH_BYTES,
         PreparedProjectionShaders, PreparedShaderSpec, ProjectionPipelines, Q8_0_WORDS_PER_BLOCK,
         Q8K_4PLANE_WORDS_PER_HALF, attention_push_constants, checked_grid, ensure_finite_f32,
-        f32_slice_bytes, hadamard_norm_bits, repack_coalesced_into, supports_splitk_gemv,
-        u32_slice_bytes, validate_matrix, validate_weight_scales,
+        f32_slice_bytes, hadamard_norm_bits, repack_coalesced_into, supports_32tok_gemm,
+        supports_splitk_gemv, u32_slice_bytes, validate_matrix, validate_weight_scales,
     },
     hash_bytes, hash_str, hash_u32, hash_u64, hash_usize, select_attention_plan, spirv,
 };
@@ -299,6 +299,7 @@ pub struct VulkanLayerPipelines {
     conv1d_silu_offset: PipelineId,
     conv1d_silu_batched_inplace: PipelineId,
     conv1d_silu_batched_inplace_k4: PipelineId,
+    conv1d_silu_l2_norm_batched_inplace_k4_d128: PipelineId,
     l2_norm: PipelineId,
     l2_norm_batched_strided: PipelineId,
     gdn_step: PipelineId,
@@ -367,6 +368,7 @@ pub struct VulkanLayerPipelines {
     f32_matvec_vec4: PipelineId,
     f32_gemm_batched: PipelineId,
     f32_gemm_batched_vec4: PipelineId,
+    f32_gemm_32tok_vec4: PipelineId,
     f16_matvec: PipelineId,
     f16_gemm_batched: PipelineId,
     lora_b_accum: PipelineId,
@@ -399,7 +401,7 @@ struct PreparedLayerShaders {
     use_sdot_acc_sat: bool,
     use_wave64: bool,
     proj: PreparedProjectionShaders,
-    modules: [PreparedShaderSpec; 108],
+    modules: [PreparedShaderSpec; 110],
     shader_digests_sha256: String,
 }
 
@@ -574,6 +576,14 @@ impl VulkanLayerPipelines {
                 spirv::conv1d_silu_batched_inplace_tap_major_k4_f32(),
                 3,
                 2,
+            )?,
+            make_spec(
+                b"conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32",
+                spirv::conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_with_subgroup(
+                    use_wave64_shuffle,
+                ),
+                3,
+                4,
             )?,
             make_spec(
                 b"l2_norm_f32",
@@ -1057,6 +1067,12 @@ impl VulkanLayerPipelines {
                 3,
             )?,
             make_spec(
+                b"f32_gemm_32tok_vec4",
+                spirv::f32_gemm_32tok_vec4_with_subgroup(use_wave64_shuffle),
+                3,
+                3,
+            )?,
+            make_spec(
                 b"f16_matvec",
                 spirv::f16_matvec_with_subgroup(use_wave64_shuffle),
                 3,
@@ -1198,6 +1214,7 @@ impl VulkanLayerPipelines {
             conv1d_silu_offset,
             conv1d_silu_batched_inplace,
             conv1d_silu_batched_inplace_k4,
+            conv1d_silu_l2_norm_batched_inplace_k4_d128,
             l2_norm,
             l2_norm_batched_strided,
             gdn_step,
@@ -1266,6 +1283,7 @@ impl VulkanLayerPipelines {
             f32_matvec_vec4,
             f32_gemm_batched,
             f32_gemm_batched_vec4,
+            f32_gemm_32tok_vec4,
             f16_matvec,
             f16_gemm_batched,
             lora_b_accum,
@@ -1280,7 +1298,7 @@ impl VulkanLayerPipelines {
             copy_slice_offset,
             vocab_argmax_stage1,
             vocab_argmax_stage2,
-        ]: [PipelineId; 108] = ids
+        ]: [PipelineId; 110] = ids
             .try_into()
             .map_err(|_| Error::InvalidInput("layer pipeline count mismatch".to_owned()))?;
 
@@ -1312,6 +1330,7 @@ impl VulkanLayerPipelines {
             conv1d_silu_offset,
             conv1d_silu_batched_inplace,
             conv1d_silu_batched_inplace_k4,
+            conv1d_silu_l2_norm_batched_inplace_k4_d128,
             l2_norm,
             l2_norm_batched_strided,
             gdn_step,
@@ -1380,6 +1399,7 @@ impl VulkanLayerPipelines {
             f32_matvec_vec4,
             f32_gemm_batched,
             f32_gemm_batched_vec4,
+            f32_gemm_32tok_vec4,
             f16_matvec,
             f16_gemm_batched,
             lora_b_accum,
@@ -4432,35 +4452,55 @@ impl VulkanBatchedGraphExecutor {
 
         let gdn_out_buf = if self.geometry.convolution <= 8 && self.geometry.ssm_head <= 256 {
             let batched_out_buf = self.scratch.proj_e;
-            let conv_grid = checked_grid(&self.device, [channels_u32.div_ceil(WORKGROUP_X), 1, 1])?;
             let gates_grid = checked_grid(
                 &self.device,
                 [v_heads_u32.div_ceil(WORKGROUP_X), tokens_u32, 1],
             )?;
-            let l2_grid = checked_grid(&self.device, [1, qk_heads_u32, tokens_u32])?;
+            let fuse_conv_l2 = can_fuse_conv1d_silu_l2_norm_k4_d128(&self.geometry);
 
-            if self.geometry.convolution == 4 {
+            if fuse_conv_l2 {
+                let fused_conv_grid = checked_grid(&self.device, [channels_u32 / 128, 1, 1])?;
                 self.batch_recorder.push_barrier(
-                    self.pipelines.conv1d_silu_batched_inplace_k4,
+                    self.pipelines.conv1d_silu_l2_norm_batched_inplace_k4_d128,
                     &[
                         BufferSpan::whole(proj_qkv_buf),
                         BufferSpan::whole(active_conv_state),
                         BufferSpan::whole(convolution_w),
                     ],
-                    &[channels_u32, tokens_u32],
-                    conv_grid,
+                    &[
+                        channels_u32,
+                        tokens_u32,
+                        qk_heads_u32,
+                        self.geometry.epsilon.to_bits(),
+                    ],
+                    fused_conv_grid,
                 );
             } else {
-                self.batch_recorder.push_barrier(
-                    self.pipelines.conv1d_silu_batched_inplace,
-                    &[
-                        BufferSpan::whole(proj_qkv_buf),
-                        BufferSpan::whole(active_conv_state),
-                        BufferSpan::whole(convolution_w),
-                    ],
-                    &[channels_u32, kernel_u32, tokens_u32],
-                    conv_grid,
-                );
+                let conv_grid =
+                    checked_grid(&self.device, [channels_u32.div_ceil(WORKGROUP_X), 1, 1])?;
+                if self.geometry.convolution == 4 {
+                    self.batch_recorder.push_barrier(
+                        self.pipelines.conv1d_silu_batched_inplace_k4,
+                        &[
+                            BufferSpan::whole(proj_qkv_buf),
+                            BufferSpan::whole(active_conv_state),
+                            BufferSpan::whole(convolution_w),
+                        ],
+                        &[channels_u32, tokens_u32],
+                        conv_grid,
+                    );
+                } else {
+                    self.batch_recorder.push_barrier(
+                        self.pipelines.conv1d_silu_batched_inplace,
+                        &[
+                            BufferSpan::whole(proj_qkv_buf),
+                            BufferSpan::whole(active_conv_state),
+                            BufferSpan::whole(convolution_w),
+                        ],
+                        &[channels_u32, kernel_u32, tokens_u32],
+                        conv_grid,
+                    );
+                }
             }
             self.batch_recorder.push_concurrent(
                 self.pipelines.gdn_gates_batched,
@@ -4473,18 +4513,21 @@ impl VulkanBatchedGraphExecutor {
                 &[v_heads_u32, tokens_u32],
                 gates_grid,
             );
-            self.batch_recorder.push_barrier(
-                self.pipelines.l2_norm_batched_strided,
-                &[BufferSpan::whole(proj_qkv_buf)],
-                &[
-                    qk_heads_u32,
-                    ssm_head_u32,
-                    self.geometry.epsilon.to_bits(),
-                    channels_u32,
-                    tokens_u32,
-                ],
-                l2_grid,
-            );
+            if !fuse_conv_l2 {
+                let l2_grid = checked_grid(&self.device, [1, qk_heads_u32, tokens_u32])?;
+                self.batch_recorder.push_barrier(
+                    self.pipelines.l2_norm_batched_strided,
+                    &[BufferSpan::whole(proj_qkv_buf)],
+                    &[
+                        qk_heads_u32,
+                        ssm_head_u32,
+                        self.geometry.epsilon.to_bits(),
+                        channels_u32,
+                        tokens_u32,
+                    ],
+                    l2_grid,
+                );
+            }
             if self.geometry.ssm_head >= 128 && self.geometry.ssm_head.is_multiple_of(4) {
                 let (gdn_grid, gdn_step_pipe, gdn_scan_pipe) = if self.geometry.ssm_head == 128 {
                     (
@@ -6285,52 +6328,15 @@ impl VulkanBatchedGraphExecutor {
         eps_bits: u32,
     ) -> Result<Option<PreQuantizedBasis>, Error> {
         let dim = self.geometry.embedding;
-        if tokens == 0
-            || tokens > 4
-            || self.transforms.block != 1024
-            || dim == 0
-            || !dim.is_multiple_of(1024)
-            || dim > spirv::MAX_RMS_NORM_VEC4_DIM
-        {
+        let Some(plan) = plan_fused_add_rms_norm_hadamard1024_for(
+            self.transforms.block,
+            dim,
+            tokens,
+            targets,
+            self.resolved_pinned_arithmetic,
+        ) else {
             return Ok(None);
-        }
-
-        let mut has_rot_target = false;
-        let mut needs_q8k = false;
-        let mut needs_q8_0_non_ptq1 = false;
-        let mut needs_ptq1 = false;
-        let mut other_basis_uses_q8k = false;
-        let mut other_basis_uses_q8_0 = false;
-
-        for &(w, _) in targets {
-            if w.basis() == (true, false) {
-                has_rot_target = true;
-                match w.encoding {
-                    WeightEncoding::Pq2Q8k => needs_q8k = true,
-                    WeightEncoding::Pq2Q8_0 | WeightEncoding::Q8_0 => needs_q8_0_non_ptq1 = true,
-                    WeightEncoding::Ptq1Q8_0 => needs_ptq1 = true,
-                    WeightEncoding::F32 => return Ok(None),
-                }
-            } else {
-                match w.encoding {
-                    WeightEncoding::Pq2Q8k => other_basis_uses_q8k = true,
-                    WeightEncoding::Pq2Q8_0 | WeightEncoding::Ptq1Q8_0 | WeightEncoding::Q8_0 => {
-                        other_basis_uses_q8_0 = true;
-                    }
-                    WeightEncoding::F32 => {}
-                }
-            }
-        }
-
-        let needs_q8_0 = needs_q8_0_non_ptq1 || needs_ptq1;
-        let split_pinned_ptq1 =
-            needs_q8_0_non_ptq1 && needs_ptq1 && self.resolved_pinned_arithmetic;
-        if !has_rot_target || !(needs_q8k ^ needs_q8_0) || split_pinned_ptq1 {
-            return Ok(None);
-        }
-        if (needs_q8k && other_basis_uses_q8k) || (needs_q8_0 && other_basis_uses_q8_0) {
-            return Ok(None);
-        }
+        };
 
         let dim_u32 = u32::try_from(dim)
             .map_err(|_| Error::ResourceLimit("add_rms_norm dim exceeds u32".to_owned()))?;
@@ -6348,20 +6354,23 @@ impl VulkanBatchedGraphExecutor {
             });
         let write_norm = u32::from(needs_norm_out);
 
-        let (pipe, act_buf, basis_kind) = if needs_q8k {
-            let pipe = if self.resolved_pinned_arithmetic {
-                self.pipelines.add_rms_norm_hadamard1024_q8k_pinned
-            } else {
-                self.pipelines.add_rms_norm_hadamard1024_q8k_unpinned
-            };
-            (pipe, self.scratch.act_q8k, PreQuantizedBasis::Q8k)
-        } else {
-            let pipe = match (self.resolved_pinned_arithmetic, needs_ptq1) {
-                (false, _) => self.pipelines.add_rms_norm_hadamard1024_q8_0_source,
-                (true, true) => self.pipelines.add_rms_norm_hadamard1024_q8_0_pinned_native,
-                (true, false) => self.pipelines.add_rms_norm_hadamard1024_q8_0_pinned,
-            };
-            (pipe, self.scratch.act_q8_0, PreQuantizedBasis::Q8_0)
+        let (pipe, act_buf) = match plan.basis {
+            PreQuantizedBasis::Q8k => {
+                let pipe = if self.resolved_pinned_arithmetic {
+                    self.pipelines.add_rms_norm_hadamard1024_q8k_pinned
+                } else {
+                    self.pipelines.add_rms_norm_hadamard1024_q8k_unpinned
+                };
+                (pipe, self.scratch.act_q8k)
+            }
+            PreQuantizedBasis::Q8_0 => {
+                let pipe = match (self.resolved_pinned_arithmetic, plan.needs_ptq1) {
+                    (false, _) => self.pipelines.add_rms_norm_hadamard1024_q8_0_source,
+                    (true, true) => self.pipelines.add_rms_norm_hadamard1024_q8_0_pinned_native,
+                    (true, false) => self.pipelines.add_rms_norm_hadamard1024_q8_0_pinned,
+                };
+                (pipe, self.scratch.act_q8_0)
+            }
         };
 
         self.batch_recorder.push_barrier(
@@ -6383,7 +6392,7 @@ impl VulkanBatchedGraphExecutor {
             ],
             checked_grid(&self.device, [1, tokens_u32, 1])?,
         );
-        Ok(Some(basis_kind))
+        Ok(Some(plan.basis))
     }
 
     fn record_projection_group_tokens(
@@ -6484,6 +6493,56 @@ impl VulkanBatchedGraphExecutor {
         })
     }
 
+    fn push_f32_projection_dispatch(
+        &mut self,
+        weight_span: BufferSpan,
+        act_buf: BufferId,
+        out_buf: BufferId,
+        shape: [usize; 2],
+        tokens: usize,
+        barrier_before: bool,
+    ) -> Result<(), Error> {
+        let [cols, rows] = shape;
+        let cols_u32 = u32::try_from(cols)
+            .map_err(|_| Error::ResourceLimit("projection cols exceed u32".to_owned()))?;
+        let rows_u32 = u32::try_from(rows)
+            .map_err(|_| Error::ResourceLimit("projection rows exceed u32".to_owned()))?;
+        let tokens_u32 = u32::try_from(tokens)
+            .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
+        let (kind, tok_tiles_y) = select_f32_gemm_dispatch(
+            tokens,
+            cols,
+            weight_span.offset,
+            supports_32tok_gemm(&self.device),
+        );
+        let pipe = match kind {
+            F32GemmKernel::MatvecScalar => self.pipelines.f32_matvec,
+            F32GemmKernel::MatvecVec4 => self.pipelines.f32_matvec_vec4,
+            F32GemmKernel::Gemm4Scalar => self.pipelines.f32_gemm_batched,
+            F32GemmKernel::Gemm4Vec4 => self.pipelines.f32_gemm_batched_vec4,
+            F32GemmKernel::Gemm32Vec4 => self.pipelines.f32_gemm_32tok_vec4,
+        };
+        let push_2 = [cols_u32, rows_u32];
+        let push_3 = [cols_u32, rows_u32, tokens_u32];
+        let push = if tokens == 1 {
+            &push_2[..]
+        } else {
+            &push_3[..]
+        };
+        self.batch_recorder.push(
+            pipe,
+            &[
+                weight_span,
+                BufferSpan::whole(act_buf),
+                BufferSpan::whole(out_buf),
+            ],
+            push,
+            checked_grid(&self.device, [rows_u32, tok_tiles_y, 1])?,
+            barrier_before,
+        );
+        Ok(())
+    }
+
     fn record_linear_lora_a_tokens(
         &mut self,
         src_buf: BufferId,
@@ -6492,6 +6551,16 @@ impl VulkanBatchedGraphExecutor {
         tokens: usize,
         barrier_before: bool,
     ) -> Result<(), Error> {
+        if !lora.is_f16 {
+            return self.push_f32_projection_dispatch(
+                lora.a_span,
+                src_buf,
+                ranks_buf,
+                [lora.in_features, lora.rank],
+                tokens,
+                barrier_before,
+            );
+        }
         let in_u32 = u32::try_from(lora.in_features)
             .map_err(|_| Error::ResourceLimit("LoRA in_features exceeds u32".to_owned()))?;
         let rank_u32 = u32::try_from(lora.rank)
@@ -6500,19 +6569,9 @@ impl VulkanBatchedGraphExecutor {
             .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
 
         // `src_buf` holds unrotated original activations across the whole projection group.
-        let use_f32_vec4 = !lora.is_f16
-            && lora.in_features.is_multiple_of(4)
-            && lora.a_span.offset.is_multiple_of(16);
         if tokens == 1 {
-            let pipe = if lora.is_f16 {
-                self.pipelines.f16_matvec
-            } else if use_f32_vec4 {
-                self.pipelines.f32_matvec_vec4
-            } else {
-                self.pipelines.f32_matvec
-            };
             self.batch_recorder.push(
-                pipe,
+                self.pipelines.f16_matvec,
                 &[
                     lora.a_span,
                     BufferSpan::whole(src_buf),
@@ -6524,15 +6583,8 @@ impl VulkanBatchedGraphExecutor {
             );
         } else {
             let tok_tiles = tokens_u32.div_ceil(4);
-            let pipe = if lora.is_f16 {
-                self.pipelines.f16_gemm_batched
-            } else if use_f32_vec4 {
-                self.pipelines.f32_gemm_batched_vec4
-            } else {
-                self.pipelines.f32_gemm_batched
-            };
             self.batch_recorder.push(
-                pipe,
+                self.pipelines.f16_gemm_batched,
                 &[
                     lora.a_span,
                     BufferSpan::whole(src_buf),
@@ -7115,8 +7167,6 @@ impl VulkanBatchedGraphExecutor {
         if group.is_empty() {
             return Ok(());
         }
-        let cols_u32 = u32::try_from(cols)
-            .map_err(|_| Error::ResourceLimit("projection cols exceed u32".to_owned()))?;
         let tokens_u32 = u32::try_from(tokens)
             .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
         let multi_token = tokens > 1;
@@ -7238,43 +7288,14 @@ impl VulkanBatchedGraphExecutor {
                     );
                 }
                 WeightEncoding::F32 => {
-                    let use_vec4 =
-                        cols_u32.is_multiple_of(4) && weight.span.offset.is_multiple_of(16);
-                    if multi_token {
-                        let pipe = if use_vec4 {
-                            self.pipelines.f32_gemm_batched_vec4
-                        } else {
-                            self.pipelines.f32_gemm_batched
-                        };
-                        self.batch_recorder.push(
-                            pipe,
-                            &[
-                                weight.span,
-                                BufferSpan::whole(f32_act_buf),
-                                BufferSpan::whole(*out_buf),
-                            ],
-                            &[cols_u32, rows_u32, tokens_u32],
-                            checked_grid(&self.device, [rows_u32, tile_y_4, 1])?,
-                            barrier_before,
-                        );
-                    } else {
-                        let pipe = if use_vec4 {
-                            self.pipelines.f32_matvec_vec4
-                        } else {
-                            self.pipelines.f32_matvec
-                        };
-                        self.batch_recorder.push(
-                            pipe,
-                            &[
-                                weight.span,
-                                BufferSpan::whole(f32_act_buf),
-                                BufferSpan::whole(*out_buf),
-                            ],
-                            &[cols_u32, rows_u32],
-                            checked_grid(&self.device, [rows_u32, 1, 1])?,
-                            barrier_before,
-                        );
-                    }
+                    self.push_f32_projection_dispatch(
+                        weight.span,
+                        f32_act_buf,
+                        *out_buf,
+                        [cols, weight.rows],
+                        tokens,
+                        barrier_before,
+                    )?;
                 }
             }
         }
@@ -9357,6 +9378,113 @@ fn can_fuse_mul_sigmoid_hadamard1024(
     ) && !output_w.grouped_ssm
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FusedAddRmsNormHadamard1024Plan {
+    basis: PreQuantizedBasis,
+    needs_ptq1: bool,
+}
+
+fn plan_fused_add_rms_norm_hadamard1024_for(
+    transform_block: usize,
+    dim: usize,
+    tokens: usize,
+    targets: &[(GpuMatrixWeight, BufferId)],
+    resolved_pinned_arithmetic: bool,
+) -> Option<FusedAddRmsNormHadamard1024Plan> {
+    if tokens == 0
+        || transform_block != 1024
+        || dim == 0
+        || !dim.is_multiple_of(1024)
+        || dim > spirv::MAX_RMS_NORM_VEC4_DIM
+    {
+        return None;
+    }
+
+    let mut has_rot_target = false;
+    let mut needs_q8k = false;
+    let mut needs_q8_0_non_ptq1 = false;
+    let mut needs_ptq1 = false;
+    let mut other_basis_uses_q8k = false;
+    let mut other_basis_uses_q8_0 = false;
+
+    for &(w, _) in targets {
+        if w.basis() == (true, false) {
+            has_rot_target = true;
+            match w.encoding {
+                WeightEncoding::Pq2Q8k => needs_q8k = true,
+                WeightEncoding::Pq2Q8_0 | WeightEncoding::Q8_0 => needs_q8_0_non_ptq1 = true,
+                WeightEncoding::Ptq1Q8_0 => needs_ptq1 = true,
+                WeightEncoding::F32 => return None,
+            }
+        } else {
+            match w.encoding {
+                WeightEncoding::Pq2Q8k => other_basis_uses_q8k = true,
+                WeightEncoding::Pq2Q8_0 | WeightEncoding::Ptq1Q8_0 | WeightEncoding::Q8_0 => {
+                    other_basis_uses_q8_0 = true;
+                }
+                WeightEncoding::F32 => {}
+            }
+        }
+    }
+
+    let needs_q8_0 = needs_q8_0_non_ptq1 || needs_ptq1;
+    let split_pinned_ptq1 = needs_q8_0_non_ptq1 && needs_ptq1 && resolved_pinned_arithmetic;
+    if !has_rot_target || !(needs_q8k ^ needs_q8_0) || split_pinned_ptq1 {
+        return None;
+    }
+    if (needs_q8k && other_basis_uses_q8k) || (needs_q8_0 && other_basis_uses_q8_0) {
+        return None;
+    }
+
+    let basis = if needs_q8k {
+        PreQuantizedBasis::Q8k
+    } else {
+        PreQuantizedBasis::Q8_0
+    };
+    Some(FusedAddRmsNormHadamard1024Plan { basis, needs_ptq1 })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum F32GemmKernel {
+    MatvecScalar,
+    MatvecVec4,
+    Gemm4Scalar,
+    Gemm4Vec4,
+    Gemm32Vec4,
+}
+
+fn select_f32_gemm_dispatch(
+    tokens: usize,
+    cols: usize,
+    offset: u64,
+    supports_32tok: bool,
+) -> (F32GemmKernel, u32) {
+    let use_vec4 = cols.is_multiple_of(4) && offset.is_multiple_of(16);
+    let tokens_u32 = u32::try_from(tokens).unwrap_or(u32::MAX);
+    if tokens <= 1 {
+        let kernel = if use_vec4 {
+            F32GemmKernel::MatvecVec4
+        } else {
+            F32GemmKernel::MatvecScalar
+        };
+        (kernel, 1)
+    } else if tokens >= 17 && use_vec4 && supports_32tok {
+        (F32GemmKernel::Gemm32Vec4, tokens_u32.div_ceil(32))
+    } else if use_vec4 {
+        (F32GemmKernel::Gemm4Vec4, tokens_u32.div_ceil(4))
+    } else {
+        (F32GemmKernel::Gemm4Scalar, tokens_u32.div_ceil(4))
+    }
+}
+
+const fn can_fuse_conv1d_silu_l2_norm_k4_d128(geometry: &GraphGeometry) -> bool {
+    let channels = geometry.convolution_width();
+    geometry.convolution == 4
+        && geometry.ssm_head == 128
+        && channels > 0
+        && channels.is_multiple_of(128)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10844,8 +10972,8 @@ mod tests {
         let p_wave = VulkanLayerPipelines::prepare(false, false, true)?;
         let p_both = VulkanLayerPipelines::prepare(true, true, true)?;
 
-        assert_eq!(p_base.modules.len(), 108);
-        assert_eq!(p_both.modules.len(), 108);
+        assert_eq!(p_base.modules.len(), 110);
+        assert_eq!(p_both.modules.len(), 110);
         assert_eq!(
             p_both.shader_digests_sha256,
             VulkanLayerPipelines::prepare(true, true, true)?.shader_digests_sha256
@@ -10868,6 +10996,8 @@ mod tests {
             b"gdn_scan_batched_4row_d128_vec4_f32".as_slice(),
             b"f32_matvec_vec4".as_slice(),
             b"f32_gemm_batched_vec4".as_slice(),
+            b"f32_gemm_32tok_vec4".as_slice(),
+            b"conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32".as_slice(),
             b"gated_rms_norm_pinned_f32".as_slice(),
             b"gated_rms_norm_unpinned_f32".as_slice(),
             b"rms_norm_rope_kv_append_f16".as_slice(),
@@ -11283,6 +11413,89 @@ mod tests {
             dummy_h1024_weight(WeightEncoding::F32, true, false, 6144),
             6144
         ));
+    }
+
+    #[test]
+    fn add_rms_norm_hadamard1024_and_f32_32tok_and_conv1d_l2_routing_contracts() {
+        let q8k_target = (
+            dummy_h1024_weight(WeightEncoding::Pq2Q8k, true, false, 5120),
+            BufferId(10),
+        );
+        let alpha_f32 = (
+            dummy_h1024_weight(WeightEncoding::F32, false, false, 5120),
+            BufferId(11),
+        );
+        for tokens in [1_usize, 4, 32, 64] {
+            let plan = plan_fused_add_rms_norm_hadamard1024_for(
+                1024,
+                5120,
+                tokens,
+                &[q8k_target, alpha_f32],
+                true,
+            );
+            assert_eq!(
+                plan,
+                Some(FusedAddRmsNormHadamard1024Plan {
+                    basis: PreQuantizedBasis::Q8k,
+                    needs_ptq1: false,
+                }),
+                "tokens={tokens} should fuse add_rms_norm+hadamard1024"
+            );
+        }
+        assert_eq!(
+            plan_fused_add_rms_norm_hadamard1024_for(1024, 5120, 0, &[q8k_target], true),
+            None
+        );
+
+        assert_eq!(
+            select_f32_gemm_dispatch(1, 5120, 0, true),
+            (F32GemmKernel::MatvecVec4, 1)
+        );
+        assert_eq!(
+            select_f32_gemm_dispatch(4, 5120, 0, true),
+            (F32GemmKernel::Gemm4Vec4, 1)
+        );
+        assert_eq!(
+            select_f32_gemm_dispatch(16, 5120, 0, true),
+            (F32GemmKernel::Gemm4Vec4, 4)
+        );
+        assert_eq!(
+            select_f32_gemm_dispatch(17, 5120, 0, true),
+            (F32GemmKernel::Gemm32Vec4, 1)
+        );
+        assert_eq!(
+            select_f32_gemm_dispatch(32, 5120, 0, true),
+            (F32GemmKernel::Gemm32Vec4, 1)
+        );
+        assert_eq!(
+            select_f32_gemm_dispatch(64, 5120, 16, true),
+            (F32GemmKernel::Gemm32Vec4, 2)
+        );
+        assert_eq!(
+            select_f32_gemm_dispatch(32, 5122, 0, true),
+            (F32GemmKernel::Gemm4Scalar, 8)
+        );
+        assert_eq!(
+            select_f32_gemm_dispatch(32, 5120, 4, true),
+            (F32GemmKernel::Gemm4Scalar, 8)
+        );
+        assert_eq!(
+            select_f32_gemm_dispatch(32, 5120, 0, false),
+            (F32GemmKernel::Gemm4Vec4, 8)
+        );
+
+        let geom = bonsai_27b_test_geometry();
+        assert!(can_fuse_conv1d_silu_l2_norm_k4_d128(&geom));
+        let mut bad_conv = geom;
+        bad_conv.convolution = 3;
+        assert!(!can_fuse_conv1d_silu_l2_norm_k4_d128(&bad_conv));
+        let mut bad_head = geom;
+        bad_head.ssm_head = 64;
+        assert!(!can_fuse_conv1d_silu_l2_norm_k4_d128(&bad_head));
+        let mut zero_ch = geom;
+        zero_ch.ssm_keys = 0;
+        zero_ch.ssm_values = 0;
+        assert!(!can_fuse_conv1d_silu_l2_norm_k4_d128(&zero_ch));
     }
 
     #[test]

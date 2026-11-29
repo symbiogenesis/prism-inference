@@ -844,6 +844,19 @@ fn spirv_layer_and_helper_modules_pass_structural_validation() {
             "ptq1_q8_0_gate_up_swiglu_4tok_portable_pinned",
             spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(false, false, true, true),
         ),
+        ("f32_gemm_32tok_vec4", spirv::f32_gemm_32tok_vec4()),
+        (
+            "f32_gemm_32tok_vec4_sub",
+            spirv::f32_gemm_32tok_vec4_with_subgroup(true),
+        ),
+        (
+            "conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32",
+            spirv::conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32(),
+        ),
+        (
+            "conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_sub",
+            spirv::conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_with_subgroup(true),
+        ),
     ];
     for (name, words) in portable_modules {
         assert_eq!(
@@ -1028,6 +1041,16 @@ fn spirv_layer_and_helper_modules_pass_structural_validation() {
     assert_eq!(
         spirv::extract_local_size(&spirv::ptq1_q8_0_gemm_16tok_coalesced(true, true)),
         Ok([64, 8, 1])
+    );
+    assert_eq!(
+        spirv::extract_local_size(&spirv::f32_gemm_32tok_vec4_with_subgroup(true)),
+        Ok([64, 8, 1])
+    );
+    assert_eq!(
+        spirv::extract_local_size(
+            &spirv::conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_with_subgroup(true)
+        ),
+        Ok([64, 1, 1])
     );
 }
 
@@ -3821,5 +3844,153 @@ fn live_fused_ffn_gate_up_swiglu_decode_and_4tok_parity() -> TestResult {
         1e-2,
         "fused FFN fallback with active LoRA",
     );
+    Ok(())
+}
+
+fn verify_live_f32_32tok_vec4_parity(dev: &mut AdrenoVulkanDevice, use_sub: bool) -> TestResult {
+    let p_gemm4 =
+        dev.create_compute_pipeline(&spirv::f32_gemm_batched_vec4_with_subgroup(use_sub), 3, 3)?;
+    let p_gemm32 =
+        dev.create_compute_pipeline(&spirv::f32_gemm_32tok_vec4_with_subgroup(use_sub), 3, 3)?;
+
+    for &(cols, rows, tokens) in &[(5120_usize, 48_usize, 37_usize), (260, 32, 19)] {
+        let weights = fill_pattern(rows * cols, 0.37, 13);
+        let inputs = fill_pattern(tokens * cols, 0.41, 29);
+        let w_buf = dev.create_storage_buffer(u64::try_from(weights.len() * 4)?)?;
+        let x_buf = dev.create_storage_buffer(u64::try_from(inputs.len() * 4)?)?;
+        let out4_buf = dev.create_storage_buffer(u64::try_from(tokens * rows * 4)?)?;
+        let out32_buf = dev.create_storage_buffer(u64::try_from(tokens * rows * 4)?)?;
+        dev.write_buffer_f32(w_buf, &weights)?;
+        dev.write_buffer_f32(x_buf, &inputs)?;
+
+        let cols_u = u32::try_from(cols)?;
+        let rows_u = u32::try_from(rows)?;
+        let tok_u = u32::try_from(tokens)?;
+        dev.submit_compute(
+            p_gemm4,
+            &[w_buf, x_buf, out4_buf],
+            &[cols_u, rows_u, tok_u],
+            [rows_u, tok_u.div_ceil(4), 1],
+        )?;
+        dev.submit_compute(
+            p_gemm32,
+            &[w_buf, x_buf, out32_buf],
+            &[cols_u, rows_u, tok_u],
+            [rows_u, tok_u.div_ceil(32), 1],
+        )?;
+
+        let mut out4 = vec![0.0_f32; tokens * rows];
+        let mut out32 = vec![0.0_f32; tokens * rows];
+        dev.read_buffer_f32(out4_buf, &mut out4)?;
+        dev.read_buffer_f32(out32_buf, &mut out32)?;
+        assert_bits_eq(
+            &out32,
+            &out4,
+            &format!("f32_gemm_32tok_vec4 cols={cols} rows={rows} tok={tokens} sub={use_sub}"),
+        );
+    }
+    Ok(())
+}
+
+fn verify_live_fused_conv1d_l2_norm_parity(
+    dev: &mut AdrenoVulkanDevice,
+    use_sub: bool,
+) -> TestResult {
+    let p_conv =
+        dev.create_compute_pipeline(&spirv::conv1d_silu_batched_inplace_tap_major_k4_f32(), 3, 2)?;
+    let p_l2 = dev.create_compute_pipeline(
+        &spirv::l2_norm_batched_strided_f32_with_subgroup(use_sub),
+        1,
+        5,
+    )?;
+    let p_fused = dev.create_compute_pipeline(
+        &spirv::conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_with_subgroup(use_sub),
+        3,
+        4,
+    )?;
+
+    let qk_heads = 32_usize;
+    let v_heads = 48_usize;
+    let ssm_head = 128_usize;
+    let channels = (qk_heads + v_heads) * ssm_head;
+    let tokens = 17_usize;
+    let eps = 1e-6_f32;
+
+    let qkv_init = fill_pattern(tokens * channels, 0.29, 7);
+    let state_init = fill_pattern(3 * channels, 0.31, 19);
+    let conv_w = fill_pattern(4 * channels, 0.23, 43);
+
+    let qkv_ref_buf = dev.create_storage_buffer(u64::try_from(qkv_init.len() * 4)?)?;
+    let state_ref_buf = dev.create_storage_buffer(u64::try_from(state_init.len() * 4)?)?;
+    let qkv_fused_buf = dev.create_storage_buffer(u64::try_from(qkv_init.len() * 4)?)?;
+    let state_fused_buf = dev.create_storage_buffer(u64::try_from(state_init.len() * 4)?)?;
+    let w_buf = dev.create_storage_buffer(u64::try_from(conv_w.len() * 4)?)?;
+
+    dev.write_buffer_f32(qkv_ref_buf, &qkv_init)?;
+    dev.write_buffer_f32(state_ref_buf, &state_init)?;
+    dev.write_buffer_f32(qkv_fused_buf, &qkv_init)?;
+    dev.write_buffer_f32(state_fused_buf, &state_init)?;
+    dev.write_buffer_f32(w_buf, &conv_w)?;
+
+    let ch_u = u32::try_from(channels)?;
+    let tok_u = u32::try_from(tokens)?;
+    let qk_u = u32::try_from(qk_heads)?;
+    let hd_u = u32::try_from(ssm_head)?;
+    let eps_bits = eps.to_bits();
+
+    dev.submit_compute(
+        p_conv,
+        &[qkv_ref_buf, state_ref_buf, w_buf],
+        &[ch_u, tok_u],
+        [ch_u.div_ceil(64), 1, 1],
+    )?;
+    dev.submit_compute(
+        p_l2,
+        &[qkv_ref_buf],
+        &[qk_u, hd_u, eps_bits, ch_u, tok_u],
+        [1, qk_u, tok_u],
+    )?;
+    dev.submit_compute(
+        p_fused,
+        &[qkv_fused_buf, state_fused_buf, w_buf],
+        &[ch_u, tok_u, qk_u, eps_bits],
+        [ch_u / 128, 1, 1],
+    )?;
+
+    let mut qkv_ref = vec![0.0_f32; qkv_init.len()];
+    let mut qkv_fused = vec![0.0_f32; qkv_init.len()];
+    let mut st_ref = vec![0.0_f32; state_init.len()];
+    let mut st_fused = vec![0.0_f32; state_init.len()];
+    dev.read_buffer_f32(qkv_ref_buf, &mut qkv_ref)?;
+    dev.read_buffer_f32(qkv_fused_buf, &mut qkv_fused)?;
+    dev.read_buffer_f32(state_ref_buf, &mut st_ref)?;
+    dev.read_buffer_f32(state_fused_buf, &mut st_fused)?;
+    assert_bits_eq(
+        &qkv_fused,
+        &qkv_ref,
+        &format!("fused conv1d+l2_norm qkv sub={use_sub}"),
+    );
+    assert_bits_eq(
+        &st_fused,
+        &st_ref,
+        &format!("fused conv1d+l2_norm conv_state sub={use_sub}"),
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires physical Qualcomm Adreno Vulkan Windows ARM64 hardware"]
+fn live_f32_32tok_vec4_and_fused_conv1d_l2_norm_zero_ulp_parity() -> TestResult {
+    let mut dev = AdrenoVulkanDevice::open()?;
+    let supports_sub = dev.capabilities().wave64_subgroup_shuffle;
+    let subgroup_modes: &[bool] = if supports_sub {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    for &use_sub in subgroup_modes {
+        verify_live_f32_32tok_vec4_parity(&mut dev, use_sub)?;
+        verify_live_fused_conv1d_l2_norm_parity(&mut dev, use_sub)?;
+    }
     Ok(())
 }

@@ -31,6 +31,7 @@ jobs:
       standards: ${{ steps.select.outputs.standards }}
       probe: ${{ steps.select.outputs.probe }}
       parity: ${{ steps.select.outputs.parity }}
+      audit: ${{ steps.select.outputs.audit }}
     steps:
       - name: Require main source for exact efficiency qualification
         if: github.event_name == 'workflow_dispatch' && inputs.model_free == 'efficiency' && github.ref != 'refs/heads/main'
@@ -40,9 +41,9 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Verify source-check selection and fail-closed aggregation
-        shell: bash
-        run: python3 -B -m unittest discover -s .github/ci -p test_source_checks.py
+      - uses: ./.github/actions/ci-policy
+        with:
+          controls: 'true'
       - name: Validate workflow syntax and immutable action references
         shell: pwsh
         run: ./.github/ci/Test-Workflow.ps1 -CheckFixtures
@@ -51,10 +52,10 @@ jobs:
         run: ./.github/ci/test_rust_toolchain.ps1
       - name: Select checks within their supported event scope
         id: select
-        shell: bash
+        shell: pwsh
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 -B .github/ci/source_checks.py
+        run: '& $env:PRISM_CI_POLICY source-checks'
   markdown:
     needs: changes
     if: needs.changes.outputs.markdown == 'true'
@@ -103,10 +104,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Prepare the pinned C# analyzer SDK
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
-        with:
-          dotnet-version: '10.0.4xx'
       - name: Reuse the pinned PowerShell analyzer
         id: analyzer-cache
         continue-on-error: true
@@ -292,10 +289,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
-          python -B -m unittest discover -s (Join-Path $env:GITHUB_WORKSPACE '.github/ci') -p test_inference_efficiency.py
+          cargo +nightly-2026-11-09 test --manifest-path $manifest --locked -p prism-source-sanity --features inference-efficiency --bin prism-inference-efficiency
+          cargo +nightly-2026-11-09 build --manifest-path $manifest --locked --offline -p prism-source-sanity --features inference-efficiency --bin prism-inference-efficiency
           cargo +nightly-2026-11-09 fmt --manifest-path $manifest --all -- --check
           cargo +nightly-2026-11-09 check --manifest-path $manifest --locked --release -p prism-inference --lib --no-default-features
-          python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/inference_efficiency.py') --manifest $manifest --evidence $env:EFFICIENCY_EVIDENCE
+          & (Join-Path $env:CARGO_TARGET_DIR "$env:CARGO_BUILD_TARGET/debug/prism-inference-efficiency.exe") --manifest $manifest --evidence $env:EFFICIENCY_EVIDENCE
           cargo +nightly-2026-11-09 clippy --manifest-path $manifest --locked --release -p prism-inference -p prism-inference-server -p bonsai-hexagon-native -p bonsai-hexagon-runtime --all-targets --features prism-inference/parallel-rows,prism-inference-server/parallel-rows -- -D warnings
           cargo +nightly-2026-11-09 build --manifest-path $manifest --locked --release -p prism-inference -p prism-inference-server -p bonsai-hexagon-native -p bonsai-hexagon-runtime --lib --bins --features prism-inference/parallel-rows,prism-inference-server/parallel-rows
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -311,17 +309,52 @@ jobs:
           path: ${{ env.EFFICIENCY_EVIDENCE }}
           if-no-files-found: error
           retention-days: 14
+  dependency-audit:
+    needs: changes
+    if: needs.changes.outputs.audit == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        id: audit-compiler
+        with:
+          toolchain: nightly-2026-11-29-aarch64-unknown-linux-gnu
+          components: ''
+      - name: Restore the pinned audit tool
+        id: audit-tool
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/prism-cargo-audit
+          key: prism-cargo-audit-v1-${{ steps.audit-compiler.outputs.image-identity }}-${{ steps.audit-compiler.outputs.compiler-identity }}-0.22.2
+      - name: Install the pinned audit tool
+        if: steps.audit-tool.outputs.cache-hit != 'true'
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: cargo +nightly-2026-11-29 install cargo-audit --version 0.22.2 --locked --root (Join-Path $env:RUNNER_TEMP 'prism-cargo-audit')
+      - name: Audit the Prism lockfile against fresh RustSec advisories
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $audit = Join-Path $env:RUNNER_TEMP 'prism-cargo-audit/bin/cargo-audit'
+          & $audit audit --file (Join-Path $env:GITHUB_WORKSPACE 'Cargo.lock') --deny yanked
   source-checks:
     if: always()
-    needs: [changes, markdown, standards, probe, compatibility, model-free]
+    needs: [changes, markdown, standards, probe, compatibility, model-free, dependency-audit]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/ci-policy
       - name: Require all selected source checks
-        shell: bash
+        shell: pwsh
         env:
           CI_NEEDS: ${{ toJSON(needs) }}
-        run: python3 -B .github/ci/source_checks.py --gate
+        run: '& $env:PRISM_CI_POLICY gate source-checks'

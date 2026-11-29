@@ -38,16 +38,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Verify affected-crate selection and aggregate-gate contracts
-        shell: bash
-        run: python3 -B -m unittest discover -s .github/ci -p 'test_*.py'
+      - uses: ./.github/actions/ci-policy
+        with:
+          controls: 'true'
+      - name: Verify Foundation scheduling and native build contracts
+        shell: pwsh
+        run: ./.github/ci/Test-FoundationWorkflow.ps1
       - name: Select affected crates and validation groups
         id: impact
-        shell: bash
+        shell: pwsh
         env:
-          BEFORE: ${{ github.event.before }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 .github/ci/impact.py --before "$BEFORE" --after "$GITHUB_SHA" --workflow foundation.yml
+        run: '& $env:PRISM_CI_POLICY impact foundation.yml'
   windows:
     name: windows / ${{ matrix.target }} / ${{ matrix.lane }}
     needs: changes
@@ -76,16 +78,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Read the exact bundled package version
-        if: matrix.lane == 'correctness-2' && needs.changes.outputs.release == 'true'
-        shell: pwsh
-        working-directory: ${{ runner.temp }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $version = (python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/release_version.py') | Out-String).Trim()
-          "PRISM_VERSION=$version" >> $env:GITHUB_ENV
       - name: Reuse the exact native Rust compiler
         uses: ./.github/actions/rust-toolchain
         with:
@@ -121,10 +113,10 @@ jobs:
           # Never seed every shard with the old full-workspace target: retaining
           # only its own outputs keeps restore time and cache quota bounded.
           path: ${{ env.CARGO_TARGET_DIR }}
-          key: prism-runtime-v2-${{ matrix.target }}-${{ matrix.lane }}-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', 'src/**', 'server/**', 'tools/**', 'tests/**', 'scripts/**', '.github/ci/foundation_shards.py', 'rustfmt.toml', 'rust-toolchain.toml') }}-content-v1
+          key: prism-runtime-v2-${{ matrix.target }}-${{ matrix.lane }}-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', 'src/**', 'server/**', 'tools/**', 'tests/**', 'scripts/**', 'tools/source-sanity/src/bin/prism-foundation-shards.rs', 'rustfmt.toml', 'rust-toolchain.toml') }}-content-v1
           restore-keys: |
             prism-runtime-v2-${{ matrix.target }}-${{ matrix.lane }}-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-
-      - name: Fetch the locked workspace and prepare evidence
+      - name: Build the CI helpers and fetch the locked workspace
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
@@ -134,8 +126,23 @@ jobs:
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
           $packages = @($env:PRISM_PACKAGES | ConvertFrom-Json)
           if (-not $packages.Count) { throw 'A selected Windows lane requires affected packages.' }
+          cargo +nightly-2026-11-09 build --manifest-path $manifest --locked -p prism-source-sanity --features ci-policy --bin prism-ci-command --bin prism-foundation-shards --bin prism-release-check
+          $tools = Join-Path $env:CARGO_TARGET_DIR "$env:CARGO_BUILD_TARGET/debug"
+          $command = Join-Path $tools 'prism-ci-command.exe'
+          "PRISM_CI_COMMAND=$command" >> $env:GITHUB_ENV
+          "PRISM_FOUNDATION_SHARDS=$(Join-Path $tools 'prism-foundation-shards.exe')" >> $env:GITHUB_ENV
+          "PRISM_RELEASE_CHECK=$(Join-Path $tools 'prism-release-check.exe')" >> $env:GITHUB_ENV
           [void][IO.Directory]::CreateDirectory($env:PRISM_CHECK_EVIDENCE)
-          python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo fetch' -- cargo +nightly-2026-11-09 fetch --manifest-path $manifest --locked
+          & $command --label 'Foundation Cargo fetch' -- cargo +nightly-2026-11-09 fetch --manifest-path $manifest --locked
+      - name: Read the exact bundled package version
+        if: matrix.lane == 'correctness-2' && needs.changes.outputs.release == 'true'
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = (& $env:PRISM_RELEASE_CHECK version $env:GITHUB_WORKSPACE | Out-String).Trim()
+          "PRISM_VERSION=$version" >> $env:GITHUB_ENV
       - name: Save locked downloads once per architecture
         if: matrix.lane == 'correctness-0' && steps.downloads.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -179,9 +186,9 @@ jobs:
           $selection = @($packages | ForEach-Object { '--package'; $_ })
           Start-Transcript -LiteralPath (Join-Path $env:PRISM_CHECK_EVIDENCE 'workspace.log') | Out-Null
           try {
-            python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo fmt' -- cargo +nightly-2026-11-09 fmt --manifest-path $manifest @selection -- --check
-            python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo clippy' -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest @selection --all-targets --locked --offline --release -- -D warnings
-            python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo doc' -- cargo +nightly-2026-11-09 doc --manifest-path $manifest @selection --no-deps --locked --offline --release
+            & $env:PRISM_CI_COMMAND --label 'Foundation Cargo fmt' -- cargo +nightly-2026-11-09 fmt --manifest-path $manifest @selection -- --check
+            & $env:PRISM_CI_COMMAND --label 'Foundation Cargo clippy' -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest @selection --all-targets --locked --offline --release -- -D warnings
+            & $env:PRISM_CI_COMMAND --label 'Foundation Cargo doc' -- cargo +nightly-2026-11-09 doc --manifest-path $manifest @selection --no-deps --locked --offline --release
           } finally { Stop-Transcript | Out-Null }
       - name: Run this shard's complete Cargo correctness targets
         if: startsWith(matrix.lane, 'correctness-')
@@ -196,7 +203,7 @@ jobs:
           $index = [int]($env:PRISM_LANE -replace '^correctness-', '')
           Start-Transcript -LiteralPath (Join-Path $env:PRISM_CHECK_EVIDENCE 'correctness.log') | Out-Null
           try {
-            python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/foundation_shards.py') --index $index --count 4 --manifest (Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml') --evidence $env:PRISM_CHECK_EVIDENCE
+            & $env:PRISM_FOUNDATION_SHARDS --index $index --count 4 --manifest (Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml') --evidence $env:PRISM_CHECK_EVIDENCE
           } finally { Stop-Transcript | Out-Null }
       - name: Build selected default-feature executables
         if: matrix.lane == 'correctness-2'
@@ -214,7 +221,7 @@ jobs:
             $buildPackages = @($binaryPackages | Where-Object { $_ -cin $packages })
             $buildFeatures = @()
             if ($env:PRISM_RELEASE -ceq 'true') {
-              & (Join-Path $env:GITHUB_WORKSPACE 'tests/Test-ReleaseBundle.ps1') -Case All
+              & (Join-Path $env:GITHUB_WORKSPACE 'tests/Test-ReleaseBundle.ps1') -Case All -ReleaseCheckPath $env:PRISM_RELEASE_CHECK
               $buildPackages = @($buildPackages + @('prism-inference','prism-inference-server','bonsai-gguf') | Sort-Object -Unique)
               # Availability is part of these checked source-bound binary bytes.
               # Every runtime entry point still defaults to one row worker.
@@ -222,7 +229,7 @@ jobs:
             }
             if ($buildPackages.Count) {
               $buildSelection = @($buildPackages | ForEach-Object { '--package'; $_ })
-              python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09 build --manifest-path $manifest @buildSelection @buildFeatures --bins --locked --offline --release
+              & $env:PRISM_CI_COMMAND --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09 build --manifest-path $manifest @buildSelection @buildFeatures --bins --locked --offline --release
             }
           } finally { Stop-Transcript | Out-Null }
       - name: Check feature variants and scalar fallback
@@ -243,10 +250,10 @@ jobs:
               cargo +nightly-2026-11-09 test --manifest-path $manifest -p bonsai-hexagon-runtime --locked --offline --release --all-targets
             }
             if ('prism-inference' -cin $packages) {
-              python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09 build --manifest-path $manifest -p prism-inference --locked --offline --release --no-default-features --lib
-              python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09 build --manifest-path $manifest -p prism-inference --locked --offline --release --no-default-features --features experimental-neon --lib
-              python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo clippy' -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest -p prism-inference --locked --offline --release --no-default-features --all-targets -- -D warnings
-              python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest -p prism-inference --locked --offline --release --no-default-features --test backend simd::simd_
+              & $env:PRISM_CI_COMMAND --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09 build --manifest-path $manifest -p prism-inference --locked --offline --release --no-default-features --lib
+              & $env:PRISM_CI_COMMAND --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09 build --manifest-path $manifest -p prism-inference --locked --offline --release --no-default-features --features experimental-neon --lib
+              & $env:PRISM_CI_COMMAND --label 'Foundation Cargo clippy' -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest -p prism-inference --locked --offline --release --no-default-features --all-targets -- -D warnings
+              & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest -p prism-inference --locked --offline --release --no-default-features --test backend simd::simd_
             }
             $parallelPackages = @()
             $parallelFeatures = @()
@@ -260,24 +267,24 @@ jobs:
             }
             if ($parallelPackages.Count) {
               $parallelFeatureList = $parallelFeatures -join ','
-              python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo clippy' -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --all-targets -- -D warnings
+              & $env:PRISM_CI_COMMAND --label 'Foundation Cargo clippy' -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --all-targets -- -D warnings
               if ('prism-inference' -cin $packages) {
-                python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib kernels::packed_pq2::
+                & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib kernels::packed_pq2::
                 if ($env:CARGO_BUILD_TARGET -ceq 'aarch64-pc-windows-msvc') {
-                  python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib kernels::neon::tests::simd_neon_packed_consumption_
+                  & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib kernels::neon::tests::simd_neon_packed_consumption_
                 }
-                python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib kernels::parallel_rows::tests::
-                python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --example swift_model_check tests::row_worker_prefix_is_bounded_and_composes_with_exact_profile_selection -- --exact
-                python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --test backend parallel_rows::
-                python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --test graph graph_parallel_rows_preserve_logits_checkpoints_and_recovery -- --exact
+                & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib kernels::parallel_rows::tests::
+                & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --example swift_model_check tests::row_worker_prefix_is_bounded_and_composes_with_exact_profile_selection -- --exact
+                & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --test backend parallel_rows::
+                & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --test graph graph_parallel_rows_preserve_logits_checkpoints_and_recovery -- --exact
               }
               if ('prism-inference-server' -cin $packages) {
-                python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib native_child::tests::
-                python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib native_backend::tests::private_readiness_reports_engine_worker_budget_and_rejects_invalid_counts -- --exact
+                & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib native_child::tests::
+                & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib native_backend::tests::private_readiness_reports_engine_worker_budget_and_rejects_invalid_counts -- --exact
               }
             }
             if ('bonsai-gguf' -cin $packages) {
-              python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09 build --manifest-path $manifest -p bonsai-gguf --locked --offline --release --no-default-features --lib
+              & $env:PRISM_CI_COMMAND --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09 build --manifest-path $manifest -p bonsai-gguf --locked --offline --release --no-default-features --lib
             }
           } finally { Stop-Transcript | Out-Null }
       - name: Verify immutable reference fixtures and kill the bounded mutation catalog
@@ -307,7 +314,7 @@ jobs:
             & (Join-Path $build ($name + '.exe')) --help
           }
           $output = Join-Path $env:RUNNER_TEMP ('PrismInference-Bundle-' + [guid]::NewGuid().ToString('N'))
-          & (Join-Path $env:GITHUB_WORKSPACE 'scripts/New-ReleaseBundle.ps1') -BuildDirectory $build -OutputDirectory $output -Target $env:RELEASE_TARGET -SourceRevision $env:GITHUB_SHA -Version $env:PRISM_VERSION -Toolchain "nightly-2026-11-09-$env:RELEASE_TARGET" | ConvertTo-Json -Depth 8
+          & (Join-Path $env:GITHUB_WORKSPACE 'scripts/New-ReleaseBundle.ps1') -BuildDirectory $build -OutputDirectory $output -Target $env:RELEASE_TARGET -SourceRevision $env:GITHUB_SHA -Version $env:PRISM_VERSION -Toolchain "nightly-2026-11-09-$env:RELEASE_TARGET" -ReleaseCheckPath $env:PRISM_RELEASE_CHECK | ConvertTo-Json -Depth 8
           "PRISM_BUNDLE_DIRECTORY=$output" >> $env:GITHUB_ENV
       - name: Retain the checked release bundle and source receipt
         if: matrix.lane == 'correctness-2' && needs.changes.outputs.release == 'true'
@@ -361,14 +368,16 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09-aarch64-pc-windows-msvc build --locked --release --package prism-inference --example upstream_prism
+          cargo +nightly-2026-11-09 build --locked -p prism-source-sanity --features runtime-regression --bin prism-runtime-regression --bin prism-ci-command
+          $command = Join-Path $env:CARGO_TARGET_DIR "$env:CARGO_BUILD_TARGET/debug/prism-ci-command.exe"
+          & $command --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09-aarch64-pc-windows-msvc build --locked --release --package prism-inference --example upstream_prism
       - name: Require every selected runtime regression
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/runtime_regression.py') --harness (Join-Path $env:CARGO_TARGET_DIR 'aarch64-pc-windows-msvc/release/examples/upstream_prism.exe') --evidence (Join-Path $env:RUNNER_TEMP 'Prism-RuntimeRegression')
+          & (Join-Path $env:CARGO_TARGET_DIR "$env:CARGO_BUILD_TARGET/debug/prism-runtime-regression.exe") --harness (Join-Path $env:CARGO_TARGET_DIR 'aarch64-pc-windows-msvc/release/examples/upstream_prism.exe') --evidence (Join-Path $env:RUNNER_TEMP 'Prism-RuntimeRegression')
       - name: Retain compact regression results and failure logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -423,7 +432,7 @@ jobs:
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
           Start-Transcript -LiteralPath (Join-Path $checks 'codec-workflow.log') | Out-Null
           try {
-            python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py') --label 'Foundation Cargo fetch' -- cargo +nightly-2026-11-09-aarch64-pc-windows-msvc fetch --manifest-path $manifest --locked
+            cargo +nightly-2026-11-09-aarch64-pc-windows-msvc fetch --manifest-path $manifest --locked
             & (Join-Path $env:GITHUB_WORKSPACE 'tests/Test-Rust.ps1') -Package bonsai-codec-probe -Phase build -TargetDirectory $target -EvidenceDirectory (Join-Path $checks 'rust') -Offline | ConvertTo-Json -Depth 8
             Import-Module (Join-Path $env:GITHUB_WORKSPACE 'scripts/Bonsai.Common.psm1')
             $lock = Get-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'tools/codec-probe/native.lock.json') -Raw | ConvertFrom-Json
@@ -498,7 +507,7 @@ jobs:
             ${{ env.CARGO_TARGET_DIR }}/release
             ${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/debug
             ${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/release
-          key: prism-source-package-v2-${{ matrix.target }}-${{ steps.package-toolchain.outputs.image-identity }}-${{ steps.package-toolchain.outputs.compiler-identity }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml', '.cargo/**', 'src/**', 'examples/**', 'tools/**', '.github/ci/source_package.py') }}-content-v1
+          key: prism-source-package-v2-${{ matrix.target }}-${{ steps.package-toolchain.outputs.image-identity }}-${{ steps.package-toolchain.outputs.compiler-identity }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml', '.cargo/**', 'src/**', 'examples/**', 'tools/**') }}-content-v1
           restore-keys: |
             prism-source-package-v2-${{ matrix.target }}-${{ steps.package-toolchain.outputs.image-identity }}-${{ steps.package-toolchain.outputs.compiler-identity }}-
       - name: Verify normalized packages and an external library consumer
@@ -507,7 +516,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          python (Join-Path $env:GITHUB_WORKSPACE '.github/ci/source_package.py')
+          $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
+          cargo +nightly-2026-11-09 build --manifest-path $manifest --locked -p prism-source-sanity --features source-package --bin prism-source-package
+          $extension = if ($IsWindows) { '.exe' } else { '' }
+          & (Join-Path $env:CARGO_TARGET_DIR "$env:CARGO_BUILD_TARGET/debug/prism-source-package$extension") $env:GITHUB_WORKSPACE
       - name: Retain source archives and consumer evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -579,8 +591,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/ci-policy
       - name: Require every selected validation group
-        shell: bash
+        shell: pwsh
         env:
           CI_NEEDS: ${{ toJSON(needs) }}
-        run: python3 .github/ci/gate.py --workflow foundation
+        run: '& $env:PRISM_CI_POLICY gate foundation'

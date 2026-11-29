@@ -1,7 +1,8 @@
 {
   "shared": [
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rustfmt.toml", "clippy.toml", ".cargo/**",
-    ".github/ci/**", ".github/actions/rust-toolchain/**",
+    ".github/ci/**", ".github/actions/rust-toolchain/**", ".github/actions/ci-policy/**",
+    "tools/source-sanity/src/bin/prism-ci-policy.rs", "tools/source-sanity/src/bin/prism_ci_policy/**",
     ".github/workflows/foundation.yml", ".github/workflows/runtime-conformance.yml",
     ".github/workflows/source-checks.yml",
     "scripts/Bonsai.Rust.psm1", "scripts/Bonsai.Common.psm1", "scripts/Bonsai.Native.psm1",
@@ -33,11 +34,11 @@
     },
     "codec": {"packages": ["bonsai-codec-probe", "bonsai-ternary"], "paths": ["tests/Test-PrismCodec.ps1"]},
     "mutations": {"packages": ["bonsai-ternary"], "paths": ["tests/Test-Mutations.ps1"]},
-    "release": {"paths": ["scripts/New-ReleaseBundle.ps1", "tests/Test-ReleaseBundle.ps1", "LICENSE", "NOTICE", "CAMELID-LICENSE.txt", "PRISM-LICENSE.txt"]},
+    "release": {"paths": ["scripts/New-ReleaseBundle.ps1", "tests/Test-ReleaseBundle.ps1", "tools/source-sanity/src/bin/prism-release-check.rs", "tools/source-sanity/src/bin/prism_release_check/**", "LICENSE", "NOTICE", "CAMELID-LICENSE.txt", "PRISM-LICENSE.txt"]},
     "package": {"paths": [
       "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "src/**", "examples/**", "tests/**",
       "tools/gguf/**", "tools/native-hash/**", "tools/neon-dot/**", "tools/prism/**", "tools/ternary/**",
-      ".github/actions/rust-toolchain/**", ".github/ci/source_package.py"
+      ".github/actions/rust-toolchain/**", "tools/source-sanity/src/bin/prism-source-package.rs"
     ]},
     "hexagon": {"packages": ["bonsai-hexagon-native"]},
     "probes": {"paths": ["tools/rust-trial/fixtures/**", "config/rust-nightly-trial.json", "tests/Test-RustNightly.ps1"]},

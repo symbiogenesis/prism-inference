@@ -1,0 +1,29 @@
+name: Build Prism CI policy
+description: Build the source-bound routing and aggregation helper with the pinned host compiler.
+inputs:
+  controls:
+    description: Run the focused Rust routing and aggregation tests before admission.
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/rust-toolchain
+      with:
+        toolchain: nightly-2026-11-09-aarch64-unknown-linux-gnu
+        components: ''
+    - name: Compile the policy helper outside the checkout
+      shell: pwsh
+      working-directory: ${{ github.workspace }}
+      env:
+        RUN_POLICY_CONTROLS: ${{ inputs.controls }}
+      run: |
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        $target = Join-Path $env:RUNNER_TEMP 'Prism-CiPolicy'
+        cargo +nightly-2026-11-09 build --target-dir $target --locked -p prism-source-sanity --features ci-policy --bin prism-ci-policy
+        if ($env:RUN_POLICY_CONTROLS -ceq 'true') {
+          cargo +nightly-2026-11-09 test --target-dir $target --locked --offline -p prism-source-sanity --features ci-policy --bin prism-ci-policy --bin prism-foundation-shards
+        }
+        "PRISM_CI_POLICY=$(Join-Path $target 'debug/prism-ci-policy')" >> $env:GITHUB_ENV

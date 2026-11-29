@@ -40,16 +40,15 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Verify affected-crate selection and aggregate-gate contracts
-        shell: bash
-        run: python3 -B -m unittest discover -s .github/ci -p 'test_*.py'
+      - uses: ./.github/actions/ci-policy
+        with:
+          controls: 'true'
       - name: Select affected runtime conformance groups
         id: impact
-        shell: bash
+        shell: pwsh
         env:
-          BEFORE: ${{ github.event.before }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 .github/ci/impact.py --before "$BEFORE" --after "$GITHUB_SHA" --workflow runtime-conformance.yml
+        run: '& $env:PRISM_CI_POLICY impact runtime-conformance.yml'
   prism-upstream:
     name: prism-upstream / ${{ matrix.partition }}
     if: github.ref == 'refs/heads/main' && needs.changes.outputs.conformance == 'true'
@@ -666,8 +665,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/ci-policy
       - name: Require every selected validation group
-        shell: bash
+        shell: pwsh
         env:
           CI_NEEDS: ${{ toJSON(needs) }}
-        run: python3 .github/ci/gate.py --workflow runtime-conformance
+        run: '& $env:PRISM_CI_POLICY gate runtime-conformance'

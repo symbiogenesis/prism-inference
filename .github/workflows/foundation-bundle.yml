@@ -46,15 +46,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Bind the package version and external build lane
+      - name: Bind the external build lane
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $version = (python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/release_version.py') | Out-String).Trim()
-          "PRISM_VERSION=$version" >> $env:GITHUB_ENV
           "PRISM_CACHE_HOST=$env:ImageOS-$env:ImageVersion-$([Environment]::OSVersion.Version)" >> $env:GITHUB_ENV
           "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'PrismInference-Target')" >> $env:GITHUB_ENV
           "PRISM_CHECK_EVIDENCE=$(Join-Path $env:RUNNER_TEMP ('PrismBundle-Checks-' + [guid]::NewGuid().ToString('N')))" >> $env:GITHUB_ENV
@@ -75,9 +73,24 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
-          key: prism-runtime-v2-aarch64-pc-windows-msvc-correctness-2-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', 'src/**', 'server/**', 'tools/**', 'tests/**', 'scripts/**', '.github/ci/foundation_shards.py', 'rustfmt.toml', 'rust-toolchain.toml') }}-content-v1
+          key: prism-runtime-v2-aarch64-pc-windows-msvc-correctness-2-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', 'src/**', 'server/**', 'tools/**', 'tests/**', 'scripts/**', 'tools/source-sanity/src/bin/prism-foundation-shards.rs', 'rustfmt.toml', 'rust-toolchain.toml') }}-content-v1
           restore-keys: |
             prism-runtime-v2-aarch64-pc-windows-msvc-correctness-2-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-
+      - name: Build the source-bound checks and bind the release version
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
+          cargo +nightly-2026-11-09 build --manifest-path $manifest --locked -p prism-source-sanity --bin prism-ci-command --bin prism-release-check
+          $tools = Join-Path $env:CARGO_TARGET_DIR "$env:CARGO_BUILD_TARGET/debug"
+          $releaseCheck = Join-Path $tools 'prism-release-check.exe'
+          $version = (& $releaseCheck version $env:GITHUB_WORKSPACE | Out-String).Trim()
+          "PRISM_VERSION=$version" >> $env:GITHUB_ENV
+          "PRISM_RELEASE_CHECK=$releaseCheck" >> $env:GITHUB_ENV
+          "PRISM_CI_COMMAND=$(Join-Path $tools 'prism-ci-command.exe')" >> $env:GITHUB_ENV
       - name: Check final source policies and analyzers without the full correctness suite
         shell: pwsh
         working-directory: ${{ runner.temp }}
@@ -86,14 +99,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
-          $command = Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py'
-          python -B $command --label bundle-version-controls --expect-unittest-count 3 -- python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/test_release_version.py') -v
-          python -B $command --label bundle-efficiency-receipt-controls --expect-unittest-count 6 -- python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/test_inference_efficiency.py') -v
-          python -B $command --label bundle-pe-import-controls --expect-unittest-count 5 -- python -B (Join-Path $env:GITHUB_WORKSPACE '.github/ci/test_release_imports.py') -v
-          python -B $command --label bundle-locked-fetch -- cargo +nightly-2026-11-09 fetch --manifest-path $manifest --locked
-          python -B $command --label bundle-source-format -- cargo +nightly-2026-11-09 fmt --manifest-path $manifest --all -- --check
-          python -B $command --label bundle-parallel-rows-clippy -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest --locked --offline --release -p prism-inference -p prism-inference-server -p bonsai-hexagon-native -p bonsai-hexagon-runtime --all-targets --features prism-inference/parallel-rows,prism-inference-server/parallel-rows -- -D warnings
-          python -B $command --label bundle-no-default-features-check -- cargo +nightly-2026-11-09 check --manifest-path $manifest --locked --offline --release -p prism-inference --lib --no-default-features
+          $command = $env:PRISM_CI_COMMAND
+          & $command --label bundle-locked-fetch -- cargo +nightly-2026-11-09 fetch --manifest-path $manifest --locked
+          & $command --label bundle-efficiency-receipt-controls --expect-rust-test-count 6 -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline -p prism-source-sanity --features inference-efficiency --bin prism-inference-efficiency
+          & $command --label bundle-release-check-controls --expect-rust-test-count 8 -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline -p prism-source-sanity --bin prism-release-check
+          & $command --label bundle-source-format -- cargo +nightly-2026-11-09 fmt --manifest-path $manifest --all -- --check
+          & $command --label bundle-parallel-rows-clippy -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest --locked --offline --release -p prism-inference -p prism-inference-server -p bonsai-hexagon-native -p bonsai-hexagon-runtime --all-targets --features prism-inference/parallel-rows,prism-inference-server/parallel-rows -- -D warnings
+          & $command --label bundle-no-default-features-check -- cargo +nightly-2026-11-09 check --manifest-path $manifest --locked --offline --release -p prism-inference --lib --no-default-features
       - name: Verify only named unwind, drain and scoped context controls
         shell: pwsh
         working-directory: ${{ runner.temp }}
@@ -102,15 +114,15 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
-          $command = Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py'
-          python -B $command --label bundle-panic-control --expect-rust-test kernels::parallel_rows::tile::tests::tiled_parallel_rows_worker_panic_cannot_strand_caller -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib kernels::parallel_rows::tile::tests::tiled_parallel_rows_worker_panic_cannot_strand_caller -- --exact
-          python -B $command --label bundle-drain-control --expect-rust-test threadpool::failed_worker_group_drains_before_the_plan_is_reused -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test backend threadpool::failed_worker_group_drains_before_the_plan_is_reused -- --exact
-          python -B $command --label bundle-geometry-control --expect-rust-test graph::swift_state::tests::full_context_state_scope_is_geometry_derived_and_preserves_generic_cap -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib graph::swift_state::tests::full_context_state_scope_is_geometry_derived_and_preserves_generic_cap -- --exact
-          python -B $command --label bundle-identity-control --expect-rust-test graph::swift_state::tests::state_scope_rejects_changed_counts_recurrence_and_mtp -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib graph::swift_state::tests::state_scope_rejects_changed_counts_recurrence_and_mtp -- --exact
-          python -B $command --label bundle-bounds-control --expect-rust-test graph::swift_state::tests::generic_constructors_and_excess_selected_budgets_reject_before_tensor_loading -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib graph::swift_state::tests::generic_constructors_and_excess_selected_budgets_reject_before_tensor_loading -- --exact
-          python -B $command --label bundle-capacity-control --expect-rust-test swift_session::tests::selected_cache_capacity_covers_packed_geometry_and_staged_windows -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib swift_session::tests::selected_cache_capacity_covers_packed_geometry_and_staged_windows -- --exact
-          python -B $command --label bundle-checkpoint-control --expect-rust-test swift_session::tests::selected_cache_speculation_reserves_full_scaled_checkpoint -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib swift_session::tests::selected_cache_speculation_reserves_full_scaled_checkpoint -- --exact
-          python -B $command --label bundle-ordering-control --expect-rust-test native_child::tests::native_child_capacity_uses_final_cache_selection_in_either_argument_order -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference-server --features parallel-rows --lib native_child::tests::native_child_capacity_uses_final_cache_selection_in_either_argument_order -- --exact
+          $command = $env:PRISM_CI_COMMAND
+          & $command --label bundle-panic-control --expect-rust-test kernels::parallel_rows::tile::tests::tiled_parallel_rows_worker_panic_cannot_strand_caller -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib kernels::parallel_rows::tile::tests::tiled_parallel_rows_worker_panic_cannot_strand_caller -- --exact
+          & $command --label bundle-drain-control --expect-rust-test threadpool::failed_worker_group_drains_before_the_plan_is_reused -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test backend threadpool::failed_worker_group_drains_before_the_plan_is_reused -- --exact
+          & $command --label bundle-geometry-control --expect-rust-test graph::swift_state::tests::full_context_state_scope_is_geometry_derived_and_preserves_generic_cap -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib graph::swift_state::tests::full_context_state_scope_is_geometry_derived_and_preserves_generic_cap -- --exact
+          & $command --label bundle-identity-control --expect-rust-test graph::swift_state::tests::state_scope_rejects_changed_counts_recurrence_and_mtp -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib graph::swift_state::tests::state_scope_rejects_changed_counts_recurrence_and_mtp -- --exact
+          & $command --label bundle-bounds-control --expect-rust-test graph::swift_state::tests::generic_constructors_and_excess_selected_budgets_reject_before_tensor_loading -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib graph::swift_state::tests::generic_constructors_and_excess_selected_budgets_reject_before_tensor_loading -- --exact
+          & $command --label bundle-capacity-control --expect-rust-test swift_session::tests::selected_cache_capacity_covers_packed_geometry_and_staged_windows -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib swift_session::tests::selected_cache_capacity_covers_packed_geometry_and_staged_windows -- --exact
+          & $command --label bundle-checkpoint-control --expect-rust-test swift_session::tests::selected_cache_speculation_reserves_full_scaled_checkpoint -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib swift_session::tests::selected_cache_speculation_reserves_full_scaled_checkpoint -- --exact
+          & $command --label bundle-ordering-control --expect-rust-test native_child::tests::native_child_capacity_uses_final_cache_selection_in_either_argument_order -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference-server --features parallel-rows --lib native_child::tests::native_child_capacity_uses_final_cache_selection_in_either_argument_order -- --exact
       - name: Build and package only the five release executables
         shell: pwsh
         working-directory: ${{ runner.temp }}
@@ -119,15 +131,15 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
-          $command = Join-Path $env:GITHUB_WORKSPACE '.github/ci/run_ci_command.py'
-          python -B $command --label bundle-release-executables -- cargo +nightly-2026-11-09 build --manifest-path $manifest -p prism-inference -p prism-inference-server -p bonsai-gguf --features prism-inference/parallel-rows,prism-inference-server/parallel-rows --bins --locked --offline --release
+          $command = $env:PRISM_CI_COMMAND
+          & $command --label bundle-release-executables -- cargo +nightly-2026-11-09 build --manifest-path $manifest -p prism-inference -p prism-inference-server -p bonsai-gguf --features prism-inference/parallel-rows,prism-inference-server/parallel-rows --bins --locked --offline --release
           $target = 'aarch64-pc-windows-msvc'
           $build = Join-Path $env:CARGO_TARGET_DIR "$target/release"
           foreach ($name in @('prism-inference','bonsai-token-worker','bonsai-swift-worker','prism-inference-server','bonsai-gguf')) {
-            python -B $command --label ($name + '-help') -- (Join-Path $build ($name + '.exe')) --help
+            & $command --label ($name + '-help') -- (Join-Path $build ($name + '.exe')) --help
           }
           $output = Join-Path $env:RUNNER_TEMP ('PrismInference-ShortBundle-' + [guid]::NewGuid().ToString('N'))
-          & (Join-Path $env:GITHUB_WORKSPACE 'scripts/New-ReleaseBundle.ps1') -BuildDirectory $build -OutputDirectory $output -Target $target -SourceRevision $env:GITHUB_SHA -Version $env:PRISM_VERSION -Toolchain "nightly-2026-11-09-$target" -RequireStaticRuntime | ConvertTo-Json -Depth 8
+          & (Join-Path $env:GITHUB_WORKSPACE 'scripts/New-ReleaseBundle.ps1') -BuildDirectory $build -OutputDirectory $output -Target $target -SourceRevision $env:GITHUB_SHA -Version $env:PRISM_VERSION -Toolchain "nightly-2026-11-09-$target" -ReleaseCheckPath $env:PRISM_RELEASE_CHECK -RequireStaticRuntime | ConvertTo-Json -Depth 8
           [ordered]@{
             SchemaVersion = 1
             Kind = 'hosted-foundation-bundle-only'

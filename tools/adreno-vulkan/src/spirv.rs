@@ -7257,6 +7257,13 @@ enum Hadamard1024Input {
         write_mid: u32,
         pinned: bool,
     },
+    MulSigmoid {
+        vals_buf: u32,
+        gate_buf: u32,
+        mid_buf: u32,
+        write_mid: u32,
+        pinned: bool,
+    },
 }
 
 fn emit_hadamard1024_smem_stages(b: &mut ShaderBuilder, smem: u32, lid: u32, start_half: u32) {
@@ -7342,10 +7349,11 @@ fn emit_fused_basis_hadamard1024_smem_fwht(
             let dims_all = b.logical_and(dims_nz, kh_nz);
             b.logical_and(perm_flag, dims_all)
         }
-        Hadamard1024Input::Swiglu { .. } => c0,
+        Hadamard1024Input::Swiglu { .. } | Hadamard1024Input::MulSigmoid { .. } => c0,
     };
     let write_mid_active = match input {
-        Hadamard1024Input::Swiglu { write_mid, .. } => b.u_ne(write_mid, c0),
+        Hadamard1024Input::Swiglu { write_mid, .. }
+        | Hadamard1024Input::MulSigmoid { write_mid, .. } => b.u_ne(write_mid, c0),
         Hadamard1024Input::Direct { .. } => c0,
     };
 
@@ -7394,6 +7402,22 @@ fn emit_fused_basis_hadamard1024_smem_fwht(
                     b.store_sb_f32(mid_buf, global_in_idx, swiglu_v);
                 });
                 b.store_var(val_var, swiglu_v);
+            }
+            Hadamard1024Input::MulSigmoid {
+                vals_buf,
+                gate_buf,
+                mid_buf,
+                pinned,
+                ..
+            } => {
+                let global_in_idx = b.uadd(tok_base, dst_pos);
+                let v = b.load_sb_f32(vals_buf, global_in_idx);
+                let g = b.load_sb_f32(gate_buf, global_in_idx);
+                let mul_sig_v = emit_mul_sigmoid(b, v, g, pinned);
+                b.emit_if(write_mid_active, |b| {
+                    b.store_sb_f32(mid_buf, global_in_idx, mul_sig_v);
+                });
+                b.store_var(val_var, mul_sig_v);
             }
         }
         b.emit_if(signs_active, |b| {
@@ -7680,6 +7704,81 @@ pub fn fused_basis_hadamard1024_q8k_4plane_with_subgroup(
     b.finish_with_local_size([HADAMARD_1024_WG_X, 1, 1])
 }
 
+fn emit_two_input_hadamard1024_module(
+    is_swiglu: bool,
+    quant: FusedNormHadamardQuant,
+    use_subgroup_shuffle: bool,
+) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 4);
+    let push_var = push_var.unwrap_or(0);
+    let in0_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadOnly);
+    let in1_buf = b.storage_buffer(1, ElemType::F32, AccessMode::ReadOnly);
+    let sign_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadOnly);
+    let out_buf = b.storage_buffer(3, ElemType::U32, AccessMode::ReadWrite);
+    let mid_buf = b.storage_buffer(4, ElemType::F32, AccessMode::ReadWrite);
+    let smem = b.workgroup_u32_array(1024);
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lid = b.load_input_component(lid_vec, 0);
+    let blk1024 = b.load_input_component(wid_vec, 0);
+    let tok = b.load_input_component(wid_vec, 1);
+    let write_mid = b.load_push(push_var, 3);
+
+    let pinned = match quant {
+        FusedNormHadamardQuant::Q8k { pinned } | FusedNormHadamardQuant::Q8_0 { pinned, .. } => {
+            pinned
+        }
+    };
+    let input = if is_swiglu {
+        Hadamard1024Input::Swiglu {
+            gate_buf: in0_buf,
+            up_buf: in1_buf,
+            mid_buf,
+            write_mid,
+            pinned,
+        }
+    } else {
+        Hadamard1024Input::MulSigmoid {
+            vals_buf: in0_buf,
+            gate_buf: in1_buf,
+            mid_buf,
+            write_mid,
+            pinned,
+        }
+    };
+
+    let (cols, norm) = emit_fused_basis_hadamard1024_smem_fwht(
+        &mut b, input, sign_buf, smem, lid, blk1024, tok, push_var,
+    );
+    match quant {
+        FusedNormHadamardQuant::Q8k { pinned } => {
+            emit_fused_q8k_quant_phase(
+                &mut b, smem, out_buf, lid, blk1024, tok, cols, norm, pinned,
+            );
+        }
+        FusedNormHadamardQuant::Q8_0 {
+            pinned,
+            native_scale,
+        } => {
+            emit_fused_q8_0_quant_phase(
+                &mut b,
+                smem,
+                out_buf,
+                lid,
+                blk1024,
+                tok,
+                cols,
+                norm,
+                pinned,
+                native_scale,
+            );
+        }
+    }
+
+    b.finish_with_local_size([HADAMARD_1024_WG_X, 1, 1])
+}
+
 /// Emits fused `SwiGLU + [Optional write mid_out] + MulSign + Hadamard(1024) + QuantQ8K_4plane` SPIR-V 1.6 words.
 ///
 /// Uses `local_size_x = 256` with a single `4 KiB` `[u32; 1024]` workgroup buffer; when `write_mid != 0`,
@@ -7699,41 +7798,37 @@ pub fn swiglu_hadamard1024_q8k_4plane_with_subgroup(
     pinned: bool,
     use_subgroup_shuffle: bool,
 ) -> Vec<u32> {
-    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 4);
-    let push_var = push_var.unwrap_or(0);
-    let gate_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadOnly);
-    let up_buf = b.storage_buffer(1, ElemType::F32, AccessMode::ReadOnly);
-    let sign_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadOnly);
-    let out_buf = b.storage_buffer(3, ElemType::U32, AccessMode::ReadWrite);
-    let mid_buf = b.storage_buffer(4, ElemType::F32, AccessMode::ReadWrite);
-    let smem = b.workgroup_u32_array(1024);
+    emit_two_input_hadamard1024_module(
+        true,
+        FusedNormHadamardQuant::Q8k { pinned },
+        use_subgroup_shuffle,
+    )
+}
 
-    let lid_vec = b.local_invocation_id();
-    let wid_vec = b.workgroup_id();
-    let lid = b.load_input_component(lid_vec, 0);
-    let blk1024 = b.load_input_component(wid_vec, 0);
-    let tok = b.load_input_component(wid_vec, 1);
-    let write_mid = b.load_push(push_var, 3);
+/// Emits fused `MulSigmoid + [Optional write mid_out] + MulSign + Hadamard(1024) + QuantQ8K_4plane` SPIR-V 1.6 words.
+///
+/// Uses `local_size_x = 256` with a single `4 KiB` `[u32; 1024]` workgroup buffer; when `write_mid != 0`,
+/// also writes unrotated `values * sigmoid(gate)` to `mid_out` in the same pass for `LoRA`-active `attn_output`.
+/// Bindings: `0` read-only `values` (`f32`), `1` read-only `gate` (`f32`), `2` read-only `sign_f32` (`f32`),
+/// `3` writable `q8k_4plane` (`u32`), `4` writable `mid_out` (`f32`).
+/// Push constants (`4 × u32`): `[cols, norm_bits, has_signs, write_mid]`.
+/// Dispatch: `(cols / 1024, tokens, 1)`.
+#[must_use]
+pub fn mul_sigmoid_hadamard1024_q8k_4plane(pinned: bool) -> Vec<u32> {
+    mul_sigmoid_hadamard1024_q8k_4plane_with_subgroup(pinned, false)
+}
 
-    let (cols, norm) = emit_fused_basis_hadamard1024_smem_fwht(
-        &mut b,
-        Hadamard1024Input::Swiglu {
-            gate_buf,
-            up_buf,
-            mid_buf,
-            write_mid,
-            pinned,
-        },
-        sign_buf,
-        smem,
-        lid,
-        blk1024,
-        tok,
-        push_var,
-    );
-    emit_fused_q8k_quant_phase(&mut b, smem, out_buf, lid, blk1024, tok, cols, norm, pinned);
-
-    b.finish_with_local_size([HADAMARD_1024_WG_X, 1, 1])
+/// Emits fused `MulSigmoid + [Optional write mid_out] + MulSign + Hadamard(1024) + QuantQ8K_4plane` with optional wave64 shuffle.
+#[must_use]
+pub fn mul_sigmoid_hadamard1024_q8k_4plane_with_subgroup(
+    pinned: bool,
+    use_subgroup_shuffle: bool,
+) -> Vec<u32> {
+    emit_two_input_hadamard1024_module(
+        false,
+        FusedNormHadamardQuant::Q8k { pinned },
+        use_subgroup_shuffle,
+    )
 }
 
 #[expect(
@@ -7915,8 +8010,8 @@ pub fn fused_basis_hadamard1024_q8_0_with_subgroup(
 
 /// Emits fused `SwiGLU + [Optional write mid_out] + MulSign + Hadamard(1024) + QuantQ8_0` SPIR-V 1.6 words.
 ///
-/// Uses `local_size_x = 256` with a single `4 KiB` `[u32; 1024]` workgroup buffer; when `write_mid != 0`,
-/// also writes unrotated `SwiGLU(gate, up)` to `mid_out` in the same pass for `LoRA`-active `ffn_down`.
+/// Uses `local_size_x = 256` (`8` threads per `Q8_0` 32-element block, `32` blocks per `1024` block);
+/// when `write_mid != 0`, also writes unrotated `SwiGLU(gate, up)` to `mid_out` in the same pass for `LoRA`-active `ffn_down`.
 /// Bindings: `0` read-only `gate` (`f32`), `1` read-only `up` (`f32`), `2` read-only `sign_f32` (`f32`),
 /// `3` writable `out_q8` (`u32`), `4` writable `mid_out` (`f32`).
 /// Push constants (`4 × u32`): `[cols, norm_bits, has_signs, write_mid]`.
@@ -7933,53 +8028,44 @@ pub fn swiglu_hadamard1024_q8_0_with_subgroup(
     native_scale: bool,
     use_subgroup_shuffle: bool,
 ) -> Vec<u32> {
-    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 4);
-    let push_var = push_var.unwrap_or(0);
-    let gate_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadOnly);
-    let up_buf = b.storage_buffer(1, ElemType::F32, AccessMode::ReadOnly);
-    let sign_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadOnly);
-    let out_buf = b.storage_buffer(3, ElemType::U32, AccessMode::ReadWrite);
-    let mid_buf = b.storage_buffer(4, ElemType::F32, AccessMode::ReadWrite);
-    let smem = b.workgroup_u32_array(1024);
-
-    let lid_vec = b.local_invocation_id();
-    let wid_vec = b.workgroup_id();
-    let lid = b.load_input_component(lid_vec, 0);
-    let blk1024 = b.load_input_component(wid_vec, 0);
-    let tok = b.load_input_component(wid_vec, 1);
-    let write_mid = b.load_push(push_var, 3);
-
-    let (cols, norm) = emit_fused_basis_hadamard1024_smem_fwht(
-        &mut b,
-        Hadamard1024Input::Swiglu {
-            gate_buf,
-            up_buf,
-            mid_buf,
-            write_mid,
+    emit_two_input_hadamard1024_module(
+        true,
+        FusedNormHadamardQuant::Q8_0 {
             pinned,
+            native_scale,
         },
-        sign_buf,
-        smem,
-        lid,
-        blk1024,
-        tok,
-        push_var,
-    );
+        use_subgroup_shuffle,
+    )
+}
 
-    emit_fused_q8_0_quant_phase(
-        &mut b,
-        smem,
-        out_buf,
-        lid,
-        blk1024,
-        tok,
-        cols,
-        norm,
-        pinned,
-        native_scale,
-    );
+/// Emits fused `MulSigmoid + [Optional write mid_out] + MulSign + Hadamard(1024) + QuantQ8_0` SPIR-V 1.6 words.
+///
+/// Uses `local_size_x = 256` (`8` threads per `Q8_0` 32-element block, `32` blocks per `1024` block);
+/// when `write_mid != 0`, also writes unrotated `values * sigmoid(gate)` to `mid_out` in the same pass for `LoRA`-active `attn_output`.
+/// Bindings: `0` read-only `values` (`f32`), `1` read-only `gate` (`f32`), `2` read-only `sign_f32` (`f32`),
+/// `3` writable `out_q8` (`u32`), `4` writable `mid_out` (`f32`).
+/// Push constants (`4 × u32`): `[cols, norm_bits, has_signs, write_mid]`.
+/// Dispatch: `(cols / 1024, tokens, 1)`.
+#[must_use]
+pub fn mul_sigmoid_hadamard1024_q8_0(pinned: bool, native_scale: bool) -> Vec<u32> {
+    mul_sigmoid_hadamard1024_q8_0_with_subgroup(pinned, native_scale, false)
+}
 
-    b.finish_with_local_size([HADAMARD_1024_WG_X, 1, 1])
+/// Emits fused `MulSigmoid + [Optional write mid_out] + MulSign + Hadamard(1024) + QuantQ8_0` with optional wave64 shuffle.
+#[must_use]
+pub fn mul_sigmoid_hadamard1024_q8_0_with_subgroup(
+    pinned: bool,
+    native_scale: bool,
+    use_subgroup_shuffle: bool,
+) -> Vec<u32> {
+    emit_two_input_hadamard1024_module(
+        false,
+        FusedNormHadamardQuant::Q8_0 {
+            pinned,
+            native_scale,
+        },
+        use_subgroup_shuffle,
+    )
 }
 
 fn vector_exp_spirv(b: &mut ShaderBuilder, value: u32) -> u32 {
@@ -8050,6 +8136,24 @@ fn emit_silu_mul(b: &mut ShaderBuilder, g: u32, u: u32, pinned: bool) -> u32 {
     } else {
         let silu = b.fdiv(g, denom);
         b.fmul_nc(u, silu)
+    }
+}
+
+fn emit_mul_sigmoid(b: &mut ShaderBuilder, v: u32, g: u32, pinned: bool) -> u32 {
+    let f_zero = b.const_f32(0.0);
+    let f_one = b.const_f32(1.0);
+    let neg_g = b.fsub_nc(f_zero, g);
+    let exp_neg_g = if pinned {
+        vector_exp_spirv(b, neg_g)
+    } else {
+        b.f_exp(neg_g)
+    };
+    let denom = b.fadd_nc(f_one, exp_neg_g);
+    if pinned {
+        b.fdiv(v, denom)
+    } else {
+        let sig = b.fdiv(f_one, denom);
+        b.fmul_nc(v, sig)
     }
 }
 
@@ -12076,10 +12180,6 @@ enum FusedNormHadamardQuant {
     Q8_0 { pinned: bool, native_scale: bool },
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Emits single-dispatch ADD + RMSNorm + optional norm_out + MulSign + Hadamard(1024) + Q8K/Q8_0 quantization."
-)]
 fn emit_add_rms_norm_hadamard1024_module(
     quant: FusedNormHadamardQuant,
     use_subgroup_shuffle: bool,
@@ -12107,7 +12207,6 @@ fn emit_add_rms_norm_hadamard1024_module(
 
     let norm = b.bitcast(b.f32_t, norm_bits);
     let c0 = b.const_u32(0);
-    let c1 = b.const_u32(1);
     let c2 = b.const_u32(2);
     let c1024 = b.const_u32(1024);
     let signs_active = b.u_ne(has_signs, c0);
@@ -12163,64 +12262,12 @@ fn emit_add_rms_norm_hadamard1024_module(
                         });
                         chunk_vals[usize::try_from(lane).unwrap_or(0)] = b.load_var_f32(val_var);
                     }
-                    let start_half = if b.uses_subgroup_shuffle() {
-                        // Stage half=1 and half=2 inside the 4 contiguous elements per thread.
-                        let s0 = b.fadd_nc(chunk_vals[0], chunk_vals[1]);
-                        let d0 = b.fsub_nc(chunk_vals[0], chunk_vals[1]);
-                        let s1 = b.fadd_nc(chunk_vals[2], chunk_vals[3]);
-                        let d1 = b.fsub_nc(chunk_vals[2], chunk_vals[3]);
-                        chunk_vals = [
-                            b.fadd_nc(s0, s1),
-                            b.fadd_nc(d0, d1),
-                            b.fsub_nc(s0, s1),
-                            b.fsub_nc(d0, d1),
-                        ];
-                        // Stages half=4..=128 via wave64 subgroup shuffle (xor_mask 1..=32).
-                        let c63 = b.const_u32(63);
-                        let sub_lid = b.uand(lid, c63);
-                        for xor_mask in [1_u32, 2, 4, 8, 16, 32] {
-                            let mask_c = b.const_u32(xor_mask);
-                            let masked = b.uand(sub_lid, mask_c);
-                            let is_right = b.u_ne(masked, c0);
-                            for v in &mut chunk_vals {
-                                let partner = b.subgroup_shuffle_xor(b.f32_t, *v, xor_mask);
-                                let sum_f = b.fadd_nc(*v, partner);
-                                let diff_f = b.fsub_nc(partner, *v);
-                                *v = b.select(b.f32_t, is_right, diff_f, sum_f);
-                            }
-                        }
-                        b.const_u32(256)
-                    } else {
-                        c1
-                    };
-                    for (lane, &v) in chunk_vals.iter().enumerate() {
-                        let lane_c = b.const_u32(u32::try_from(lane).unwrap_or(0));
-                        let local_pos = b.uadd(elem_base, lane_c);
-                        let v_u32 = b.bitcast(b.u32_t, v);
-                        b.store_wg_u32(smem, local_pos, v_u32);
-                    }
-                    b.workgroup_barrier();
-                    emit_hadamard1024_smem_stages(b, smem, lid, start_half);
-                    match quant {
-                        FusedNormHadamardQuant::Q8k { pinned } => emit_fused_q8k_quant_phase(
-                            b, smem, act_q8_buf, lid, blk1024_c, row, dim, norm, pinned,
-                        ),
-                        FusedNormHadamardQuant::Q8_0 {
-                            pinned,
-                            native_scale,
-                        } => emit_fused_q8_0_quant_phase(
-                            b,
-                            smem,
-                            act_q8_buf,
-                            lid,
-                            blk1024_c,
-                            row,
-                            dim,
-                            norm,
-                            pinned,
-                            native_scale,
-                        ),
-                    }
+                    emit_hadamard1024_from_contiguous_chunk_vals(
+                        b, smem, lid, elem_base, chunk_vals,
+                    );
+                    emit_fused_norm_hadamard_quant_phase(
+                        b, smem, act_q8_buf, lid, blk1024_c, row, dim, norm, quant,
+                    );
                     b.workgroup_barrier();
                 });
             }
@@ -12228,6 +12275,373 @@ fn emit_add_rms_norm_hadamard1024_module(
     );
 
     b.finish_with_local_size([RMS_NORM_VEC4_WG_X, 1, 1])
+}
+
+fn emit_hadamard1024_from_contiguous_chunk_vals(
+    b: &mut ShaderBuilder,
+    smem: u32,
+    lid: u32,
+    elem_base: u32,
+    mut chunk_vals: [u32; 4],
+) {
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let start_half = if b.uses_subgroup_shuffle() {
+        // Stage half=1 and half=2 inside the 4 contiguous elements per thread.
+        let s0 = b.fadd_nc(chunk_vals[0], chunk_vals[1]);
+        let d0 = b.fsub_nc(chunk_vals[0], chunk_vals[1]);
+        let s1 = b.fadd_nc(chunk_vals[2], chunk_vals[3]);
+        let d1 = b.fsub_nc(chunk_vals[2], chunk_vals[3]);
+        chunk_vals = [
+            b.fadd_nc(s0, s1),
+            b.fadd_nc(d0, d1),
+            b.fsub_nc(s0, s1),
+            b.fsub_nc(d0, d1),
+        ];
+        // Stages half=4..=128 via wave64 subgroup shuffle (xor_mask 1..=32).
+        let c63 = b.const_u32(63);
+        let sub_lid = b.uand(lid, c63);
+        for xor_mask in [1_u32, 2, 4, 8, 16, 32] {
+            let mask_c = b.const_u32(xor_mask);
+            let masked = b.uand(sub_lid, mask_c);
+            let is_right = b.u_ne(masked, c0);
+            for v in &mut chunk_vals {
+                let partner = b.subgroup_shuffle_xor(b.f32_t, *v, xor_mask);
+                let sum_f = b.fadd_nc(*v, partner);
+                let diff_f = b.fsub_nc(partner, *v);
+                *v = b.select(b.f32_t, is_right, diff_f, sum_f);
+            }
+        }
+        b.const_u32(256)
+    } else {
+        c1
+    };
+    for (lane, &v) in chunk_vals.iter().enumerate() {
+        let lane_c = b.const_u32(u32::try_from(lane).unwrap_or(0));
+        let local_pos = b.uadd(elem_base, lane_c);
+        let v_u32 = b.bitcast(b.u32_t, v);
+        b.store_wg_u32(smem, local_pos, v_u32);
+    }
+    b.workgroup_barrier();
+    emit_hadamard1024_smem_stages(b, smem, lid, start_half);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Dispatches shared Q8K_4plane or Q8_0 quantization epilogue after 1024-point FWHT."
+)]
+fn emit_fused_norm_hadamard_quant_phase(
+    b: &mut ShaderBuilder,
+    smem: u32,
+    act_q8_buf: u32,
+    lid: u32,
+    blk1024: u32,
+    tok: u32,
+    cols: u32,
+    norm: u32,
+    quant: FusedNormHadamardQuant,
+) {
+    match quant {
+        FusedNormHadamardQuant::Q8k { pinned } => {
+            emit_fused_q8k_quant_phase(b, smem, act_q8_buf, lid, blk1024, tok, cols, norm, pinned);
+        }
+        FusedNormHadamardQuant::Q8_0 {
+            pinned,
+            native_scale,
+        } => {
+            emit_fused_q8_0_quant_phase(
+                b,
+                smem,
+                act_q8_buf,
+                lid,
+                blk1024,
+                tok,
+                cols,
+                norm,
+                pinned,
+                native_scale,
+            );
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Maintains clean single-pass SPIR-V emission for head-level RMSNorm + SiLU gate + grouped-SSM permutation + sign scaling + 1024-point FWHT + quantization."
+)]
+fn emit_gated_rms_norm_hadamard1024_module(
+    quant: FusedNormHadamardQuant,
+    use_subgroup_shuffle: bool,
+) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 8);
+    let push_var = push_var.unwrap_or(0);
+    let in_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadOnly);
+    let w_buf = b.storage_buffer(1, ElemType::F32, AccessMode::ReadOnly);
+    let gate_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadOnly);
+    let sign_buf = b.storage_buffer(3, ElemType::F32, AccessMode::ReadOnly);
+    let act_q8_buf = b.storage_buffer(4, ElemType::U32, AccessMode::ReadWrite);
+    let smem = b.workgroup_u32_array(1024);
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lid = b.load_input_component(lid_vec, 0);
+    let blk1024 = b.load_input_component(wid_vec, 0);
+    let tok = b.load_input_component(wid_vec, 1);
+
+    let cols = b.load_push(push_var, 0);
+    let eps_bits = b.load_push(push_var, 1);
+    let norm_bits = b.load_push(push_var, 2);
+    let has_signs = b.load_push(push_var, 3);
+    let use_permute = b.load_push(push_var, 4);
+    let num_k_heads = b.load_push(push_var, 5);
+    let repetitions = b.load_push(push_var, 6);
+    let head_dim = b.load_push(push_var, 7);
+
+    let pinned = match quant {
+        FusedNormHadamardQuant::Q8k { pinned } | FusedNormHadamardQuant::Q8_0 { pinned, .. } => {
+            pinned
+        }
+    };
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c4 = b.const_u32(4);
+    let c1023 = b.const_u32(1023);
+    let c1024 = b.const_u32(1024);
+    let f_one = b.const_f32(1.0);
+    let eps = b.bitcast(b.f32_t, eps_bits);
+    let norm = b.bitcast(b.f32_t, norm_bits);
+
+    let cols_nz = b.u_ne(cols, c0);
+    let cols_mod = b.uand(cols, c1023);
+    let cols_aligned = b.u_eq(cols_mod, c0);
+    let cols_ok = b.logical_and(cols_nz, cols_aligned);
+
+    let hd_ge4 = b.u_ge(head_dim, c4);
+    let hd_le1024 = b.u_ge(c1024, head_dim);
+    let hd_m1 = b.usub(head_dim, c1);
+    let hd_and = b.uand(head_dim, hd_m1);
+    let hd_pow2 = b.u_eq(hd_and, c0);
+    let hd_ok0 = b.logical_and(hd_ge4, hd_le1024);
+    let hd_ok = b.logical_and(hd_ok0, hd_pow2);
+    let valid = b.logical_and(cols_ok, hd_ok);
+
+    b.emit_if(valid, |b| {
+        let elem_base = b.ushl(lid, c2);
+        let blk1024_base = b.umul(blk1024, c1024);
+        let dst_pos_base = b.uadd(blk1024_base, elem_base);
+        let dst_head = b.udiv(dst_pos_base, head_dim);
+        let dst_head_off = b.umul(dst_head, head_dim);
+        let d_base = b.usub(dst_pos_base, dst_head_off);
+
+        let perm_flag = b.u_ne(use_permute, c0);
+        let rep_nz = b.u_ne(repetitions, c0);
+        let kh_nz = b.u_ne(num_k_heads, c0);
+        let dims_nz = b.logical_and(rep_nz, kh_nz);
+        let permute_active = b.logical_and(perm_flag, dims_nz);
+        let src_head_var = b.local_u32_var();
+        b.store_var(src_head_var, dst_head);
+        b.emit_if(permute_active, |b| {
+            let key = b.udiv(dst_head, repetitions);
+            let key_rep = b.umul(key, repetitions);
+            let repeat = b.usub(dst_head, key_rep);
+            let rep_k = b.umul(repeat, num_k_heads);
+            let sh = b.uadd(rep_k, key);
+            b.store_var(src_head_var, sh);
+        });
+        let src_head = b.load_var_u32(src_head_var);
+
+        let tok_base = b.umul(tok, cols);
+        let src_head_off = b.umul(src_head, head_dim);
+        let in_head_base = b.uadd(tok_base, src_head_off);
+        let in_base = b.uadd(in_head_base, d_base);
+
+        let mut raw_x = [0_u32; 4];
+        let mut sq_arr = [0_u32; 4];
+        for lane in 0_u32..4 {
+            let lane_c = b.const_u32(lane);
+            let idx = b.uadd(in_base, lane_c);
+            let x = b.load_sb_f32(in_buf, idx);
+            let lane_us = usize::try_from(lane).unwrap_or(0);
+            raw_x[lane_us] = x;
+            sq_arr[lane_us] = b.fmul_nc(x, x);
+        }
+        let sq01 = b.fadd_nc(sq_arr[0], sq_arr[1]);
+        let sq23 = b.fadd_nc(sq_arr[2], sq_arr[3]);
+        let local_sq = b.fadd_nc(sq01, sq23);
+
+        let tph = b.ushr(head_dim, c2);
+        let sum_sq = if b.uses_subgroup_shuffle() {
+            let mut cur = local_sq;
+            for mask in [1_u32, 2, 4, 8, 16, 32] {
+                let mask_c = b.const_u32(mask);
+                let active_stage = b.u_lt(mask_c, tph);
+                let other = b.subgroup_shuffle_xor(b.f32_t, cur, mask);
+                let combined = b.fadd_nc(cur, other);
+                cur = b.select(b.f32_t, active_stage, combined, cur);
+            }
+            let c64 = b.const_u32(64);
+            let gt_64 = b.u_lt(c64, tph);
+            let sum_sq_var = b.local_f32_var();
+            b.store_var(sum_sq_var, cur);
+            b.emit_if(gt_64, |b| {
+                let c6 = b.const_u32(6);
+                let c63 = b.const_u32(63);
+                let wave_id = b.ushr(lid, c6);
+                let sub_lid = b.uand(lid, c63);
+                let is_lane0 = b.u_eq(sub_lid, c0);
+                b.emit_if(is_lane0, |b| {
+                    let cur_u = b.bitcast(b.u32_t, cur);
+                    b.store_wg_u32(smem, wave_id, cur_u);
+                });
+                b.workgroup_barrier();
+                let c128 = b.const_u32(128);
+                let is_128 = b.u_eq(tph, c128);
+                let partner_wave = b.uxor(wave_id, c1);
+                let w_self_u = b.load_wg_u32(smem, wave_id);
+                let w_pair_u = b.load_wg_u32(smem, partner_wave);
+                let w_self = b.bitcast(b.f32_t, w_self_u);
+                let w_pair = b.bitcast(b.f32_t, w_pair_u);
+                let sum_2 = b.fadd_nc(w_self, w_pair);
+                b.emit_if(is_128, |b| {
+                    b.store_var(sum_sq_var, sum_2);
+                });
+                let is_256 = b.u_lt(c128, tph);
+                b.emit_if(is_256, |b| {
+                    let c3 = b.const_u32(3);
+                    let w0_u = b.load_wg_u32(smem, c0);
+                    let w1_u = b.load_wg_u32(smem, c1);
+                    let w2_u = b.load_wg_u32(smem, c2);
+                    let w3_u = b.load_wg_u32(smem, c3);
+                    let w0 = b.bitcast(b.f32_t, w0_u);
+                    let w1 = b.bitcast(b.f32_t, w1_u);
+                    let w2 = b.bitcast(b.f32_t, w2_u);
+                    let w3 = b.bitcast(b.f32_t, w3_u);
+                    let wave_pair01 = b.fadd_nc(w0, w1);
+                    let wave_pair23 = b.fadd_nc(w2, w3);
+                    let wave_all = b.fadd_nc(wave_pair01, wave_pair23);
+                    b.store_var(sum_sq_var, wave_all);
+                });
+                b.workgroup_barrier();
+            });
+            b.load_var_f32(sum_sq_var)
+        } else {
+            let sq_u = b.bitcast(b.u32_t, local_sq);
+            b.store_wg_u32(smem, lid, sq_u);
+            b.workgroup_barrier();
+            for stride in [1_u32, 2, 4, 8, 16, 32, 64, 128] {
+                let sc = b.const_u32(stride);
+                let active_stage = b.u_lt(sc, tph);
+                b.emit_if(active_stage, |b| {
+                    let cur_u = b.load_wg_u32(smem, lid);
+                    let oth_idx = b.uxor(lid, sc);
+                    let oth_u = b.load_wg_u32(smem, oth_idx);
+                    let cur_f = b.bitcast(b.f32_t, cur_u);
+                    let oth_f = b.bitcast(b.f32_t, oth_u);
+                    let sum_f = b.fadd_nc(cur_f, oth_f);
+                    b.workgroup_barrier();
+                    let sum_u = b.bitcast(b.u32_t, sum_f);
+                    b.store_wg_u32(smem, lid, sum_u);
+                    b.workgroup_barrier();
+                });
+            }
+            let total_u = b.load_wg_u32(smem, lid);
+            let total = b.bitcast(b.f32_t, total_u);
+            b.workgroup_barrier();
+            total
+        };
+
+        let hd_f = b.u32_to_f32(head_dim);
+        let mean = b.fdiv(sum_sq, hd_f);
+        let mean_eps = b.fadd_nc(mean, eps);
+        let denom = b.f_sqrt(mean_eps);
+        let scale = b.fdiv(f_one, denom);
+
+        let signs_active = b.u_ne(has_signs, c0);
+        let val_var = b.local_f32_var();
+        let mut chunk_vals = [0_u32; 4];
+        for lane in 0_u32..4 {
+            let lane_c = b.const_u32(lane);
+            let lane_us = usize::try_from(lane).unwrap_or(0);
+            let local_pos = b.uadd(elem_base, lane_c);
+            let d_idx = b.uadd(d_base, lane_c);
+            let g_idx = b.uadd(in_base, lane_c);
+            let w = b.load_sb_f32(w_buf, d_idx);
+            let g = b.load_sb_f32(gate_buf, g_idx);
+            let scaled = b.fmul_nc(raw_x[lane_us], scale);
+            let normed = b.fmul_nc(scaled, w);
+            let gated = emit_silu_mul(b, g, normed, pinned);
+            b.store_var(val_var, gated);
+            b.emit_if(signs_active, |b| {
+                let dst_pos = b.uadd(blk1024_base, local_pos);
+                let sign_v = b.load_sb_f32(sign_buf, dst_pos);
+                let cur_v = b.load_var_f32(val_var);
+                let scaled_v = b.fmul_nc(cur_v, sign_v);
+                b.store_var(val_var, scaled_v);
+            });
+            chunk_vals[lane_us] = b.load_var_f32(val_var);
+        }
+
+        emit_hadamard1024_from_contiguous_chunk_vals(b, smem, lid, elem_base, chunk_vals);
+        emit_fused_norm_hadamard_quant_phase(
+            b, smem, act_q8_buf, lid, blk1024, tok, cols, norm, quant,
+        );
+    });
+
+    b.finish_with_local_size([HADAMARD_1024_WG_X, 1, 1])
+}
+
+/// Emits fused `GatedRMSNorm + [Optional PermuteSSM] + MulSign + Hadamard(1024) + QuantQ8K_4plane` SPIR-V 1.6 words.
+///
+/// Requires `cols > 0`, `cols % 1024 == 0`, `head_dim >= 4`, `head_dim <= 1024`, and `1024 % head_dim == 0`.
+/// Bindings: `0` read-only `input` (`f32`), `1` read-only `norm_weight` (`f32`),
+/// `2` read-only `gate` (`f32`), `3` read-only `sign_f32` (`f32`), `4` writable `q8k_4plane` (`u32`).
+/// Push constants (`8 × u32`): `[cols, eps_bits, norm_bits, has_signs, use_permute, num_k_heads, repetitions, head_dim]`.
+/// Dispatch: `(cols / 1024, tokens, 1)`.
+#[must_use]
+pub fn gated_rms_norm_hadamard1024_q8k_4plane(pinned: bool) -> Vec<u32> {
+    gated_rms_norm_hadamard1024_q8k_4plane_with_subgroup(pinned, false)
+}
+
+/// Emits fused `GatedRMSNorm + [Optional PermuteSSM] + MulSign + Hadamard(1024) + QuantQ8K_4plane` with optional wave64 shuffle.
+#[must_use]
+pub fn gated_rms_norm_hadamard1024_q8k_4plane_with_subgroup(
+    pinned: bool,
+    use_subgroup_shuffle: bool,
+) -> Vec<u32> {
+    emit_gated_rms_norm_hadamard1024_module(
+        FusedNormHadamardQuant::Q8k { pinned },
+        use_subgroup_shuffle,
+    )
+}
+
+/// Emits fused `GatedRMSNorm + [Optional PermuteSSM] + MulSign + Hadamard(1024) + QuantQ8_0` SPIR-V 1.6 words.
+///
+/// Requires `cols > 0`, `cols % 1024 == 0`, `head_dim >= 4`, `head_dim <= 1024`, and `1024 % head_dim == 0`.
+/// Bindings: `0` read-only `input` (`f32`), `1` read-only `norm_weight` (`f32`),
+/// `2` read-only `gate` (`f32`), `3` read-only `sign_f32` (`f32`), `4` writable `out_q8` (`u32`).
+/// Push constants (`8 × u32`): `[cols, eps_bits, norm_bits, has_signs, use_permute, num_k_heads, repetitions, head_dim]`.
+/// Dispatch: `(cols / 1024, tokens, 1)`.
+#[must_use]
+pub fn gated_rms_norm_hadamard1024_q8_0(pinned: bool, native_scale: bool) -> Vec<u32> {
+    gated_rms_norm_hadamard1024_q8_0_with_subgroup(pinned, native_scale, false)
+}
+
+/// Emits fused `GatedRMSNorm + [Optional PermuteSSM] + MulSign + Hadamard(1024) + QuantQ8_0` with optional wave64 shuffle.
+#[must_use]
+pub fn gated_rms_norm_hadamard1024_q8_0_with_subgroup(
+    pinned: bool,
+    native_scale: bool,
+    use_subgroup_shuffle: bool,
+) -> Vec<u32> {
+    emit_gated_rms_norm_hadamard1024_module(
+        FusedNormHadamardQuant::Q8_0 {
+            pinned,
+            native_scale,
+        },
+        use_subgroup_shuffle,
+    )
 }
 
 /// Emits fused `ADD + RMSNorm + [Optional write norm_out] + MulSign + Hadamard(1024) + QuantQ8K_4plane` SPIR-V 1.6 words.
@@ -18169,6 +18583,93 @@ mod tests {
                 assert!(count_spirv_barriers(&q8_0_sub) < count_spirv_barriers(&q8_0_no_sub));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn gated_rms_norm_and_mul_sigmoid_hadamard1024_are_valid_spirv_and_use_subgroup_shuffle()
+    -> Result<(), Error> {
+        for &pinned in &[false, true] {
+            let gated_q8k_no_sub =
+                gated_rms_norm_hadamard1024_q8k_4plane_with_subgroup(pinned, false);
+            let gated_q8k_sub = gated_rms_norm_hadamard1024_q8k_4plane_with_subgroup(pinned, true);
+            let ms_q8k_no_sub = mul_sigmoid_hadamard1024_q8k_4plane_with_subgroup(pinned, false);
+            let ms_q8k_sub = mul_sigmoid_hadamard1024_q8k_4plane_with_subgroup(pinned, true);
+
+            for module in [
+                &gated_q8k_no_sub,
+                &gated_q8k_sub,
+                &ms_q8k_no_sub,
+                &ms_q8k_sub,
+            ] {
+                assert_valid_spirv_structure(module, Some(false));
+                assert_eq!(shader_digest(module)?.len(), 64);
+                assert_eq!(extract_local_size(module)?, [256, 1, 1]);
+            }
+
+            assert_ne!(
+                shader_digest(&gated_q8k_no_sub)?,
+                shader_digest(&gated_q8k_sub)?
+            );
+            assert_ne!(shader_digest(&ms_q8k_no_sub)?, shader_digest(&ms_q8k_sub)?);
+            assert_ne!(
+                shader_digest(&ms_q8k_sub)?,
+                shader_digest(&swiglu_hadamard1024_q8k_4plane_with_subgroup(pinned, true))?
+            );
+            assert_eq!(
+                count_opcode(&gated_q8k_no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR),
+                0
+            );
+            assert!(count_opcode(&gated_q8k_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
+            assert!(count_spirv_barriers(&gated_q8k_sub) < count_spirv_barriers(&gated_q8k_no_sub));
+            assert_eq!(
+                count_opcode(&ms_q8k_no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR),
+                0
+            );
+            assert!(count_opcode(&ms_q8k_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
+            assert!(count_spirv_barriers(&ms_q8k_sub) < count_spirv_barriers(&ms_q8k_no_sub));
+            assert_eq!(count_spirv_barriers(&ms_q8k_sub), 2);
+
+            for &native_scale in &[false, true] {
+                let g_q8_no_sub =
+                    gated_rms_norm_hadamard1024_q8_0_with_subgroup(pinned, native_scale, false);
+                let g_q8_sub =
+                    gated_rms_norm_hadamard1024_q8_0_with_subgroup(pinned, native_scale, true);
+                let m_q8_no_sub =
+                    mul_sigmoid_hadamard1024_q8_0_with_subgroup(pinned, native_scale, false);
+                let m_q8_sub =
+                    mul_sigmoid_hadamard1024_q8_0_with_subgroup(pinned, native_scale, true);
+
+                for module in [&g_q8_no_sub, &g_q8_sub, &m_q8_no_sub, &m_q8_sub] {
+                    assert_valid_spirv_structure(module, Some(false));
+                    assert_eq!(shader_digest(module)?.len(), 64);
+                    assert_eq!(extract_local_size(module)?, [256, 1, 1]);
+                }
+
+                assert_ne!(shader_digest(&g_q8_no_sub)?, shader_digest(&g_q8_sub)?);
+                assert_ne!(shader_digest(&m_q8_no_sub)?, shader_digest(&m_q8_sub)?);
+                assert_eq!(
+                    count_opcode(&g_q8_no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR),
+                    0
+                );
+                assert!(count_opcode(&g_q8_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
+                assert!(count_spirv_barriers(&g_q8_sub) < count_spirv_barriers(&g_q8_no_sub));
+                assert_eq!(
+                    count_opcode(&m_q8_no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR),
+                    0
+                );
+                assert!(count_opcode(&m_q8_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
+                assert!(count_spirv_barriers(&m_q8_sub) < count_spirv_barriers(&m_q8_no_sub));
+            }
+        }
+        assert_ne!(
+            shader_digest(&gated_rms_norm_hadamard1024_q8k_4plane(true))?,
+            shader_digest(&gated_rms_norm_hadamard1024_q8k_4plane(false))?
+        );
+        assert_ne!(
+            shader_digest(&mul_sigmoid_hadamard1024_q8k_4plane(true))?,
+            shader_digest(&mul_sigmoid_hadamard1024_q8k_4plane(false))?
+        );
         Ok(())
     }
 }

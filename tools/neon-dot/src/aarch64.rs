@@ -4492,6 +4492,260 @@ fn dot_scaled_8x_tokens_dotprod<const FUSED: bool>(
 }
 
 #[inline]
+#[target_feature(enable = "neon")]
+fn odd_s8_lo_hi(vec: int8x16_t) -> (int8x16_t, int8x16_t) {
+    use core::arch::aarch64::vdup_n_s8;
+    let zero = vdup_n_s8(0);
+    (
+        vcombine_s8(vget_low_s8(vec), zero),
+        vcombine_s8(vget_high_s8(vec), zero),
+    )
+}
+
+#[inline]
+#[target_feature(enable = "neon,i8mm")]
+fn pq2_4x_panel_quad_i8mm<const FUSED: bool, const QUAD_PAIRS: usize, const QUAD_HAS_ODD: bool>(
+    tile_weights: &[([int8x16_t; 2], [int8x16_t; 2]); 8],
+    panels: &[&[super::Pq2I8mmPairBlock]],
+    odd_act: Option<&super::Pq2Activation>,
+    block_idx: usize,
+    row_scales: core::arch::aarch64::float32x4_t,
+    f_acc: &mut [core::arch::aarch64::float32x4_t; 4],
+) {
+    let mut acc = [[vdupq_n_s32(0); 2]; 2];
+    for (chunk, (w_lo, w_hi)) in tile_weights.iter().enumerate() {
+        let [w01_lo, w23_lo] = *w_lo;
+        let [w01_hi, w23_hi] = *w_hi;
+        for (tp, pair_slice) in panels.iter().enumerate().take(QUAD_PAIRS) {
+            let pair = &pair_slice[block_idx];
+            let a_lo = load_s8x16(&pair.planes[chunk].0);
+            let a_hi = load_s8x16(&pair.planes[chunk].1);
+            acc[0][tp] = smmla_s32(smmla_s32(acc[0][tp], w01_lo, a_lo), w01_hi, a_hi);
+            acc[1][tp] = smmla_s32(smmla_s32(acc[1][tp], w23_lo, a_lo), w23_hi, a_hi);
+        }
+        if QUAD_HAS_ODD && let Some(odd) = odd_act {
+            let (a_lo, a_hi) = odd_s8_lo_hi(plane_s8x16(&odd.values, chunk));
+            acc[0][QUAD_PAIRS] =
+                smmla_s32(smmla_s32(acc[0][QUAD_PAIRS], w01_lo, a_lo), w01_hi, a_hi);
+            acc[1][QUAD_PAIRS] =
+                smmla_s32(smmla_s32(acc[1][QUAD_PAIRS], w23_lo, a_lo), w23_hi, a_hi);
+        }
+    }
+    let mut sums = [0_i32; 4];
+    let mut scales = [0.0_f32; 4];
+    for (tp, pair_slice) in panels.iter().enumerate().take(QUAD_PAIRS) {
+        let pair = &pair_slice[block_idx];
+        sums[2 * tp] = pair.sums[0];
+        sums[2 * tp + 1] = pair.sums[1];
+        scales[2 * tp] = pair.scales[0];
+        scales[2 * tp + 1] = pair.scales[1];
+    }
+    if QUAD_HAS_ODD && let Some(odd) = odd_act {
+        sums[2 * QUAD_PAIRS] = odd.sum;
+        scales[2 * QUAD_PAIRS] = odd.scale;
+    }
+    finish_reg_scaled_4x4_accum_i8mm::<FUSED>(
+        [acc[0][0], acc[0][1], acc[1][0], acc[1][1]],
+        load_s32x4(&sums),
+        row_scales,
+        load_f32x4_neon(&scales),
+        f_acc,
+    );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "K-tiled register-resident PQ2 2..8-token I8MM panel kernel keeps <= 8 FP32 accumulators across full K with deferred scale finiteness check."
+)]
+#[target_feature(enable = "neon,i8mm")]
+fn dot_scaled_8x_tokens_panels_i8mm<
+    const FUSED: bool,
+    const TOKENS: usize,
+    const LO_PAIRS: usize,
+    const LO_HAS_ODD: bool,
+    const HI_PAIRS: usize,
+    const HI_HAS_ODD: bool,
+>(
+    rows: [&[u8]; 8],
+    tokens: &[&[super::Pq2Activation]],
+    panels: &[&[super::Pq2I8mmPairBlock]],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    use core::arch::aarch64::{
+        vand_u16, vcvt_f32_f16, vdup_n_u16, vdupq_n_f32, vdupq_n_s8, vmax_u16, vmaxv_u16,
+        vreinterpret_f16_u16,
+    };
+    const K_TILE: usize = 8;
+    let has_odd = LO_HAS_ODD || HI_HAS_ODD;
+    let has_hi = TOKENS > 4;
+    let odd_idx = TOKENS - 1;
+
+    let block_count = tokens[0].len();
+    let mask = vdupq_n_u8(3);
+    let mask_7fff = vdup_n_u16(0x7fff);
+    let mut umax_scales = vdup_n_u16(0);
+    let row_chunks = rows.map(|row| row.as_chunks::<34>().0);
+    let mut out_buf = [[0.0_f32; 8]; 8];
+
+    for row_half in 0..2 {
+        let rbase = row_half * 4;
+        let mut f_acc_lo = [vdupq_n_f32(0.0); 4];
+        let mut f_acc_hi = [vdupq_n_f32(0.0); 4];
+
+        for k_base in (0..block_count).step_by(K_TILE) {
+            let k_end = (k_base + K_TILE).min(block_count);
+            let tile_len = k_end - k_base;
+            let mut tile_scales = [vdupq_n_f32(0.0); K_TILE];
+            let mut tile_weights = [[([vdupq_n_s8(0); 2], [vdupq_n_s8(0); 2]); 8]; K_TILE];
+
+            for k_off in 0..tile_len {
+                let block_idx = k_base + k_off;
+                if block_idx + 2 < k_end {
+                    for row in &row_chunks[rbase..rbase + 4] {
+                        prefetch_l1(row[block_idx + 2].as_ptr());
+                    }
+                }
+                let blocks: [&[u8; 34]; 4] = [
+                    &row_chunks[rbase][block_idx],
+                    &row_chunks[rbase + 1][block_idx],
+                    &row_chunks[rbase + 2][block_idx],
+                    &row_chunks[rbase + 3][block_idx],
+                ];
+                let scale_u16 = load_f16_scales_x4_pq2(blocks);
+                umax_scales = vmax_u16(umax_scales, vand_u16(scale_u16, mask_7fff));
+                tile_scales[k_off] = vcvt_f32_f16(vreinterpret_f16_u16(scale_u16));
+                for half in 0..2 {
+                    let raw_rows = [
+                        load_u8x16(&blocks[0][2..].as_chunks::<16>().0[half]),
+                        load_u8x16(&blocks[1][2..].as_chunks::<16>().0[half]),
+                        load_u8x16(&blocks[2][2..].as_chunks::<16>().0[half]),
+                        load_u8x16(&blocks[3][2..].as_chunks::<16>().0[half]),
+                    ];
+                    for plane in 0..4 {
+                        let (w01_lo, w01_hi, w23_lo, w23_hi) =
+                            unpack_pq2_paired_plane(raw_rows, plane, mask);
+                        let slot = &mut tile_weights[k_off][half * 4 + plane];
+                        slot.0 = [w01_lo, w23_lo];
+                        slot.1 = [w01_hi, w23_hi];
+                    }
+                }
+            }
+
+            for k_off in 0..tile_len {
+                let block_idx = k_base + k_off;
+                if block_idx + 2 < k_end {
+                    for pair_slice in panels {
+                        prefetch_l1(pair_slice[block_idx + 2].planes.as_ptr().cast::<u8>());
+                    }
+                    if has_odd {
+                        let ptr = tokens[odd_idx][block_idx + 2].values.as_ptr().cast::<u8>();
+                        prefetch_l1(ptr);
+                        prefetch_l1(ptr.wrapping_add(64));
+                    }
+                }
+                let odd_act = if has_odd {
+                    Some(&tokens[odd_idx][block_idx])
+                } else {
+                    None
+                };
+                pq2_4x_panel_quad_i8mm::<FUSED, LO_PAIRS, LO_HAS_ODD>(
+                    &tile_weights[k_off],
+                    panels,
+                    if LO_HAS_ODD { odd_act } else { None },
+                    block_idx,
+                    tile_scales[k_off],
+                    &mut f_acc_lo,
+                );
+                if has_hi {
+                    pq2_4x_panel_quad_i8mm::<FUSED, HI_PAIRS, HI_HAS_ODD>(
+                        &tile_weights[k_off],
+                        &panels[2..],
+                        if HI_HAS_ODD { odd_act } else { None },
+                        block_idx,
+                        tile_scales[k_off],
+                        &mut f_acc_hi,
+                    );
+                }
+            }
+        }
+
+        let lo_len = TOKENS.min(4);
+        for (r, &vec) in f_acc_lo.iter().enumerate() {
+            let mut tmp = [0.0_f32; 4];
+            store_f32x4_neon(vec, &mut tmp);
+            out_buf[rbase + r][..lo_len].copy_from_slice(&tmp[..lo_len]);
+        }
+        if has_hi {
+            let hi_len = TOKENS - 4;
+            for (r, &vec) in f_acc_hi.iter().enumerate() {
+                let mut tmp = [0.0_f32; 4];
+                store_f32x4_neon(vec, &mut tmp);
+                out_buf[rbase + r][4..4 + hi_len].copy_from_slice(&tmp[..hi_len]);
+            }
+        }
+    }
+
+    if vmaxv_u16(umax_scales) >= 0x7c00 || !out_buf.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    *out = out_buf;
+    Some(())
+}
+
+#[target_feature(enable = "neon,i8mm,dotprod")]
+fn dot_scaled_8x_tokens_panels_dispatch_i8mm<const FUSED: bool>(
+    rows: [&[u8]; 8],
+    tokens: &[&[super::Pq2Activation]],
+    panels: &[&[super::Pq2I8mmPairBlock]],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    match tokens.len() {
+        1 => dot_scaled_8x_1_dotprod::<FUSED>(rows, tokens[0], out),
+        2 => dot_scaled_8x_tokens_panels_i8mm::<FUSED, 2, 1, false, 0, false>(
+            rows, tokens, panels, out,
+        ),
+        3 => dot_scaled_8x_tokens_panels_i8mm::<FUSED, 3, 1, true, 0, false>(
+            rows, tokens, panels, out,
+        ),
+        4 => dot_scaled_8x_tokens_panels_i8mm::<FUSED, 4, 2, false, 0, false>(
+            rows, tokens, panels, out,
+        ),
+        5 => dot_scaled_8x_tokens_panels_i8mm::<FUSED, 5, 2, false, 0, true>(
+            rows, tokens, panels, out,
+        ),
+        6 => dot_scaled_8x_tokens_panels_i8mm::<FUSED, 6, 2, false, 1, false>(
+            rows, tokens, panels, out,
+        ),
+        7 => dot_scaled_8x_tokens_panels_i8mm::<FUSED, 7, 2, false, 1, true>(
+            rows, tokens, panels, out,
+        ),
+        8 => dot_scaled_8x_tokens_panels_i8mm::<FUSED, 8, 2, false, 2, false>(
+            rows, tokens, panels, out,
+        ),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(super) fn pq2_detected_dot_scaled_8x_tokens_with_panels<const FUSED: bool>(
+    detected: super::Pq2Dotprod,
+    rows: [&[u8]; 8],
+    tokens: &[&[super::Pq2Activation]],
+    panels: &[&[super::Pq2I8mmPairBlock]],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    if detected.i8mm {
+        // SAFETY: `detected.i8mm` was enabled after CPU/OS `i8mm` and `dotprod`
+        // detection, and the safe parent checked token/panel/row extents and finite scales.
+        unsafe { dot_scaled_8x_tokens_panels_dispatch_i8mm::<FUSED>(rows, tokens, panels, out) }
+    } else {
+        // SAFETY: Constructing the unforgeable `Pq2Dotprod` verified CPU/OS
+        // `dotprod` support, and the safe parent checked all slice invariants.
+        unsafe { dot_scaled_8x_tokens_dotprod::<FUSED>(rows, tokens, out) }
+    }
+}
+
+#[inline]
 pub(super) fn pq2_detected_dot_scaled_8x_tokens<const FUSED: bool>(
     detected: super::Pq2Dotprod,
     rows: [&[u8]; 8],

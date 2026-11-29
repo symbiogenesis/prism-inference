@@ -1604,6 +1604,173 @@ mod tests {
     }
 
     #[test]
+    fn x1_pq2_8x_tokens_panels_match_portable() {
+        #[cfg(target_arch = "aarch64")]
+        let Some(detected) = crate::Pq2Dotprod::detect() else {
+            return;
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let detected = crate::Pq2Dotprod { _detected: () };
+
+        #[cfg(target_arch = "aarch64")]
+        let caps = [
+            detected,
+            crate::Pq2Dotprod {
+                i8mm: false,
+                ..detected
+            },
+        ];
+        #[cfg(not(target_arch = "aarch64"))]
+        let caps = [detected];
+
+        for (seed, block_count) in [1_usize, 3, 8, 9, 16].into_iter().enumerate() {
+            let (owned_rows, act_storage) = sample_scaled_8x8_fixture(block_count, seed + 41);
+            let row_refs: [&[u8]; 8] = std::array::from_fn(|r| owned_rows[r].as_slice());
+            let tok_slices: [&[Pq2Activation]; 8] =
+                std::array::from_fn(|t| act_storage[t].as_slice());
+
+            for tok_count in 1..=8_usize {
+                let slice = &tok_slices[..tok_count];
+                let mut exp_fused = [[0.0_f32; 8]; 8];
+                let mut exp_unfused = [[0.0_f32; 8]; 8];
+                assert!(
+                    super::portable_scaled_8x_tokens::<true>(row_refs, slice, &mut exp_fused)
+                        .is_some()
+                );
+                assert!(
+                    super::portable_scaled_8x_tokens::<false>(row_refs, slice, &mut exp_unfused)
+                        .is_some()
+                );
+
+                for &cap in &caps {
+                    let pair_count = tok_count / 2;
+                    let mut packed =
+                        vec![super::Pq2I8mmPairBlock::zeroed(); pair_count * block_count];
+                    for p in 0..pair_count {
+                        let start = p * block_count;
+                        assert!(
+                            cap.pack_i8mm_pair_blocks_into(
+                                slice[2 * p],
+                                slice[2 * p + 1],
+                                &mut packed[start..start + block_count],
+                            )
+                            .is_some()
+                        );
+                    }
+                    let panel_refs: Vec<&[super::Pq2I8mmPairBlock]> = (0..pair_count)
+                        .map(|p| &packed[p * block_count..(p + 1) * block_count])
+                        .collect();
+
+                    let mut got_fused = [[f32::NAN; 8]; 8];
+                    let mut got_unfused = [[f32::NAN; 8]; 8];
+                    assert!(
+                        cap.dot_scaled_8x_tokens_with_panels::<true>(
+                            row_refs,
+                            slice,
+                            &panel_refs,
+                            &mut got_fused,
+                        )
+                        .is_some()
+                    );
+                    assert!(
+                        cap.dot_scaled_8x_tokens_with_panels::<false>(
+                            row_refs,
+                            slice,
+                            &panel_refs,
+                            &mut got_unfused,
+                        )
+                        .is_some()
+                    );
+                    for r in 0..8 {
+                        assert_eq!(
+                            exp_fused[r].map(f32::to_bits),
+                            got_fused[r].map(f32::to_bits)
+                        );
+                        assert_eq!(
+                            exp_unfused[r].map(f32::to_bits),
+                            got_unfused[r].map(f32::to_bits)
+                        );
+                        assert!(got_fused[r][tok_count..].iter().all(|v| v.to_bits() == 0));
+                        assert!(got_unfused[r][tok_count..].iter().all(|v| v.to_bits() == 0));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn x1_pq2_8x_tokens_panels_reject_bad_inputs() {
+        #[cfg(target_arch = "aarch64")]
+        let Some(detected) = crate::Pq2Dotprod::detect() else {
+            return;
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let detected = crate::Pq2Dotprod { _detected: () };
+
+        let (owned_rows, act_storage) = sample_scaled_8x8_fixture(3, 53);
+        let row_refs: [&[u8]; 8] = std::array::from_fn(|r| owned_rows[r].as_slice());
+        let tok_slices: [&[Pq2Activation]; 7] = std::array::from_fn(|t| act_storage[t].as_slice());
+        let mut packed = vec![super::Pq2I8mmPairBlock::zeroed(); 3 * 3];
+        for p in 0..3 {
+            assert!(
+                detected
+                    .pack_i8mm_pair_blocks_into(
+                        tok_slices[2 * p],
+                        tok_slices[2 * p + 1],
+                        &mut packed[p * 3..(p + 1) * 3],
+                    )
+                    .is_some()
+            );
+        }
+        let panel_refs: [&[super::Pq2I8mmPairBlock]; 3] =
+            [&packed[..3], &packed[3..6], &packed[6..9]];
+        let sentinel = [[42.5_f32; 8]; 8];
+        for bad_f16 in [0x7e00_u16, 0x7c00, 0xfc00] {
+            let mut bad_rows = owned_rows.clone();
+            bad_rows[6][34..36].copy_from_slice(&bad_f16.to_le_bytes());
+            let bad_refs: [&[u8]; 8] = std::array::from_fn(|r| bad_rows[r].as_slice());
+            let mut out = sentinel;
+            assert!(
+                detected
+                    .dot_scaled_8x_tokens_with_panels::<true>(
+                        bad_refs,
+                        &tok_slices,
+                        &panel_refs,
+                        &mut out,
+                    )
+                    .is_none()
+            );
+            assert!(
+                detected
+                    .dot_scaled_8x_tokens_with_panels::<false>(
+                        bad_refs,
+                        &tok_slices,
+                        &panel_refs,
+                        &mut out,
+                    )
+                    .is_none()
+            );
+            for r in 0..8 {
+                assert_eq!(out[r].map(f32::to_bits), sentinel[r].map(f32::to_bits));
+            }
+        }
+        let mut out = sentinel;
+        assert!(
+            detected
+                .dot_scaled_8x_tokens_with_panels::<true>(
+                    row_refs,
+                    &tok_slices,
+                    &panel_refs[..2],
+                    &mut out,
+                )
+                .is_none()
+        );
+        for r in 0..8 {
+            assert_eq!(out[r].map(f32::to_bits), sentinel[r].map(f32::to_bits));
+        }
+    }
+
+    #[test]
     fn x1_scaled_8x8_chunks_rejects_bad_inputs() {
         #[cfg(target_arch = "aarch64")]
         let Some(detected) = crate::Pq2Dotprod::detect() else {

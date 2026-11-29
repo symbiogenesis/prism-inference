@@ -627,6 +627,45 @@ impl Pq2PreparedTokens<'_> {
             scaled::portable_scaled_8x_tokens::<FUSED>(rows, self.tokens, out)
         }
     }
+
+    /// Consumes 8 complete PQ2 rows across the prepared `1..=8` tokens using pre-packed
+    /// `(2p, 2p+1)` `I8MM` token-pair panels for pairs `0..(tokens.len() / 2)` when `I8MM` is active.
+    ///
+    /// Preserves exact `0 ULP` parity and falls back cleanly when `I8MM` is absent or
+    /// `tokens.len() == 1`. Columns `tokens.len()..8` in `out` are zeroed. Returns `None`
+    /// for mismatched row/panel extents or nonfinite weights/outputs.
+    #[inline]
+    #[must_use]
+    pub fn dot_scaled_8x_tokens_with_panels<const FUSED: bool>(
+        self,
+        rows: [&[u8]; 8],
+        panels: &[&[Pq2I8mmPairBlock]],
+        out: &mut [[f32; 8]; 8],
+    ) -> Option<()> {
+        if !scaled::valid_rows(rows, self.block_count)
+            || panels.len() != self.tokens.len() / 2
+            || !panels
+                .iter()
+                .all(|pair_blocks| pair_blocks.len() == self.block_count)
+        {
+            return None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            aarch64::pq2_detected_dot_scaled_8x_tokens_with_panels::<FUSED>(
+                self.detected,
+                rows,
+                self.tokens,
+                panels,
+                out,
+            )
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = self.detected;
+            scaled::portable_scaled_8x_tokens::<FUSED>(rows, self.tokens, out)
+        }
+    }
 }
 
 impl Pq2Dotprod {
@@ -1074,6 +1113,24 @@ impl Pq2Dotprod {
             let _ = self;
             scaled::portable_scaled_8x_tokens::<FUSED>(rows, tokens, out)
         }
+    }
+
+    /// Consumes complete PQ2 rows across `1..=8` tokens using pre-packed `(2p, 2p+1)`
+    /// `I8MM` token-pair panels for pairs `0..(tokens.len() / 2)` when `I8MM` is active.
+    ///
+    /// Columns `tokens.len()..8` in `out` are zeroed. Returns `None` for empty or `> 8`
+    /// token slices, panel mismatch, unsupported geometry, or nonfinite scales/outputs.
+    #[inline]
+    #[must_use]
+    pub fn dot_scaled_8x_tokens_with_panels<const FUSED: bool>(
+        &self,
+        rows: [&[u8]; 8],
+        tokens: &[&[Pq2Activation]],
+        panels: &[&[Pq2I8mmPairBlock]],
+        out: &mut [[f32; 8]; 8],
+    ) -> Option<()> {
+        self.prepare_scaled_tokens(tokens)?
+            .dot_scaled_8x_tokens_with_panels::<FUSED>(rows, panels, out)
     }
 }
 

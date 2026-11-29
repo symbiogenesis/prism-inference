@@ -16,7 +16,9 @@ use std::time::Instant;
 use bonsai_native_hash::Hasher;
 use bonsai_prism_runtime::graph::{KvCachePolicy, Qwen35, StateComponent};
 use bonsai_prism_runtime::kernels::{MAX_ROW_WORKERS, MatvecBackend, RowParallelism};
-use bonsai_prism_runtime::model::lora::{MultiRankAdapter, MultiRankPolicy};
+use bonsai_prism_runtime::model::lora::{
+    MultiRankAdapter, MultiRankPolicy, ResidualProjection, ResidualProjectionConfig,
+};
 use bonsai_prism_runtime::model::swift::{self, Representation};
 use bonsai_prism_runtime::runtime::greedy;
 use bonsai_prism_runtime::token_input::read_tokens;
@@ -41,11 +43,12 @@ const USAGE: &str = concat!(
     "       swift_model_check forward <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <id,id,...>\n",
     "       swift_model_check trajectory <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <absolute-prompt-ids.json> <greedy-steps>\n",
     "       swift_model_check rollback <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <id,id,...>\n",
+    "       swift_model_check direction-probe <absolute-model> <absolute-direction-bin> <scalar|auto|neon> <id,id,...>\n",
     "       swift_model_check request-timing <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <absolute-messages.json> <output-1..16> <absolute-deadline-unix-ms> <source-commit>\n",
     "       swift_model_check ffn-timing <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <absolute-token-ids.json> <absolute-deadline-unix-ms> <source-commit>\n",
     "Prefix any mode with --bonsai-2-5 <pq2|ptq1> (Ternary Bonsai 2.5 27B; pq2 is default) or --nariq <2.5bpw|3.0bpw|2.0bpw> (opt-in NariQ trellis artifact; mutually exclusive prefixes).\n",
     "For load/forward/trajectory/rollback/request-timing/ffn-timing, --row-workers <1..18> follows any representation prefix and precedes any adapter prefix. Default: 1; larger counts require a parallel-rows build.\n",
-    "For load/forward/trajectory/rollback/request-timing/ffn-timing, optionally prefix --multi-rank-adapter <absolute-gguf>[:<scale-0..2>] (default scale 0.0; NpuFriendly policy).\n",
+    "For load/forward/trajectory/rollback/request-timing/ffn-timing, optionally prefix --multi-rank-adapter <absolute-gguf>[:<scale-0..2>] (default scale 0.0; NpuFriendly policy) and/or --residual-direction <absolute-bin>[:<alpha-0..2>[:np[:<min>-<max>]]].\n",
     "forward permits 1..16 exact supplied token IDs and retains its per-token snapshots.\n",
     "trajectory reads a bounded JSON u32 array, reserving all 1..16 greedy steps in the 8192-token context.\n",
     "It snapshots the final prompt token and each fed-back greedy token, including special IDs; model stops do not end this fixed-step diagnostic.\n",
@@ -93,6 +96,7 @@ enum ParsedCommand {
         tail: Vec<String>,
         representation: Representation,
         multi_rank_adapter: Option<MultiRankAdapterSelection>,
+        residual_direction: Option<ResidualDirectionSelection>,
         row_workers: usize,
     },
 }
@@ -100,7 +104,7 @@ enum ParsedCommand {
 fn parse_cli(mut arguments: Vec<String>) -> Result<ParsedCommand> {
     let representation = select_representation(&mut arguments)?;
     let row_workers = select_row_workers(&mut arguments)?;
-    let multi_rank_adapter = select_multi_rank_adapter(&mut arguments)?;
+    let (multi_rank_adapter, residual_direction) = select_adapter_prefixes(&mut arguments)?;
     if arguments.len() == 1 && arguments[0] == "--help" {
         return Ok(ParsedCommand::Help);
     }
@@ -117,6 +121,7 @@ fn parse_cli(mut arguments: Vec<String>) -> Result<ParsedCommand> {
                 | "forward"
                 | "trajectory"
                 | "rollback"
+                | "direction-probe"
                 | "request-timing"
                 | "ffn-timing"
         )
@@ -126,7 +131,11 @@ fn parse_cli(mut arguments: Vec<String>) -> Result<ParsedCommand> {
         ));
     }
     if mode == "inspect" {
-        if arguments.len() != 2 || multi_rank_adapter.is_some() || row_workers.is_some() {
+        if arguments.len() != 2
+            || multi_rank_adapter.is_some()
+            || residual_direction.is_some()
+            || row_workers.is_some()
+        {
             return Err(reject("inspect takes only the model path"));
         }
         return Ok(ParsedCommand::Inspect {
@@ -142,6 +151,7 @@ fn parse_cli(mut arguments: Vec<String>) -> Result<ParsedCommand> {
         tail,
         representation,
         multi_rank_adapter,
+        residual_direction,
         row_workers: row_workers.unwrap_or(1),
     })
 }
@@ -157,6 +167,9 @@ fn validate_mode_tail(mode: &str, tail: &[String]) -> Result<()> {
         )),
         "rollback" if tail.len() != 3 => Err(reject(
             "rollback requires output directory, backend and 1..16 token IDs",
+        )),
+        "direction-probe" if tail.len() != 3 => Err(reject(
+            "direction-probe requires direction binary, backend and token IDs",
         )),
         "request-timing" if tail.len() != 6 => Err(reject(
             "request-timing requires evidence, backend, messages, output bound, original deadline and source commit",
@@ -188,6 +201,7 @@ fn run() -> Result<()> {
             tail,
             representation,
             multi_rank_adapter,
+            residual_direction,
             row_workers,
         } => dispatch_mode(
             &mode,
@@ -195,6 +209,7 @@ fn run() -> Result<()> {
             &tail,
             representation,
             multi_rank_adapter.as_ref(),
+            residual_direction.as_ref(),
             row_workers,
         ),
     }
@@ -206,17 +221,19 @@ fn dispatch_mode(
     tail: &[String],
     representation: Representation,
     multi_rank_adapter: Option<&MultiRankAdapterSelection>,
+    residual_direction: Option<&ResidualDirectionSelection>,
     row_workers: usize,
 ) -> Result<()> {
     if mode == "load" {
         if !tail.is_empty() {
             return Err(reject("load takes only the model path"));
         }
-        let (graph, _) = load_graph_with_adapters(
+        let (graph, _) = load_graph_with_all_adapters(
             path,
             MatvecBackend::Auto,
             representation,
             multi_rank_adapter,
+            residual_direction,
             row_workers,
         )?;
         return emit(
@@ -224,9 +241,37 @@ fn dispatch_mode(
         );
     }
     match mode {
-        "forward" => forward(path, tail, representation, multi_rank_adapter, row_workers),
-        "trajectory" => trajectory(path, tail, representation, multi_rank_adapter, row_workers),
-        "rollback" => rollback::run(path, tail, representation, multi_rank_adapter, row_workers),
+        "forward" => forward(
+            path,
+            tail,
+            representation,
+            multi_rank_adapter,
+            residual_direction,
+            row_workers,
+        ),
+        "trajectory" => trajectory(
+            path,
+            tail,
+            representation,
+            multi_rank_adapter,
+            residual_direction,
+            row_workers,
+        ),
+        "rollback" => rollback::run(
+            path,
+            tail,
+            representation,
+            multi_rank_adapter,
+            residual_direction,
+            row_workers,
+        ),
+        "direction-probe" => direction_probe(
+            path,
+            tail,
+            representation,
+            multi_rank_adapter,
+            row_workers,
+        ),
         "request-timing" => {
             request_timing::run(path, tail, representation, multi_rank_adapter, row_workers)
         }
@@ -276,6 +321,29 @@ struct MultiRankMetadata {
     scale: f32,
 }
 
+struct ResidualDirectionSelection {
+    path: PathBuf,
+    config: ResidualProjectionConfig,
+}
+
+fn validate_expanded_abs_path(path_text: &str, label: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(path_text);
+    if !path.is_absolute()
+        || path_text.contains(['%', '\0'])
+        || path.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(reject(&format!(
+            "{label} requires an expanded absolute path"
+        )));
+    }
+    Ok(path)
+}
+
 fn split_multi_rank_path_and_scale(raw: &str) -> Result<(PathBuf, f32)> {
     let (path_text, scale) = if let Some((prefix, suffix)) = raw.rsplit_once(':')
         && !suffix.contains(['\\', '/'])
@@ -287,18 +355,8 @@ fn split_multi_rank_path_and_scale(raw: &str) -> Result<(PathBuf, f32)> {
     } else {
         (raw, 0.0_f32)
     };
-    let path = PathBuf::from(path_text);
-    if !path.is_absolute()
-        || path_text.contains(['%', '\0'])
-        || path.components().any(|part| {
-            matches!(
-                part,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        })
-        || !scale.is_finite()
-        || !(0.0..=2.0).contains(&scale)
-    {
+    let path = validate_expanded_abs_path(path_text, "multi-rank adapter")?;
+    if !scale.is_finite() || !(0.0..=2.0).contains(&scale) {
         return Err(reject(
             "multi-rank adapter requires an expanded absolute path and finite scale in 0..2",
         ));
@@ -306,6 +364,95 @@ fn split_multi_rank_path_and_scale(raw: &str) -> Result<(PathBuf, f32)> {
     Ok((path, scale))
 }
 
+fn split_residual_direction_spec(raw: &str) -> Result<ResidualDirectionSelection> {
+    let tail_start = raw.rfind(['\\', '/']).map_or(0, |idx| idx + 1);
+    let tail = &raw[tail_start..];
+    let (path_text, opts_opt) = tail.find(':').map_or((raw, None), |rel_colon| {
+        let split_at = tail_start + rel_colon;
+        (&raw[..split_at], Some(&raw[split_at + 1..]))
+    });
+    let path = validate_expanded_abs_path(path_text, "residual direction")?;
+    let mut config = ResidualProjectionConfig {
+        alpha: 1.0,
+        ..ResidualProjectionConfig::default()
+    };
+    if let Some(opts) = opts_opt {
+        let parts: Vec<&str> = opts.split(':').collect();
+        if parts.is_empty() || parts.len() > 3 || parts[0].is_empty() {
+            return Err(reject(
+                "residual direction options must match :<alpha>[:np[:<min>-<max>]]",
+            ));
+        }
+        config.alpha = parts[0].parse::<f32>()?;
+        let mut saw_np = false;
+        let mut saw_range = false;
+        for &part in &parts[1..] {
+            if part == "np" && !saw_np {
+                config.norm_preserving = true;
+                saw_np = true;
+            } else if !saw_range && let Some((lo_str, hi_str)) = part.split_once('-') {
+                let lo = lo_str.parse::<usize>()?;
+                let hi = hi_str.parse::<usize>()?;
+                config.layer_min = Some(lo);
+                config.layer_max = Some(hi);
+                saw_range = true;
+            } else {
+                return Err(reject(
+                    "invalid residual direction option; expected np or <min>-<max>",
+                ));
+            }
+        }
+    }
+    let validated = config.validate(64)?;
+    Ok(ResidualDirectionSelection {
+        path,
+        config: validated,
+    })
+}
+
+fn select_adapter_prefixes(
+    arguments: &mut Vec<String>,
+) -> Result<(
+    Option<MultiRankAdapterSelection>,
+    Option<ResidualDirectionSelection>,
+)> {
+    let mut multi_rank = None;
+    let mut residual = None;
+    loop {
+        match arguments.first().map(String::as_str) {
+            Some("--multi-rank-adapter") => {
+                if multi_rank.is_some() {
+                    return Err(reject("duplicate multi-rank adapter selection"));
+                }
+                if arguments.len() < 2 {
+                    return Err(reject(
+                        "multi-rank adapter requires an absolute path and optional ':scale'",
+                    ));
+                }
+                let (path, scale) = split_multi_rank_path_and_scale(&arguments[1])?;
+                arguments.drain(..2);
+                multi_rank = Some(MultiRankAdapterSelection { path, scale });
+            }
+            Some("--residual-direction") => {
+                if residual.is_some() {
+                    return Err(reject("duplicate residual direction selection"));
+                }
+                if arguments.len() < 2 {
+                    return Err(reject(
+                        "residual direction requires an absolute path and optional ':alpha[:np[:min-max]]'",
+                    ));
+                }
+                let selection = split_residual_direction_spec(&arguments[1])?;
+                arguments.drain(..2);
+                residual = Some(selection);
+            }
+            _ => break,
+        }
+    }
+    Ok((multi_rank, residual))
+}
+
+#[cfg(test)]
 fn select_multi_rank_adapter(
     arguments: &mut Vec<String>,
 ) -> Result<Option<MultiRankAdapterSelection>> {
@@ -439,6 +586,17 @@ fn load_graph_with_adapters(
     multi_rank: Option<&MultiRankAdapterSelection>,
     row_workers: usize,
 ) -> Result<(Qwen35, Option<MultiRankMetadata>)> {
+    load_graph_with_all_adapters(path, backend, representation, multi_rank, None, row_workers)
+}
+
+fn load_graph_with_all_adapters(
+    path: &Path,
+    backend: MatvecBackend,
+    representation: Representation,
+    multi_rank: Option<&MultiRankAdapterSelection>,
+    residual_direction: Option<&ResidualDirectionSelection>,
+    row_workers: usize,
+) -> Result<(Qwen35, Option<MultiRankMetadata>)> {
     // Reject unavailable worker counts before model I/O.
     let parallelism = RowParallelism::new(row_workers)?;
     let (model, receipt) =
@@ -482,6 +640,27 @@ fn load_graph_with_adapters(
         multi_adapter,
         KvCachePolicy::F16,
     )?;
+    if let Some(selection) = residual_direction {
+        let (bytes, sha256) = hash_adapter_file(&selection.path)?;
+        let loaded = ResidualProjection::from_file_verified(
+            &selection.path,
+            bytes,
+            &sha256,
+            graph.embedding_dim(),
+        )?;
+        graph = graph.with_residual_projection(loaded, selection.config)?;
+        emit(&json!({
+            "event": "residual-projection-loaded",
+            "weight_representation": representation.name(),
+            "model_sha256": representation.model_sha256(),
+            "residual_direction_sha256": sha256,
+            "alpha": selection.config.alpha,
+            "alpha_bits": format!("{:08x}", selection.config.alpha.to_bits()),
+            "norm_preserving": selection.config.norm_preserving,
+            "layer_min": selection.config.layer_min,
+            "layer_max": selection.config.layer_max,
+        }))?;
+    }
     graph.set_row_parallelism(parallelism);
     Ok((graph, multi_metadata))
 }
@@ -491,6 +670,7 @@ fn forward(
     arguments: &[String],
     representation: Representation,
     multi_rank_adapter: Option<&MultiRankAdapterSelection>,
+    residual_direction: Option<&ResidualDirectionSelection>,
     row_workers: usize,
 ) -> Result<()> {
     if arguments.len() != 3 {
@@ -506,11 +686,12 @@ fn forward(
     if !valid_tokens(&tokens) || tokens.len() > 16 {
         return Err(reject("forward requires 1..16 valid token IDs"));
     }
-    let (mut graph, multi_metadata) = load_graph_with_adapters(
+    let (mut graph, multi_metadata) = load_graph_with_all_adapters(
         path,
         backend,
         representation,
         multi_rank_adapter,
+        residual_direction,
         row_workers,
     )?;
     let mut logits = Vec::new();
@@ -544,6 +725,66 @@ fn forward(
     Ok(())
 }
 
+fn direction_probe(
+    path: &Path,
+    arguments: &[String],
+    representation: Representation,
+    multi_rank_adapter: Option<&MultiRankAdapterSelection>,
+    row_workers: usize,
+) -> Result<()> {
+    if arguments.len() != 3 {
+        return Err(reject(
+            "direction-probe requires direction binary, backend and token IDs",
+        ));
+    }
+    let dir_path = validate_expanded_abs_path(&arguments[0], "direction-probe direction binary")?;
+    let backend = match arguments[1].as_str() {
+        "scalar" => MatvecBackend::Scalar,
+        "auto" => MatvecBackend::Auto,
+        "neon" => MatvecBackend::ExperimentalNeon,
+        _ => return Err(reject("invalid backend")),
+    };
+    let tokens = arguments[2]
+        .split(',')
+        .map(str::parse::<u32>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !valid_tokens(&tokens) || tokens.len() > 64 {
+        return Err(reject("direction-probe requires 1..64 valid token IDs"));
+    }
+    let (mut graph, _) = load_graph_with_all_adapters(
+        path,
+        backend,
+        representation,
+        multi_rank_adapter,
+        None,
+        row_workers,
+    )?;
+    let (dir_bytes, dir_sha256) = hash_adapter_file(&dir_path)?;
+    let probe_dir = ResidualProjection::from_file_verified(
+        &dir_path,
+        dir_bytes,
+        &dir_sha256,
+        graph.embedding_dim(),
+    )?;
+    let (&last, intermediate) = tokens
+        .split_last()
+        .ok_or_else(|| reject("direction-probe requires at least one token ID"))?;
+    for &token in intermediate {
+        graph.ingest(token)?;
+    }
+    let trace = graph.evaluate_with_residual_alignment(last, &probe_dir, None)?;
+    emit(&json!({
+        "event": "direction-probe",
+        "weight_representation": representation.name(),
+        "model_sha256": representation.model_sha256(),
+        "direction_sha256": dir_sha256,
+        "token_count": tokens.len(),
+        "probed_token": last,
+        "embedding": trace.embedding,
+        "layers": trace.layers,
+    }))
+}
+
 fn attach_trajectory_multi_rank(record: &mut Value, multi_metadata: Option<&MultiRankMetadata>) {
     if let Some(meta) = multi_metadata {
         record["multi_rank_adapter_sha256"] = json!(meta.sha256);
@@ -557,6 +798,7 @@ fn trajectory(
     arguments: &[String],
     representation: Representation,
     multi_rank_adapter: Option<&MultiRankAdapterSelection>,
+    residual_direction: Option<&ResidualDirectionSelection>,
     row_workers: usize,
 ) -> Result<()> {
     if arguments.len() != 4 {
@@ -587,11 +829,12 @@ fn trajectory(
     emit(
         &json!({"event":"trajectory-start","prompt_token_ids":prompt,"prompt_tokens":prompt.len(),"greedy_steps":steps,"context_tokens":swift::CONTEXT_TOKENS,"maximum_snapshot_payload_bytes":MAX_TRAJECTORY_EVIDENCE_BYTES,"snapshot_count":steps+1,"stop_policy":"fixed-step raw greedy; special IDs are included"}),
     )?;
-    let (mut graph, multi_metadata) = load_graph_with_adapters(
+    let (mut graph, multi_metadata) = load_graph_with_all_adapters(
         path,
         backend,
         representation,
         multi_rank_adapter,
+        residual_direction,
         row_workers,
     )?;
     for &token in intermediate {
@@ -702,9 +945,9 @@ fn report(event: &str, receipt: swift::LoadReceipt, representation: Representati
 #[cfg(test)]
 mod tests {
     use super::{
-        MultiRankMetadata, ParsedCommand, Representation, Result, attach_trajectory_multi_rank,
-        model_budget_for, parse_cli, select_multi_rank_adapter, select_representation,
-        select_row_workers, write_values,
+        MultiRankMetadata, ParsedCommand, Representation, ResidualProjectionConfig, Result,
+        attach_trajectory_multi_rank, model_budget_for, parse_cli, select_multi_rank_adapter,
+        select_representation, select_row_workers, split_residual_direction_spec, write_values,
     };
 
     #[test]
@@ -1223,6 +1466,78 @@ mod tests {
             let mut args = bad;
             assert!(select_representation(&mut args).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn residual_direction_selection_and_direction_probe_cli_parse() -> Result<()> {
+        let bin = std::env::temp_dir()
+            .join("refusal_dir_fp32.bin")
+            .to_string_lossy()
+            .into_owned();
+        let default_sel = split_residual_direction_spec(&bin)?;
+        assert_eq!(default_sel.config.alpha, 1.0);
+        assert!(!default_sel.config.norm_preserving);
+
+        let zero_sel = split_residual_direction_spec(&format!("{bin}:0.0"))?;
+        assert_eq!(zero_sel.config.alpha, 0.0);
+
+        let np_band_sel = split_residual_direction_spec(&format!("{bin}:1.25:np:8-56"))?;
+        assert_eq!(
+            np_band_sel.config,
+            ResidualProjectionConfig {
+                alpha: 1.25,
+                norm_preserving: true,
+                layer_min: Some(8),
+                layer_max: Some(56),
+                ..ResidualProjectionConfig::default()
+            }
+        );
+
+        for bad in [
+            format!("{bin}:"),
+            format!("{bin}:2.5"),
+            format!("{bin}:1.0:bad"),
+            format!("{bin}:1.0:np:40-10"),
+            format!("{bin}:1.0:np:0-64"),
+        ] {
+            assert!(split_residual_direction_spec(&bad).is_err());
+        }
+
+        let model = std::env::temp_dir()
+            .join("model.gguf")
+            .to_string_lossy()
+            .into_owned();
+        let parsed = parse_cli(vec![
+            "--row-workers".into(),
+            "8".into(),
+            "--residual-direction".into(),
+            format!("{bin}:1.0:np"),
+            "forward".into(),
+            model.clone(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            "auto".into(),
+            "1,2,3".into(),
+        ])?;
+        assert!(matches!(
+            parsed,
+            ParsedCommand::Mode {
+                residual_direction: Some(_),
+                row_workers: 8,
+                ..
+            }
+        ));
+
+        let probe = parse_cli(vec![
+            "--row-workers".into(),
+            "8".into(),
+            "direction-probe".into(),
+            model,
+            bin,
+            "auto".into(),
+            "1,2,3".into(),
+        ])?;
+        assert!(matches!(probe, ParsedCommand::Mode { ref mode, .. } if mode == "direction-probe"));
         Ok(())
     }
 }

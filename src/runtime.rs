@@ -394,7 +394,25 @@ impl Runtime<crate::graph::Qwen35> {
         multi_rank_scale: Option<f32>,
         reuse: PromptReuse,
     ) -> Result<()> {
+        let residual_config = self.decoder.residual_projection_config();
+        self.prepare_profile_request_with_all_adapters(multi_rank_scale, residual_config, reuse)
+    }
+
+    /// Validates active multi-rank scale and residual projection config and reuses or resets
+    /// runtime state accordingly.
+    ///
+    /// # Errors
+    /// Rejects adapter/loaded mismatches, out-of-range parameters, faulted admission, and
+    /// decoder reset failures.
+    pub fn prepare_profile_request_with_all_adapters(
+        &mut self,
+        multi_rank_scale: Option<f32>,
+        residual_config: Option<crate::model::lora::ResidualProjectionConfig>,
+        reuse: PromptReuse,
+    ) -> Result<()> {
         let current_mr = self.decoder.multi_rank_adapter_scale();
+        let current_rp = self.decoder.residual_projection_config();
+        let layer_count = self.decoder.layer_count();
         let normalized_mr = match (current_mr, multi_rank_scale) {
             (None, None) => None,
             (Some(_), Some(scale)) => {
@@ -407,6 +425,15 @@ impl Runtime<crate::graph::Qwen35> {
                 ));
             }
         };
+        let normalized_rp = match (current_rp, residual_config) {
+            (None, None) => None,
+            (Some(_), Some(cfg)) => Some(cfg.validate(layer_count)?),
+            _ => {
+                return Err(invalid(
+                    "residual projection request config does not match the loaded direction",
+                ));
+            }
+        };
         if self.faulted {
             return Err(invalid(
                 "native runtime requires reset after failed restoration",
@@ -414,6 +441,7 @@ impl Runtime<crate::graph::Qwen35> {
         }
         if matches!(reuse, PromptReuse::Latest | PromptReuse::PromptEndAndLatest)
             && current_mr.map(f32::to_bits) == normalized_mr.map(f32::to_bits)
+            && current_rp == normalized_rp
         {
             if reuse == PromptReuse::PromptEndAndLatest {
                 self.retain_prompt_end = true;
@@ -423,8 +451,8 @@ impl Runtime<crate::graph::Qwen35> {
         if reuse == PromptReuse::PromptEndAndLatest {
             self.retain_prompt_end = true;
         }
-        if normalized_mr.is_some() {
-            self.reset_with_adapter_scales(normalized_mr)
+        if normalized_mr.is_some() || normalized_rp.is_some() {
+            self.reset_with_adapters(normalized_mr, normalized_rp)
         } else {
             self.reset()
         }
@@ -460,17 +488,47 @@ impl Runtime<crate::graph::Qwen35> {
                 "adapter scale requires a loaded multi-rank adapter",
             ));
         }
-        let normalized_mr = multi_rank_scale
-            .map(|scale| -> Result<f32> {
-                crate::model::lora::MultiRankAdapter::validate_scale(scale)?;
-                Ok(crate::model::lora::MultiRankAdapter::normalize_scale(scale))
-            })
-            .transpose()?;
-        if normalized_mr.is_none() {
+        if multi_rank_scale.is_none() {
             return Err(invalid("adapter scale does not match loaded adapters"));
         }
+        let residual_config = self.decoder.residual_projection_config();
+        self.reset_with_adapters(multi_rank_scale, residual_config)
+    }
+
+    /// Clear complete conversation state and update loaded multi-rank and residual-projection
+    /// adapter settings.
+    ///
+    /// # Errors
+    /// Rejects adapter presence mismatches, invalid scales/layer bounds, and decoder reset
+    /// failures; closes admission on reset failure until explicit reset.
+    pub fn reset_with_adapters(
+        &mut self,
+        multi_rank_scale: Option<f32>,
+        residual_config: Option<crate::model::lora::ResidualProjectionConfig>,
+    ) -> Result<()> {
+        let current_mr = self.decoder.multi_rank_adapter_scale();
+        let current_rp = self.decoder.residual_projection_config();
+        let layer_count = self.decoder.layer_count();
+        let normalized_mr = match (current_mr, multi_rank_scale) {
+            (None, None) => None,
+            (Some(_), Some(scale)) => {
+                crate::model::lora::MultiRankAdapter::validate_scale(scale)?;
+                Some(crate::model::lora::MultiRankAdapter::normalize_scale(scale))
+            }
+            _ => return Err(invalid("adapter scale does not match loaded adapters")),
+        };
+        let normalized_rp = match (current_rp, residual_config) {
+            (None, None) => None,
+            (Some(_), Some(cfg)) => Some(cfg.validate(layer_count)?),
+            _ => {
+                return Err(invalid(
+                    "residual projection config does not match loaded direction",
+                ));
+            }
+        };
         self.faulted = true;
-        self.decoder.reset_with_adapter_scales(normalized_mr)?;
+        self.decoder
+            .reset_with_adapters(normalized_mr, normalized_rp)?;
         self.checkpoints.clear();
         self.checkpoint_meta = [CheckpointUtility::default(); MAX_REUSABLE_CHECKPOINTS];
         self.cache_epoch = 0;

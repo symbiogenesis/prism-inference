@@ -878,6 +878,8 @@ struct FixedBody<'a> {
     chat_template_kwargs: Object<FixedTemplate<'a>>,
     #[serde(default, deserialize_with = "optional_lora")]
     lora: Option<Vec<Object<PinnedLora>>>,
+    #[serde(default, deserialize_with = "crate::present_object")]
+    residual_projection: Option<Object<PinnedResidualProjection>>,
 }
 
 #[derive(Deserialize)]
@@ -896,6 +898,18 @@ struct PinnedLora {
     scale: f64,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PinnedResidualProjection {
+    scale: f64,
+    #[serde(default)]
+    norm_preserving: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layer_min: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layer_max: Option<usize>,
+}
+
 fn optional_lora<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<Object<PinnedLora>>>, D::Error> {
@@ -908,6 +922,8 @@ struct PrivateBody<'a, 'b> {
     body: BackendChat<'a, 'b>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lora: Option<Vec<PinnedLora>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    residual_projection: Option<PinnedResidualProjection>,
 }
 
 fn validate_canonical_lora(
@@ -933,6 +949,42 @@ fn validate_canonical_lora(
     }
 }
 
+fn validate_canonical_residual_projection(
+    raw: Option<Object<PinnedResidualProjection>>,
+    profile: &ModelProfile,
+) -> Result<Option<PinnedResidualProjection>, NativeBackendError> {
+    let Some(Object(entry)) = raw else {
+        return Ok(None);
+    };
+    if !profile.residual_projection
+        || !entry.scale.is_finite()
+        || !(0.0..=2.0).contains(&entry.scale)
+    {
+        return Err(NativeBackendError::Schema);
+    }
+    if let Some(lo) = entry.layer_min
+        && lo >= 64
+    {
+        return Err(NativeBackendError::Schema);
+    }
+    if let Some(hi) = entry.layer_max
+        && hi >= 64
+    {
+        return Err(NativeBackendError::Schema);
+    }
+    if let (Some(lo), Some(hi)) = (entry.layer_min, entry.layer_max)
+        && lo > hi
+    {
+        return Err(NativeBackendError::Schema);
+    }
+    Ok(Some(PinnedResidualProjection {
+        scale: if entry.scale == 0.0 { 0.0 } else { entry.scale },
+        norm_preserving: Some(entry.norm_preserving.unwrap_or(false)),
+        layer_min: entry.layer_min,
+        layer_max: entry.layer_max,
+    }))
+}
+
 #[cfg(test)]
 fn canonical(bytes: &[u8]) -> Result<PendingChat, NativeBackendError> {
     canonical_for_profile(bytes, &ModelProfile::default())
@@ -953,6 +1005,8 @@ fn canonical_for_profile(
     let Object(body): Object<FixedBody<'_>> =
         serde_json::from_slice(bytes).map_err(|_| NativeBackendError::Schema)?;
     let lora = validate_canonical_lora(body.lora, profile)?;
+    let residual_projection =
+        validate_canonical_residual_projection(body.residual_projection, profile)?;
     if !crate::valid_history_for_vision(&body.messages, profile.vision)
         || !(1..=MAX_COMPLETION_TOKENS).contains(&body.max_completion_tokens)
         || body.n != 1
@@ -986,6 +1040,7 @@ fn canonical_for_profile(
     let canonical = serde_json::to_vec(&PrivateBody {
         body: controls.to_backend_chat(&body.messages, body.max_completion_tokens, body.stream),
         lora,
+        residual_projection,
     })
     .map_err(|_| NativeBackendError::Schema)?;
     Ok(PendingChat {

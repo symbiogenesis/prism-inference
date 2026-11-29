@@ -903,6 +903,57 @@ fn canonical_daisyrose_lora_validates_id_and_defaults() -> TestResult {
 }
 
 #[test]
+fn canonical_residual_projection_validates_and_reads_back_in_models() -> TestResult {
+    let rp_sha = "ef".repeat(32);
+    let profile = ModelProfile {
+        residual_projection: true,
+        residual_projection_sha256: Some(Arc::from(rp_sha.as_str())),
+        ..ModelProfile::default()
+    };
+    let reply = profile.readiness(17);
+    let selected = &reply["data"][0];
+    assert_eq!(selected["supports_residual_projection"], json!(true));
+    assert_eq!(selected["residual_projection_scale_range"], json!([0, 2]));
+    assert_eq!(selected["residual_projection_sha256"], json!(rp_sha));
+
+    let base_bytes = pending(true, 128).map_err(|e| format!("{e:?}"))?.body;
+    assert!(canonical_for_profile(&base_bytes, &profile).is_ok());
+
+    let mut value: Value = serde_json::from_slice(&base_bytes)?;
+    value["residual_projection"] = json!({
+        "scale": 1.0,
+        "norm_preserving": true,
+        "layer_min": 8,
+        "layer_max": 56
+    });
+    let encoded = serde_json::to_vec(&value)?;
+    assert!(canonical_for_profile(&encoded, &ModelProfile::default()).is_err());
+    let pending_rp = canonical_for_profile(&encoded, &profile).map_err(|e| format!("{e:?}"))?;
+    let roundtrip: Value = serde_json::from_slice(&pending_rp.body)?;
+    assert_eq!(
+        roundtrip["residual_projection"],
+        json!({
+            "scale": 1.0,
+            "norm_preserving": true,
+            "layer_min": 8,
+            "layer_max": 56
+        })
+    );
+
+    for invalid in [
+        json!({"scale": -0.1}),
+        json!({"scale": 2.1}),
+        json!({"scale": 1.0, "layer_min": 64}),
+        json!({"scale": 1.0, "layer_min": 20, "layer_max": 10}),
+        json!({"scale": 1.0, "unknown": 1}),
+    ] {
+        value["residual_projection"] = invalid;
+        assert!(canonical_for_profile(&serde_json::to_vec(&value)?, &profile).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn private_rotated_cache_readiness_reports_startup_identity_and_rejects_request_overrides()
 -> TestResult {
     use bonsai_prism_runtime::graph::KvCachePolicy;
@@ -3494,13 +3545,13 @@ fn vulkan_session_canonical_request_and_error_classification() -> TestResult {
         "max_completion_tokens": 16,
         "lora": [{"id": 0, "scale": 0.25}],
     });
-    let parsed = crate::native_swift::parse_canonical_request(&valid_value, true)
+    let parsed = crate::native_swift::parse_canonical_request(&valid_value, true, false)
         .map_err(|err| format!("parse_canonical_request failed: {err:?}"))?;
     assert_eq!(parsed.output_tokens, 16);
     assert!(!parsed.enable_thinking);
     assert_eq!(parsed.multi_rank_scale, Some(0.25));
     assert_eq!(
-        crate::native_swift::parse_canonical_request(&json!({"messages": []}), false).err(),
+        crate::native_swift::parse_canonical_request(&json!({"messages": []}), false, false).err(),
         Some(Rejection::ChatSchema)
     );
     let generic_err = std::io::Error::other("broken");

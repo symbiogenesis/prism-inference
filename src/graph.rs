@@ -2891,6 +2891,18 @@ impl Qwen35 {
         }
     }
 
+    /// Number of transformer layers in this decoder graph.
+    #[must_use]
+    pub const fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Hidden residual stream dimension (embedding width) of this decoder graph.
+    #[must_use]
+    pub const fn embedding_dim(&self) -> usize {
+        self.geometry.embedding
+    }
+
     /// Current multi-rank correction scale, or `None` when no multi-rank adapter is loaded.
     #[must_use]
     pub const fn multi_rank_adapter_scale(&self) -> Option<f32> {

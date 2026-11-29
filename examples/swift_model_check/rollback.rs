@@ -1,8 +1,8 @@
 //! Source-graph cancellation evidence; never private HTTP service qualification.
 
 use super::{
-    MultiRankAdapterSelection, Representation, evidence_backend, load_graph_with_adapters, reject,
-    valid_tokens,
+    MultiRankAdapterSelection, Representation, ResidualDirectionSelection, evidence_backend,
+    load_graph_with_all_adapters, reject, valid_tokens,
 };
 use bonsai_native_hash::Hasher;
 use bonsai_prism_runtime::{
@@ -227,6 +227,7 @@ pub(super) fn run(
     arguments: &[String],
     representation: Representation,
     multi_rank_adapter: Option<&MultiRankAdapterSelection>,
+    residual_direction: Option<&ResidualDirectionSelection>,
     row_workers: usize,
 ) -> Result<()> {
     if arguments.len() != 3 {
@@ -253,11 +254,12 @@ pub(super) fn run(
         }),
     )?;
     let result = (|| {
-        let (graph, multi_meta) = load_graph_with_adapters(
+        let (graph, multi_meta) = load_graph_with_all_adapters(
             path,
             backend,
             representation,
             multi_rank_adapter,
+            residual_direction,
             row_workers,
         )?;
         if let Some(meta) = multi_meta {

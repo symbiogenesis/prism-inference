@@ -16,7 +16,7 @@ use bonsai_prism_runtime::{
     graph::KvCachePolicy,
     model::swift::Representation,
     runtime::{Cancellation, Completion, PromptReuse},
-    swift_session::{BranchCheckpoints, MultiRankAdapterSpec, TextEvent},
+    swift_session::{BranchCheckpoints, MultiRankAdapterSpec, ResidualProjectionSpec, TextEvent},
 };
 use std::{path::Path, sync::Arc, time::Instant};
 
@@ -25,18 +25,19 @@ mod platform {
     use super::{
         AdmittedChat, Arc, BranchCheckpoints, Cancellation, Completion, Engine, Instant,
         KvCachePolicy, ModelProfile, MultiRankAdapterSpec, NativeBackendError, Path, PendingChat,
-        Placement, ProjectionStartup, PromptReuse, Rejection, Representation, TextEvent,
-        WorkerOptions,
+        Placement, ProjectionStartup, PromptReuse, Rejection, Representation,
+        ResidualProjectionSpec, TextEvent, WorkerOptions,
     };
     use bonsai_adreno_vulkan::{
         TdrChunkPolicy, VulkanBatchedAdapters, VulkanBatchedCheckpoint, VulkanBatchedConfig,
         VulkanBatchedGraphExecutor, VulkanKvPrecision, VulkanMultiRankAdapterSpec,
+        VulkanResidualProjectionSpec,
     };
     use bonsai_prism_runtime::{
         Decoder, MAX_PREFILL_BLOCK_TOKENS, Result as RuntimeResult,
         model::{
             Model,
-            lora::{MultiRankAdapter, MultiRankPolicy},
+            lora::{MultiRankAdapter, MultiRankPolicy, ResidualProjection, ResidualProjectionConfig},
             swift,
         },
         runtime::{GenerationTimings, Limits, Prefill, Runtime},
@@ -56,7 +57,7 @@ mod platform {
 
     struct SharedVulkanBatchedExecutor {
         executor: VulkanBatchedGraphExecutor,
-        pending_multi_rank_scale: Option<f32>,
+        pending_adapters: Option<(Option<f32>, Option<ResidualProjectionConfig>)>,
     }
 
     pub(super) struct VulkanBatchedDecoder {
@@ -100,10 +101,10 @@ mod platform {
                 .shared
                 .try_borrow_mut()
                 .map_err(|_| runtime_invalid("Vulkan batched executor borrow conflict"))?;
-            if let Some(multi_rank_scale) = inner.pending_multi_rank_scale.take() {
+            if let Some((multi_rank_scale, residual_config)) = inner.pending_adapters.take() {
                 inner
                     .executor
-                    .reset_with_adapter_scales(Some(multi_rank_scale))
+                    .reset_with_adapters(multi_rank_scale, residual_config)
                     .map_err(bonsai_adreno_vulkan::Error::into_runtime_error)?;
                 self.identity.clear();
                 self.identity.push_str(inner.executor.identity_sha256());
@@ -247,18 +248,30 @@ mod platform {
     struct PendingVulkanUpload {
         model: Model,
         multi_rank_model: Option<Model>,
+        residual_projection: Option<ResidualProjection>,
     }
 
+    #[cfg(test)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(in super::super) enum AdapterScaleAction {
         Reuse,
         Reset { update_scale: Option<f32> },
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum AllAdaptersAction {
+        Reuse,
+        Reset {
+            multi_rank_scale: Option<f32>,
+            residual_config: Option<ResidualProjectionConfig>,
+        },
+    }
+
     pub(in super::super) struct VulkanPreparedChat {
         owner: Arc<()>,
         admitted: AdmittedChat,
         multi_rank_scale: Option<f32>,
+        residual_projection: Option<ResidualProjectionConfig>,
         tokens: Vec<u32>,
         output_tokens: usize,
         enable_thinking: bool,
@@ -293,6 +306,8 @@ mod platform {
         daisyrose_lora: Option<(PathBuf, u64, String)>,
         secondary_adapter_identity: Option<Arc<str>>,
         secondary_adapter_max_rank: Option<u16>,
+        residual_projection_sha256: Option<Arc<str>>,
+        layer_count: usize,
         chat: SwiftChatSession,
         vocabulary: Vocabulary,
         sampler: SwiftSampler,
@@ -317,6 +332,7 @@ mod platform {
     }
 
     impl VulkanSwiftSession {
+        #[cfg(test)]
         #[expect(
             clippy::too_many_arguments,
             reason = "Matches SwiftSession::load_profile_with_adapters configuration boundary cleanly."
@@ -325,6 +341,34 @@ mod platform {
             path: &Path,
             representation: Representation,
             multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
+            seed: u32,
+            row_workers: usize,
+            context_tokens: usize,
+            prompt_reuse: PromptReuse,
+            branch_checkpoints: BranchCheckpoints,
+        ) -> RuntimeResult<Self> {
+            Self::load_profile_with_all_adapters(
+                path,
+                representation,
+                multi_rank_adapter,
+                None,
+                seed,
+                row_workers,
+                context_tokens,
+                prompt_reuse,
+                branch_checkpoints,
+            )
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "Matches SwiftSession::load_profile_with_all_adapters configuration boundary cleanly."
+        )]
+        pub(crate) fn load_profile_with_all_adapters(
+            path: &Path,
+            representation: Representation,
+            multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
+            residual_projection: Option<ResidualProjectionSpec<'_>>,
             seed: u32,
             row_workers: usize,
             context_tokens: usize,
@@ -356,6 +400,13 @@ mod platform {
             let chat = SwiftChatSession::from_model_representation(&model, representation)?
                 .with_context_tokens(context_tokens)?;
             let vocabulary = Vocabulary::from_metadata(&model.metadata, swift::VOCAB_SIZE)?;
+            let layer_count = 64_usize;
+            let embedding_dim = model
+                .tensors
+                .get("token_embd.weight")
+                .and_then(|tensor| tensor.dimensions.first().copied())
+                .filter(|&dim| dim > 0)
+                .ok_or_else(|| runtime_invalid("missing valid token_embd.weight dimensions"))?;
 
             let (
                 multi_rank_model,
@@ -369,6 +420,19 @@ mod platform {
                     (Some(loaded), Some(meta), Some(id), Some(max_rank))
                 }
                 None => (None, None, None, None),
+            };
+            let (residual_model, residual_projection_sha256) = match residual_projection {
+                Some(spec) => {
+                    let loaded = ResidualProjection::from_file_verified(
+                        spec.path,
+                        spec.bytes,
+                        spec.sha256,
+                        embedding_dim,
+                    )?;
+                    let sha = Arc::from(loaded.raw_sha256());
+                    (Some(loaded), Some(sha))
+                }
+                None => (None, None),
             };
 
             let runtime_checkpoints = if prompt_reuse == PromptReuse::Disabled {
@@ -384,6 +448,8 @@ mod platform {
                 daisyrose_lora,
                 secondary_adapter_identity,
                 secondary_adapter_max_rank,
+                residual_projection_sha256,
+                layer_count,
                 chat,
                 vocabulary,
                 sampler,
@@ -399,6 +465,7 @@ mod platform {
                 pending_upload: Some(PendingVulkanUpload {
                     model,
                     multi_rank_model,
+                    residual_projection: residual_model,
                 }),
             })
         }
@@ -428,6 +495,7 @@ mod platform {
             pending: PendingChat,
         ) -> Result<VulkanPreparedChat, Rejection> {
             let has_multi_rank = self.secondary_adapter_identity.is_some();
+            let has_residual_projection = self.residual_projection_sha256.is_some();
             let mut prepared = None;
             let admitted = pending.admit_with_context(self.context_tokens, |body| {
                 if self.is_faulted() {
@@ -435,9 +503,19 @@ mod platform {
                 }
                 let value: serde_json::Value =
                     serde_json::from_slice(body).map_err(|_| Rejection::ChatSchema)?;
-                let request = crate::native_swift::parse_canonical_request(&value, has_multi_rank)?;
+                let request = crate::native_swift::parse_canonical_request(
+                    &value,
+                    has_multi_rank,
+                    has_residual_projection,
+                )?;
                 validate_multi_rank_scale(has_multi_rank, request.multi_rank_scale)
                     .map_err(|_| Rejection::ChatSchema)?;
+                let residual_projection = validate_residual_projection_option(
+                    has_residual_projection,
+                    self.layer_count,
+                    request.residual_projection,
+                )
+                .map_err(|_| Rejection::ChatSchema)?;
                 if !request.sampler.is_canonical_default_sampling()
                     || request.sampler.reasoning_budget.is_some()
                     || request.sampler.top_logprobs.is_some()
@@ -463,15 +541,17 @@ mod platform {
                     request
                         .multi_rank_scale
                         .map(MultiRankAdapter::normalize_scale),
+                    residual_projection,
                 ));
                 Ok(count)
             })?;
-            let (tokens, output_tokens, enable_thinking, multi_rank_scale) =
+            let (tokens, output_tokens, enable_thinking, multi_rank_scale, residual_projection) =
                 prepared.ok_or(Rejection::TokenCountUnavailable)?;
             Ok(VulkanPreparedChat {
                 owner: Arc::clone(&self.owner),
                 admitted,
                 multi_rank_scale,
+                residual_projection,
                 tokens,
                 output_tokens,
                 enable_thinking,
@@ -499,11 +579,15 @@ mod platform {
                 self.secondary_adapter_identity.is_some(),
                 prepared.multi_rank_scale,
             )?;
+            let prepared_rp = validate_residual_projection_option(
+                self.residual_projection_sha256.is_some(),
+                self.layer_count,
+                prepared.residual_projection,
+            )?;
             check_request(cancellation, deadline)?;
 
             let options = self.chat.generation(prepared.output_tokens)?;
             let prompt_reuse = self.prompt_reuse;
-            let retain_prompt_end = prompt_reuse == PromptReuse::PromptEndAndLatest;
 
             let mut display = Utf8Output::new();
             let mut output_bytes = 0_usize;
@@ -514,37 +598,13 @@ mod platform {
                 if runtime.is_faulted() {
                     return Err(runtime_invalid("Vulkan batched runtime requires reset"));
                 }
-                let action = {
-                    let inner = runtime
-                        .decoder()
-                        .shared
-                        .try_borrow()
-                        .map_err(|_| runtime_invalid("Vulkan executor borrow conflict"))?;
-                    if inner.executor.is_faulted() {
-                        return Err(runtime_invalid("Vulkan batched executor faulted"));
-                    }
-                    decide_adapter_scale_action(
-                        inner.executor.multi_rank_scale(),
-                        prepared.multi_rank_scale,
-                        prompt_reuse,
-                    )?
-                };
-                if retain_prompt_end {
-                    runtime.set_retain_prompt_end(true);
-                }
-                match action {
-                    AdapterScaleAction::Reuse => {}
-                    AdapterScaleAction::Reset { update_scale } => {
-                        if let Some(mr) = update_scale {
-                            let mut inner =
-                                runtime.decoder().shared.try_borrow_mut().map_err(|_| {
-                                    runtime_invalid("Vulkan executor borrow conflict")
-                                })?;
-                            inner.pending_multi_rank_scale = Some(mr);
-                        }
-                        runtime.reset()?;
-                    }
-                }
+                prepare_worker_vulkan_adapters(
+                    runtime,
+                    prepared.multi_rank_scale,
+                    prepared_rp,
+                    self.layer_count,
+                    prompt_reuse,
+                )?;
                 let vocabulary = &self.vocabulary;
                 let consume = |token| {
                     emit_decoded_token(
@@ -594,6 +654,8 @@ mod platform {
                 daisyrose_adapter: self.secondary_adapter_identity.is_some(),
                 daisyrose_adapter_sha256: self.secondary_adapter_identity.clone(),
                 daisyrose_adapter_max_rank: self.secondary_adapter_max_rank,
+                residual_projection: self.residual_projection_sha256.is_some(),
+                residual_projection_sha256: self.residual_projection_sha256.clone(),
                 vision: false,
                 image_max_tokens: None,
                 prompt_reuse: self.prompt_reuse,
@@ -659,7 +721,7 @@ mod platform {
                     runtime_invalid("Vulkan batched runtime is not initialized on worker thread")
                 })?;
                 if let Ok(mut inner) = runtime.decoder().shared.try_borrow_mut() {
-                    inner.pending_multi_rank_scale = None;
+                    inner.pending_adapters = None;
                 }
                 runtime.reset()
             })?;
@@ -687,6 +749,7 @@ mod platform {
             let PendingVulkanUpload {
                 model,
                 multi_rank_model,
+                residual_projection,
             } = self
                 .pending_upload
                 .take()
@@ -707,6 +770,12 @@ mod platform {
                         policy: MultiRankPolicy::NpuFriendly,
                         scale: 0.0,
                     }),
+                residual_projection: residual_projection.as_ref().map(|projection| {
+                    VulkanResidualProjectionSpec {
+                        projection,
+                        config: ResidualProjectionConfig::disabled(),
+                    }
+                }),
             };
             let executor =
                 VulkanBatchedGraphExecutor::open_with_adapters(&model, vk_config, adapters)
@@ -719,6 +788,7 @@ mod platform {
             // Free host weight storage immediately after GPU upload.
             drop(model);
             drop(multi_rank_model);
+            drop(residual_projection);
 
             let identity: Arc<str> = Arc::from(format!(
                 "adreno-vulkan-batched-v1:{}",
@@ -738,7 +808,7 @@ mod platform {
             let decoder = VulkanBatchedDecoder {
                 shared: Rc::new(RefCell::new(SharedVulkanBatchedExecutor {
                     executor,
-                    pending_multi_rank_scale: None,
+                    pending_adapters: None,
                 })),
                 identity: exec_identity,
                 vocab_size,
@@ -760,11 +830,76 @@ mod platform {
         }
     }
 
+    fn prepare_worker_vulkan_adapters(
+        runtime: &mut Runtime<VulkanBatchedDecoder>,
+        prepared_mr: Option<f32>,
+        prepared_rp: Option<ResidualProjectionConfig>,
+        layer_count: usize,
+        prompt_reuse: PromptReuse,
+    ) -> RuntimeResult<()> {
+        let action = {
+            let inner = runtime
+                .decoder()
+                .shared
+                .try_borrow()
+                .map_err(|_| runtime_invalid("Vulkan executor borrow conflict"))?;
+            if inner.executor.is_faulted() {
+                return Err(runtime_invalid("Vulkan batched executor faulted"));
+            }
+            decide_all_adapters_action(
+                inner.executor.multi_rank_scale(),
+                prepared_mr,
+                inner.executor.residual_projection_config(),
+                prepared_rp,
+                layer_count,
+                prompt_reuse,
+            )?
+        };
+        if prompt_reuse == PromptReuse::PromptEndAndLatest {
+            runtime.set_retain_prompt_end(true);
+        }
+        match action {
+            AllAdaptersAction::Reuse => Ok(()),
+            AllAdaptersAction::Reset {
+                multi_rank_scale,
+                residual_config,
+            } => {
+                if multi_rank_scale.is_some() || residual_config.is_some() {
+                    let mut inner = runtime
+                        .decoder()
+                        .shared
+                        .try_borrow_mut()
+                        .map_err(|_| runtime_invalid("Vulkan executor borrow conflict"))?;
+                    inner.pending_adapters = Some((multi_rank_scale, residual_config));
+                }
+                runtime.reset()
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(in super::super) fn decide_adapter_scale_action(
         current_mr: Option<f32>,
         multi_rank_scale: Option<f32>,
         reuse: PromptReuse,
     ) -> RuntimeResult<AdapterScaleAction> {
+        match decide_all_adapters_action(current_mr, multi_rank_scale, None, None, 0, reuse)? {
+            AllAdaptersAction::Reuse => Ok(AdapterScaleAction::Reuse),
+            AllAdaptersAction::Reset {
+                multi_rank_scale: update_scale,
+                ..
+            } => Ok(AdapterScaleAction::Reset { update_scale }),
+        }
+    }
+
+    fn decide_all_adapters_action(
+        current_mr: Option<f32>,
+        multi_rank_scale: Option<f32>,
+        current_rp: Option<ResidualProjectionConfig>,
+        residual_config: Option<ResidualProjectionConfig>,
+        layer_count: usize,
+        reuse: PromptReuse,
+    ) -> RuntimeResult<AllAdaptersAction> {
         let normalized_mr = match (current_mr, multi_rank_scale) {
             (None, None) => None,
             (Some(_), Some(scale)) => {
@@ -777,12 +912,19 @@ mod platform {
                 ));
             }
         };
+        let normalized_rp =
+            validate_residual_projection_option(current_rp.is_some(), layer_count, residual_config)?;
         let scales_match = current_mr.map(f32::to_bits) == normalized_mr.map(f32::to_bits);
-        if matches!(reuse, PromptReuse::Latest | PromptReuse::PromptEndAndLatest) && scales_match {
-            return Ok(AdapterScaleAction::Reuse);
+        let rp_match = current_rp == normalized_rp;
+        if matches!(reuse, PromptReuse::Latest | PromptReuse::PromptEndAndLatest)
+            && scales_match
+            && rp_match
+        {
+            return Ok(AllAdaptersAction::Reuse);
         }
-        Ok(AdapterScaleAction::Reset {
-            update_scale: normalized_mr,
+        Ok(AllAdaptersAction::Reset {
+            multi_rank_scale: normalized_mr,
+            residual_config: normalized_rp,
         })
     }
 
@@ -964,6 +1106,23 @@ mod platform {
         }
     }
 
+    fn validate_residual_projection_option(
+        loaded: bool,
+        layer_count: usize,
+        config: Option<ResidualProjectionConfig>,
+    ) -> RuntimeResult<Option<ResidualProjectionConfig>> {
+        match (loaded, config) {
+            (false, None) => Ok(None),
+            (true, Some(cfg)) => cfg.validate(layer_count).map(Some),
+            (true, None) => Err(runtime_invalid(
+                "Swift residual projection config is required when a direction vector is loaded",
+            )),
+            (false, Some(_)) => Err(runtime_invalid(
+                "Swift residual projection requested without a loaded direction vector",
+            )),
+        }
+    }
+
     fn charge_output(total: &mut usize, bytes: usize) -> RuntimeResult<()> {
         *total = total
             .checked_add(bytes)
@@ -1018,7 +1177,7 @@ mod platform {
     use super::{
         AdmittedChat, BranchCheckpoints, Cancellation, Completion, Engine, Instant, ModelProfile,
         MultiRankAdapterSpec, NativeBackendError, Path, PendingChat, Placement, ProjectionStartup,
-        PromptReuse, Representation, TextEvent, WorkerOptions,
+        PromptReuse, Representation, ResidualProjectionSpec, TextEvent, WorkerOptions,
     };
 
     pub(in super::super) struct VulkanPreparedChat {
@@ -1038,9 +1197,38 @@ mod platform {
             reason = "Non-Windows stub matches the Windows VulkanSwiftSession loader signature."
         )]
         pub(crate) fn load_profile_with_adapters(
+            path: &Path,
+            representation: Representation,
+            multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
+            seed: u32,
+            row_workers: usize,
+            context_tokens: usize,
+            prompt_reuse: PromptReuse,
+            branch_checkpoints: BranchCheckpoints,
+        ) -> bonsai_prism_runtime::Result<Self> {
+            Self::load_profile_with_all_adapters(
+                path,
+                representation,
+                multi_rank_adapter,
+                None,
+                seed,
+                row_workers,
+                context_tokens,
+                prompt_reuse,
+                branch_checkpoints,
+            )
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            clippy::missing_const_for_fn,
+            reason = "Non-Windows stub matches the Windows VulkanSwiftSession loader signature."
+        )]
+        pub(crate) fn load_profile_with_all_adapters(
             _path: &Path,
             _representation: Representation,
             _multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
+            _residual_projection: Option<ResidualProjectionSpec<'_>>,
             _seed: u32,
             _row_workers: usize,
             _context_tokens: usize,

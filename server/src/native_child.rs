@@ -10,7 +10,7 @@ use bonsai_prism_runtime::{
     swift_session::{
         BranchCheckpoints, CpuPrefill, CpuSpeculation, DEFAULT_MAX_IMAGE_TOKENS, MAX_IMAGE_TOKENS,
         MIN_IMAGE_TOKENS, MMPROJ_MEMORY_BYTES, MultiRankAdapterSpec, NON_CONTEXT_MEMORY_BYTES,
-        SwiftSession, calibrated_non_context_memory_bytes,
+        ResidualProjectionSpec, SwiftSession, calibrated_non_context_memory_bytes,
         validate_calibrated_cow_execution_capacity, validate_context_capacity_with_kv,
         validate_execution_capacity_with_reuse,
     },
@@ -37,7 +37,7 @@ enum AdmissionPolicy {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct DaisyRoseConfig {
+struct VerifiedArtifactConfig {
     path: PathBuf,
     bytes: u64,
     sha256: String,
@@ -53,7 +53,8 @@ struct Config {
     row_workers: usize,
     prefill_row_workers: usize,
     representation: Representation,
-    daisyrose_lora: Option<DaisyRoseConfig>,
+    daisyrose_lora: Option<VerifiedArtifactConfig>,
+    residual_direction: Option<VerifiedArtifactConfig>,
     mmproj: Option<PathBuf>,
     image_max_tokens: usize,
     prompt_reuse: PromptReuse,
@@ -111,6 +112,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let mut nariq: Option<Representation> = None;
     let mut bonsai25: Option<Representation> = None;
     let (mut daisyrose_path, mut daisyrose_bytes, mut daisyrose_sha256) = (None, None, None);
+    let (mut residual_path, mut residual_bytes, mut residual_sha256) = (None, None, None);
     let mut mmproj = None;
     let mut image_max_tokens = None;
     let mut prompt_reuse = None;
@@ -159,6 +161,15 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
             }
             Some("--daisyrose-lora-sha256") if daisyrose_sha256.is_none() => {
                 daisyrose_sha256 = Some(value);
+            }
+            Some("--residual-direction") if residual_path.is_none() => {
+                residual_path = Some(PathBuf::from(value));
+            }
+            Some("--residual-direction-bytes") if residual_bytes.is_none() => {
+                residual_bytes = Some(value);
+            }
+            Some("--residual-direction-sha256") if residual_sha256.is_none() => {
+                residual_sha256 = Some(value);
             }
             Some("--mmproj") if mmproj.is_none() => mmproj = Some(PathBuf::from(value)),
             Some("--image-max-tokens") if image_max_tokens.is_none() => {
@@ -334,7 +345,9 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
         resolve_kv_cache_for_placement(resolved_placement, kv_cache).ok_or_else(invalid)?;
     let resolved_policy = admission_policy.unwrap_or_default();
     let daisyrose_lora =
-        resolve_daisyrose_config(daisyrose_path, daisyrose_bytes, daisyrose_sha256)?;
+        resolve_verified_artifact_config(daisyrose_path, daisyrose_bytes, daisyrose_sha256)?;
+    let residual_direction =
+        resolve_verified_artifact_config(residual_path, residual_bytes, residual_sha256)?;
     let resolved_row_workers =
         row_workers.unwrap_or_else(|| cpu_family.map_or(1, CpuFamily::default_row_workers));
     let resolved_prefill_row_workers = prefill_row_workers.unwrap_or(resolved_row_workers);
@@ -351,6 +364,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
         prefill_row_workers: resolved_prefill_row_workers,
         representation: nariq.or(bonsai25).unwrap_or(Representation::Bonsai25Pq2),
         daisyrose_lora,
+        residual_direction,
         mmproj,
         image_max_tokens: resolved_image_max_tokens,
         prompt_reuse: prompt_reuse.unwrap_or_default(),
@@ -452,6 +466,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     }
     for path in std::iter::once(&config.model)
         .chain(config.daisyrose_lora.as_ref().map(|item| &item.path))
+        .chain(config.residual_direction.as_ref().map(|item| &item.path))
         .chain(config.mmproj.as_ref())
     {
         validate_read_path(path)?;
@@ -472,11 +487,11 @@ fn validate_hexagon_arena_cache_dir(dir: &std::path::Path) -> io::Result<()> {
     }
 }
 
-fn resolve_daisyrose_config(
+fn resolve_verified_artifact_config(
     path: Option<PathBuf>,
     bytes: Option<OsString>,
     sha256: Option<OsString>,
-) -> io::Result<Option<DaisyRoseConfig>> {
+) -> io::Result<Option<VerifiedArtifactConfig>> {
     match (path, bytes, sha256) {
         (None, None, None) => Ok(None),
         (Some(path), Some(raw_bytes), Some(raw_sha256)) => {
@@ -492,7 +507,7 @@ fn resolve_daisyrose_config(
                 .ok_or_else(invalid)?
                 .to_ascii_lowercase();
             let _ = decode_sha256_hex(&sha256)?;
-            Ok(Some(DaisyRoseConfig {
+            Ok(Some(VerifiedArtifactConfig {
                 path,
                 bytes,
                 sha256,
@@ -1009,11 +1024,20 @@ fn load_prepared_backend(config: &Config) -> io::Result<PreparedBackend> {
             bytes: item.bytes,
             sha256: &item.sha256,
         });
+    let residual_direction = config
+        .residual_direction
+        .as_ref()
+        .map(|item| ResidualProjectionSpec {
+            path: &item.path,
+            bytes: item.bytes,
+            sha256: &item.sha256,
+        });
     if config.placement == Placement::Vulkan {
-        let session = crate::native_backend::VulkanSwiftSession::load_profile_with_adapters(
+        let session = crate::native_backend::VulkanSwiftSession::load_profile_with_all_adapters(
             &config.model,
             config.representation,
             daisyrose,
+            residual_direction,
             config.seed,
             config.row_workers,
             context_tokens,
@@ -1026,10 +1050,11 @@ fn load_prepared_backend(config: &Config) -> io::Result<PreparedBackend> {
     let (parallelism, prefill_parallelism) =
         RowParallelism::new_pair(config.row_workers, config.prefill_row_workers)
             .map_err(|error| startup::at(Stage::Arguments, error.as_ref()))?;
-    let mut session = SwiftSession::load_profile_with_adapters(
+    let mut session = SwiftSession::load_profile_with_all_adapters(
         &config.model,
         config.representation,
         daisyrose,
+        residual_direction,
         MatvecBackend::Auto,
         config.seed,
         parallelism,
@@ -2914,6 +2939,59 @@ mod tests {
         cfg.mmproj = None;
         cfg.daisyrose_lora = None;
         assert!(required_memory_bytes(&cfg)? > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn native_child_residual_direction_parses_all_three_flags_and_rejects_partial() -> io::Result<()>
+    {
+        let (directory, [model, _key, _adapter]) = files()?;
+        let dir_bin = directory.path().join("refusal_dir_fp32.bin");
+        std::fs::write(&dir_bin, [0_u8; 64])?;
+        let dir_hash = "cd".repeat(32);
+
+        let base: Vec<OsString> = vec![
+            "--native-engine-child".into(),
+            "--broker-pipe".into(),
+            "--model".into(),
+            model,
+            "--seed".into(),
+            "42".into(),
+        ];
+
+        let mut valid = base.clone();
+        valid.extend([
+            "--residual-direction".into(),
+            dir_bin.clone().into_os_string(),
+            "--residual-direction-bytes".into(),
+            "20480".into(),
+            "--residual-direction-sha256".into(),
+            dir_hash.clone().into(),
+        ]);
+        let parsed = parse(valid)?;
+        let spec = parsed
+            .residual_direction
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing residual_direction"))?;
+        assert_eq!(spec.path, dir_bin);
+        assert_eq!(spec.bytes, 20_480);
+        assert_eq!(spec.sha256, dir_hash);
+        assert_eq!(expected_verified_sections(&parsed)?.len(), 1);
+
+        let mut partial = base.clone();
+        partial.extend(["--residual-direction".into(), dir_bin.into_os_string()]);
+        assert!(parse(partial).is_err());
+
+        let mut bad_bytes = base;
+        bad_bytes.extend([
+            "--residual-direction".into(),
+            directory.path().join("refusal_dir_fp32.bin").into_os_string(),
+            "--residual-direction-bytes".into(),
+            "0".into(),
+            "--residual-direction-sha256".into(),
+            dir_hash.into(),
+        ]);
+        assert!(parse(bad_bytes).is_err());
         Ok(())
     }
 }

@@ -213,6 +213,8 @@ pub(super) struct ModelProfile {
     pub daisyrose_adapter: bool,
     pub daisyrose_adapter_sha256: Option<Arc<str>>,
     pub daisyrose_adapter_max_rank: Option<u16>,
+    pub residual_projection: bool,
+    pub residual_projection_sha256: Option<Arc<str>>,
     pub vision: bool,
     pub image_max_tokens: Option<usize>,
     pub prompt_reuse: PromptReuse,
@@ -234,6 +236,8 @@ impl Default for ModelProfile {
             daisyrose_adapter: false,
             daisyrose_adapter_sha256: None,
             daisyrose_adapter_max_rank: None,
+            residual_projection: false,
+            residual_projection_sha256: None,
             vision: false,
             image_max_tokens: None,
             prompt_reuse: PromptReuse::default(),
@@ -280,6 +284,12 @@ impl ModelProfile {
             model["daisyrose_scale_range"] = json!([0, 2]);
             model["daisyrose_adapter_sha256"] = json!(self.daisyrose_adapter_sha256.as_deref());
             model["daisyrose_adapter_max_rank"] = json!(self.daisyrose_adapter_max_rank);
+        }
+        if self.residual_projection {
+            model["supports_residual_projection"] = json!(true);
+            model["residual_projection_scale_range"] = json!([0, 2]);
+            model["residual_projection_sha256"] =
+                json!(self.residual_projection_sha256.as_deref());
         }
         if self.vision {
             model["vision"] = json!(true);

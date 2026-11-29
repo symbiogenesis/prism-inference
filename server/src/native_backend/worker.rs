@@ -129,6 +129,8 @@ impl Engine for SwiftSession {
             daisyrose_adapter_max_rank: self
                 .secondary_adapter_max_rank()
                 .and_then(|rank| u16::try_from(rank).ok()),
+            residual_projection: self.residual_projection_sha256().is_some(),
+            residual_projection_sha256: self.residual_projection_sha256().map(Arc::from),
             vision: self.has_vision(),
             image_max_tokens: self.has_vision().then(|| self.max_image_tokens()),
             prompt_reuse: self.prompt_reuse(),

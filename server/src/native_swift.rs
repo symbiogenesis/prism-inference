@@ -7,6 +7,7 @@
 use std::time::Instant;
 
 use bonsai_prism_runtime::{
+    model::lora::ResidualProjectionConfig,
     runtime::{Cancellation, Completion},
     sampling::SwiftSamplerConfig,
     swift_chat::ReasoningEffort,
@@ -53,6 +54,7 @@ pub(crate) struct CanonicalRequest<'a> {
     pub(crate) enable_thinking: bool,
     pub(crate) reasoning_effort: ReasoningEffort,
     pub(crate) multi_rank_scale: Option<f32>,
+    pub(crate) residual_projection: Option<ResidualProjectionConfig>,
     pub(crate) speculative_max_draft: Option<usize>,
     pub(crate) sampler: SwiftSamplerConfig,
 }
@@ -113,6 +115,7 @@ fn parse_speculative_max_draft(value: &serde_json::Value) -> Result<Option<usize
 pub(crate) fn parse_canonical_request(
     value: &serde_json::Value,
     has_multi_rank: bool,
+    has_residual_projection: bool,
 ) -> Result<CanonicalRequest<'_>, Rejection> {
     let messages = value.get("messages").ok_or(Rejection::ChatSchema)?;
     let kwargs = value
@@ -135,6 +138,7 @@ pub(crate) fn parse_canonical_request(
         .and_then(|n| usize::try_from(n).ok())
         .ok_or(Rejection::CompletionLimit)?;
     let multi_rank_scale = parse_adapter_scales(value, has_multi_rank)?;
+    let residual_projection = parse_residual_projection(value, has_residual_projection)?;
     let speculative_max_draft = parse_speculative_max_draft(value)?;
     let top_k = match value.get("top_k") {
         None => SwiftSamplerConfig::default().top_k,
@@ -201,6 +205,7 @@ pub(crate) fn parse_canonical_request(
         enable_thinking,
         reasoning_effort,
         multi_rank_scale,
+        residual_projection,
         speculative_max_draft,
         sampler,
     })
@@ -219,12 +224,16 @@ pub fn prepare(session: &SwiftSession, pending: PendingChat) -> Result<NativeCha
     let admitted = pending.admit_with_context(session.context_tokens(), |body| {
         let value: serde_json::Value =
             serde_json::from_slice(body).map_err(|_| Rejection::ChatSchema)?;
-        let request =
-            parse_canonical_request(&value, session.secondary_adapter_identity().is_some())?;
+        let request = parse_canonical_request(
+            &value,
+            session.secondary_adapter_identity().is_some(),
+            session.residual_projection_sha256().is_some(),
+        )?;
         let options = SwiftRequestOptions {
             enable_thinking: request.enable_thinking,
             reasoning_effort: request.reasoning_effort,
             multi_rank_scale: request.multi_rank_scale,
+            residual_projection: request.residual_projection,
             speculative_max_draft: request.speculative_max_draft,
             sampler: request.sampler,
         };
@@ -291,6 +300,62 @@ pub(crate) fn parse_adapter_scales(
         return Err(Rejection::ChatSchema);
     }
     Ok(Some(parse_scale_value(&entries[0]["scale"])?))
+}
+
+fn parse_residual_projection(
+    value: &serde_json::Value,
+    has_residual_projection: bool,
+) -> Result<Option<ResidualProjectionConfig>, Rejection> {
+    let Some(raw) = value.get("residual_projection") else {
+        return Ok(has_residual_projection.then_some(ResidualProjectionConfig::disabled()));
+    };
+    if !has_residual_projection {
+        return Err(Rejection::ChatSchema);
+    }
+    let obj = raw.as_object().ok_or(Rejection::ChatSchema)?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "scale" | "norm_preserving" | "layer_min" | "layer_max"
+        ) {
+            return Err(Rejection::ChatSchema);
+        }
+    }
+    let scale_val = obj.get("scale").ok_or(Rejection::ChatSchema)?;
+    let scale = parse_scale_value(scale_val)?;
+    if !(0.0..=2.0).contains(&scale) {
+        return Err(Rejection::ChatSchema);
+    }
+    let norm_preserving = match obj.get("norm_preserving") {
+        None => false,
+        Some(flag) => flag.as_bool().ok_or(Rejection::ChatSchema)?,
+    };
+    let parse_layer = |key: &str| -> Result<Option<usize>, Rejection> {
+        let Some(entry) = obj.get(key) else {
+            return Ok(None);
+        };
+        if entry.is_null() {
+            return Ok(None);
+        }
+        entry
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n < 64)
+            .map(Some)
+            .ok_or(Rejection::ChatSchema)
+    };
+    let layer_min = parse_layer("layer_min")?;
+    let layer_max = parse_layer("layer_max")?;
+    let cfg = ResidualProjectionConfig {
+        alpha: scale,
+        norm_preserving,
+        layer_min,
+        layer_max,
+        ..ResidualProjectionConfig::default()
+    };
+    cfg.validate(64)
+        .map(Some)
+        .map_err(|_| Rejection::ChatSchema)
 }
 
 pub(crate) fn classify_preparation_error(
@@ -486,13 +551,13 @@ mod tests {
             "max_completion_tokens": 16,
             "chat_template_kwargs": {"enable_thinking": false}
         });
-        let plain = parse_canonical_request(&base, false);
+        let plain = parse_canonical_request(&base, false, false);
         assert!(matches!(plain, Ok(ref req) if req.speculative_max_draft.is_none()));
 
         for n in [0_usize, 3, 8] {
             let mut body = base.clone();
             body["speculative"] = json!({"n_max": n});
-            let parsed = parse_canonical_request(&body, false);
+            let parsed = parse_canonical_request(&body, false, false);
             assert!(matches!(parsed, Ok(ref req) if req.speculative_max_draft == Some(n)));
         }
 
@@ -508,7 +573,61 @@ mod tests {
             let mut body = base.clone();
             body["speculative"] = bad;
             assert!(matches!(
-                parse_canonical_request(&body, false),
+                parse_canonical_request(&body, false, false),
+                Err(Rejection::ChatSchema)
+            ));
+        }
+    }
+
+    #[test]
+    fn canonical_request_parses_and_bounds_residual_projection() {
+        let base = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_completion_tokens": 16,
+            "chat_template_kwargs": {"enable_thinking": false}
+        });
+        let omitted_loaded = parse_canonical_request(&base, false, true);
+        assert!(matches!(
+            omitted_loaded,
+            Ok(ref req) if req.residual_projection == Some(super::ResidualProjectionConfig::disabled())
+        ));
+
+        let mut active = base.clone();
+        active["residual_projection"] = json!({
+            "scale": 1.0,
+            "norm_preserving": true,
+            "layer_min": 8,
+            "layer_max": 56
+        });
+        assert!(matches!(
+            parse_canonical_request(&active, false, false),
+            Err(Rejection::ChatSchema)
+        ));
+        let parsed = parse_canonical_request(&active, false, true);
+        assert!(matches!(
+            parsed,
+            Ok(ref req) if req.residual_projection == Some(super::ResidualProjectionConfig {
+                alpha: 1.0,
+                norm_preserving: true,
+                layer_min: Some(8),
+                layer_max: Some(56),
+                ..super::ResidualProjectionConfig::default()
+            })
+        ));
+
+        for bad in [
+            json!(null),
+            json!({}),
+            json!({"scale": -0.1}),
+            json!({"scale": 2.1}),
+            json!({"scale": 1.0, "layer_min": 64}),
+            json!({"scale": 1.0, "layer_min": 10, "layer_max": 5}),
+            json!({"scale": 1.0, "extra": 1}),
+        ] {
+            let mut body = base.clone();
+            body["residual_projection"] = bad;
+            assert!(matches!(
+                parse_canonical_request(&body, false, true),
                 Err(Rejection::ChatSchema)
             ));
         }

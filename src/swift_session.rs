@@ -13,7 +13,7 @@ use crate::{
     invalid,
     kernels::{MatvecBackend, RowParallelism},
     model::{
-        lora::{MultiRankAdapter, MultiRankPolicy},
+        lora::{MultiRankAdapter, MultiRankPolicy, ResidualProjection, ResidualProjectionConfig},
         swift::{self, LoadReceipt, MmprojLoadReceipt, Representation},
     },
     runtime::{
@@ -827,6 +827,17 @@ pub struct MultiRankAdapterSpec<'a> {
     pub sha256: &'a str,
 }
 
+/// Verified raw `float32` residual-projection direction vector attached at session load.
+#[derive(Clone, Copy, Debug)]
+pub struct ResidualProjectionSpec<'a> {
+    /// Absolute filesystem path to the raw little-endian `float32` direction binary.
+    pub path: &'a Path,
+    /// Exact verified byte length.
+    pub bytes: u64,
+    /// Exact lowercase 64-digit hex SHA-256 digest.
+    pub sha256: &'a str,
+}
+
 /// Per-request template, sampling, anti-repetition, soft reasoning-budget, and
 /// log-probability configuration for [`SwiftSession`].
 #[derive(Clone, Debug, PartialEq)]
@@ -837,6 +848,8 @@ pub struct SwiftRequestOptions {
     pub reasoning_effort: ReasoningEffort,
     /// Optional secondary multi-rank `LoRA` adapter correction scale.
     pub multi_rank_scale: Option<f32>,
+    /// Optional per-request runtime residual-stream projection configuration.
+    pub residual_projection: Option<ResidualProjectionConfig>,
     /// Optional per-request speculative draft cap (`0` disables speculation for
     /// this request; `1..=8` caps against the session's configured draft
     /// ceiling; `None` inherits the session configuration).
@@ -851,6 +864,7 @@ impl Default for SwiftRequestOptions {
             enable_thinking: true,
             reasoning_effort: ReasoningEffort::XHigh,
             multi_rank_scale: None,
+            residual_projection: None,
             speculative_max_draft: None,
             sampler: SwiftSamplerConfig::default(),
         }
@@ -861,6 +875,7 @@ impl Default for SwiftRequestOptions {
 pub struct PreparedChat {
     owner: Arc<()>,
     multi_rank_scale: Option<f32>,
+    residual_projection: Option<ResidualProjectionConfig>,
     speculative_max_draft: Option<usize>,
     tokens: Vec<u32>,
     media_chunks: Vec<PreparedMediaChunk>,
@@ -875,6 +890,12 @@ impl PreparedChat {
     #[must_use]
     pub const fn multi_rank_scale(&self) -> Option<f32> {
         self.multi_rank_scale
+    }
+
+    /// Exact residual-projection configuration reserved by this request, when a direction is loaded.
+    #[must_use]
+    pub const fn residual_projection(&self) -> Option<ResidualProjectionConfig> {
+        self.residual_projection
     }
 
     /// Optional per-request speculative draft cap (`0` opts out; `None` uses session policy).
@@ -979,6 +1000,7 @@ pub struct SwiftSession {
     secondary_adapter_identity: Option<String>,
     secondary_adapter_max_rank: Option<usize>,
     secondary_adapter_storage_bytes: Option<usize>,
+    residual_projection_sha256: Option<String>,
     runtime: Runtime<Qwen35>,
     chat: SwiftChatSession,
     vocabulary: Vocabulary,
@@ -1227,6 +1249,7 @@ impl SwiftSession {
             path,
             representation,
             None,
+            None,
             backend,
             seed,
             parallelism,
@@ -1266,6 +1289,48 @@ impl SwiftSession {
             path,
             representation,
             multi_rank_adapter,
+            None,
+            backend,
+            seed,
+            parallelism,
+            kv_cache,
+            context_tokens,
+            cpu_prefill,
+            cpu_speculation,
+            prompt_reuse,
+            branch_checkpoints,
+        )
+    }
+
+    /// Loads a model representation together with explicit multi-rank `LoRA` and runtime
+    /// residual-projection adapters, capacity, parallelism, KV cache, CPU prefill, and reuse policy.
+    ///
+    /// # Errors
+    /// Rejects artifact/adapter/direction digest mismatches, capacity mismatches, and graph errors.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "All profile selections share one immutable execution loader."
+    )]
+    pub fn load_profile_with_all_adapters(
+        path: &Path,
+        representation: Representation,
+        multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
+        residual_projection: Option<ResidualProjectionSpec<'_>>,
+        backend: MatvecBackend,
+        seed: u32,
+        parallelism: RowParallelism,
+        kv_cache: KvCachePolicy,
+        context_tokens: usize,
+        cpu_prefill: Option<CpuPrefill>,
+        cpu_speculation: Option<CpuSpeculation>,
+        prompt_reuse: PromptReuse,
+        branch_checkpoints: BranchCheckpoints,
+    ) -> Result<Self> {
+        Self::load_selected_profile(
+            path,
+            representation,
+            multi_rank_adapter,
+            residual_projection,
             backend,
             seed,
             parallelism,
@@ -1286,6 +1351,7 @@ impl SwiftSession {
         path: &Path,
         representation: Representation,
         multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
+        residual_projection: Option<ResidualProjectionSpec<'_>>,
         backend: MatvecBackend,
         seed: u32,
         parallelism: RowParallelism,
@@ -1327,13 +1393,16 @@ impl SwiftSession {
         let secondary_adapter_identity = secondary.identity;
         let secondary_adapter_max_rank = secondary.max_rank;
         let secondary_adapter_storage_bytes = secondary.storage_bytes;
-        let mut decoder = Qwen35::with_state_budget_and_adapters_scope(
-            model,
-            context_tokens,
-            state_budget,
-            backend,
-            kv_cache,
-            secondary_adapter.map(|item| (item, 0.0)),
+        let (mut decoder, residual_projection_sha256) = attach_session_residual_projection(
+            Qwen35::with_state_budget_and_adapters_scope(
+                model,
+                context_tokens,
+                state_budget,
+                backend,
+                kv_cache,
+                secondary_adapter.map(|item| (item, 0.0)),
+            )?,
+            residual_projection,
         )?;
         decoder.set_row_parallelism(parallelism);
         if let Some(prefill) = cpu_prefill {
@@ -1368,6 +1437,7 @@ impl SwiftSession {
             secondary_adapter_identity,
             secondary_adapter_max_rank,
             secondary_adapter_storage_bytes,
+            residual_projection_sha256,
             runtime,
             chat,
             vocabulary,
@@ -1454,6 +1524,18 @@ impl SwiftSession {
     #[must_use]
     pub const fn secondary_adapter_storage_bytes(&self) -> Option<usize> {
         self.secondary_adapter_storage_bytes
+    }
+
+    /// Exact verified raw SHA-256 hex digest of the loaded residual direction vector, when present.
+    #[must_use]
+    pub fn residual_projection_sha256(&self) -> Option<&str> {
+        self.residual_projection_sha256.as_deref()
+    }
+
+    /// Active runtime residual-projection configuration, when a direction vector is loaded.
+    #[must_use]
+    pub const fn residual_projection_config(&self) -> Option<ResidualProjectionConfig> {
+        self.runtime.decoder().residual_projection_config()
     }
 
     /// Verified loading and bounded storage accounting for this model.
@@ -1757,10 +1839,15 @@ impl SwiftSession {
         enable_thinking: bool,
         multi_rank_scale: Option<f32>,
     ) -> Result<PreparedChat> {
+        let residual_projection = self
+            .residual_projection_sha256
+            .as_ref()
+            .map(|_| ResidualProjectionConfig::disabled());
         let options = SwiftRequestOptions {
             enable_thinking,
             reasoning_effort: ReasoningEffort::XHigh,
             multi_rank_scale,
+            residual_projection,
             speculative_max_draft: None,
             sampler: SwiftSamplerConfig::default(),
         };
@@ -1788,6 +1875,11 @@ impl SwiftSession {
             self.secondary_adapter_identity.is_some(),
             options.multi_rank_scale,
         )?;
+        let residual_projection = validate_residual_projection_option(
+            self.residual_projection_sha256.is_some(),
+            self.runtime.decoder().layer_count(),
+            options.residual_projection,
+        )?;
         if self.is_faulted() {
             return Err(invalid("Swift session requires reset"));
         }
@@ -1802,6 +1894,7 @@ impl SwiftSession {
             multi_rank_scale: options
                 .multi_rank_scale
                 .map(MultiRankAdapter::normalize_scale),
+            residual_projection,
             speculative_max_draft: options.speculative_max_draft,
             tokens: prompt.tokenization.token_ids,
             media_chunks: Vec::new(),
@@ -1824,10 +1917,15 @@ impl SwiftSession {
         enable_thinking: bool,
         multi_rank_scale: Option<f32>,
     ) -> Result<PreparedChat> {
+        let residual_projection = self
+            .residual_projection_sha256
+            .as_ref()
+            .map(|_| ResidualProjectionConfig::disabled());
         let options = SwiftRequestOptions {
             enable_thinking,
             reasoning_effort: ReasoningEffort::XHigh,
             multi_rank_scale,
+            residual_projection,
             speculative_max_draft: None,
             sampler: SwiftSamplerConfig::default(),
         };
@@ -1845,6 +1943,11 @@ impl SwiftSession {
         validate_multi_rank_scale(
             self.secondary_adapter_identity.is_some(),
             options.multi_rank_scale,
+        )?;
+        let residual_projection = validate_residual_projection_option(
+            self.residual_projection_sha256.is_some(),
+            self.runtime.decoder().layer_count(),
+            options.residual_projection,
         )?;
         if self.is_faulted() {
             return Err(invalid("Swift session requires reset"));
@@ -1915,6 +2018,7 @@ impl SwiftSession {
             multi_rank_scale: options
                 .multi_rank_scale
                 .map(MultiRankAdapter::normalize_scale),
+            residual_projection,
             speculative_max_draft: options.speculative_max_draft,
             tokens: prepared.tokenization.token_ids,
             media_chunks,
@@ -2086,11 +2190,19 @@ impl SwiftSession {
             self.secondary_adapter_identity.is_some(),
             prompt.multi_rank_scale,
         )?;
+        let residual_projection = validate_residual_projection_option(
+            self.residual_projection_sha256.is_some(),
+            self.runtime.decoder().layer_count(),
+            prompt.residual_projection,
+        )?;
         check_request(cancellation, deadline)?;
-        // Exact reuse is opt-in and never crosses a bitwise scale change.
+        // Exact reuse is opt-in and never crosses a bitwise scale or projection change.
         // The runtime recomputes unmatched histories under whole-request rollback.
-        self.runtime
-            .prepare_profile_request_with_adapters(prompt.multi_rank_scale, self.prompt_reuse)
+        self.runtime.prepare_profile_request_with_all_adapters(
+            prompt.multi_rank_scale,
+            residual_projection,
+            self.prompt_reuse,
+        )
     }
 
     fn complete_observed(
@@ -2650,12 +2762,47 @@ fn load_secondary_adapter(
     })
 }
 
+fn attach_session_residual_projection(
+    mut decoder: Qwen35,
+    spec: Option<ResidualProjectionSpec<'_>>,
+) -> Result<(Qwen35, Option<String>)> {
+    let Some(spec) = spec else {
+        return Ok((decoder, None));
+    };
+    let loaded = ResidualProjection::from_file_verified(
+        spec.path,
+        spec.bytes,
+        spec.sha256,
+        decoder.embedding_dim(),
+    )?;
+    let sha = loaded.raw_sha256().to_owned();
+    decoder = decoder.with_residual_projection(loaded, ResidualProjectionConfig::disabled())?;
+    Ok((decoder, Some(sha)))
+}
+
 fn validate_multi_rank_scale(loaded: bool, scale: Option<f32>) -> Result<()> {
     match (loaded, scale) {
         (false, None) => Ok(()),
         (true, Some(scale)) => MultiRankAdapter::validate_scale(scale),
         _ => Err(invalid(
             "Swift secondary adapter scale does not match the loaded profile",
+        )),
+    }
+}
+
+fn validate_residual_projection_option(
+    loaded: bool,
+    layer_count: usize,
+    config: Option<ResidualProjectionConfig>,
+) -> Result<Option<ResidualProjectionConfig>> {
+    match (loaded, config) {
+        (false, None) => Ok(None),
+        (true, Some(cfg)) => cfg.validate(layer_count).map(Some),
+        (true, None) => Err(invalid(
+            "Swift residual projection config is required when a direction vector is loaded",
+        )),
+        (false, Some(_)) => Err(invalid(
+            "Swift residual projection requested without a loaded direction vector",
         )),
     }
 }
@@ -2695,12 +2842,12 @@ fn check_request(cancellation: &Cancellation, deadline: Option<Instant>) -> Resu
 mod tests {
     use super::{
         CONTEXT_TOKEN_MEMORY_BYTES, CpuPrefill, CpuSpeculation, MAX_CONTEXT_TOKENS,
-        NON_CONTEXT_MEMORY_BYTES, PreparedChat, STATE_MEMORY_BYTES, SwiftExecutionMemoryLedger,
-        SwiftSession, TextEvent, context_token_memory_bytes, emit_decoded_token,
-        kv_token_memory_bytes, max_context_tokens, selected_state_budget, state_limit_bytes,
-        validate_context_capacity, validate_context_capacity_with_kv, validate_execution_capacity,
-        validate_execution_capacity_with_kv, validate_multi_rank_scale, validate_prefill_capacity,
-        validate_prompt_owner,
+        NON_CONTEXT_MEMORY_BYTES, PreparedChat, ResidualProjectionConfig, STATE_MEMORY_BYTES,
+        SwiftExecutionMemoryLedger, SwiftSession, TextEvent, context_token_memory_bytes,
+        emit_decoded_token, kv_token_memory_bytes, max_context_tokens, selected_state_budget,
+        state_limit_bytes, validate_context_capacity, validate_context_capacity_with_kv,
+        validate_execution_capacity, validate_execution_capacity_with_kv, validate_multi_rank_scale,
+        validate_prefill_capacity, validate_prompt_owner, validate_residual_projection_option,
     };
     use crate::{
         Result,
@@ -2914,9 +3061,15 @@ mod tests {
     #[test]
     fn prepared_chat_seals_session_and_exact_adapter_settings() -> Result<()> {
         let owner = Arc::new(());
+        let rp_cfg = ResidualProjectionConfig {
+            alpha: 1.0,
+            norm_preserving: true,
+            ..ResidualProjectionConfig::default()
+        };
         let prompt = PreparedChat {
             owner: owner.clone(),
             multi_rank_scale: Some(0.5),
+            residual_projection: Some(rp_cfg),
             speculative_max_draft: None,
             tokens: vec![1, 2],
             media_chunks: Vec::new(),
@@ -2935,6 +3088,7 @@ mod tests {
             prompt.multi_rank_scale().map(f32::to_bits),
             Some(0.5_f32.to_bits())
         );
+        assert_eq!(prompt.residual_projection(), Some(rp_cfg));
         assert!(validate_multi_rank_scale(false, None).is_ok());
         assert!(validate_multi_rank_scale(true, None).is_err());
         for scale in [0.0, -0.0, 1.3, 2.0] {
@@ -2944,6 +3098,24 @@ mod tests {
         for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 2.01] {
             assert!(validate_multi_rank_scale(true, Some(scale)).is_err());
         }
+        assert_eq!(validate_residual_projection_option(false, 64, None)?, None);
+        assert!(validate_residual_projection_option(true, 64, None).is_err());
+        assert!(validate_residual_projection_option(false, 64, Some(rp_cfg)).is_err());
+        assert_eq!(
+            validate_residual_projection_option(true, 64, Some(rp_cfg))?,
+            Some(rp_cfg)
+        );
+        assert!(
+            validate_residual_projection_option(
+                true,
+                64,
+                Some(ResidualProjectionConfig {
+                    layer_max: Some(64),
+                    ..rp_cfg
+                }),
+            )
+            .is_err()
+        );
         Ok(())
     }
 

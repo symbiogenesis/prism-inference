@@ -14,7 +14,7 @@ use std::collections::{BinaryHeap, HashMap};
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use bonsai_gguf::{Metadata, MetadataArray, MetadataValue};
 use fancy_regex::Regex;
-use unicode_normalization_alignments::UnicodeNormalization;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 #[path = "gguf_normalizer.rs"]
 mod normalizer;
@@ -802,7 +802,7 @@ impl GgufTokenizer {
             return self.dna(input, output);
         }
         let normalized: Cow<'_, str> = if self.nfc && !input.is_ascii() {
-            Cow::Owned(input.nfc().map(|(ch, _)| ch).collect())
+            Cow::Owned(input.nfc().collect())
         } else {
             Cow::Borrowed(input)
         };
@@ -985,8 +985,7 @@ impl GgufTokenizer {
     fn wordpiece(&self, text: &str, output: &mut Vec<u32>) -> Result<()> {
         let normalized = if self.strip_accents {
             text.nfd()
-                .map(|value| value.0)
-                .filter(|value| !unicode_normalization_alignments::char::is_combining_mark(*value))
+                .filter(|value| !is_combining_mark(*value))
                 .collect::<String>()
         } else {
             text.to_owned()
@@ -1682,9 +1681,10 @@ mod tests {
 
     #[test]
     fn bpe_normalizer_nfc_and_explicit_eog_follow_metadata_declarations() -> Result<()> {
+        let newer_mark = '\u{1e4ec}'; // Nag Mundari combining mark, added in Unicode 15.
         let alphabet = byte_alphabet()?;
         let byte_sym = |b: u8| alphabet[usize::from(b)].to_string();
-        let tokens = vec![
+        let mut tokens = vec![
             "?".to_owned(),
             byte_sym(b'e'),
             byte_sym(0xcc),
@@ -1692,6 +1692,14 @@ mod tests {
             byte_sym(0xc3),
             byte_sym(0xa9),
         ];
+        let mut mark_bytes = [0; 4];
+        tokens.extend(
+            newer_mark
+                .encode_utf8(&mut mark_bytes)
+                .bytes()
+                .map(byte_sym),
+        );
+        let token_count = tokens.len();
         let mut base = Metadata::from([
             ("tokenizer.ggml.model".into(), "gpt2".into()),
             ("tokenizer.ggml.pre".into(), "gpt-2".into()),
@@ -1711,40 +1719,77 @@ mod tests {
             ),
         ]);
         // Without NFC, NFD `e\u{0301}` encodes [1, 2, 3] while NFC `\u{00e9}` encodes [4, 5].
-        let raw_tok = GgufTokenizer::from_metadata(&base, 6)?;
+        let raw_tok = GgufTokenizer::from_metadata(&base, token_count)?;
         assert_eq!(raw_tok.explicit_eog_tokens(), None);
         let raw_composed = raw_tok.encode("\u{00e9}".as_bytes(), false, false)?;
         let raw_decomposed = raw_tok.encode("e\u{0301}".as_bytes(), false, false)?;
         assert_eq!(raw_composed, [4, 5]);
         assert_eq!(raw_decomposed, [1, 2, 3]);
+        let reordered = format!("e{newer_mark}\u{0301}");
+        assert_eq!(
+            raw_tok.encode(reordered.as_bytes(), false, false)?,
+            [1, 6, 7, 8, 9, 2, 3]
+        );
 
         base.insert("tokenizer.ggml.normalizer.nfc".into(), true.into());
         base.insert(
             "tokenizer.ggml.eog_token_ids".into(),
             MetadataValue::Array(MetadataArray::U32(vec![3, 1, 3])),
         );
-        let nfc_tok = GgufTokenizer::from_metadata(&base, 6)?;
+        let nfc_tok = GgufTokenizer::from_metadata(&base, token_count)?;
         assert_eq!(nfc_tok.explicit_eog_tokens(), Some([3, 1].as_slice()));
         let nfc_composed = nfc_tok.encode("\u{00e9}".as_bytes(), false, false)?;
         let nfc_decomposed = nfc_tok.encode("e\u{0301}".as_bytes(), false, false)?;
         assert_eq!(nfc_composed, [4, 5]);
         assert_eq!(nfc_decomposed, [4, 5]);
+        assert_eq!(
+            nfc_tok.encode(reordered.as_bytes(), false, false)?,
+            [4, 5, 6, 7, 8, 9]
+        );
 
         base.insert(
             "tokenizer.ggml.eog_token_ids".into(),
             MetadataValue::Array(MetadataArray::U32(Vec::new())),
         );
-        let empty_eog = GgufTokenizer::from_metadata(&base, 6)?;
+        let empty_eog = GgufTokenizer::from_metadata(&base, token_count)?;
         assert_eq!(empty_eog.explicit_eog_tokens(), Some([].as_slice()));
 
         base.insert(
             "tokenizer.ggml.eog_token_ids".into(),
-            MetadataValue::Array(MetadataArray::U32(vec![6])),
+            MetadataValue::Array(MetadataArray::U32(vec![u32::try_from(token_count)?])),
         );
-        assert!(GgufTokenizer::from_metadata(&base, 6).is_err());
+        assert!(GgufTokenizer::from_metadata(&base, token_count).is_err());
 
         base.insert("tokenizer.ggml.eog_token_ids".into(), 1_u32.into());
-        assert!(GgufTokenizer::from_metadata(&base, 6).is_err());
+        assert!(GgufTokenizer::from_metadata(&base, token_count).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn wordpiece_accent_stripping_uses_current_combining_marks() -> Result<()> {
+        let tokens = vec!["[UNK]", "▁e", "▁é", "▁e\u{1e4ec}"];
+        let token_count = tokens.len();
+        let mut metadata = Metadata::from([
+            ("tokenizer.ggml.model".into(), "bert".into()),
+            ("tokenizer.ggml.tokens".into(), tokens.into()),
+            ("tokenizer.ggml.unknown_token_id".into(), 0_u32.into()),
+            (
+                "tokenizer.ggml.normalizer.strip_accents".into(),
+                true.into(),
+            ),
+        ]);
+        let stripped = GgufTokenizer::from_metadata(&metadata, token_count)?;
+        for text in ["é", "e\u{0301}", "e\u{1e4ec}"] {
+            assert_eq!(stripped.encode(text.as_bytes(), false, false)?, [1]);
+        }
+
+        metadata.insert(
+            "tokenizer.ggml.normalizer.strip_accents".into(),
+            false.into(),
+        );
+        let raw = GgufTokenizer::from_metadata(&metadata, token_count)?;
+        assert_eq!(raw.encode("é".as_bytes(), false, false)?, [2]);
+        assert_eq!(raw.encode("e\u{1e4ec}".as_bytes(), false, false)?, [3]);
         Ok(())
     }
 }

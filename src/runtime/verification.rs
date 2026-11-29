@@ -5,7 +5,7 @@ use super::{
     VerifiedRound, greedy_finite, invalid,
 };
 
-pub(super) fn invalid_batched_logits<D: Decoder>(
+pub(super) fn has_invalid_batch_logits<D: Decoder>(
     decoder: &D,
     rows: &[Vec<f32>],
     expected_rows: usize,
@@ -54,7 +54,7 @@ impl<D: Decoder> Runtime<D> {
         self.decoder.evaluate_batch_into(draft, &mut rows, check)?;
         self.record_batch_row_witness(&row_caps_before, &rows);
         check()?;
-        if invalid_batched_logits(&self.decoder, &rows, draft.len()) {
+        if has_invalid_batch_logits(&self.decoder, &rows, draft.len()) {
             self.recycle_batch_rows(rows);
             return Err(invalid("batched decoder returned invalid logits"));
         }

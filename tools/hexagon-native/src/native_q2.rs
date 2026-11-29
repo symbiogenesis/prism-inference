@@ -1186,11 +1186,11 @@ pub(crate) fn start_wire_for_profile(
 ) -> Result<[u8; 48], Error> {
     let mut result = compute::start_wire(queue_id);
     let vtcm_request = profile.vtcm_bytes.min(NATIVE_Q2_VTCM_REQUEST_BYTES);
-    put32(&mut result, 16, profile.hvx_workers.max(1));
-    put32(&mut result, 20, 1);
-    put32(&mut result, 24, vtcm_request);
-    put32(&mut result, 40, HMX_Q2_POWER_MODE_BURST);
-    put64(
+    write_u32_le(&mut result, 16, profile.hvx_workers.max(1));
+    write_u32_le(&mut result, 20, 1);
+    write_u32_le(&mut result, 24, vtcm_request);
+    write_u32_le(&mut result, 40, HMX_Q2_POWER_MODE_BURST);
+    write_u64_le(
         &mut result,
         32,
         u64::try_from(allocation).map_err(|_| Error::Contract)?,
@@ -1513,20 +1513,20 @@ pub(crate) fn image_resident(
         return Err(Error::Contract);
     }
     working[..1024].fill(0);
-    put64(working, 0, base);
-    put64(
+    write_u64_le(working, 0, base);
+    write_u64_le(
         working,
         8,
         u64::try_from(allocation).map_err(|_| Error::Contract)?,
     );
-    put32(working, 20, fd);
-    put64(working, 24, extra.base);
-    put64(
+    write_u32_le(working, 20, fd);
+    write_u64_le(working, 24, extra.base);
+    write_u64_le(
         working,
         32,
         u64::try_from(extra.size).map_err(|_| Error::Contract)?,
     );
-    put32(working, 44, extra.fd);
+    write_u32_le(working, 44, extra.fd);
     write_member_descriptors(
         working,
         0,
@@ -1716,22 +1716,22 @@ fn image_multi_resident_with_pad<const B: usize>(
     let n_bufs_usize = 1 + extra_buf_count;
     let n_bufs = u32::try_from(n_bufs_usize).map_err(|_| Error::Contract)?;
     working[..cmd_pad].fill(0);
-    put64(working, 0, base);
-    put64(
+    write_u64_le(working, 0, base);
+    write_u64_le(
         working,
         8,
         u64::try_from(allocation).map_err(|_| Error::Contract)?,
     );
-    put32(working, 20, fd);
+    write_u32_le(working, 20, fd);
     for (idx, extra) in batch_extra_descs[..extra_buf_count].iter().enumerate() {
         let buf_offset = (idx + 1) * 24;
-        put64(working, buf_offset, extra.base);
-        put64(
+        write_u64_le(working, buf_offset, extra.base);
+        write_u64_le(
             working,
             buf_offset + 8,
             u64::try_from(extra.size).map_err(|_| Error::Contract)?,
         );
-        put32(working, buf_offset + 20, extra.fd);
+        write_u32_le(working, buf_offset + 20, extra.fd);
     }
     let tensors_base = n_bufs_usize * 24;
     let operations_base = tensors_base + B * 3 * 56;
@@ -1882,8 +1882,8 @@ pub(crate) fn image_ffn_swiglu_resident_for_profile(
     } else {
         crate::htp_ops::HtpOpPassFlags::NONE
     };
-    put32(working, new_ops_base + 4, matmul_pass.bits());
-    put32(working, new_ops_base + 232 + 4, matmul_pass.bits());
+    write_u32_le(working, new_ops_base + 4, matmul_pass.bits());
+    write_u32_le(working, new_ops_base + 232 + 4, matmul_pass.bits());
 
     // Shape 1D [rows] F32 vectors as 2D [glu_cols, glu_rows] with glu_rows >= 2 for solve_glu_kparams.
     let (glu_cols, glu_rows) = if rows >= 64 {
@@ -1903,13 +1903,13 @@ pub(crate) fn image_ffn_swiglu_resident_for_profile(
         (8_u16, swiglu_out_offset),
     ] {
         let desc = tensors_base + usize::from(ti_offset) * 56;
-        put64(
+        write_u64_le(
             working,
             desc,
             u64::try_from(buf_offset).map_err(|_| Error::Contract)?,
         );
-        put16(working, desc + 20, 0);
-        put16(working, desc + 22, ti_offset);
+        write_u16_le(working, desc + 20, 0);
+        write_u16_le(working, desc + 22, ti_offset);
         for (off, val) in [
             (desc + 8, out_bytes),
             (desc + 12, 0),
@@ -1923,7 +1923,7 @@ pub(crate) fn image_ffn_swiglu_resident_for_profile(
             (desc + 48, out_bytes),
             (desc + 52, out_bytes),
         ] {
-            put32(
+            write_u32_le(
                 working,
                 off,
                 u32::try_from(val).map_err(|_| Error::Contract)?,
@@ -1933,17 +1933,17 @@ pub(crate) fn image_ffn_swiglu_resident_for_profile(
 
     let glu_op_desc = new_ops_base + 2 * 232;
     working[glu_op_desc..glu_op_desc + 232].fill(0);
-    put32(
+    write_u32_le(
         working,
         glu_op_desc,
         crate::htp_ops::HtpOpCode::GluSwiglu.id(),
     );
-    put32(working, glu_op_desc + 4, glu_pass.bits());
+    write_u32_le(working, glu_op_desc + 4, glu_pass.bits());
     working[glu_op_desc + 72..glu_op_desc + 84].copy_from_slice(&glu_kp);
     working[glu_op_desc + 200..glu_op_desc + 228].fill(0xff);
-    put16(working, glu_op_desc + 200, 6);
-    put16(working, glu_op_desc + 202, 7);
-    put16(working, glu_op_desc + 220, 8);
+    write_u16_le(working, glu_op_desc + 200, 6);
+    write_u16_le(working, glu_op_desc + 202, 7);
+    write_u16_le(working, glu_op_desc + 220, 8);
 
     working[swiglu_out_offset..output_end]
         .as_chunks_mut::<4>()
@@ -2036,7 +2036,7 @@ pub(crate) fn image_ffn_swiglu_multi2_resident_for_profile(
     );
     for ti in 9_u16..15_u16 {
         let desc = tensors_base + usize::from(ti) * 56;
-        put16(working, desc + 22, ti);
+        write_u16_le(working, desc + 22, ti);
     }
     working[tensors_base + 6 * 56..tensors_base + 9 * 56].fill(0);
     working[tensors_base + 15 * 56..new_ops_base + 6 * 232].fill(0);
@@ -2045,13 +2045,13 @@ pub(crate) fn image_ffn_swiglu_multi2_resident_for_profile(
         .copy_from_slice(&old_ops[2 * 232..4 * 232]);
     // Update Token 1 MulMat operation tensor indices (Op 3 -> 9, 10, 11; Op 4 -> 12, 13, 14).
     let op3_desc = new_ops_base + 3 * 232;
-    put16(working, op3_desc + 200, 9);
-    put16(working, op3_desc + 202, 10);
-    put16(working, op3_desc + 220, 11);
+    write_u16_le(working, op3_desc + 200, 9);
+    write_u16_le(working, op3_desc + 202, 10);
+    write_u16_le(working, op3_desc + 220, 11);
     let op4_desc = new_ops_base + 4 * 232;
-    put16(working, op4_desc + 200, 12);
-    put16(working, op4_desc + 202, 13);
-    put16(working, op4_desc + 220, 14);
+    write_u16_le(working, op4_desc + 200, 12);
+    write_u16_le(working, op4_desc + 202, 13);
+    write_u16_le(working, op4_desc + 220, 14);
 
     let vtcm_chain_budget = usize::try_from(profile.vtcm_bytes / 2)
         .unwrap_or(usize::MAX)
@@ -2069,7 +2069,7 @@ pub(crate) fn image_ffn_swiglu_multi2_resident_for_profile(
         crate::htp_ops::HtpOpPassFlags::NONE
     };
     for op_idx in [0_usize, 1, 3, 4] {
-        put32(working, new_ops_base + op_idx * 232 + 4, matmul_pass.bits());
+        write_u32_le(working, new_ops_base + op_idx * 232 + 4, matmul_pass.bits());
     }
 
     let (glu_cols, glu_rows) = if rows >= 64 {
@@ -2092,13 +2092,13 @@ pub(crate) fn image_ffn_swiglu_multi2_resident_for_profile(
         (17_u16, swiglu_out_1),
     ] {
         let desc = tensors_base + usize::from(ti_offset) * 56;
-        put64(
+        write_u64_le(
             working,
             desc,
             u64::try_from(buf_offset).map_err(|_| Error::Contract)?,
         );
-        put16(working, desc + 20, 0);
-        put16(working, desc + 22, ti_offset);
+        write_u16_le(working, desc + 20, 0);
+        write_u16_le(working, desc + 22, ti_offset);
         for (off, val) in [
             (desc + 8, out_bytes),
             (desc + 12, 0),
@@ -2112,7 +2112,7 @@ pub(crate) fn image_ffn_swiglu_multi2_resident_for_profile(
             (desc + 48, out_bytes),
             (desc + 52, out_bytes),
         ] {
-            put32(
+            write_u32_le(
                 working,
                 off,
                 u32::try_from(val).map_err(|_| Error::Contract)?,
@@ -2123,17 +2123,17 @@ pub(crate) fn image_ffn_swiglu_multi2_resident_for_profile(
     for (op_idx, src0_ti, src1_ti, dst_ti) in [(2_usize, 6_u16, 7_u16, 8_u16), (5, 15, 16, 17)] {
         let glu_op_desc = new_ops_base + op_idx * 232;
         working[glu_op_desc..glu_op_desc + 232].fill(0);
-        put32(
+        write_u32_le(
             working,
             glu_op_desc,
             crate::htp_ops::HtpOpCode::GluSwiglu.id(),
         );
-        put32(working, glu_op_desc + 4, glu_pass.bits());
+        write_u32_le(working, glu_op_desc + 4, glu_pass.bits());
         working[glu_op_desc + 72..glu_op_desc + 84].copy_from_slice(&glu_kp);
         working[glu_op_desc + 200..glu_op_desc + 228].fill(0xff);
-        put16(working, glu_op_desc + 200, src0_ti);
-        put16(working, glu_op_desc + 202, src1_ti);
-        put16(working, glu_op_desc + 220, dst_ti);
+        write_u16_le(working, glu_op_desc + 200, src0_ti);
+        write_u16_le(working, glu_op_desc + 202, src1_ti);
+        write_u16_le(working, glu_op_desc + 220, dst_ti);
     }
 
     working[swiglu_out_0..output_end]
@@ -2177,13 +2177,13 @@ fn write_f32_2d_tensor_desc(
 ) -> Result<(), Error> {
     let desc = tensors_base + usize::from(ti) * 56;
     let row_bytes = cols.checked_mul(4).ok_or(Error::Contract)?;
-    put64(
+    write_u64_le(
         working,
         desc,
         u64::try_from(buf_offset).map_err(|_| Error::Contract)?,
     );
-    put16(working, desc + 20, 0);
-    put16(working, desc + 22, ti);
+    write_u16_le(working, desc + 20, 0);
+    write_u16_le(working, desc + 22, ti);
     for (off, val) in [
         (desc + 8, total_bytes),
         (desc + 12, 0),
@@ -2197,7 +2197,7 @@ fn write_f32_2d_tensor_desc(
         (desc + 48, total_bytes),
         (desc + 52, total_bytes),
     ] {
-        put32(
+        write_u32_le(
             working,
             off,
             u32::try_from(val).map_err(|_| Error::Contract)?,
@@ -2491,22 +2491,22 @@ fn image_ffn_full_chain_resident_batch<const B: usize>(
         return Err(Error::Contract);
     }
     working[..cmd_pad].fill(0);
-    put64(working, 0, base);
-    put64(
+    write_u64_le(working, 0, base);
+    write_u64_le(
         working,
         8,
         u64::try_from(allocation).map_err(|_| Error::Contract)?,
     );
-    put32(working, 20, fd);
+    write_u32_le(working, 20, fd);
     for (idx, extra) in batch_extra_descs[..extra_buf_count].iter().enumerate() {
         let buf_offset = (idx + 1) * 24;
-        put64(working, buf_offset, extra.base);
-        put64(
+        write_u64_le(working, buf_offset, extra.base);
+        write_u64_le(
             working,
             buf_offset + 8,
             u64::try_from(extra.size).map_err(|_| Error::Contract)?,
         );
-        put32(working, buf_offset + 20, extra.fd);
+        write_u32_le(working, buf_offset + 20, extra.fd);
     }
 
     let mut output_offsets = [0_usize; B];
@@ -2594,7 +2594,7 @@ fn image_ffn_full_chain_resident_batch<const B: usize>(
             gate_handle.hvx_params,
             gate_handle.hvx_workers,
         )?;
-        put32(working, ops_base + 4, keep_vtcm.bits());
+        write_u32_le(working, ops_base + 4, keep_vtcm.bits());
 
         write_member_descriptors(
             working,
@@ -2611,7 +2611,7 @@ fn image_ffn_full_chain_resident_batch<const B: usize>(
             up_handle.hvx_params,
             up_handle.hvx_workers,
         )?;
-        put32(working, ops_base + 232 + 4, keep_vtcm.bits());
+        write_u32_le(working, ops_base + 232 + 4, keep_vtcm.bits());
 
         // Op 2: GluSwiglu (ti 6, 7 -> 8).
         let (glu_cols, glu_rows) = if ffn_dim >= 64 {
@@ -2653,17 +2653,17 @@ fn image_ffn_full_chain_resident_batch<const B: usize>(
         } else {
             crate::htp_ops::HtpOpPassFlags::NONE
         };
-        put32(
+        write_u32_le(
             working,
             glu_op_desc,
             crate::htp_ops::HtpOpCode::GluSwiglu.id(),
         );
-        put32(working, glu_op_desc + 4, glu_flags.bits());
+        write_u32_le(working, glu_op_desc + 4, glu_flags.bits());
         working[glu_op_desc + 72..glu_op_desc + 84].copy_from_slice(&glu_kp);
         working[glu_op_desc + 200..glu_op_desc + 228].fill(0xff);
-        put16(working, glu_op_desc + 200, 6);
-        put16(working, glu_op_desc + 202, 7);
-        put16(working, glu_op_desc + 220, 8);
+        write_u16_le(working, glu_op_desc + 200, 6);
+        write_u16_le(working, glu_op_desc + 202, 7);
+        write_u16_le(working, glu_op_desc + 220, 8);
 
         let mut next_ti = 9_u16;
         let mut next_op = 3_usize;
@@ -2679,7 +2679,7 @@ fn image_ffn_full_chain_resident_batch<const B: usize>(
                 ffn_dim,
                 32,
             )?;
-            put32(working, tensors_base + usize::from(next_ti) * 56 + 12, 1);
+            write_u32_le(working, tensors_base + usize::from(next_ti) * 56 + 12, 1);
             write_f32_2d_tensor_desc(
                 working,
                 tensors_base,
@@ -2700,12 +2700,12 @@ fn image_ffn_full_chain_resident_batch<const B: usize>(
             )?;
             let lora_op_desc = ops_base + next_op * 232;
             let kp = lora_op_desc + 72;
-            put32(
+            write_u32_le(
                 working,
                 lora_op_desc,
                 crate::htp_ops::HtpOpCode::MulMat.id(),
             );
-            put32(
+            write_u32_le(
                 working,
                 lora_op_desc + 4,
                 crate::htp_ops::HtpOpPassFlags::NONE.bits(),
@@ -2713,23 +2713,23 @@ fn image_ffn_full_chain_resident_batch<const B: usize>(
             working[kp] = 4; // HTP_MM_KERNEL_HVX_F32_F32_VTCM.
             working[kp + 4] = 1; // One compute thread.
             working[kp + 6] = 4; // n_prefetch = 4.
-            put32(
+            write_u32_le(
                 working,
                 kp + 24,
                 u32::try_from(ffn_bytes).map_err(|_| Error::Contract)?,
             );
-            put32(
+            write_u32_le(
                 working,
                 kp + 28,
                 u32::try_from(lora_vtcm_bytes).map_err(|_| Error::Contract)?,
             );
             for index in 0..5 {
-                put32(working, kp + 36 + index * 8, 1);
+                write_u32_le(working, kp + 36 + index * 8, 1);
             }
             working[lora_op_desc + 200..lora_op_desc + 228].fill(0xff);
-            put16(working, lora_op_desc + 200, next_ti);
-            put16(working, lora_op_desc + 202, next_ti + 1);
-            put16(working, lora_op_desc + 220, next_ti + 2);
+            write_u16_le(working, lora_op_desc + 200, next_ti);
+            write_u16_le(working, lora_op_desc + 202, next_ti + 1);
+            write_u16_le(working, lora_op_desc + 220, next_ti + 2);
             next_ti += 3;
             next_op += 1;
         }
@@ -2774,16 +2774,16 @@ fn image_ffn_full_chain_resident_batch<const B: usize>(
             } else {
                 crate::htp_ops::HtpOpPassFlags::NONE
             };
-            put32(
+            write_u32_le(
                 working,
                 had_op_desc,
                 crate::htp_ops::HtpOpCode::Hadamard.id(),
             );
-            put32(working, had_op_desc + 4, had_flags.bits());
+            write_u32_le(working, had_op_desc + 4, had_flags.bits());
             working[had_op_desc + 72..had_op_desc + 136].copy_from_slice(&had_kp);
             working[had_op_desc + 200..had_op_desc + 228].fill(0xff);
-            put16(working, had_op_desc + 200, next_ti);
-            put16(working, had_op_desc + 220, next_ti + 1);
+            write_u16_le(working, had_op_desc + 200, next_ti);
+            write_u16_le(working, had_op_desc + 220, next_ti + 1);
             next_ti += 2;
             next_op += 1;
         }
@@ -2818,7 +2818,7 @@ fn image_ffn_full_chain_resident_batch<const B: usize>(
         } else {
             crate::htp_ops::HtpOpPassFlags::NONE
         };
-        put32(working, down_op_desc + 4, down_flags.bits());
+        write_u32_le(working, down_op_desc + 4, down_flags.bits());
         next_ti += 3;
         next_op += 1;
 
@@ -2863,13 +2863,13 @@ fn image_ffn_full_chain_resident_batch<const B: usize>(
             } else {
                 crate::htp_ops::HtpOpPassFlags::NONE
             };
-            put32(working, add_op_desc, crate::htp_ops::HtpOpCode::Add.id());
-            put32(working, add_op_desc + 4, add_flags.bits());
+            write_u32_le(working, add_op_desc, crate::htp_ops::HtpOpCode::Add.id());
+            write_u32_le(working, add_op_desc + 4, add_flags.bits());
             working[add_op_desc + 72..add_op_desc + 168].copy_from_slice(&add_kp);
             working[add_op_desc + 200..add_op_desc + 228].fill(0xff);
-            put16(working, add_op_desc + 200, next_ti);
-            put16(working, add_op_desc + 202, next_ti + 1);
-            put16(working, add_op_desc + 220, next_ti + 2);
+            write_u16_le(working, add_op_desc + 200, next_ti);
+            write_u16_le(working, add_op_desc + 202, next_ti + 1);
+            write_u16_le(working, add_op_desc + 220, next_ti + 2);
         }
 
         for (dst, &val) in working[act_offset..act_offset + hidden_bytes]
@@ -2916,7 +2916,7 @@ fn image_ffn_full_chain_resident_batch<const B: usize>(
                     .try_into()
                     .map_err(|_| Error::Contract)?,
             );
-            put16(
+            write_u16_le(
                 working,
                 offset,
                 local.checked_add(tensor_start).ok_or(Error::Contract)?,
@@ -2931,7 +2931,7 @@ fn image_ffn_full_chain_resident_batch<const B: usize>(
                         .map_err(|_| Error::Contract)?,
                 );
                 if local != u16::MAX {
-                    put16(
+                    write_u16_le(
                         working,
                         offset,
                         local.checked_add(tensor_start).ok_or(Error::Contract)?,
@@ -3023,13 +3023,13 @@ fn write_descriptors(
     hvx_workers: u8,
 ) -> Result<(), Error> {
     bytes[..1024].fill(0);
-    put64(bytes, 0, base);
-    put64(
+    write_u64_le(bytes, 0, base);
+    write_u64_le(
         bytes,
         8,
         u64::try_from(allocation_bytes).map_err(|_| Error::Contract)?,
     );
-    put32(bytes, 20, fd);
+    write_u32_le(bytes, 20, fd);
     write_member_descriptors(
         bytes,
         0,
@@ -3072,25 +3072,25 @@ fn write_member_descriptors(
     let out_bytes = rows * 4;
     let act_desc = weight_desc + 56;
     let out_desc = act_desc + 56;
-    put64(
+    write_u64_le(
         bytes,
         weight_desc,
         u64::try_from(weight_offset).map_err(|_| Error::Contract)?,
     );
-    put16(bytes, weight_desc + 20, weight_bi);
-    put16(bytes, weight_desc + 22, ti_base);
-    put64(
+    write_u16_le(bytes, weight_desc + 20, weight_bi);
+    write_u16_le(bytes, weight_desc + 22, ti_base);
+    write_u64_le(
         bytes,
         act_desc,
         u64::try_from(act_offset).map_err(|_| Error::Contract)?,
     );
-    put16(bytes, act_desc + 22, ti_base + 1);
-    put64(
+    write_u16_le(bytes, act_desc + 22, ti_base + 1);
+    write_u64_le(
         bytes,
         out_desc,
         u64::try_from(out_offset).map_err(|_| Error::Contract)?,
     );
-    put16(bytes, out_desc + 22, ti_base + 2);
+    write_u16_le(bytes, out_desc + 22, ti_base + 2);
     for (offset, value) in [
         (weight_desc + 8, weight_bytes),
         (weight_desc + 12, 3),
@@ -3122,27 +3122,27 @@ fn write_member_descriptors(
         (out_desc + 48, out_bytes),
         (out_desc + 52, out_bytes),
     ] {
-        put32(
+        write_u32_le(
             bytes,
             offset,
             u32::try_from(value).map_err(|_| Error::Contract)?,
         );
     }
     let kp = op_desc + 72;
-    put32(bytes, op_desc, 4); // HTP_OP_MUL_MAT, no stub or fusion flags.
+    write_u32_le(bytes, op_desc, 4); // HTP_OP_MUL_MAT, no stub or fusion flags.
     bytes[kp] = 7; // HTP_MM_KERNEL_HVX_QUANT_ROW_N1 (N = 1 < n_threads).
     bytes[kp + 4] = hvx_workers;
     bytes[kp + 6] = n_prefetch;
     for (offset, value) in [(16, 576), (20, 640), (24, src1_row_size), (28, vtcm_size)] {
-        put32(bytes, kp + offset, value);
+        write_u32_le(bytes, kp + offset, value);
     }
     for index in 0..5 {
-        put32(bytes, kp + 36 + index * 8, 1);
+        write_u32_le(bytes, kp + 36 + index * 8, 1);
     }
     bytes[op_desc + 200..op_desc + 228].fill(0xff);
-    put16(bytes, op_desc + 200, ti_base);
-    put16(bytes, op_desc + 202, ti_base + 1);
-    put16(bytes, op_desc + 220, ti_base + 2);
+    write_u16_le(bytes, op_desc + 200, ti_base);
+    write_u16_le(bytes, op_desc + 202, ti_base + 1);
+    write_u16_le(bytes, op_desc + 220, ti_base + 2);
     Ok(())
 }
 
@@ -3198,17 +3198,17 @@ fn copy_member_descriptors(
         (weight_desc + 56, act_offset, ti_base + 1),
         (weight_desc + 2 * 56, out_offset, ti_base + 2),
     ] {
-        put64(
+        write_u64_le(
             bytes,
             descriptor,
             u64::try_from(offset).map_err(|_| Error::Contract)?,
         );
-        put16(bytes, descriptor + 22, tensor_index);
+        write_u16_le(bytes, descriptor + 22, tensor_index);
     }
-    put16(bytes, weight_desc + 20, weight_bi);
-    put16(bytes, op_desc + 200, ti_base);
-    put16(bytes, op_desc + 202, ti_base + 1);
-    put16(bytes, op_desc + 220, ti_base + 2);
+    write_u16_le(bytes, weight_desc + 20, weight_bi);
+    write_u16_le(bytes, op_desc + 200, ti_base);
+    write_u16_le(bytes, op_desc + 202, ti_base + 1);
+    write_u16_le(bytes, op_desc + 220, ti_base + 2);
     Ok(())
 }
 
@@ -3294,13 +3294,13 @@ pub(crate) fn copy_and_validate_output(bytes: &[u8], output: &mut [f32]) -> bool
     true
 }
 
-fn put16(bytes: &mut [u8], offset: usize, value: u16) {
+fn write_u16_le(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
-fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+fn write_u32_le(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
-fn put64(bytes: &mut [u8], offset: usize, value: u64) {
+fn write_u64_le(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
@@ -3605,13 +3605,13 @@ mod tests {
             } else {
                 extras[usize::from(arenas[buffer - 1] - 1)]
             };
-            put64(bytes, buffer * 24, descriptor.base);
-            put64(
+            write_u64_le(bytes, buffer * 24, descriptor.base);
+            write_u64_le(
                 bytes,
                 buffer * 24 + 8,
                 u64::try_from(descriptor.size).map_err(|_| Error::Contract)?,
             );
-            put32(bytes, buffer * 24 + 20, descriptor.fd);
+            write_u32_le(bytes, buffer * 24 + 20, descriptor.fd);
         }
         let mut offset = command_bytes;
         let mut activation_offsets = [0_usize; B];

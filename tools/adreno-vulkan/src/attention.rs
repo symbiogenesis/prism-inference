@@ -83,9 +83,9 @@ impl AttentionDescriptor {
                 )));
             }
         }
-        let q_elems = checked_prod_usize(&[self.query_len, self.num_heads, self.head_dim])?;
-        let kv_elems = checked_prod_usize(&[self.total_seq, self.num_kv_heads, self.head_dim])?;
-        let score_elems = checked_prod_usize(&[self.query_len, self.num_heads, self.total_seq])?;
+        let q_elems = checked_product_usize(&[self.query_len, self.num_heads, self.head_dim])?;
+        let kv_elems = checked_product_usize(&[self.total_seq, self.num_kv_heads, self.head_dim])?;
+        let score_elems = checked_product_usize(&[self.query_len, self.num_heads, self.total_seq])?;
         Ok((q_elems, kv_elems, score_elems))
     }
 
@@ -189,7 +189,7 @@ pub fn select_attention_plan(
         )));
     }
 
-    let qk_macs = checked_prod_u64(&[
+    let qk_macs = checked_product_u64(&[
         desc.query_len,
         desc.num_heads,
         desc.total_seq,
@@ -341,7 +341,7 @@ const fn fits_workgroups(grid: [u32; 3], limit: [u32; 3]) -> bool {
         && grid[2] <= limit[2]
 }
 
-fn checked_prod_u64(dims: &[u32]) -> Result<u64, Error> {
+fn checked_product_u64(dims: &[u32]) -> Result<u64, Error> {
     let mut acc = 1_u64;
     for &dim in dims {
         acc = acc.checked_mul(u64::from(dim)).ok_or_else(|| {
@@ -351,8 +351,8 @@ fn checked_prod_u64(dims: &[u32]) -> Result<u64, Error> {
     Ok(acc)
 }
 
-fn checked_prod_usize(dims: &[u32]) -> Result<usize, Error> {
-    let prod = checked_prod_u64(dims)?;
+fn checked_product_usize(dims: &[u32]) -> Result<usize, Error> {
+    let prod = checked_product_u64(dims)?;
     usize::try_from(prod)
         .map_err(|_| Error::ResourceLimit("attention slice length exceeds usize".to_owned()))
 }

@@ -3642,7 +3642,7 @@ pub(crate) fn add_scaled_slice_in_place(target: &mut [f32], input: &[f32], scale
 pub(crate) fn gdn_wy_update_four_rows(
     states: [&[f32]; 4],
     last_cumulative: f32,
-    inputs: &[pinned_gdn::ChunkInput<'_>],
+    inputs: &[pinned_gdn::ChunkTokenInput<'_>],
     scaled_deltas: &[[f32; 32]; 4],
     matrix_rows: [&mut [f32]; 4],
 ) {
@@ -3675,7 +3675,7 @@ pub(crate) fn gdn_wy_update_four_rows(
 pub(crate) fn gdn_wy_update_eight_rows(
     states: [&[f32]; 8],
     last_cumulative: f32,
-    inputs: &[pinned_gdn::ChunkInput<'_>],
+    inputs: &[pinned_gdn::ChunkTokenInput<'_>],
     scaled_deltas: &[[f32; 32]; 8],
     matrix_rows: [&mut [f32]; 8],
 ) {

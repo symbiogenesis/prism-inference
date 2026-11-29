@@ -12,21 +12,21 @@ use serde_json::Value;
 
 type Result<T> = std::result::Result<T, String>;
 
-fn qualify(arguments: &mut [OsString], metadata: &Value) -> Result<()> {
+fn qualify_package_selectors(arguments: &mut [OsString], metadata: &Value) -> Result<()> {
     let members = metadata["workspace_members"]
         .as_array()
         .ok_or("Cargo metadata has no workspace member inventory.")?;
     let packages = metadata["packages"]
         .as_array()
         .ok_or("Cargo metadata has no package inventory.")?;
-    let mut local = BTreeMap::new();
+    let mut member_ids_by_name = BTreeMap::new();
     for package in packages {
         let id = package["id"].as_str().ok_or("Cargo package has no ID.")?;
         if members.iter().any(|member| member.as_str() == Some(id)) {
             let name = package["name"]
                 .as_str()
                 .ok_or("Cargo package has no name.")?;
-            if !id.starts_with("path+file:") || local.insert(name, id).is_some() {
+            if !id.starts_with("path+file:") || member_ids_by_name.insert(name, id).is_some() {
                 return Err(format!("Invalid or ambiguous workspace member {name}."));
             }
         }
@@ -39,7 +39,7 @@ fn qualify(arguments: &mut [OsString], metadata: &Value) -> Result<()> {
         if argument == "--package" || argument == "-p" {
             let selection = arguments.next().ok_or("Missing Cargo package selector.")?;
             let name = selection.to_str().ok_or("Invalid Cargo package name.")?;
-            *selection = (*local
+            *selection = (*member_ids_by_name
                 .get(name)
                 .ok_or_else(|| format!("Unknown Foundation workspace package {name}."))?)
             .into();
@@ -65,7 +65,7 @@ fn run() -> Result<ExitCode> {
             .ok_or("Foundation requires pinned Cargo workspace metadata.")?;
         let bytes = fs::read(metadata).map_err(|error| error.to_string())?;
         let metadata = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-        qualify(&mut arguments, &metadata)?;
+        qualify_package_selectors(&mut arguments, &metadata)?;
     }
     let status = Command::new(cargo)
         .args(arguments)
@@ -104,7 +104,7 @@ mod tests {
         });
         let mut arguments =
             ["test", "-p", "bonsai-native-hash", "--", "-p", "verbatim"].map(OsString::from);
-        qualify(&mut arguments, &metadata)?;
+        qualify_package_selectors(&mut arguments, &metadata)?;
         assert_eq!(arguments, ["test", "-p", local, "--", "-p", "verbatim"]);
         Ok(())
     }

@@ -152,11 +152,11 @@ struct OutgoingFrame {
     payload: Vec<u8>,
 }
 
-struct TxState {
+struct OutgoingQueueState {
     queue: VecDeque<OutgoingFrame>,
     queued_data_frames: usize,
-    enqueued_seq: u64,
-    flushed_seq: u64,
+    enqueued_sequence: u64,
+    flushed_sequence: u64,
     closed: bool,
     failed: bool,
     reset_streams: VecDeque<u32>,
@@ -165,13 +165,13 @@ struct TxState {
     flush_waker: Option<Waker>,
 }
 
-impl TxState {
+impl OutgoingQueueState {
     const fn new() -> Self {
         Self {
             queue: VecDeque::new(),
             queued_data_frames: 0,
-            enqueued_seq: 0,
-            flushed_seq: 0,
+            enqueued_sequence: 0,
+            flushed_sequence: 0,
             closed: false,
             failed: false,
             reset_streams: VecDeque::new(),
@@ -234,23 +234,23 @@ impl TxState {
     }
 }
 
-struct TxShared {
-    state: Mutex<TxState>,
+struct OutgoingQueue {
+    state: Mutex<OutgoingQueueState>,
     writer_ready: Condvar,
 }
 
-impl TxShared {
+impl OutgoingQueue {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(TxState::new()),
+            state: Mutex::new(OutgoingQueueState::new()),
             writer_ready: Condvar::new(),
         })
     }
 }
 
-struct TxCloser(Arc<TxShared>);
+struct OutgoingQueueCloser(Arc<OutgoingQueue>);
 
-impl Drop for TxCloser {
+impl Drop for OutgoingQueueCloser {
     fn drop(&mut self) {
         let mut state = lock_unpoisoned(&self.0.state);
         state.closed = true;
@@ -305,13 +305,13 @@ impl SectionShared {
 
 /// Child-side acceptor for sequential broker-pipe streams.
 pub(crate) struct ServerEndpoint {
-    accept_rx: mpsc::Receiver<PipeConnection>,
-    tx: Arc<TxShared>,
+    accept_receiver: mpsc::Receiver<PipeConnection>,
+    outgoing: Arc<OutgoingQueue>,
     sections: Arc<SectionShared>,
     verified_sections: OnceLock<Vec<VerifiedSectionDescriptor>>,
     #[cfg(test)]
     pool: Arc<BufferPool>,
-    _closer: Arc<TxCloser>,
+    _closer: Arc<OutgoingQueueCloser>,
 }
 
 impl ServerEndpoint {
@@ -364,41 +364,41 @@ impl ServerEndpoint {
         writer.write_all(HANDSHAKE_RESPONSE_MAGIC)?;
         writer.flush()?;
 
-        let tx = TxShared::new();
+        let outgoing = OutgoingQueue::new();
         let sections = SectionShared::new();
         let pool = BufferPool::new();
-        let closer = Arc::new(TxCloser(Arc::clone(&tx)));
-        let (accept_tx, accept_rx) = mpsc::channel(1);
+        let closer = Arc::new(OutgoingQueueCloser(Arc::clone(&outgoing)));
+        let (accept_sender, accept_receiver) = mpsc::channel(1);
 
-        let rx_tx = Arc::clone(&tx);
-        let rx_sections = Arc::clone(&sections);
-        let rx_pool = Arc::clone(&pool);
-        let rx_closer = Arc::clone(&closer);
+        let reader_outgoing = Arc::clone(&outgoing);
+        let reader_sections = Arc::clone(&sections);
+        let reader_pool = Arc::clone(&pool);
+        let reader_closer = Arc::clone(&closer);
         std::thread::Builder::new()
             .name("broker-pipe-rx".to_owned())
             .spawn(move || {
                 run_reader(
                     reader,
-                    &accept_tx,
-                    &rx_tx,
-                    &rx_sections,
-                    &rx_pool,
-                    &rx_closer,
+                    &accept_sender,
+                    &reader_outgoing,
+                    &reader_sections,
+                    &reader_pool,
+                    &reader_closer,
                 );
             })
             .map_err(|_| io::Error::other("failed to start broker-pipe reader thread"))?;
 
-        let tx_worker = Arc::clone(&tx);
-        let tx_pool = Arc::clone(&pool);
+        let writer_outgoing = Arc::clone(&outgoing);
+        let writer_pool = Arc::clone(&pool);
         std::thread::Builder::new()
             .name("broker-pipe-tx".to_owned())
-            .spawn(move || run_writer(writer, &tx_worker, &tx_pool))
+            .spawn(move || run_writer(writer, &writer_outgoing, &writer_pool))
             .map_err(|_| io::Error::other("failed to start broker-pipe writer thread"))?;
 
         Ok((
             Self {
-                accept_rx,
-                tx,
+                accept_receiver,
+                outgoing,
                 sections,
                 verified_sections: OnceLock::new(),
                 #[cfg(test)]
@@ -478,7 +478,7 @@ impl ServerEndpoint {
     /// `AlreadyExists` if readiness was already emitted.
     pub(crate) fn mark_ready(&self) -> io::Result<()> {
         {
-            let state = lock_unpoisoned(&self.tx.state);
+            let state = lock_unpoisoned(&self.outgoing.state);
             if state.closed || state.failed {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -498,21 +498,21 @@ impl ServerEndpoint {
             section_state.sections.clone()
         };
         let _ = self.verified_sections.set(snapshot);
-        let mut state = lock_unpoisoned(&self.tx.state);
+        let mut state = lock_unpoisoned(&self.outgoing.state);
         if state.closed || state.failed {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "broker pipe closed before readiness",
             ));
         }
-        state.enqueued_seq = state.enqueued_seq.saturating_add(1);
+        state.enqueued_sequence = state.enqueued_sequence.saturating_add(1);
         state.queue.push_back(OutgoingFrame {
             stream_id: 0,
             kind: KIND_SERVER_READY,
             payload: Vec::new(),
         });
         drop(state);
-        self.tx.writer_ready.notify_one();
+        self.outgoing.writer_ready.notify_one();
         Ok(())
     }
 
@@ -521,10 +521,10 @@ impl ServerEndpoint {
     /// # Errors
     /// Returns `InvalidData` / `BrokenPipe` if the parent protocol stream failed.
     pub(crate) async fn accept(&mut self) -> io::Result<Option<PipeConnection>> {
-        if let Some(conn) = self.accept_rx.recv().await {
-            return Ok(Some(conn));
+        if let Some(connection) = self.accept_receiver.recv().await {
+            return Ok(Some(connection));
         }
-        let failed = lock_unpoisoned(&self.tx.state).failed;
+        let failed = lock_unpoisoned(&self.outgoing.state).failed;
         if failed {
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -539,15 +539,15 @@ impl ServerEndpoint {
 /// One sequential logical stream transported over the child's anonymous pipes.
 pub(crate) struct PipeConnection {
     stream_id: u32,
-    rx: mpsc::Receiver<io::Result<Vec<u8>>>,
+    incoming_payloads: mpsc::Receiver<io::Result<Vec<u8>>>,
     buffered: Vec<u8>,
     offset: usize,
-    tx: Arc<TxShared>,
+    outgoing: Arc<OutgoingQueue>,
     pool: Arc<BufferPool>,
-    closer: Arc<TxCloser>,
+    closer: Arc<OutgoingQueueCloser>,
     eof_enqueued: bool,
-    pending_data_seq: u64,
-    pending_eof_seq: u64,
+    pending_data_sequence: u64,
+    pending_eof_sequence: u64,
 }
 
 impl PipeConnection {
@@ -556,8 +556,8 @@ impl PipeConnection {
         let leftover = std::mem::take(&mut self.buffered);
         self.pool.recycle(leftover);
         self.offset = 0;
-        self.rx.close();
-        while let Ok(item) = self.rx.try_recv() {
+        self.incoming_payloads.close();
+        while let Ok(item) = self.incoming_payloads.try_recv() {
             if let Ok(chunk) = item {
                 self.pool.recycle(chunk);
             }
@@ -569,17 +569,17 @@ impl Drop for PipeConnection {
     fn drop(&mut self) {
         self.close_read();
         if !self.eof_enqueued {
-            let mut state = lock_unpoisoned(&self.tx.state);
+            let mut state = lock_unpoisoned(&self.outgoing.state);
             if !state.closed && !state.failed && !state.is_reset(self.stream_id) {
                 state.record_reset(self.stream_id, &self.pool);
-                state.enqueued_seq = state.enqueued_seq.saturating_add(1);
+                state.enqueued_sequence = state.enqueued_sequence.saturating_add(1);
                 state.queue.push_back(OutgoingFrame {
                     stream_id: self.stream_id,
                     kind: KIND_RESET,
                     payload: Vec::new(),
                 });
                 drop(state);
-                self.tx.writer_ready.notify_one();
+                self.outgoing.writer_ready.notify_one();
             }
         }
         let _ = &self.closer;
@@ -603,7 +603,7 @@ impl AsyncRead for PipeConnection {
                 self.buffered.clear();
             }
             self.offset = 0;
-            match self.rx.poll_recv(cx) {
+            match self.incoming_payloads.poll_recv(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(error)),
@@ -644,8 +644,8 @@ impl AsyncWrite for PipeConnection {
                 "write after broker-pipe shutdown",
             )));
         }
-        let seq = {
-            let mut state = lock_unpoisoned(&self.tx.state);
+        let (count, sequence) = {
+            let mut state = lock_unpoisoned(&self.outgoing.state);
             if state.closed || state.failed || state.is_reset(self.stream_id) {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -658,8 +658,8 @@ impl AsyncWrite for PipeConnection {
             }
             let count = buf.len().min(MAX_FRAME_PAYLOAD);
             let payload = self.pool.take_from_slice(&buf[..count]);
-            state.enqueued_seq = state.enqueued_seq.saturating_add(1);
-            let seq = state.enqueued_seq;
+            state.enqueued_sequence = state.enqueued_sequence.saturating_add(1);
+            let sequence = state.enqueued_sequence;
             state.queued_data_frames = state.queued_data_frames.saturating_add(1);
             state.queue.push_back(OutgoingFrame {
                 stream_id: self.stream_id,
@@ -667,27 +667,27 @@ impl AsyncWrite for PipeConnection {
                 payload,
             });
             drop(state);
-            self.tx.writer_ready.notify_one();
-            (count, seq)
+            self.outgoing.writer_ready.notify_one();
+            (count, sequence)
         };
-        self.pending_data_seq = seq.1;
-        Poll::Ready(Ok(seq.0))
+        self.pending_data_sequence = sequence;
+        Poll::Ready(Ok(count))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut state = lock_unpoisoned(&self.tx.state);
+        let mut state = lock_unpoisoned(&self.outgoing.state);
         if state.failed || state.has_dropped_data(self.stream_id) {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "broker-pipe flush failed",
             )));
         }
-        let target_seq = if state.is_reset(self.stream_id) {
-            self.pending_data_seq
+        let target_sequence = if state.is_reset(self.stream_id) {
+            self.pending_data_sequence
         } else {
-            self.pending_data_seq.max(self.pending_eof_seq)
+            self.pending_data_sequence.max(self.pending_eof_sequence)
         };
-        if state.flushed_seq >= target_seq {
+        if state.flushed_sequence >= target_sequence {
             return Poll::Ready(Ok(()));
         }
         if state.closed {
@@ -702,7 +702,7 @@ impl AsyncWrite for PipeConnection {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.eof_enqueued {
-            let mut state = lock_unpoisoned(&self.tx.state);
+            let mut state = lock_unpoisoned(&self.outgoing.state);
             if state.failed || state.closed || state.has_dropped_data(self.stream_id) {
                 drop(state);
                 self.eof_enqueued = true;
@@ -716,17 +716,17 @@ impl AsyncWrite for PipeConnection {
                 self.eof_enqueued = true;
                 return self.poll_flush(cx);
             }
-            state.enqueued_seq = state.enqueued_seq.saturating_add(1);
-            let seq = state.enqueued_seq;
+            state.enqueued_sequence = state.enqueued_sequence.saturating_add(1);
+            let sequence = state.enqueued_sequence;
             state.queue.push_back(OutgoingFrame {
                 stream_id: self.stream_id,
                 kind: KIND_EOF,
                 payload: Vec::new(),
             });
             drop(state);
-            self.pending_eof_seq = seq;
+            self.pending_eof_sequence = sequence;
             self.eof_enqueued = true;
-            self.tx.writer_ready.notify_one();
+            self.outgoing.writer_ready.notify_one();
         }
         self.poll_flush(cx)
     }
@@ -777,14 +777,14 @@ type ActiveStreamTx = Option<(u32, mpsc::Sender<io::Result<Vec<u8>>>)>;
 
 fn fail_reader_protocol(
     active: &mut ActiveStreamTx,
-    tx: &Arc<TxShared>,
+    outgoing: &Arc<OutgoingQueue>,
     pool: &BufferPool,
     error: &io::Error,
 ) {
     if let Some((_, sender)) = active.take() {
         let _ = sender.blocking_send(Err(io::Error::new(error.kind(), "broker-pipe failed")));
     }
-    let mut state = lock_unpoisoned(&tx.state);
+    let mut state = lock_unpoisoned(&outgoing.state);
     state.failed = true;
     for frame in state.queue.drain(..) {
         pool.recycle(frame.payload);
@@ -792,7 +792,7 @@ fn fail_reader_protocol(
     state.queued_data_frames = 0;
     state.wake_io();
     drop(state);
-    tx.writer_ready.notify_one();
+    outgoing.writer_ready.notify_one();
 }
 
 fn decode_verified_section(
@@ -877,11 +877,11 @@ fn handle_verified_section_frame<R: Read>(
 )]
 fn dispatch_reader_frame<R: Read>(
     reader: &mut R,
-    accept_tx: &mpsc::Sender<PipeConnection>,
-    tx: &Arc<TxShared>,
+    accept_sender: &mpsc::Sender<PipeConnection>,
+    outgoing: &Arc<OutgoingQueue>,
     sections: &Arc<SectionShared>,
     pool: &Arc<BufferPool>,
-    closer: &Arc<TxCloser>,
+    closer: &Arc<OutgoingQueueCloser>,
     last_stream_id: &mut u32,
     active: &mut ActiveStreamTx,
     header: [u8; FRAME_HEADER_BYTES],
@@ -897,23 +897,23 @@ fn dispatch_reader_frame<R: Read>(
             }
             *last_stream_id = stream_id;
             drop(active.take());
-            let (req_tx, req_rx) = mpsc::channel(CHANNEL_CAPACITY);
-            let conn = PipeConnection {
+            let (payload_sender, payload_receiver) = mpsc::channel(CHANNEL_CAPACITY);
+            let connection = PipeConnection {
                 stream_id,
-                rx: req_rx,
+                incoming_payloads: payload_receiver,
                 buffered: Vec::new(),
                 offset: 0,
-                tx: Arc::clone(tx),
+                outgoing: Arc::clone(outgoing),
                 pool: Arc::clone(pool),
                 closer: Arc::clone(closer),
                 eof_enqueued: false,
-                pending_data_seq: 0,
-                pending_eof_seq: 0,
+                pending_data_sequence: 0,
+                pending_eof_sequence: 0,
             };
-            if accept_tx.blocking_send(conn).is_err() {
+            if accept_sender.blocking_send(connection).is_err() {
                 return Ok(false);
             }
-            *active = Some((stream_id, req_tx));
+            *active = Some((stream_id, payload_sender));
         }
         KIND_DATA => {
             if stream_id == 0 || !(1..=MAX_FRAME_PAYLOAD).contains(&len) {
@@ -961,7 +961,7 @@ fn dispatch_reader_frame<R: Read>(
                     "invalid reset frame",
                 ));
             }
-            let mut state = lock_unpoisoned(&tx.state);
+            let mut state = lock_unpoisoned(&outgoing.state);
             state.record_reset(stream_id, pool);
             state.wake_io();
             drop(state);
@@ -987,11 +987,11 @@ fn dispatch_reader_frame<R: Read>(
 
 fn run_reader<R: Read>(
     mut reader: R,
-    accept_tx: &mpsc::Sender<PipeConnection>,
-    tx: &Arc<TxShared>,
+    accept_sender: &mpsc::Sender<PipeConnection>,
+    outgoing: &Arc<OutgoingQueue>,
     sections: &Arc<SectionShared>,
     pool: &Arc<BufferPool>,
-    closer: &Arc<TxCloser>,
+    closer: &Arc<OutgoingQueueCloser>,
 ) {
     let mut last_stream_id = 0_u32;
     let mut active: ActiveStreamTx = None;
@@ -1000,14 +1000,14 @@ fn run_reader<R: Read>(
             Ok(HeaderRead::CleanEof) => break,
             Ok(HeaderRead::Frame(header)) => header,
             Err(error) => {
-                fail_reader_protocol(&mut active, tx, pool, &error);
+                fail_reader_protocol(&mut active, outgoing, pool, &error);
                 break;
             }
         };
         match dispatch_reader_frame(
             &mut reader,
-            accept_tx,
-            tx,
+            accept_sender,
+            outgoing,
             sections,
             pool,
             closer,
@@ -1018,7 +1018,7 @@ fn run_reader<R: Read>(
             Ok(true) => {}
             Ok(false) => break,
             Err(error) => {
-                fail_reader_protocol(&mut active, tx, pool, &error);
+                fail_reader_protocol(&mut active, outgoing, pool, &error);
                 break;
             }
         }
@@ -1029,13 +1029,13 @@ fn run_reader<R: Read>(
     sections.updated.notify_all();
 }
 
-fn run_writer<W: Write>(mut writer: W, tx: &Arc<TxShared>, pool: &BufferPool) {
+fn run_writer<W: Write>(mut writer: W, outgoing: &Arc<OutgoingQueue>, pool: &BufferPool) {
     let mut batch = Vec::new();
     loop {
-        let batch_seq = {
-            let mut state = lock_unpoisoned(&tx.state);
+        let batch_sequence = {
+            let mut state = lock_unpoisoned(&outgoing.state);
             while state.queue.is_empty() && !state.closed && !state.failed {
-                state = wait_unpoisoned(&tx.writer_ready, state);
+                state = wait_unpoisoned(&outgoing.writer_ready, state);
             }
             if state.failed || (state.queue.is_empty() && state.closed) {
                 break;
@@ -1061,12 +1061,12 @@ fn run_writer<W: Write>(mut writer: W, tx: &Arc<TxShared>, pool: &BufferPool) {
             } else {
                 None
             };
-            let seq = state.enqueued_seq;
+            let sequence = state.enqueued_sequence;
             drop(state);
             if let Some(waker) = waker {
                 waker.wake();
             }
-            seq
+            sequence
         };
 
         let mut io_result = Ok(());
@@ -1096,7 +1096,7 @@ fn run_writer<W: Write>(mut writer: W, tx: &Arc<TxShared>, pool: &BufferPool) {
             io_result = writer.flush();
         }
 
-        let mut state = lock_unpoisoned(&tx.state);
+        let mut state = lock_unpoisoned(&outgoing.state);
         if io_result.is_err() {
             state.failed = true;
             for frame in state.queue.drain(..) {
@@ -1106,7 +1106,7 @@ fn run_writer<W: Write>(mut writer: W, tx: &Arc<TxShared>, pool: &BufferPool) {
             state.wake_io();
             break;
         }
-        state.flushed_seq = state.flushed_seq.max(batch_seq);
+        state.flushed_sequence = state.flushed_sequence.max(batch_sequence);
         if let Some(waker) = state.flush_waker.take() {
             waker.wake();
         }
@@ -1439,16 +1439,16 @@ mod tests {
             write_frame(&mut p_to_c_w, 1, KIND_OPEN, &[])?;
             write_frame(&mut p_to_c_w, 1, KIND_DATA, b"ping")?;
             write_frame(&mut p_to_c_w, 1, KIND_EOF, &[])?;
-            let mut conn = endpoint
+            let mut connection = endpoint
                 .accept()
                 .await?
                 .ok_or_else(|| io::Error::other("missing stream after verified sections"))?;
             let mut req = Vec::new();
-            conn.read_to_end(&mut req).await?;
+            connection.read_to_end(&mut req).await?;
             assert_eq!(req, b"ping");
-            conn.write_all(b"pong").await?;
-            conn.shutdown().await?;
-            drop(conn);
+            connection.write_all(b"pong").await?;
+            connection.shutdown().await?;
+            drop(connection);
             assert_eq!(read_frame(&mut c_to_p_r)?, (1, KIND_DATA, b"pong".to_vec()));
             assert_eq!(read_frame(&mut c_to_p_r)?, (1, KIND_EOF, Vec::new()));
             drop(p_to_c_w);

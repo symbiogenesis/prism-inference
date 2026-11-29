@@ -622,21 +622,23 @@ fn private_canonical_body_accepts_bounded_cognitive_and_sampling_controls() -> T
     ] {
         let mut value_body: Value = serde_json::from_slice(&original)?;
         value_body[name] = value.clone();
-        let parsed = canonical(&serde_json::to_vec(&value_body)?).map_err(|e| format!("{e:?}"))?;
+        let parsed = parse_canonical_chat(&serde_json::to_vec(&value_body)?)
+            .map_err(|e| format!("{e:?}"))?;
         let out: Value = serde_json::from_slice(&parsed.body)?;
         assert_eq!(out[name], value, "field={name}");
     }
     for effort in ["low", "medium", "xhigh"] {
         let mut value_body: Value = serde_json::from_slice(&original)?;
         value_body["chat_template_kwargs"]["reasoning_effort"] = json!(effort);
-        let parsed = canonical(&serde_json::to_vec(&value_body)?).map_err(|e| format!("{e:?}"))?;
+        let parsed = parse_canonical_chat(&serde_json::to_vec(&value_body)?)
+            .map_err(|e| format!("{e:?}"))?;
         let out: Value = serde_json::from_slice(&parsed.body)?;
         assert_eq!(out["chat_template_kwargs"]["reasoning_effort"], effort);
     }
     let mut lp_body: Value = serde_json::from_slice(&original)?;
     lp_body["logprobs"] = json!(true);
     lp_body["top_logprobs"] = json!(5);
-    assert!(canonical(&serde_json::to_vec(&lp_body)?).is_ok());
+    assert!(parse_canonical_chat(&serde_json::to_vec(&lp_body)?).is_ok());
     Ok(())
 }
 
@@ -644,7 +646,9 @@ fn private_canonical_body_accepts_bounded_cognitive_and_sampling_controls() -> T
 fn private_canonical_body_rejects_overrides_duplicates_and_unknown_fields() -> TestResult {
     let original = pending(true, 128).map_err(|e| format!("{e:?}"))?.body;
     assert_eq!(
-        canonical(&original).map_err(|e| format!("{e:?}"))?.body,
+        parse_canonical_chat(&original)
+            .map_err(|e| format!("{e:?}"))?
+            .body,
         original
     );
     for (name, value) in [
@@ -676,7 +680,7 @@ fn private_canonical_body_rejects_overrides_duplicates_and_unknown_fields() -> T
         let mut value_body: Value = serde_json::from_slice(&original)?;
         value_body[name] = value;
         assert!(
-            canonical(&serde_json::to_vec(&value_body)?).is_err(),
+            parse_canonical_chat(&serde_json::to_vec(&value_body)?).is_err(),
             "field={name}"
         );
     }
@@ -691,13 +695,13 @@ fn private_canonical_body_rejects_overrides_duplicates_and_unknown_fields() -> T
         let mut value_body: Value = serde_json::from_slice(&original)?;
         value_body["chat_template_kwargs"][name] = value;
         assert!(
-            canonical(&serde_json::to_vec(&value_body)?).is_err(),
+            parse_canonical_chat(&serde_json::to_vec(&value_body)?).is_err(),
             "template={name}"
         );
     }
     let mut positional: Value = serde_json::from_slice(&original)?;
     positional["chat_template_kwargs"] = json!([true, "xhigh", true]);
-    assert!(canonical(&serde_json::to_vec(&positional)?).is_err());
+    assert!(parse_canonical_chat(&serde_json::to_vec(&positional)?).is_err());
     let text = std::str::from_utf8(&original)?;
     for changed in [
         text.replacen(
@@ -717,7 +721,7 @@ fn private_canonical_body_rejects_overrides_duplicates_and_unknown_fields() -> T
         ),
     ] {
         assert_ne!(changed, text);
-        assert!(canonical(changed.as_bytes()).is_err());
+        assert!(parse_canonical_chat(changed.as_bytes()).is_err());
     }
     Ok(())
 }
@@ -732,7 +736,7 @@ fn private_adapter_scale_requires_selected_profile_and_exact_count_binding() -> 
         };
         let original = pending(true, 128).map_err(|e| format!("{e:?}"))?.body;
         let mut value: Value = serde_json::from_slice(&original)?;
-        assert!(canonical_for_profile(&original, &profile).is_ok());
+        assert!(parse_canonical_chat_for_profile(&original, &profile).is_ok());
         for invalid in [
             Value::Null,
             json!([]),
@@ -745,13 +749,16 @@ fn private_adapter_scale_requires_selected_profile_and_exact_count_binding() -> 
             json!([{"id":0,"scale":1.3},{"id":0,"scale":1.3}]),
         ] {
             value["lora"] = invalid;
-            assert!(canonical_for_profile(&serde_json::to_vec(&value)?, &profile).is_err());
+            assert!(
+                parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile).is_err()
+            );
         }
         for scale in [0.0_f64, -0.0, 1.3, 2.0] {
             value["lora"] = json!([{"id":0,"scale":scale}]);
             let bytes = serde_json::to_vec(&value)?;
-            assert!(canonical(&bytes).is_err());
-            let prepared = canonical_for_profile(&bytes, &profile).map_err(|e| format!("{e:?}"))?;
+            assert!(parse_canonical_chat(&bytes).is_err());
+            let prepared =
+                parse_canonical_chat_for_profile(&bytes, &profile).map_err(|e| format!("{e:?}"))?;
             let canonical: Value = serde_json::from_slice(&prepared.body)?;
             assert_eq!(
                 serde_json::from_value::<f64>(canonical["lora"][0]["scale"].clone())?.to_bits(),
@@ -760,17 +767,17 @@ fn private_adapter_scale_requires_selected_profile_and_exact_count_binding() -> 
         }
         value["lora"] = json!([{"id":0,"scale":1.3}]);
         value["abliteration_scale"] = json!(1.3);
-        assert!(canonical_for_profile(&serde_json::to_vec(&value)?, &profile).is_err());
+        assert!(parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile).is_err());
         value
             .as_object_mut()
             .ok_or("Missing request object.")?
             .remove("abliteration_scale");
-        let body = canonical_for_profile(&serde_json::to_vec(&value)?, &profile)
+        let body = parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile)
             .map_err(|e| format!("{e:?}"))?
             .body;
         let duplicate =
             std::str::from_utf8(&body)?.replacen("\"scale\":", "\"scale\":1.3,\"scale\":", 1);
-        assert!(canonical_for_profile(duplicate.as_bytes(), &profile).is_err());
+        assert!(parse_canonical_chat_for_profile(duplicate.as_bytes(), &profile).is_err());
         let observed = Observation::default();
         let mut worker =
             Worker::new(FakeEngine(observed.clone()), 42).map_err(|e| format!("{e:?}"))?;
@@ -782,7 +789,7 @@ fn private_adapter_scale_requires_selected_profile_and_exact_count_binding() -> 
         .await?;
         assert_eq!(result, Ok(()));
         value["lora"] = json!([{"id":0,"scale":0.0}]);
-        let changed = canonical_for_profile(&serde_json::to_vec(&value)?, &profile)
+        let changed = parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile)
             .map_err(|e| format!("{e:?}"))?
             .body;
         let (result, _) =
@@ -920,18 +927,20 @@ fn canonical_daisyrose_lora_validates_id_and_defaults() -> TestResult {
         ..ModelProfile::default()
     };
 
-    assert!(canonical_for_profile(&base_bytes, &daisy_only).is_ok());
+    assert!(parse_canonical_chat_for_profile(&base_bytes, &daisy_only).is_ok());
 
     let mut value: Value = serde_json::from_slice(&base_bytes)?;
     value["lora"] = json!([{"id": 0, "scale": 0.75}]);
-    assert!(canonical_for_profile(&serde_json::to_vec(&value)?, &daisy_only).is_ok());
+    assert!(parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &daisy_only).is_ok());
     for invalid in [
         json!([{"id": 1, "scale": 0.75}]),
         json!([{"id": 0, "scale": 1.3}, {"id": 0, "scale": 0.5}]),
         json!([{"id": 0, "scale": 2.1}]),
     ] {
         value["lora"] = invalid;
-        assert!(canonical_for_profile(&serde_json::to_vec(&value)?, &daisy_only).is_err());
+        assert!(
+            parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &daisy_only).is_err()
+        );
     }
     Ok(())
 }
@@ -951,7 +960,7 @@ fn canonical_residual_projection_validates_and_reads_back_in_models() -> TestRes
     assert_eq!(selected["residual_projection_sha256"], json!(rp_sha));
 
     let base_bytes = pending(true, 128).map_err(|e| format!("{e:?}"))?.body;
-    assert!(canonical_for_profile(&base_bytes, &profile).is_ok());
+    assert!(parse_canonical_chat_for_profile(&base_bytes, &profile).is_ok());
 
     let mut value: Value = serde_json::from_slice(&base_bytes)?;
     value["residual_projection"] = json!({
@@ -961,8 +970,9 @@ fn canonical_residual_projection_validates_and_reads_back_in_models() -> TestRes
         "layer_max": 56
     });
     let encoded = serde_json::to_vec(&value)?;
-    assert!(canonical_for_profile(&encoded, &ModelProfile::default()).is_err());
-    let pending_rp = canonical_for_profile(&encoded, &profile).map_err(|e| format!("{e:?}"))?;
+    assert!(parse_canonical_chat_for_profile(&encoded, &ModelProfile::default()).is_err());
+    let pending_rp =
+        parse_canonical_chat_for_profile(&encoded, &profile).map_err(|e| format!("{e:?}"))?;
     let roundtrip: Value = serde_json::from_slice(&pending_rp.body)?;
     assert_eq!(
         roundtrip["residual_projection"],
@@ -982,7 +992,7 @@ fn canonical_residual_projection_validates_and_reads_back_in_models() -> TestRes
         json!({"scale": 1.0, "unknown": 1}),
     ] {
         value["residual_projection"] = invalid;
-        assert!(canonical_for_profile(&serde_json::to_vec(&value)?, &profile).is_err());
+        assert!(parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile).is_err());
     }
     Ok(())
 }
@@ -1028,7 +1038,10 @@ fn private_rotated_cache_readiness_reports_startup_identity_and_rejects_request_
             let original = pending(true, 128).map_err(|e| format!("{e:?}"))?.body;
             let mut value: Value = serde_json::from_slice(&original)?;
             value["kv_cache"] = json!("f16");
-            assert!(canonical_for_profile(&serde_json::to_vec(&value)?, &worker.profile).is_err());
+            assert!(
+                parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &worker.profile)
+                    .is_err()
+            );
             assert_eq!(observed.executions.load(Ordering::Relaxed), 0);
             assert_eq!(observed.preparations.load(Ordering::Relaxed), 0);
         }
@@ -1127,7 +1140,8 @@ fn private_cpu_prefill_readiness_binds_tiles_scratch_and_latest_reuse() -> TestR
                 let mut value: Value = serde_json::from_slice(&original)?;
                 value[field] = json!(8);
                 assert!(
-                    canonical_for_profile(&serde_json::to_vec(&value)?, &worker.profile).is_err()
+                    parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &worker.profile)
+                        .is_err()
                 );
             }
             assert_eq!(observed.executions.load(Ordering::Relaxed), 0);
@@ -1235,7 +1249,8 @@ fn private_cpu_speculation_readiness_binds_sampler_profile_and_all_reserves() ->
                 let mut value: Value = serde_json::from_slice(&original)?;
                 value[field] = json!(4);
                 assert!(
-                    canonical_for_profile(&serde_json::to_vec(&value)?, &worker.profile).is_err()
+                    parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &worker.profile)
+                        .is_err()
                 );
             }
             assert_eq!(observed.executions.load(Ordering::Relaxed), 0);
@@ -1704,7 +1719,7 @@ fn private_adapter_signed_zero_changes_require_recounting() -> TestResult {
         for scale in [0.0_f64, -0.0] {
             value["lora"] = json!([{"id":0,"scale":scale}]);
             bodies.push(
-                canonical_for_profile(&serde_json::to_vec(&value)?, &worker.profile)
+                parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &worker.profile)
                     .map_err(|e| format!("{e:?}"))?
                     .body,
             );
@@ -1736,7 +1751,7 @@ fn private_thinking_mode_controls_visible_output_and_is_bound_to_exact_count() -
             let original = pending(streaming, 128).map_err(|e| format!("{e:?}"))?.body;
             let mut value: Value = serde_json::from_slice(&original)?;
             value["chat_template_kwargs"]["enable_thinking"] = json!(false);
-            let body = canonical(&serde_json::to_vec(&value)?)
+            let body = parse_canonical_chat(&serde_json::to_vec(&value)?)
                 .map_err(|e| format!("{e:?}"))?
                 .body;
             assert_eq!(
@@ -1895,7 +1910,7 @@ fn private_disconnect_rolls_back_and_requires_reset_before_subsequent_success() 
             exchange(
                 server,
                 &mut worker,
-                Input::Generate(canonical(&body).map_err(|e| format!("{e:?}"))?),
+                Input::Generate(parse_canonical_chat(&body).map_err(|e| format!("{e:?}"))?),
                 &completed_cancellation,
                 Some(Instant::now() + Duration::from_secs(10)),
             ),
@@ -1929,7 +1944,7 @@ fn private_dropped_exchange_cancels_and_recovers_only_after_reset() -> TestResul
             let serving = exchange(
                 server,
                 &mut worker,
-                Input::Generate(canonical(&body).map_err(|e| format!("{e:?}"))?),
+                Input::Generate(parse_canonical_chat(&body).map_err(|e| format!("{e:?}"))?),
                 &cancellation,
                 Some(Instant::now() + Duration::from_secs(10)),
             );
@@ -2030,7 +2045,7 @@ fn private_head_reuses_strict_host_auth_origin_and_framing_policy() -> TestResul
         + 4;
     let head = std::str::from_utf8(&bytes[..end])?;
     assert!(matches!(
-        parse_head(head.as_bytes(), &policy),
+        parse_request_head(head.as_bytes(), &policy),
         Ok((Route::Count, 2))
     ));
     for changed in [
@@ -2061,7 +2076,7 @@ fn private_head_reuses_strict_host_auth_origin_and_framing_policy() -> TestResul
             "/v1/chat/completions/../input_tokens",
         ),
     ] {
-        assert!(parse_head(changed.as_bytes(), &policy).is_err());
+        assert!(parse_request_head(changed.as_bytes(), &policy).is_err());
     }
     Ok(())
 }
@@ -2075,7 +2090,8 @@ async fn fail_acknowledgement(worker: &mut Worker, body: &[u8], terminal: bool) 
     let mut events = worker
         .start(
             Input::Generate(
-                canonical_for_profile(body, &worker.profile).map_err(|e| format!("{e:?}"))?,
+                parse_canonical_chat_for_profile(body, &worker.profile)
+                    .map_err(|e| format!("{e:?}"))?,
             ),
             Cancellation::default(),
             std::time::Instant::now() + allowance,
@@ -2132,9 +2148,10 @@ fn private_unacknowledged_deadline_and_terminal_failure_restore_then_close_admis
                 };
                 value["lora"] = json!([{"id":0,"scale":1.3}]);
             }
-            let body = canonical_for_profile(&serde_json::to_vec(&value)?, &worker.profile)
-                .map_err(|e| format!("{e:?}"))?
-                .body;
+            let body =
+                parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &worker.profile)
+                    .map_err(|e| format!("{e:?}"))?
+                    .body;
             let (counted, _) = perform(
                 &mut worker,
                 request("/v1/chat/completions/input_tokens", &body, true),
@@ -2154,9 +2171,10 @@ fn private_unacknowledged_deadline_and_terminal_failure_restore_then_close_admis
             if adapter {
                 value["lora"] = json!([{"id":0,"scale":0.0}]);
             }
-            let next = canonical_for_profile(&serde_json::to_vec(&value)?, &worker.profile)
-                .map_err(|e| format!("{e:?}"))?
-                .body;
+            let next =
+                parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &worker.profile)
+                    .map_err(|e| format!("{e:?}"))?
+                    .body;
             let (result, _) = perform(
                 &mut worker,
                 request("/v1/chat/completions/input_tokens", &next, true),
@@ -2276,7 +2294,7 @@ fn private_uncapped_requests_preserve_header_intake_and_write_limits() -> TestRe
                 client.write_all(&bytes[..bytes.len() - 1]).await?;
             }
             let profile = ModelProfile::default();
-            let mut receiving = pin!(receive(&mut server, &policy, &profile, None));
+            let mut receiving = pin!(receive_request(&mut server, &policy, &profile, None));
             poll_fn(|cx| {
                 assert!(receiving.as_mut().poll(cx).is_pending());
                 Poll::Ready(())
@@ -2356,7 +2374,7 @@ fn private_canonical_body_gates_and_limits_multimodal_user_parts() -> TestResult
     }]))?;
     let text_only = ModelProfile::default();
     assert!(matches!(
-        canonical_for_profile(&user_parts_body, &text_only),
+        parse_canonical_chat_for_profile(&user_parts_body, &text_only),
         Err(NativeBackendError::Schema)
     ));
     let large_valid_text_body = fixed(json!([{
@@ -2365,7 +2383,7 @@ fn private_canonical_body_gates_and_limits_multimodal_user_parts() -> TestResult
     }]))?;
     assert!(large_valid_text_body.len() > MAX_BODY_BYTES);
     assert!(matches!(
-        canonical_for_profile(&large_valid_text_body, &text_only),
+        parse_canonical_chat_for_profile(&large_valid_text_body, &text_only),
         Err(NativeBackendError::Schema)
     ));
 
@@ -2374,8 +2392,8 @@ fn private_canonical_body_gates_and_limits_multimodal_user_parts() -> TestResult
         image_max_tokens: Some(1_024),
         ..ModelProfile::default()
     };
-    assert!(canonical_for_profile(&large_valid_text_body, &vision).is_ok());
-    let Ok(admitted) = canonical_for_profile(&user_parts_body, &vision) else {
+    assert!(parse_canonical_chat_for_profile(&large_valid_text_body, &vision).is_ok());
+    let Ok(admitted) = parse_canonical_chat_for_profile(&user_parts_body, &vision) else {
         return Err("expected valid multimodal user parts to be admitted".into());
     };
     let parsed: Value = serde_json::from_slice(&admitted.body)?;
@@ -2393,7 +2411,7 @@ fn private_canonical_body_gates_and_limits_multimodal_user_parts() -> TestResult
             ]
         }]))?;
         assert!(matches!(
-            canonical_for_profile(&non_user_image, &vision),
+            parse_canonical_chat_for_profile(&non_user_image, &vision),
             Err(NativeBackendError::Schema)
         ));
     }
@@ -2408,13 +2426,13 @@ fn private_canonical_body_gates_and_limits_multimodal_user_parts() -> TestResult
         "content": twenty_five_images
     }]))?;
     assert!(matches!(
-        canonical_for_profile(&over_image_cap, &vision),
+        parse_canonical_chat_for_profile(&over_image_cap, &vision),
         Err(NativeBackendError::Schema)
     ));
 
     let over_multimodal_cap = vec![b' '; MAX_MULTIMODAL_BODY_BYTES + 1];
     assert!(matches!(
-        canonical_for_profile(&over_multimodal_cap, &vision),
+        parse_canonical_chat_for_profile(&over_multimodal_cap, &vision),
         Err(NativeBackendError::Schema)
     ));
     Ok(())

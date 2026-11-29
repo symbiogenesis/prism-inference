@@ -430,11 +430,11 @@ pub(crate) const fn batch_n_layout<const B: usize, const CMD_PAD: usize>(
 
 pub(crate) fn start_wire(queue_id: u64, allocation: usize) -> Result<[u8; 48], Error> {
     let mut result = compute::start_wire(queue_id);
-    put32(&mut result, 16, HMX_Q2_HVX_WORKERS);
-    put32(&mut result, 20, 1);
-    put32(&mut result, 24, HMX_Q2_VTCM_REQUEST_BYTES);
-    put32(&mut result, 40, HMX_Q2_POWER_MODE_BURST);
-    put64(
+    write_u32_le(&mut result, 16, HMX_Q2_HVX_WORKERS);
+    write_u32_le(&mut result, 20, 1);
+    write_u32_le(&mut result, 24, HMX_Q2_VTCM_REQUEST_BYTES);
+    write_u32_le(&mut result, 40, HMX_Q2_POWER_MODE_BURST);
+    write_u64_le(
         &mut result,
         32,
         u64::try_from(allocation).map_err(|_| Error::Contract)?,
@@ -613,12 +613,12 @@ pub(crate) fn image_resident(
     }
     let working = bytes.get_mut(..arena_start).ok_or(Error::Contract)?;
     let active = frame(working, base, fd, handle.rows, activation)?;
-    put64(
+    write_u64_le(
         bytes,
         8,
         u64::try_from(allocation).map_err(|_| Error::Contract)?,
     );
-    put64(
+    write_u64_le(
         bytes,
         24,
         u64::try_from(weight_offset).map_err(|_| Error::Contract)?,
@@ -673,7 +673,7 @@ pub(crate) fn image_batch_resident<const B: usize, const CMD_PAD: usize>(
     }
     let working = bytes.get_mut(..arena_start).ok_or(Error::Contract)?;
     let active = frame_batch::<B, CMD_PAD>(working, base, fd, rows, weight_offsets, activations)?;
-    put64(
+    write_u64_le(
         bytes,
         8,
         u64::try_from(allocation).map_err(|_| Error::Contract)?,
@@ -699,7 +699,7 @@ fn frame_batch<const B: usize, const CMD_PAD: usize>(
     write_single_header(&mut single, base, bytes.len(), fd, rows, layout(rows))?;
     bytes[..CMD_PAD].fill(0);
     bytes[..24].copy_from_slice(&single[..24]);
-    put64(
+    write_u64_le(
         bytes,
         8,
         u64::try_from(bytes.len()).map_err(|_| Error::Contract)?,
@@ -714,31 +714,31 @@ fn frame_batch<const B: usize, const CMD_PAD: usize>(
         bytes[weight_desc..weight_desc + 56].copy_from_slice(&single[24..80]);
         bytes[act_desc..act_desc + 56].copy_from_slice(&single[80..136]);
         bytes[out_desc..out_desc + 56].copy_from_slice(&single[136..192]);
-        put64(
+        write_u64_le(
             bytes,
             weight_desc,
             u64::try_from(weight_offsets[member]).map_err(|_| Error::Contract)?,
         );
-        put16(bytes, weight_desc + 22, ti_base);
+        write_u16_le(bytes, weight_desc + 22, ti_base);
         let member_activation = active.activation + member * 4096;
-        put64(
+        write_u64_le(
             bytes,
             act_desc,
             u64::try_from(member_activation).map_err(|_| Error::Contract)?,
         );
-        put16(bytes, act_desc + 22, ti_base + 1);
+        write_u16_le(bytes, act_desc + 22, ti_base + 1);
         let member_output = active.output + member * member_output_bytes;
-        put64(
+        write_u64_le(
             bytes,
             out_desc,
             u64::try_from(member_output).map_err(|_| Error::Contract)?,
         );
-        put16(bytes, out_desc + 22, ti_base + 2);
+        write_u16_le(bytes, out_desc + 22, ti_base + 2);
         let operation_desc = operations_base + member * 232;
         bytes[operation_desc..operation_desc + 232].copy_from_slice(&single[192..424]);
-        put16(bytes, operation_desc + 200, ti_base);
-        put16(bytes, operation_desc + 202, ti_base + 1);
-        put16(bytes, operation_desc + 220, ti_base + 2);
+        write_u16_le(bytes, operation_desc + 200, ti_base);
+        write_u16_le(bytes, operation_desc + 202, ti_base + 1);
+        write_u16_le(bytes, operation_desc + 220, ti_base + 2);
         for (dst, value) in bytes[member_activation..member_activation + 4096]
             .as_chunks_mut::<4>()
             .0
@@ -770,7 +770,7 @@ fn write_single_header(
     const KP: usize = 264;
     let (n_chunk, vtcm_size) = chunks(rows)?;
     *bytes = compute::q2_framing_header(base, fd);
-    put64(
+    write_u64_le(
         bytes,
         8,
         u64::try_from(allocation_bytes).map_err(|_| Error::Contract)?,
@@ -799,18 +799,18 @@ fn write_single_header(
         (184, rows * 32),
         (188, rows * 32),
     ] {
-        put32(
+        write_u32_le(
             bytes,
             offset,
             u32::try_from(value).map_err(|_| Error::Contract)?,
         );
     }
-    put64(
+    write_u64_le(
         bytes,
         80,
         u64::try_from(active.activation).map_err(|_| Error::Contract)?,
     );
-    put64(
+    write_u64_le(
         bytes,
         136,
         u64::try_from(active.output).map_err(|_| Error::Contract)?,
@@ -828,12 +828,12 @@ fn write_single_header(
         (24, 5120),
         (28, vtcm_size),
     ] {
-        put32(bytes, KP + offset, value);
+        write_u32_le(bytes, KP + offset, value);
     }
     // fastdiv(8)=(1,3), (1)=(1,0), (128)=(1,7).
     for (index, shift) in [3, 3, 0, 0, 0, 2, 7].into_iter().enumerate() {
-        put32(bytes, KP + 36 + index * 8, 1);
-        put32(bytes, KP + 40 + index * 8, shift);
+        write_u32_le(bytes, KP + 36 + index * 8, 1);
+        write_u32_le(bytes, KP + 40 + index * 8, shift);
     }
     Ok(())
 }
@@ -890,13 +890,13 @@ pub(crate) fn output_valid(bytes: &[u8]) -> bool {
         })
 }
 
-fn put16(bytes: &mut [u8], offset: usize, value: u16) {
+fn write_u16_le(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
-fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+fn write_u32_le(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
-fn put64(bytes: &mut [u8], offset: usize, value: u64) {
+fn write_u64_le(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 

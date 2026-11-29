@@ -24,7 +24,7 @@ const ALL_LANES: u64 = (1 << 16) - 1;
     clippy::redundant_pub_crate,
     reason = "The private sampler module shares this helper with Runtime while retaining the explicit crate boundary."
 )]
-pub(crate) fn candidate_lanes<const VALIDATE: bool>(values: &[f32; 16], threshold: f32) -> u64 {
+pub(crate) fn candidate_lane_mask<const VALIDATE: bool>(values: &[f32; 16], threshold: f32) -> u64 {
     #[cfg(all(
         feature = "experimental-neon",
         target_arch = "aarch64",
@@ -32,7 +32,7 @@ pub(crate) fn candidate_lanes<const VALIDATE: bool>(values: &[f32; 16], threshol
         target_env = "msvc",
         target_feature = "neon"
     ))]
-    if let Some(lanes) = neon_candidate_lanes::<VALIDATE>(values, threshold) {
+    if let Some(lanes) = neon_candidate_lane_mask::<VALIDATE>(values, threshold) {
         return lanes;
     }
     let _ = (values, threshold);
@@ -47,7 +47,10 @@ pub(crate) fn candidate_lanes<const VALIDATE: bool>(values: &[f32; 16], threshol
     target_feature = "neon"
 ))]
 #[inline]
-fn neon_candidate_lanes<const VALIDATE: bool>(values: &[f32; 16], threshold: f32) -> Option<u64> {
+fn neon_candidate_lane_mask<const VALIDATE: bool>(
+    values: &[f32; 16],
+    threshold: f32,
+) -> Option<u64> {
     use fearless_simd::{f32x4, prelude::*};
 
     let neon = fearless_simd::Level::baseline().as_neon()?;
@@ -75,7 +78,7 @@ fn neon_candidate_lanes<const VALIDATE: bool>(values: &[f32; 16], threshold: f32
 
 #[cfg(test)]
 mod tests {
-    use super::{ALL_LANES, candidate_lanes};
+    use super::{ALL_LANES, candidate_lane_mask};
     use crate::{Result, runtime, sampling::FiniteLogits};
 
     #[cfg_attr(
@@ -122,9 +125,9 @@ mod tests {
                     let mut block = [threshold; 16];
                     block[lane] = value;
                     let expected = if value > threshold { 1_u64 << lane } else { 0 };
-                    let actual = candidate_lanes::<true>(&block, threshold);
+                    let actual = candidate_lane_mask::<true>(&block, threshold);
                     assert_eq!(actual & expected, expected);
-                    assert_eq!(actual, candidate_lanes::<false>(&block, threshold));
+                    assert_eq!(actual, candidate_lane_mask::<false>(&block, threshold));
                     if accelerated() {
                         assert_eq!(actual, expected);
                     } else {
@@ -134,7 +137,7 @@ mod tests {
                 for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
                     let mut block = [threshold; 16];
                     block[lane] = invalid;
-                    assert_eq!(candidate_lanes::<true>(&block, threshold), ALL_LANES);
+                    assert_eq!(candidate_lane_mask::<true>(&block, threshold), ALL_LANES);
                 }
             }
         }
@@ -148,7 +151,7 @@ mod tests {
         }
         for threshold in 0_u8..=16 {
             let expected = (ALL_LANES << threshold) & ALL_LANES;
-            let actual = candidate_lanes::<false>(&ascending, f32::from(threshold));
+            let actual = candidate_lane_mask::<false>(&ascending, f32::from(threshold));
             assert_eq!(actual & expected, expected);
             if accelerated() {
                 assert_eq!(actual, expected);
@@ -158,7 +161,7 @@ mod tests {
         for lane in 0..16 {
             let mut sparse = [-1.0_f32; 16];
             sparse[lane] = 100.0;
-            let actual = candidate_lanes::<true>(&sparse, 0.0);
+            let actual = candidate_lane_mask::<true>(&sparse, 0.0);
             if accelerated() {
                 assert_eq!(actual.count_ones(), 1);
                 assert_eq!(actual, 1_u64 << lane);

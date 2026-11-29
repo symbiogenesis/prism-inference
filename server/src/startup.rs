@@ -46,13 +46,13 @@ impl Stage {
 }
 
 #[derive(Debug)]
-struct Classification {
+struct StartupFailure {
     stage: Stage,
     kind: io::ErrorKind,
     os_code: Option<i32>,
 }
 
-impl fmt::Display for Classification {
+impl fmt::Display for StartupFailure {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             output,
@@ -68,15 +68,15 @@ impl fmt::Display for Classification {
     }
 }
 
-impl Error for Classification {}
+impl Error for StartupFailure {}
 
 #[cfg(any(windows, test))]
-pub(crate) fn at(stage: Stage, error: &(dyn Error + 'static)) -> io::Error {
+pub(crate) fn classify_at_stage(stage: Stage, error: &(dyn Error + 'static)) -> io::Error {
     let io_error = error.downcast_ref::<io::Error>();
     let kind = io_error.map_or(io::ErrorKind::Other, io::Error::kind);
     io::Error::new(
         kind,
-        Classification {
+        StartupFailure {
             stage,
             kind,
             os_code: io_error.and_then(io::Error::raw_os_error),
@@ -92,18 +92,18 @@ pub(crate) fn at(stage: Stage, error: &(dyn Error + 'static)) -> io::Error {
 /// # Errors
 /// Returns a failed write to the caller-owned diagnostic stream.
 pub fn write_failure(output: &mut impl Write, error: &io::Error) -> io::Result<()> {
-    if let Some(classification) = error
+    if let Some(failure) = error
         .get_ref()
-        .and_then(|error| error.downcast_ref::<Classification>())
+        .and_then(|error| error.downcast_ref::<StartupFailure>())
     {
-        writeln!(output, "{classification}")
+        writeln!(output, "{failure}")
     } else {
-        let safe = Classification {
+        let failure = StartupFailure {
             stage: Stage::Unknown,
             kind: error.kind(),
             os_code: error.raw_os_error(),
         };
-        writeln!(output, "{safe}")
+        writeln!(output, "{failure}")
     }
 }
 
@@ -128,12 +128,12 @@ mod tests {
                 "PRIVATE_KEY_AND_PATH\nFORGED stage=ok",
             );
             let mut output = Vec::new();
-            write_failure(&mut output, &at(stage, &private))?;
+            write_failure(&mut output, &classify_at_stage(stage, &private))?;
             assert_eq!(output, format!("private-inference-startup-failed stage={name} errorKind=PermissionDenied osCode=none\n").as_bytes());
         }
         let os_error = io::Error::from_raw_os_error(5);
         let mut output = Vec::new();
-        write_failure(&mut output, &at(Stage::Key, &os_error))?;
+        write_failure(&mut output, &classify_at_stage(Stage::Key, &os_error))?;
         assert_eq!(
             output,
             format!(

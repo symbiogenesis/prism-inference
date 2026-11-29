@@ -1,7 +1,7 @@
 //! Complete-head temporal admission, arithmetic, defensive replay and retry.
 
 use super::{
-    ChunkInput, dot_scalar, scalar_add_scaled, step_eight_rows_tokens_from,
+    ChunkTokenInput, dot_scalar, scalar_add_scaled, step_eight_rows_tokens_from,
     try_step_head_tokens_from,
 };
 use crate::{Result, invalid};
@@ -20,11 +20,11 @@ fn values(count: usize) -> Vec<f32> {
         .collect()
 }
 
-fn inputs<'a>(query: &'a [f32], key: &'a [f32], value: &'a [f32]) -> Vec<ChunkInput<'a>> {
+fn inputs<'a>(query: &'a [f32], key: &'a [f32], value: &'a [f32]) -> Vec<ChunkTokenInput<'a>> {
     value
         .chunks_exact(key.len())
         .enumerate()
-        .map(|(token, value)| ChunkInput {
+        .map(|(token, value)| ChunkTokenInput {
             query,
             key,
             value,
@@ -34,7 +34,11 @@ fn inputs<'a>(query: &'a [f32], key: &'a [f32], value: &'a [f32]) -> Vec<ChunkIn
         .collect()
 }
 
-fn oracle(previous: &[f32], inputs: &[ChunkInput<'_>], scale: f32) -> Result<(Vec<f32>, Vec<f32>)> {
+fn oracle(
+    previous: &[f32],
+    inputs: &[ChunkTokenInput<'_>],
+    scale: f32,
+) -> Result<(Vec<f32>, Vec<f32>)> {
     let width = inputs[0].key.len();
     let mut state = previous.to_vec();
     let mut output = vec![0.0; inputs.len() * width];
@@ -54,7 +58,7 @@ fn oracle(previous: &[f32], inputs: &[ChunkInput<'_>], scale: f32) -> Result<(Ve
 fn legacy_head(
     previous: &[f32],
     state: &mut [f32],
-    inputs: &[ChunkInput<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     scale: f32,
     output: &mut [f32],
 ) -> Result<()> {
@@ -181,7 +185,7 @@ fn x1_temporal_gdn_head_rejects_geometry_before_mutation_and_keeps_fallback() ->
     assert_eq!(bits(&output), bits(&vec![-7.0; 3 * width]));
     for unsupported in [
         Vec::new(),
-        vec![ChunkInput {
+        vec![ChunkTokenInput {
             key: &key[..127],
             ..inputs[0]
         }],

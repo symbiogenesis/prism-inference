@@ -3075,7 +3075,7 @@ mod native {
     }
 
     #[target_feature(enable = "neon")]
-    fn score_rows_sub<const BITS: u8, const G: usize, const R: usize, const H: usize>(
+    fn score_rows_for_head_range<const BITS: u8, const G: usize, const R: usize, const H: usize>(
         rows: [&[u8]; R],
         tables4: Option<FourBitTables>,
         tables3: Option<ThreeBitTables>,
@@ -3116,22 +3116,22 @@ mod native {
             let rem = G - head_start;
             let step = rem.min(max_h);
             let ok = match step {
-                1 => score_rows_sub::<BITS, G, R, 1>(
+                1 => score_rows_for_head_range::<BITS, G, R, 1>(
                     rows, tables4, tables3, widened, head_start, target,
                 ),
-                2 => score_rows_sub::<BITS, G, R, 2>(
+                2 => score_rows_for_head_range::<BITS, G, R, 2>(
                     rows, tables4, tables3, widened, head_start, target,
                 ),
-                3 => score_rows_sub::<BITS, G, R, 3>(
+                3 => score_rows_for_head_range::<BITS, G, R, 3>(
                     rows, tables4, tables3, widened, head_start, target,
                 ),
-                4 => score_rows_sub::<BITS, G, R, 4>(
+                4 => score_rows_for_head_range::<BITS, G, R, 4>(
                     rows, tables4, tables3, widened, head_start, target,
                 ),
-                5 => score_rows_sub::<BITS, G, R, 5>(
+                5 => score_rows_for_head_range::<BITS, G, R, 5>(
                     rows, tables4, tables3, widened, head_start, target,
                 ),
-                _ => score_rows_sub::<BITS, G, R, 6>(
+                _ => score_rows_for_head_range::<BITS, G, R, 6>(
                     rows, tables4, tables3, widened, head_start, target,
                 ),
             };
@@ -3311,7 +3311,7 @@ mod native {
     }
 
     #[target_feature(enable = "neon")]
-    fn score_decoded_row_sub<const G: usize, const H: usize>(
+    fn score_decoded_row_for_head_range<const G: usize, const H: usize>(
         decoded: &[float32x4_t; 64],
         widened: &[[[float64x2_t; 2]; G]; 64],
         head_start: usize,
@@ -3341,12 +3341,12 @@ mod native {
         while head_start < G {
             let step = (G - head_start).min(6);
             let ok = match step {
-                1 => score_decoded_row_sub::<G, 1>(decoded, widened, head_start, target),
-                2 => score_decoded_row_sub::<G, 2>(decoded, widened, head_start, target),
-                3 => score_decoded_row_sub::<G, 3>(decoded, widened, head_start, target),
-                4 => score_decoded_row_sub::<G, 4>(decoded, widened, head_start, target),
-                5 => score_decoded_row_sub::<G, 5>(decoded, widened, head_start, target),
-                _ => score_decoded_row_sub::<G, 6>(decoded, widened, head_start, target),
+                1 => score_decoded_row_for_head_range::<G, 1>(decoded, widened, head_start, target),
+                2 => score_decoded_row_for_head_range::<G, 2>(decoded, widened, head_start, target),
+                3 => score_decoded_row_for_head_range::<G, 3>(decoded, widened, head_start, target),
+                4 => score_decoded_row_for_head_range::<G, 4>(decoded, widened, head_start, target),
+                5 => score_decoded_row_for_head_range::<G, 5>(decoded, widened, head_start, target),
+                _ => score_decoded_row_for_head_range::<G, 6>(decoded, widened, head_start, target),
             };
             if !ok {
                 return false;

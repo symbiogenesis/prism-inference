@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bonsai_windows_process::{OwnedProcess, ToolProcessSpec};
 
-use super::{Result, Update};
+use super::{RefUpdate, Result};
 
 const WORK_LIMIT: Duration = Duration::from_secs(270);
 const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
@@ -27,20 +27,20 @@ const REMOVED_GIT_ENVIRONMENT: &[&str] = &[
     "GIT_SHALLOW_FILE",
 ];
 
-struct Work {
+struct CheckSession {
     directory: PathBuf,
     started: Instant,
     sequence: usize,
 }
 
-struct Output {
+struct CommandOutput {
     code: u32,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
 
-impl Output {
-    fn success(self, program: &str) -> Result<Vec<u8>> {
+impl CommandOutput {
+    fn into_stdout(self, program: &str) -> Result<Vec<u8>> {
         if self.code == 0 {
             return Ok(self.stdout);
         }
@@ -54,13 +54,13 @@ impl Output {
     }
 }
 
-impl Work {
-    fn shell(
+impl CheckSession {
+    fn run_powershell(
         &mut self,
         root: &Path,
         arguments: &[OsString],
         environment: BTreeMap<String, String>,
-    ) -> Result<Output> {
+    ) -> Result<CommandOutput> {
         // Packaged PowerShell cannot be created suspended directly. Start
         // its ordinary launcher inside the already-owned, non-breakaway Job.
         let mut words =
@@ -83,7 +83,7 @@ impl Work {
             "@echo off\r\nchcp 65001 >nul\r\nset \"ERRORLEVEL=\"\r\n{}\r\nexit /b %errorlevel%\r\n",
             words.join(" ")
         )).map_err(|error| error.to_string())?;
-        self.command(
+        self.run_command(
             root,
             "cmd.exe",
             &["/d".into(), "/c".into(), batch.into_os_string()],
@@ -91,18 +91,18 @@ impl Work {
         )
     }
 
-    fn command(
+    fn run_command(
         &mut self,
         root: &Path,
         program: &str,
         arguments: &[OsString],
         mut environment: BTreeMap<String, String>,
-    ) -> Result<Output> {
+    ) -> Result<CommandOutput> {
         if self.started.elapsed() >= WORK_LIMIT {
             return Err("Push sanity aggregate allowance exhausted; push blocked.".into());
         }
         if program == "pwsh.exe" {
-            return self.shell(root, arguments, environment);
+            return self.run_powershell(root, arguments, environment);
         }
         if program == "git.exe" {
             // Repository-local replacement refs must never substitute repaired
@@ -113,10 +113,10 @@ impl Work {
             .map(|directory| directory.join(program))
             .find(|path| path.is_absolute() && path.is_file())
             .ok_or_else(|| format!("Push sanity requires {program} on PATH."))?;
-        let name = self.sequence;
+        let sequence = self.sequence;
         self.sequence += 1;
-        let stdout = self.directory.join(format!("{name}.stdout"));
-        let stderr = self.directory.join(format!("{name}.stderr"));
+        let stdout = self.directory.join(format!("{sequence}.stdout"));
+        let stderr = self.directory.join(format!("{sequence}.stderr"));
         let removed = REMOVED_GIT_ENVIRONMENT
             .iter()
             .filter(|name| !environment.contains_key(**name))
@@ -166,25 +166,25 @@ impl Work {
         if exceeded_output() {
             return Err("Push command output exceeded its final byte bound; push blocked.".into());
         }
-        Ok(Output {
+        Ok(CommandOutput {
             code,
             stdout: fs::read(stdout).map_err(|error| error.to_string())?,
             stderr: fs::read(stderr).map_err(|error| error.to_string())?,
         })
     }
 
-    fn git(&mut self, root: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
-        self.command(
+    fn run_git(&mut self, root: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
+        self.run_command(
             root,
             "git.exe",
             &arguments.iter().map(OsString::from).collect::<Vec<_>>(),
             BTreeMap::new(),
         )?
-        .success("git")
+        .into_stdout("git")
     }
 
-    fn commit(&mut self, root: &Path, oid: &str, optional: bool) -> Result<Option<String>> {
-        let output = self.command(
+    fn resolve_commit(&mut self, root: &Path, oid: &str, optional: bool) -> Result<Option<String>> {
+        let output = self.run_command(
             root,
             "git.exe",
             &[
@@ -198,40 +198,40 @@ impl Work {
         if optional && output.code == 1 {
             return Ok(None);
         }
-        let raw = output.success("git rev-parse")?;
+        let raw = output.into_stdout("git rev-parse")?;
         let commit = std::str::from_utf8(&raw)
             .map_err(|error| error.to_string())?
             .trim();
-        if !super::oid(commit) {
+        if !super::is_git_oid(commit) {
             return Err("Git returned an invalid commit identity.".into());
         }
         Ok(Some(commit.to_owned()))
     }
 
-    fn commits(
+    fn changed_paths_by_commit(
         &mut self,
         root: &Path,
-        updates: &[Update],
+        updates: &[RefUpdate],
     ) -> Result<BTreeMap<String, BTreeSet<String>>> {
         let mut commits = BTreeMap::<String, BTreeSet<String>>::new();
         let mut resolved = BTreeMap::new();
         let mut compared = BTreeSet::new();
         for update in updates {
-            for oid in [&update.tip, &update.base] {
+            for oid in [&update.local_oid, &update.remote_oid] {
                 if !oid.bytes().all(|byte| byte == b'0') && !resolved.contains_key(oid) {
-                    resolved.insert(oid, self.commit(root, oid, true)?);
+                    resolved.insert(oid, self.resolve_commit(root, oid, true)?);
                 }
             }
             let commit = resolved
-                .get(&update.tip)
+                .get(&update.local_oid)
                 .and_then(Option::as_ref)
                 .ok_or("Missing outgoing commit.")?;
-            let base = resolved.get(&update.base).and_then(Option::as_ref);
+            let base = resolved.get(&update.remote_oid).and_then(Option::as_ref);
             if !compared.insert((commit.clone(), base.cloned())) {
                 continue;
             }
             let changed = if let Some(base) = base {
-                self.git(
+                self.run_git(
                     root,
                     &[
                         "diff",
@@ -245,17 +245,17 @@ impl Work {
                     ],
                 )?
             } else {
-                self.git(root, &["ls-tree", "-r", "--name-only", "-z", commit])?
+                self.run_git(root, &["ls-tree", "-r", "--name-only", "-z", commit])?
             };
             commits
                 .entry(commit.clone())
                 .or_default()
-                .extend(paths(&changed)?);
+                .extend(parse_git_paths(&changed)?);
         }
         Ok(commits)
     }
 
-    fn snapshot(&mut self, root: &Path, commit: &str, number: usize) -> Result<PathBuf> {
+    fn checkout_snapshot(&mut self, root: &Path, commit: &str, number: usize) -> Result<PathBuf> {
         let source = self.directory.join(format!("source-{number}"));
         fs::create_dir(&source).map_err(|error| error.to_string())?;
         let environment = BTreeMap::from([(
@@ -267,7 +267,7 @@ impl Work {
         )]);
         // An empty private index and worktree let Git read and check out the
         // commit in one pass without touching the owner's index or source.
-        self.command(
+        self.run_command(
             root,
             "git.exe",
             &[
@@ -281,19 +281,24 @@ impl Work {
             ],
             environment,
         )?
-        .success("git read-tree --reset -u")?;
+        .into_stdout("git read-tree --reset -u")?;
         // actionlint discovers local composite-action inputs only in a repository.
         // No live Git metadata is copied into this immutable source snapshot.
         fs::create_dir(source.join(".git")).map_err(|error| error.to_string())?;
         Ok(source)
     }
 
-    fn checks(&mut self, source: &Path, policy: &Path, paths: &BTreeSet<String>) -> Result<()> {
+    fn check_snapshot(
+        &mut self,
+        source: &Path,
+        policy: &Path,
+        paths: &BTreeSet<String>,
+    ) -> Result<()> {
         let shell = ShellChecks::select(paths)?;
         // Check formatting before calling any interpreter. The candidate contributes
         // source and configuration, while checking scripts come from trusted HEAD.
-        if super::rust_selected(paths) {
-            let pin = super::toolchain(
+        if super::should_check_rust_formatting(paths) {
+            let pin = super::parse_pinned_arm64_toolchain(
                 &fs::read_to_string(source.join("rust-toolchain.toml"))
                     .map_err(|error| error.to_string())?,
             )?;
@@ -302,7 +307,7 @@ impl Work {
                 ("RUSTUP_AUTO_INSTALL".into(), "0".into()),
             ]);
             let image = self
-                .command(
+                .run_command(
                     source,
                     "rustup.exe",
                     &[
@@ -313,7 +318,7 @@ impl Work {
                     ],
                     environment.clone(),
                 )?
-                .success("rustup which rustfmt")?;
+                .into_stdout("rustup which rustfmt")?;
             let image = std::str::from_utf8(&image)
                 .map_err(|error| error.to_string())?
                 .trim();
@@ -322,7 +327,7 @@ impl Work {
             }
             let mut environment = environment;
             environment.insert("RUSTFMT".into(), image.into());
-            self.command(
+            self.run_command(
                 source,
                 "cargo.exe",
                 &[
@@ -336,7 +341,7 @@ impl Work {
                 ],
                 environment,
             )?
-            .success("cargo fmt --all --check")?;
+            .into_stdout("cargo fmt --all --check")?;
         }
         if shell.scripts.is_empty() && !shell.workflows {
             return Ok(());
@@ -363,8 +368,8 @@ impl Work {
         if shell.workflows {
             arguments.push("-CheckWorkflows".into());
         }
-        self.command(source, "pwsh.exe", &arguments, BTreeMap::new())?
-            .success("trusted Check-SourceSnapshot.ps1")?;
+        self.run_command(source, "pwsh.exe", &arguments, BTreeMap::new())?
+            .into_stdout("trusted Check-SourceSnapshot.ps1")?;
         Ok(())
     }
 }
@@ -416,7 +421,7 @@ impl<'a> ShellChecks<'a> {
     }
 }
 
-fn paths(raw: &[u8]) -> Result<Vec<String>> {
+fn parse_git_paths(raw: &[u8]) -> Result<Vec<String>> {
     raw.split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
         .map(|path| {
@@ -434,17 +439,17 @@ fn paths(raw: &[u8]) -> Result<Vec<String>> {
 pub(super) fn check(
     root: &Path,
     policy: &Path,
-    updates: &[Update],
-    bootstrap: u64,
+    updates: &[RefUpdate],
+    bootstrap_milliseconds: u64,
 ) -> Result<String> {
     if !cfg!(target_arch = "aarch64") {
         return Err("Push sanity requires native Windows ARM64.".into());
     }
-    if Duration::from_millis(bootstrap) >= WORK_LIMIT {
+    if Duration::from_millis(bootstrap_milliseconds) >= WORK_LIMIT {
         return Err("Push sanity bootstrap exhausted the shared allowance; push blocked.".into());
     }
     let started = Instant::now()
-        .checked_sub(Duration::from_millis(bootstrap))
+        .checked_sub(Duration::from_millis(bootstrap_milliseconds))
         .ok_or("Push bootstrap start predates the monotonic clock.")?;
     let temporary = super::canonical_path(std::env::temp_dir())?;
     let nonce = SystemTime::now()
@@ -454,16 +459,16 @@ pub(super) fn check(
     let directory = temporary.join(format!("prism-push-sanity-{}-{nonce}", std::process::id()));
     fs::create_dir(&directory).map_err(|error| error.to_string())?;
     let before = bonsai_windows_process::power_status();
-    let mut work = Work {
+    let mut work = CheckSession {
         directory,
         started,
         sequence: 0,
     };
     let result = (|| {
-        let commits = work.commits(root, updates)?;
+        let commits = work.changed_paths_by_commit(root, updates)?;
         for (number, (commit, paths)) in commits.iter().enumerate() {
-            let source = work.snapshot(root, commit, number)?;
-            work.checks(&source, policy, paths)?;
+            let source = work.checkout_snapshot(root, commit, number)?;
+            work.check_snapshot(&source, policy, paths)?;
         }
         Ok(format!(
             "Push sanity passed for {} immutable outgoing source tip(s); hosted compilation, analyzers and tests remain separate.",
@@ -491,7 +496,7 @@ pub(super) fn check(
 mod tests {
     use super::*;
 
-    fn with_work(operation: impl FnOnce(&mut Work) -> Result<()>) -> Result<()> {
+    fn with_check_session(operation: impl FnOnce(&mut CheckSession) -> Result<()>) -> Result<()> {
         let temporary = crate::canonical_path(std::env::temp_dir())?;
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -499,7 +504,7 @@ mod tests {
             .as_nanos();
         let directory = temporary.join(format!("prism-sanity-fixture-{nonce}"));
         fs::create_dir(&directory).map_err(|error| error.to_string())?;
-        let mut work = Work {
+        let mut work = CheckSession {
             directory: directory.clone(),
             started: Instant::now(),
             sequence: 0,
@@ -512,9 +517,9 @@ mod tests {
         result
     }
 
-    fn commit(work: &mut Work, root: &Path, message: &str) -> Result<String> {
-        work.git(root, &["add", "--all"])?;
-        work.git(
+    fn commit(work: &mut CheckSession, root: &Path, message: &str) -> Result<String> {
+        work.run_git(root, &["add", "--all"])?;
+        work.run_git(
             root,
             &[
                 "-c",
@@ -531,13 +536,13 @@ mod tests {
                 message,
             ],
         )?;
-        work.commit(root, "HEAD", false)?
+        work.resolve_commit(root, "HEAD", false)?
             .ok_or_else(|| "Missing fixture commit.".into())
     }
 
     #[test]
     fn trusted_adapter_regressions_are_owned_by_foundation() -> Result<()> {
-        with_work(|work| {
+        with_check_session(|work| {
             let root = crate::canonical_path(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
             // Receipt admission is a native ARM64 operation. Other Windows
             // Foundation lanes still exercise parse-only policy isolation.
@@ -546,7 +551,7 @@ mod tests {
             } else {
                 "syntax"
             };
-            work.command(
+            work.run_command(
                 &root,
                 "pwsh.exe",
                 &[
@@ -561,7 +566,7 @@ mod tests {
                 ],
                 BTreeMap::new(),
             )?
-            .success("source-sanity adapter regressions")?;
+            .into_stdout("source-sanity adapter regressions")?;
             Ok(())
         })
     }
@@ -574,15 +579,15 @@ mod tests {
         index: Vec<u8>,
     }
 
-    fn repository(work: &mut Work) -> Result<Fixture> {
+    fn repository(work: &mut CheckSession) -> Result<Fixture> {
         let root = work.directory.join("repository");
         fs::create_dir(&root).map_err(|error| error.to_string())?;
-        work.git(&root, &["init", "--quiet"])?;
+        work.run_git(&root, &["init", "--quiet"])?;
         fs::write(root.join("file with spaces.ps1"), "function broken {")
             .map_err(|error| error.to_string())?;
         fs::write(root.join("untouched.md"), "baseline").map_err(|error| error.to_string())?;
         let broken = commit(work, &root, "broken")?;
-        work.git(
+        work.run_git(
             &root,
             &[
                 "-c",
@@ -599,7 +604,7 @@ mod tests {
                 &broken,
             ],
         )?;
-        let tag = String::from_utf8(work.git(&root, &["rev-parse", "v-broken"])?)
+        let tag = String::from_utf8(work.run_git(&root, &["rev-parse", "v-broken"])?)
             .map_err(|error| error.to_string())?
             .trim()
             .to_owned();
@@ -608,10 +613,10 @@ mod tests {
         let repaired = commit(work, &root, "repaired")?;
         fs::write(root.join("file with spaces.ps1"), "staged repair")
             .map_err(|error| error.to_string())?;
-        work.git(&root, &["add", "--all"])?;
+        work.run_git(&root, &["add", "--all"])?;
         fs::write(root.join("file with spaces.ps1"), "unstaged repair")
             .map_err(|error| error.to_string())?;
-        let index = work.git(&root, &["ls-files", "--stage", "-z"])?;
+        let index = work.run_git(&root, &["ls-files", "--stage", "-z"])?;
         Ok(Fixture {
             root,
             broken,
@@ -623,7 +628,7 @@ mod tests {
 
     #[test]
     fn immutable_tips_peel_tags_union_bases_and_preserve_owner_state() -> Result<()> {
-        with_work(|work| {
+        with_check_session(|work| {
             let Fixture {
                 root,
                 broken,
@@ -631,26 +636,26 @@ mod tests {
                 tag,
                 index,
             } = repository(work)?;
-            work.git(&root, &["replace", &broken, &repaired])?;
+            work.run_git(&root, &["replace", &broken, &repaired])?;
             let before = work.sequence;
-            let commits = work.commits(
+            let commits = work.changed_paths_by_commit(
                 &root,
                 &[
-                    Update {
-                        tip: tag.clone(),
-                        base: repaired.clone(),
+                    RefUpdate {
+                        local_oid: tag.clone(),
+                        remote_oid: repaired.clone(),
                     },
-                    Update {
-                        tip: broken.clone(),
-                        base: "f".repeat(40),
+                    RefUpdate {
+                        local_oid: broken.clone(),
+                        remote_oid: "f".repeat(40),
                     },
-                    Update {
-                        tip: repaired.clone(),
-                        base: broken.clone(),
+                    RefUpdate {
+                        local_oid: repaired.clone(),
+                        remote_oid: broken.clone(),
                     },
-                    Update {
-                        tip: tag,
-                        base: "0".repeat(40),
+                    RefUpdate {
+                        local_oid: tag,
+                        remote_oid: "0".repeat(40),
                     },
                 ],
             )?;
@@ -661,7 +666,7 @@ mod tests {
             assert!(commits[&broken].contains("untouched.md"));
             assert!(!commits[&repaired].contains("untouched.md"));
             let before = work.sequence;
-            let snapshot = work.snapshot(&root, &broken, 0)?;
+            let snapshot = work.checkout_snapshot(&root, &broken, 0)?;
             assert_eq!(work.sequence - before, 1);
             assert_eq!(
                 fs::read_to_string(snapshot.join("file with spaces.ps1"))
@@ -670,21 +675,21 @@ mod tests {
             );
             assert!(snapshot.join(".git").is_dir());
             let before = work.sequence;
-            work.checks(&snapshot, &root, &BTreeSet::from(["untouched.md".into()]))?;
+            work.check_snapshot(&snapshot, &root, &BTreeSet::from(["untouched.md".into()]))?;
             assert_eq!(work.sequence, before);
             assert_eq!(
                 fs::read_to_string(root.join("file with spaces.ps1"))
                     .map_err(|error| error.to_string())?,
                 "unstaged repair"
             );
-            assert_eq!(work.git(&root, &["ls-files", "--stage", "-z"])?, index);
+            assert_eq!(work.run_git(&root, &["ls-files", "--stage", "-z"])?, index);
             Ok(())
         })
     }
 
     #[test]
     fn rejects_non_utf8_git_paths() {
-        assert!(paths(&[b'a', 0, 0xff]).is_err());
+        assert!(parse_git_paths(&[b'a', 0, 0xff]).is_err());
     }
 
     #[test]

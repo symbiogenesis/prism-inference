@@ -14,10 +14,10 @@ use std::time::Duration;
 
 const WORKER_STACK_BYTES: usize = 512 * 1024;
 const SPIN_ITERATIONS: u32 = 32_768;
-const CHECK_WAIT_INTERVAL: Duration = Duration::from_millis(1);
+const COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const SLOT_BITS: u32 = 16;
 const SLOT_MASK: u64 = (1_u64 << SLOT_BITS) - 1;
-const GEN_MASK: u64 = (1_u64 << (64 - SLOT_BITS)) - 1;
+const GENERATION_MASK: u64 = (1_u64 << (64 - SLOT_BITS)) - 1;
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -41,7 +41,7 @@ type TaskInvoke = unsafe fn(*const (), usize);
 #[derive(Clone, Copy)]
 struct Job {
     invoke: TaskInvoke,
-    ctx: *const (),
+    task_context: *const (),
     task_count: usize,
     active_workers: usize,
 }
@@ -111,7 +111,7 @@ impl Drop for WorkerDoneGuard<'_> {
 
 struct ScopeGuard<'a, 'env, F> {
     shared: &'a Shared,
-    needed_bg: usize,
+    background_workers: usize,
     generation: u64,
     joined: bool,
     _closure: PhantomData<&'env F>,
@@ -120,9 +120,15 @@ struct ScopeGuard<'a, 'env, F> {
 impl<F> Drop for ScopeGuard<'_, '_, F> {
     fn drop(&mut self) {
         if !self.joined {
-            wait_for_workers(self.shared, self.needed_bg, self.generation, || {}, false);
+            wait_for_workers(
+                self.shared,
+                self.background_workers,
+                self.generation,
+                || {},
+                false,
+            );
         }
-        // SAFETY: All active background workers (`0..needed_bg`) for the current
+        // SAFETY: All active background workers (`0..background_workers`) for the current
         // generation have exited `Job::invoke` and stored `generation` into
         // `worker_done[worker_id]` (`Release`), and no new generation can start
         // while `dispatch_lock` remains held by the caller.
@@ -130,21 +136,21 @@ impl<F> Drop for ScopeGuard<'_, '_, F> {
     }
 }
 
-fn all_workers_done(shared: &Shared, needed_bg: usize, generation: u64) -> bool {
-    shared.worker_done[..needed_bg]
+fn all_workers_done(shared: &Shared, background_workers: usize, generation: u64) -> bool {
+    shared.worker_done[..background_workers]
         .iter()
         .all(|done| done.load(Ordering::Acquire) == generation)
 }
 
 fn wait_for_workers<W: FnMut()>(
     shared: &Shared,
-    needed_bg: usize,
+    background_workers: usize,
     generation: u64,
     mut on_wait: W,
     use_timeout: bool,
 ) {
     let mut spins = 0_u32;
-    while !all_workers_done(shared, needed_bg, generation) {
+    while !all_workers_done(shared, background_workers, generation) {
         if spins < SPIN_ITERATIONS {
             if use_timeout && spins.trailing_zeros() >= 8 {
                 on_wait();
@@ -155,7 +161,7 @@ fn wait_for_workers<W: FnMut()>(
         }
         if use_timeout {
             on_wait();
-            if all_workers_done(shared, needed_bg, generation) {
+            if all_workers_done(shared, background_workers, generation) {
                 break;
             }
         }
@@ -165,7 +171,7 @@ fn wait_for_workers<W: FnMut()>(
             .unwrap_or_else(PoisonError::into_inner);
         shared.caller_sleeping.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
-        if all_workers_done(shared, needed_bg, generation) {
+        if all_workers_done(shared, background_workers, generation) {
             shared.caller_sleeping.store(false, Ordering::Release);
             drop(guard);
             break;
@@ -173,11 +179,11 @@ fn wait_for_workers<W: FnMut()>(
         if use_timeout {
             guard = shared
                 .done_cv
-                .wait_timeout(guard, CHECK_WAIT_INTERVAL)
+                .wait_timeout(guard, COMPLETION_POLL_INTERVAL)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         } else {
-            while !all_workers_done(shared, needed_bg, generation) {
+            while !all_workers_done(shared, background_workers, generation) {
                 guard = shared
                     .done_cv
                     .wait(guard)
@@ -203,10 +209,10 @@ fn take_worker_panic(shared: &Shared) -> Option<Box<dyn Any + Send + 'static>> {
     None
 }
 
-unsafe fn invoke_task<F: Fn(usize) + Sync>(ctx: *const (), task_index: usize) {
+unsafe fn invoke_task<F: Fn(usize) + Sync>(task_context: *const (), task_index: usize) {
     // SAFETY: Caller's `ScopeGuard` keeps the referenced closure alive and pinned
     // on the calling stack until every worker thread finishes this generation.
-    let task = unsafe { &*ctx.cast::<F>() };
+    let task = unsafe { &*task_context.cast::<F>() };
     task(task_index);
 }
 
@@ -366,9 +372,9 @@ impl NativeRowPool {
         }
 
         let effective_workers = max_workers.clamp(1, self.worker_count());
-        let needed_bg = (effective_workers - 1).min(task_count.saturating_sub(1));
-        let active_workers = needed_bg + 1;
-        if needed_bg == 0 {
+        let background_workers = (effective_workers - 1).min(task_count.saturating_sub(1));
+        let active_workers = background_workers + 1;
+        if background_workers == 0 {
             on_wait();
             for index in 0..task_count {
                 task(index);
@@ -383,11 +389,11 @@ impl NativeRowPool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
 
-        let next_gen = {
+        let next_generation = {
             let _ = take_worker_panic(&self.shared);
             let job = Job {
                 invoke: invoke_task::<F>,
-                ctx: ptr::from_ref(&task).cast::<()>(),
+                task_context: ptr::from_ref(&task).cast::<()>(),
                 task_count,
                 active_workers,
             };
@@ -402,27 +408,27 @@ impl NativeRowPool {
                     .store(active_workers, Ordering::Release);
             }
             let prev_state = self.shared.dispatch_state.load(Ordering::Relaxed);
-            let mut next_gen = ((prev_state >> SLOT_BITS).wrapping_add(1)) & GEN_MASK;
-            if next_gen == 0 {
-                next_gen = 1;
+            let mut next_generation = ((prev_state >> SLOT_BITS).wrapping_add(1)) & GENERATION_MASK;
+            if next_generation == 0 {
+                next_generation = 1;
             }
-            let active = u64::try_from(needed_bg).unwrap_or(SLOT_MASK);
+            let active = u64::try_from(background_workers).unwrap_or(SLOT_MASK);
             self.shared
                 .dispatch_state
-                .store((next_gen << SLOT_BITS) | active, Ordering::Release);
+                .store((next_generation << SLOT_BITS) | active, Ordering::Release);
             fence(Ordering::SeqCst);
             if self.shared.sleeping_workers.load(Ordering::Relaxed) != 0 {
-                wake_sleeping_workers(&self.shared.worker_sleeps[..needed_bg]);
+                wake_sleeping_workers(&self.shared.worker_sleeps[..background_workers]);
             }
-            next_gen
+            next_generation
         };
 
         let mut caller_panic = None;
         {
             let mut scope_guard = ScopeGuard::<F> {
                 shared: &self.shared,
-                needed_bg,
-                generation: next_gen,
+                background_workers,
+                generation: next_generation,
                 joined: false,
                 _closure: PhantomData,
             };
@@ -433,7 +439,7 @@ impl NativeRowPool {
                     task(task_count - 1);
                     on_wait();
                 } else {
-                    task(needed_bg);
+                    task(background_workers);
                     on_wait();
                     loop {
                         let index = self.shared.next_task.fetch_add(1, Ordering::Relaxed);
@@ -448,7 +454,13 @@ impl NativeRowPool {
             if let Err(payload) = result {
                 caller_panic = Some(payload);
             } else {
-                wait_for_workers(&self.shared, needed_bg, next_gen, on_wait, true);
+                wait_for_workers(
+                    &self.shared,
+                    background_workers,
+                    next_generation,
+                    on_wait,
+                    true,
+                );
                 scope_guard.joined = true;
             }
         }
@@ -551,7 +563,7 @@ fn shutdown_workers(shared: &Shared, workers: &mut Vec<JoinHandle<()>>) {
     }
 }
 
-fn check_generation(
+fn take_new_dispatch(
     dispatch_state: &AtomicU64,
     worker_id: usize,
     seen_generation: &mut u64,
@@ -576,7 +588,7 @@ fn worker_loop(shared: &Shared, worker_id: usize) {
             if shared.shutdown.load(Ordering::Acquire) {
                 return;
             }
-            if check_generation(
+            if take_new_dispatch(
                 &shared.dispatch_state,
                 worker_id,
                 &mut seen_generation,
@@ -599,7 +611,7 @@ fn worker_loop(shared: &Shared, worker_id: usize) {
                     drop(guard);
                     return;
                 }
-                if check_generation(
+                if take_new_dispatch(
                     &shared.dispatch_state,
                     worker_id,
                     &mut seen_generation,
@@ -628,24 +640,24 @@ fn worker_loop(shared: &Shared, worker_id: usize) {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 if job.task_count <= job.active_workers {
                     if worker_id < job.task_count - 1 {
-                        // SAFETY: `worker_id < job.task_count - 1 < job.task_count`, `job.ctx`
-                        // outlives this call, and `job.invoke` matches `job.ctx`'s closure type.
-                        unsafe { (job.invoke)(job.ctx, worker_id) };
+                        // SAFETY: `worker_id < job.task_count - 1 < job.task_count`, `job.task_context`
+                        // outlives this call, and `job.invoke` matches `job.task_context`'s closure type.
+                        unsafe { (job.invoke)(job.task_context, worker_id) };
                     }
                 } else {
                     if worker_id < job.active_workers - 1 {
-                        // SAFETY: `worker_id < job.active_workers - 1 < job.task_count`, `job.ctx`
-                        // outlives this call, and `job.invoke` matches `job.ctx`'s closure type.
-                        unsafe { (job.invoke)(job.ctx, worker_id) };
+                        // SAFETY: `worker_id < job.active_workers - 1 < job.task_count`, `job.task_context`
+                        // outlives this call, and `job.invoke` matches `job.task_context`'s closure type.
+                        unsafe { (job.invoke)(job.task_context, worker_id) };
                     }
                     loop {
                         let index = shared.next_task.fetch_add(1, Ordering::Relaxed);
                         if index >= job.task_count {
                             break;
                         }
-                        // SAFETY: `index < job.task_count`, `job.ctx` outlives this call,
-                        // and `job.invoke` matches `job.ctx`'s monomorphized closure type.
-                        unsafe { (job.invoke)(job.ctx, index) };
+                        // SAFETY: `index < job.task_count`, `job.task_context` outlives this call,
+                        // and `job.invoke` matches `job.task_context`'s monomorphized closure type.
+                        unsafe { (job.invoke)(job.task_context, index) };
                     }
                 }
             }));

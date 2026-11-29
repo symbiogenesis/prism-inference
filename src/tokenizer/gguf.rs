@@ -16,9 +16,9 @@ use bonsai_gguf::{Metadata, MetadataArray, MetadataValue};
 use fancy_regex::Regex;
 use unicode_normalization_alignments::UnicodeNormalization;
 
-#[path = "gguf_charsmap.rs"]
-mod charsmap;
-use charsmap::CharsMap;
+#[path = "gguf_normalizer.rs"]
+mod normalizer;
+use normalizer::NormalizationMap;
 
 use crate::pretokenizer::Qwen35PreTokenizer;
 use crate::vocabulary::{
@@ -26,7 +26,10 @@ use crate::vocabulary::{
 };
 use crate::{Result, invalid};
 
-const LIMIT: usize = 1024 * 1024;
+const MAX_SPECIAL_TOKEN_PATTERN_BYTES: usize = 1024 * 1024;
+const MAX_BPE_MERGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ENCODE_INPUT_BYTES: usize = 1024 * 1024;
+const MAX_DECODE_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_DIAGNOSTIC_PREVIEW_BYTES: usize = 256;
 
 fn bounded_preview(text: &str) -> String {
@@ -59,12 +62,12 @@ fn validate_bpe_merge(merge: &str) -> Result<()> {
 // retain the source's lowest-ID tie. Very large tables retain the linear path
 // rather than adding unbounded automaton construction to model loading.
 #[derive(Debug)]
-struct SpecialIndex {
+struct SpecialTokenIndex {
     ids: Vec<usize>,
     matcher: Option<AhoCorasick>,
 }
 
-impl SpecialIndex {
+impl SpecialTokenIndex {
     fn new(tokens: &[String], types: &[i32], parse_special: bool) -> Self {
         let ids: Vec<_> = types
             .iter()
@@ -74,16 +77,18 @@ impl SpecialIndex {
                     .then_some(id)
             })
             .collect();
-        let matcher =
-            if ids.is_empty() || ids.iter().map(|&id| tokens[id].len()).sum::<usize>() > LIMIT {
-                None
-            } else {
-                AhoCorasick::builder()
-                    .kind(Some(AhoCorasickKind::ContiguousNFA))
-                    .match_kind(MatchKind::LeftmostLongest)
-                    .build(ids.iter().map(|&id| tokens[id].as_bytes()))
-                    .ok()
-            };
+        let matcher = if ids.is_empty()
+            || ids.iter().map(|&id| tokens[id].len()).sum::<usize>()
+                > MAX_SPECIAL_TOKEN_PATTERN_BYTES
+        {
+            None
+        } else {
+            AhoCorasick::builder()
+                .kind(Some(AhoCorasickKind::ContiguousNFA))
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(ids.iter().map(|&id| tokens[id].as_bytes()))
+                .ok()
+        };
         Self { ids, matcher }
     }
 
@@ -220,12 +225,12 @@ struct MergeScratch {
 )]
 pub struct GgufTokenizer {
     family: Family,
-    model: String,
-    pre: String,
+    tokenizer_model: String,
+    pretokenizer_name: String,
     tokens: Vec<String>,
     types: Vec<i32>,
-    specials: SpecialIndex,
-    user_defined: SpecialIndex,
+    all_special_tokens: SpecialTokenIndex,
+    user_defined_tokens: SpecialTokenIndex,
     scores: Vec<f32>,
     plamo_scores: Vec<Option<i32>>,
     lookup: HashMap<String, u32>,
@@ -236,7 +241,7 @@ pub struct GgufTokenizer {
     byte_tokens: [Option<u32>; 256],
     minimum_score: f32,
     regexes: Vec<Regex>,
-    charsmap: Option<CharsMap>,
+    normalization_map: Option<NormalizationMap>,
     bos: Option<u32>,
     eos: Option<u32>,
     unknown: Option<u32>,
@@ -291,8 +296,9 @@ impl GgufTokenizer {
         reason = "Validate all bounded GGUF arrays before constructing the tokenizer"
     )]
     pub fn from_metadata(metadata: &Metadata, count: usize) -> Result<Self> {
-        let model = text(metadata, "model").ok_or_else(|| invalid("tokenizer model missing"))?;
-        let family = match model {
+        let tokenizer_model =
+            text(metadata, "model").ok_or_else(|| invalid("tokenizer model missing"))?;
+        let family = match tokenizer_model {
             "gpt2" | "hybriddna" | "gemma4" | "whitespace" => Family::Bpe,
             "llama" => Family::Spm,
             "bert" => Family::WordPiece,
@@ -302,11 +308,11 @@ impl GgufTokenizer {
             _ => {
                 return Err(invalid(format!(
                     "unsupported tokenizer model {}",
-                    bounded_preview(model)
+                    bounded_preview(tokenizer_model)
                 )));
             }
         };
-        let pre = if model == "gemma4" {
+        let pretokenizer_name = if tokenizer_model == "gemma4" {
             "gemma4"
         } else {
             text(metadata, "pre").unwrap_or("default")
@@ -406,7 +412,7 @@ impl GgufTokenizer {
                 return Err(invalid("BPE requires STRING merges"));
             };
             if merges.len() > 1_000_000
-                || merges.iter().map(String::len).sum::<usize>() > 64 * LIMIT
+                || merges.iter().map(String::len).sum::<usize>() > MAX_BPE_MERGE_BYTES
             {
                 return Err(invalid("BPE merge metadata exceeds bound"));
             }
@@ -417,19 +423,19 @@ impl GgufTokenizer {
             }
         }
         let regexes = match family {
-            Family::Bpe => patterns(pre)?,
+            Family::Bpe => pretokenizer_patterns(pretokenizer_name)?,
             Family::WordPiece => vec![r"\p{P}|[!-/:-@\[-`{-~]|[^\s\p{P}!-/:-@\[-`{-~]+"],
             _ => Vec::new(),
         }
         .iter()
         .map(|pattern| Regex::new(pattern).map_err(Into::into))
         .collect::<Result<Vec<_>>>()?;
-        let charsmap = match metadata
+        let normalization_map = match metadata
             .get("tokenizer.ggml.precompiled_charsmap")
             .and_then(MetadataValue::as_array)
         {
-            Some(MetadataArray::U8(bytes)) => Some(CharsMap::from_bytes(bytes)?),
-            Some(MetadataArray::I8(bytes)) => Some(CharsMap::from_bytes(
+            Some(MetadataArray::U8(bytes)) => Some(NormalizationMap::from_bytes(bytes)?),
+            Some(MetadataArray::I8(bytes)) => Some(NormalizationMap::from_bytes(
                 &bytes.iter().map(|v| v.to_ne_bytes()[0]).collect::<Vec<_>>(),
             )?),
             None => None,
@@ -447,18 +453,18 @@ impl GgufTokenizer {
             "normalizer.lowercase",
             family == Family::WordPiece,
         )?;
-        let specials = SpecialIndex::new(tokens, &types, true);
-        let user_defined = SpecialIndex::new(tokens, &types, false);
+        let all_special_tokens = SpecialTokenIndex::new(tokens, &types, true);
+        let user_defined_tokens = SpecialTokenIndex::new(tokens, &types, false);
         let nfc = flag(metadata, "normalizer.nfc", false)?;
         let eog_tokens = crate::special_tokens::explicit_eog_token_ids(metadata, count)?;
         Ok(Self {
             family,
-            model: model.to_owned(),
-            pre: pre.to_owned(),
+            tokenizer_model: tokenizer_model.to_owned(),
+            pretokenizer_name: pretokenizer_name.to_owned(),
             tokens: tokens.clone(),
             types,
-            specials,
-            user_defined,
+            all_special_tokens,
+            user_defined_tokens,
             scores,
             plamo_scores,
             lookup,
@@ -469,7 +475,7 @@ impl GgufTokenizer {
             byte_tokens,
             minimum_score,
             regexes,
-            charsmap,
+            normalization_map,
             bos: id(metadata, "bos", bos, count)?,
             eos: id(metadata, "eos", eos, count)?,
             unknown: id(metadata, "unknown", unk, count)?,
@@ -477,7 +483,8 @@ impl GgufTokenizer {
             add_bos: flag(
                 metadata,
                 "add_bos_token",
-                family == Family::Spm || matches!(pre, "llama3" | "llama-v3" | "llama-bpe"),
+                family == Family::Spm
+                    || matches!(pretokenizer_name, "llama3" | "llama-v3" | "llama-bpe"),
             )?,
             add_eos: flag(metadata, "add_eos_token", family == Family::Unigram)?,
             prefix_space: flag(
@@ -486,11 +493,13 @@ impl GgufTokenizer {
                 family == Family::Spm || family == Family::Unigram,
             )?,
             remove_spaces: flag(metadata, "remove_extra_whitespaces", false)?,
-            escape_spaces: family == Family::Spm || family == Family::Unigram || pre == "gemma4",
+            escape_spaces: family == Family::Spm
+                || family == Family::Unigram
+                || pretokenizer_name == "gemma4",
             lowercase,
             strip_accents: flag(metadata, "normalizer.strip_accents", lowercase)?,
             nfc,
-            ignore_merges: matches!(pre, "llama3" | "llama-v3" | "llama-bpe"),
+            ignore_merges: matches!(pretokenizer_name, "llama3" | "llama-v3" | "llama-bpe"),
             eog_tokens,
         })
     }
@@ -536,7 +545,7 @@ impl GgufTokenizer {
     /// Rejects malformed UTF-8, input/output limits, unavailable byte fallback,
     /// and missing enabled boundary IDs.
     pub fn encode(&self, bytes: &[u8], add_special: bool, parse_special: bool) -> Result<Vec<u32>> {
-        if bytes.len() > LIMIT {
+        if bytes.len() > MAX_ENCODE_INPUT_BYTES {
             return Err(invalid("tokenizer input exceeds byte limit"));
         }
         let text = match std::str::from_utf8(bytes) {
@@ -557,7 +566,7 @@ impl GgufTokenizer {
         while offset < text.len() {
             let remaining = &text[offset..];
             let special = self
-                .special_index(parse_special)
+                .special_token_index(parse_special)
                 .find(&self.tokens, remaining.as_bytes());
             let end = special.map_or(text.len(), |(position, _)| offset + position);
             if end > offset {
@@ -605,7 +614,7 @@ impl GgufTokenizer {
         let mut offset = 0;
         while offset < bytes.len() {
             let special = self
-                .special_index(parse_special)
+                .special_token_index(parse_special)
                 .find(&self.tokens, &bytes[offset..]);
             let end = special.map_or(bytes.len(), |(position, _)| offset + position);
             if end > offset {
@@ -638,11 +647,11 @@ impl GgufTokenizer {
         Ok(output)
     }
 
-    const fn special_index(&self, parse_special: bool) -> &SpecialIndex {
+    const fn special_token_index(&self, parse_special: bool) -> &SpecialTokenIndex {
         if parse_special {
-            &self.specials
+            &self.all_special_tokens
         } else {
-            &self.user_defined
+            &self.user_defined_tokens
         }
     }
 
@@ -789,7 +798,7 @@ impl GgufTokenizer {
     }
 
     fn bpe(&self, input: &str, output: &mut Vec<u32>) -> Result<()> {
-        if self.model == "hybriddna" && input.contains("<dna>") {
+        if self.tokenizer_model == "hybriddna" && input.contains("<dna>") {
             return self.dna(input, output);
         }
         let normalized: Cow<'_, str> = if self.nfc && !input.is_ascii() {
@@ -802,7 +811,7 @@ impl GgufTokenizer {
         } else {
             normalized
         };
-        let pieces = if self.pre == "qwen35" {
+        let pieces = if self.pretokenizer_name == "qwen35" {
             Qwen35PreTokenizer::new().split(&text)?
         } else {
             let mut pieces = vec![text.as_ref()];
@@ -830,14 +839,15 @@ impl GgufTokenizer {
         };
         let mut scratch = MergeScratch::default();
         for piece in pieces {
-            let encoded = if self.pre == "gemma4" || self.model == "whitespace" {
-                piece.to_owned()
-            } else {
-                piece
-                    .bytes()
-                    .map(|byte| self.byte_alphabet[usize::from(byte)])
-                    .collect()
-            };
+            let encoded =
+                if self.pretokenizer_name == "gemma4" || self.tokenizer_model == "whitespace" {
+                    piece.to_owned()
+                } else {
+                    piece
+                        .bytes()
+                        .map(|byte| self.byte_alphabet[usize::from(byte)])
+                        .collect()
+                };
             if self.ignore_merges
                 && let Some(&id) = self.lookup.get(&encoded)
             {
@@ -912,7 +922,7 @@ impl GgufTokenizer {
             let piece = &text[nodes[index].start..nodes[index].end];
             if let Some(&id) = self.lookup.get(piece) {
                 output.push(id);
-            } else if ranked && self.pre != "gemma4" {
+            } else if ranked && self.pretokenizer_name != "gemma4" {
                 // The pinned BPE fallback looks up each raw UTF-8 byte of
                 // the encoded symbol and emits only existing spellings. Some
                 // vocabularies (Falcon's control bytes) omit alphabet symbols;
@@ -1028,9 +1038,9 @@ impl GgufTokenizer {
     }
 
     fn unigram(&self, input: &str, output: &mut Vec<u32>) -> Result<()> {
-        let mut text = self.charsmap.as_ref().map_or_else(
+        let mut text = self.normalization_map.as_ref().map_or_else(
             || Ok(input.to_owned()),
-            |charsmap| charsmap.normalize(input),
+            |normalization_map| normalization_map.normalize(input),
         )?;
         if self.remove_spaces {
             text = text
@@ -1234,7 +1244,11 @@ impl GgufTokenizer {
             return Ok(());
         }
         match self.family {
-            Family::Bpe if self.pre != "gemma4" && self.model != "whitespace" && kind == 1 => {
+            Family::Bpe
+                if self.pretokenizer_name != "gemma4"
+                    && self.tokenizer_model != "whitespace"
+                    && kind == 1 =>
+            {
                 for character in token.chars() {
                     output.push(decode_character(character)?);
                 }
@@ -1268,7 +1282,7 @@ impl GgufTokenizer {
         let mut output = Vec::new();
         for &id in ids {
             self.append_piece(id, unparse_special, &mut output)?;
-            if output.len() > LIMIT {
+            if output.len() > MAX_DECODE_OUTPUT_BYTES {
                 return Err(invalid("tokenizer decoded bytes exceed bound"));
             }
         }
@@ -1350,10 +1364,10 @@ fn unescape_rwkv(token: &str) -> Result<Vec<u8>> {
     clippy::unicode_not_nfc,
     reason = "Preserve the pinned upstream regex scalar ranges exactly"
 )]
-fn patterns(pre: &str) -> Result<Vec<&'static str>> {
+fn pretokenizer_patterns(pretokenizer_name: &str) -> Result<Vec<&'static str>> {
     let gpt = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
     let llama = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-    Ok(match pre {
+    Ok(match pretokenizer_name {
         "qwen35" => vec![],
         "gpt-2" | "phi-2" | "mpt" | "olmo" | "jais" | "jina-v2-es" | "jina-v2-de"
         | "jina-v2-code" | "jina-v1-en" | "roberta-bpe" => vec![gpt],
@@ -1443,7 +1457,7 @@ mod tests {
         let types = [4, 4, 3, 4, 2, 3, 4, 4, 4];
         let fragments: &[&[u8]] = &[b"", b"a", b"ab", b"b", "é".as_bytes(), b"\0", b"\xff"];
         for parse_special in [false, true] {
-            let mut index = SpecialIndex::new(&tokens, &types, parse_special);
+            let mut index = SpecialTokenIndex::new(&tokens, &types, parse_special);
             assert!(index.matcher.is_some());
             for use_matcher in [true, false] {
                 if !use_matcher {
@@ -1473,11 +1487,11 @@ mod tests {
                 }
             }
         }
-        let empty = SpecialIndex::new(&tokens, &[1; 9], true);
+        let empty = SpecialTokenIndex::new(&tokens, &[1; 9], true);
         assert!(empty.matcher.is_none());
         assert_eq!(empty.find(&tokens, b"aba"), None);
-        let oversized = ["x".repeat(LIMIT + 1)];
-        let linear = SpecialIndex::new(&oversized, &[4], true);
+        let oversized = ["x".repeat(MAX_SPECIAL_TOKEN_PATTERN_BYTES + 1)];
+        let linear = SpecialTokenIndex::new(&oversized, &[4], true);
         assert!(linear.matcher.is_none());
         assert_eq!(
             linear.find(&oversized, oversized[0].as_bytes()),
@@ -1653,7 +1667,7 @@ mod tests {
         assert!(preview.len() <= MAX_DIAGNOSTIC_PREVIEW_BYTES);
         assert!(preview.ends_with("..."));
 
-        let err_pre = patterns(&long)
+        let err_pre = pretokenizer_patterns(&long)
             .err()
             .ok_or_else(|| invalid("expected unsupported pretokenizer error"))?;
         let pre_preview = err_pre

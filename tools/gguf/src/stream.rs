@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
-use crate::inspect::{scalar_width, stock_tensor_layout};
+use crate::inspect::{metadata_scalar_bytes, tensor_block_layout};
 use crate::{MetadataArray, MetadataValue};
 
 const MIN_HEADER_BYTES: u64 = 24;
@@ -226,7 +226,7 @@ struct StreamReader<'a, R, C: ?Sized> {
     reader: BufReader<&'a mut R>,
     position: u64,
     file_bytes: u64,
-    remaining_budget: usize,
+    remaining_metadata_budget: usize,
     retained_string_array_bytes: usize,
     policy: &'a IndexPolicy<'a>,
     cancel: &'a mut C,
@@ -234,9 +234,9 @@ struct StreamReader<'a, R, C: ?Sized> {
 }
 
 impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
-    fn charge(&mut self, bytes: usize) -> io::Result<()> {
-        self.remaining_budget = self
-            .remaining_budget
+    fn charge_metadata_budget(&mut self, bytes: usize) -> io::Result<()> {
+        self.remaining_metadata_budget = self
+            .remaining_metadata_budget
             .checked_sub(bytes)
             .ok_or_else(invalid)?;
         Ok(())
@@ -256,7 +256,7 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
         Ok(())
     }
 
-    fn need(&self, bytes: u64) -> io::Result<()> {
+    fn check_read_bounds(&self, bytes: u64) -> io::Result<()> {
         if bytes > self.file_bytes.saturating_sub(self.position) {
             return Err(invalid());
         }
@@ -266,22 +266,22 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
     fn read_bytes<const N: usize>(&mut self) -> io::Result<[u8; N]> {
         check_cancel(self.cancel)?;
         let len = u64::try_from(N).map_err(|_| invalid())?;
-        self.need(len)?;
+        self.check_read_bounds(len)?;
         let mut buf = [0_u8; N];
         self.reader.read_exact(&mut buf)?;
         self.position = self.position.checked_add(len).ok_or_else(invalid)?;
         Ok(buf)
     }
 
-    fn u32(&mut self) -> io::Result<u32> {
+    fn read_u32(&mut self) -> io::Result<u32> {
         Ok(u32::from_le_bytes(self.read_bytes()?))
     }
 
-    fn u64(&mut self) -> io::Result<u64> {
+    fn read_u64(&mut self) -> io::Result<u64> {
         Ok(u64::from_le_bytes(self.read_bytes()?))
     }
 
-    fn f32(&mut self) -> io::Result<f32> {
+    fn read_f32(&mut self) -> io::Result<f32> {
         let value = f32::from_le_bytes(self.read_bytes()?);
         if self.policy.reject_nonfinite_floats && !value.is_finite() {
             return Err(invalid());
@@ -289,7 +289,7 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
         Ok(value)
     }
 
-    fn f64(&mut self) -> io::Result<f64> {
+    fn read_f64(&mut self) -> io::Result<f64> {
         let value = f64::from_le_bytes(self.read_bytes()?);
         if self.policy.reject_nonfinite_floats && !value.is_finite() {
             return Err(invalid());
@@ -297,7 +297,7 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
         Ok(value)
     }
 
-    fn boolean(&mut self) -> io::Result<bool> {
+    fn read_boolean(&mut self) -> io::Result<bool> {
         match self.read_bytes::<1>()?[0] {
             0 => Ok(false),
             1 => Ok(true),
@@ -307,7 +307,7 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
 
     fn skip(&mut self, bytes: u64) -> io::Result<()> {
         check_cancel(self.cancel)?;
-        self.need(bytes)?;
+        self.check_read_bounds(bytes)?;
         let delta = i64::try_from(bytes).map_err(|_| invalid())?;
         let next = self.position.checked_add(bytes).ok_or_else(invalid)?;
         self.reader.seek_relative(delta)?;
@@ -316,7 +316,7 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
     }
 
     fn validate_bool_bytes(&mut self, mut count: u64) -> io::Result<()> {
-        self.need(count)?;
+        self.check_read_bounds(count)?;
         let mut buf = [0_u8; 1024];
         while count > 0 {
             check_cancel(self.cancel)?;
@@ -332,17 +332,17 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
         Ok(())
     }
 
-    fn text_into_scratch(&mut self, limit: usize, reject_nul: bool) -> io::Result<()> {
-        let count_u64 = self.u64()?;
+    fn read_string_into_scratch(&mut self, limit: usize, reject_nul: bool) -> io::Result<()> {
+        let count_u64 = self.read_u64()?;
         let count = usize::try_from(count_u64).map_err(|_| invalid())?;
         if count > limit {
             return Err(invalid());
         }
-        self.need(count_u64)?;
+        self.check_read_bounds(count_u64)?;
         let charge = count
             .checked_add(self.policy.string_overhead_bytes)
             .ok_or_else(invalid)?;
-        self.charge(charge)?;
+        self.charge_metadata_budget(charge)?;
         self.scratch.clear();
         if count > self.scratch.capacity() {
             self.scratch
@@ -360,8 +360,8 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
         Ok(())
     }
 
-    fn text(&mut self, limit: usize, reject_nul: bool) -> io::Result<String> {
-        self.text_into_scratch(limit, reject_nul)?;
+    fn read_string(&mut self, limit: usize, reject_nul: bool) -> io::Result<String> {
+        self.read_string_into_scratch(limit, reject_nul)?;
         let mut value = String::new();
         value
             .try_reserve_exact(self.scratch.len())
@@ -377,13 +377,13 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
             1 => MetadataValue::I8(i8::from_le_bytes(self.read_bytes()?)),
             2 => MetadataValue::U16(u16::from_le_bytes(self.read_bytes()?)),
             3 => MetadataValue::I16(i16::from_le_bytes(self.read_bytes()?)),
-            4 => MetadataValue::U32(self.u32()?),
+            4 => MetadataValue::U32(self.read_u32()?),
             5 => MetadataValue::I32(i32::from_le_bytes(self.read_bytes()?)),
-            6 => MetadataValue::F32(self.f32()?),
-            7 => MetadataValue::Bool(self.boolean()?),
-            10 => MetadataValue::U64(self.u64()?),
+            6 => MetadataValue::F32(self.read_f32()?),
+            7 => MetadataValue::Bool(self.read_boolean()?),
+            10 => MetadataValue::U64(self.read_u64()?),
             11 => MetadataValue::I64(i64::from_le_bytes(self.read_bytes()?)),
-            12 => MetadataValue::F64(self.f64()?),
+            12 => MetadataValue::F64(self.read_f64()?),
             _ => return Err(invalid()),
         })
     }
@@ -394,7 +394,7 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
         mut read: impl FnMut(&mut Self) -> io::Result<T>,
     ) -> io::Result<Vec<T>> {
         let bytes = count.checked_mul(size_of::<T>()).ok_or_else(invalid)?;
-        self.charge(bytes)?;
+        self.charge_metadata_budget(bytes)?;
         let mut values = Vec::new();
         values.try_reserve_exact(count).map_err(|_| invalid())?;
         for _ in 0..count {
@@ -404,24 +404,26 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
     }
 
     fn read_array(&mut self, key: &str) -> io::Result<IndexValue> {
-        let element_type_id = self.u32()?;
-        let count_u64 = self.u64()?;
+        let element_type_id = self.read_u32()?;
+        let count_u64 = self.read_u64()?;
         if count_u64 > self.policy.max_array_items {
             return Err(invalid());
         }
         let count = usize::try_from(count_u64).map_err(|_| invalid())?;
         if element_type_id == 8 {
             let min_bytes = count_u64.checked_mul(8).ok_or_else(invalid)?;
-            self.need(min_bytes)?;
+            self.check_read_bounds(min_bytes)?;
             let retain = (self.policy.retain_string_array)(key);
             if retain {
                 if self.policy.charge_string_array_slots {
-                    self.charge(count.checked_mul(size_of::<String>()).ok_or_else(invalid)?)?;
+                    self.charge_metadata_budget(
+                        count.checked_mul(size_of::<String>()).ok_or_else(invalid)?,
+                    )?;
                 }
                 let mut strings = Vec::new();
                 strings.try_reserve_exact(count).map_err(|_| invalid())?;
                 for _ in 0..count {
-                    let s = self.text(
+                    let s = self.read_string(
                         self.policy.max_array_string_bytes,
                         self.policy.reject_interior_nul_strings,
                     )?;
@@ -433,7 +435,7 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
                 )));
             }
             for _ in 0..count {
-                self.text_into_scratch(
+                self.read_string_into_scratch(
                     self.policy.max_array_string_bytes,
                     self.policy.reject_interior_nul_strings,
                 )?;
@@ -444,9 +446,9 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
             });
         }
         // GGUF prohibits nested arrays (`type_id = 9` inside an array).
-        let width = scalar_width(element_type_id).ok_or_else(invalid)?;
+        let width = metadata_scalar_bytes(element_type_id).ok_or_else(invalid)?;
         let payload_u64 = count_u64.checked_mul(width).ok_or_else(invalid)?;
-        self.need(payload_u64)?;
+        self.check_read_bounds(payload_u64)?;
         if (self.policy.retain_scalar_array)(key, element_type_id) {
             let array = match element_type_id {
                 0 => MetadataArray::U8(
@@ -461,24 +463,24 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
                 3 => MetadataArray::I16(self.read_scalar_array(count, |reader| {
                     Ok(i16::from_le_bytes(reader.read_bytes()?))
                 })?),
-                4 => MetadataArray::U32(self.read_scalar_array(count, Self::u32)?),
+                4 => MetadataArray::U32(self.read_scalar_array(count, Self::read_u32)?),
                 5 => MetadataArray::I32(self.read_scalar_array(count, |reader| {
                     Ok(i32::from_le_bytes(reader.read_bytes()?))
                 })?),
-                6 => MetadataArray::F32(self.read_scalar_array(count, Self::f32)?),
-                7 => MetadataArray::Bool(self.read_scalar_array(count, Self::boolean)?),
-                10 => MetadataArray::U64(self.read_scalar_array(count, Self::u64)?),
+                6 => MetadataArray::F32(self.read_scalar_array(count, Self::read_f32)?),
+                7 => MetadataArray::Bool(self.read_scalar_array(count, Self::read_boolean)?),
+                10 => MetadataArray::U64(self.read_scalar_array(count, Self::read_u64)?),
                 11 => MetadataArray::I64(self.read_scalar_array(count, |reader| {
                     Ok(i64::from_le_bytes(reader.read_bytes()?))
                 })?),
-                12 => MetadataArray::F64(self.read_scalar_array(count, Self::f64)?),
+                12 => MetadataArray::F64(self.read_scalar_array(count, Self::read_f64)?),
                 _ => return Err(invalid()),
             };
             return Ok(IndexValue::Metadata(MetadataValue::Array(array)));
         }
         if self.policy.charge_skipped_scalar_arrays {
             let payload_usize = usize::try_from(payload_u64).map_err(|_| invalid())?;
-            self.charge(payload_usize)?;
+            self.charge_metadata_budget(payload_usize)?;
         }
         if element_type_id == 7 {
             self.validate_bool_bytes(count_u64)?;
@@ -492,10 +494,10 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
     }
 
     fn read_value(&mut self, key: &str) -> io::Result<IndexValue> {
-        let type_id = self.u32()?;
+        let type_id = self.read_u32()?;
         match type_id {
             8 => {
-                let s = self.text(
+                let s = self.read_string(
                     self.policy.max_string_bytes,
                     self.policy.reject_interior_nul_strings,
                 )?;
@@ -510,12 +512,12 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
         if &self.read_bytes::<4>()? != b"GGUF" {
             return Err(invalid());
         }
-        let version = self.u32()?;
+        let version = self.read_u32()?;
         if version != 3 && !(self.policy.allow_v2 && version == 2) {
             return Err(invalid());
         }
-        let tensor_count = self.u64()?;
-        let metadata_count = self.u64()?;
+        let tensor_count = self.read_u64()?;
+        let metadata_count = self.read_u64()?;
         if (!self.policy.allow_zero_tensors && tensor_count == 0)
             || (!self.policy.allow_zero_metadata && metadata_count == 0)
             || tensor_count > self.policy.max_tensors
@@ -532,8 +534,8 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
     ) -> io::Result<(BTreeMap<String, IndexValue>, u64)> {
         let mut metadata = BTreeMap::new();
         for _ in 0..metadata_count {
-            self.charge(self.policy.kv_overhead_bytes)?;
-            let key = self.text(
+            self.charge_metadata_budget(self.policy.kv_overhead_bytes)?;
+            let key = self.read_string(
                 self.policy.max_key_bytes,
                 self.policy.reject_interior_nul_keys,
             )?;
@@ -577,12 +579,12 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
     ) -> io::Result<BTreeMap<String, IndexedTensor>> {
         let mut tensors = BTreeMap::new();
         for _ in 0..tensor_count {
-            self.charge(self.policy.tensor_overhead_bytes)?;
-            let name = self.text(
+            self.charge_metadata_budget(self.policy.tensor_overhead_bytes)?;
+            let name = self.read_string(
                 self.policy.max_key_bytes,
                 self.policy.reject_interior_nul_keys,
             )?;
-            let dimension_count = self.u32()?;
+            let dimension_count = self.read_u32()?;
             if name.is_empty() || tensors.contains_key(&name) || !(1..=4).contains(&dimension_count)
             {
                 return Err(invalid());
@@ -591,22 +593,22 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
                 Vec::with_capacity(usize::try_from(dimension_count).map_err(|_| invalid())?);
             let mut elements = 1_u64;
             for _ in 0..dimension_count {
-                let size = self.u64()?;
+                let size = self.read_u64()?;
                 if size == 0 || i64::try_from(size).is_err() {
                     return Err(invalid());
                 }
                 elements = elements.checked_mul(size).ok_or_else(invalid)?;
                 dimensions.push(size);
             }
-            let type_id = self.u32()?;
-            let relative_offset = self.u64()?;
+            let type_id = self.read_u32()?;
+            let relative_offset = self.read_u64()?;
             if let Some(allowed) = self.policy.allowed_tensor_types
                 && !allowed.contains(&type_id)
             {
                 return Err(invalid());
             }
             let (block, block_bytes) =
-                stock_tensor_layout(type_id, self.policy.prism_dialect).ok_or_else(invalid)?;
+                tensor_block_layout(type_id, self.policy.prism_dialect).ok_or_else(invalid)?;
             if !dimensions[0].is_multiple_of(block) || !relative_offset.is_multiple_of(alignment) {
                 return Err(invalid());
             }
@@ -727,7 +729,7 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
             version,
             alignment,
             data_offset,
-            remaining_budget: self.remaining_budget,
+            remaining_budget: self.remaining_metadata_budget,
             metadata,
             tensors,
         })
@@ -773,7 +775,7 @@ pub fn read_index_cancellable<R: Read + Seek>(
         reader: BufReader::with_capacity(BUFFER_BYTES, source),
         position: 0,
         file_bytes,
-        remaining_budget: policy.metadata_budget,
+        remaining_metadata_budget: policy.metadata_budget,
         retained_string_array_bytes: 0,
         policy,
         cancel,

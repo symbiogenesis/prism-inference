@@ -261,17 +261,23 @@ fn compute_token_confidence<const VALIDATE: bool>(
     logits: &[f32],
     chosen: u32,
     top_k: usize,
-    top_buf: &mut Vec<Candidate>,
+    confidence_buffer: &mut Vec<Candidate>,
 ) -> Result<TokenConfidence> {
     let max_logit = if top_k > 0 {
         if VALIDATE {
-            top_k_logits(logits, top_k, top_buf)?;
+            top_k_logits(logits, top_k, confidence_buffer)?;
         } else {
-            top_k_finite_logits(FiniteLogits::from_validated(logits)?, top_k, top_buf)?;
+            top_k_finite_logits(
+                FiniteLogits::from_validated(logits)?,
+                top_k,
+                confidence_buffer,
+            )?;
         }
-        top_buf.first().map_or(f32::NEG_INFINITY, |c| c.logit)
+        confidence_buffer
+            .first()
+            .map_or(f32::NEG_INFINITY, |c| c.logit)
     } else {
-        top_buf.clear();
+        confidence_buffer.clear();
         let mut max_val = f32::NEG_INFINITY;
         for &logit in logits {
             if VALIDATE && !logit.is_finite() {
@@ -293,7 +299,7 @@ fn compute_token_confidence<const VALIDATE: bool>(
         .ok_or_else(|| invalid("Swift sampler selected out-of-range token"))?;
     let logprob = f64_to_f32(f64::from(chosen_logit) - log_z);
 
-    let top_logprobs = top_buf
+    let top_logprobs = confidence_buffer
         .iter()
         .filter_map(|candidate| {
             u32::try_from(candidate.id)
@@ -640,15 +646,15 @@ impl SwiftSampler {
             self.sample_custom::<VALIDATE>(logits)?
         };
         if let Some(top_k_logprobs) = self.config.top_logprobs {
-            let mut top_buf = std::mem::take(&mut self.confidence_backing);
-            let res = compute_token_confidence::<false>(
+            let mut confidence_buffer = std::mem::take(&mut self.confidence_backing);
+            let confidence = compute_token_confidence::<false>(
                 logits,
                 token,
                 usize::from(top_k_logprobs),
-                &mut top_buf,
+                &mut confidence_buffer,
             );
-            self.confidence_backing = top_buf;
-            self.last_confidence = Some(res?);
+            self.confidence_backing = confidence_buffer;
+            self.last_confidence = Some(confidence?);
         }
         self.accept_sampled_token(token)?;
         Ok(token)
@@ -732,7 +738,7 @@ impl SwiftSampler {
                 self.build_sparse_adjusted_logits(logits);
             }
             let mut backing = std::mem::take(&mut self.backing);
-            let res = if has_history_stages {
+            let selection = if has_history_stages {
                 top_k_adjusted_logits::<VALIDATE>(
                     logits,
                     keep,
@@ -744,7 +750,7 @@ impl SwiftSampler {
             } else {
                 top_k_finite_logits(FiniteLogits::from_validated(logits)?, keep, &mut backing)
             };
-            if let Err(error) = res {
+            if let Err(error) = selection {
                 self.backing = backing;
                 return Err(error);
             }

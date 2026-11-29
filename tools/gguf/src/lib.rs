@@ -49,7 +49,7 @@ const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 const HASH_BUFFER_BYTES: usize = 1_048_576;
 const MIN_MAPPED_MODEL_BYTES: u64 = 4 * 1024 * 1024;
 
-pub(crate) fn bad(message: impl Into<String>) -> Error {
+pub(crate) fn invalid_data(message: impl Into<String>) -> Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.into()).into()
 }
 
@@ -64,7 +64,7 @@ fn open_read(path: &Path) -> Result<File> {
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(bad("GGUF: a regular input file is required."));
+        return Err(invalid_data("GGUF: a regular input file is required."));
     }
     Ok(file)
 }
@@ -104,7 +104,7 @@ pub(crate) fn hash_range(file: &mut File, start: u64, length: u64) -> Result<Str
     result
 }
 
-fn verify_maybe_mapped(
+fn verify_with_optional_mapping(
     file: &mut File,
     expected_bytes: u64,
     expected_sha256: &str,
@@ -113,30 +113,30 @@ fn verify_maybe_mapped(
         || expected_sha256.len() != 64
         || !expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
-        return Err(bad(
+        return Err(invalid_data(
             "GGUF: a positive byte count and 64-digit SHA-256 are required.",
         ));
     }
     if file.metadata()?.len() != expected_bytes {
-        return Err(bad("GGUF: artifact size mismatch."));
+        return Err(invalid_data("GGUF: artifact size mismatch."));
     }
     if expected_bytes >= MIN_MAPPED_MODEL_BYTES
         && let Some(mapped) = MappedReadOnlyFile::try_map(file, expected_bytes)?
     {
         let actual_hex = bytes_hex(mapped.sha256()?);
         if !actual_hex.eq_ignore_ascii_case(expected_sha256) {
-            return Err(bad("GGUF: artifact SHA-256 mismatch."));
+            return Err(invalid_data("GGUF: artifact SHA-256 mismatch."));
         }
         return Ok(Some(mapped));
     }
     if !hash_range(file, 0, expected_bytes)?.eq_ignore_ascii_case(expected_sha256) {
-        return Err(bad("GGUF: artifact SHA-256 mismatch."));
+        return Err(invalid_data("GGUF: artifact SHA-256 mismatch."));
     }
     Ok(None)
 }
 
-fn verify(file: &mut File, expected_bytes: u64, expected_sha256: &str) -> Result<()> {
-    let _ = verify_maybe_mapped(file, expected_bytes, expected_sha256)?;
+fn verify_file(file: &mut File, expected_bytes: u64, expected_sha256: &str) -> Result<()> {
+    let _ = verify_with_optional_mapping(file, expected_bytes, expected_sha256)?;
     Ok(())
 }
 
@@ -156,7 +156,7 @@ pub fn read_vocabulary(
     memory_limit: usize,
 ) -> Result<Metadata> {
     let mut file = open_read(path)?;
-    verify(&mut file, expected_bytes, expected_sha256)?;
+    verify_file(&mut file, expected_bytes, expected_sha256)?;
     Ok(inspect::inspect_vocabulary(&mut file, path, memory_limit)?.metadata)
 }
 
@@ -191,7 +191,7 @@ impl VerifiedModel {
         memory_limit: usize,
     ) -> Result<Self> {
         let mut file = open_read(path)?;
-        let mapped = verify_maybe_mapped(&mut file, expected_bytes, expected_sha256)?;
+        let mapped = verify_with_optional_mapping(&mut file, expected_bytes, expected_sha256)?;
         let inspection = inspect::inspect_retained(&mut file, path, dialect, Some(memory_limit))?;
         Ok(Self {
             file,
@@ -260,16 +260,18 @@ impl VerifiedModel {
             .inspection
             .tensors
             .get(index)
-            .ok_or_else(|| bad("GGUF: tensor index is out of bounds."))?;
+            .ok_or_else(|| invalid_data("GGUF: tensor index is out of bounds."))?;
         let length = usize::try_from(tensor.bytes)?;
         if length > max_bytes {
-            return Err(bad("GGUF: tensor payload exceeds remaining memory budget."));
+            return Err(invalid_data(
+                "GGUF: tensor payload exceeds remaining memory budget.",
+            ));
         }
         let offset = self
             .inspection
             .data_offset
             .checked_add(tensor.offset)
-            .ok_or_else(|| bad("GGUF: tensor payload offset overflow."))?;
+            .ok_or_else(|| invalid_data("GGUF: tensor payload offset overflow."))?;
         self.file.seek(SeekFrom::Start(offset))?;
         if length > dst.capacity() {
             dst.try_reserve_exact(length)?;
@@ -297,16 +299,18 @@ impl VerifiedModel {
             .inspection
             .tensors
             .get(index)
-            .ok_or_else(|| bad("GGUF: tensor index is out of bounds."))?;
+            .ok_or_else(|| invalid_data("GGUF: tensor index is out of bounds."))?;
         let length = usize::try_from(tensor.bytes)?;
         if length > max_bytes {
-            return Err(bad("GGUF: tensor payload exceeds remaining memory budget."));
+            return Err(invalid_data(
+                "GGUF: tensor payload exceeds remaining memory budget.",
+            ));
         }
         let offset = self
             .inspection
             .data_offset
             .checked_add(tensor.offset)
-            .ok_or_else(|| bad("GGUF: tensor payload offset overflow."))?;
+            .ok_or_else(|| invalid_data("GGUF: tensor payload offset overflow."))?;
         let offset = usize::try_from(offset)?;
         Ok(Some(mapped.slice(offset, length)?))
     }
@@ -332,15 +336,15 @@ pub fn inspect(
     expected_sha256: &str,
 ) -> Result<Value> {
     if census && dialect != PRISM_DIALECT {
-        return Err(bad(
+        return Err(invalid_data(
             "GGUF: PQ2 census requires the explicitly pinned Prism dialect.",
         ));
     }
     let mut file = open_read(path)?;
-    verify(&mut file, expected_bytes, expected_sha256)?;
+    verify_file(&mut file, expected_bytes, expected_sha256)?;
     let mut inspection = inspect::inspect(&mut file, path, dialect)?;
     if census {
-        inspection.report["Pq2Census"] = census::census(&mut file, &inspection)?;
+        inspection.report["Pq2Census"] = census::count_pq2_symbols(&mut file, &inspection)?;
         inspection.report["TensorPayloadRead"] = true.into();
     }
     inspection.report["ArtifactSha256"] = expected_sha256.to_ascii_lowercase().into();
@@ -367,35 +371,35 @@ pub fn export_ptq1(
     timeout: Duration,
 ) -> Result<Value> {
     if timeout < Duration::from_secs(1) || timeout > Duration::from_hours(1) {
-        return Err(bad(
+        return Err(invalid_data(
             "GGUF: export deadline must be between one second and one hour.",
         ));
     }
     if fs::exists(output)? {
-        return Err(bad("GGUF: output must name a new file."));
+        return Err(invalid_data("GGUF: output must name a new file."));
     }
     let mut file = open_read(source)?;
-    verify(&mut file, expected_bytes, expected_sha256)?;
+    verify_file(&mut file, expected_bytes, expected_sha256)?;
     let inspection = inspect::inspect(&mut file, source, PRISM_DIALECT)?;
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let mut partial_name = output.as_os_str().to_os_string();
     partial_name.push(format!(".partial-{}-{nonce}", std::process::id()));
     let partial = std::path::PathBuf::from(partial_name);
     let result = (|| {
-        let mut report = export::export(&mut file, &partial, &inspection, timeout)?;
+        let mut report = export::write_ptq1_export(&mut file, &partial, &inspection, timeout)?;
         let mut exported = open_read(&partial)?;
         let output_bytes = report["OutputBytes"]
             .as_u64()
-            .ok_or_else(|| bad("missing output size"))?;
+            .ok_or_else(|| invalid_data("missing output size"))?;
         let output_hash = report["OutputSha256"]
             .as_str()
-            .ok_or_else(|| bad("missing output hash"))?;
-        verify(&mut exported, output_bytes, output_hash)?;
+            .ok_or_else(|| invalid_data("missing output hash"))?;
+        verify_file(&mut exported, output_bytes, output_hash)?;
         let checked = inspect::inspect(&mut exported, &partial, PRISM_DIALECT)?;
         if checked.report["TokenizerMetadataSha256"] != inspection.report["TokenizerMetadataSha256"]
             || checked.report["TensorCount"] != inspection.report["TensorCount"]
         {
-            return Err(bad("GGUF: export metadata identity differs."));
+            return Err(invalid_data("GGUF: export metadata identity differs."));
         }
         let output_artifact = serde_json::json!({
             "role": "ptq1-export",
@@ -417,7 +421,7 @@ pub fn export_ptq1(
         Ok(report)
     })();
     result.map_err(|error: Error| {
-        bad(format!(
+        invalid_data(format!(
             "{error} Partial artifact (retained if created): {}",
             path_basename(&partial, "export.partial")
         ))

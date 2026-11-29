@@ -1,6 +1,6 @@
 //! Direct controls for private GDN staging, independent of SIMD dispatch fallback.
 
-use super::super::{ChunkInput, StateStepInput, dot_scalar, scalar_add_scaled};
+use super::super::{ChunkTokenInput, StateStepInput, dot_scalar, scalar_add_scaled};
 use crate::{Result, invalid};
 
 fn bits(values: &[f32]) -> Vec<u32> {
@@ -27,7 +27,7 @@ fn mutable_rows<const ROWS: usize>(state: &mut [f32], width: usize) -> Result<[&
 
 fn oracle_row(
     state: &mut [f32],
-    inputs: &[ChunkInput<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     row: usize,
     stride: usize,
     output: &mut [f32],
@@ -362,7 +362,7 @@ fn grouped_from(
     state: &mut [f32],
     rows: usize,
     width: usize,
-    inputs: &[ChunkInput<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     output: &mut [f32],
 ) -> Result<bool> {
     Ok(if rows == 4 {
@@ -392,7 +392,7 @@ fn grouped_in_place(
     state: &mut [f32],
     rows: usize,
     width: usize,
-    inputs: &[ChunkInput<'_>],
+    inputs: &[ChunkTokenInput<'_>],
 ) -> Result<bool> {
     Ok(if rows == 4 {
         super::step_four_rows_tokens_in_place(mutable_rows(state, width)?, inputs, 0)
@@ -447,7 +447,7 @@ fn pinned_gdn_grouped_finite_masks_keep_late_failures_atomic() -> Result<()> {
                         assert_eq!(bits(&decode_state), untouched);
 
                         for count in [1, 8, 32] {
-                            let ordinary = ChunkInput {
+                            let ordinary = ChunkTokenInput {
                                 query: &query,
                                 key: &key,
                                 value: &token_values,
@@ -455,7 +455,7 @@ fn pinned_gdn_grouped_finite_masks_keep_late_failures_atomic() -> Result<()> {
                                 beta: 0.625,
                             };
                             let mut inputs = vec![ordinary; count];
-                            inputs[count - 1] = ChunkInput {
+                            inputs[count - 1] = ChunkTokenInput {
                                 query: &failing_query,
                                 key: &failing_key,
                                 value: &failing_values,
@@ -499,7 +499,7 @@ fn pinned_gdn_grouped_finite_masks_replay_original_row_failure_bits() -> Result<
                 failing_key[width - 1] = 4.0;
                 let mut failing_values = token_values.clone();
                 failing_values[failure_row] = f32::MAX;
-                let ordinary = ChunkInput {
+                let ordinary = ChunkTokenInput {
                     query: &query,
                     key: &key,
                     value: &token_values,
@@ -509,7 +509,7 @@ fn pinned_gdn_grouped_finite_masks_replay_original_row_failure_bits() -> Result<
                 let inputs = [
                     ordinary,
                     ordinary,
-                    ChunkInput {
+                    ChunkTokenInput {
                         key: &failing_key,
                         value: &failing_values,
                         ..ordinary
@@ -576,8 +576,8 @@ fn pinned_gdn_staged_rows_match_independent_scalar_bits() -> Result<()> {
         let mut token_values = values(width);
         token_values[0] = -0.0;
         for count in [0, 1, 3, 8, 16, 32, 64] {
-            let inputs: Vec<ChunkInput<'_>> = (0..count)
-                .map(|token| ChunkInput {
+            let inputs: Vec<ChunkTokenInput<'_>> = (0..count)
+                .map(|token| ChunkTokenInput {
                     query: &query,
                     key: &key,
                     value: &token_values,
@@ -632,7 +632,7 @@ fn pinned_gdn_staged_group_failure_keeps_destinations_untouched() -> Result<()> 
                     }
                     _ => failing_query[width - 1] = f32::NAN,
                 }
-                let ordinary = ChunkInput {
+                let ordinary = ChunkTokenInput {
                     query: &query,
                     key: &key,
                     value: &token_values,
@@ -642,7 +642,7 @@ fn pinned_gdn_staged_group_failure_keeps_destinations_untouched() -> Result<()> 
                 let inputs = [
                     ordinary,
                     ordinary,
-                    ChunkInput {
+                    ChunkTokenInput {
                         query: &failing_query,
                         key: &failing_key,
                         value: &failing_values,
@@ -693,7 +693,7 @@ fn pinned_gdn_staged_single_row_retains_late_failure_bits() -> Result<()> {
                 }
                 _ => failing_query[width - 1] = f32::NAN,
             }
-            let ordinary = ChunkInput {
+            let ordinary = ChunkTokenInput {
                 query: &query,
                 key: &key,
                 value: &token_values,
@@ -703,7 +703,7 @@ fn pinned_gdn_staged_single_row_retains_late_failure_bits() -> Result<()> {
             let inputs = [
                 ordinary,
                 ordinary,
-                ChunkInput {
+                ChunkTokenInput {
                     query: &failing_query,
                     key: &failing_key,
                     value: &failing_values,
@@ -742,8 +742,8 @@ fn pinned_gdn_multitoken_single_row_capacities_match_independent_scalar_bits() -
         query.reverse();
         let token_values = [-0.0];
         for count in [0, 1, 3, 8, 16, 32, 64] {
-            let inputs: Vec<ChunkInput<'_>> = (0..count)
-                .map(|token| ChunkInput {
+            let inputs: Vec<ChunkTokenInput<'_>> = (0..count)
+                .map(|token| ChunkTokenInput {
                     query: &query,
                     key: &key,
                     value: &token_values,
@@ -811,7 +811,7 @@ fn pinned_gdn_multitoken_capacities_preserve_refusal() -> Result<()> {
         let key = values(width);
         let query = values(width);
         let token_values = values(width);
-        let inputs = [ChunkInput {
+        let inputs = [ChunkTokenInput {
             query: &query,
             key: &key,
             value: &token_values,
@@ -983,7 +983,7 @@ fn x1_gdn_prefill_four_row_phases_match_scalar_and_repeated_decode_bits() -> Res
                 })
                 .collect();
             let inputs: Vec<_> = (0..count)
-                .map(|token| ChunkInput {
+                .map(|token| ChunkTokenInput {
                     key: &keys[token],
                     query: &queries[token],
                     value: &token_values[token],
@@ -1065,7 +1065,7 @@ fn x1_gdn_prefill_second_phase_late_failure_keeps_all_destinations_untouched() -
                         }
                     }
                     let inputs: Vec<_> = (0..count)
-                        .map(|token| ChunkInput {
+                        .map(|token| ChunkTokenInput {
                             key: &keys[token],
                             query: &queries[token],
                             value: &token_values[token],
@@ -1319,7 +1319,7 @@ fn pinned_gdn_neon_dot_pair_eight_rows_tokens_matches_single_zero_ulp() -> Resul
         for count in [1_usize, 2, 3, 4, 5, 7, 8, 15, 16, 31, 32] {
             let mut key_dots = [[f32::NAN; 8]; 32];
             let mut query_dots = [[f32::NAN; 8]; 32];
-            assert!(super::dot_pair_eight_rows_tokens_major(
+            assert!(super::dot_pair_eight_rows_token_major(
                 states,
                 &all_pairs[..count],
                 &mut key_dots,

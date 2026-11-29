@@ -108,7 +108,7 @@ fn shared_logits_capture_restore_and_unique_steps_preserve_storage_and_bits() ->
     assert_eq!(runtime.logits.as_ptr(), second_pointer);
     assert_eq!(runtime.decoder.initial_capacities, [0, 0, 257]);
 
-    assert_eq!(runtime.prepare(&[1, 4], &|| Ok(()))?, 1);
+    assert_eq!(runtime.prepare_prompt_prefix(&[1, 4], &|| Ok(()))?, 1);
     assert_eq!(runtime.logits.as_ptr(), first_pointer);
     assert!(Arc::ptr_eq(&runtime.logits, &runtime.checkpoints[0].logits));
     assert_eq!(bits(&runtime.logits), expected);

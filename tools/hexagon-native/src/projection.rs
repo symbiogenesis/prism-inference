@@ -266,9 +266,9 @@ pub(crate) fn request_counts(
         return Err(Error::Contract);
     }
     let mut result = request(sequence);
-    put32(&mut result, 8, buffers);
-    put32(&mut result, 12, tensors);
-    put32(&mut result, 16, operations);
+    write_u32_le(&mut result, 8, buffers);
+    write_u32_le(&mut result, 12, tensors);
+    write_u32_le(&mut result, 16, operations);
     Ok(result)
 }
 
@@ -397,7 +397,7 @@ pub(crate) fn image(
     bytes.fill(0);
     let fixed = compute::q2_framing_header(base, fd);
     bytes[..1024].copy_from_slice(&fixed);
-    put64(
+    write_u64_le(
         bytes,
         8,
         u64::try_from(bytes.len()).map_err(|_| Error::Contract)?,
@@ -413,36 +413,36 @@ pub(crate) fn image(
         (184, rows * 8),
         (188, rows * 8),
     ] {
-        put32(
+        write_u32_le(
             bytes,
             offset,
             u32::try_from(value).map_err(|_| Error::Contract)?,
         );
     }
-    put64(
+    write_u64_le(
         bytes,
         80,
         u64::try_from(active.activation).map_err(|_| Error::Contract)?,
     );
-    put64(
+    write_u64_le(
         bytes,
         136,
         u64::try_from(active.output).map_err(|_| Error::Contract)?,
     );
     bytes[1024..1024 + weights.len()].copy_from_slice(weights);
     for (index, value) in activation.iter().flatten().enumerate() {
-        put32(bytes, active.activation + index * 4, value.to_bits());
+        write_u32_le(bytes, active.activation + index * 4, value.to_bits());
     }
     for index in 0..rows * 2 {
-        put32(bytes, active.output + index * 4, 0x7fc0_ae51);
+        write_u32_le(bytes, active.output + index * 4, 0x7fc0_ae51);
     }
     Ok(active)
 }
 
-fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+fn write_u32_le(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
-fn put64(bytes: &mut [u8], offset: usize, value: u64) {
+fn write_u64_le(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
@@ -487,7 +487,7 @@ mod tests {
         let mut bytes = [0; compute::COMPUTE_RESPONSE_BYTES];
         bytes[..8].copy_from_slice(&42_u64.to_le_bytes());
         for (offset, value) in [(24, 1_u32), (28, 1), (32, 3), (36, 1)] {
-            put32(&mut bytes, offset, value);
+            write_u32_le(&mut bytes, offset, value);
         }
         assert!(response_valid(&bytes, 42));
         assert!(!response_valid(&bytes, 41));
@@ -512,8 +512,8 @@ mod tests {
             &three_op_req[8..24],
             &[1, 0, 0, 0, 9, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]
         );
-        put32(&mut bytes, 32, 12);
-        put32(&mut bytes, 36, 4);
+        write_u32_le(&mut bytes, 32, 12);
+        write_u32_le(&mut bytes, 36, 4);
         assert!(response_batch_valid(&bytes, 42, 4));
         assert!(!response_batch_valid(&bytes, 41, 4));
         assert!(!response_valid(&bytes, 42));
@@ -523,8 +523,8 @@ mod tests {
             &batch10_req[8..24],
             &[1, 0, 0, 0, 30, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0]
         );
-        put32(&mut bytes, 32, 30);
-        put32(&mut bytes, 36, 10);
+        write_u32_le(&mut bytes, 32, 30);
+        write_u32_le(&mut bytes, 36, 10);
         assert!(response_batch_valid(&bytes, 42, 10));
         assert!(!response_batch_valid(&bytes, 42, 4));
         let multi_buf_req = request_batch_buffers(11, 2, 2)?;
@@ -534,9 +534,9 @@ mod tests {
         );
         assert!(request_batch_buffers(11, 2, 0).is_err());
         assert!(request_batch_buffers(11, 2, 5).is_err());
-        put32(&mut bytes, 28, 2);
-        put32(&mut bytes, 32, 6);
-        put32(&mut bytes, 36, 2);
+        write_u32_le(&mut bytes, 28, 2);
+        write_u32_le(&mut bytes, 32, 6);
+        write_u32_le(&mut bytes, 36, 2);
         assert!(response_batch_buffers_valid(&bytes, 42, 2, 2));
         assert!(!response_batch_buffers_valid(&bytes, 42, 2, 1));
         Ok(())
@@ -561,7 +561,7 @@ mod tests {
             let mut reply = [0; compute::COMPUTE_RESPONSE_BYTES];
             reply[..8].copy_from_slice(&71_u64.to_le_bytes());
             for (offset, value) in [(24, 1_u32), (28, 4), (32, tensors), (36, operations)] {
-                put32(&mut reply, offset, value);
+                write_u32_le(&mut reply, offset, value);
             }
             assert!(response_counts_valid(&reply, 71, operations, tensors, 4));
             assert!(!response_counts_valid(&reply, 72, operations, tensors, 4));

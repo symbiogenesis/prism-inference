@@ -9,7 +9,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 
-type ToFloat = unsafe extern "C" fn(*const c_void, *mut f32, i64);
+type Dequantize = unsafe extern "C" fn(*const c_void, *mut f32, i64);
 type GetTraits = unsafe extern "C" fn(i32) -> *const TypeTraits;
 
 // Pinned ggml/include/ggml.h: the one-byte C bool and seven padding bytes
@@ -21,7 +21,7 @@ struct TypeTraits {
     interleave: i64,
     type_size: usize,
     quantized: u8,
-    to_float: Option<ToFloat>,
+    to_float: Option<Dequantize>,
     from_float: *const c_void,
 }
 
@@ -48,12 +48,12 @@ impl Drop for Library {
     }
 }
 
-fn decoder(
+fn load_dequantizer(
     get_traits: GetTraits,
     type_id: i32,
     expected_name: &CStr,
     expected_bytes: usize,
-) -> Result<ToFloat, String> {
+) -> Result<Dequantize, String> {
     // SAFETY: the export belongs to the verified pinned ggml-base DLL, whose
     // reviewed C ABI accepts these valid registered type IDs (142 and 143).
     let pointer = unsafe { get_traits(type_id) };
@@ -86,7 +86,7 @@ fn decoder(
     clippy::redundant_pub_crate,
     reason = "binary implementation modules intentionally expose only to their parent"
 )]
-pub(super) fn run(runtime: &Path) -> Result<usize, String> {
+pub(super) fn check_native_codec(runtime: &Path) -> Result<usize, String> {
     let path = runtime.join("ggml-base.dll");
     if !path.is_file() {
         return Err("The fully verified native codec library is missing.".into());
@@ -117,21 +117,21 @@ pub(super) fn run(runtime: &Path) -> Result<usize, String> {
     // both pointer types share the Windows ARM64 function-pointer ABI.
     let get_traits =
         unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, GetTraits>(address) };
-    let pq2 = decoder(get_traits, 142, c"pq2_0", 34)?;
-    let ptq1 = decoder(get_traits, 143, c"ptq1_0", 28)?;
+    let dequantize_pq2 = load_dequantizer(get_traits, 142, c"pq2_0", 34)?;
+    let dequantize_ptq1 = load_dequantizer(get_traits, 143, c"ptq1_0", 28)?;
     super::vectors::check_vectors(|source, packed| {
         let source = NativeBlock(*source);
         let packed = NativeBlock(*packed);
-        let mut original = [0.0; 128];
-        let mut repacked = [0.0; 128];
+        let mut pq2_values = [0.0; 128];
+        let mut ptq1_values = [0.0; 128];
         // SAFETY: the reviewed PQ2 decoder reads exactly one 34-byte block
         // aligned for its uint16_t scale and writes exactly 128 FP32 elements
         // into the disjoint live destination array.
-        unsafe { pq2(source.0.as_ptr().cast(), original.as_mut_ptr(), 128) };
+        unsafe { dequantize_pq2(source.0.as_ptr().cast(), pq2_values.as_mut_ptr(), 128) };
         // SAFETY: the reviewed PTQ1 decoder reads exactly one 28-byte block
         // aligned for its uint16_t scale and writes exactly 128 FP32 elements
         // into the disjoint live destination array.
-        unsafe { ptq1(packed.0.as_ptr().cast(), repacked.as_mut_ptr(), 128) };
-        Ok((original, repacked))
+        unsafe { dequantize_ptq1(packed.0.as_ptr().cast(), ptq1_values.as_mut_ptr(), 128) };
+        Ok((pq2_values, ptq1_values))
     })
 }

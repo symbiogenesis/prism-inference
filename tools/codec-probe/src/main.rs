@@ -19,10 +19,10 @@ mod supervise;
 
 const RUNTIME_COMMIT: &str = "73bfe6cc485554822f80c473a3c0c4f25e80f41b";
 
-fn run_native(runtime: &Path) -> Result<usize, String> {
+fn check_native_codec(runtime: &Path) -> Result<usize, String> {
     #[cfg(all(windows, target_arch = "aarch64"))]
     {
-        native::run(runtime)
+        native::check_native_codec(runtime)
     }
     #[cfg(not(all(windows, target_arch = "aarch64")))]
     {
@@ -31,7 +31,7 @@ fn run_native(runtime: &Path) -> Result<usize, String> {
     }
 }
 
-fn execute() -> Result<serde_json::Value, String> {
+fn run_probe() -> Result<serde_json::Value, String> {
     let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let native_child = arguments
         .first()
@@ -42,7 +42,7 @@ fn execute() -> Result<serde_json::Value, String> {
     if !native_child {
         #[cfg(all(windows, target_arch = "aarch64"))]
         {
-            return supervise::run(&arguments);
+            return supervise::run_supervised_probe(&arguments);
         }
         #[cfg(not(all(windows, target_arch = "aarch64")))]
         {
@@ -66,7 +66,7 @@ fn execute() -> Result<serde_json::Value, String> {
             "Use expanded absolute paths and the exact pinned runtime commit directory.".into(),
         );
     }
-    let blocks = run_native(runtime)?;
+    let blocks = check_native_codec(runtime)?;
     let result = serde_json::json!({
         "Status": "native-fp32-bit-parity-passed", "SyntheticBlocks": blocks,
         "Fp32Values": blocks * 128, "NativePq2Type": 142, "NativePtq1Type": 143,
@@ -87,7 +87,7 @@ fn execute() -> Result<serde_json::Value, String> {
 }
 
 fn main() -> ExitCode {
-    match execute() {
+    match run_probe() {
         Ok(value) => {
             let mut output = std::io::stdout().lock();
             if serde_json::to_writer(&mut output, &value).is_err()

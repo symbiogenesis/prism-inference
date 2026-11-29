@@ -304,7 +304,7 @@ fn dot_pair_two_rows_four_tokens(
 /// to 32 tokens, batching two state rows by four tokens and writing `[token][row]` slices.
 /// Results are bit-exact with `dot_pair_eight_rows`.
 #[inline]
-pub(super) fn dot_pair_eight_rows_tokens_major(
+pub(super) fn dot_pair_eight_rows_token_major(
     states: [&[f32]; 8],
     tokens: &[(&[f32], &[f32])],
     key_dots: &mut [[f32; 8]; 32],
@@ -892,7 +892,7 @@ fn flush_blocks(state: &mut [f32], blocks: &[[f32x4<Neon>; 4]], count: usize) {
 pub(super) fn step_row_tokens_from(
     previous: &[f32],
     state: &mut [f32],
-    inputs: &[super::ChunkInput<'_>],
+    inputs: &[super::ChunkTokenInput<'_>],
     row: usize,
     stride: usize,
     scale: f32,
@@ -909,7 +909,7 @@ pub(super) fn step_row_tokens_from(
 fn step_row_tokens_from_blocks<const BLOCKS: usize>(
     previous: &[f32],
     state: &mut [f32],
-    inputs: &[super::ChunkInput<'_>],
+    inputs: &[super::ChunkTokenInput<'_>],
     row: usize,
     stride: usize,
     scale: f32,
@@ -1228,7 +1228,7 @@ fn update_four_rows_blocks_masked<const BLOCKS: usize>(
 pub(super) fn step_four_rows_tokens_from(
     previous: [&[f32]; 4],
     states: [&mut [f32]; 4],
-    inputs: &[super::ChunkInput<'_>],
+    inputs: &[super::ChunkTokenInput<'_>],
     row: usize,
     stride: usize,
     scale: f32,
@@ -1251,7 +1251,7 @@ pub(super) fn step_four_rows_tokens_from(
 fn step_four_rows_tokens_from_blocks<const BLOCKS: usize>(
     previous: [&[f32]; 4],
     states: [&mut [f32]; 4],
-    inputs: &[super::ChunkInput<'_>],
+    inputs: &[super::ChunkTokenInput<'_>],
     row: usize,
     stride: usize,
     scale: f32,
@@ -1449,7 +1449,7 @@ fn step_eight_rows_from_blocks<const BLOCKS: usize>(
 pub(super) fn try_step_head_provisional(
     previous: &[f32],
     state: &mut [f32],
-    input: super::ChunkInput<'_>,
+    input: super::ChunkTokenInput<'_>,
     scale: f32,
     output: &mut [f32],
 ) -> Option<Result<()>> {
@@ -1583,7 +1583,7 @@ fn step_eight_rows_into(
 pub(super) fn step_eight_rows_tokens_from(
     previous: [&[f32]; 8],
     states: [&mut [f32]; 8],
-    inputs: &[super::ChunkInput<'_>],
+    inputs: &[super::ChunkTokenInput<'_>],
     row: usize,
     stride: usize,
     scale: f32,
@@ -1604,7 +1604,7 @@ pub(super) fn step_eight_rows_tokens_from(
 pub(super) fn try_step_head_tokens_from(
     previous: &[f32],
     state: &mut [f32],
-    inputs: &[super::ChunkInput<'_>],
+    inputs: &[super::ChunkTokenInput<'_>],
     scale: f32,
     output: &mut [f32],
 ) -> Option<Result<()>> {
@@ -1673,7 +1673,7 @@ pub(super) fn try_step_head_tokens_from(
 fn step_eight_rows_tokens_from_blocks<const BLOCKS: usize>(
     previous: [&[f32]; 8],
     states: [&mut [f32]; 8],
-    inputs: &[super::ChunkInput<'_>],
+    inputs: &[super::ChunkTokenInput<'_>],
     row: usize,
     stride: usize,
     scale: f32,
@@ -1702,7 +1702,7 @@ fn step_eight_rows_tokens_from_selected<const BLOCKS: usize>(
     neon: Neon,
     previous: [&[f32]; 8],
     states: [&mut [f32]; 8],
-    inputs: &[super::ChunkInput<'_>],
+    inputs: &[super::ChunkTokenInput<'_>],
     row: usize,
     stride: usize,
     scale: f32,
@@ -1791,7 +1791,7 @@ fn step_eight_rows_tokens_from_selected<const BLOCKS: usize>(
 #[inline]
 pub(super) fn step_four_rows_tokens_in_place(
     states: [&mut [f32]; 4],
-    inputs: &[super::ChunkInput<'_>],
+    inputs: &[super::ChunkTokenInput<'_>],
     row: usize,
 ) -> bool {
     if states[0].len() <= 128 {
@@ -1804,7 +1804,7 @@ pub(super) fn step_four_rows_tokens_in_place(
 #[inline]
 fn step_four_rows_tokens_in_place_blocks<const BLOCKS: usize>(
     states: [&mut [f32]; 4],
-    inputs: &[super::ChunkInput<'_>],
+    inputs: &[super::ChunkTokenInput<'_>],
     row: usize,
 ) -> bool {
     let Some(neon) = fearless_simd::Level::baseline().as_neon() else {
@@ -1921,7 +1921,7 @@ fn step_four_rows_tokens_in_place_blocks<const BLOCKS: usize>(
 #[inline]
 pub(super) fn step_eight_rows_tokens_in_place(
     states: [&mut [f32]; 8],
-    inputs: &[super::ChunkInput<'_>],
+    inputs: &[super::ChunkTokenInput<'_>],
     row: usize,
 ) -> bool {
     if states[0].len() <= 128 {
@@ -1934,7 +1934,7 @@ pub(super) fn step_eight_rows_tokens_in_place(
 #[inline]
 fn step_eight_rows_tokens_in_place_blocks<const BLOCKS: usize>(
     states: [&mut [f32]; 8],
-    inputs: &[super::ChunkInput<'_>],
+    inputs: &[super::ChunkTokenInput<'_>],
     row: usize,
 ) -> bool {
     let Some(neon) = fearless_simd::Level::baseline().as_neon() else {
@@ -2271,7 +2271,7 @@ pub(super) fn step_four_rows_state_only_tokens_from(
 pub(super) fn gdn_wy_update_eight_rows_token_major(
     states: [&[f32]; 8],
     last_cumulative: f32,
-    inputs: &[super::ChunkInput<'_>],
+    inputs: &[super::ChunkTokenInput<'_>],
     scaled_deltas: &[[f32; 8]; 32],
     matrix_rows: [&mut [f32]; 8],
 ) -> bool {
@@ -2356,7 +2356,7 @@ pub(super) fn gdn_wy_update_eight_rows_token_major(
 
 #[cfg(test)]
 mod two_row_provisional_tests {
-    use super::super::ChunkInput;
+    use super::super::ChunkTokenInput;
     use super::{step_eight_rows_provisional, try_step_head_provisional};
     use crate::Result;
 
@@ -2406,7 +2406,7 @@ mod two_row_provisional_tests {
 
             let mut head_state = vec![f32::NAN; 8 * width];
             let mut head_out = [0.0_f32; 8];
-            let input = ChunkInput {
+            let input = ChunkTokenInput {
                 key: &key,
                 query: &query,
                 value: &values,
@@ -2434,7 +2434,7 @@ mod two_row_provisional_tests {
             bad_vals[5] = f32::NAN;
             let mut replay_state = vec![f32::NAN; 8 * width];
             let mut replay_out = [0.0_f32; 8];
-            let bad_input = ChunkInput {
+            let bad_input = ChunkTokenInput {
                 key: &key,
                 query: &query,
                 value: &bad_vals,
@@ -2458,7 +2458,7 @@ mod two_row_provisional_tests {
 #[cfg(test)]
 mod pinned_gdn_neon_tokens_zero_ulp_tests {
     use super::super::dot_scalar;
-    use super::{dot_pair_eight_rows, dot_pair_eight_rows_tokens_major};
+    use super::{dot_pair_eight_rows, dot_pair_eight_rows_token_major};
     use crate::{Result, invalid};
 
     fn pattern_values(count: usize, seed_init: u32) -> Vec<f32> {
@@ -2506,7 +2506,7 @@ mod pinned_gdn_neon_tokens_zero_ulp_tests {
             for count in [1_usize, 2, 3, 4, 5, 7, 13, 16, 29, 32] {
                 let mut tok_major_k = [[f32::NAN; 8]; 32];
                 let mut tok_major_q = [[f32::NAN; 8]; 32];
-                assert!(dot_pair_eight_rows_tokens_major(
+                assert!(dot_pair_eight_rows_token_major(
                     states,
                     &pairs[..count],
                     &mut tok_major_k,

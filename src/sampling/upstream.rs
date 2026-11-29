@@ -636,7 +636,7 @@ pub(super) fn top_k_logits(
     keep: usize,
     backing: &mut Vec<Candidate>,
 ) -> Result<()> {
-    top_k_logits_inner::<true>(logits, keep, &[], backing)
+    select_top_k_logits::<true>(logits, keep, &[], backing)
 }
 
 pub(super) fn top_k_finite_logits(
@@ -644,7 +644,7 @@ pub(super) fn top_k_finite_logits(
     keep: usize,
     backing: &mut Vec<Candidate>,
 ) -> Result<()> {
-    top_k_logits_inner::<false>(logits.as_slice(), keep, &[], backing)
+    select_top_k_logits::<false>(logits.as_slice(), keep, &[], backing)
 }
 
 pub(super) fn top_k_adjusted_logits<const VALIDATE: bool>(
@@ -653,7 +653,7 @@ pub(super) fn top_k_adjusted_logits<const VALIDATE: bool>(
     adjusted: &[(usize, f32)],
     backing: &mut Vec<Candidate>,
 ) -> Result<()> {
-    top_k_logits_inner::<VALIDATE>(logits, keep, adjusted, backing)
+    select_top_k_logits::<VALIDATE>(logits, keep, adjusted, backing)
 }
 
 fn init_top_k_heap<const VALIDATE: bool>(
@@ -664,7 +664,7 @@ fn init_top_k_heap<const VALIDATE: bool>(
 ) -> Result<usize> {
     backing.clear();
     backing.try_reserve_exact(keep)?;
-    let mut t_cursor = 0_usize;
+    let mut adjustment_index = 0_usize;
     for (index, &raw_logit) in logits[..keep].iter().enumerate() {
         if VALIDATE && !raw_logit.is_finite() {
             backing.clear();
@@ -672,12 +672,12 @@ fn init_top_k_heap<const VALIDATE: bool>(
                 "Swift sampling requires the complete finite pinned vocabulary",
             ));
         }
-        while t_cursor < adjusted.len() && adjusted[t_cursor].0 < index {
-            t_cursor += 1;
+        while adjustment_index < adjusted.len() && adjusted[adjustment_index].0 < index {
+            adjustment_index += 1;
         }
-        let logit = if t_cursor < adjusted.len() && adjusted[t_cursor].0 == index {
-            let adj = adjusted[t_cursor].1;
-            t_cursor += 1;
+        let logit = if adjustment_index < adjusted.len() && adjusted[adjustment_index].0 == index {
+            let adj = adjusted[adjustment_index].1;
+            adjustment_index += 1;
             adj
         } else {
             raw_logit
@@ -689,10 +689,10 @@ fn init_top_k_heap<const VALIDATE: bool>(
         });
     }
     make_top_k_heap(backing);
-    Ok(t_cursor)
+    Ok(adjustment_index)
 }
 
-fn top_k_logits_inner<const VALIDATE: bool>(
+fn select_top_k_logits<const VALIDATE: bool>(
     logits: &[f32],
     keep: usize,
     adjusted: &[(usize, f32)],
@@ -701,18 +701,18 @@ fn top_k_logits_inner<const VALIDATE: bool>(
     if keep == 0 || keep > 128 || keep > logits.len() || logits.len() > MAX_CANDIDATES {
         return Err(invalid("bounded logit top-k extent is invalid"));
     }
-    let mut t_cursor = init_top_k_heap::<VALIDATE>(logits, keep, adjusted, backing)?;
+    let mut adjustment_index = init_top_k_heap::<VALIDATE>(logits, keep, adjusted, backing)?;
     let tail = &logits[keep..];
     let (blocks, remainder) = tail.as_chunks::<16>();
     for (block_index, block) in blocks.iter().enumerate() {
         let base = keep + block_index * 16;
-        let mut lanes = super::selection::candidate_lanes::<VALIDATE>(block, backing[0].logit);
-        let t_block_start = t_cursor;
-        while t_cursor < adjusted.len() && adjusted[t_cursor].0 < base + 16 {
-            lanes |= 1_u64 << (adjusted[t_cursor].0 - base);
-            t_cursor += 1;
+        let mut lanes = super::selection::candidate_lane_mask::<VALIDATE>(block, backing[0].logit);
+        let first_adjustment = adjustment_index;
+        while adjustment_index < adjusted.len() && adjusted[adjustment_index].0 < base + 16 {
+            lanes |= 1_u64 << (adjusted[adjustment_index].0 - base);
+            adjustment_index += 1;
         }
-        let touched_in_block = &adjusted[t_block_start..t_cursor];
+        let block_adjustments = &adjusted[first_adjustment..adjustment_index];
         while lanes != 0 {
             let offset = usize::try_from(lanes.trailing_zeros())?;
             lanes &= lanes - 1;
@@ -724,10 +724,10 @@ fn top_k_logits_inner<const VALIDATE: bool>(
                 ));
             }
             let token_idx = base + offset;
-            let logit = if touched_in_block.is_empty() {
+            let logit = if block_adjustments.is_empty() {
                 raw_logit
             } else {
-                touched_in_block
+                block_adjustments
                     .iter()
                     .find(|&&(id, _)| id == token_idx)
                     .map_or(raw_logit, |&(_, adj)| adj)
@@ -751,16 +751,17 @@ fn top_k_logits_inner<const VALIDATE: bool>(
             ));
         }
         let token_idx = base + offset;
-        while t_cursor < adjusted.len() && adjusted[t_cursor].0 < token_idx {
-            t_cursor += 1;
+        while adjustment_index < adjusted.len() && adjusted[adjustment_index].0 < token_idx {
+            adjustment_index += 1;
         }
-        let logit = if t_cursor < adjusted.len() && adjusted[t_cursor].0 == token_idx {
-            let adj = adjusted[t_cursor].1;
-            t_cursor += 1;
-            adj
-        } else {
-            raw_logit
-        };
+        let logit =
+            if adjustment_index < adjusted.len() && adjusted[adjustment_index].0 == token_idx {
+                let adj = adjusted[adjustment_index].1;
+                adjustment_index += 1;
+                adj
+            } else {
+                raw_logit
+            };
         if logit > backing[0].logit {
             let value = Candidate {
                 id: i32::try_from(token_idx)?,

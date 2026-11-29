@@ -250,21 +250,21 @@ impl QueueComputeReport {
     }
 }
 
-fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+fn write_u16_le(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
-fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+fn write_u32_le(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
-fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
+fn write_u64_le(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
-fn get_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(
         bytes.get(offset..offset + 4)?.try_into().ok()?,
     ))
 }
-fn get_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_le_bytes(
         bytes.get(offset..offset + 8)?.try_into().ok()?,
     ))
@@ -274,32 +274,32 @@ pub(crate) fn start_wire(queue_id: u64) -> [u8; 48] {
     let mut bytes = [0; 48];
     // sess_id=0, one HVX, HMX disabled, default VTCM request, 64KiB mapping
     // budget and explicit balanced power mode. No inherited runtime override.
-    put_u64(&mut bytes, 8, queue_id);
-    put_u32(&mut bytes, 16, 1);
-    put_u64(&mut bytes, 32, 65_536);
-    put_u32(&mut bytes, 40, 4);
+    write_u64_le(&mut bytes, 8, queue_id);
+    write_u32_le(&mut bytes, 16, 1);
+    write_u64_le(&mut bytes, 32, 65_536);
+    write_u32_le(&mut bytes, 40, 4);
     bytes
 }
 
 pub(crate) fn request_wire() -> [u8; COMPUTE_REQUEST_BYTES] {
     let mut bytes = [0; COMPUTE_REQUEST_BYTES];
-    put_u64(&mut bytes, 0, 1);
-    put_u32(&mut bytes, 8, 1);
-    put_u32(&mut bytes, 12, 3);
-    put_u32(&mut bytes, 16, 1);
+    write_u64_le(&mut bytes, 0, 1);
+    write_u32_le(&mut bytes, 8, 1);
+    write_u32_le(&mut bytes, 12, 3);
+    write_u32_le(&mut bytes, 16, 1);
     bytes
 }
 
 fn tensor(bytes: &mut [u8], offset: usize, data: u64, size: u32, ti: u16, rows: u32, flags: u32) {
-    put_u64(bytes, offset, data);
-    put_u32(bytes, offset + 8, size);
-    put_u32(bytes, offset + 12, flags);
-    put_u16(bytes, offset + 22, ti);
+    write_u64_le(bytes, offset, data);
+    write_u32_le(bytes, offset + 8, size);
+    write_u32_le(bytes, offset + 12, flags);
+    write_u16_le(bytes, offset + 22, ti);
     for (i, value) in [32, rows, 1, 1].into_iter().enumerate() {
-        put_u32(bytes, offset + 24 + i * 4, value);
+        write_u32_le(bytes, offset + 24 + i * 4, value);
     }
     for (i, value) in [4, 128, rows * 128, rows * 128].into_iter().enumerate() {
-        put_u32(bytes, offset + 40 + i * 4, value);
+        write_u32_le(bytes, offset + 40 + i * 4, value);
     }
 }
 
@@ -309,32 +309,32 @@ fn f32_framing_header(base: u64, fd: u32) -> [u8; 1024] {
     let mut bytes = [0; 1024];
     // One htp_buf_desc (24), three htp_tensor (56), one htp_op_desc
     // (232), one reserved htp_prof_desc (48), total minimum command 472.
-    put_u64(&mut bytes, 0, base);
-    put_u64(&mut bytes, 8, 16_384);
-    put_u32(&mut bytes, 20, fd);
+    write_u64_le(&mut bytes, 0, base);
+    write_u64_le(&mut bytes, 8, 16_384);
+    write_u32_le(&mut bytes, 20, fd);
     tensor(&mut bytes, 24, 1024, 4096, 0, 32, 1);
     tensor(&mut bytes, 80, 5120, 256, 1, 2, 0);
     tensor(&mut bytes, 136, 5504, 256, 2, 2, 0);
-    put_u32(&mut bytes, OP, 4); // HTP_OP_MUL_MAT, no stub or fusion flags.
+    write_u32_le(&mut bytes, OP, 4); // HTP_OP_MUL_MAT, no stub or fusion flags.
     bytes[KP] = 4; // HTP_MM_KERNEL_HVX_F32_F32_VTCM.
     bytes[KP + 4] = 1; // one compute thread.
     bytes[KP + 6] = 16; // prefetch rows; source-derived F32 solver choice.
-    put_u32(&mut bytes, KP + 24, 128); // activation row.
-    put_u32(&mut bytes, KP + 28, 2304); // 256 activation + 2048 weight scratch.
+    write_u32_le(&mut bytes, KP + 24, 128); // activation row.
+    write_u32_le(&mut bytes, KP + 28, 2304); // 256 activation + 2048 weight scratch.
     // init_fastdiv_values(2)=(1,1), init_fastdiv_values(1)=(1,0).
     for (i, shift) in [1, 1, 0, 0, 0].into_iter().enumerate() {
-        put_u32(&mut bytes, KP + 36 + i * 8, 1);
-        put_u32(&mut bytes, KP + 40 + i * 8, shift);
+        write_u32_le(&mut bytes, KP + 36 + i * 8, 1);
+        write_u32_le(&mut bytes, KP + 40 + i * 8, shift);
     }
     for index in 0..10 {
-        put_u16(&mut bytes, OP + 200 + index * 2, u16::MAX);
+        write_u16_le(&mut bytes, OP + 200 + index * 2, u16::MAX);
     }
-    put_u16(&mut bytes, OP + 200, 0);
-    put_u16(&mut bytes, OP + 202, 1);
+    write_u16_le(&mut bytes, OP + 200, 0);
+    write_u16_le(&mut bytes, OP + 202, 1);
     for index in 0..4 {
-        put_u16(&mut bytes, OP + 220 + index * 2, u16::MAX);
+        write_u16_le(&mut bytes, OP + 220 + index * 2, u16::MAX);
     }
-    put_u16(&mut bytes, OP + 220, 2);
+    write_u16_le(&mut bytes, OP + 220, 2);
     bytes
 }
 
@@ -343,26 +343,26 @@ pub(crate) fn q2_framing_header(base: u64, fd: u32) -> [u8; 1024] {
     const KP: usize = OP + 72;
     let mut bytes = f32_framing_header(base, fd);
     tensor(&mut bytes, 24, 1024, u32::from(Q2_WEIGHT_BYTES), 0, 32, 3);
-    put_u32(&mut bytes, 24 + 16, 42); // HTP_TYPE_Q2_0, WEIGHT|TILED.
+    write_u32_le(&mut bytes, 24 + 16, 42); // HTP_TYPE_Q2_0, WEIGHT|TILED.
     for (index, value) in [256, 32, 1, 1].into_iter().enumerate() {
-        put_u32(&mut bytes, 24 + 24 + index * 4, value);
+        write_u32_le(&mut bytes, 24 + 24 + index * 4, value);
     }
     for (index, value) in [18, 72, 2304, 2304].into_iter().enumerate() {
-        put_u32(&mut bytes, 24 + 40 + index * 4, value);
+        write_u32_le(&mut bytes, 24 + 40 + index * 4, value);
     }
     tensor(&mut bytes, 80, 5120, 2048, 1, 2, 0);
-    put_u32(&mut bytes, 80 + 24, 256);
+    write_u32_le(&mut bytes, 80 + 24, 256);
     for (index, value) in [4, 1024, 2048, 2048].into_iter().enumerate() {
-        put_u32(&mut bytes, 80 + 40 + index * 4, value);
+        write_u32_le(&mut bytes, 80 + 40 + index * 4, value);
     }
     tensor(&mut bytes, 136, 7296, 256, 2, 2, 0);
     bytes[KP] = 6; // HTP_MM_KERNEL_HVX_QUANT_ROW: N=2 >= one HVX thread.
-    put_u32(&mut bytes, KP + 16, 576);
-    put_u32(&mut bytes, KP + 20, Q2_VTCM_TILE_BYTES);
-    put_u32(&mut bytes, KP + 24, 10_240); // (round_up(K,128)/32)*1280 Q8_1.
+    write_u32_le(&mut bytes, KP + 16, 576);
+    write_u32_le(&mut bytes, KP + 20, Q2_VTCM_TILE_BYTES);
+    write_u32_le(&mut bytes, KP + 24, 10_240); // (round_up(K,128)/32)*1280 Q8_1.
     // Pinned solver: 2*10240 activation + max(16*4*640 weight,2048 raw).
     // N>1 has no destination scratch; the raw activation stage overlaps weights.
-    put_u32(&mut bytes, KP + 28, Q2_VTCM_BYTES);
+    write_u32_le(&mut bytes, KP + 28, Q2_VTCM_BYTES);
     bytes
 }
 
@@ -373,25 +373,25 @@ pub(crate) fn fixture_image(base: u64, fd: u32) -> [u8; COMPUTE_ALLOCATION_BYTES
     for index in 0_u16..32 {
         let index_usize = usize::from(index);
         let weight = f32::from(index + 1);
-        put_u32(
+        write_u32_le(
             &mut bytes,
             WEIGHT_OFFSET + (index_usize * 32 + index_usize) * 4,
             weight.to_bits(),
         );
-        put_u32(
+        write_u32_le(
             &mut bytes,
             ACTIVATION_OFFSET + index_usize * 4,
             weight.to_bits(),
         );
         let second = f32::from(i16::try_from(index * 2).unwrap_or_default() - 17);
-        put_u32(
+        write_u32_le(
             &mut bytes,
             ACTIVATION_OFFSET + 128 + index_usize * 4,
             second.to_bits(),
         );
     }
     for index in 0..64 {
-        put_u32(&mut bytes, OUTPUT_OFFSET + index * 4, 0x7fc0_ae51);
+        write_u32_le(&mut bytes, OUTPUT_OFFSET + index * 4, 0x7fc0_ae51);
     }
     bytes
 }
@@ -454,7 +454,7 @@ pub(crate) fn q2_fixture_image(base: u64, fd: u32) -> [u8; COMPUTE_ALLOCATION_BY
                 let index = tile + plane * 128 + row_index * 4;
                 bytes[index..index + 4].fill(0x55);
             }
-            put_u16(&mut bytes, tile + 512 + row_index * 2, 0x3c00);
+            write_u16_le(&mut bytes, tile + 512 + row_index * 2, 0x3c00);
         }
         for lane in 0_u16..128 {
             let destination = lane / 31 * 32 + lane % 31;
@@ -479,7 +479,7 @@ pub(crate) fn q2_fixture_image(base: u64, fd: u32) -> [u8; COMPUTE_ALLOCATION_BY
             group[31] = if sum >= 0 { -127 } else { 127 };
         }
         for (lane, value) in limb.iter().enumerate() {
-            put_u32(
+            write_u32_le(
                 &mut bytes,
                 ACTIVATION_OFFSET + (limb_index * 256 + lane) * 4,
                 f32::from(*value).to_bits(),
@@ -487,7 +487,7 @@ pub(crate) fn q2_fixture_image(base: u64, fd: u32) -> [u8; COMPUTE_ALLOCATION_BY
         }
     }
     for index in 0..64 {
-        put_u32(&mut bytes, Q2_OUTPUT_OFFSET + index * 4, 0x7fc0_ae51);
+        write_u32_le(&mut bytes, Q2_OUTPUT_OFFSET + index * 4, 0x7fc0_ae51);
     }
     bytes
 }
@@ -512,7 +512,7 @@ pub(crate) fn output_valid_for(fixture: ComputeFixture, bytes: &[u8]) -> bool {
                     .iter()
                     .enumerate()
                     .all(|(index, &expected)| {
-                        get_u32(bytes, index * 4) == Some(f32::from(expected).to_bits())
+                        read_u32_le(bytes, index * 4) == Some(f32::from(expected).to_bits())
                     })
         }
     }
@@ -520,11 +520,11 @@ pub(crate) fn output_valid_for(fixture: ComputeFixture, bytes: &[u8]) -> bool {
 
 pub(crate) fn response_valid(bytes: &[u8]) -> bool {
     bytes.len() == COMPUTE_RESPONSE_BYTES
-        && get_u64(bytes, 0) == Some(1)
-        && get_u32(bytes, 24) == Some(1)
-        && get_u32(bytes, 28) == Some(1)
-        && get_u32(bytes, 32) == Some(3)
-        && get_u32(bytes, 36) == Some(1)
+        && read_u64_le(bytes, 0) == Some(1)
+        && read_u32_le(bytes, 24) == Some(1)
+        && read_u32_le(bytes, 28) == Some(1)
+        && read_u32_le(bytes, 32) == Some(3)
+        && read_u32_le(bytes, 36) == Some(1)
         && bytes
             .get(44..88)
             .is_some_and(|traces| traces.iter().all(|byte| *byte == 0))
@@ -538,8 +538,8 @@ pub(crate) fn output_valid(bytes: &[u8]) -> bool {
         let index_usize = usize::from(index);
         let row = f32::from(index + 1);
         let second = f32::from(i16::try_from(index * 2).unwrap_or_default() - 17);
-        if get_u32(bytes, index_usize * 4) != Some((row * row).to_bits())
-            || get_u32(bytes, (32 + index_usize) * 4) != Some((row * second).to_bits())
+        if read_u32_le(bytes, index_usize * 4) != Some((row * row).to_bits())
+            || read_u32_le(bytes, (32 + index_usize) * 4) != Some((row * second).to_bits())
         {
             return false;
         }
@@ -552,9 +552,9 @@ pub(crate) fn self_check() -> bool {
     let nonblocking_image = fixture_image_for(ComputeFixture::F32NoBlock, 0x1234_5600, 19);
     let start = start_wire(0x2132_4354_6576_0718);
     let mut response = [0; COMPUTE_RESPONSE_BYTES];
-    put_u64(&mut response, 0, 1);
+    write_u64_le(&mut response, 0, 1);
     for (offset, value) in [(24, 1), (28, 1), (32, 3), (36, 1)] {
-        put_u32(&mut response, offset, value);
+        write_u32_le(&mut response, offset, value);
     }
     let q2_image = fixture_image_for(ComputeFixture::GuardedQ2, 0x1234_5600, 19);
     let q2_nonblocking_image = fixture_image_for(ComputeFixture::GuardedQ2NoBlock, 0x1234_5600, 19);
@@ -567,9 +567,9 @@ pub(crate) fn self_check() -> bool {
             ComputeFixture::GuardedQ2,
             &q2_image[q2_offset..q2_offset + OUTPUT_BYTES],
         )
-        && get_u32(&q2_image, 24 + 16) == Some(42)
-        && get_u32(&q2_image, 264 + 24) == Some(10_240)
-        && get_u32(&q2_image, 264 + 28) == Some(Q2_VTCM_BYTES)
+        && read_u32_le(&q2_image, 24 + 16) == Some(42)
+        && read_u32_le(&q2_image, 264 + 24) == Some(10_240)
+        && read_u32_le(&q2_image, 264 + 28) == Some(Q2_VTCM_BYTES)
         && request_wire()[..8] == 1_u64.to_le_bytes()
         && start[4..8] == [0; 4]
         && start[44..48] == [0; 4]
@@ -668,10 +668,10 @@ mod tests {
     fn fixed_wire_shapes_padding_and_numeric_poison() {
         assert!(self_check());
         let image = fixture_image(0x1234_5600, 19);
-        assert_eq!(get_u64(&image, 8), Some(16_384));
-        assert_eq!(get_u32(&image, 20), Some(19));
-        assert_eq!(get_u32(&image, 192), Some(4));
-        assert_eq!(get_u32(&image, 292), Some(2304));
+        assert_eq!(read_u64_le(&image, 8), Some(16_384));
+        assert_eq!(read_u32_le(&image, 20), Some(19));
+        assert_eq!(read_u32_le(&image, 192), Some(4));
+        assert_eq!(read_u32_le(&image, 292), Some(2304));
         assert_eq!(image[472..1024], [0; 552]);
         assert_eq!(
             fixture_image_for(ComputeFixture::F32NoBlock, 0x1234_5600, 19),
@@ -693,9 +693,9 @@ mod tests {
     #[test]
     fn response_rejects_every_correlated_field_change_and_wrong_extent() {
         let mut valid = [0; COMPUTE_RESPONSE_BYTES];
-        put_u64(&mut valid, 0, 1);
+        write_u64_le(&mut valid, 0, 1);
         for (offset, value) in [(24, 1), (28, 1), (32, 3), (36, 1)] {
-            put_u32(&mut valid, offset, value);
+            write_u32_le(&mut valid, offset, value);
         }
         assert!(response_valid(&valid));
         for offset in [0, 7, 24, 28, 32, 36, 44, 87] {
@@ -712,8 +712,8 @@ mod tests {
         for index in 0_u16..32 {
             let row = f32::from(index + 1);
             let second = f32::from(i16::try_from(index * 2).unwrap_or_default() - 17);
-            put_u32(&mut output, usize::from(index) * 4, (row * row).to_bits());
-            put_u32(
+            write_u32_le(&mut output, usize::from(index) * 4, (row * row).to_bits());
+            write_u32_le(
                 &mut output,
                 (32 + usize::from(index)) * 4,
                 (row * second).to_bits(),
@@ -722,7 +722,7 @@ mod tests {
         assert!(output_valid(&output));
         for index in 0..64 {
             let mut wrong = output;
-            put_u32(&mut wrong, index * 4, 0x7fc0_ae51);
+            write_u32_le(&mut wrong, index * 4, 0x7fc0_ae51);
             assert!(!output_valid(&wrong));
         }
     }
@@ -731,15 +731,15 @@ mod tests {
     fn guarded_q2_image_matches_original_integer_math_and_host_tile_strides()
     -> Result<(), crate::Error> {
         let image = fixture_image_for(ComputeFixture::GuardedQ2, 0x1234_5600, 19);
-        assert_eq!(get_u32(&image, 24 + 8), Some(2304));
-        assert_eq!(get_u32(&image, 24 + 12), Some(3));
-        assert_eq!(get_u32(&image, 24 + 16), Some(42));
-        assert_eq!(get_u32(&image, 24 + 24), Some(256));
-        assert_eq!(get_u32(&image, 24 + 44), Some(72));
-        assert_eq!(get_u32(&image, 264 + 16), Some(576));
-        assert_eq!(get_u32(&image, 264 + 20), Some(640));
-        assert_eq!(get_u32(&image, 264 + 24), Some(10_240));
-        assert_eq!(get_u32(&image, 264 + 28), Some(61_440));
+        assert_eq!(read_u32_le(&image, 24 + 8), Some(2304));
+        assert_eq!(read_u32_le(&image, 24 + 12), Some(3));
+        assert_eq!(read_u32_le(&image, 24 + 16), Some(42));
+        assert_eq!(read_u32_le(&image, 24 + 24), Some(256));
+        assert_eq!(read_u32_le(&image, 24 + 44), Some(72));
+        assert_eq!(read_u32_le(&image, 264 + 16), Some(576));
+        assert_eq!(read_u32_le(&image, 264 + 20), Some(640));
+        assert_eq!(read_u32_le(&image, 264 + 24), Some(10_240));
+        assert_eq!(read_u32_le(&image, 264 + 28), Some(61_440));
         assert_eq!(image[264], 6);
         assert_eq!(image[268], 1);
         assert_eq!(image[270], 16);
@@ -759,7 +759,7 @@ mod tests {
         for limb in 0..2 {
             let mut values = [0_i16; COMPUTE_Q2_K];
             for (lane, value) in values.iter_mut().enumerate() {
-                let bits = get_u32(&image, ACTIVATION_OFFSET + (limb * 256 + lane) * 4)
+                let bits = read_u32_le(&image, ACTIVATION_OFFSET + (limb * 256 + lane) * 4)
                     .ok_or(crate::Error::Contract)?;
                 *value = (-127_i16..=127)
                     .find(|&integer| f32::from(integer).to_bits() == bits)
@@ -793,7 +793,7 @@ mod tests {
                     i32::from(Q2_EXPECTED_DOTS[limb * 32 + row_index])
                 );
                 let integer = i16::try_from(tiled_integer).map_err(|_| crate::Error::Contract)?;
-                put_u32(
+                write_u32_le(
                     &mut output,
                     (limb * 32 + row_index) * 4,
                     f32::from(integer).to_bits(),
@@ -806,7 +806,7 @@ mod tests {
         assert!(!output_valid_for(ComputeFixture::F32, &output));
         for index in 0..64 {
             let mut wrong = output;
-            put_u32(&mut wrong, index * 4, 0x7fc0_ae51);
+            write_u32_le(&mut wrong, index * 4, 0x7fc0_ae51);
             assert!(!output_valid_for(ComputeFixture::GuardedQ2, &wrong));
         }
         assert!(!output_valid_for(

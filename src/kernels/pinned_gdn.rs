@@ -13,7 +13,7 @@ use crate::{Result, invalid};
 
 /// Per-token GDN recurrence inputs for a single head chunk.
 #[derive(Clone, Copy)]
-pub(crate) struct ChunkInput<'a> {
+pub(crate) struct ChunkTokenInput<'a> {
     pub(crate) query: &'a [f32],
     pub(crate) key: &'a [f32],
     pub(crate) value: &'a [f32],
@@ -227,7 +227,7 @@ pub(crate) fn dot_pair_eight_rows(
         reason = "Dispatched from NEON 8-row GDN prefill and NEON parity tests."
     )
 )]
-pub(crate) fn dot_pair_eight_rows_tokens_major(
+pub(crate) fn dot_pair_eight_rows_token_major(
     states: [&[f32]; 8],
     tokens: &[(&[f32], &[f32])],
     key_dots: &mut [[f32; 8]; 32],
@@ -254,7 +254,7 @@ pub(crate) fn dot_pair_eight_rows_tokens_major(
         target_env = "msvc",
         target_feature = "neon"
     ))]
-    if neon::dot_pair_eight_rows_tokens_major(states, tokens, key_dots, query_dots) {
+    if neon::dot_pair_eight_rows_token_major(states, tokens, key_dots, query_dots) {
         for (k_row, q_row) in key_dots[..tokens.len()]
             .iter_mut()
             .zip(&mut query_dots[..tokens.len()])
@@ -280,7 +280,7 @@ pub(crate) fn dot_pair_eight_rows_tokens_major(
 pub(crate) fn gdn_wy_update_eight_rows_token_major(
     states: [&[f32]; 8],
     last_cumulative: f32,
-    inputs: &[ChunkInput<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     scaled_deltas: &[[f32; 8]; 32],
     matrix_rows: [&mut [f32]; 8],
 ) {
@@ -515,7 +515,7 @@ pub(crate) fn step_row_in_place(
 pub(crate) fn step_row_tokens_from(
     previous: &[f32],
     state: &mut [f32],
-    inputs: &[ChunkInput<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     row: usize,
     stride: usize,
     scale: f32,
@@ -618,7 +618,7 @@ pub(crate) fn step_four_rows_from(
 pub(crate) fn step_four_rows_tokens_from(
     previous: [&[f32]; 4],
     states: [&mut [f32]; 4],
-    inputs: &[ChunkInput<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     row: usize,
     stride: usize,
     scale: f32,
@@ -847,7 +847,7 @@ pub(crate) fn step_eight_rows_provisional(
 pub(crate) fn try_step_head_provisional(
     previous: &[f32],
     state: &mut [f32],
-    input: ChunkInput<'_>,
+    input: ChunkTokenInput<'_>,
     scale: f32,
     output: &mut [f32],
 ) -> Option<Result<()>> {
@@ -893,7 +893,7 @@ pub(crate) fn try_step_head_provisional(
 pub(crate) fn step_eight_rows_tokens_from(
     previous: [&[f32]; 8],
     states: [&mut [f32]; 8],
-    inputs: &[ChunkInput<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     row: usize,
     stride: usize,
     scale: f32,
@@ -970,7 +970,7 @@ pub(crate) fn step_eight_rows_tokens_from(
 pub(crate) fn try_step_head_tokens_from(
     previous: &[f32],
     state: &mut [f32],
-    inputs: &[ChunkInput<'_>],
+    inputs: &[ChunkTokenInput<'_>],
     scale: f32,
     output: &mut [f32],
 ) -> Option<Result<()>> {
@@ -1024,7 +1024,7 @@ pub(crate) fn step_head_tokens_in_place(
     state_head: &mut [f32],
     value_dim: usize,
     key_dim: usize,
-    inputs: &[ChunkInput<'_>],
+    inputs: &[ChunkTokenInput<'_>],
 ) -> Result<()> {
     if inputs.is_empty()
         || value_dim.checked_mul(key_dim) != Some(state_head.len())
@@ -1157,8 +1157,8 @@ fn scalar_add_scaled(target: &mut [f32], input: &[f32], scale: f32) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::{
-        ChunkInput, StateStepInput, add_scaled, decay_and_dot, decay_and_dot_from, dot, dot_four,
-        dot_pair, dot_pair_eight_rows, dot_pair_four_rows, dot_scalar, scalar_add_scaled,
+        ChunkTokenInput, StateStepInput, add_scaled, decay_and_dot, decay_and_dot_from, dot,
+        dot_four, dot_pair, dot_pair_eight_rows, dot_pair_four_rows, dot_scalar, scalar_add_scaled,
         step_eight_rows_from, step_eight_rows_tokens_from, step_four_rows_from,
         step_four_rows_state_only_tokens_from, step_four_rows_tokens_from, step_row_from,
         step_row_in_place, step_row_tokens_from, update_and_dot,
@@ -1266,21 +1266,21 @@ mod tests {
                     let row = width / 2;
                     let out_scale = 0.125_f32;
                     let chunk_inputs = [
-                        ChunkInput {
+                        ChunkTokenInput {
                             query: &first,
                             key: &second,
                             value: &first,
                             decay: scale,
                             beta,
                         },
-                        ChunkInput {
+                        ChunkTokenInput {
                             query: &second,
                             key: &first,
                             value: &second,
                             decay: 0.75,
                             beta: 0.375,
                         },
-                        ChunkInput {
+                        ChunkTokenInput {
                             query: &first,
                             key: &second,
                             value: &first,
@@ -1512,14 +1512,14 @@ mod tests {
             }
 
             let inputs = [
-                ChunkInput {
+                ChunkTokenInput {
                     query: q,
                     key: k,
                     value: &second[0..width],
                     decay: 0.875,
                     beta: 0.625,
                 },
-                ChunkInput {
+                ChunkTokenInput {
                     query: k,
                     key: q,
                     value: &second[width..2 * width],
@@ -1639,7 +1639,7 @@ mod tests {
             }
             assert_eq!(bits(&tok8_states), bits(&tok8_ref_states));
             assert_eq!(bits(&tok8_out), bits(&tok8_ref_out));
-            let inputs8 = inputs.map(|inp| ChunkInput {
+            let inputs8 = inputs.map(|inp| ChunkTokenInput {
                 value: &inp.value[..8],
                 ..inp
             });
@@ -1823,8 +1823,8 @@ mod tests {
                 })
                 .collect();
             let vals = [0.5_f32; 8];
-            let inputs: Vec<ChunkInput<'_>> = (0..32)
-                .map(|t| ChunkInput {
+            let inputs: Vec<ChunkTokenInput<'_>> = (0..32)
+                .map(|t| ChunkTokenInput {
                     query: &queries[t],
                     key: &keys[t],
                     value: &vals,
@@ -1840,7 +1840,7 @@ mod tests {
             for count in [1_usize, 4, 7, 16, 32] {
                 let mut kd_major = [[f32::NAN; 8]; 32];
                 let mut qd_major = [[f32::NAN; 8]; 32];
-                super::dot_pair_eight_rows_tokens_major(
+                super::dot_pair_eight_rows_token_major(
                     states,
                     &pairs[..count],
                     &mut kd_major,

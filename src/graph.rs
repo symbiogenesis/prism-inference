@@ -852,7 +852,7 @@ impl Arithmetic {
         self,
         previous: &[f32],
         state: &mut [f32],
-        inputs: &[crate::kernels::pinned_gdn::ChunkInput<'_>],
+        inputs: &[crate::kernels::pinned_gdn::ChunkTokenInput<'_>],
         row: usize,
         stride: usize,
         scale: f32,
@@ -928,7 +928,7 @@ impl Arithmetic {
         self,
         previous: [&[f32]; 4],
         states: [&mut [f32]; 4],
-        inputs: &[crate::kernels::pinned_gdn::ChunkInput<'_>],
+        inputs: &[crate::kernels::pinned_gdn::ChunkTokenInput<'_>],
         row: usize,
         stride: usize,
         scale: f32,
@@ -1019,7 +1019,7 @@ impl Arithmetic {
         self,
         previous: [&[f32]; 8],
         states: [&mut [f32]; 8],
-        inputs: &[crate::kernels::pinned_gdn::ChunkInput<'_>],
+        inputs: &[crate::kernels::pinned_gdn::ChunkTokenInput<'_>],
         row: usize,
         stride: usize,
         scale: f32,
@@ -6072,7 +6072,7 @@ impl Evaluation<'_, '_, '_> {
                             && crate::kernels::pinned_gdn::try_step_head_provisional(
                                 prev_state,
                                 state,
-                                crate::kernels::pinned_gdn::ChunkInput {
+                                crate::kernels::pinned_gdn::ChunkTokenInput {
                                     query: q,
                                     key: k,
                                     value: v,

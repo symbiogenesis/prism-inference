@@ -327,7 +327,7 @@ fn populate_streaming_top_k(
     let tail = &logits[keep..];
     let (blocks, remainder) = tail.as_chunks::<16>();
     for (block_index, block) in blocks.iter().enumerate() {
-        let mut lanes = selection::candidate_lanes::<true>(block, candidates[0].logit);
+        let mut lanes = selection::candidate_lane_mask::<true>(block, candidates[0].logit);
         let base = keep + block_index * 16;
         while lanes != 0 {
             let offset = usize::try_from(lanes.trailing_zeros())?;

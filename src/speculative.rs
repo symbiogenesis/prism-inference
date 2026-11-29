@@ -1304,7 +1304,7 @@ impl GdnVerifyTape {
         staged.extend_from_slice(base_state);
         for v_head in 0..self.value_heads {
             let k_head = v_head / group;
-            let mut inputs = [crate::kernels::pinned_gdn::ChunkInput {
+            let mut inputs = [crate::kernels::pinned_gdn::ChunkTokenInput {
                 query: &[],
                 key: &[],
                 value: &[],
@@ -1312,7 +1312,7 @@ impl GdnVerifyTape {
                 beta: 0.0,
             }; MAX_SPECULATIVE_DRAFT_TOKENS];
             for (token, step) in self.steps[..accepted_steps].iter().enumerate() {
-                inputs[token] = crate::kernels::pinned_gdn::ChunkInput {
+                inputs[token] = crate::kernels::pinned_gdn::ChunkTokenInput {
                     query: &step.queries[k_head * self.key_dim..(k_head + 1) * self.key_dim],
                     key: &step.keys[k_head * self.key_dim..(k_head + 1) * self.key_dim],
                     value: &step.values[v_head * self.value_dim..(v_head + 1) * self.value_dim],

@@ -481,7 +481,7 @@ pub const fn unpack_q4_k_scale_min(group: usize, scales: &[u8]) -> (u8, u8) {
     }
 }
 
-const fn check_scale(bytes: &[u8]) -> Result<(), Error> {
+const fn validate_weight_scale(bytes: &[u8]) -> Result<(), Error> {
     let scale = u16::from_le_bytes([bytes[0], bytes[1]]);
     if matches!(scale, 0 | 0x8000) || scale & 0x7c00 == 0x7c00 {
         return Err(Error::InvalidWeightScale);
@@ -489,12 +489,12 @@ const fn check_scale(bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-const fn code(block: &Pq2Block, index: usize) -> u8 {
+const fn pq2_symbol(block: &Pq2Block, index: usize) -> u8 {
     (block[2 + index / 4] >> (2 * (index % 4))) & 3
 }
 
-fn check_pq2(block: &Pq2Block) -> Result<(), Error> {
-    check_scale(block)?;
+fn validate_pq2_block(block: &Pq2Block) -> Result<(), Error> {
+    validate_weight_scale(block)?;
     if block[2..].iter().any(|byte| byte & (byte >> 1) & 0x55 != 0) {
         return Err(Error::NonTernarySymbol);
     }
@@ -507,31 +507,32 @@ fn check_pq2(block: &Pq2Block) -> Result<(), Error> {
 /// Returns an error for a zero or nonfinite weight scale or a reserved PQ2
 /// symbol. All valid source bytes match the C++ reference.
 pub fn pack_ptq(source: &Pq2Block) -> Result<PtqBlock, Error> {
-    check_pq2(source)?;
-    let mut result = [0; 28];
-    let mut position = 0;
+    validate_pq2_block(source)?;
+    let mut packed = [0; 28];
+    let mut symbol_start = 0;
     for width in [16, 8] {
-        let start = position / 5;
-        for m in 0..width {
-            let mut q = 0_u16;
-            for n in 0..5 {
-                q = q * 3 + u16::from(code(source, position + m + n * width));
+        let packed_start = symbol_start / 5;
+        for lane in 0..width {
+            let mut word = 0_u16;
+            for digit in 0..5 {
+                word =
+                    word * 3 + u16::from(pq2_symbol(source, symbol_start + lane + digit * width));
             }
-            result[start + m] =
-                u8::try_from((q * 256).div_ceil(243)).map_err(|_| Error::SizeOverflow)?;
+            packed[packed_start + lane] =
+                u8::try_from((word * 256).div_ceil(243)).map_err(|_| Error::SizeOverflow)?;
         }
-        position += width * 5;
+        symbol_start += width * 5;
     }
-    for h in 0..2 {
-        let mut q = 0_u16;
-        for n in 0..4 {
-            q = q * 3 + u16::from(code(source, 120 + h + n * 2));
+    for lane in 0..2 {
+        let mut word = 0_u16;
+        for digit in 0..4 {
+            word = word * 3 + u16::from(pq2_symbol(source, 120 + lane + digit * 2));
         }
-        result[24 + h] =
-            u8::try_from((q * 3 * 256).div_ceil(243)).map_err(|_| Error::SizeOverflow)?;
+        packed[24 + lane] =
+            u8::try_from((word * 3 * 256).div_ceil(243)).map_err(|_| Error::SizeOverflow)?;
     }
-    result[26..].copy_from_slice(&source[..2]);
-    Ok(result)
+    packed[26..].copy_from_slice(&source[..2]);
+    Ok(packed)
 }
 
 // Each packed byte represents five base-three digits. The final two bytes
@@ -539,14 +540,14 @@ pub fn pack_ptq(source: &Pq2Block) -> Result<PtqBlock, Error> {
 // encoding them again would reproduce the input, so unpacking does not need
 // a second full pass through pack_ptq to reject alternate encodings.
 #[derive(Clone, Copy)]
-struct PtqDigits {
+struct DecodedPtqByte {
     digits: [u8; 5],
     canonical_five: bool,
     canonical_four: bool,
 }
 
-const fn ptq_digits() -> [PtqDigits; 256] {
-    let mut table = [PtqDigits {
+const fn build_ptq_decode_table() -> [DecodedPtqByte; 256] {
+    let mut table = [DecodedPtqByte {
         digits: [0; 5],
         canonical_five: false,
         canonical_four: false,
@@ -574,7 +575,7 @@ const fn ptq_digits() -> [PtqDigits; 256] {
     table
 }
 
-const PTQ_DIGITS: [PtqDigits; 256] = ptq_digits();
+const PTQ_DECODE_TABLE: [DecodedPtqByte; 256] = build_ptq_decode_table();
 
 /// Decodes the 128 signed trits in a native PTQ block.
 ///
@@ -591,7 +592,7 @@ pub fn decode_ptq_trits(source: &PtqBlock) -> [i16; 128] {
         } else {
             (24 + (index - 120) % 2, (index - 120) / 2)
         };
-        i16::from(PTQ_DIGITS[usize::from(source[lane])].digits[digit]) - 1
+        i16::from(PTQ_DECODE_TABLE[usize::from(source[lane])].digits[digit]) - 1
     })
 }
 
@@ -604,33 +605,33 @@ pub fn decode_ptq_trits(source: &PtqBlock) -> [i16; 128] {
 /// Returns an error if the stored weight scale is zero or nonfinite, or if
 /// the encoding is noncanonical.
 pub fn unpack_ptq(source: &PtqBlock) -> Result<Pq2Block, Error> {
-    check_scale(&source[26..])?;
-    let mut result = [0; 34];
-    result[..2].copy_from_slice(&source[26..]);
-    let mut position = 0;
+    validate_weight_scale(&source[26..])?;
+    let mut unpacked = [0; 34];
+    unpacked[..2].copy_from_slice(&source[26..]);
+    let mut symbol_start = 0;
     for width in [16, 8] {
-        let start = position / 5;
-        for m in 0..width {
-            let digits = &PTQ_DIGITS[usize::from(source[start + m])];
-            if !digits.canonical_five {
+        let packed_start = symbol_start / 5;
+        for lane in 0..width {
+            let decoded = &PTQ_DECODE_TABLE[usize::from(source[packed_start + lane])];
+            if !decoded.canonical_five {
                 return Err(Error::NoncanonicalPtq);
             }
-            for (n, c) in digits.digits.iter().enumerate() {
-                let index = position + n * width + m;
-                result[2 + index / 4] |= c << (2 * (index % 4));
+            for (digit, symbol) in decoded.digits.iter().enumerate() {
+                let index = symbol_start + digit * width + lane;
+                unpacked[2 + index / 4] |= symbol << (2 * (index % 4));
             }
         }
-        position += width * 5;
+        symbol_start += width * 5;
     }
-    for h in 0..2 {
-        let digits = &PTQ_DIGITS[usize::from(source[24 + h])];
-        if !digits.canonical_four {
+    for lane in 0..2 {
+        let decoded = &PTQ_DECODE_TABLE[usize::from(source[24 + lane])];
+        if !decoded.canonical_four {
             return Err(Error::NoncanonicalPtq);
         }
-        for (n, c) in digits.digits[..4].iter().enumerate() {
-            let index = 120 + n * 2 + h;
-            result[2 + index / 4] |= c << (2 * (index % 4));
+        for (digit, symbol) in decoded.digits[..4].iter().enumerate() {
+            let index = 120 + digit * 2 + lane;
+            unpacked[2 + index / 4] |= symbol << (2 * (index % 4));
         }
     }
-    Ok(result)
+    Ok(unpacked)
 }

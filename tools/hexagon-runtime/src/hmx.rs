@@ -7,7 +7,7 @@ use bonsai_prism_runtime::{
 use bonsai_ternary::Q8KBlock;
 use hexagon_native_rpc::{HmxQ2ProjectionLimits, HmxQ2Submitter};
 
-use crate::guarded::{dimensions, finite, scale, zeroed};
+use crate::guarded::{dimensions, finite, scale, try_filled_vec};
 use crate::{ProjectionStatistics, Result, invalid};
 
 mod residency;
@@ -234,15 +234,15 @@ impl<'a> HmxQ2Executor<'a> {
         for block in activation {
             finite(block.scale)?;
         }
-        let mut pending = zeroed(rows, 0.0_f32)?;
+        let mut pending = try_filled_vec(rows, 0.0_f32)?;
         let padded_rows = rows.min(self.maximum_rows).next_multiple_of(32);
         let batch = self.batch_operations;
         let mut weights = if cached.is_none() {
-            zeroed(padded_rows * 36 * batch, 0_u8)?
+            try_filled_vec(padded_rows * 36 * batch, 0_u8)?
         } else {
             Vec::new()
         };
-        let mut dots = zeroed(padded_rows * 8 * batch, 0.0_f32)?;
+        let mut dots = try_filled_vec(padded_rows * 8 * batch, 0.0_f32)?;
         let resident = if let Some(index) = cached {
             if let Some(cache) = &mut self.residency {
                 cache.statistics.cache_hits = cache.statistics.cache_hits.saturating_add(1);

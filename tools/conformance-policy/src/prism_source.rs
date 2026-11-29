@@ -25,27 +25,27 @@ fn require(condition: bool, message: &str) -> Result<()> {
     }
 }
 
-fn object(value: &Value) -> Result<&Map<String, Value>> {
+fn require_object(value: &Value) -> Result<&Map<String, Value>> {
     value
         .as_object()
         .ok_or_else(|| "Prism source record must be an object.".into())
 }
 
-fn text<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
+fn require_string<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
     value
         .get(name)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("Prism source field {name} must be text."))
 }
 
-fn array<'a>(value: &'a Value, name: &str) -> Result<&'a Vec<Value>> {
+fn require_array<'a>(value: &'a Value, name: &str) -> Result<&'a Vec<Value>> {
     value
         .get(name)
         .and_then(Value::as_array)
         .ok_or_else(|| format!("Prism source field {name} must be an array."))
 }
 
-fn digest_identity(value: &str, length: usize) -> Result<()> {
+fn validate_lower_hex(value: &str, length: usize) -> Result<()> {
     require(
         value.len() == length
             && value
@@ -56,14 +56,14 @@ fn digest_identity(value: &str, length: usize) -> Result<()> {
 }
 
 fn exact_fields(value: &Value, fields: &[&str]) -> Result<()> {
-    let object = object(value)?;
+    let object = require_object(value)?;
     require(
         object.len() == fields.len() && fields.iter().all(|field| object.contains_key(*field)),
         "Prism source request fields differ from its operation.",
     )
 }
 
-fn partition(id: &str) -> u64 {
+fn source_partition(id: &str) -> u64 {
     match id {
         "tests/test-tokenizer-random.py" => 0,
         "tests/test-thread-safety.cpp" => 1,
@@ -72,7 +72,7 @@ fn partition(id: &str) -> u64 {
     }
 }
 
-fn select(request: &Value) -> Result<Value> {
+fn select_partition_ordinals(request: &Value) -> Result<Value> {
     exact_fields(request, &["Operation", "Cases", "Index"])?;
     let index = request["Index"]
         .as_u64()
@@ -81,9 +81,9 @@ fn select(request: &Value) -> Result<Value> {
     let mut ids = BTreeSet::new();
     let mut ordinals = BTreeSet::new();
     let mut selected = Vec::new();
-    for case in array(request, "Cases")? {
+    for case in require_array(request, "Cases")? {
         exact_fields(case, &["Id", "Ordinal"])?;
-        let id = text(case, "Id")?;
+        let id = require_string(case, "Id")?;
         let ordinal = case["Ordinal"]
             .as_u64()
             .filter(|ordinal| i32::try_from(*ordinal).is_ok())
@@ -92,7 +92,7 @@ fn select(request: &Value) -> Result<Value> {
             !id.trim().is_empty() && ids.insert(id) && ordinals.insert(ordinal),
             "Prism source IDs and ordinals must be nonempty and unique.",
         )?;
-        if partition(id) == index {
+        if source_partition(id) == index {
             selected.push(ordinal);
         }
     }
@@ -124,7 +124,7 @@ fn expanded_path(path: &Path) -> Result<PathBuf> {
     Ok(full)
 }
 
-fn redirect(metadata: &std::fs::Metadata) -> bool {
+fn is_link_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
@@ -136,14 +136,14 @@ fn redirect(metadata: &std::fs::Metadata) -> bool {
     }
 }
 
-fn external_path(path: &Path) -> Result<PathBuf> {
+fn validate_external_path(path: &Path) -> Result<PathBuf> {
     let full = expanded_path(path)?;
     for ancestor in full.ancestors() {
         let metadata = ancestor
             .symlink_metadata()
             .map_err(|error| error.to_string())?;
         require(
-            !redirect(&metadata),
+            !is_link_or_reparse_point(&metadata),
             "Reparse-point Prism source storage is unsupported.",
         )?;
         if metadata.is_dir() {
@@ -161,19 +161,19 @@ fn external_path(path: &Path) -> Result<PathBuf> {
 
 // Keep every input and, on Windows, its ancestors stable until fan-in completes.
 // Receipt hashes bind exactly the bytes parsed from these retained read handles.
-struct Inputs {
+struct RetainedArtifactInputs {
     handles: Vec<File>,
 }
 
-impl Inputs {
+impl RetainedArtifactInputs {
     const fn new() -> Self {
         Self {
             handles: Vec::new(),
         }
     }
 
-    fn read(&mut self, path: &Path, maximum: u64) -> Result<Vec<u8>> {
-        let full = external_path(path)?;
+    fn read_artifact(&mut self, path: &Path, maximum: u64) -> Result<Vec<u8>> {
+        let full = validate_external_path(path)?;
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt as _;
@@ -192,7 +192,7 @@ impl Inputs {
                     })?;
                 let metadata = directory.metadata().map_err(|error| error.to_string())?;
                 require(
-                    metadata.is_dir() && !redirect(&metadata),
+                    metadata.is_dir() && !is_link_or_reparse_point(&metadata),
                     "Prism source ancestor changed.",
                 )?;
                 self.handles.push(directory);
@@ -209,7 +209,7 @@ impl Inputs {
         let mut file = options.open(&full).map_err(|error| error.to_string())?;
         let metadata = file.metadata().map_err(|error| error.to_string())?;
         require(
-            metadata.is_file() && !redirect(&metadata),
+            metadata.is_file() && !is_link_or_reparse_point(&metadata),
             "Prism source artifact is not an ordinary file.",
         )?;
         require(
@@ -230,11 +230,11 @@ impl Inputs {
     }
 }
 
-fn parse_artifact(bytes: &[u8]) -> Result<Value> {
+fn parse_json_artifact(bytes: &[u8]) -> Result<Value> {
     let text = decode_text(bytes)?;
     let value: Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
-    bounded_depth(&value, 100)?;
-    object(&value)?;
+    validate_json_depth(&value, 100)?;
+    require_object(&value)?;
     Ok(value)
 }
 
@@ -285,7 +285,7 @@ fn decode_text(bytes: &[u8]) -> Result<Cow<'_, str>> {
     ))
 }
 
-fn bounded_depth(value: &Value, remaining: usize) -> Result<()> {
+fn validate_json_depth(value: &Value, remaining: usize) -> Result<()> {
     match value {
         Value::Array(items) => {
             require(
@@ -293,7 +293,7 @@ fn bounded_depth(value: &Value, remaining: usize) -> Result<()> {
                 "Prism source artifact exceeds its depth bound.",
             )?;
             for child in items {
-                bounded_depth(child, remaining - 1)?;
+                validate_json_depth(child, remaining - 1)?;
             }
         }
         Value::Object(fields) => {
@@ -302,7 +302,7 @@ fn bounded_depth(value: &Value, remaining: usize) -> Result<()> {
                 "Prism source artifact exceeds its depth bound.",
             )?;
             for child in fields.values() {
-                bounded_depth(child, remaining - 1)?;
+                validate_json_depth(child, remaining - 1)?;
             }
         }
         _ => {}
@@ -310,13 +310,13 @@ fn bounded_depth(value: &Value, remaining: usize) -> Result<()> {
     Ok(())
 }
 
-fn ordinary_ids(catalog: &Value) -> Result<Vec<&str>> {
-    object(catalog)?;
-    digest_identity(text(catalog, "UpstreamCommit")?, 40)?;
-    digest_identity(text(catalog, "ArchiveSha256")?, 64)?;
+fn ordinary_source_ids(catalog: &Value) -> Result<Vec<&str>> {
+    require_object(catalog)?;
+    validate_lower_hex(require_string(catalog, "UpstreamCommit")?, 40)?;
+    validate_lower_hex(require_string(catalog, "ArchiveSha256")?, 64)?;
     let mut seen = BTreeSet::new();
     let mut ids = Vec::new();
-    for value in array(catalog, "AdapterIds")? {
+    for value in require_array(catalog, "AdapterIds")? {
         let id = value
             .as_str()
             .filter(|id| !id.trim().is_empty())
@@ -331,14 +331,14 @@ fn ordinary_ids(catalog: &Value) -> Result<Vec<&str>> {
 
 fn validate_native_builds(receipt: &Value) -> Result<()> {
     let mut seen = BTreeSet::new();
-    for build in array(receipt, "NativeBuilds")? {
-        object(build)?;
-        let family = text(build, "Family")?;
+    for build in require_array(receipt, "NativeBuilds")? {
+        require_object(build)?;
+        let family = require_string(build, "Family")?;
         require(
             !family.trim().is_empty() && seen.insert(family),
             "Prism source receipt repeats or omits a native build family.",
         )?;
-        digest_identity(text(build, "ExecutableSha256")?, 64)?;
+        validate_lower_hex(require_string(build, "ExecutableSha256")?, 64)?;
     }
     Ok(())
 }
@@ -346,32 +346,35 @@ fn validate_native_builds(receipt: &Value) -> Result<()> {
 fn validate_receipt(receipt: &Value, request: &Value, index: u64) -> Result<()> {
     require(
         receipt["SchemaVersion"].as_u64() == Some(1)
-            && text(receipt, "ProjectRevision")? == text(request, "ProjectRevision")?
-            && text(receipt, "SourceCommit")? == text(&request["Catalog"], "UpstreamCommit")?
-            && text(receipt, "SourceArchiveSha256")? == text(&request["Catalog"], "ArchiveSha256")?
-            && text(receipt, "Status")? == "awaiting-backend"
-            && text(receipt, "Selection")? == "All"
+            && require_string(receipt, "ProjectRevision")?
+                == require_string(request, "ProjectRevision")?
+            && require_string(receipt, "SourceCommit")?
+                == require_string(&request["Catalog"], "UpstreamCommit")?
+            && require_string(receipt, "SourceArchiveSha256")?
+                == require_string(&request["Catalog"], "ArchiveSha256")?
+            && require_string(receipt, "Status")? == "awaiting-backend"
+            && require_string(receipt, "Selection")? == "All"
             && receipt["SourcePartition"].as_u64() == Some(index)
             && receipt["SourcePartitionCount"].as_u64() == Some(4)
-            && text(receipt, "NativePlatform")? == "ARM64"
-            && text(receipt, "Architecture")? == "Arm64"
-            && text(receipt, "DeferredSource")? == BACKEND,
+            && require_string(receipt, "NativePlatform")? == "ARM64"
+            && require_string(receipt, "Architecture")? == "Arm64"
+            && require_string(receipt, "DeferredSource")? == BACKEND,
         "Ordinary Prism source partition provenance differs.",
     )?;
-    let harness = text(receipt, "HarnessSha256")?;
-    digest_identity(harness, 64)?;
+    let harness = require_string(receipt, "HarnessSha256")?;
+    validate_lower_hex(harness, 64)?;
     validate_native_builds(receipt)?;
-    array(receipt, "CaseRuns")?;
+    require_array(receipt, "CaseRuns")?;
     if index == 0 {
         require(
-            harness == text(request, "HarnessSha256")?,
+            harness == require_string(request, "HarnessSha256")?,
             "Ordinary partition zero differs from the backend tools.",
         )?;
     }
     Ok(())
 }
 
-fn merge(request: &Value) -> Result<Value> {
+fn merge_partition_reports(request: &Value) -> Result<Value> {
     exact_fields(
         request,
         &[
@@ -382,43 +385,43 @@ fn merge(request: &Value) -> Result<Value> {
             "HarnessSha256",
         ],
     )?;
-    digest_identity(text(request, "ProjectRevision")?, 40)?;
-    digest_identity(text(request, "HarnessSha256")?, 64)?;
-    let root = external_path(Path::new(text(request, "InputDirectory")?))?;
-    let ids = ordinary_ids(&request["Catalog"])?;
-    let upstream = text(&request["Catalog"], "UpstreamCommit")?;
-    let mut inputs = Inputs::new();
+    validate_lower_hex(require_string(request, "ProjectRevision")?, 40)?;
+    validate_lower_hex(require_string(request, "HarnessSha256")?, 64)?;
+    let root = validate_external_path(Path::new(require_string(request, "InputDirectory")?))?;
+    let ids = ordinary_source_ids(&request["Catalog"])?;
+    let upstream = require_string(&request["Catalog"], "UpstreamCommit")?;
+    let mut inputs = RetainedArtifactInputs::new();
     let mut combined = Value::Null;
     let mut receipts = Vec::new();
     let mut case_runs = Vec::new();
     let mut results = [BTreeMap::new(), BTreeMap::new()];
     for index in 0..4 {
         let directory = root.join(format!("prism-ordinary-results-{index}"));
-        let bytes = inputs.read(&directory.join("receipt.json"), RECEIPT_LIMIT)?;
-        let receipt = parse_artifact(&bytes)?;
+        let bytes = inputs.read_artifact(&directory.join("receipt.json"), RECEIPT_LIMIT)?;
+        let receipt = parse_json_artifact(&bytes)?;
         validate_receipt(&receipt, request, index)?;
         let digest = hex::encode(hash_bytes(&bytes).map_err(|error| error.to_string())?);
         let expected: BTreeSet<_> = ids
             .iter()
             .copied()
-            .filter(|id| partition(id) == index)
+            .filter(|id| source_partition(id) == index)
             .collect();
         for (target, result) in ["cpp", "rust"].into_iter().zip(&mut results) {
-            let report = parse_artifact(&inputs.read(
+            let report = parse_json_artifact(&inputs.read_artifact(
                 &directory.join(format!("{target}-results.json")),
                 REPORT_LIMIT,
             )?)?;
-            let cases = array(&report, "Cases")?;
+            let cases = require_array(&report, "Cases")?;
             require(
                 report["SchemaVersion"].as_u64() == Some(1)
-                    && text(&report, "UpstreamCommit")? == upstream
+                    && require_string(&report, "UpstreamCommit")? == upstream
                     && cases.len() == expected.len(),
                 "Ordinary Prism source result identity or count differs.",
             )?;
             let mut remaining = expected.clone();
             for case in cases {
-                object(case)?;
-                let id = text(case, "Id")?;
+                require_object(case)?;
+                let id = require_string(case, "Id")?;
                 require(
                     remaining.remove(id) && result.insert(id.to_owned(), case.clone()).is_none(),
                     "Ordinary Prism source partition contains a duplicate or misplaced source.",
@@ -426,10 +429,10 @@ fn merge(request: &Value) -> Result<Value> {
             }
         }
         receipts.push(json!({
-            "Index":index, "SourceCount":expected.len(), "HarnessSha256":text(&receipt,"HarnessSha256")?,
+            "Index":index, "SourceCount":expected.len(), "HarnessSha256":require_string(&receipt,"HarnessSha256")?,
             "ReceiptSha256":digest, "CaseRuns":receipt["CaseRuns"]
         }));
-        case_runs.extend(array(&receipt, "CaseRuns")?.iter().cloned());
+        case_runs.extend(require_array(&receipt, "CaseRuns")?.iter().cloned());
         if index == 0 {
             combined = receipt;
         }
@@ -462,10 +465,10 @@ fn merge(request: &Value) -> Result<Value> {
     reason = "Maintenance command dispatch transfers ownership through the shared command API."
 )]
 pub fn run(request: Value) -> Result<Value> {
-    object(&request)?;
-    match text(&request, "Operation")? {
-        "partition" => select(&request),
-        "merge" => merge(&request),
+    require_object(&request)?;
+    match require_string(&request, "Operation")? {
+        "partition" => select_partition_ordinals(&request),
+        "merge" => merge_partition_reports(&request),
         _ => Err("Unknown Prism source operation.".into()),
     }
 }

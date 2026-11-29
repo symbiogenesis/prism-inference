@@ -83,7 +83,7 @@ Model-declared EOS/EOT/EOM always stop generation; --stop-tokens adds IDs.\n\
 Text output adds lossless token bytes and incremental UTF-8 text (invalid bytes\n\
 display as replacement characters). Control token spellings remain visible.\n";
 
-struct Arguments {
+struct CliOptions {
     mode: Mode,
     path: PathBuf,
     bytes: u64,
@@ -97,7 +97,7 @@ struct Arguments {
     tokens: Vec<u32>,
     prompt: Option<String>,
     special_input: SpecialInputPolicy,
-    insert_special: InsertSpecial,
+    insert_special: SpecialTokenInsertion,
     backend: MatvecBackend,
     timeout: Option<Duration>,
     prefill: Prefill,
@@ -111,18 +111,10 @@ enum Mode {
     Tokenize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum InsertSpecial {
-    None,
-    Model,
-}
-
-impl InsertSpecial {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Model => "model",
-        }
+const fn special_token_insertion_name(insertion: SpecialTokenInsertion) -> &'static str {
+    match insertion {
+        SpecialTokenInsertion::None => "none",
+        SpecialTokenInsertion::Model => "model",
     }
 }
 
@@ -133,12 +125,12 @@ enum SamplingMode {
 }
 
 impl SamplingMode {
-    fn sampler(self) -> Result<DriverSampler> {
+    fn sampler(self) -> Result<CliSampler> {
         match self {
-            Self::Greedy => Ok(DriverSampler::Greedy(Greedy)),
-            Self::Reference { options, seed } => Ok(DriverSampler::Reference(
-                ReferenceSampler::new(options, seed)?,
-            )),
+            Self::Greedy => Ok(CliSampler::Greedy(Greedy)),
+            Self::Reference { options, seed } => {
+                Ok(CliSampler::Reference(ReferenceSampler::new(options, seed)?))
+            }
         }
     }
 
@@ -158,12 +150,12 @@ impl SamplingMode {
 }
 
 #[derive(Clone)]
-enum DriverSampler {
+enum CliSampler {
     Greedy(Greedy),
     Reference(ReferenceSampler),
 }
 
-impl Sampler for DriverSampler {
+impl Sampler for CliSampler {
     fn sample(&mut self, logits: &[f32]) -> Result<u32> {
         match self {
             Self::Greedy(sampler) => sampler.sample(logits),
@@ -179,11 +171,13 @@ impl Sampler for DriverSampler {
     }
 }
 
-fn bad(message: &'static str) -> bonsai_prism_runtime::Error {
+fn invalid_input(message: &'static str) -> bonsai_prism_runtime::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into()
 }
 
-fn option_values(arguments: impl IntoIterator<Item = String>) -> Result<BTreeMap<String, String>> {
+fn parse_option_values(
+    arguments: impl IntoIterator<Item = String>,
+) -> Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
     let mut args = arguments.into_iter();
     while let Some(key) = args.next() {
@@ -217,22 +211,24 @@ fn option_values(arguments: impl IntoIterator<Item = String>) -> Result<BTreeMap
                 | "--top-p"
         ) || values.contains_key(&key)
         {
-            return Err(bad("unknown or repeated option"));
+            return Err(invalid_input("unknown or repeated option"));
         }
-        let value = args.next().ok_or_else(|| bad("missing option value"))?;
+        let value = args
+            .next()
+            .ok_or_else(|| invalid_input("missing option value"))?;
         if value.len() > 4 * 1024 * 1024 {
-            return Err(bad("option exceeds bounded input size"));
+            return Err(invalid_input("option exceeds bounded input size"));
         }
         values.insert(key, value);
     }
     Ok(values)
 }
 
-fn mode_options(values: &mut BTreeMap<String, String>) -> Result<Mode> {
+fn parse_mode(values: &mut BTreeMap<String, String>) -> Result<Mode> {
     let mode = match values.remove("--mode").as_deref().unwrap_or("generate") {
         "generate" => Mode::Generate,
         "tokenize" => Mode::Tokenize,
-        _ => return Err(bad("mode must be generate or tokenize")),
+        _ => return Err(invalid_input("mode must be generate or tokenize")),
     };
     if mode == Mode::Tokenize
         && [
@@ -253,7 +249,7 @@ fn mode_options(values: &mut BTreeMap<String, String>) -> Result<Mode> {
         .iter()
         .any(|key| values.contains_key(*key))
     {
-        return Err(bad(
+        return Err(invalid_input(
             "generation-only option is incompatible with tokenize mode",
         ));
     }
@@ -264,17 +260,17 @@ fn mode_options(values: &mut BTreeMap<String, String>) -> Result<Mode> {
     clippy::too_many_lines,
     reason = "Validate artifact, resource and immutable numerical policy before accepting input."
 )]
-fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Arguments> {
-    let mut values = option_values(arguments)?;
-    let mode = mode_options(&mut values)?;
+fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<CliOptions> {
+    let mut values = parse_option_values(arguments)?;
+    let mode = parse_mode(&mut values)?;
     let mut required = |key: &str| {
         values
             .remove(key)
-            .ok_or_else(|| bad("missing required option"))
+            .ok_or_else(|| invalid_input("missing required option"))
     };
     let path = PathBuf::from(required("--model")?);
     if !path.is_absolute() {
-        return Err(bad("model path must be absolute"));
+        return Err(invalid_input("model path must be absolute"));
     }
     let bytes = required("--bytes")?.parse::<u64>()?;
     let sha256 = required("--sha256")?;
@@ -305,11 +301,13 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Arguments> {
         || (mode == Mode::Generate && (checkpoint_bytes == 0 || max_tokens == 0))
         || max_tokens >= context
     {
-        return Err(bad("invalid artifact identity or native resource bounds"));
+        return Err(invalid_input(
+            "invalid artifact identity or native resource bounds",
+        ));
     }
     let stop_tokens = values
         .remove("--stop-tokens")
-        .map(|text| token_ids(&text, 256))
+        .map(|text| parse_token_ids(&text, 256))
         .transpose()?
         .unwrap_or_default();
     let state_bytes = values
@@ -318,7 +316,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Arguments> {
         .transpose()?
         .unwrap_or(MAX_STATE_BYTES);
     if state_bytes == 0 || state_bytes > MAX_STATE_BYTES {
-        return Err(bad("invalid native live-state payload budget"));
+        return Err(invalid_input("invalid native live-state payload budget"));
     }
     let kv_cache = match values.remove("--kv-cache").as_deref() {
         None => None,
@@ -328,7 +326,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Arguments> {
         Some("rsq4kvf") => Some(KvCachePolicy::Rotated4FittedKv),
         Some("rsq4k3v") => Some(KvCachePolicy::Rotated4Keys3Values),
         _ => {
-            return Err(bad(
+            return Err(invalid_input(
                 "KV cache must be f16, rsq4, rsq4vf, rsq4kvf or rsq4k3v",
             ));
         }
@@ -337,28 +335,28 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Arguments> {
         "auto" => MatvecBackend::Auto,
         "scalar" => MatvecBackend::Scalar,
         "neon" => MatvecBackend::ExperimentalNeon,
-        _ => return Err(bad("backend must be auto, scalar or neon")),
+        _ => return Err(invalid_input("backend must be auto, scalar or neon")),
     };
     let timeout = values
         .remove("--timeout-seconds")
         .as_deref()
-        .map(timeout_seconds)
+        .map(parse_timeout_seconds)
         .transpose()?;
-    let prefill = prefill_options(values.remove("--prefill-block-tokens").as_deref())?;
+    let prefill = parse_prefill(values.remove("--prefill-block-tokens").as_deref())?;
     let text_output = match values.remove("--output").as_deref().unwrap_or("tokens") {
         "tokens" => false,
         "text" => true,
-        _ => return Err(bad("output must be tokens or text")),
+        _ => return Err(invalid_input("output must be tokens or text")),
     };
-    let sampling = sampling_options(&mut values)?;
+    let sampling = parse_sampling_options(&mut values)?;
     // Validate all non-input options before a possible blocking stdin read.
     let text_input = values.contains_key("--prompt") || values.contains_key("--prompt-file");
-    let insert_special = insertion_options(&mut values, text_input)?;
-    let (tokens, prompt, special_input) = input_options(&mut values, context - max_tokens)?;
+    let insert_special = parse_special_token_insertion(&mut values, text_input)?;
+    let (tokens, prompt, special_input) = parse_prompt_source(&mut values, context - max_tokens)?;
     if !values.is_empty() {
-        return Err(bad("incompatible option"));
+        return Err(invalid_input("incompatible option"));
     }
-    Ok(Arguments {
+    Ok(CliOptions {
         mode,
         path,
         bytes,
@@ -384,22 +382,24 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Arguments> {
     })
 }
 
-fn insertion_options(
+fn parse_special_token_insertion(
     values: &mut BTreeMap<String, String>,
     text_input: bool,
-) -> Result<InsertSpecial> {
+) -> Result<SpecialTokenInsertion> {
     let insertion = values.remove("--insert-special");
     if insertion.is_some() && !text_input {
-        return Err(bad("special token insertion requires text input"));
+        return Err(invalid_input("special token insertion requires text input"));
     }
     match insertion.as_deref().unwrap_or("none") {
-        "none" => Ok(InsertSpecial::None),
-        "model" => Ok(InsertSpecial::Model),
-        _ => Err(bad("special token insertion must be none or model")),
+        "none" => Ok(SpecialTokenInsertion::None),
+        "model" => Ok(SpecialTokenInsertion::Model),
+        _ => Err(invalid_input(
+            "special token insertion must be none or model",
+        )),
     }
 }
 
-fn input_options(
+fn parse_prompt_source(
     values: &mut BTreeMap<String, String>,
     max_tokens: usize,
 ) -> Result<(Vec<u32>, Option<String>, SpecialInputPolicy)> {
@@ -410,7 +410,7 @@ fn input_options(
     let policy = values.remove("--special-input");
     match (tokens, tokens_file, prompt, prompt_file) {
         (Some(tokens), None, None, None) if policy.is_none() => Ok((
-            token_ids(&tokens, max_tokens)?,
+            parse_token_ids(&tokens, max_tokens)?,
             None,
             SpecialInputPolicy::Literal,
         )),
@@ -420,7 +420,9 @@ fn input_options(
             } else {
                 let path = PathBuf::from(source);
                 if !path.is_absolute() {
-                    return Err(bad("token file path must be absolute or - for stdin"));
+                    return Err(invalid_input(
+                        "token file path must be absolute or - for stdin",
+                    ));
                 }
                 let mut file = std::fs::File::open(path).map_err(|error| {
                     std::io::Error::new(error.kind(), "failed to open raw token input")
@@ -428,7 +430,7 @@ fn input_options(
                 read_tokens(&mut file, max_tokens)?
             };
             if tokens.is_empty() {
-                return Err(bad("raw token input must not be empty"));
+                return Err(invalid_input("raw token input must not be empty"));
             }
             Ok((tokens, None, SpecialInputPolicy::Literal))
         }
@@ -436,52 +438,57 @@ fn input_options(
             let policy = match policy.as_deref().unwrap_or("literal") {
                 "literal" => SpecialInputPolicy::Literal,
                 "parse" => SpecialInputPolicy::Parse,
-                _ => return Err(bad("special input must be literal or parse")),
+                _ => return Err(invalid_input("special input must be literal or parse")),
             };
             let prompt = if let Some(prompt) = prompt {
                 prompt
             } else {
-                let source = prompt_file.ok_or_else(|| bad("missing text input source"))?;
+                let source =
+                    prompt_file.ok_or_else(|| invalid_input("missing text input source"))?;
                 if source == "-" {
                     read_prompt(&mut std::io::stdin().lock())?
                 } else {
                     let path = PathBuf::from(source);
                     if !path.is_absolute() {
-                        return Err(bad("prompt file path must be absolute or - for stdin"));
+                        return Err(invalid_input(
+                            "prompt file path must be absolute or - for stdin",
+                        ));
                     }
                     read_prompt(&mut std::fs::File::open(path)?)?
                 }
             };
             if prompt.is_empty() || prompt.len() > bonsai_prism_runtime::bpe::MAX_BPE_INPUT_BYTES {
-                return Err(bad(
+                return Err(invalid_input(
                     "text prompt must contain 1 through 1048576 UTF-8 bytes",
                 ));
             }
             Ok((Vec::new(), Some(prompt), policy))
         }
-        _ => Err(bad(
+        _ => Err(invalid_input(
             "provide exactly one of --tokens, --tokens-file, --prompt or --prompt-file; special input policy requires text input",
         )),
     }
 }
 
-fn sampling_options(values: &mut BTreeMap<String, String>) -> Result<SamplingMode> {
+fn parse_sampling_options(values: &mut BTreeMap<String, String>) -> Result<SamplingMode> {
     match values.remove("--sampling").as_deref().unwrap_or("greedy") {
         "greedy" => {
             if ["--seed", "--temperature", "--top-k", "--top-p"]
                 .iter()
                 .any(|key| values.contains_key(*key))
             {
-                return Err(bad("sampling controls require --sampling reference"));
+                return Err(invalid_input(
+                    "sampling controls require --sampling reference",
+                ));
             }
             Ok(SamplingMode::Greedy)
         }
         "reference" => {
             let seed = values
                 .remove("--seed")
-                .ok_or_else(|| bad("reference sampling requires an explicit seed"))?;
+                .ok_or_else(|| invalid_input("reference sampling requires an explicit seed"))?;
             if seed.is_empty() || !seed.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(bad("seed must be an unsigned decimal integer"));
+                return Err(invalid_input("seed must be an unsigned decimal integer"));
             }
             let seed = seed.parse::<u64>()?;
             let defaults = Sampling::default();
@@ -494,7 +501,7 @@ fn sampling_options(values: &mut BTreeMap<String, String>) -> Result<SamplingMod
                 .remove("--top-k")
                 .map(|value| {
                     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                        return Err(bad("top-k must be an unsigned decimal integer"));
+                        return Err(invalid_input("top-k must be an unsigned decimal integer"));
                     }
                     Ok(value.parse::<usize>()?)
                 })
@@ -517,45 +524,49 @@ fn sampling_options(values: &mut BTreeMap<String, String>) -> Result<SamplingMod
             let _validated = sampling.sampler()?;
             Ok(sampling)
         }
-        _ => Err(bad("sampling must be greedy or reference")),
+        _ => Err(invalid_input("sampling must be greedy or reference")),
     }
 }
 
-fn prefill_options(value: Option<&str>) -> Result<Prefill> {
+fn parse_prefill(value: Option<&str>) -> Result<Prefill> {
     let value = value.unwrap_or("1");
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(bad("prefill block tokens must be from 1 through 256"));
+        return Err(invalid_input(
+            "prefill block tokens must be from 1 through 256",
+        ));
     }
     let block_tokens = value.parse::<usize>()?;
     if !(1..=MAX_PREFILL_BLOCK_TOKENS).contains(&block_tokens) {
-        return Err(bad("prefill block tokens must be from 1 through 256"));
+        return Err(invalid_input(
+            "prefill block tokens must be from 1 through 256",
+        ));
     }
     Ok(Prefill { block_tokens })
 }
 
-fn timeout_seconds(value: &str) -> Result<Duration> {
+fn parse_timeout_seconds(value: &str) -> Result<Duration> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(bad(
+        return Err(invalid_input(
             "timeout seconds must be an integer from 1 through 3600",
         ));
     }
     let seconds = value.parse::<u64>()?;
     if !(1..=3600).contains(&seconds) {
-        return Err(bad(
+        return Err(invalid_input(
             "timeout seconds must be an integer from 1 through 3600",
         ));
     }
     Ok(Duration::from_secs(seconds))
 }
 
-fn token_ids(text: &str, limit: usize) -> Result<Vec<u32>> {
+fn parse_token_ids(text: &str, limit: usize) -> Result<Vec<u32>> {
     let mut result = Vec::new();
     for token in text.split(',') {
         if result.len() == limit
             || token.is_empty()
             || !token.bytes().all(|byte| byte.is_ascii_digit())
         {
-            return Err(bad("invalid or oversized token sequence"));
+            return Err(invalid_input("invalid or oversized token sequence"));
         }
         result.try_reserve(1)?;
         result.push(token.parse()?);
@@ -563,14 +574,14 @@ fn token_ids(text: &str, limit: usize) -> Result<Vec<u32>> {
     Ok(result)
 }
 
-struct Loaded {
+struct PreparedGeneration {
     decoder: Qwen35,
     generation: Generation,
     vocabulary: Option<Vocabulary>,
     tokens: Vec<u32>,
 }
 
-fn load_decoder(arguments: &Arguments) -> Result<Loaded> {
+fn prepare_generation(arguments: &CliOptions) -> Result<PreparedGeneration> {
     let model = Model::load(
         &arguments.path,
         arguments.bytes,
@@ -583,7 +594,7 @@ fn load_decoder(arguments: &Arguments) -> Result<Loaded> {
         .filter(|tensor| tensor.dimensions.len() == 2)
         .and_then(|tensor| tensor.dimensions.get(1))
         .copied()
-        .ok_or_else(|| bad("missing token embedding vocabulary dimension"))?;
+        .ok_or_else(|| invalid_input("missing token embedding vocabulary dimension"))?;
     let special_tokens = SpecialTokens::from_metadata(&model.metadata, vocab_size)?;
     let generation = special_tokens.generation(
         arguments.generation.max_tokens,
@@ -604,7 +615,7 @@ fn load_decoder(arguments: &Arguments) -> Result<Loaded> {
         .text_output
         .then(|| Vocabulary::from_metadata(&model.metadata, vocab_size))
         .transpose()?;
-    let kv_cache = generation_kv_cache(arguments.kv_cache, &model.identity);
+    let kv_cache = resolve_generation_kv_cache(arguments.kv_cache, &model.identity);
     let decoder = Qwen35::with_state_budget_and_kv(
         model,
         arguments.context,
@@ -612,7 +623,7 @@ fn load_decoder(arguments: &Arguments) -> Result<Loaded> {
         arguments.backend,
         kv_cache,
     )?;
-    Ok(Loaded {
+    Ok(PreparedGeneration {
         decoder,
         generation,
         vocabulary,
@@ -620,7 +631,10 @@ fn load_decoder(arguments: &Arguments) -> Result<Loaded> {
     })
 }
 
-fn generation_kv_cache(explicit: Option<KvCachePolicy>, verified_identity: &str) -> KvCachePolicy {
+fn resolve_generation_kv_cache(
+    explicit: Option<KvCachePolicy>,
+    verified_identity: &str,
+) -> KvCachePolicy {
     use bonsai_prism_runtime::model::swift::{BONSAI_2_5_PQ2_SHA256, BONSAI_2_5_PTQ1_SHA256};
 
     explicit.unwrap_or({
@@ -647,9 +661,9 @@ fn state_memory_record(memory: bonsai_prism_runtime::graph::StateMemory) -> serd
     })
 }
 
-fn execute(arguments: &Arguments) -> Result<()> {
+fn run_command(arguments: &CliOptions) -> Result<()> {
     if arguments.mode == Mode::Tokenize {
-        let record = tokenize_record(arguments)?;
+        let record = build_tokenization_record(arguments)?;
         let mut output = std::io::stdout().lock();
         serde_json::to_writer(&mut output, &record)?;
         output.write_all(b"\n")?;
@@ -657,12 +671,12 @@ fn execute(arguments: &Arguments) -> Result<()> {
         return Ok(());
     }
     let mut sampler = arguments.sampling.sampler()?;
-    let Loaded {
+    let PreparedGeneration {
         decoder,
         generation,
         vocabulary,
         tokens,
-    } = load_decoder(arguments)?;
+    } = prepare_generation(arguments)?;
     let backend_requested = backend_name(decoder.requested_backend());
     let mut runtime = Runtime::new(
         decoder,
@@ -695,7 +709,7 @@ fn execute(arguments: &Arguments) -> Result<()> {
     let result = if let Some(timeout) = arguments.timeout {
         let deadline = Instant::now()
             .checked_add(timeout)
-            .ok_or_else(|| bad("generation deadline exceeds monotonic clock bounds"))?;
+            .ok_or_else(|| invalid_input("generation deadline exceeds monotonic clock bounds"))?;
         runtime.generate_sampled_until(
             &tokens,
             &generation,
@@ -736,7 +750,8 @@ fn execute(arguments: &Arguments) -> Result<()> {
     }
     if arguments.prompt.is_some() {
         completion["input_mode"] = json!("text");
-        completion["insert_special"] = json!(arguments.insert_special.name());
+        completion["insert_special"] =
+            json!(special_token_insertion_name(arguments.insert_special));
         completion["special_input"] = json!(match arguments.special_input {
             SpecialInputPolicy::Literal => "literal",
             SpecialInputPolicy::Parse => "parse",
@@ -748,7 +763,7 @@ fn execute(arguments: &Arguments) -> Result<()> {
     Ok(())
 }
 
-fn tokenize_record(arguments: &Arguments) -> Result<serde_json::Value> {
+fn build_tokenization_record(arguments: &CliOptions) -> Result<serde_json::Value> {
     let (tokens, identity) = if let Some(prompt) = &arguments.prompt {
         let session = TokenizationSession::load(
             &arguments.path,
@@ -760,10 +775,7 @@ fn tokenize_record(arguments: &Arguments) -> Result<serde_json::Value> {
             prompt,
             TextTokenizationPolicy {
                 special_input: arguments.special_input,
-                insert_special: match arguments.insert_special {
-                    InsertSpecial::None => SpecialTokenInsertion::None,
-                    InsertSpecial::Model => SpecialTokenInsertion::Model,
-                },
+                insert_special: arguments.insert_special,
                 budget: TokenBudget {
                     context: arguments.context,
                     reserved_output_tokens: arguments.generation.max_tokens,
@@ -786,7 +798,7 @@ fn tokenize_record(arguments: &Arguments) -> Result<serde_json::Value> {
             .iter()
             .any(|&token| !usize::try_from(token).is_ok_and(|token| token < model.vocab_size))
         {
-            return Err(bad("input token is outside the model vocabulary"));
+            return Err(invalid_input("input token is outside the model vocabulary"));
         }
         (arguments.tokens.clone(), model.identity)
     };
@@ -799,7 +811,7 @@ fn tokenize_record(arguments: &Arguments) -> Result<serde_json::Value> {
             SpecialInputPolicy::Literal => "literal",
             SpecialInputPolicy::Parse => "parse",
         }),
-        "insert_special": arguments.insert_special.name(),
+        "insert_special": special_token_insertion_name(arguments.insert_special),
         "artifact": { "bytes": arguments.bytes, "sha256": identity },
         "context": arguments.context,
         "reserved_output_tokens": arguments.generation.max_tokens,
@@ -807,7 +819,7 @@ fn tokenize_record(arguments: &Arguments) -> Result<serde_json::Value> {
 }
 
 fn encode_prompt(
-    arguments: &Arguments,
+    arguments: &CliOptions,
     prompt: &str,
     metadata: &bonsai_gguf::Metadata,
     vocab_size: usize,
@@ -816,8 +828,8 @@ fn encode_prompt(
     let tokenizer = Tokenizer::from_metadata(metadata, vocab_size)?;
     let limit = arguments.context - arguments.generation.max_tokens;
     match arguments.insert_special {
-        InsertSpecial::None => tokenizer.encode(prompt, limit, arguments.special_input),
-        InsertSpecial::Model => tokenizer.encode_with_special_tokens(
+        SpecialTokenInsertion::None => tokenizer.encode(prompt, limit, arguments.special_input),
+        SpecialTokenInsertion::Model => tokenizer.encode_with_special_tokens(
             prompt,
             limit,
             arguments.special_input,
@@ -889,7 +901,7 @@ fn main() -> ExitCode {
             Err(_) => ExitCode::FAILURE,
         };
     }
-    match parse(args).and_then(|arguments| execute(&arguments)) {
+    match parse_arguments(args).and_then(|arguments| run_command(&arguments)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // No argument, prompt, token sequence or credential is logged.
@@ -902,8 +914,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, InsertSpecial, KvCachePolicy, MAX_STATE_BYTES, MatvecBackend, Mode, Result,
-        SamplingMode, SpecialInputPolicy, bad, parse,
+        Duration, KvCachePolicy, MAX_STATE_BYTES, MatvecBackend, Mode, Result, SamplingMode,
+        SpecialInputPolicy, SpecialTokenInsertion, invalid_input, parse_arguments,
     };
 
     fn arguments() -> Vec<String> {
@@ -935,7 +947,7 @@ mod tests {
         let position = arguments
             .iter()
             .position(|argument| argument == key)
-            .ok_or_else(|| bad("missing test argument"))?;
+            .ok_or_else(|| invalid_input("missing test argument"))?;
         arguments[position + 1] = value.to_owned();
         Ok(())
     }
@@ -969,7 +981,7 @@ mod tests {
             input[index] = "--prompt-file".to_owned();
             input[index + 1] = "-".to_owned();
             input.extend(<[&str; 2]>::from(pair).map(str::to_owned));
-            assert!(parse(input).is_err());
+            assert!(parse_arguments(input).is_err());
         }
         Ok(())
     }
@@ -996,18 +1008,18 @@ mod tests {
             input[index] = "--tokens-file".to_owned();
             input[index + 1] = "-".to_owned();
             input.extend(<[&str; 2]>::from(pair).map(str::to_owned));
-            assert!(parse(input).is_err());
+            assert!(parse_arguments(input).is_err());
         }
         Ok(())
     }
 
     #[test]
     fn cli_mode_defaults_to_generation_and_accepts_explicit_selection() -> Result<()> {
-        assert_eq!(parse(arguments())?.mode, Mode::Generate);
+        assert_eq!(parse_arguments(arguments())?.mode, Mode::Generate);
         let mut input = arguments();
         input.extend(["--mode", "generate"].map(str::to_owned));
-        assert_eq!(parse(input)?.mode, Mode::Generate);
-        let parsed = parse(tokenize_arguments())?;
+        assert_eq!(parse_arguments(input)?.mode, Mode::Generate);
+        let parsed = parse_arguments(tokenize_arguments())?;
         assert_eq!(parsed.mode, Mode::Tokenize);
         assert_eq!(parsed.generation.max_tokens, 0);
         assert_eq!(parsed.checkpoint_bytes, 0);
@@ -1020,7 +1032,7 @@ mod tests {
         ] {
             let mut input = arguments();
             input.extend(tail.into_iter().map(str::to_owned));
-            assert!(parse(input).is_err());
+            assert!(parse_arguments(input).is_err());
         }
         Ok(())
     }
@@ -1029,18 +1041,18 @@ mod tests {
     fn cli_tokenize_reserves_optional_output_and_accepts_full_input_context() -> Result<()> {
         let mut input = tokenize_arguments();
         replace(&mut input, "--tokens", "0,1,2,3,4,5,6,7")?;
-        assert_eq!(parse(input.clone())?.tokens.len(), 8);
+        assert_eq!(parse_arguments(input.clone())?.tokens.len(), 8);
         input.extend(["--max-tokens", "0"].map(str::to_owned));
-        assert_eq!(parse(input.clone())?.tokens.len(), 8);
+        assert_eq!(parse_arguments(input.clone())?.tokens.len(), 8);
         for reserve in ["1", "8", "9", "18446744073709551616"] {
             replace(&mut input, "--max-tokens", reserve)?;
-            assert!(parse(input.clone()).is_err());
+            assert!(parse_arguments(input.clone()).is_err());
         }
         replace(&mut input, "--tokens", "0,1")?;
         replace(&mut input, "--max-tokens", "6")?;
-        assert_eq!(parse(input.clone())?.generation.max_tokens, 6);
+        assert_eq!(parse_arguments(input.clone())?.generation.max_tokens, 6);
         replace(&mut input, "--max-tokens", "7")?;
-        assert!(parse(input).is_err());
+        assert!(parse_arguments(input).is_err());
         Ok(())
     }
 
@@ -1068,7 +1080,10 @@ mod tests {
         ] {
             let mut input = tokenize_arguments();
             input.extend([key, value].map(str::to_owned));
-            assert!(parse(input).is_err(), "accepted incompatible {key}");
+            assert!(
+                parse_arguments(input).is_err(),
+                "accepted incompatible {key}"
+            );
         }
     }
 
@@ -1077,19 +1092,19 @@ mod tests {
     {
         use bonsai_prism_runtime::model::swift::{BONSAI_2_5_PQ2_SHA256, BONSAI_2_5_PTQ1_SHA256};
 
-        assert_eq!(parse(arguments())?.kv_cache, None);
+        assert_eq!(parse_arguments(arguments())?.kv_cache, None);
         for identity in [BONSAI_2_5_PQ2_SHA256, BONSAI_2_5_PTQ1_SHA256] {
             assert_eq!(
-                super::generation_kv_cache(None, identity),
+                super::resolve_generation_kv_cache(None, identity),
                 KvCachePolicy::Rotated4
             );
             assert_eq!(
-                super::generation_kv_cache(Some(KvCachePolicy::F16), identity),
+                super::resolve_generation_kv_cache(Some(KvCachePolicy::F16), identity),
                 KvCachePolicy::F16
             );
         }
         assert_eq!(
-            super::generation_kv_cache(None, "generic-model"),
+            super::resolve_generation_kv_cache(None, "generic-model"),
             KvCachePolicy::F16
         );
         for (name, expected) in [
@@ -1101,18 +1116,18 @@ mod tests {
         ] {
             let mut input = arguments();
             input.extend(["--kv-cache", name].map(str::to_owned));
-            assert_eq!(parse(input.clone())?.kv_cache, Some(expected));
+            assert_eq!(parse_arguments(input.clone())?.kv_cache, Some(expected));
             assert_eq!(
-                super::generation_kv_cache(Some(expected), "generic-model"),
+                super::resolve_generation_kv_cache(Some(expected), "generic-model"),
                 expected
             );
             input.extend(["--kv-cache", name].map(str::to_owned));
-            assert!(parse(input).is_err());
+            assert!(parse_arguments(input).is_err());
         }
         for name in ["", "F16", "q4_0", "turboquant", "rsq3", "rsq4 "] {
             let mut input = arguments();
             input.extend(["--kv-cache", name].map(str::to_owned));
-            assert!(parse(input).is_err());
+            assert!(parse_arguments(input).is_err());
         }
         Ok(())
     }
@@ -1127,7 +1142,7 @@ mod tests {
                     tokenize_arguments()
                 };
                 input.extend(["--insert-special", option].map(str::to_owned));
-                assert!(parse(input.clone()).is_err());
+                assert!(parse_arguments(input.clone()).is_err());
                 let index = input
                     .iter()
                     .position(|value| value == "--tokens")
@@ -1135,11 +1150,11 @@ mod tests {
                 input[index] = "--prompt".to_owned();
                 input[index + 1] = "ab".to_owned();
                 assert_eq!(
-                    parse(input)?.insert_special,
+                    parse_arguments(input)?.insert_special,
                     if option == "model" {
-                        InsertSpecial::Model
+                        SpecialTokenInsertion::Model
                     } else {
-                        InsertSpecial::None
+                        SpecialTokenInsertion::None
                     }
                 );
             }
@@ -1151,7 +1166,10 @@ mod tests {
             .ok_or("missing fixture input")?;
         input[index] = "--prompt".to_owned();
         input[index + 1] = "ab".to_owned();
-        assert_eq!(parse(input.clone())?.insert_special, InsertSpecial::None);
+        assert_eq!(
+            parse_arguments(input.clone())?.insert_special,
+            SpecialTokenInsertion::None
+        );
         for tail in [
             vec!["--insert-special"],
             vec!["--insert-special", ""],
@@ -1161,7 +1179,7 @@ mod tests {
         ] {
             let mut invalid = input.clone();
             invalid.extend(tail.into_iter().map(str::to_owned));
-            assert!(parse(invalid).is_err());
+            assert!(parse_arguments(invalid).is_err());
         }
         Ok(())
     }
@@ -1175,13 +1193,13 @@ mod tests {
             .ok_or("missing tokens")?;
         input[position] = "--prompt".to_owned();
         input[position + 1] = "a<stop>".to_owned();
-        let parsed = parse(input.clone())?;
+        let parsed = parse_arguments(input.clone())?;
         assert_eq!(parsed.prompt.as_deref(), Some("a<stop>"));
         assert_eq!(parsed.tokens, Vec::<u32>::new());
         assert!(matches!(parsed.special_input, SpecialInputPolicy::Literal));
         input.extend(["--special-input", "parse"].map(str::to_owned));
         assert!(matches!(
-            parse(input)?.special_input,
+            parse_arguments(input)?.special_input,
             SpecialInputPolicy::Parse
         ));
         for tail in [
@@ -1191,28 +1209,31 @@ mod tests {
         ] {
             let mut input = arguments();
             input.extend(tail.into_iter().map(str::to_owned));
-            assert!(parse(input).is_err());
+            assert!(parse_arguments(input).is_err());
         }
         for text in [String::new(), "a".repeat(1_048_577)] {
             let mut input = arguments();
             input[position] = "--prompt".to_owned();
             input[position + 1] = text;
-            assert!(parse(input).is_err());
+            assert!(parse_arguments(input).is_err());
         }
         let mut input = arguments();
         input.truncate(position);
-        assert!(parse(input.clone()).is_err());
+        assert!(parse_arguments(input.clone()).is_err());
         input.extend(["--prompt", "a", "--special-input", "auto"].map(str::to_owned));
-        assert!(parse(input).is_err());
+        assert!(parse_arguments(input).is_err());
         Ok(())
     }
 
     #[test]
     fn cli_sampling_requires_explicit_mode_and_seed_and_records_effective_options() -> Result<()> {
-        assert!(matches!(parse(arguments())?.sampling, SamplingMode::Greedy));
+        assert!(matches!(
+            parse_arguments(arguments())?.sampling,
+            SamplingMode::Greedy
+        ));
         let mut input = arguments();
         input.extend(["--sampling", "reference", "--seed", "42"].map(str::to_owned));
-        let mode = parse(input)?.sampling;
+        let mode = parse_arguments(input)?.sampling;
         assert_eq!(mode.record()["mode"], "reference");
         assert_eq!(mode.record()["rng"], "splitmix64");
         assert_eq!(mode.record()["seed"], 42);
@@ -1235,7 +1256,7 @@ mod tests {
             ]
             .map(str::to_owned),
         );
-        let mode = parse(input)?.sampling;
+        let mode = parse_arguments(input)?.sampling;
         assert_eq!(mode.record()["seed"], u64::MAX);
         assert_eq!(mode.record()["temperature"], serde_json::json!(0.7_f32));
         assert_eq!(mode.record()["top_k"], 0);
@@ -1259,7 +1280,7 @@ mod tests {
         ] {
             let mut input = arguments();
             input.extend(tail.into_iter().map(str::to_owned));
-            assert!(parse(input).is_err());
+            assert!(parse_arguments(input).is_err());
         }
         for (key, value) in [
             ("--temperature", "0"),
@@ -1274,17 +1295,17 @@ mod tests {
         ] {
             let mut input = arguments();
             input.extend(["--sampling", "reference", "--seed", "1", key, value].map(str::to_owned));
-            assert!(parse(input).is_err(), "accepted invalid {key}");
+            assert!(parse_arguments(input).is_err(), "accepted invalid {key}");
         }
     }
 
     #[test]
     fn cli_text_output_is_explicit_and_rejects_invalid_options() -> Result<()> {
-        assert!(!parse(arguments())?.text_output);
+        assert!(!parse_arguments(arguments())?.text_output);
         for (value, expected) in [("tokens", false), ("text", true)] {
             let mut input = arguments();
             input.extend(["--output".to_owned(), value.to_owned()]);
-            assert_eq!(parse(input)?.text_output, expected);
+            assert_eq!(parse_arguments(input)?.text_output, expected);
         }
         for tail in [
             vec!["--output"],
@@ -1294,7 +1315,7 @@ mod tests {
         ] {
             let mut input = arguments();
             input.extend(tail.into_iter().map(str::to_owned));
-            assert!(parse(input).is_err());
+            assert!(parse_arguments(input).is_err());
         }
         Ok(())
     }
@@ -1303,7 +1324,7 @@ mod tests {
     fn cli_preflight_rejects_invalid_identity_and_resource_bounds() -> Result<()> {
         for (key, value) in [
             ("--bytes", "0"),
-            ("--sha256", "bad"),
+            ("--sha256", "invalid_input"),
             ("--sha256", &"z".repeat(64)),
             ("--memory-bytes", "0"),
             ("--context", "0"),
@@ -1315,7 +1336,7 @@ mod tests {
         ] {
             let mut input = arguments();
             replace(&mut input, key, value)?;
-            assert!(parse(input).is_err(), "accepted invalid {key}");
+            assert!(parse_arguments(input).is_err(), "accepted invalid {key}");
         }
         Ok(())
     }
@@ -1324,19 +1345,19 @@ mod tests {
     fn cli_preflight_bounds_prompt_and_stop_lists_before_model_loading() -> Result<()> {
         let mut input = arguments();
         replace(&mut input, "--tokens", "0,1,2,3,4,5,6")?;
-        assert!(parse(input.clone()).is_ok());
+        assert!(parse_arguments(input.clone()).is_ok());
         replace(&mut input, "--tokens", "0,1,2,3,4,5,6,7")?;
-        assert!(parse(input).is_err());
+        assert!(parse_arguments(input).is_err());
 
         for count in [256, 257] {
             let mut input = arguments();
             input.extend(["--stop-tokens".to_owned(), vec!["1"; count].join(",")]);
-            assert_eq!(parse(input).is_ok(), count == 256);
+            assert_eq!(parse_arguments(input).is_ok(), count == 256);
         }
         for tokens in ["", "1,", "-1", "4294967296"] {
             let mut input = arguments();
             replace(&mut input, "--tokens", tokens)?;
-            assert!(parse(input).is_err());
+            assert!(parse_arguments(input).is_err());
         }
         Ok(())
     }
@@ -1346,7 +1367,7 @@ mod tests {
         let mut input = arguments();
         replace(&mut input, "--sha256", &"AB".repeat(32))?;
         replace(&mut input, "--max-tokens", "6")?;
-        let parsed = parse(input)?;
+        let parsed = parse_arguments(input)?;
         assert_eq!(parsed.tokens.len() + parsed.generation.max_tokens, 8);
         assert_eq!(parsed.generation.stop_tokens.len(), 0);
         Ok(())
@@ -1354,7 +1375,7 @@ mod tests {
 
     #[test]
     fn cli_backend_selection_defaults_to_auto_and_accepts_explicit_requests() -> Result<()> {
-        assert_eq!(parse(arguments())?.backend, MatvecBackend::Auto);
+        assert_eq!(parse_arguments(arguments())?.backend, MatvecBackend::Auto);
         for (value, expected) in [
             ("auto", MatvecBackend::Auto),
             ("scalar", MatvecBackend::Scalar),
@@ -1362,32 +1383,35 @@ mod tests {
         ] {
             let mut input = arguments();
             input.extend(["--backend".to_owned(), value.to_owned()]);
-            assert_eq!(parse(input)?.backend, expected);
+            assert_eq!(parse_arguments(input)?.backend, expected);
         }
         Ok(())
     }
 
     #[test]
     fn cli_prefill_blocks_validate_bounds_before_model_loading() -> Result<()> {
-        assert_eq!(parse(arguments())?.prefill.block_tokens, 1);
+        assert_eq!(parse_arguments(arguments())?.prefill.block_tokens, 1);
         for tokens in ["1", "2", "256"] {
             let mut input = arguments();
             input.extend(["--prefill-block-tokens".to_owned(), tokens.to_owned()]);
-            assert_eq!(parse(input)?.prefill.block_tokens, tokens.parse::<usize>()?);
+            assert_eq!(
+                parse_arguments(input)?.prefill.block_tokens,
+                tokens.parse::<usize>()?
+            );
         }
         for tokens in ["0", "257", "-1", "+1", "1.5", "", "18446744073709551616"] {
             let mut input = arguments();
             input.extend(["--prefill-block-tokens".to_owned(), tokens.to_owned()]);
-            assert!(parse(input).is_err());
+            assert!(parse_arguments(input).is_err());
         }
         let mut input = arguments();
         input.push("--prefill-block-tokens".to_owned());
-        assert!(parse(input).is_err());
+        assert!(parse_arguments(input).is_err());
         let mut input = arguments();
         input.extend(
             ["--prefill-block-tokens", "2", "--prefill-block-tokens", "4"].map(str::to_owned),
         );
-        assert!(parse(input).is_err());
+        assert!(parse_arguments(input).is_err());
         Ok(())
     }
 
@@ -1396,25 +1420,28 @@ mod tests {
         for value in ["", "NEON", "Scalar", "avx2", "neon ", "--scalar"] {
             let mut input = arguments();
             input.extend(["--backend".to_owned(), value.to_owned()]);
-            assert!(parse(input).is_err(), "accepted invalid backend {value}");
+            assert!(
+                parse_arguments(input).is_err(),
+                "accepted invalid backend {value}"
+            );
         }
         let mut input = arguments();
         input.push("--backend".to_owned());
-        assert!(parse(input).is_err());
+        assert!(parse_arguments(input).is_err());
         for second in ["auto", "scalar", "neon"] {
             let mut input = arguments();
             input.extend(["--backend", "scalar", "--backend", second].map(str::to_owned));
-            assert!(parse(input).is_err());
+            assert!(parse_arguments(input).is_err());
         }
     }
 
     #[test]
     fn cli_state_budget_accepts_explicit_bounds_and_preserves_default() -> Result<()> {
-        assert_eq!(parse(arguments())?.state_bytes, MAX_STATE_BYTES);
+        assert_eq!(parse_arguments(arguments())?.state_bytes, MAX_STATE_BYTES);
         for bytes in [1, 4096, MAX_STATE_BYTES] {
             let mut input = arguments();
             input.extend(["--state-bytes".to_owned(), bytes.to_string()]);
-            assert_eq!(parse(input)?.state_bytes, bytes);
+            assert_eq!(parse_arguments(input)?.state_bytes, bytes);
         }
         Ok(())
     }
@@ -1432,23 +1459,26 @@ mod tests {
         ] {
             let mut input = arguments();
             input.extend(["--state-bytes".to_owned(), value.to_owned()]);
-            assert!(parse(input).is_err());
+            assert!(parse_arguments(input).is_err());
         }
         let mut input = arguments();
         input.push("--state-bytes".to_owned());
-        assert!(parse(input).is_err());
+        assert!(parse_arguments(input).is_err());
         let mut input = arguments();
         input.extend(["--state-bytes", "4096", "--state-bytes", "8192"].map(str::to_owned));
-        assert!(parse(input).is_err());
+        assert!(parse_arguments(input).is_err());
     }
 
     #[test]
     fn cli_timeout_accepts_bounded_seconds_and_preserves_default() -> Result<()> {
-        assert_eq!(parse(arguments())?.timeout, None);
+        assert_eq!(parse_arguments(arguments())?.timeout, None);
         for seconds in [1, 3600] {
             let mut input = arguments();
             input.extend(["--timeout-seconds".to_owned(), seconds.to_string()]);
-            assert_eq!(parse(input)?.timeout, Some(Duration::from_secs(seconds)));
+            assert_eq!(
+                parse_arguments(input)?.timeout,
+                Some(Duration::from_secs(seconds))
+            );
         }
         Ok(())
     }
@@ -1468,13 +1498,13 @@ mod tests {
         ] {
             let mut input = arguments();
             input.extend(["--timeout-seconds".to_owned(), value.to_owned()]);
-            assert!(parse(input).is_err());
+            assert!(parse_arguments(input).is_err());
         }
         let mut input = arguments();
         input.push("--timeout-seconds".to_owned());
-        assert!(parse(input).is_err());
+        assert!(parse_arguments(input).is_err());
         let mut input = arguments();
         input.extend(["--timeout-seconds", "1", "--timeout-seconds", "2"].map(str::to_owned));
-        assert!(parse(input).is_err());
+        assert!(parse_arguments(input).is_err());
     }
 }

@@ -3,12 +3,12 @@
 use crate::{Result, invalid};
 
 #[derive(Debug)]
-pub(super) struct CharsMap {
+pub(super) struct NormalizationMap {
     nodes: Vec<u32>,
     replacements: Vec<u8>,
 }
 
-impl CharsMap {
+impl NormalizationMap {
     pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > 64 * 1024 * 1024 {
             return Err(invalid("tokenizer charsmap exceeds byte bound"));
@@ -104,10 +104,10 @@ mod tests {
 
     #[test]
     fn malformed_charsmap_offsets_fail_without_indexing_panics() -> Result<()> {
-        assert!(CharsMap::from_bytes(&[]).is_err());
-        assert!(CharsMap::from_bytes(&[0, 0, 0, 0, 0]).is_err());
-        assert!(CharsMap::from_bytes(&[4, 0, 0, 0, 0, 4, 0, 0, 0]).is_err());
-        let map = CharsMap::from_bytes(&[4, 0, 0, 0, 0, 0, 0, 0, 0])?;
+        assert!(NormalizationMap::from_bytes(&[]).is_err());
+        assert!(NormalizationMap::from_bytes(&[0, 0, 0, 0, 0]).is_err());
+        assert!(NormalizationMap::from_bytes(&[4, 0, 0, 0, 0, 4, 0, 0, 0]).is_err());
+        let map = NormalizationMap::from_bytes(&[4, 0, 0, 0, 0, 0, 0, 0, 0])?;
         assert!(map.normalize("x").is_err());
         Ok(())
     }

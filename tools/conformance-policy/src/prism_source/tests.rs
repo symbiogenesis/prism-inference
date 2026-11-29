@@ -128,7 +128,7 @@ fn fan_in_keeps_failures_order_extensions_and_exact_receipt_hashes() -> Result<(
         assert_eq!(
             cases
                 .iter()
-                .map(|case| text(case, "Id"))
+                .map(|case| require_string(case, "Id"))
                 .collect::<Result<Vec<_>>>()?,
             expected
         );

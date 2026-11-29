@@ -60,6 +60,21 @@ impl<'a> PreparedQuery<'a> {
     }
 }
 
+/// Borrowed strided packed KV span containing inline binary32 scales and packed codes.
+#[derive(Clone, Copy)]
+pub struct StridedRecordSpan<'a> {
+    /// Packed byte buffer covering `rows * row_stride` bytes.
+    pub packed_rows: &'a [u8],
+    /// Byte stride between consecutive token rows.
+    pub row_stride: usize,
+    /// Byte offset within each row to the 4-byte little-endian binary32 scale.
+    pub scale_offset: usize,
+    /// Byte offset within each row to the packed code payload (`96` or `128` bytes).
+    pub code_offset: usize,
+    /// Number of token rows contained in `packed_rows`.
+    pub rows: usize,
+}
+
 /// An immutable group of `G` finite queries and shared codebook checked once for
 /// a grouped-query packed-key scan.
 ///
@@ -71,6 +86,16 @@ pub struct PreparedQueryGroup<'a, const G: usize> {
     queries: [&'a [f32; DIMENSION]; G],
     #[cfg(target_arch = "aarch64")]
     neon: bool,
+}
+
+/// Stack-held scan state caching widened binary64 queries and NEON codebook tables
+/// across multi-page grouped-query scans.
+pub struct PreparedQueryGroupScanner<'a, const G: usize> {
+    bits: u8,
+    centroids: &'a [f32; 16],
+    queries: [&'a [f32; DIMENSION]; G],
+    #[cfg(target_arch = "aarch64")]
+    native: Option<native::GroupScanCache<G>>,
 }
 
 impl<'a, const G: usize> PreparedQueryGroup<'a, G> {
@@ -99,6 +124,21 @@ impl<'a, const G: usize> PreparedQueryGroup<'a, G> {
         })
     }
 
+    /// Materializes widened binary64 query vectors and NEON codebook tables once
+    /// on the caller's stack for repeated multi-page row scans.
+    #[must_use]
+    pub fn scanner(&self) -> PreparedQueryGroupScanner<'a, G> {
+        PreparedQueryGroupScanner {
+            bits: self.bits,
+            centroids: self.centroids,
+            queries: self.queries,
+            #[cfg(target_arch = "aarch64")]
+            native: self.neon.then(|| {
+                native::prepare_group_scan_cache(self.bits, self.centroids, &self.queries)
+            }),
+        }
+    }
+
     /// Computes code-only dots for all `G` query heads from a single key row scan.
     #[must_use]
     pub fn dot(&self, packed: &[u8]) -> [Option<f32>; G] {
@@ -109,6 +149,31 @@ impl<'a, const G: usize> PreparedQueryGroup<'a, G> {
         if self.neon {
             return native::dot_group(packed, self.bits, self.centroids, &self.queries)
                 .map(finite_binary32);
+        }
+        portable_dot_group(packed, self.bits, self.centroids, &self.queries).map(finite_binary32)
+    }
+
+    /// Computes code-only dots for `out.len()` contiguous key rows (`N * row_bytes`).
+    ///
+    /// Returns `false` if `packed_rows.len()` mismatches `out.len() * row_bytes` or
+    /// any computed dot overflows finite binary32.
+    #[must_use]
+    pub fn score_rows(&self, packed_rows: &[u8], out: &mut [[f32; G]]) -> bool {
+        self.scanner().score_rows(packed_rows, out)
+    }
+}
+
+impl<const G: usize> PreparedQueryGroupScanner<'_, G> {
+    /// Computes code-only dots for all `G` query heads from a single key row scan
+    /// using the cached widened queries and codebook tables.
+    #[must_use]
+    pub fn dot(&self, packed: &[u8]) -> [Option<f32>; G] {
+        if packed.len() != DIMENSION * usize::from(self.bits) / 8 {
+            return [None; G];
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(cache) = &self.native {
+            return native::dot_group_cached(packed, self.bits, cache).map(finite_binary32);
         }
         portable_dot_group(packed, self.bits, self.centroids, &self.queries).map(finite_binary32)
     }
@@ -132,16 +197,93 @@ impl<'a, const G: usize> PreparedQueryGroup<'a, G> {
             return true;
         }
         #[cfg(target_arch = "aarch64")]
-        if self.neon {
-            return native::score_rows_group(
+        if let Some(cache) = &self.native {
+            return native::score_rows_group_cached(packed_rows, self.bits, cache, out);
+        }
+        portable_score_rows_group(packed_rows, self.bits, self.centroids, &self.queries, out)
+    }
+
+    /// Scores strided packed code rows directly into head-major `out[head][token]` slices.
+    ///
+    /// Applies `(dot * row_scale) * attn_scale`, skipping `dot` when `row_scale == 0.0`
+    /// (`0.0 * attn_scale`). Returns `false` if extents mismatch or any nonzero-scale
+    /// dot or `dot * row_scale` overflows finite binary32.
+    #[must_use]
+    pub fn score_strided_rows(
+        &self,
+        packed_rows: &[u8],
+        row_stride: usize,
+        head_offset: usize,
+        scales: &[f32],
+        attn_scale: f32,
+        out: &mut [&mut [f32]; G],
+    ) -> bool {
+        let code_bytes = DIMENSION * usize::from(self.bits) / 8;
+        let rows = scales.len();
+        if !valid_strided_code_span(packed_rows, row_stride, head_offset, code_bytes, rows)
+            || out.iter().any(|row| row.len() != rows)
+        {
+            return false;
+        }
+        if rows == 0 {
+            return true;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(cache) = &self.native {
+            return native::score_strided_rows_group(
                 packed_rows,
+                row_stride,
+                head_offset,
+                scales,
+                attn_scale,
                 self.bits,
-                self.centroids,
-                &self.queries,
+                cache,
                 out,
             );
         }
-        portable_score_rows_group(packed_rows, self.bits, self.centroids, &self.queries, out)
+        portable_score_strided_rows_group(
+            packed_rows,
+            row_stride,
+            head_offset,
+            scales,
+            attn_scale,
+            self.bits,
+            self.centroids,
+            &self.queries,
+            out,
+        )
+    }
+
+    /// Scores strided packed records containing inline 4-byte LE binary32 scales
+    /// directly into head-major `out[head][token]` slices.
+    #[must_use]
+    pub fn score_strided_records(
+        &self,
+        span: StridedRecordSpan<'_>,
+        attn_scale: f32,
+        out: &mut [&mut [f32]; G],
+    ) -> bool {
+        let code_bytes = DIMENSION * usize::from(self.bits) / 8;
+        if !valid_strided_record_span(span, code_bytes)
+            || out.iter().any(|row| row.len() != span.rows)
+        {
+            return false;
+        }
+        if span.rows == 0 {
+            return true;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(cache) = &self.native {
+            return native::score_strided_records_group(span, attn_scale, self.bits, cache, out);
+        }
+        portable_score_strided_records_group(
+            span,
+            attn_scale,
+            self.bits,
+            self.centroids,
+            &self.queries,
+            out,
+        )
     }
 }
 
@@ -156,6 +298,16 @@ pub struct PreparedQueryPair<'a, const G: usize> {
     queries: [[&'a [f32; DIMENSION]; G]; 2],
     #[cfg(target_arch = "aarch64")]
     neon: bool,
+}
+
+/// Stack-held scan state caching widened binary64 query pairs and NEON codebook
+/// tables across multi-page 2-token batched scans.
+pub struct PreparedQueryPairScanner<'a, const G: usize> {
+    bits: u8,
+    centroids: &'a [f32; 16],
+    queries: [[&'a [f32; DIMENSION]; G]; 2],
+    #[cfg(target_arch = "aarch64")]
+    native: Option<native::PairScanCache<G>>,
 }
 
 impl<'a, const G: usize> PreparedQueryPair<'a, G> {
@@ -184,6 +336,26 @@ impl<'a, const G: usize> PreparedQueryPair<'a, G> {
             #[cfg(target_arch = "aarch64")]
             neon: std::arch::is_aarch64_feature_detected!("neon"),
         })
+    }
+
+    /// Materializes widened binary64 query pairs and NEON codebook tables once
+    /// on the caller's stack for repeated multi-page row scans.
+    #[must_use]
+    pub fn scanner(&self) -> PreparedQueryPairScanner<'a, G> {
+        PreparedQueryPairScanner {
+            bits: self.bits,
+            centroids: self.centroids,
+            queries: self.queries,
+            #[cfg(target_arch = "aarch64")]
+            native: self.neon.then(|| {
+                native::prepare_pair_scan_cache(
+                    self.bits,
+                    self.centroids,
+                    &self.queries[0],
+                    &self.queries[1],
+                )
+            }),
+        }
     }
 
     /// Computes code-only dots for both token groups from a single key row scan.
@@ -238,6 +410,57 @@ impl<'a, const G: usize> PreparedQueryPair<'a, G> {
         out0: &mut [[f32; G]],
         out1: &mut [[f32; G]],
     ) -> bool {
+        self.scanner().score_rows(packed_rows, out0, out1)
+    }
+}
+
+impl<const G: usize> PreparedQueryPairScanner<'_, G> {
+    /// Computes code-only dots for both token groups from a single key row scan
+    /// using cached widened queries and codebook tables.
+    #[must_use]
+    pub fn dot_both(&self, packed: &[u8]) -> ([Option<f32>; G], [Option<f32>; G]) {
+        if packed.len() != DIMENSION * usize::from(self.bits) / 8 {
+            return ([None; G], [None; G]);
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(cache) = &self.native {
+            let (first, second) = native::dot_group_pair_cached(packed, self.bits, cache);
+            return (first.map(finite_binary32), second.map(finite_binary32));
+        }
+        let (first, second) = portable_dot_group_pair(
+            packed,
+            self.bits,
+            self.centroids,
+            &self.queries[0],
+            &self.queries[1],
+        );
+        (first.map(finite_binary32), second.map(finite_binary32))
+    }
+
+    /// Computes code-only dots for the second token group from one key row scan
+    /// using cached widened queries and codebook tables.
+    #[must_use]
+    pub fn dot_second(&self, packed: &[u8]) -> [Option<f32>; G] {
+        if packed.len() != DIMENSION * usize::from(self.bits) / 8 {
+            return [None; G];
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(cache) = &self.native {
+            return native::dot_group_pair_second_cached(packed, self.bits, cache)
+                .map(finite_binary32);
+        }
+        portable_dot_group(packed, self.bits, self.centroids, &self.queries[1]).map(finite_binary32)
+    }
+
+    /// Computes code-only dots for `out0.len()` contiguous key rows (`N * row_bytes`)
+    /// across both `G`-head token groups.
+    #[must_use]
+    pub fn score_rows(
+        &self,
+        packed_rows: &[u8],
+        out0: &mut [[f32; G]],
+        out1: &mut [[f32; G]],
+    ) -> bool {
         let Some(expected_bytes) = out0
             .len()
             .checked_mul(DIMENSION * usize::from(self.bits) / 8)
@@ -251,16 +474,8 @@ impl<'a, const G: usize> PreparedQueryPair<'a, G> {
             return true;
         }
         #[cfg(target_arch = "aarch64")]
-        if self.neon {
-            return native::score_rows_pair(
-                packed_rows,
-                self.bits,
-                self.centroids,
-                &self.queries[0],
-                &self.queries[1],
-                out0,
-                out1,
-            );
+        if let Some(cache) = &self.native {
+            return native::score_rows_pair_cached(packed_rows, self.bits, cache, out0, out1);
         }
         portable_score_rows_pair(
             packed_rows,
@@ -268,6 +483,103 @@ impl<'a, const G: usize> PreparedQueryPair<'a, G> {
             self.centroids,
             &self.queries[0],
             &self.queries[1],
+            out0,
+            out1,
+        )
+    }
+
+    /// Scores strided packed code rows directly into head-major `out0` and `out1` slices.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Zero-copy strided pair scoring requires explicit stride, offset, scales, and both head-major output slices."
+    )]
+    pub fn score_strided_rows(
+        &self,
+        packed_rows: &[u8],
+        row_stride: usize,
+        head_offset: usize,
+        scales: &[f32],
+        attn_scales: [f32; 2],
+        out0: &mut [&mut [f32]; G],
+        out1: &mut [&mut [f32]; G],
+    ) -> bool {
+        let code_bytes = DIMENSION * usize::from(self.bits) / 8;
+        let rows = scales.len();
+        if !valid_strided_code_span(packed_rows, row_stride, head_offset, code_bytes, rows)
+            || out0.iter().any(|row| row.len() != rows)
+            || out1.iter().any(|row| row.len() != rows)
+        {
+            return false;
+        }
+        if rows == 0 {
+            return true;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(cache) = &self.native {
+            return native::score_strided_rows_pair(
+                packed_rows,
+                row_stride,
+                head_offset,
+                scales,
+                attn_scales,
+                self.bits,
+                cache,
+                out0,
+                out1,
+            );
+        }
+        portable_score_strided_rows_pair(
+            packed_rows,
+            row_stride,
+            head_offset,
+            scales,
+            attn_scales,
+            self.bits,
+            self.centroids,
+            &self.queries,
+            out0,
+            out1,
+        )
+    }
+
+    /// Scores strided packed records containing inline 4-byte LE binary32 scales
+    /// directly into head-major `out0` and `out1` slices.
+    #[must_use]
+    pub fn score_strided_records(
+        &self,
+        span: StridedRecordSpan<'_>,
+        attn_scales: [f32; 2],
+        out0: &mut [&mut [f32]; G],
+        out1: &mut [&mut [f32]; G],
+    ) -> bool {
+        let code_bytes = DIMENSION * usize::from(self.bits) / 8;
+        if !valid_strided_record_span(span, code_bytes)
+            || out0.iter().any(|row| row.len() != span.rows)
+            || out1.iter().any(|row| row.len() != span.rows)
+        {
+            return false;
+        }
+        if span.rows == 0 {
+            return true;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(cache) = &self.native {
+            return native::score_strided_records_pair(
+                span,
+                attn_scales,
+                self.bits,
+                cache,
+                out0,
+                out1,
+            );
+        }
+        portable_score_strided_records_pair(
+            span,
+            attn_scales,
+            self.bits,
+            self.centroids,
+            &self.queries,
             out0,
             out1,
         )
@@ -493,6 +805,125 @@ impl<'a, const G: usize> ValueGroupAccumulator<'a, G> {
             self.bits,
             self.centroids,
             scales,
+            &mut self.outputs,
+        );
+        if !finite {
+            self.failed = [true; G];
+        }
+        finite
+    }
+
+    /// Accumulates strided packed value rows reading head-major `score_rows[head][token]` directly.
+    #[must_use]
+    pub fn accumulate_strided_rows(
+        &mut self,
+        packed_rows: &[u8],
+        row_stride: usize,
+        head_offset: usize,
+        row_scales: &[f32],
+        score_rows: [&[f32]; G],
+    ) -> bool {
+        let code_bytes = DIMENSION * usize::from(self.bits) / 8;
+        let rows = row_scales.len();
+        if self.failed.iter().any(|&failed| failed)
+            || !valid_strided_code_span(packed_rows, row_stride, head_offset, code_bytes, rows)
+            || score_rows.iter().any(|weights| weights.len() != rows)
+            || !valid_slice_weighted_scales(row_scales, &score_rows)
+        {
+            self.failed = [true; G];
+            return false;
+        }
+        if rows == 0 {
+            return true;
+        }
+        #[cfg(target_arch = "aarch64")]
+        let finite = if self.neon {
+            native::accumulate_strided_rows_group(
+                packed_rows,
+                row_stride,
+                head_offset,
+                row_scales,
+                score_rows,
+                self.bits,
+                self.centroids,
+                &mut self.outputs,
+            )
+        } else {
+            portable_accumulate_strided_rows_group(
+                packed_rows,
+                row_stride,
+                head_offset,
+                row_scales,
+                score_rows,
+                self.bits,
+                self.centroids,
+                &mut self.outputs,
+            )
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let finite = portable_accumulate_strided_rows_group(
+            packed_rows,
+            row_stride,
+            head_offset,
+            row_scales,
+            score_rows,
+            self.bits,
+            self.centroids,
+            &mut self.outputs,
+        );
+        if !finite {
+            self.failed = [true; G];
+        }
+        finite
+    }
+
+    /// Accumulates multiple strided KV spans containing inline 4-byte LE binary32 scales,
+    /// keeping `G × 256` FP32 accumulators resident across full KV page spans.
+    #[must_use]
+    pub fn accumulate_strided_record_spans(
+        &mut self,
+        spans: &[StridedRecordSpan<'_>],
+        score_rows: [&[f32]; G],
+    ) -> bool {
+        let code_bytes = DIMENSION * usize::from(self.bits) / 8;
+        let Some(total_rows) = total_valid_record_spans(spans, code_bytes) else {
+            self.failed = [true; G];
+            return false;
+        };
+        if self.failed.iter().any(|&failed| failed)
+            || score_rows.iter().any(|weights| weights.len() != total_rows)
+            || !valid_span_weighted_scales(spans, &score_rows)
+        {
+            self.failed = [true; G];
+            return false;
+        }
+        if total_rows == 0 {
+            return true;
+        }
+        #[cfg(target_arch = "aarch64")]
+        let finite = if self.neon {
+            native::accumulate_strided_record_spans_group(
+                spans,
+                score_rows,
+                self.bits,
+                self.centroids,
+                &mut self.outputs,
+            )
+        } else {
+            portable_accumulate_strided_record_spans_group(
+                spans,
+                score_rows,
+                self.bits,
+                self.centroids,
+                &mut self.outputs,
+            )
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let finite = portable_accumulate_strided_record_spans_group(
+            spans,
+            score_rows,
+            self.bits,
+            self.centroids,
             &mut self.outputs,
         );
         if !finite {
@@ -742,6 +1173,142 @@ impl<'a, const G: usize> ValueGroupPairAccumulator<'a, G> {
             self.centroids,
             scales0,
             scales1,
+            &mut self.outputs,
+        );
+        if !finite {
+            self.failed = [[true; G]; 2];
+        }
+        finite
+    }
+
+    /// Accumulates strided packed value rows across both token groups reading head-major
+    /// `score_rows0[head][token]` and `score_rows1[head][token]` directly.
+    #[must_use]
+    pub fn accumulate_strided_rows(
+        &mut self,
+        packed_rows: &[u8],
+        row_stride: usize,
+        head_offset: usize,
+        row_scales: &[f32],
+        score_rows0: [&[f32]; G],
+        score_rows1: [&[f32]; G],
+    ) -> bool {
+        let code_bytes = DIMENSION * usize::from(self.bits) / 8;
+        let rows = row_scales.len();
+        if self.failed.iter().flatten().any(|&failed| failed)
+            || !valid_strided_code_span(packed_rows, row_stride, head_offset, code_bytes, rows)
+            || score_rows0.iter().any(|weights| weights.len() != rows)
+            || score_rows1.iter().any(|weights| weights.len() != rows)
+            || !valid_slice_weighted_scales(row_scales, &score_rows0)
+            || !valid_slice_weighted_scales(row_scales, &score_rows1)
+        {
+            self.failed = [[true; G]; 2];
+            return false;
+        }
+        if rows == 0 {
+            return true;
+        }
+        #[cfg(target_arch = "aarch64")]
+        let finite = if self.neon {
+            native::accumulate_strided_rows_pair(
+                packed_rows,
+                row_stride,
+                head_offset,
+                row_scales,
+                score_rows0,
+                score_rows1,
+                self.bits,
+                self.centroids,
+                &mut self.outputs,
+            )
+        } else {
+            portable_accumulate_strided_rows_pair(
+                packed_rows,
+                row_stride,
+                head_offset,
+                row_scales,
+                score_rows0,
+                score_rows1,
+                self.bits,
+                self.centroids,
+                &mut self.outputs,
+            )
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let finite = portable_accumulate_strided_rows_pair(
+            packed_rows,
+            row_stride,
+            head_offset,
+            row_scales,
+            score_rows0,
+            score_rows1,
+            self.bits,
+            self.centroids,
+            &mut self.outputs,
+        );
+        if !finite {
+            self.failed = [[true; G]; 2];
+        }
+        finite
+    }
+
+    /// Accumulates multiple strided KV spans containing inline 4-byte LE binary32 scales
+    /// across both token groups, keeping `2 * G × 256` accumulators resident across pages.
+    #[must_use]
+    pub fn accumulate_strided_record_spans(
+        &mut self,
+        spans: &[StridedRecordSpan<'_>],
+        score_rows0: [&[f32]; G],
+        score_rows1: [&[f32]; G],
+    ) -> bool {
+        let code_bytes = DIMENSION * usize::from(self.bits) / 8;
+        let Some(total_rows) = total_valid_record_spans(spans, code_bytes) else {
+            self.failed = [[true; G]; 2];
+            return false;
+        };
+        if self.failed.iter().flatten().any(|&failed| failed)
+            || score_rows0
+                .iter()
+                .any(|weights| weights.len() != total_rows)
+            || score_rows1
+                .iter()
+                .any(|weights| weights.len() != total_rows)
+            || !valid_span_weighted_scales(spans, &score_rows0)
+            || !valid_span_weighted_scales(spans, &score_rows1)
+        {
+            self.failed = [[true; G]; 2];
+            return false;
+        }
+        if total_rows == 0 {
+            return true;
+        }
+        #[cfg(target_arch = "aarch64")]
+        let finite = if self.neon {
+            native::accumulate_strided_record_spans_pair(
+                spans,
+                score_rows0,
+                score_rows1,
+                self.bits,
+                self.centroids,
+                &mut self.outputs,
+            )
+        } else {
+            portable_accumulate_strided_record_spans_pair(
+                spans,
+                score_rows0,
+                score_rows1,
+                self.bits,
+                self.centroids,
+                &mut self.outputs,
+            )
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let finite = portable_accumulate_strided_record_spans_pair(
+            spans,
+            score_rows0,
+            score_rows1,
+            self.bits,
+            self.centroids,
             &mut self.outputs,
         );
         if !finite {
@@ -1226,6 +1793,453 @@ fn portable_accumulate_rows_group_pair<const G: usize>(
     true
 }
 
+fn valid_strided_code_span(
+    packed_rows: &[u8],
+    row_stride: usize,
+    code_offset: usize,
+    code_bytes: usize,
+    rows: usize,
+) -> bool {
+    let Some(code_end) = code_offset.checked_add(code_bytes) else {
+        return false;
+    };
+    if row_stride < code_end {
+        return false;
+    }
+    rows.checked_mul(row_stride) == Some(packed_rows.len())
+}
+
+fn valid_strided_record_span(span: StridedRecordSpan<'_>, code_bytes: usize) -> bool {
+    let Some(scale_end) = span.scale_offset.checked_add(size_of::<f32>()) else {
+        return false;
+    };
+    span.row_stride >= scale_end
+        && valid_strided_code_span(
+            span.packed_rows,
+            span.row_stride,
+            span.code_offset,
+            code_bytes,
+            span.rows,
+        )
+}
+
+fn total_valid_record_spans(spans: &[StridedRecordSpan<'_>], code_bytes: usize) -> Option<usize> {
+    let mut total = 0_usize;
+    for &span in spans {
+        if !valid_strided_record_span(span, code_bytes) {
+            return None;
+        }
+        total = total.checked_add(span.rows)?;
+    }
+    Some(total)
+}
+
+#[inline]
+const fn read_inline_scale(row: &[u8], scale_offset: usize) -> f32 {
+    f32::from_le_bytes([
+        row[scale_offset],
+        row[scale_offset + 1],
+        row[scale_offset + 2],
+        row[scale_offset + 3],
+    ])
+}
+
+fn valid_slice_weighted_scales<const G: usize>(
+    row_scales: &[f32],
+    score_rows: &[&[f32]; G],
+) -> bool {
+    for (r, &row_scale) in row_scales.iter().enumerate() {
+        if !row_scale.is_finite() {
+            return false;
+        }
+        for weights in score_rows {
+            let weight = weights[r];
+            if !weight.is_finite() || !(weight * row_scale).is_finite() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn valid_span_weighted_scales<const G: usize>(
+    spans: &[StridedRecordSpan<'_>],
+    score_rows: &[&[f32]; G],
+) -> bool {
+    let mut token_base = 0_usize;
+    for &span in spans {
+        for (r, row) in span.packed_rows.chunks_exact(span.row_stride).enumerate() {
+            let row_scale = read_inline_scale(row, span.scale_offset);
+            if !row_scale.is_finite() {
+                return false;
+            }
+            let token = token_base + r;
+            for weights in score_rows {
+                let weight = weights[token];
+                if !weight.is_finite() || !(weight * row_scale).is_finite() {
+                    return false;
+                }
+            }
+        }
+        token_base += span.rows;
+    }
+    true
+}
+
+trait RowScaleReader: Copy {
+    fn row_scale(self, row: &[u8], row_idx: usize) -> f32;
+}
+
+#[derive(Clone, Copy)]
+struct SliceScaleReader<'a>(&'a [f32]);
+
+impl RowScaleReader for SliceScaleReader<'_> {
+    #[inline]
+    fn row_scale(self, _row: &[u8], row_idx: usize) -> f32 {
+        self.0[row_idx]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InlineScaleReader(usize);
+
+impl RowScaleReader for InlineScaleReader {
+    #[inline]
+    fn row_scale(self, row: &[u8], _row_idx: usize) -> f32 {
+        read_inline_scale(row, self.0)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared portable reference mirrors the native strided scoring kernel."
+)]
+fn portable_score_strided_group_with_scales<const G: usize, S: RowScaleReader>(
+    packed_rows: &[u8],
+    row_stride: usize,
+    code_offset: usize,
+    scale_reader: S,
+    attn_scale: f32,
+    bits: u8,
+    centroids: &[f32; 16],
+    queries: &[&[f32; DIMENSION]; G],
+    out: &mut [&mut [f32]; G],
+) -> bool {
+    let code_bytes = DIMENSION * usize::from(bits) / 8;
+    for (row_idx, row) in packed_rows.chunks_exact(row_stride).enumerate() {
+        let row_scale = scale_reader.row_scale(row, row_idx);
+        if row_scale == 0.0 {
+            let zero_scaled = 0.0_f32 * attn_scale;
+            for head_out in out.iter_mut() {
+                head_out[row_idx] = zero_scaled;
+            }
+            continue;
+        }
+        let codes = &row[code_offset..code_offset + code_bytes];
+        let dots = portable_dot_group(codes, bits, centroids, queries);
+        for (head_out, dot_f64) in out.iter_mut().zip(dots) {
+            let Some(unscaled) = finite_binary32(dot_f64) else {
+                return false;
+            };
+            let scaled = unscaled * row_scale;
+            if !scaled.is_finite() {
+                return false;
+            }
+            head_out[row_idx] = scaled * attn_scale;
+        }
+    }
+    true
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Portable strided group scorer retains explicit slice, stride, and scale parameters."
+)]
+fn portable_score_strided_rows_group<const G: usize>(
+    packed_rows: &[u8],
+    row_stride: usize,
+    code_offset: usize,
+    scales: &[f32],
+    attn_scale: f32,
+    bits: u8,
+    centroids: &[f32; 16],
+    queries: &[&[f32; DIMENSION]; G],
+    out: &mut [&mut [f32]; G],
+) -> bool {
+    portable_score_strided_group_with_scales(
+        packed_rows,
+        row_stride,
+        code_offset,
+        SliceScaleReader(scales),
+        attn_scale,
+        bits,
+        centroids,
+        queries,
+        out,
+    )
+}
+
+fn portable_score_strided_records_group<const G: usize>(
+    span: StridedRecordSpan<'_>,
+    attn_scale: f32,
+    bits: u8,
+    centroids: &[f32; 16],
+    queries: &[&[f32; DIMENSION]; G],
+    out: &mut [&mut [f32]; G],
+) -> bool {
+    portable_score_strided_group_with_scales(
+        span.packed_rows,
+        span.row_stride,
+        span.code_offset,
+        InlineScaleReader(span.scale_offset),
+        attn_scale,
+        bits,
+        centroids,
+        queries,
+        out,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared portable reference mirrors the native strided pair scoring kernel."
+)]
+fn portable_score_strided_pair_with_scales<const G: usize, S: RowScaleReader>(
+    packed_rows: &[u8],
+    row_stride: usize,
+    code_offset: usize,
+    scale_reader: S,
+    attn_scales: [f32; 2],
+    bits: u8,
+    centroids: &[f32; 16],
+    queries: &[[&[f32; DIMENSION]; G]; 2],
+    out0: &mut [&mut [f32]; G],
+    out1: &mut [&mut [f32]; G],
+) -> bool {
+    let code_bytes = DIMENSION * usize::from(bits) / 8;
+    for (row_idx, row) in packed_rows.chunks_exact(row_stride).enumerate() {
+        let row_scale = scale_reader.row_scale(row, row_idx);
+        if row_scale == 0.0 {
+            let z0 = 0.0_f32 * attn_scales[0];
+            let z1 = 0.0_f32 * attn_scales[1];
+            for head_out in out0.iter_mut() {
+                head_out[row_idx] = z0;
+            }
+            for head_out in out1.iter_mut() {
+                head_out[row_idx] = z1;
+            }
+            continue;
+        }
+        let codes = &row[code_offset..code_offset + code_bytes];
+        let (dots0, dots1) =
+            portable_dot_group_pair(codes, bits, centroids, &queries[0], &queries[1]);
+        for (head_out, dot_f64) in out0.iter_mut().zip(dots0) {
+            let Some(unscaled) = finite_binary32(dot_f64) else {
+                return false;
+            };
+            let scaled = unscaled * row_scale;
+            if !scaled.is_finite() {
+                return false;
+            }
+            head_out[row_idx] = scaled * attn_scales[0];
+        }
+        for (head_out, dot_f64) in out1.iter_mut().zip(dots1) {
+            let Some(unscaled) = finite_binary32(dot_f64) else {
+                return false;
+            };
+            let scaled = unscaled * row_scale;
+            if !scaled.is_finite() {
+                return false;
+            }
+            head_out[row_idx] = scaled * attn_scales[1];
+        }
+    }
+    true
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Portable strided pair scorer retains explicit slice, stride, and scale parameters."
+)]
+fn portable_score_strided_rows_pair<const G: usize>(
+    packed_rows: &[u8],
+    row_stride: usize,
+    code_offset: usize,
+    scales: &[f32],
+    attn_scales: [f32; 2],
+    bits: u8,
+    centroids: &[f32; 16],
+    queries: &[[&[f32; DIMENSION]; G]; 2],
+    out0: &mut [&mut [f32]; G],
+    out1: &mut [&mut [f32]; G],
+) -> bool {
+    portable_score_strided_pair_with_scales(
+        packed_rows,
+        row_stride,
+        code_offset,
+        SliceScaleReader(scales),
+        attn_scales,
+        bits,
+        centroids,
+        queries,
+        out0,
+        out1,
+    )
+}
+
+fn portable_score_strided_records_pair<const G: usize>(
+    span: StridedRecordSpan<'_>,
+    attn_scales: [f32; 2],
+    bits: u8,
+    centroids: &[f32; 16],
+    queries: &[[&[f32; DIMENSION]; G]; 2],
+    out0: &mut [&mut [f32]; G],
+    out1: &mut [&mut [f32]; G],
+) -> bool {
+    portable_score_strided_pair_with_scales(
+        span.packed_rows,
+        span.row_stride,
+        span.code_offset,
+        InlineScaleReader(span.scale_offset),
+        attn_scales,
+        bits,
+        centroids,
+        queries,
+        out0,
+        out1,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Portable strided group accumulator mirrors the native kernel."
+)]
+fn portable_accumulate_strided_rows_group<const G: usize>(
+    packed_rows: &[u8],
+    row_stride: usize,
+    code_offset: usize,
+    row_scales: &[f32],
+    score_rows: [&[f32]; G],
+    bits: u8,
+    centroids: &[f32; 16],
+    outputs: &mut [[f32; DIMENSION]; G],
+) -> bool {
+    let code_bytes = DIMENSION * usize::from(bits) / 8;
+    for (r, (row, &row_scale)) in packed_rows
+        .chunks_exact(row_stride)
+        .zip(row_scales)
+        .enumerate()
+    {
+        let codes = &row[code_offset..code_offset + code_bytes];
+        let weighted: [f32; G] = std::array::from_fn(|head| score_rows[head][r] * row_scale);
+        let ok = portable_accumulate_group(codes, bits, centroids, weighted, [true; G], outputs);
+        if !ok.iter().all(|&head_ok| head_ok) {
+            return false;
+        }
+    }
+    true
+}
+
+fn portable_accumulate_strided_record_spans_group<const G: usize>(
+    spans: &[StridedRecordSpan<'_>],
+    score_rows: [&[f32]; G],
+    bits: u8,
+    centroids: &[f32; 16],
+    outputs: &mut [[f32; DIMENSION]; G],
+) -> bool {
+    let code_bytes = DIMENSION * usize::from(bits) / 8;
+    let mut token_base = 0_usize;
+    for &span in spans {
+        for (r, row) in span.packed_rows.chunks_exact(span.row_stride).enumerate() {
+            let row_scale = read_inline_scale(row, span.scale_offset);
+            let codes = &row[span.code_offset..span.code_offset + code_bytes];
+            let token = token_base + r;
+            let weighted: [f32; G] =
+                std::array::from_fn(|head| score_rows[head][token] * row_scale);
+            let ok =
+                portable_accumulate_group(codes, bits, centroids, weighted, [true; G], outputs);
+            if !ok.iter().all(|&head_ok| head_ok) {
+                return false;
+            }
+        }
+        token_base += span.rows;
+    }
+    true
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Portable strided pair accumulator mirrors the native kernel."
+)]
+fn portable_accumulate_strided_rows_pair<const G: usize>(
+    packed_rows: &[u8],
+    row_stride: usize,
+    code_offset: usize,
+    row_scales: &[f32],
+    score_rows0: [&[f32]; G],
+    score_rows1: [&[f32]; G],
+    bits: u8,
+    centroids: &[f32; 16],
+    outputs: &mut [[[f32; DIMENSION]; G]; 2],
+) -> bool {
+    let code_bytes = DIMENSION * usize::from(bits) / 8;
+    for (r, (row, &row_scale)) in packed_rows
+        .chunks_exact(row_stride)
+        .zip(row_scales)
+        .enumerate()
+    {
+        let codes = &row[code_offset..code_offset + code_bytes];
+        let w0: [f32; G] = std::array::from_fn(|head| score_rows0[head][r] * row_scale);
+        let w1: [f32; G] = std::array::from_fn(|head| score_rows1[head][r] * row_scale);
+        let (ok0, ok1) = portable_accumulate_group_pair(
+            codes,
+            bits,
+            centroids,
+            [w0, w1],
+            [[true; G]; 2],
+            outputs,
+        );
+        if !ok0.iter().chain(ok1.iter()).all(|&head_ok| head_ok) {
+            return false;
+        }
+    }
+    true
+}
+
+fn portable_accumulate_strided_record_spans_pair<const G: usize>(
+    spans: &[StridedRecordSpan<'_>],
+    score_rows0: [&[f32]; G],
+    score_rows1: [&[f32]; G],
+    bits: u8,
+    centroids: &[f32; 16],
+    outputs: &mut [[[f32; DIMENSION]; G]; 2],
+) -> bool {
+    let code_bytes = DIMENSION * usize::from(bits) / 8;
+    let mut token_base = 0_usize;
+    for &span in spans {
+        for (r, row) in span.packed_rows.chunks_exact(span.row_stride).enumerate() {
+            let row_scale = read_inline_scale(row, span.scale_offset);
+            let codes = &row[span.code_offset..span.code_offset + code_bytes];
+            let token = token_base + r;
+            let w0: [f32; G] = std::array::from_fn(|head| score_rows0[head][token] * row_scale);
+            let w1: [f32; G] = std::array::from_fn(|head| score_rows1[head][token] * row_scale);
+            let (ok0, ok1) = portable_accumulate_group_pair(
+                codes,
+                bits,
+                centroids,
+                [w0, w1],
+                [[true; G]; 2],
+                outputs,
+            );
+            if !ok0.iter().chain(ok1.iter()).all(|&head_ok| head_ok) {
+                return false;
+            }
+        }
+        token_base += span.rows;
+    }
+    true
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::as_conversions,
@@ -1311,18 +2325,21 @@ fn portable_hadamard(values: &mut [f32; DIMENSION]) {
 mod native {
     use core::arch::aarch64::{
         float32x4_t, float32x4x4_t, float64x2_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x4_t,
-        uint32x4_t, vabdq_f32, vaddq_f32, vaddq_f64, vaddvq_u32, vandq_u8, vandq_u32, vbslq_f32,
-        vbslq_u32, vcltq_f32, vcltq_u32, vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64,
-        vcvt_high_f64_f32, vdivq_f64, vdupq_laneq_f32, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8,
-        vdupq_n_u32, vdupq_n_u64, vget_low_f32, vld1q_f32, vld1q_s32, vld1q_u8, vld1q_u8_x2,
-        vld1q_u8_x4, vld3q_u8, vld4q_f32, vminvq_u32, vmulq_f32, vmulq_f64, vmulq_u32, vorrq_u8,
-        vorrq_u32, vqtbl2q_u8, vqtbl4q_u8, vreinterpretq_f32_u8, vreinterpretq_u8_u16,
-        vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_u8, vreinterpretq_u32_f32,
-        vshlq_n_u8, vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1q_f32, vst1q_f64, vst4q_f32, vsubq_f32,
-        vzip1q_u8, vzip1q_u16, vzip2q_u8, vzip2q_u16,
+        uint32x4_t, vabdq_f32, vaddq_f32, vaddq_f64, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32,
+        vbslq_f32, vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcltq_f32, vcltq_u32, vcvt_f32_f64,
+        vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f64, vdupq_laneq_f32,
+        vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u32, vdupq_n_u64, vget_low_f32, vld1q_f32,
+        vld1q_s32, vld1q_u8, vld1q_u8_x2, vld1q_u8_x4, vld3q_u8, vld4q_f32, vmaxvq_u32, vminq_u32,
+        vminvq_u32, vmulq_f32, vmulq_f64, vmulq_u32, vorrq_u8, vorrq_u32, vqsubq_u32, vqtbl2q_u8,
+        vqtbl4q_u8, vreinterpretq_f32_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
+        vreinterpretq_u8_u64, vreinterpretq_u16_u8, vreinterpretq_u32_f32, vshlq_n_u8, vshlq_u32,
+        vshrq_n_u8, vsliq_n_u8, vst1q_f32, vst1q_f64, vst4q_f32, vsubq_f32, vzip1q_u8, vzip1q_u16,
+        vzip2q_u8, vzip2q_u16,
     };
 
-    use super::DIMENSION;
+    use super::{
+        DIMENSION, InlineScaleReader, RowScaleReader, SliceScaleReader, StridedRecordSpan,
+    };
 
     const TILE_OFFSETS: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
     const THREE_BIT_UNPACK_SHIFTS_LO: [i32; 4] = [0, -3, -6, -9];
@@ -1761,6 +2778,99 @@ mod native {
         offsets: uint8x16_t,
     }
 
+    pub(super) struct GroupScanCache<const G: usize> {
+        widened: [[[float64x2_t; 2]; G]; 64],
+        tables4: Option<FourBitTables>,
+        tables3: Option<ThreeBitTables>,
+    }
+
+    pub(super) struct PairScanCache<const G: usize> {
+        widened0: [[[float64x2_t; 2]; G]; 64],
+        widened1: [[[float64x2_t; 2]; G]; 64],
+        tables4: Option<FourBitTables>,
+        tables3: Option<ThreeBitTables>,
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn build_score_tables<const BITS: u8>(
+        centroids: &[f32; 16],
+    ) -> (Option<FourBitTables>, Option<ThreeBitTables>) {
+        let offsets = tile_offsets();
+        let tables4 = (BITS == 4).then(|| FourBitTables {
+            table: codebook_bytes(centroids),
+            mask_3c: vdupq_n_u8(0x3c),
+            offsets,
+        });
+        let tables3 = (BITS == 3).then(|| ThreeBitTables {
+            table: codebook_bytes_3(centroids),
+            mask_1c: vdupq_n_u8(0x1c),
+            offsets,
+        });
+        (tables4, tables3)
+    }
+
+    pub(super) fn prepare_group_scan_cache<const G: usize>(
+        bits: u8,
+        centroids: &[f32; 16],
+        queries: &[&[f32; DIMENSION]; G],
+    ) -> GroupScanCache<G> {
+        if bits == 4 {
+            // SAFETY: caller verified NEON at runtime and finite fixed-size inputs.
+            unsafe { prepare_group_scan_cache_neon::<4, G>(centroids, queries) }
+        } else {
+            // SAFETY: caller verified NEON at runtime and finite fixed-size inputs.
+            unsafe { prepare_group_scan_cache_neon::<3, G>(centroids, queries) }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn prepare_group_scan_cache_neon<const BITS: u8, const G: usize>(
+        centroids: &[f32; 16],
+        queries: &[&[f32; DIMENSION]; G],
+    ) -> GroupScanCache<G> {
+        let (tables4, tables3) = build_score_tables::<BITS>(centroids);
+        GroupScanCache {
+            widened: widen_queries(queries),
+            tables4,
+            tables3,
+        }
+    }
+
+    pub(super) fn prepare_pair_scan_cache<const G: usize>(
+        bits: u8,
+        centroids: &[f32; 16],
+        first_queries: &[&[f32; DIMENSION]; G],
+        second_queries: &[&[f32; DIMENSION]; G],
+    ) -> PairScanCache<G> {
+        if bits == 4 {
+            // SAFETY: caller verified NEON at runtime and finite fixed-size inputs.
+            unsafe {
+                prepare_pair_scan_cache_neon::<4, G>(centroids, first_queries, second_queries)
+            }
+        } else {
+            // SAFETY: caller verified NEON at runtime and finite fixed-size inputs.
+            unsafe {
+                prepare_pair_scan_cache_neon::<3, G>(centroids, first_queries, second_queries)
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn prepare_pair_scan_cache_neon<const BITS: u8, const G: usize>(
+        centroids: &[f32; 16],
+        first_queries: &[&[f32; DIMENSION]; G],
+        second_queries: &[&[f32; DIMENSION]; G],
+    ) -> PairScanCache<G> {
+        let (tables4, tables3) = build_score_tables::<BITS>(centroids);
+        PairScanCache {
+            widened0: widen_queries(first_queries),
+            widened1: widen_queries(second_queries),
+            tables4,
+            tables3,
+        }
+    }
+
     #[inline]
     #[target_feature(enable = "neon")]
     fn widen_queries<const G: usize>(
@@ -1794,28 +2904,73 @@ mod native {
         }
     }
 
+    enum ScoreOutputTarget<'a, 'b, const G: usize> {
+        RowMajor(&'a mut [[f32; G]]),
+        HeadMajor {
+            out: &'a mut [&'b mut [f32]; G],
+            row_indices: &'a [usize],
+            row_scales: &'a [f32],
+            attn_scale: f32,
+        },
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn reduce_pair_lane(low: float64x2_t, high: float64x2_t) -> f64 {
+        let mut lo_arr = [0.0; 2];
+        let mut hi_arr = [0.0; 2];
+        // SAFETY: lo_arr is a unique initialized two-element output array.
+        unsafe { vst1q_f64(lo_arr.as_mut_ptr(), low) };
+        // SAFETY: hi_arr is a disjoint unique two-element output array.
+        unsafe { vst1q_f64(hi_arr.as_mut_ptr(), high) };
+        super::reduce([lo_arr[0], lo_arr[1], hi_arr[0], hi_arr[1]])
+    }
+
     #[inline]
     #[target_feature(enable = "neon")]
     fn store_reduced_rows<const G: usize, const R: usize, const H: usize>(
         low_sums: &[[float64x2_t; H]; R],
         high_sums: &[[float64x2_t; H]; R],
         head_start: usize,
-        out: &mut [[f32; G]],
+        target: &mut ScoreOutputTarget<'_, '_, G>,
     ) -> bool {
-        for r in 0..R {
-            for h in 0..H {
-                let mut low = [0.0; 2];
-                let mut high = [0.0; 2];
-                // SAFETY: low is a unique initialized two-element output array.
-                unsafe { vst1q_f64(low.as_mut_ptr(), low_sums[r][h]) };
-                // SAFETY: high is a disjoint unique two-element output array.
-                unsafe { vst1q_f64(high.as_mut_ptr(), high_sums[r][h]) };
-                let Some(val) =
-                    super::finite_binary32(super::reduce([low[0], low[1], high[0], high[1]]))
-                else {
-                    return false;
-                };
-                out[r][head_start + h] = val;
+        match target {
+            ScoreOutputTarget::RowMajor(out) => {
+                for r in 0..R {
+                    for h in 0..H {
+                        let Some(val) = super::finite_binary32(reduce_pair_lane(
+                            low_sums[r][h],
+                            high_sums[r][h],
+                        )) else {
+                            return false;
+                        };
+                        out[r][head_start + h] = val;
+                    }
+                }
+            }
+            ScoreOutputTarget::HeadMajor {
+                out,
+                row_indices,
+                row_scales,
+                attn_scale,
+            } => {
+                for r in 0..R {
+                    let row_idx = row_indices[r];
+                    let row_scale = row_scales[r];
+                    for h in 0..H {
+                        let Some(unscaled) = super::finite_binary32(reduce_pair_lane(
+                            low_sums[r][h],
+                            high_sums[r][h],
+                        )) else {
+                            return false;
+                        };
+                        let scaled = unscaled * row_scale;
+                        if !scaled.is_finite() {
+                            return false;
+                        }
+                        out[head_start + h][row_idx] = scaled * *attn_scale;
+                    }
+                }
             }
         }
         true
@@ -1827,7 +2982,7 @@ mod native {
         tables: FourBitTables,
         widened: &[[[float64x2_t; 2]; G]; 64],
         head_start: usize,
-        out: &mut [[f32; G]],
+        target: &mut ScoreOutputTarget<'_, '_, G>,
     ) -> bool {
         let mut low_sums = [[vdupq_n_f64(0.0); H]; R];
         let mut high_sums = [[vdupq_n_f64(0.0); H]; R];
@@ -1869,7 +3024,7 @@ mod native {
                 }
             }
         }
-        store_reduced_rows(&low_sums, &high_sums, head_start, out)
+        store_reduced_rows(&low_sums, &high_sums, head_start, target)
     }
 
     #[target_feature(enable = "neon")]
@@ -1878,7 +3033,7 @@ mod native {
         tables: ThreeBitTables,
         widened: &[[[float64x2_t; 2]; G]; 64],
         head_start: usize,
-        out: &mut [[f32; G]],
+        target: &mut ScoreOutputTarget<'_, '_, G>,
     ) -> bool {
         let mut low_sums = [[vdupq_n_f64(0.0); H]; R];
         let mut high_sums = [[vdupq_n_f64(0.0); H]; R];
@@ -1902,7 +3057,7 @@ mod native {
                 }
             }
         }
-        store_reduced_rows(&low_sums, &high_sums, head_start, out)
+        store_reduced_rows(&low_sums, &high_sums, head_start, target)
     }
 
     #[target_feature(enable = "neon")]
@@ -1912,18 +3067,18 @@ mod native {
         tables3: Option<ThreeBitTables>,
         widened: &[[[float64x2_t; 2]; G]; 64],
         head_start: usize,
-        out: &mut [[f32; G]],
+        target: &mut ScoreOutputTarget<'_, '_, G>,
     ) -> bool {
         if BITS == 4 {
             let Some(tables) = tables4 else {
                 return false;
             };
-            score_rows_chunk_4bit::<G, R, H>(rows, tables, widened, head_start, out)
+            score_rows_chunk_4bit::<G, R, H>(rows, tables, widened, head_start, target)
         } else {
             let Some(tables) = tables3 else {
                 return false;
             };
-            score_rows_chunk_3bit::<G, R, H>(rows, tables, widened, head_start, out)
+            score_rows_chunk_3bit::<G, R, H>(rows, tables, widened, head_start, target)
         }
     }
 
@@ -1933,7 +3088,7 @@ mod native {
         tables4: Option<FourBitTables>,
         tables3: Option<ThreeBitTables>,
         widened: &[[[float64x2_t; 2]; G]; 64],
-        out: &mut [[f32; G]],
+        target: &mut ScoreOutputTarget<'_, '_, G>,
     ) -> bool {
         let max_h = if R == 1 {
             6
@@ -1948,22 +3103,22 @@ mod native {
             let step = rem.min(max_h);
             let ok = match step {
                 1 => score_rows_sub::<BITS, G, R, 1>(
-                    rows, tables4, tables3, widened, head_start, out,
+                    rows, tables4, tables3, widened, head_start, target,
                 ),
                 2 => score_rows_sub::<BITS, G, R, 2>(
-                    rows, tables4, tables3, widened, head_start, out,
+                    rows, tables4, tables3, widened, head_start, target,
                 ),
                 3 => score_rows_sub::<BITS, G, R, 3>(
-                    rows, tables4, tables3, widened, head_start, out,
+                    rows, tables4, tables3, widened, head_start, target,
                 ),
                 4 => score_rows_sub::<BITS, G, R, 4>(
-                    rows, tables4, tables3, widened, head_start, out,
+                    rows, tables4, tables3, widened, head_start, target,
                 ),
                 5 => score_rows_sub::<BITS, G, R, 5>(
-                    rows, tables4, tables3, widened, head_start, out,
+                    rows, tables4, tables3, widened, head_start, target,
                 ),
                 _ => score_rows_sub::<BITS, G, R, 6>(
-                    rows, tables4, tables3, widened, head_start, out,
+                    rows, tables4, tables3, widened, head_start, target,
                 ),
             };
             if !ok {
@@ -2004,8 +3159,8 @@ mod native {
         tables3: Option<ThreeBitTables>,
         widened0: &[[[float64x2_t; 2]; G]; 64],
         widened1: &[[[float64x2_t; 2]; G]; 64],
-        out0: &mut [f32; G],
-        out1: &mut [f32; G],
+        target0: &mut ScoreOutputTarget<'_, '_, G>,
+        target1: &mut ScoreOutputTarget<'_, '_, G>,
     ) -> bool {
         let mut low0 = [vdupq_n_f64(0.0); G];
         let mut high0 = [vdupq_n_f64(0.0); G];
@@ -2082,8 +3237,8 @@ mod native {
                 }
             }
         }
-        store_reduced_rows(&[low0], &[high0], 0, core::slice::from_mut(out0))
-            && store_reduced_rows(&[low1], &[high1], 0, core::slice::from_mut(out1))
+        store_reduced_rows(&[low0], &[high0], 0, target0)
+            && store_reduced_rows(&[low1], &[high1], 0, target1)
     }
 
     #[inline]
@@ -2146,7 +3301,7 @@ mod native {
         decoded: &[float32x4_t; 64],
         widened: &[[[float64x2_t; 2]; G]; 64],
         head_start: usize,
-        out: &mut [f32; G],
+        target: &mut ScoreOutputTarget<'_, '_, G>,
     ) -> bool {
         let mut low_sums = [vdupq_n_f64(0.0); H];
         let mut high_sums = [vdupq_n_f64(0.0); H];
@@ -2159,30 +3314,25 @@ mod native {
                 &mut high_sums,
             );
         }
-        store_reduced_rows(
-            &[low_sums],
-            &[high_sums],
-            head_start,
-            core::slice::from_mut(out),
-        )
+        store_reduced_rows(&[low_sums], &[high_sums], head_start, target)
     }
 
     #[target_feature(enable = "neon")]
     fn score_decoded_row<const G: usize>(
         decoded: &[float32x4_t; 64],
         widened: &[[[float64x2_t; 2]; G]; 64],
-        out: &mut [f32; G],
+        target: &mut ScoreOutputTarget<'_, '_, G>,
     ) -> bool {
         let mut head_start = 0_usize;
         while head_start < G {
             let step = (G - head_start).min(6);
             let ok = match step {
-                1 => score_decoded_row_sub::<G, 1>(decoded, widened, head_start, out),
-                2 => score_decoded_row_sub::<G, 2>(decoded, widened, head_start, out),
-                3 => score_decoded_row_sub::<G, 3>(decoded, widened, head_start, out),
-                4 => score_decoded_row_sub::<G, 4>(decoded, widened, head_start, out),
-                5 => score_decoded_row_sub::<G, 5>(decoded, widened, head_start, out),
-                _ => score_decoded_row_sub::<G, 6>(decoded, widened, head_start, out),
+                1 => score_decoded_row_sub::<G, 1>(decoded, widened, head_start, target),
+                2 => score_decoded_row_sub::<G, 2>(decoded, widened, head_start, target),
+                3 => score_decoded_row_sub::<G, 3>(decoded, widened, head_start, target),
+                4 => score_decoded_row_sub::<G, 4>(decoded, widened, head_start, target),
+                5 => score_decoded_row_sub::<G, 5>(decoded, widened, head_start, target),
+                _ => score_decoded_row_sub::<G, 6>(decoded, widened, head_start, target),
             };
             if !ok {
                 return false;
@@ -2213,24 +3363,26 @@ mod native {
             }
             let rows: [&[u8]; R] =
                 std::array::from_fn(|r| &chunk[r * row_bytes..(r + 1) * row_bytes]);
+            let mut target = ScoreOutputTarget::RowMajor(&mut out[row_idx..row_idx + R]);
             if !score_rows_dispatch_heads::<BITS, G, R>(
                 rows,
                 tables4,
                 tables3,
                 widened,
-                &mut out[row_idx..row_idx + R],
+                &mut target,
             ) {
                 return false;
             }
             row_idx += R;
         }
         for row in batches.remainder().chunks_exact(row_bytes) {
+            let mut target = ScoreOutputTarget::RowMajor(&mut out[row_idx..=row_idx]);
             if !score_rows_dispatch_heads::<BITS, G, 1>(
                 [row],
                 tables4,
                 tables3,
                 widened,
-                &mut out[row_idx..=row_idx],
+                &mut target,
             ) {
                 return false;
             }
@@ -2240,118 +3392,414 @@ mod native {
     }
 
     #[target_feature(enable = "neon")]
-    fn score_rows_with_widened<const BITS: u8, const G: usize>(
+    fn dot_group_cached_neon<const BITS: u8, const G: usize>(
+        packed: &[u8],
+        cache: &GroupScanCache<G>,
+    ) -> [f64; G] {
+        let mut decoded = [vdupq_n_f32(0.0); 64];
+        if !decode_row_tiles::<BITS>(packed, cache.tables4, cache.tables3, &mut decoded) {
+            return [f64::NAN; G];
+        }
+        std::array::from_fn(|head| {
+            let mut low = vdupq_n_f64(0.0);
+            let mut high = vdupq_n_f64(0.0);
+            for (tile_idx, &values) in decoded.iter().enumerate() {
+                let values_low = vcvt_f64_f32(vget_low_f32(values));
+                let values_high = vcvt_high_f64_f32(values);
+                let [q_lo, q_hi] = cache.widened[tile_idx][head];
+                low = vaddq_f64(low, vmulq_f64(values_low, q_lo));
+                high = vaddq_f64(high, vmulq_f64(values_high, q_hi));
+            }
+            reduce_pair_lane(low, high)
+        })
+    }
+
+    pub(super) fn dot_group_cached<const G: usize>(
+        packed: &[u8],
+        bits: u8,
+        cache: &GroupScanCache<G>,
+    ) -> [f64; G] {
+        if bits == 4 {
+            // SAFETY: caller verified NEON and cached 4-bit tables/queries with valid 128-byte row.
+            unsafe { dot_group_cached_neon::<4, G>(packed, cache) }
+        } else {
+            // SAFETY: caller verified NEON and cached 3-bit tables/queries with valid 96-byte row.
+            unsafe { dot_group_cached_neon::<3, G>(packed, cache) }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn dot_group_pair_cached_neon<const BITS: u8, const G: usize>(
+        packed: &[u8],
+        cache: &PairScanCache<G>,
+    ) -> ([f64; G], [f64; G]) {
+        let mut decoded = [vdupq_n_f32(0.0); 64];
+        if !decode_row_tiles::<BITS>(packed, cache.tables4, cache.tables3, &mut decoded) {
+            return ([f64::NAN; G], [f64::NAN; G]);
+        }
+        let first = std::array::from_fn(|head| {
+            let mut low = vdupq_n_f64(0.0);
+            let mut high = vdupq_n_f64(0.0);
+            for (tile_idx, &values) in decoded.iter().enumerate() {
+                let values_low = vcvt_f64_f32(vget_low_f32(values));
+                let values_high = vcvt_high_f64_f32(values);
+                let [q_lo, q_hi] = cache.widened0[tile_idx][head];
+                low = vaddq_f64(low, vmulq_f64(values_low, q_lo));
+                high = vaddq_f64(high, vmulq_f64(values_high, q_hi));
+            }
+            reduce_pair_lane(low, high)
+        });
+        let second = std::array::from_fn(|head| {
+            let mut low = vdupq_n_f64(0.0);
+            let mut high = vdupq_n_f64(0.0);
+            for (tile_idx, &values) in decoded.iter().enumerate() {
+                let values_low = vcvt_f64_f32(vget_low_f32(values));
+                let values_high = vcvt_high_f64_f32(values);
+                let [q_lo, q_hi] = cache.widened1[tile_idx][head];
+                low = vaddq_f64(low, vmulq_f64(values_low, q_lo));
+                high = vaddq_f64(high, vmulq_f64(values_high, q_hi));
+            }
+            reduce_pair_lane(low, high)
+        });
+        (first, second)
+    }
+
+    pub(super) fn dot_group_pair_cached<const G: usize>(
+        packed: &[u8],
+        bits: u8,
+        cache: &PairScanCache<G>,
+    ) -> ([f64; G], [f64; G]) {
+        if bits == 4 {
+            // SAFETY: caller verified NEON and cached 4-bit tables/queries with valid 128-byte row.
+            unsafe { dot_group_pair_cached_neon::<4, G>(packed, cache) }
+        } else {
+            // SAFETY: caller verified NEON and cached 3-bit tables/queries with valid 96-byte row.
+            unsafe { dot_group_pair_cached_neon::<3, G>(packed, cache) }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn dot_group_pair_second_cached_neon<const BITS: u8, const G: usize>(
+        packed: &[u8],
+        cache: &PairScanCache<G>,
+    ) -> [f64; G] {
+        let mut decoded = [vdupq_n_f32(0.0); 64];
+        if !decode_row_tiles::<BITS>(packed, cache.tables4, cache.tables3, &mut decoded) {
+            return [f64::NAN; G];
+        }
+        std::array::from_fn(|head| {
+            let mut low = vdupq_n_f64(0.0);
+            let mut high = vdupq_n_f64(0.0);
+            for (tile_idx, &values) in decoded.iter().enumerate() {
+                let values_low = vcvt_f64_f32(vget_low_f32(values));
+                let values_high = vcvt_high_f64_f32(values);
+                let [q_lo, q_hi] = cache.widened1[tile_idx][head];
+                low = vaddq_f64(low, vmulq_f64(values_low, q_lo));
+                high = vaddq_f64(high, vmulq_f64(values_high, q_hi));
+            }
+            reduce_pair_lane(low, high)
+        })
+    }
+
+    pub(super) fn dot_group_pair_second_cached<const G: usize>(
+        packed: &[u8],
+        bits: u8,
+        cache: &PairScanCache<G>,
+    ) -> [f64; G] {
+        if bits == 4 {
+            // SAFETY: caller verified NEON and cached 4-bit tables/queries with valid 128-byte row.
+            unsafe { dot_group_pair_second_cached_neon::<4, G>(packed, cache) }
+        } else {
+            // SAFETY: caller verified NEON and cached 3-bit tables/queries with valid 96-byte row.
+            unsafe { dot_group_pair_second_cached_neon::<3, G>(packed, cache) }
+        }
+    }
+
+    pub(super) fn score_rows_group_cached<const G: usize>(
         packed_rows: &[u8],
-        centroids: &[f32; 16],
-        widened: &[[[float64x2_t; 2]; G]; 64],
+        bits: u8,
+        cache: &GroupScanCache<G>,
         out: &mut [[f32; G]],
     ) -> bool {
-        let offsets = tile_offsets();
-        let tables4 = (BITS == 4).then(|| FourBitTables {
-            table: codebook_bytes(centroids),
-            mask_3c: vdupq_n_u8(0x3c),
-            offsets,
-        });
-        let tables3 = (BITS == 3).then(|| ThreeBitTables {
-            table: codebook_bytes_3(centroids),
-            mask_1c: vdupq_n_u8(0x1c),
-            offsets,
-        });
+        if bits == 4 {
+            // SAFETY: caller detects NEON and validates packed row lengths and finite inputs.
+            unsafe { score_rows_group_cached_neon::<4, G>(packed_rows, cache, out) }
+        } else {
+            // SAFETY: caller detects NEON and validates 3-bit packed row lengths and finite inputs.
+            unsafe { score_rows_group_cached_neon::<3, G>(packed_rows, cache, out) }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn score_rows_group_cached_neon<const BITS: u8, const G: usize>(
+        packed_rows: &[u8],
+        cache: &GroupScanCache<G>,
+        out: &mut [[f32; G]],
+    ) -> bool {
         if G <= 2 {
-            score_rows_batched::<BITS, G, 4>(packed_rows, tables4, tables3, widened, out)
+            score_rows_batched::<BITS, G, 4>(
+                packed_rows,
+                cache.tables4,
+                cache.tables3,
+                &cache.widened,
+                out,
+            )
         } else if G <= 4 {
-            score_rows_batched::<BITS, G, 2>(packed_rows, tables4, tables3, widened, out)
+            score_rows_batched::<BITS, G, 2>(
+                packed_rows,
+                cache.tables4,
+                cache.tables3,
+                &cache.widened,
+                out,
+            )
         } else {
-            score_rows_batched::<BITS, G, 1>(packed_rows, tables4, tables3, widened, out)
-        }
-    }
-
-    pub(super) fn score_rows_group<const G: usize>(
-        packed_rows: &[u8],
-        bits: u8,
-        centroids: &[f32; 16],
-        queries: &[&[f32; DIMENSION]; G],
-        out: &mut [[f32; G]],
-    ) -> bool {
-        if bits == 4 {
-            // SAFETY: caller detects NEON and validates packed row lengths and finite inputs.
-            unsafe { score_rows_group_neon::<4, G>(packed_rows, centroids, queries, out) }
-        } else {
-            // SAFETY: caller detects NEON and validates 3-bit packed row lengths and finite inputs.
-            unsafe { score_rows_group_neon::<3, G>(packed_rows, centroids, queries, out) }
+            score_rows_batched::<BITS, G, 1>(
+                packed_rows,
+                cache.tables4,
+                cache.tables3,
+                &cache.widened,
+                out,
+            )
         }
     }
 
     #[target_feature(enable = "neon")]
-    fn score_rows_group_neon<const BITS: u8, const G: usize>(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Strided NEON group scorer receives validated row geometry, cached tables, and head-major outputs."
+    )]
+    fn score_strided_batched<const BITS: u8, const G: usize, const R: usize, S: RowScaleReader>(
         packed_rows: &[u8],
-        centroids: &[f32; 16],
-        queries: &[&[f32; DIMENSION]; G],
-        out: &mut [[f32; G]],
+        row_stride: usize,
+        code_offset: usize,
+        rows: usize,
+        scale_reader: S,
+        attn_scale: f32,
+        cache: &GroupScanCache<G>,
+        out: &mut [&mut [f32]; G],
     ) -> bool {
-        let widened = widen_queries(queries);
-        score_rows_with_widened::<BITS, G>(packed_rows, centroids, &widened, out)
+        let code_bytes = if BITS == 4 { 128 } else { 96 };
+        let mut batch_rows: [&[u8]; R] = [&[][..]; R];
+        let mut batch_indices = [0_usize; R];
+        let mut batch_scales = [0.0_f32; R];
+        let mut count = 0_usize;
+        for row_idx in 0..rows {
+            if row_idx + 2 < rows {
+                let pf_off = (row_idx + 2) * row_stride + code_offset;
+                prefetch_l1(packed_rows[pf_off..].as_ptr());
+                prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
+            }
+            let row = &packed_rows[row_idx * row_stride..(row_idx + 1) * row_stride];
+            let row_scale = scale_reader.row_scale(row, row_idx);
+            if row_scale == 0.0 {
+                let zero_scaled = 0.0_f32 * attn_scale;
+                for head_out in out.iter_mut() {
+                    head_out[row_idx] = zero_scaled;
+                }
+                continue;
+            }
+            batch_rows[count] = &row[code_offset..code_offset + code_bytes];
+            batch_indices[count] = row_idx;
+            batch_scales[count] = row_scale;
+            count += 1;
+            if count == R {
+                let mut target = ScoreOutputTarget::HeadMajor {
+                    out,
+                    row_indices: &batch_indices,
+                    row_scales: &batch_scales,
+                    attn_scale,
+                };
+                if !score_rows_dispatch_heads::<BITS, G, R>(
+                    batch_rows,
+                    cache.tables4,
+                    cache.tables3,
+                    &cache.widened,
+                    &mut target,
+                ) {
+                    return false;
+                }
+                count = 0;
+            }
+        }
+        for i in 0..count {
+            let mut target = ScoreOutputTarget::HeadMajor {
+                out,
+                row_indices: &batch_indices[i..=i],
+                row_scales: &batch_scales[i..=i],
+                attn_scale,
+            };
+            if !score_rows_dispatch_heads::<BITS, G, 1>(
+                [batch_rows[i]],
+                cache.tables4,
+                cache.tables3,
+                &cache.widened,
+                &mut target,
+            ) {
+                return false;
+            }
+        }
+        true
     }
 
-    pub(super) fn score_rows_pair<const G: usize>(
+    #[target_feature(enable = "neon")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Strided NEON group dispatch keeps validated geometry and cached state explicit."
+    )]
+    fn score_strided_group_neon<const BITS: u8, const G: usize, S: RowScaleReader>(
+        packed_rows: &[u8],
+        row_stride: usize,
+        code_offset: usize,
+        rows: usize,
+        scale_reader: S,
+        attn_scale: f32,
+        cache: &GroupScanCache<G>,
+        out: &mut [&mut [f32]; G],
+    ) -> bool {
+        if G <= 2 {
+            score_strided_batched::<BITS, G, 4, S>(
+                packed_rows,
+                row_stride,
+                code_offset,
+                rows,
+                scale_reader,
+                attn_scale,
+                cache,
+                out,
+            )
+        } else if G <= 4 {
+            score_strided_batched::<BITS, G, 2, S>(
+                packed_rows,
+                row_stride,
+                code_offset,
+                rows,
+                scale_reader,
+                attn_scale,
+                cache,
+                out,
+            )
+        } else {
+            score_strided_batched::<BITS, G, 1, S>(
+                packed_rows,
+                row_stride,
+                code_offset,
+                rows,
+                scale_reader,
+                attn_scale,
+                cache,
+                out,
+            )
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Zero-copy strided NEON entrypoint takes explicit slice, stride, offset, scales, and head-major outputs."
+    )]
+    pub(super) fn score_strided_rows_group<const G: usize>(
+        packed_rows: &[u8],
+        row_stride: usize,
+        code_offset: usize,
+        scales: &[f32],
+        attn_scale: f32,
+        bits: u8,
+        cache: &GroupScanCache<G>,
+        out: &mut [&mut [f32]; G],
+    ) -> bool {
+        let rows = scales.len();
+        if bits == 4 {
+            // SAFETY: caller verified NEON and validated strided 4-bit row extents.
+            unsafe {
+                score_strided_group_neon::<4, G, _>(
+                    packed_rows,
+                    row_stride,
+                    code_offset,
+                    rows,
+                    SliceScaleReader(scales),
+                    attn_scale,
+                    cache,
+                    out,
+                )
+            }
+        } else {
+            // SAFETY: caller verified NEON and validated strided 3-bit row extents.
+            unsafe {
+                score_strided_group_neon::<3, G, _>(
+                    packed_rows,
+                    row_stride,
+                    code_offset,
+                    rows,
+                    SliceScaleReader(scales),
+                    attn_scale,
+                    cache,
+                    out,
+                )
+            }
+        }
+    }
+
+    pub(super) fn score_strided_records_group<const G: usize>(
+        span: StridedRecordSpan<'_>,
+        attn_scale: f32,
+        bits: u8,
+        cache: &GroupScanCache<G>,
+        out: &mut [&mut [f32]; G],
+    ) -> bool {
+        if bits == 4 {
+            // SAFETY: caller verified NEON and validated strided 4-bit record span extents.
+            unsafe {
+                score_strided_group_neon::<4, G, _>(
+                    span.packed_rows,
+                    span.row_stride,
+                    span.code_offset,
+                    span.rows,
+                    InlineScaleReader(span.scale_offset),
+                    attn_scale,
+                    cache,
+                    out,
+                )
+            }
+        } else {
+            // SAFETY: caller verified NEON and validated strided 3-bit record span extents.
+            unsafe {
+                score_strided_group_neon::<3, G, _>(
+                    span.packed_rows,
+                    span.row_stride,
+                    span.code_offset,
+                    span.rows,
+                    InlineScaleReader(span.scale_offset),
+                    attn_scale,
+                    cache,
+                    out,
+                )
+            }
+        }
+    }
+
+    pub(super) fn score_rows_pair_cached<const G: usize>(
         packed_rows: &[u8],
         bits: u8,
-        centroids: &[f32; 16],
-        first_queries: &[&[f32; DIMENSION]; G],
-        second_queries: &[&[f32; DIMENSION]; G],
+        cache: &PairScanCache<G>,
         out0: &mut [[f32; G]],
         out1: &mut [[f32; G]],
     ) -> bool {
         if bits == 4 {
             // SAFETY: caller detects NEON and validates packed row lengths and finite inputs.
-            unsafe {
-                score_rows_pair_neon::<4, G>(
-                    packed_rows,
-                    centroids,
-                    first_queries,
-                    second_queries,
-                    out0,
-                    out1,
-                )
-            }
+            unsafe { score_rows_pair_cached_neon::<4, G>(packed_rows, cache, out0, out1) }
         } else {
             // SAFETY: caller detects NEON and validates 3-bit packed row lengths and finite inputs.
-            unsafe {
-                score_rows_pair_neon::<3, G>(
-                    packed_rows,
-                    centroids,
-                    first_queries,
-                    second_queries,
-                    out0,
-                    out1,
-                )
-            }
+            unsafe { score_rows_pair_cached_neon::<3, G>(packed_rows, cache, out0, out1) }
         }
     }
 
     #[target_feature(enable = "neon")]
-    fn score_rows_pair_neon<const BITS: u8, const G: usize>(
+    fn score_rows_pair_cached_neon<const BITS: u8, const G: usize>(
         packed_rows: &[u8],
-        centroids: &[f32; 16],
-        first_queries: &[&[f32; DIMENSION]; G],
-        second_queries: &[&[f32; DIMENSION]; G],
+        cache: &PairScanCache<G>,
         out0: &mut [[f32; G]],
         out1: &mut [[f32; G]],
     ) -> bool {
-        let widened0 = widen_queries(first_queries);
-        let widened1 = widen_queries(second_queries);
         let row_bytes = if BITS == 4 { 128 } else { 96 };
-        let offsets = tile_offsets();
-        let tables4 = (BITS == 4).then(|| FourBitTables {
-            table: codebook_bytes(centroids),
-            mask_3c: vdupq_n_u8(0x3c),
-            offsets,
-        });
-        let tables3 = (BITS == 3).then(|| ThreeBitTables {
-            table: codebook_bytes_3(centroids),
-            mask_1c: vdupq_n_u8(0x1c),
-            offsets,
-        });
         if G <= 3 {
             for (row_idx, ((row, dst0), dst1)) in packed_rows
                 .chunks_exact(row_bytes)
@@ -2364,8 +3812,16 @@ mod native {
                     prefetch_l1(packed_rows[pf_off..].as_ptr());
                     prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
                 }
+                let mut target0 = ScoreOutputTarget::RowMajor(core::slice::from_mut(dst0));
+                let mut target1 = ScoreOutputTarget::RowMajor(core::slice::from_mut(dst1));
                 if !score_row_pair_direct::<BITS, G>(
-                    row, tables4, tables3, &widened0, &widened1, dst0, dst1,
+                    row,
+                    cache.tables4,
+                    cache.tables3,
+                    &cache.widened0,
+                    &cache.widened1,
+                    &mut target0,
+                    &mut target1,
                 ) {
                     return false;
                 }
@@ -2383,18 +3839,201 @@ mod native {
                     prefetch_l1(packed_rows[pf_off..].as_ptr());
                     prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
                 }
-                if !decode_row_tiles::<BITS>(row, tables4, tables3, &mut decoded) {
+                if !decode_row_tiles::<BITS>(row, cache.tables4, cache.tables3, &mut decoded) {
                     return false;
                 }
-                if !score_decoded_row(&decoded, &widened0, dst0) {
+                let mut target0 = ScoreOutputTarget::RowMajor(core::slice::from_mut(dst0));
+                if !score_decoded_row(&decoded, &cache.widened0, &mut target0) {
                     return false;
                 }
-                if !score_decoded_row(&decoded, &widened1, dst1) {
+                let mut target1 = ScoreOutputTarget::RowMajor(core::slice::from_mut(dst1));
+                if !score_decoded_row(&decoded, &cache.widened1, &mut target1) {
                     return false;
                 }
             }
         }
         true
+    }
+
+    #[target_feature(enable = "neon")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Strided NEON pair scorer receives validated row geometry, cached tables, and both head-major outputs."
+    )]
+    fn score_strided_pair_neon<const BITS: u8, const G: usize, S: RowScaleReader>(
+        packed_rows: &[u8],
+        row_stride: usize,
+        code_offset: usize,
+        rows: usize,
+        scale_reader: S,
+        attn_scales: [f32; 2],
+        cache: &PairScanCache<G>,
+        out0: &mut [&mut [f32]; G],
+        out1: &mut [&mut [f32]; G],
+    ) -> bool {
+        let code_bytes = if BITS == 4 { 128 } else { 96 };
+        let mut decoded = [vdupq_n_f32(0.0); 64];
+        for row_idx in 0..rows {
+            if row_idx + 2 < rows {
+                let pf_off = (row_idx + 2) * row_stride + code_offset;
+                prefetch_l1(packed_rows[pf_off..].as_ptr());
+                prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
+            }
+            let row = &packed_rows[row_idx * row_stride..(row_idx + 1) * row_stride];
+            let row_scale = scale_reader.row_scale(row, row_idx);
+            if row_scale == 0.0 {
+                let z0 = 0.0_f32 * attn_scales[0];
+                let z1 = 0.0_f32 * attn_scales[1];
+                for head_out in out0.iter_mut() {
+                    head_out[row_idx] = z0;
+                }
+                for head_out in out1.iter_mut() {
+                    head_out[row_idx] = z1;
+                }
+                continue;
+            }
+            let codes = &row[code_offset..code_offset + code_bytes];
+            let indices = [row_idx];
+            let scales = [row_scale];
+            if G <= 3 {
+                let mut target0 = ScoreOutputTarget::HeadMajor {
+                    out: out0,
+                    row_indices: &indices,
+                    row_scales: &scales,
+                    attn_scale: attn_scales[0],
+                };
+                let mut target1 = ScoreOutputTarget::HeadMajor {
+                    out: out1,
+                    row_indices: &indices,
+                    row_scales: &scales,
+                    attn_scale: attn_scales[1],
+                };
+                if !score_row_pair_direct::<BITS, G>(
+                    codes,
+                    cache.tables4,
+                    cache.tables3,
+                    &cache.widened0,
+                    &cache.widened1,
+                    &mut target0,
+                    &mut target1,
+                ) {
+                    return false;
+                }
+            } else {
+                if !decode_row_tiles::<BITS>(codes, cache.tables4, cache.tables3, &mut decoded) {
+                    return false;
+                }
+                let mut target0 = ScoreOutputTarget::HeadMajor {
+                    out: out0,
+                    row_indices: &indices,
+                    row_scales: &scales,
+                    attn_scale: attn_scales[0],
+                };
+                if !score_decoded_row(&decoded, &cache.widened0, &mut target0) {
+                    return false;
+                }
+                let mut target1 = ScoreOutputTarget::HeadMajor {
+                    out: out1,
+                    row_indices: &indices,
+                    row_scales: &scales,
+                    attn_scale: attn_scales[1],
+                };
+                if !score_decoded_row(&decoded, &cache.widened1, &mut target1) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Zero-copy strided NEON pair entrypoint takes explicit slice, stride, offset, scales, and head-major outputs."
+    )]
+    pub(super) fn score_strided_rows_pair<const G: usize>(
+        packed_rows: &[u8],
+        row_stride: usize,
+        code_offset: usize,
+        scales: &[f32],
+        attn_scales: [f32; 2],
+        bits: u8,
+        cache: &PairScanCache<G>,
+        out0: &mut [&mut [f32]; G],
+        out1: &mut [&mut [f32]; G],
+    ) -> bool {
+        let rows = scales.len();
+        if bits == 4 {
+            // SAFETY: caller verified NEON and validated strided 4-bit row extents.
+            unsafe {
+                score_strided_pair_neon::<4, G, _>(
+                    packed_rows,
+                    row_stride,
+                    code_offset,
+                    rows,
+                    SliceScaleReader(scales),
+                    attn_scales,
+                    cache,
+                    out0,
+                    out1,
+                )
+            }
+        } else {
+            // SAFETY: caller verified NEON and validated strided 3-bit row extents.
+            unsafe {
+                score_strided_pair_neon::<3, G, _>(
+                    packed_rows,
+                    row_stride,
+                    code_offset,
+                    rows,
+                    SliceScaleReader(scales),
+                    attn_scales,
+                    cache,
+                    out0,
+                    out1,
+                )
+            }
+        }
+    }
+
+    pub(super) fn score_strided_records_pair<const G: usize>(
+        span: StridedRecordSpan<'_>,
+        attn_scales: [f32; 2],
+        bits: u8,
+        cache: &PairScanCache<G>,
+        out0: &mut [&mut [f32]; G],
+        out1: &mut [&mut [f32]; G],
+    ) -> bool {
+        if bits == 4 {
+            // SAFETY: caller verified NEON and validated strided 4-bit record span extents.
+            unsafe {
+                score_strided_pair_neon::<4, G, _>(
+                    span.packed_rows,
+                    span.row_stride,
+                    span.code_offset,
+                    span.rows,
+                    InlineScaleReader(span.scale_offset),
+                    attn_scales,
+                    cache,
+                    out0,
+                    out1,
+                )
+            }
+        } else {
+            // SAFETY: caller verified NEON and validated strided 3-bit record span extents.
+            unsafe {
+                score_strided_pair_neon::<3, G, _>(
+                    span.packed_rows,
+                    span.row_stride,
+                    span.code_offset,
+                    span.rows,
+                    InlineScaleReader(span.scale_offset),
+                    attn_scales,
+                    cache,
+                    out0,
+                    out1,
+                )
+            }
+        }
     }
 
     #[inline]
@@ -3346,6 +4985,612 @@ mod native {
         true
     }
 
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn unpack_strip_tiles<const BITS: u8, const TILES: usize>(
+        slice: &[u8],
+        tables4: Option<FourBitTables>,
+        tables3: Option<ThreeBitStripTables>,
+    ) -> Option<[float32x4_t; TILES]> {
+        if BITS == 4 {
+            let t4 = tables4?;
+            if TILES == 4 {
+                let unpacked = unpack_4bit_16(slice, t4);
+                Some(std::array::from_fn(|t| unpacked[t]))
+            } else {
+                let unpacked = unpack_4bit_8(slice, t4);
+                Some(std::array::from_fn(|t| unpacked[t]))
+            }
+        } else {
+            let t3 = tables3?;
+            if TILES == 4 {
+                let unpacked = unpack_3bit_16(slice, t3);
+                Some(std::array::from_fn(|t| unpacked[t]))
+            } else {
+                let unpacked = unpack_3bit_8(slice, t3);
+                Some(std::array::from_fn(|t| unpacked[t]))
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn accumulate_strided_strip_batch<
+        const BITS: u8,
+        const G: usize,
+        const TILES: usize,
+        const H: usize,
+        S: RowScaleReader,
+    >(
+        spans: &[StridedRecordSpan<'_>],
+        scale_reader: S,
+        score_rows: [&[f32]; G],
+        head_start: usize,
+        tables: (Option<FourBitTables>, Option<ThreeBitStripTables>),
+        outputs: &mut [[f32; DIMENSION]; G],
+    ) -> bool {
+        let (tables4, tables3) = tables;
+        let strip_chans = TILES * 4;
+        let strip_bytes = if BITS == 4 {
+            strip_chans / 2
+        } else {
+            (strip_chans * 3) / 8
+        };
+        let strips = DIMENSION / strip_chans;
+        let magnitude = vdupq_n_u32(0x7fff_ffff);
+        let infinity = vdupq_n_u32(0x7f80_0000);
+        for strip in 0..strips {
+            let chan_base = strip * strip_chans;
+            let byte_off = strip * strip_bytes;
+            let mut acc: [[float32x4_t; TILES]; H] = std::array::from_fn(|h| {
+                std::array::from_fn(|t| {
+                    // SAFETY: chan_base + t * 4 + 4 <= DIMENSION.
+                    unsafe { vld1q_f32(outputs[head_start + h][chan_base + t * 4..].as_ptr()) }
+                })
+            });
+            let mut token_base = 0_usize;
+            for &span in spans {
+                for (r, row) in span.packed_rows.chunks_exact(span.row_stride).enumerate() {
+                    if r + 2 < span.rows {
+                        let pf_off = (r + 2) * span.row_stride + span.code_offset + byte_off;
+                        prefetch_l1(span.packed_rows[pf_off..].as_ptr());
+                    }
+                    let token = token_base + r;
+                    let row_scale = scale_reader.row_scale(row, token);
+                    if row_scale == 0.0 {
+                        continue;
+                    }
+                    let slice = &row
+                        [span.code_offset + byte_off..span.code_offset + byte_off + strip_bytes];
+                    let Some(tiles) = unpack_strip_tiles::<BITS, TILES>(slice, tables4, tables3)
+                    else {
+                        return false;
+                    };
+                    for h in 0..H {
+                        let weight = score_rows[head_start + h][token];
+                        let scale_vec = vdupq_n_f32(weight * row_scale);
+                        for t in 0..TILES {
+                            acc[h][t] = vaddq_f32(acc[h][t], vmulq_f32(scale_vec, tiles[t]));
+                        }
+                    }
+                }
+                token_base += span.rows;
+            }
+            let mut strip_finite = vdupq_n_u32(u32::MAX);
+            for head_acc in &acc {
+                for &vec in head_acc {
+                    let abs = vandq_u32(vreinterpretq_u32_f32(vec), magnitude);
+                    strip_finite = vandq_u32(strip_finite, vcltq_u32(abs, infinity));
+                }
+            }
+            if vminvq_u32(strip_finite) == 0 {
+                return false;
+            }
+            for (h, head_acc) in acc.iter().enumerate() {
+                for (t, &vec) in head_acc.iter().enumerate() {
+                    // SAFETY: chan_base + t * 4 + 4 <= DIMENSION.
+                    unsafe {
+                        vst1q_f32(
+                            outputs[head_start + h][chan_base + t * 4..].as_mut_ptr(),
+                            vec,
+                        );
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    fn accumulate_strided_group_neon<const BITS: u8, const G: usize, S: RowScaleReader>(
+        spans: &[StridedRecordSpan<'_>],
+        scale_reader: S,
+        score_rows: [&[f32]; G],
+        centroids: &[f32; 16],
+        outputs: &mut [[f32; DIMENSION]; G],
+    ) -> bool {
+        let tables = build_strip_tables::<BITS>(centroids);
+        if G <= 4 {
+            return match G {
+                1 => accumulate_strided_strip_batch::<BITS, G, 4, 1, S>(
+                    spans,
+                    scale_reader,
+                    score_rows,
+                    0,
+                    tables,
+                    outputs,
+                ),
+                2 => accumulate_strided_strip_batch::<BITS, G, 4, 2, S>(
+                    spans,
+                    scale_reader,
+                    score_rows,
+                    0,
+                    tables,
+                    outputs,
+                ),
+                3 => accumulate_strided_strip_batch::<BITS, G, 4, 3, S>(
+                    spans,
+                    scale_reader,
+                    score_rows,
+                    0,
+                    tables,
+                    outputs,
+                ),
+                _ => accumulate_strided_strip_batch::<BITS, G, 4, 4, S>(
+                    spans,
+                    scale_reader,
+                    score_rows,
+                    0,
+                    tables,
+                    outputs,
+                ),
+            };
+        }
+        let mut head_start = 0_usize;
+        while head_start < G {
+            let step = (G - head_start).min(6);
+            let ok = match step {
+                1 => accumulate_strided_strip_batch::<BITS, G, 2, 1, S>(
+                    spans,
+                    scale_reader,
+                    score_rows,
+                    head_start,
+                    tables,
+                    outputs,
+                ),
+                2 => accumulate_strided_strip_batch::<BITS, G, 2, 2, S>(
+                    spans,
+                    scale_reader,
+                    score_rows,
+                    head_start,
+                    tables,
+                    outputs,
+                ),
+                3 => accumulate_strided_strip_batch::<BITS, G, 2, 3, S>(
+                    spans,
+                    scale_reader,
+                    score_rows,
+                    head_start,
+                    tables,
+                    outputs,
+                ),
+                4 => accumulate_strided_strip_batch::<BITS, G, 2, 4, S>(
+                    spans,
+                    scale_reader,
+                    score_rows,
+                    head_start,
+                    tables,
+                    outputs,
+                ),
+                5 => accumulate_strided_strip_batch::<BITS, G, 2, 5, S>(
+                    spans,
+                    scale_reader,
+                    score_rows,
+                    head_start,
+                    tables,
+                    outputs,
+                ),
+                _ => accumulate_strided_strip_batch::<BITS, G, 2, 6, S>(
+                    spans,
+                    scale_reader,
+                    score_rows,
+                    head_start,
+                    tables,
+                    outputs,
+                ),
+            };
+            if !ok {
+                return false;
+            }
+            head_start += step;
+        }
+        true
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Strided NEON value accumulator accepts explicit slice, stride, offset, scales, and head-major weights."
+    )]
+    pub(super) fn accumulate_strided_rows_group<const G: usize>(
+        packed_rows: &[u8],
+        row_stride: usize,
+        code_offset: usize,
+        row_scales: &[f32],
+        score_rows: [&[f32]; G],
+        bits: u8,
+        centroids: &[f32; 16],
+        outputs: &mut [[f32; DIMENSION]; G],
+    ) -> bool {
+        let span = [StridedRecordSpan {
+            packed_rows,
+            row_stride,
+            scale_offset: 0,
+            code_offset,
+            rows: row_scales.len(),
+        }];
+        if bits == 4 {
+            // SAFETY: caller detects NEON and validates strided spans, scales, and finite weights.
+            unsafe {
+                accumulate_strided_group_neon::<4, G, _>(
+                    &span,
+                    SliceScaleReader(row_scales),
+                    score_rows,
+                    centroids,
+                    outputs,
+                )
+            }
+        } else {
+            // SAFETY: caller detects NEON and validates strided 3-bit spans, scales, and finite weights.
+            unsafe {
+                accumulate_strided_group_neon::<3, G, _>(
+                    &span,
+                    SliceScaleReader(row_scales),
+                    score_rows,
+                    centroids,
+                    outputs,
+                )
+            }
+        }
+    }
+
+    pub(super) fn accumulate_strided_record_spans_group<const G: usize>(
+        spans: &[StridedRecordSpan<'_>],
+        score_rows: [&[f32]; G],
+        bits: u8,
+        centroids: &[f32; 16],
+        outputs: &mut [[f32; DIMENSION]; G],
+    ) -> bool {
+        let Some(&first) = spans.first() else {
+            return true;
+        };
+        if bits == 4 {
+            // SAFETY: caller detects NEON and validates all spans and head-major weights.
+            unsafe {
+                accumulate_strided_group_neon::<4, G, _>(
+                    spans,
+                    InlineScaleReader(first.scale_offset),
+                    score_rows,
+                    centroids,
+                    outputs,
+                )
+            }
+        } else {
+            // SAFETY: caller detects NEON and validates all 3-bit spans and head-major weights.
+            unsafe {
+                accumulate_strided_group_neon::<3, G, _>(
+                    spans,
+                    InlineScaleReader(first.scale_offset),
+                    score_rows,
+                    centroids,
+                    outputs,
+                )
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Strided value pair strip accumulator keeps 2*H*TILES FP32 accumulators resident across all spans."
+    )]
+    fn accumulate_strided_strip_batch_pair<
+        const BITS: u8,
+        const G: usize,
+        const TILES: usize,
+        const H: usize,
+        S: RowScaleReader,
+    >(
+        spans: &[StridedRecordSpan<'_>],
+        scale_reader: S,
+        score_rows0: [&[f32]; G],
+        score_rows1: [&[f32]; G],
+        head_start: usize,
+        tables4: Option<FourBitTables>,
+        tables3: Option<ThreeBitStripTables>,
+        outputs: &mut [[[f32; DIMENSION]; G]; 2],
+    ) -> bool {
+        let strip_chans = TILES * 4;
+        let strip_bytes = if BITS == 4 {
+            strip_chans / 2
+        } else {
+            (strip_chans * 3) / 8
+        };
+        let strips = DIMENSION / strip_chans;
+        let magnitude = vdupq_n_u32(0x7fff_ffff);
+        let infinity = vdupq_n_u32(0x7f80_0000);
+        for strip in 0..strips {
+            let chan_base = strip * strip_chans;
+            let byte_off = strip * strip_bytes;
+            let mut acc0: [[float32x4_t; TILES]; H] = std::array::from_fn(|h| {
+                std::array::from_fn(|t| {
+                    // SAFETY: chan_base + t * 4 + 4 <= DIMENSION.
+                    unsafe { vld1q_f32(outputs[0][head_start + h][chan_base + t * 4..].as_ptr()) }
+                })
+            });
+            let mut acc1: [[float32x4_t; TILES]; H] = std::array::from_fn(|h| {
+                std::array::from_fn(|t| {
+                    // SAFETY: chan_base + t * 4 + 4 <= DIMENSION.
+                    unsafe { vld1q_f32(outputs[1][head_start + h][chan_base + t * 4..].as_ptr()) }
+                })
+            });
+            let mut token_base = 0_usize;
+            for &span in spans {
+                for (r, row) in span.packed_rows.chunks_exact(span.row_stride).enumerate() {
+                    if r + 2 < span.rows {
+                        let pf_off = (r + 2) * span.row_stride + span.code_offset + byte_off;
+                        prefetch_l1(span.packed_rows[pf_off..].as_ptr());
+                    }
+                    let token = token_base + r;
+                    let row_scale = scale_reader.row_scale(row, token);
+                    if row_scale == 0.0 {
+                        continue;
+                    }
+                    let slice = &row
+                        [span.code_offset + byte_off..span.code_offset + byte_off + strip_bytes];
+                    let Some(tiles) = unpack_strip_tiles::<BITS, TILES>(slice, tables4, tables3)
+                    else {
+                        return false;
+                    };
+                    for h in 0..H {
+                        let w0 = score_rows0[head_start + h][token];
+                        let s0_vec = vdupq_n_f32(w0 * row_scale);
+                        for t in 0..TILES {
+                            acc0[h][t] = vaddq_f32(acc0[h][t], vmulq_f32(s0_vec, tiles[t]));
+                        }
+                        let w1 = score_rows1[head_start + h][token];
+                        let s1_vec = vdupq_n_f32(w1 * row_scale);
+                        for t in 0..TILES {
+                            acc1[h][t] = vaddq_f32(acc1[h][t], vmulq_f32(s1_vec, tiles[t]));
+                        }
+                    }
+                }
+                token_base += span.rows;
+            }
+            let mut strip_finite = vdupq_n_u32(u32::MAX);
+            for head_acc in acc0.iter().chain(acc1.iter()) {
+                for &vec in head_acc {
+                    let abs = vandq_u32(vreinterpretq_u32_f32(vec), magnitude);
+                    strip_finite = vandq_u32(strip_finite, vcltq_u32(abs, infinity));
+                }
+            }
+            if vminvq_u32(strip_finite) == 0 {
+                return false;
+            }
+            for (h, head_acc) in acc0.iter().enumerate() {
+                for (t, &vec) in head_acc.iter().enumerate() {
+                    // SAFETY: chan_base + t * 4 + 4 <= DIMENSION.
+                    unsafe {
+                        vst1q_f32(
+                            outputs[0][head_start + h][chan_base + t * 4..].as_mut_ptr(),
+                            vec,
+                        );
+                    }
+                }
+            }
+            for (h, head_acc) in acc1.iter().enumerate() {
+                for (t, &vec) in head_acc.iter().enumerate() {
+                    // SAFETY: chan_base + t * 4 + 4 <= DIMENSION.
+                    unsafe {
+                        vst1q_f32(
+                            outputs[1][head_start + h][chan_base + t * 4..].as_mut_ptr(),
+                            vec,
+                        );
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    fn accumulate_strided_pair_neon<const BITS: u8, const G: usize, S: RowScaleReader>(
+        spans: &[StridedRecordSpan<'_>],
+        scale_reader: S,
+        score_rows0: [&[f32]; G],
+        score_rows1: [&[f32]; G],
+        centroids: &[f32; 16],
+        outputs: &mut [[[f32; DIMENSION]; G]; 2],
+    ) -> bool {
+        let (tables4, tables3) = build_strip_tables::<BITS>(centroids);
+        if G <= 2 {
+            return if G == 1 {
+                accumulate_strided_strip_batch_pair::<BITS, G, 4, 1, S>(
+                    spans,
+                    scale_reader,
+                    score_rows0,
+                    score_rows1,
+                    0,
+                    tables4,
+                    tables3,
+                    outputs,
+                )
+            } else {
+                accumulate_strided_strip_batch_pair::<BITS, G, 4, 2, S>(
+                    spans,
+                    scale_reader,
+                    score_rows0,
+                    score_rows1,
+                    0,
+                    tables4,
+                    tables3,
+                    outputs,
+                )
+            };
+        }
+        if G <= 4 {
+            return if G == 3 {
+                accumulate_strided_strip_batch_pair::<BITS, G, 2, 3, S>(
+                    spans,
+                    scale_reader,
+                    score_rows0,
+                    score_rows1,
+                    0,
+                    tables4,
+                    tables3,
+                    outputs,
+                )
+            } else {
+                accumulate_strided_strip_batch_pair::<BITS, G, 2, 4, S>(
+                    spans,
+                    scale_reader,
+                    score_rows0,
+                    score_rows1,
+                    0,
+                    tables4,
+                    tables3,
+                    outputs,
+                )
+            };
+        }
+        let mut head_start = 0_usize;
+        while head_start < G {
+            let step = (G - head_start).min(3);
+            let ok = match step {
+                1 => accumulate_strided_strip_batch_pair::<BITS, G, 2, 1, S>(
+                    spans,
+                    scale_reader,
+                    score_rows0,
+                    score_rows1,
+                    head_start,
+                    tables4,
+                    tables3,
+                    outputs,
+                ),
+                2 => accumulate_strided_strip_batch_pair::<BITS, G, 2, 2, S>(
+                    spans,
+                    scale_reader,
+                    score_rows0,
+                    score_rows1,
+                    head_start,
+                    tables4,
+                    tables3,
+                    outputs,
+                ),
+                _ => accumulate_strided_strip_batch_pair::<BITS, G, 2, 3, S>(
+                    spans,
+                    scale_reader,
+                    score_rows0,
+                    score_rows1,
+                    head_start,
+                    tables4,
+                    tables3,
+                    outputs,
+                ),
+            };
+            if !ok {
+                return false;
+            }
+            head_start += step;
+        }
+        true
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Strided NEON pair accumulator accepts explicit slice, stride, offset, scales, and both head-major weights."
+    )]
+    pub(super) fn accumulate_strided_rows_pair<const G: usize>(
+        packed_rows: &[u8],
+        row_stride: usize,
+        code_offset: usize,
+        row_scales: &[f32],
+        score_rows0: [&[f32]; G],
+        score_rows1: [&[f32]; G],
+        bits: u8,
+        centroids: &[f32; 16],
+        outputs: &mut [[[f32; DIMENSION]; G]; 2],
+    ) -> bool {
+        let span = [StridedRecordSpan {
+            packed_rows,
+            row_stride,
+            scale_offset: 0,
+            code_offset,
+            rows: row_scales.len(),
+        }];
+        if bits == 4 {
+            // SAFETY: caller detects NEON and validates strided spans, scales, and finite weights.
+            unsafe {
+                accumulate_strided_pair_neon::<4, G, _>(
+                    &span,
+                    SliceScaleReader(row_scales),
+                    score_rows0,
+                    score_rows1,
+                    centroids,
+                    outputs,
+                )
+            }
+        } else {
+            // SAFETY: caller detects NEON and validates strided 3-bit spans, scales, and finite weights.
+            unsafe {
+                accumulate_strided_pair_neon::<3, G, _>(
+                    &span,
+                    SliceScaleReader(row_scales),
+                    score_rows0,
+                    score_rows1,
+                    centroids,
+                    outputs,
+                )
+            }
+        }
+    }
+
+    pub(super) fn accumulate_strided_record_spans_pair<const G: usize>(
+        spans: &[StridedRecordSpan<'_>],
+        score_rows0: [&[f32]; G],
+        score_rows1: [&[f32]; G],
+        bits: u8,
+        centroids: &[f32; 16],
+        outputs: &mut [[[f32; DIMENSION]; G]; 2],
+    ) -> bool {
+        let Some(&first) = spans.first() else {
+            return true;
+        };
+        if bits == 4 {
+            // SAFETY: caller detects NEON and validates all spans and head-major weights.
+            unsafe {
+                accumulate_strided_pair_neon::<4, G, _>(
+                    spans,
+                    InlineScaleReader(first.scale_offset),
+                    score_rows0,
+                    score_rows1,
+                    centroids,
+                    outputs,
+                )
+            }
+        } else {
+            // SAFETY: caller detects NEON and validates all 3-bit spans and head-major weights.
+            unsafe {
+                accumulate_strided_pair_neon::<3, G, _>(
+                    spans,
+                    InlineScaleReader(first.scale_offset),
+                    score_rows0,
+                    score_rows1,
+                    centroids,
+                    outputs,
+                )
+            }
+        }
+    }
+
     pub(super) fn normalize(values: &mut [f32; DIMENSION], scale: f32) -> bool {
         // SAFETY: caller detects baseline NEON and passes a unique 256-float array.
         unsafe { normalize_neon(values, scale) }
@@ -3425,6 +5670,177 @@ mod native {
         state.code1 = vbslq_u32(lt1, cand, state.code1);
     }
 
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn linear_nearest_block<const BITS: u8>(
+        vals0: float32x4_t,
+        vals1: float32x4_t,
+        c0: float32x4_t,
+        c1: float32x4_t,
+        c2: float32x4_t,
+        c3: float32x4_t,
+    ) -> (uint32x4_t, uint32x4_t) {
+        let c0_lane0 = vdupq_laneq_f32::<0>(c0);
+        let mut state = NearestState {
+            dist0: vabdq_f32(vals0, c0_lane0),
+            dist1: vabdq_f32(vals1, c0_lane0),
+            code0: vdupq_n_u32(0),
+            code1: vdupq_n_u32(0),
+        };
+        step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<1>(c0), 1);
+        step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<2>(c0), 2);
+        step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<3>(c0), 3);
+        step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<0>(c1), 4);
+        step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<1>(c1), 5);
+        step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<2>(c1), 6);
+        step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<3>(c1), 7);
+        if BITS == 4 {
+            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<0>(c2), 8);
+            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<1>(c2), 9);
+            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<2>(c2), 10);
+            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<3>(c2), 11);
+            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<0>(c3), 12);
+            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<1>(c3), 13);
+            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<2>(c3), 14);
+            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<3>(c3), 15);
+        }
+        (state.code0, state.code1)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn lookup_centroid<const BITS: u8>(
+        codes: uint32x4_t,
+        table4: uint8x16x4_t,
+        table3: uint8x16x2_t,
+        mul_04: uint32x4_t,
+        offsets: uint8x16_t,
+    ) -> float32x4_t {
+        let bases = vreinterpretq_u8_u32(vmulq_u32(codes, mul_04));
+        let idx = vorrq_u8(bases, offsets);
+        if BITS == 4 {
+            vreinterpretq_f32_u8(vqtbl4q_u8(table4, idx))
+        } else {
+            vreinterpretq_f32_u8(vqtbl2q_u8(table3, idx))
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Binary-search quantization keeps loaded codebook registers and lookup tables in registers."
+    )]
+    fn binary_nearest_block<const BITS: u8>(
+        vals0: float32x4_t,
+        vals1: float32x4_t,
+        c0: float32x4_t,
+        c1: float32x4_t,
+        c2: float32x4_t,
+        c3: float32x4_t,
+        table4: uint8x16x4_t,
+        table3: uint8x16x2_t,
+        mul_04: uint32x4_t,
+        offsets: uint8x16_t,
+    ) -> (uint32x4_t, uint32x4_t) {
+        let (mut code0, mut code1) = if BITS == 4 {
+            let c8 = vdupq_laneq_f32::<0>(c2);
+            let c4 = vdupq_laneq_f32::<0>(c1);
+            let c12 = vdupq_laneq_f32::<0>(c3);
+            let ge8_0 = vcgeq_f32(vals0, c8);
+            let ge8_1 = vcgeq_f32(vals1, c8);
+            let mut k0 = vandq_u32(ge8_0, vdupq_n_u32(8));
+            let mut k1 = vandq_u32(ge8_1, vdupq_n_u32(8));
+
+            let mid4_0 = vbslq_f32(ge8_0, c12, c4);
+            let mid4_1 = vbslq_f32(ge8_1, c12, c4);
+            k0 = vorrq_u32(k0, vandq_u32(vcgeq_f32(vals0, mid4_0), vdupq_n_u32(4)));
+            k1 = vorrq_u32(k1, vandq_u32(vcgeq_f32(vals1, mid4_1), vdupq_n_u32(4)));
+
+            let cand2_0 = vorrq_u32(k0, vdupq_n_u32(2));
+            let cand2_1 = vorrq_u32(k1, vdupq_n_u32(2));
+            let mid2_0 = lookup_centroid::<4>(cand2_0, table4, table3, mul_04, offsets);
+            let mid2_1 = lookup_centroid::<4>(cand2_1, table4, table3, mul_04, offsets);
+            k0 = vbslq_u32(vcgeq_f32(vals0, mid2_0), cand2_0, k0);
+            k1 = vbslq_u32(vcgeq_f32(vals1, mid2_1), cand2_1, k1);
+            (k0, k1)
+        } else {
+            let c4 = vdupq_laneq_f32::<0>(c1);
+            let c2 = vdupq_laneq_f32::<2>(c0);
+            let c6 = vdupq_laneq_f32::<2>(c1);
+            let ge4_0 = vcgeq_f32(vals0, c4);
+            let ge4_1 = vcgeq_f32(vals1, c4);
+            let mut k0 = vandq_u32(ge4_0, vdupq_n_u32(4));
+            let mut k1 = vandq_u32(ge4_1, vdupq_n_u32(4));
+
+            let mid2_0 = vbslq_f32(ge4_0, c6, c2);
+            let mid2_1 = vbslq_f32(ge4_1, c6, c2);
+            k0 = vorrq_u32(k0, vandq_u32(vcgeq_f32(vals0, mid2_0), vdupq_n_u32(2)));
+            k1 = vorrq_u32(k1, vandq_u32(vcgeq_f32(vals1, mid2_1), vdupq_n_u32(2)));
+            (k0, k1)
+        };
+
+        let cand1_0 = vorrq_u32(code0, vdupq_n_u32(1));
+        let cand1_1 = vorrq_u32(code1, vdupq_n_u32(1));
+        let mid1_0 = lookup_centroid::<BITS>(cand1_0, table4, table3, mul_04, offsets);
+        let mid1_1 = lookup_centroid::<BITS>(cand1_1, table4, table3, mul_04, offsets);
+        code0 = vbslq_u32(vcgeq_f32(vals0, mid1_0), cand1_0, code0);
+        code1 = vbslq_u32(vcgeq_f32(vals1, mid1_1), cand1_1, code1);
+
+        let max_code = vdupq_n_u32(if BITS == 4 { 15 } else { 7 });
+        let ones = vdupq_n_u32(1);
+        let upper0 = vminq_u32(vaddq_u32(code0, ones), max_code);
+        let upper1 = vminq_u32(vaddq_u32(code1, ones), max_code);
+        let dist_lo0 = vabdq_f32(
+            vals0,
+            lookup_centroid::<BITS>(code0, table4, table3, mul_04, offsets),
+        );
+        let dist_lo1 = vabdq_f32(
+            vals1,
+            lookup_centroid::<BITS>(code1, table4, table3, mul_04, offsets),
+        );
+        let dist_hi0 = vabdq_f32(
+            vals0,
+            lookup_centroid::<BITS>(upper0, table4, table3, mul_04, offsets),
+        );
+        let dist_hi1 = vabdq_f32(
+            vals1,
+            lookup_centroid::<BITS>(upper1, table4, table3, mul_04, offsets),
+        );
+        let lt0 = vcltq_f32(dist_hi0, dist_lo0);
+        let lt1 = vcltq_f32(dist_hi1, dist_lo1);
+        let best_code0 = vbslq_u32(lt0, upper0, code0);
+        let best_code1 = vbslq_u32(lt1, upper1, code1);
+        let best_dist0 = vbslq_f32(lt0, dist_hi0, dist_lo0);
+        let best_dist1 = vbslq_f32(lt1, dist_hi1, dist_lo1);
+
+        // Large coordinates can round multiple adjacent distances to the same f32;
+        // if any lane ties its left neighbor, resolve the plateau with the exact linear scan.
+        let prev0 = vqsubq_u32(best_code0, ones);
+        let prev1 = vqsubq_u32(best_code1, ones);
+        let prev_dist0 = vabdq_f32(
+            vals0,
+            lookup_centroid::<BITS>(prev0, table4, table3, mul_04, offsets),
+        );
+        let prev_dist1 = vabdq_f32(
+            vals1,
+            lookup_centroid::<BITS>(prev1, table4, table3, mul_04, offsets),
+        );
+        let zeros = vdupq_n_u32(0);
+        let tie0 = vandq_u32(
+            vcgtq_u32(best_code0, zeros),
+            vceqq_f32(prev_dist0, best_dist0),
+        );
+        let tie1 = vandq_u32(
+            vcgtq_u32(best_code1, zeros),
+            vceqq_f32(prev_dist1, best_dist1),
+        );
+        if vmaxvq_u32(vorrq_u32(tie0, tie1)) != 0 {
+            return linear_nearest_block::<BITS>(vals0, vals1, c0, c1, c2, c3);
+        }
+        (best_code0, best_code1)
+    }
+
     #[target_feature(enable = "neon")]
     fn quantize_pack_neon<const BITS: u8>(
         values: &[f32; DIMENSION],
@@ -3432,6 +5848,8 @@ mod native {
         packed: &mut [u8],
     ) -> bool {
         let mut staged = [0_u8; DIMENSION / 2];
+        let levels = 1_usize << BITS;
+        let ascending = centroids[..levels].windows(2).all(|pair| pair[0] < pair[1]);
         // SAFETY: centroids[0..16] holds sixteen initialized binary32 values.
         let c0 = unsafe { vld1q_f32(centroids.as_ptr()) };
         // SAFETY: centroids[4..8] is initialized within the sixteen-element array.
@@ -3440,6 +5858,10 @@ mod native {
         let c2 = unsafe { vld1q_f32(centroids[8..].as_ptr()) };
         // SAFETY: centroids[12..16] is initialized within the sixteen-element array.
         let c3 = unsafe { vld1q_f32(centroids[12..].as_ptr()) };
+        let table4 = codebook_bytes(centroids);
+        let table3 = codebook_bytes_3(centroids);
+        let offsets = tile_offsets();
+        let mul_04 = vdupq_n_u32(0x0404_0404);
         let sh_lo_arr = if BITS == 4 {
             &FOUR_BIT_PACK_SHIFTS_LO
         } else {
@@ -3457,7 +5879,6 @@ mod native {
         let magnitude = vdupq_n_u32(0x7fff_ffff);
         let infinity = vdupq_n_u32(0x7f80_0000);
         let mut finite = vdupq_n_u32(u32::MAX);
-        let c0_lane0 = vdupq_laneq_f32::<0>(c0);
         let byte_stride = usize::from(BITS);
 
         for (block_idx, block) in values.as_chunks::<8>().0.iter().enumerate() {
@@ -3470,35 +5891,16 @@ mod native {
             finite = vandq_u32(finite, vcltq_u32(abs0, infinity));
             finite = vandq_u32(finite, vcltq_u32(abs1, infinity));
 
-            let mut state = NearestState {
-                dist0: vabdq_f32(vals0, c0_lane0),
-                dist1: vabdq_f32(vals1, c0_lane0),
-                code0: vdupq_n_u32(0),
-                code1: vdupq_n_u32(0),
+            let (code0, code1) = if ascending {
+                binary_nearest_block::<BITS>(
+                    vals0, vals1, c0, c1, c2, c3, table4, table3, mul_04, offsets,
+                )
+            } else {
+                linear_nearest_block::<BITS>(vals0, vals1, c0, c1, c2, c3)
             };
 
-            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<1>(c0), 1);
-            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<2>(c0), 2);
-            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<3>(c0), 3);
-            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<0>(c1), 4);
-            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<1>(c1), 5);
-            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<2>(c1), 6);
-            step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<3>(c1), 7);
-            if BITS == 4 {
-                step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<0>(c2), 8);
-                step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<1>(c2), 9);
-                step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<2>(c2), 10);
-                step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<3>(c2), 11);
-                step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<0>(c3), 12);
-                step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<1>(c3), 13);
-                step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<2>(c3), 14);
-                step_nearest(vals0, vals1, &mut state, vdupq_laneq_f32::<3>(c3), 15);
-            }
-
-            let packed_word = vaddvq_u32(vorrq_u32(
-                vshlq_u32(state.code0, sh_lo),
-                vshlq_u32(state.code1, sh_hi),
-            ));
+            let packed_word =
+                vaddvq_u32(vorrq_u32(vshlq_u32(code0, sh_lo), vshlq_u32(code1, sh_hi)));
             let bytes = packed_word.to_le_bytes();
             let offset = block_idx * byte_stride;
             staged[offset..offset + byte_stride].copy_from_slice(&bytes[..byte_stride]);
@@ -4822,5 +7224,531 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    struct StridedFixture {
+        row_stride: usize,
+        scale_offset: usize,
+        code_offset: usize,
+        code_bytes: usize,
+        page_lens: [usize; 5],
+        page_bufs: Vec<Vec<u8>>,
+        all_row_scales: Vec<f32>,
+    }
+
+    fn build_strided_fixture(bits: u8) -> StridedFixture {
+        let code_bytes = DIMENSION * usize::from(bits) / 8;
+        let record_bytes = 4 + code_bytes;
+        let kv_heads = 3_usize;
+        let target_kv = 1_usize;
+        let row_stride = kv_heads * record_bytes + 13;
+        let scale_offset = target_kv * record_bytes + 5;
+        let code_offset = scale_offset + 4;
+        // Multi-page history (>256 rows): 4 full 64-row pages + 37-row tail = 293 rows.
+        let page_lens = [64_usize, 64, 64, 64, 37];
+        let total_rows: usize = page_lens.iter().sum();
+        let mut page_bufs = Vec::with_capacity(page_lens.len());
+        let mut all_row_scales = Vec::with_capacity(total_rows);
+        let mut global_row = 0_usize;
+        for &rows in &page_lens {
+            let mut buf = vec![0xa5_u8; rows * row_stride];
+            for r in 0..rows {
+                let row_scale = if global_row.is_multiple_of(19) {
+                    0.0_f32
+                } else if global_row % 23 == 0 {
+                    -0.0_f32
+                } else {
+                    let mag = u8::try_from((global_row * 7 + 3) % 15 + 1).unwrap_or(1);
+                    f32::from(mag) * 0.0625
+                };
+                all_row_scales.push(row_scale);
+                let row_slice = &mut buf[r * row_stride..(r + 1) * row_stride];
+                row_slice[scale_offset..scale_offset + 4].copy_from_slice(&row_scale.to_le_bytes());
+                let offset = u8::try_from((global_row * 9 + 1) & 0xff).unwrap_or(0);
+                let row_codes = if row_scale == 0.0 {
+                    vec![0_u8; code_bytes]
+                } else {
+                    packed(&codes(bits, offset), bits)
+                };
+                row_slice[code_offset..code_offset + code_bytes].copy_from_slice(&row_codes);
+                global_row += 1;
+            }
+            page_bufs.push(buf);
+        }
+        StridedFixture {
+            row_stride,
+            scale_offset,
+            code_offset,
+            code_bytes,
+            page_lens,
+            page_bufs,
+            all_row_scales,
+        }
+    }
+
+    fn assert_head_rows_bits_eq(actual: &[Vec<f32>], oracle: &[Vec<f32>]) {
+        for (act, exp) in actual.iter().zip(oracle) {
+            assert_eq!(
+                act.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                exp.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    fn fill_head_slices<const G: usize>(
+        rows: &mut [Vec<f32>],
+        start: usize,
+        len: usize,
+    ) -> [&mut [f32]; G] {
+        let mut refs: [&mut [f32]; G] = std::array::from_fn(|_| &mut [][..]);
+        for (dst, src) in refs.iter_mut().zip(rows.iter_mut()) {
+            *dst = &mut src[start..start + len];
+        }
+        refs
+    }
+
+    fn verify_strided_scoring_parity<const G: usize>(
+        bits: u8,
+        centroids: &[f32; 16],
+        fixture: &StridedFixture,
+    ) -> Result<(), &'static str> {
+        use super::{PreparedQueryGroup, PreparedQueryPair, StridedRecordSpan};
+
+        let queries0: [[f32; DIMENSION]; G] = make_pair_queries(5, 7, 0.03125);
+        let queries1: [[f32; DIMENSION]; G] = make_pair_queries(11, 5, 0.0625);
+        let refs0: [&[f32; DIMENSION]; G] = std::array::from_fn(|head| &queries0[head]);
+        let refs1: [&[f32; DIMENSION]; G] = std::array::from_fn(|head| &queries1[head]);
+        let group_query =
+            PreparedQueryGroup::new(bits, centroids, refs0).ok_or("finite group query")?;
+        let pair_query =
+            PreparedQueryPair::new(bits, centroids, refs0, refs1).ok_or("finite pair query")?;
+        let group_scanner = group_query.scanner();
+        let pair_scanner = pair_query.scanner();
+
+        let total_rows: usize = fixture.page_lens.iter().sum();
+        let attn_scales = [0.0625_f32, -0.125_f32];
+        let mut actual_g = vec![vec![0.0_f32; total_rows]; G];
+        let mut oracle_g = vec![vec![0.0_f32; total_rows]; G];
+        let mut actual_p0 = vec![vec![0.0_f32; total_rows]; G];
+        let mut actual_p1 = vec![vec![0.0_f32; total_rows]; G];
+        let mut oracle_p0 = vec![vec![0.0_f32; total_rows]; G];
+        let mut oracle_p1 = vec![vec![0.0_f32; total_rows]; G];
+
+        let mut token_base = 0_usize;
+        for (buf, &rows) in fixture.page_bufs.iter().zip(&fixture.page_lens) {
+            let span = StridedRecordSpan {
+                packed_rows: buf,
+                row_stride: fixture.row_stride,
+                scale_offset: fixture.scale_offset,
+                code_offset: fixture.code_offset,
+                rows,
+            };
+            let scales = &fixture.all_row_scales[token_base..token_base + rows];
+            let mut ag = fill_head_slices::<G>(&mut actual_g, token_base, rows);
+            assert!(group_scanner.score_strided_records(span, attn_scales[0], &mut ag));
+            let mut og = fill_head_slices::<G>(&mut oracle_g, token_base, rows);
+            assert!(super::portable_score_strided_rows_group(
+                buf,
+                fixture.row_stride,
+                fixture.code_offset,
+                scales,
+                attn_scales[0],
+                bits,
+                centroids,
+                &refs0,
+                &mut og,
+            ));
+            let mut ap0 = fill_head_slices::<G>(&mut actual_p0, token_base, rows);
+            let mut ap1 = fill_head_slices::<G>(&mut actual_p1, token_base, rows);
+            assert!(pair_scanner.score_strided_records(span, attn_scales, &mut ap0, &mut ap1));
+            let mut op0 = fill_head_slices::<G>(&mut oracle_p0, token_base, rows);
+            let mut op1 = fill_head_slices::<G>(&mut oracle_p1, token_base, rows);
+            assert!(super::portable_score_strided_rows_pair(
+                buf,
+                fixture.row_stride,
+                fixture.code_offset,
+                scales,
+                attn_scales,
+                bits,
+                centroids,
+                &[refs0, refs1],
+                &mut op0,
+                &mut op1,
+            ));
+            token_base += rows;
+        }
+        assert_head_rows_bits_eq(&actual_g, &oracle_g);
+        assert_head_rows_bits_eq(&actual_p0, &oracle_p0);
+        assert_head_rows_bits_eq(&actual_p1, &oracle_p1);
+
+        let one_row =
+            &fixture.page_bufs[0][fixture.code_offset..fixture.code_offset + fixture.code_bytes];
+        let g_dot = group_scanner.dot(one_row);
+        let g_ref = group_query.dot(one_row);
+        let (p_dot0, p_dot1) = pair_scanner.dot_both(one_row);
+        let p_sec = pair_scanner.dot_second(one_row);
+        let (p_ref0, p_ref1) = pair_query.dot_both(one_row);
+        for head in 0..G {
+            assert_eq!(g_dot[head].map(f32::to_bits), g_ref[head].map(f32::to_bits));
+            assert_eq!(
+                p_dot0[head].map(f32::to_bits),
+                p_ref0[head].map(f32::to_bits)
+            );
+            assert_eq!(
+                p_dot1[head].map(f32::to_bits),
+                p_ref1[head].map(f32::to_bits)
+            );
+            assert_eq!(
+                p_sec[head].map(f32::to_bits),
+                p_ref1[head].map(f32::to_bits)
+            );
+        }
+        Ok(())
+    }
+
+    fn verify_strided_zero_scale_overflow_guard<const G: usize>(
+        bits: u8,
+        fixture: &StridedFixture,
+    ) -> Result<(), &'static str> {
+        use super::{PreparedQueryGroup, PreparedQueryPair};
+
+        let huge_q = [f32::MAX; DIMENSION];
+        let huge_book = [f32::MAX; 16];
+        let huge_group = PreparedQueryGroup::new(bits, &huge_book, [&huge_q; G])
+            .ok_or("huge group")?
+            .scanner();
+        let huge_pair = PreparedQueryPair::new(bits, &huge_book, [&huge_q; G], [&huge_q; G])
+            .ok_or("huge pair")?
+            .scanner();
+        let mut zero_out = vec![vec![9.0_f32; 2]; G];
+        let mut zero_refs = fill_head_slices::<G>(&mut zero_out, 0, 2);
+        assert!(huge_group.score_strided_rows(
+            &fixture.page_bufs[0][..2 * fixture.row_stride],
+            fixture.row_stride,
+            fixture.code_offset,
+            &[0.0_f32, -0.0_f32],
+            -0.5_f32,
+            &mut zero_refs,
+        ));
+        for row in &zero_out {
+            assert_eq!(
+                row.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                vec![(0.0_f32 * -0.5_f32).to_bits(); 2]
+            );
+        }
+        let mut zp0 = vec![vec![9.0_f32; 2]; G];
+        let mut zp1 = vec![vec![9.0_f32; 2]; G];
+        let mut zp0_refs = fill_head_slices::<G>(&mut zp0, 0, 2);
+        let mut zp1_refs = fill_head_slices::<G>(&mut zp1, 0, 2);
+        assert!(huge_pair.score_strided_rows(
+            &fixture.page_bufs[0][..2 * fixture.row_stride],
+            fixture.row_stride,
+            fixture.code_offset,
+            &[0.0_f32, -0.0_f32],
+            [0.25_f32, -0.25_f32],
+            &mut zp0_refs,
+            &mut zp1_refs,
+        ));
+        Ok(())
+    }
+
+    fn build_weight_rows(
+        heads: usize,
+        total_rows: usize,
+        zero_mod: usize,
+        scale: f32,
+        salt: usize,
+    ) -> Vec<Vec<f32>> {
+        (0..heads)
+            .map(|head| {
+                (0..total_rows)
+                    .map(|r| {
+                        if (r + head + salt).is_multiple_of(zero_mod) {
+                            if salt == 0 { -0.0 } else { 0.0 }
+                        } else {
+                            let s =
+                                i16::try_from((r * (3 + salt) + head * 5) % 19).unwrap_or(0) - 9;
+                            f32::from(s) * scale
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn verify_strided_value_accumulation_parity<const G: usize>(
+        bits: u8,
+        centroids: &[f32; 16],
+        fixture: &StridedFixture,
+    ) -> Result<(), &'static str> {
+        use super::{StridedRecordSpan, ValueGroupAccumulator, ValueGroupPairAccumulator};
+
+        let total_rows: usize = fixture.page_lens.iter().sum();
+        let weights0 = build_weight_rows(G, total_rows, 13, 0.03125, 0);
+        let weights1 = build_weight_rows(G, total_rows, 11, 0.0625, 2);
+        let w0_refs: [&[f32]; G] = std::array::from_fn(|head| weights0[head].as_slice());
+        let w1_refs: [&[f32]; G] = std::array::from_fn(|head| weights1[head].as_slice());
+        let spans: Vec<StridedRecordSpan<'_>> = fixture
+            .page_bufs
+            .iter()
+            .zip(&fixture.page_lens)
+            .map(|(buf, &rows)| StridedRecordSpan {
+                packed_rows: buf,
+                row_stride: fixture.row_stride,
+                scale_offset: fixture.scale_offset,
+                code_offset: fixture.code_offset,
+                rows,
+            })
+            .collect();
+
+        let mut g_acc =
+            ValueGroupAccumulator::<G>::new(bits, centroids).ok_or("finite group acc")?;
+        assert!(g_acc.accumulate_strided_record_spans(&spans, w0_refs));
+        let mut g_oracle = [[0.0_f32; DIMENSION]; G];
+        assert!(super::portable_accumulate_strided_record_spans_group(
+            &spans,
+            w0_refs,
+            bits,
+            centroids,
+            &mut g_oracle,
+        ));
+        let g_actual = g_acc.finish();
+        for head in 0..G {
+            assert_eq!(
+                g_actual[head].map(|row| row.map(f32::to_bits)),
+                Some(g_oracle[head].map(f32::to_bits)),
+            );
+        }
+
+        let span0_w0: [&[f32]; G] =
+            std::array::from_fn(|head| &weights0[head][..fixture.page_lens[0]]);
+        let mut s_acc =
+            ValueGroupAccumulator::<G>::new(bits, centroids).ok_or("finite slice acc")?;
+        assert!(s_acc.accumulate_strided_rows(
+            &fixture.page_bufs[0],
+            fixture.row_stride,
+            fixture.code_offset,
+            &fixture.all_row_scales[..fixture.page_lens[0]],
+            span0_w0,
+        ));
+        let mut s_oracle = [[0.0_f32; DIMENSION]; G];
+        assert!(super::portable_accumulate_strided_rows_group(
+            &fixture.page_bufs[0],
+            fixture.row_stride,
+            fixture.code_offset,
+            &fixture.all_row_scales[..fixture.page_lens[0]],
+            span0_w0,
+            bits,
+            centroids,
+            &mut s_oracle,
+        ));
+        let s_actual = s_acc.finish();
+        for head in 0..G {
+            assert_eq!(
+                s_actual[head].map(|row| row.map(f32::to_bits)),
+                Some(s_oracle[head].map(f32::to_bits)),
+            );
+        }
+
+        let mut p_acc =
+            ValueGroupPairAccumulator::<G>::new(bits, centroids).ok_or("finite pair acc")?;
+        assert!(p_acc.accumulate_strided_record_spans(&spans, w0_refs, w1_refs));
+        let mut p_oracle = [[[0.0_f32; DIMENSION]; G]; 2];
+        assert!(super::portable_accumulate_strided_record_spans_pair(
+            &spans,
+            w0_refs,
+            w1_refs,
+            bits,
+            centroids,
+            &mut p_oracle,
+        ));
+        let [p_act0, p_act1] = p_acc.finish();
+        for head in 0..G {
+            assert_eq!(
+                p_act0[head].map(|row| row.map(f32::to_bits)),
+                Some(p_oracle[0][head].map(f32::to_bits)),
+            );
+            assert_eq!(
+                p_act1[head].map(|row| row.map(f32::to_bits)),
+                Some(p_oracle[1][head].map(f32::to_bits)),
+            );
+        }
+        Ok(())
+    }
+
+    fn verify_strided_non_finite_rejection<const G: usize>(
+        bits: u8,
+        centroids: &[f32; 16],
+        fixture: &StridedFixture,
+    ) -> Result<(), &'static str> {
+        use super::{ValueGroupAccumulator, ValueGroupPairAccumulator};
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let ok_one = [0.25_f32];
+            let bad_one = [bad];
+            let mut bad_g =
+                ValueGroupAccumulator::<G>::new(bits, centroids).ok_or("finite bad g")?;
+            assert!(!bad_g.accumulate_strided_rows(
+                &fixture.page_bufs[0][..fixture.row_stride],
+                fixture.row_stride,
+                fixture.code_offset,
+                &bad_one,
+                [ok_one.as_slice(); G],
+            ));
+            assert!(bad_g.finish().iter().all(Option::is_none));
+
+            let mut bad_p =
+                ValueGroupPairAccumulator::<G>::new(bits, centroids).ok_or("finite bad p")?;
+            let w1_bad: [&[f32]; G] = std::array::from_fn(|h| {
+                if h == G - 1 {
+                    bad_one.as_slice()
+                } else {
+                    ok_one.as_slice()
+                }
+            });
+            assert!(!bad_p.accumulate_strided_rows(
+                &fixture.page_bufs[0][..fixture.row_stride],
+                fixture.row_stride,
+                fixture.code_offset,
+                &[1.0_f32],
+                [ok_one.as_slice(); G],
+                w1_bad,
+            ));
+            assert!(bad_p.finish().iter().flatten().all(Option::is_none));
+        }
+        Ok(())
+    }
+
+    fn verify_strided_multipage_parity<const G: usize>(bits: u8) -> Result<(), &'static str> {
+        let centroids = codebook();
+        let fixture = build_strided_fixture(bits);
+        verify_strided_scoring_parity::<G>(bits, &centroids, &fixture)?;
+        verify_strided_zero_scale_overflow_guard::<G>(bits, &fixture)?;
+        verify_strided_value_accumulation_parity::<G>(bits, &centroids, &fixture)?;
+        verify_strided_non_finite_rejection::<G>(bits, &centroids, &fixture)?;
+        Ok(())
+    }
+
+    #[test]
+    fn strided_scanners_and_accumulators_match_portable_0_ulp_across_pages()
+    -> Result<(), &'static str> {
+        for bits in [3_u8, 4_u8] {
+            verify_strided_multipage_parity::<2>(bits)?;
+            verify_strided_multipage_parity::<3>(bits)?;
+            verify_strided_multipage_parity::<6>(bits)?;
+        }
+        Ok(())
+    }
+
+    fn build_quantize_edge_cases(centroids: &[f32; 16]) -> Vec<f32> {
+        let mut cases = Vec::new();
+        for pair in centroids.windows(2) {
+            let mid = f32::midpoint(pair[0], pair[1]);
+            for delta in 0_u32..=3 {
+                for val in [
+                    f32::from_bits(mid.to_bits().wrapping_add(delta)),
+                    f32::from_bits(mid.to_bits().wrapping_sub(delta)),
+                ] {
+                    if val.is_finite() {
+                        cases.push(val);
+                    }
+                }
+            }
+        }
+        for &c in centroids {
+            for delta in 0_u32..=2 {
+                for val in [
+                    f32::from_bits(c.to_bits().wrapping_add(delta)),
+                    f32::from_bits(c.to_bits().wrapping_sub(delta)),
+                ] {
+                    if val.is_finite() {
+                        cases.push(val);
+                    }
+                }
+            }
+        }
+        cases.extend([
+            0.0,
+            -0.0,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            1.0e7,
+            -1.0e7,
+            1.0e12,
+            -1.0e12,
+            f32::MAX * 0.5,
+            -f32::MAX * 0.5,
+            f32::MAX,
+            -f32::MAX,
+        ]);
+        cases
+    }
+
+    #[test]
+    fn quantize_pack_midpoint_ties_plateaus_and_unsorted_centroids_match_scalar_0_ulp() {
+        let gaussian4 = [
+            -2.732_589_f32,
+            -2.069_017_2,
+            -1.618_046_4,
+            -1.256_231_2,
+            -0.942_340_25,
+            -0.656_758_96,
+            -0.388_048_3,
+            -0.128_395_04,
+            0.128_395_04,
+            0.388_048_3,
+            0.656_758_96,
+            0.942_340_25,
+            1.256_231_2,
+            1.618_046_4,
+            2.069_017_2,
+            2.732_589,
+        ];
+        let asymmetric_subnormal: [f32; 16] = [
+            -100.0,
+            -10.0,
+            -1.0,
+            -f32::MIN_POSITIVE,
+            -f32::from_bits(1),
+            0.0,
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            0.001,
+            0.002,
+            0.5,
+            1.5,
+            2.5,
+            3.5,
+            100.0,
+            1000.0,
+        ];
+        let unsorted: [f32; 16] = [
+            0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0, 5.0, -5.0, 6.0, -6.0, 7.0, -7.0,
+        ];
+
+        for centroids in [gaussian4, asymmetric_subnormal, unsorted] {
+            let cases = build_quantize_edge_cases(&centroids);
+            for bits in [3_u8, 4_u8] {
+                let byte_len = DIMENSION * usize::from(bits) / 8;
+                for chunk in cases.chunks(DIMENSION) {
+                    let mut row = [0.0_f32; DIMENSION];
+                    for (dst, &val) in row.iter_mut().zip(chunk) {
+                        *dst = val;
+                    }
+                    let mut actual = vec![0xaa_u8; byte_len];
+                    let mut expected = vec![0x55_u8; byte_len];
+                    assert!(super::quantize_pack(&row, bits, &centroids, &mut actual));
+                    assert!(super::portable_quantize_pack(
+                        &row,
+                        bits,
+                        &centroids,
+                        &mut expected,
+                    ));
+                    assert_eq!(actual, expected, "bits={bits}");
+                }
+            }
+        }
     }
 }

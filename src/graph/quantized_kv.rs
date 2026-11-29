@@ -328,11 +328,10 @@ impl PackedCache {
         self.tail.chunks_exact(self.row_bytes)
     }
 
-    fn for_each_chunk(
-        &self,
+    fn for_each_span<'a>(
+        &'a self,
         history_tokens: usize,
-        max_chunk_rows: usize,
-        mut on_chunk: impl FnMut(&[u8], usize, bool) -> Result<()>,
+        mut on_span: impl FnMut(&'a [u8], usize, bool) -> Result<()>,
     ) -> Result<()> {
         let sealed_take = history_tokens.min(self.sealed_rows());
         let tail_take = history_tokens - sealed_take;
@@ -343,10 +342,9 @@ impl PackedCache {
             }
             let page_rows = page.len() / self.row_bytes;
             let take = (sealed_take - token).min(page_rows);
-            for chunk in page[..take * self.row_bytes].chunks(max_chunk_rows * self.row_bytes) {
-                let chunk_rows = chunk.len() / self.row_bytes;
-                on_chunk(chunk, chunk_rows, true)?;
-                token += chunk_rows;
+            if take > 0 {
+                on_span(&page[..take * self.row_bytes], take, true)?;
+                token += take;
             }
         }
         if token != sealed_take {
@@ -357,12 +355,47 @@ impl PackedCache {
             if tail_bytes > self.tail.len() {
                 return Err(invalid("packed cache row is short"));
             }
-            for chunk in self.tail[..tail_bytes].chunks(max_chunk_rows * self.row_bytes) {
-                let chunk_rows = chunk.len() / self.row_bytes;
-                on_chunk(chunk, chunk_rows, false)?;
-            }
+            on_span(&self.tail[..tail_bytes], tail_take, false)?;
         }
         Ok(())
+    }
+
+    fn for_each_span_batch_with_current(
+        &self,
+        history_tokens: usize,
+        current_row: &[u8],
+        mut on_batch: impl FnMut(&[(&[u8], usize, bool)], usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        const BATCH_CAP: usize = 64;
+        if current_row.len() != self.row_bytes {
+            return Err(invalid("packed cache row is short"));
+        }
+        let mut batch: [(&[u8], usize, bool); BATCH_CAP] = [(&[][..], 0, true); BATCH_CAP];
+        let mut batch_len = 0_usize;
+        let mut batch_token_start = 0_usize;
+        let mut batch_tokens = 0_usize;
+        self.for_each_span(history_tokens, |span, rows, trusted| {
+            if batch_len == BATCH_CAP {
+                on_batch(&batch[..batch_len], batch_token_start, batch_tokens)?;
+                batch_token_start += batch_tokens;
+                batch_tokens = 0;
+                batch_len = 0;
+            }
+            batch[batch_len] = (span, rows, trusted);
+            batch_len += 1;
+            batch_tokens += rows;
+            Ok(())
+        })?;
+        if batch_len == BATCH_CAP {
+            on_batch(&batch[..batch_len], batch_token_start, batch_tokens)?;
+            batch_token_start += batch_tokens;
+            batch_tokens = 0;
+            batch_len = 0;
+        }
+        batch[batch_len] = (current_row, 1, false);
+        batch_len += 1;
+        batch_tokens += 1;
+        on_batch(&batch[..batch_len], batch_token_start, batch_tokens)
     }
 
     fn rows(&self) -> impl Iterator<Item = &[u8]> {
@@ -2201,7 +2234,6 @@ impl PackedAttention<'_> {
         kv_head: usize,
         score_rows: &mut [&mut [f32]; G],
     ) -> Result<()> {
-        const PROB_PACK_CHUNK: usize = 64;
         let mut rotated_queries = [[0.0; HEAD_DIM]; G];
         for (offset, rotated) in rotated_queries.iter_mut().enumerate() {
             let head = base_head + offset;
@@ -2213,43 +2245,36 @@ impl PackedAttention<'_> {
         let query_refs: [&[f32; HEAD_DIM]; G] =
             std::array::from_fn(|offset| &rotated_queries[offset]);
         let prepared_query = self.keys.quantizer.prepare_query_group(query_refs)?;
+        let scanner = prepared_query.scanner();
         let key_head_offset = kv_head * self.keys.quantizer.encoded_len();
-        let mut chunk_scores = [[0.0_f32; G]; PROB_PACK_CHUNK];
         let mut token = 0_usize;
-        self.keys.for_each_chunk(
-            self.history_tokens,
-            PROB_PACK_CHUNK,
-            |chunk, chunk_rows, trusted| {
-                let out_slice = &mut chunk_scores[..chunk_rows];
+        self.keys
+            .for_each_span(self.history_tokens, |span, span_rows, trusted| {
+                let mut out_slices: [&mut [f32]; G] = std::array::from_fn(|_| &mut [][..]);
+                for (dst, src) in out_slices.iter_mut().zip(score_rows.iter_mut()) {
+                    *dst = &mut src[token..token + span_rows];
+                }
                 if trusted {
-                    prepared_query.score_rows_trusted(
-                        chunk,
+                    scanner.score_strided_rows_trusted(
+                        span,
                         self.keys.row_bytes,
                         key_head_offset,
-                        out_slice,
+                        self.scale,
+                        &mut out_slices,
                     )?;
                 } else {
-                    prepared_query.score_rows(
-                        chunk,
+                    scanner.score_strided_rows(
+                        span,
                         self.keys.row_bytes,
                         key_head_offset,
-                        out_slice,
+                        self.scale,
+                        &mut out_slices,
                     )?;
                 }
-                for (head, probabilities) in score_rows.iter_mut().enumerate() {
-                    for (dst, scores) in probabilities[token..token + chunk_rows]
-                        .iter_mut()
-                        .zip(&chunk_scores[..chunk_rows])
-                    {
-                        *dst = scores[head] * self.scale;
-                    }
-                }
-                token += chunk_rows;
+                token += span_rows;
                 Ok(())
-            },
-        )?;
-        let current_scores =
-            prepared_query.score_group(self.keys.record(self.current_keys, kv_head))?;
+            })?;
+        let current_scores = scanner.score_group(self.keys.record(self.current_keys, kv_head))?;
         for (probabilities, score) in score_rows.iter_mut().zip(current_scores) {
             probabilities[token] = score * self.scale;
         }
@@ -2270,7 +2295,6 @@ impl PackedAttention<'_> {
         results: &mut [&mut [f32]; G],
         score_rows: &mut [&mut [f32]; G],
     ) -> Result<()> {
-        const PROB_PACK_CHUNK: usize = 64;
         let total_tokens = self.history_tokens + 1;
         if score_rows.iter().any(|row| row.len() != total_tokens) {
             return Err(invalid("packed attention score row length mismatch"));
@@ -2279,44 +2303,20 @@ impl PackedAttention<'_> {
         self.score_group::<G>(base_head, kv_head, score_rows)?;
         let mut accumulator = self.values.quantizer.value_group_accumulator::<G>()?;
         let val_head_offset = kv_head * self.values.quantizer.encoded_len();
-        let mut packed_weights = [[0.0_f32; G]; PROB_PACK_CHUNK];
-        let mut val_token = 0_usize;
-        self.values.for_each_chunk(
+        self.values.for_each_span_batch_with_current(
             self.history_tokens,
-            PROB_PACK_CHUNK,
-            |chunk, chunk_rows, trusted| {
-                for (head, probabilities) in score_rows.iter().enumerate() {
-                    for (slot, &weight) in packed_weights[..chunk_rows]
-                        .iter_mut()
-                        .zip(&probabilities[val_token..val_token + chunk_rows])
-                    {
-                        slot[head] = weight;
-                    }
-                }
-                let weights_slice = &packed_weights[..chunk_rows];
-                if trusted {
-                    accumulator.accumulate_rows_trusted(
-                        chunk,
-                        self.values.row_bytes,
-                        val_head_offset,
-                        weights_slice,
-                    )?;
-                } else {
-                    accumulator.accumulate_rows(
-                        chunk,
-                        self.values.row_bytes,
-                        val_head_offset,
-                        weights_slice,
-                    )?;
-                }
-                val_token += chunk_rows;
-                Ok(())
+            self.current_values,
+            |spans, token_start, span_tokens| {
+                let weight_refs: [&[f32]; G] = std::array::from_fn(|head| {
+                    &score_rows[head][token_start..token_start + span_tokens]
+                });
+                accumulator.accumulate_strided_spans(
+                    spans,
+                    self.values.row_bytes,
+                    val_head_offset,
+                    weight_refs,
+                )
             },
-        )?;
-        let last_weights: [f32; G] = std::array::from_fn(|head| score_rows[head][val_token]);
-        accumulator.accumulate_group(
-            self.values.record(self.current_values, kv_head),
-            last_weights,
         )?;
         let mut outputs = accumulator.finish()?;
         for (offset, (output, result)) in outputs.iter_mut().zip(results.iter_mut()).enumerate() {
@@ -2405,7 +2405,6 @@ fn score_pair_group<const G: usize>(
     kv_head: usize,
     score_rows: &mut [&mut [&mut [f32]; G]; 2],
 ) -> Result<()> {
-    const PROB_PACK_CHUNK: usize = 64;
     let pos0 = pair[0].history_tokens;
     let pos1 = pair[1].history_tokens;
     let mut rotated0 = [[0.0; HEAD_DIM]; G];
@@ -2425,60 +2424,53 @@ fn score_pair_group<const G: usize>(
     let refs0: [&[f32; HEAD_DIM]; G] = std::array::from_fn(|offset| &rotated0[offset]);
     let refs1: [&[f32; HEAD_DIM]; G] = std::array::from_fn(|offset| &rotated1[offset]);
     let prepared_pair = pair[0].keys.quantizer.prepare_query_pair(refs0, refs1)?;
+    let scanner = prepared_pair.scanner();
     let key_head_offset = kv_head * pair[0].keys.quantizer.encoded_len();
-    let mut chunk_s0 = [[0.0_f32; G]; PROB_PACK_CHUNK];
-    let mut chunk_s1 = [[0.0_f32; G]; PROB_PACK_CHUNK];
+    let attn_scales = [pair[0].scale, pair[1].scale];
     let mut token = 0_usize;
     pair[0]
         .keys
-        .for_each_chunk(pos0, PROB_PACK_CHUNK, |chunk, chunk_rows, trusted| {
-            let out0_slice = &mut chunk_s0[..chunk_rows];
-            let out1_slice = &mut chunk_s1[..chunk_rows];
+        .for_each_span(pos0, |span, span_rows, trusted| {
+            let [rows0, rows1] = score_rows;
+            let mut out0_slices: [&mut [f32]; G] = std::array::from_fn(|_| &mut [][..]);
+            let mut out1_slices: [&mut [f32]; G] = std::array::from_fn(|_| &mut [][..]);
+            for (dst, src) in out0_slices.iter_mut().zip(rows0.iter_mut()) {
+                *dst = &mut src[token..token + span_rows];
+            }
+            for (dst, src) in out1_slices.iter_mut().zip(rows1.iter_mut()) {
+                *dst = &mut src[token..token + span_rows];
+            }
             if trusted {
-                prepared_pair.score_rows_trusted(
-                    chunk,
+                scanner.score_strided_rows_trusted(
+                    span,
                     pair[0].keys.row_bytes,
                     key_head_offset,
-                    out0_slice,
-                    out1_slice,
+                    attn_scales,
+                    &mut out0_slices,
+                    &mut out1_slices,
                 )?;
             } else {
-                prepared_pair.score_rows(
-                    chunk,
+                scanner.score_strided_rows(
+                    span,
                     pair[0].keys.row_bytes,
                     key_head_offset,
-                    out0_slice,
-                    out1_slice,
+                    attn_scales,
+                    &mut out0_slices,
+                    &mut out1_slices,
                 )?;
             }
-            for (head, probabilities) in score_rows[0].iter_mut().enumerate() {
-                for (dst, scores) in probabilities[token..token + chunk_rows]
-                    .iter_mut()
-                    .zip(&chunk_s0[..chunk_rows])
-                {
-                    *dst = scores[head] * pair[0].scale;
-                }
-            }
-            for (head, probabilities) in score_rows[1].iter_mut().enumerate() {
-                for (dst, scores) in probabilities[token..token + chunk_rows]
-                    .iter_mut()
-                    .zip(&chunk_s1[..chunk_rows])
-                {
-                    *dst = scores[head] * pair[1].scale;
-                }
-            }
-            token += chunk_rows;
+            token += span_rows;
             Ok(())
         })?;
     let (s0_cur, s1_cur) =
-        prepared_pair.score_pair(pair[0].keys.record(pair[0].current_keys, kv_head))?;
+        scanner.score_pair(pair[0].keys.record(pair[0].current_keys, kv_head))?;
     for (probabilities, score) in score_rows[0].iter_mut().zip(s0_cur) {
         probabilities[token] = score * pair[0].scale;
     }
     for (probabilities, score) in score_rows[1].iter_mut().zip(s1_cur) {
         probabilities[token] = score * pair[1].scale;
     }
-    let s1_last = prepared_pair.score_second(pair[1].keys.record(pair[1].current_keys, kv_head))?;
+    let s1_last = scanner.score_second(pair[1].keys.record(pair[1].current_keys, kv_head))?;
     for (probabilities, score) in score_rows[1].iter_mut().zip(s1_last) {
         probabilities[pos1] = score * pair[1].scale;
     }
@@ -2501,7 +2493,6 @@ fn attend_group_pair<const G: usize>(
     results: [&mut [&mut [f32]; G]; 2],
     mut score_rows: [&mut [&mut [f32]; G]; 2],
 ) -> Result<()> {
-    const PROB_PACK_CHUNK: usize = 64;
     let kv_head = base_head / pair[0].heads_per_kv;
     let pos0 = pair[0].history_tokens;
     let total0 = pos0 + 1;
@@ -2517,56 +2508,24 @@ fn attend_group_pair<const G: usize>(
         .quantizer
         .value_group_pair_accumulator::<G>()?;
     let val_head_offset = kv_head * pair[0].values.quantizer.encoded_len();
-    let mut packed_w0 = [[0.0_f32; G]; PROB_PACK_CHUNK];
-    let mut packed_w1 = [[0.0_f32; G]; PROB_PACK_CHUNK];
-    let mut val_token = 0_usize;
-    pair[0]
-        .values
-        .for_each_chunk(pos0, PROB_PACK_CHUNK, |chunk, chunk_rows, trusted| {
-            for (head, (probs0, probs1)) in
-                score_rows[0].iter().zip(score_rows[1].iter()).enumerate()
-            {
-                for (slot, &w0) in packed_w0[..chunk_rows]
-                    .iter_mut()
-                    .zip(&probs0[val_token..val_token + chunk_rows])
-                {
-                    slot[head] = w0;
-                }
-                for (slot, &w1) in packed_w1[..chunk_rows]
-                    .iter_mut()
-                    .zip(&probs1[val_token..val_token + chunk_rows])
-                {
-                    slot[head] = w1;
-                }
-            }
-            let w0_slice = &packed_w0[..chunk_rows];
-            let w1_slice = &packed_w1[..chunk_rows];
-            if trusted {
-                accumulator.accumulate_rows_trusted(
-                    chunk,
-                    pair[0].values.row_bytes,
-                    val_head_offset,
-                    w0_slice,
-                    w1_slice,
-                )?;
-            } else {
-                accumulator.accumulate_rows(
-                    chunk,
-                    pair[0].values.row_bytes,
-                    val_head_offset,
-                    w0_slice,
-                    w1_slice,
-                )?;
-            }
-            val_token += chunk_rows;
-            Ok(())
-        })?;
-    let w0_cur: [f32; G] = std::array::from_fn(|head| score_rows[0][head][val_token]);
-    let w1_cur: [f32; G] = std::array::from_fn(|head| score_rows[1][head][val_token]);
-    accumulator.accumulate_pair(
-        pair[0].values.record(pair[0].current_values, kv_head),
-        w0_cur,
-        w1_cur,
+    pair[0].values.for_each_span_batch_with_current(
+        pos0,
+        pair[0].current_values,
+        |spans, token_start, span_tokens| {
+            let w0_refs: [&[f32]; G] = std::array::from_fn(|head| {
+                &score_rows[0][head][token_start..token_start + span_tokens]
+            });
+            let w1_refs: [&[f32]; G] = std::array::from_fn(|head| {
+                &score_rows[1][head][token_start..token_start + span_tokens]
+            });
+            accumulator.accumulate_strided_spans(
+                spans,
+                pair[0].values.row_bytes,
+                val_head_offset,
+                w0_refs,
+                w1_refs,
+            )
+        },
     )?;
     let w1_last: [f32; G] = std::array::from_fn(|head| score_rows[1][head][total0]);
     accumulator.accumulate_second(
@@ -2607,4 +2566,204 @@ fn resize_f32s(count: usize, output: &mut Vec<f32>) -> Result<()> {
     }
     output.resize(count, 0.0);
     Ok(())
+}
+
+#[cfg(test)]
+mod strided_group_parity_tests {
+    use super::{
+        HEAD_DIM, KvCache, KvCachePolicy, attend_tile, attend_with_group_scores, group_score_rows,
+    };
+    use crate::Result;
+    use crate::graph::Arithmetic;
+    use crate::kernels::RowParallelism;
+
+    fn make_vec(len: usize, salt: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let centered =
+                    f32::from(u8::try_from((i * 13 + salt * 7) & 0xff).unwrap_or(0)) - 127.5;
+                centered * 0.03125
+            })
+            .collect()
+    }
+
+    fn assert_slice_bits_eq(actual: &[f32], expected: &[f32]) {
+        assert_eq!(
+            actual.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+            expected
+                .iter()
+                .copied()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    fn seed_pair_caches(
+        width: usize,
+        context: usize,
+        history_tokens: usize,
+        policy: KvCachePolicy,
+    ) -> Result<[KvCache; 4]> {
+        let mut k_nat = KvCache::with_policy(width, context, policy, true, false)?;
+        let mut v_nat = KvCache::with_policy(width, context, policy, false, false)?;
+        let mut k_sca = KvCache::with_policy(width, context, policy, true, true)?;
+        let mut v_sca = KvCache::with_policy(width, context, policy, false, true)?;
+        for step in 0..history_tokens {
+            let k_row = if step.is_multiple_of(29) {
+                vec![0.0_f32; width]
+            } else {
+                make_vec(width, step + 1)
+            };
+            let v_row = if step.is_multiple_of(31) {
+                vec![0.0_f32; width]
+            } else {
+                make_vec(width, step + 500)
+            };
+            for (cache, row) in [
+                (&mut k_nat, &k_row),
+                (&mut v_nat, &v_row),
+                (&mut k_sca, &k_row),
+                (&mut v_sca, &v_row),
+            ] {
+                cache.prepare_append(row)?;
+                cache.append(row);
+            }
+        }
+        Ok([k_nat, v_nat, k_sca, v_sca])
+    }
+
+    fn verify_tile_g_parity(
+        caches: &mut [KvCache; 4],
+        heads: usize,
+        width: usize,
+        q_width: usize,
+        history_tokens: usize,
+        parallelism: &RowParallelism,
+    ) -> Result<()> {
+        let [k_nat, v_nat, k_sca, v_sca] = caches;
+        let tile_tokens = 3_usize;
+        let tile_q: Vec<Vec<f32>> = (0..tile_tokens)
+            .map(|t| make_vec(q_width, 200 + t))
+            .collect();
+        let tile_proj: Vec<Vec<f32>> = (0..tile_tokens)
+            .map(|t| make_vec(2 * q_width, 300 + t))
+            .collect();
+        for t in 0..tile_tokens {
+            let kr = make_vec(width, 400 + t);
+            let vr = make_vec(width, 500 + t);
+            for (cache, row) in [
+                (&mut *k_nat, &kr),
+                (&mut *v_nat, &vr),
+                (&mut *k_sca, &kr),
+                (&mut *v_sca, &vr),
+            ] {
+                cache.prepare_append(row)?;
+                cache.append(row);
+            }
+        }
+        let end = history_tokens + tile_tokens;
+        let mut tile_att_nat = vec![vec![0.0_f32; q_width]; tile_tokens];
+        let mut tile_att_sca = vec![vec![0.0_f32; q_width]; tile_tokens];
+        let mut tile_sc_nat = vec![0.0_f32; tile_tokens * end];
+        let mut tile_sc_sca = vec![0.0_f32; tile_tokens * end];
+        attend_tile(
+            k_nat,
+            v_nat,
+            &tile_q,
+            &tile_proj,
+            &mut tile_att_nat,
+            &mut tile_sc_nat,
+            history_tokens,
+            heads,
+            0.0625,
+            Arithmetic::Source,
+            parallelism,
+        )?;
+        attend_tile(
+            k_sca,
+            v_sca,
+            &tile_q,
+            &tile_proj,
+            &mut tile_att_sca,
+            &mut tile_sc_sca,
+            history_tokens,
+            heads,
+            0.0625,
+            Arithmetic::Source,
+            parallelism,
+        )?;
+        for (nat_row, sca_row) in tile_att_nat.iter().zip(&tile_att_sca) {
+            assert_slice_bits_eq(nat_row, sca_row);
+        }
+        Ok(())
+    }
+
+    fn verify_multipage_g_parity(heads_per_kv: usize, policy: KvCachePolicy) -> Result<()> {
+        let kv_heads = 2_usize;
+        let heads = kv_heads * heads_per_kv;
+        let width = kv_heads * HEAD_DIM;
+        let q_width = heads * HEAD_DIM;
+        let history_tokens = 273_usize;
+        let mut caches = seed_pair_caches(width, 320, history_tokens, policy)?;
+
+        let parallelism = RowParallelism::new(1)?;
+        let queries = make_vec(q_width, 91);
+        let projected = make_vec(2 * q_width, 92);
+        let cur_k = make_vec(width, 93);
+        let cur_v = make_vec(width, 94);
+        let score_rows = group_score_rows(&caches[0], &caches[1], heads, &parallelism);
+
+        let mut att_nat = vec![0.0_f32; q_width];
+        let mut att_sca = vec![0.0_f32; q_width];
+        let mut sc_nat = vec![0.0_f32; score_rows * (history_tokens + 1)];
+        let mut sc_sca = vec![0.0_f32; score_rows * (history_tokens + 1)];
+        let [k_nat, v_nat, k_sca, v_sca] = &mut caches;
+        attend_with_group_scores(
+            k_nat,
+            v_nat,
+            &queries,
+            &projected,
+            &cur_k,
+            &cur_v,
+            &mut att_nat,
+            &mut sc_nat,
+            heads,
+            0.0625,
+            Arithmetic::Source,
+            &parallelism,
+        )?;
+        attend_with_group_scores(
+            k_sca,
+            v_sca,
+            &queries,
+            &projected,
+            &cur_k,
+            &cur_v,
+            &mut att_sca,
+            &mut sc_sca,
+            heads,
+            0.0625,
+            Arithmetic::Source,
+            &parallelism,
+        )?;
+        assert_slice_bits_eq(&att_nat, &att_sca);
+        verify_tile_g_parity(
+            &mut caches,
+            heads,
+            width,
+            q_width,
+            history_tokens,
+            &parallelism,
+        )
+    }
+
+    #[test]
+    fn multipage_strided_group_and_pair_match_scalar_0_ulp() -> Result<()> {
+        for policy in [KvCachePolicy::Rotated4, KvCachePolicy::Rotated4Keys3Values] {
+            for heads_per_kv in [2_usize, 3, 6] {
+                verify_multipage_g_parity(heads_per_kv, policy)?;
+            }
+        }
+        Ok(())
+    }
 }

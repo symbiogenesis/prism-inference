@@ -32,17 +32,7 @@ const FORMAT_VERSION: u32 = 1;
 const FITTED_SCALE_VERSION: u32 = 2;
 const COOPTIMIZED_SCALE_VERSION: u32 = 3;
 
-const MAX_BATCH_ROWS: usize = 64;
-const MAX_CODE_BYTES: usize = HEAD_DIM / 2;
-
-#[repr(C, align(16))]
-struct AlignedCodeBatch([u8; MAX_BATCH_ROWS * MAX_CODE_BYTES]);
-
-impl AlignedCodeBatch {
-    const fn new() -> Self {
-        Self([0_u8; MAX_BATCH_ROWS * MAX_CODE_BYTES])
-    }
-}
+const MAX_STRIDED_SPAN_BATCH: usize = 64;
 
 fn validate_strided_rows(
     packed_rows: &[u8],
@@ -66,71 +56,51 @@ fn validate_strided_rows(
     Ok(())
 }
 
-struct ScoreBatchScratch {
-    code_buf: AlignedCodeBatch,
-    scales: [f32; MAX_BATCH_ROWS],
-    nonzero_indices: [usize; MAX_BATCH_ROWS],
-}
-
-impl ScoreBatchScratch {
-    const fn new() -> Self {
-        Self {
-            code_buf: AlignedCodeBatch::new(),
-            scales: [0.0_f32; MAX_BATCH_ROWS],
-            nonzero_indices: [0_usize; MAX_BATCH_ROWS],
-        }
-    }
-}
-
-fn gather_score_batch(
+fn validate_value_spans<const G: usize>(
     quantizer: &Quantizer,
-    row_chunk: &[u8],
+    spans: &[(&[u8], usize, bool)],
     row_stride: usize,
     head_offset: usize,
-    trusted: bool,
-    scratch: &mut ScoreBatchScratch,
+    weight_sets: &[&[&[f32]; G]],
 ) -> Result<usize> {
     let encoded_len = quantizer.encoded_len();
-    let code_bytes = encoded_len - SCALE_BYTES;
-    let mut nonzero_count = 0_usize;
-    for (row_idx, row) in row_chunk.chunks_exact(row_stride).enumerate() {
-        let record = &row[head_offset..head_offset + encoded_len];
-        let (scale, codes) = if trusted {
-            quantizer.trusted_record(record)?
-        } else {
-            quantizer.record(record)?
-        };
-        scratch.scales[row_idx] = scale;
-        if scale != 0.0 {
-            let dst_start = nonzero_count * code_bytes;
-            scratch.code_buf.0[dst_start..dst_start + code_bytes].copy_from_slice(codes);
-            scratch.nonzero_indices[nonzero_count] = row_idx;
-            nonzero_count += 1;
+    let mut total_rows = 0_usize;
+    for &(span_bytes, span_rows, _) in spans {
+        validate_strided_rows(span_bytes, row_stride, head_offset, encoded_len, span_rows)?;
+        total_rows = total_rows
+            .checked_add(span_rows)
+            .ok_or_else(|| invalid("KV codec batch row count overflow"))?;
+    }
+    for weights in weight_sets {
+        if weights.iter().any(|row| row.len() != total_rows) {
+            return Err(invalid("KV codec batch weight length mismatch"));
         }
     }
-    Ok(nonzero_count)
-}
-
-fn compute_weighted_scales<const G: usize>(
-    weights: [f32; G],
-    scale: f32,
-) -> Result<([f32; G], bool)> {
-    if weights.iter().any(|weight| !weight.is_finite()) {
-        return Err(invalid("KV codec weight must be finite"));
-    }
-    let mut weighted_scales = [0.0_f32; G];
-    let mut any_nonzero = false;
-    for (dst, weight) in weighted_scales.iter_mut().zip(weights) {
-        let weighted = weight * scale;
-        if !weighted.is_finite() {
-            return Err(invalid("KV codec weighted scale overflow"));
+    let mut token_base = 0_usize;
+    for &(span_bytes, span_rows, trusted) in spans {
+        for (r, row) in span_bytes.chunks_exact(row_stride).enumerate() {
+            let record = &row[head_offset..head_offset + encoded_len];
+            let (scale, _codes) = if trusted {
+                quantizer.trusted_record(record)?
+            } else {
+                quantizer.record(record)?
+            };
+            let token = token_base + r;
+            for weights in weight_sets {
+                for head_weights in *weights {
+                    let weight = head_weights[token];
+                    if !weight.is_finite() {
+                        return Err(invalid("KV codec weight must be finite"));
+                    }
+                    if !(weight * scale).is_finite() {
+                        return Err(invalid("KV codec weighted scale overflow"));
+                    }
+                }
+            }
         }
-        if weighted != 0.0 {
-            any_nonzero = true;
-        }
-        *dst = weighted;
+        token_base += span_rows;
     }
-    Ok((weighted_scales, any_nonzero))
+    Ok(total_rows)
 }
 
 /// Packed scalar precision; both key and value precision are explicit policies.
@@ -259,7 +229,41 @@ pub(crate) struct PreparedQueryGroup<'a, const G: usize> {
     native: Option<bonsai_neon_dot::kv_quant::PreparedQueryGroup<'a, G>>,
 }
 
-impl<const G: usize> PreparedQueryGroup<'_, G> {
+/// Stack-held scanner caching widened binary64 queries and NEON codebook tables
+/// once per head-group scan across all KV pages and tail rows.
+pub(crate) struct PreparedQueryGroupScanner<'a, const G: usize> {
+    quantizer: &'a Quantizer,
+    queries: [&'a [f32; HEAD_DIM]; G],
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc"
+    ))]
+    native: Option<bonsai_neon_dot::kv_quant::PreparedQueryGroupScanner<'a, G>>,
+}
+
+impl<'a, const G: usize> PreparedQueryGroup<'a, G> {
+    /// Materializes cached widened queries and NEON tables once before scanning KV pages.
+    pub(crate) fn scanner(&self) -> PreparedQueryGroupScanner<'a, G> {
+        PreparedQueryGroupScanner {
+            quantizer: self.quantizer,
+            queries: self.queries,
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc"
+            ))]
+            native: self
+                .native
+                .as_ref()
+                .map(bonsai_neon_dot::kv_quant::PreparedQueryGroup::scanner),
+        }
+    }
+}
+
+impl<const G: usize> PreparedQueryGroupScanner<'_, G> {
     /// Scores `G` heads from one packed key row while retaining exact per-head
     /// validation and binary32 rounding.
     pub(crate) fn score_group(&self, packed: &[u8]) -> Result<[f32; G]> {
@@ -267,101 +271,88 @@ impl<const G: usize> PreparedQueryGroup<'_, G> {
         self.score_group_with_record(record)
     }
 
-    /// Scores `out.len()` strided packed key records across `G` heads.
-    pub(crate) fn score_rows(
+    /// Scores strided packed key records directly into head-major `out[head][token]`.
+    pub(crate) fn score_strided_rows(
         &self,
         packed_rows: &[u8],
         row_stride: usize,
         head_offset: usize,
-        out: &mut [[f32; G]],
+        attn_scale: f32,
+        out: &mut [&mut [f32]; G],
     ) -> Result<()> {
-        self.score_rows_inner(packed_rows, row_stride, head_offset, false, out)
+        self.score_strided_rows_inner(packed_rows, row_stride, head_offset, false, attn_scale, out)
     }
 
-    /// Scores `out.len()` strided immutable internal page key records across `G` heads.
-    pub(crate) fn score_rows_trusted(
+    /// Scores strided immutable internal page key records directly into head-major `out[head][token]`.
+    pub(crate) fn score_strided_rows_trusted(
         &self,
         packed_rows: &[u8],
         row_stride: usize,
         head_offset: usize,
-        out: &mut [[f32; G]],
+        attn_scale: f32,
+        out: &mut [&mut [f32]; G],
     ) -> Result<()> {
-        self.score_rows_inner(packed_rows, row_stride, head_offset, true, out)
+        self.score_strided_rows_inner(packed_rows, row_stride, head_offset, true, attn_scale, out)
     }
 
-    fn score_rows_inner(
+    fn score_strided_rows_inner(
         &self,
         packed_rows: &[u8],
         row_stride: usize,
         head_offset: usize,
         trusted: bool,
-        out: &mut [[f32; G]],
+        attn_scale: f32,
+        out: &mut [&mut [f32]; G],
     ) -> Result<()> {
+        let row_count = out[0].len();
+        if out.iter().any(|row| row.len() != row_count) {
+            return Err(invalid("KV codec batch output length mismatch"));
+        }
         let encoded_len = self.quantizer.encoded_len();
-        validate_strided_rows(packed_rows, row_stride, head_offset, encoded_len, out.len())?;
-        if out.is_empty() {
+        validate_strided_rows(packed_rows, row_stride, head_offset, encoded_len, row_count)?;
+        if row_count == 0 {
             return Ok(());
         }
-        let code_bytes = encoded_len - SCALE_BYTES;
-        let mut scratch = ScoreBatchScratch::new();
-        let mut unscaled = [[0.0_f32; G]; MAX_BATCH_ROWS];
-        for (row_chunk, out_chunk) in packed_rows
-            .chunks(MAX_BATCH_ROWS * row_stride)
-            .zip(out.chunks_mut(MAX_BATCH_ROWS))
-        {
-            let nonzero_count = gather_score_batch(
-                self.quantizer,
-                row_chunk,
+        if !trusted {
+            for row in packed_rows.chunks_exact(row_stride) {
+                self.quantizer
+                    .record(&row[head_offset..head_offset + encoded_len])?;
+            }
+        }
+        #[cfg(all(
+            feature = "experimental-neon",
+            target_arch = "aarch64",
+            target_os = "windows",
+            target_env = "msvc"
+        ))]
+        if let Some(native) = &self.native {
+            let span = bonsai_neon_dot::kv_quant::StridedRecordSpan {
+                packed_rows,
                 row_stride,
-                head_offset,
-                trusted,
-                &mut scratch,
-            )?;
-            if nonzero_count < out_chunk.len() {
-                for (dst, &scale) in out_chunk.iter_mut().zip(&scratch.scales) {
-                    if scale == 0.0 {
-                        *dst = [0.0; G];
-                    }
-                }
+                scale_offset: head_offset,
+                code_offset: head_offset + SCALE_BYTES,
+                rows: row_count,
+            };
+            if !native.score_strided_records(span, attn_scale, out) {
+                return Err(invalid("KV codec native dot rejected arithmetic"));
             }
-            if nonzero_count == 0 {
-                continue;
-            }
-            let codes_slice = &scratch.code_buf.0[..nonzero_count * code_bytes];
-            let unscaled_slice = &mut unscaled[..nonzero_count];
-            #[cfg(all(
-                feature = "experimental-neon",
-                target_arch = "aarch64",
-                target_os = "windows",
-                target_env = "msvc"
-            ))]
-            if let Some(native) = &self.native {
-                if !native.score_rows(codes_slice, unscaled_slice) {
-                    return Err(invalid("KV codec native dot rejected arithmetic"));
+            return Ok(());
+        }
+        for (row_idx, row) in packed_rows.chunks_exact(row_stride).enumerate() {
+            let (scale, codes) = self
+                .quantizer
+                .trusted_record(&row[head_offset..head_offset + encoded_len])?;
+            if scale == 0.0 {
+                let zero_scaled = 0.0_f32 * attn_scale;
+                for head_out in out.iter_mut() {
+                    head_out[row_idx] = zero_scaled;
                 }
             } else {
-                for (dst, codes) in unscaled_slice
-                    .iter_mut()
-                    .zip(codes_slice.chunks_exact(code_bytes))
-                {
-                    *dst = self.scalar_dots(codes)?;
+                let unscaled = self.scalar_dots(codes)?;
+                let scaled = scale_dots(unscaled, scale)?;
+                for (head_out, score) in out.iter_mut().zip(scaled) {
+                    head_out[row_idx] = score * attn_scale;
                 }
-            }
-            #[cfg(not(all(
-                feature = "experimental-neon",
-                target_arch = "aarch64",
-                target_os = "windows",
-                target_env = "msvc"
-            )))]
-            for (dst, codes) in unscaled_slice
-                .iter_mut()
-                .zip(codes_slice.chunks_exact(code_bytes))
-            {
-                *dst = self.scalar_dots(codes)?;
-            }
-            for idx in 0..nonzero_count {
-                let row_idx = scratch.nonzero_indices[idx];
-                out_chunk[row_idx] = scale_dots(unscaled[idx], scratch.scales[row_idx])?;
             }
         }
         Ok(())
@@ -394,15 +385,7 @@ impl<const G: usize> PreparedQueryGroup<'_, G> {
             target_env = "msvc"
         )))]
         let unscaled = self.scalar_dots(codes)?;
-        let mut scores = [0.0; G];
-        for (dst, value) in scores.iter_mut().zip(unscaled) {
-            let scaled = value * scale;
-            if !scaled.is_finite() {
-                return Err(invalid("KV codec score overflow"));
-            }
-            *dst = scaled;
-        }
-        Ok(scores)
+        scale_dots(unscaled, scale)
     }
 
     fn scalar_dots(&self, codes: &[u8]) -> Result<[f32; G]> {
@@ -429,134 +412,161 @@ pub(crate) struct PreparedQueryPair<'a, const G: usize> {
     native: Option<bonsai_neon_dot::kv_quant::PreparedQueryPair<'a, G>>,
 }
 
-impl<const G: usize> PreparedQueryPair<'_, G> {
-    /// Scores both token query groups (`2 * G` heads) from one packed key row.
-    pub(crate) fn score_pair(&self, packed: &[u8]) -> Result<([f32; G], [f32; G])> {
-        let record = self.quantizer.record(packed)?;
-        self.score_pair_with_record(record)
-    }
+/// Stack-held scanner caching widened binary64 query pairs and NEON codebook tables
+/// once per 2-token head-group scan across all KV pages and tail rows.
+pub(crate) struct PreparedQueryPairScanner<'a, const G: usize> {
+    quantizer: &'a Quantizer,
+    queries: [[&'a [f32; HEAD_DIM]; G]; 2],
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc"
+    ))]
+    native: Option<bonsai_neon_dot::kv_quant::PreparedQueryPairScanner<'a, G>>,
+}
 
-    /// Scores `out0.len()` strided packed key records across both `G`-head token groups.
-    pub(crate) fn score_rows(
-        &self,
-        packed_rows: &[u8],
-        row_stride: usize,
-        head_offset: usize,
-        out0: &mut [[f32; G]],
-        out1: &mut [[f32; G]],
-    ) -> Result<()> {
-        self.score_rows_inner(packed_rows, row_stride, head_offset, false, out0, out1)
-    }
-
-    /// Scores `out0.len()` strided immutable internal page key records across both token groups.
-    pub(crate) fn score_rows_trusted(
-        &self,
-        packed_rows: &[u8],
-        row_stride: usize,
-        head_offset: usize,
-        out0: &mut [[f32; G]],
-        out1: &mut [[f32; G]],
-    ) -> Result<()> {
-        self.score_rows_inner(packed_rows, row_stride, head_offset, true, out0, out1)
-    }
-
-    fn score_rows_inner(
-        &self,
-        packed_rows: &[u8],
-        row_stride: usize,
-        head_offset: usize,
-        trusted: bool,
-        out0: &mut [[f32; G]],
-        out1: &mut [[f32; G]],
-    ) -> Result<()> {
-        if out0.len() != out1.len() {
-            return Err(invalid("KV codec batch output length mismatch"));
-        }
-        let encoded_len = self.quantizer.encoded_len();
-        validate_strided_rows(
-            packed_rows,
-            row_stride,
-            head_offset,
-            encoded_len,
-            out0.len(),
-        )?;
-        if out0.is_empty() {
-            return Ok(());
-        }
-        let code_bytes = encoded_len - SCALE_BYTES;
-        let mut scratch = ScoreBatchScratch::new();
-        let mut unscaled0 = [[0.0_f32; G]; MAX_BATCH_ROWS];
-        let mut unscaled1 = [[0.0_f32; G]; MAX_BATCH_ROWS];
-        for ((row_chunk, out0_chunk), out1_chunk) in packed_rows
-            .chunks(MAX_BATCH_ROWS * row_stride)
-            .zip(out0.chunks_mut(MAX_BATCH_ROWS))
-            .zip(out1.chunks_mut(MAX_BATCH_ROWS))
-        {
-            let nonzero_count = gather_score_batch(
-                self.quantizer,
-                row_chunk,
-                row_stride,
-                head_offset,
-                trusted,
-                &mut scratch,
-            )?;
-            if nonzero_count < out0_chunk.len() {
-                for ((dst0, dst1), &scale) in out0_chunk
-                    .iter_mut()
-                    .zip(out1_chunk.iter_mut())
-                    .zip(&scratch.scales)
-                {
-                    if scale == 0.0 {
-                        *dst0 = [0.0; G];
-                        *dst1 = [0.0; G];
-                    }
-                }
-            }
-            if nonzero_count == 0 {
-                continue;
-            }
-            let codes_slice = &scratch.code_buf.0[..nonzero_count * code_bytes];
-            let unscaled0_slice = &mut unscaled0[..nonzero_count];
-            let unscaled1_slice = &mut unscaled1[..nonzero_count];
+impl<'a, const G: usize> PreparedQueryPair<'a, G> {
+    /// Materializes cached widened query pairs and NEON tables once before scanning KV pages.
+    pub(crate) fn scanner(&self) -> PreparedQueryPairScanner<'a, G> {
+        PreparedQueryPairScanner {
+            quantizer: self.quantizer,
+            queries: self.queries,
             #[cfg(all(
                 feature = "experimental-neon",
                 target_arch = "aarch64",
                 target_os = "windows",
                 target_env = "msvc"
             ))]
-            if let Some(native) = &self.native {
-                if !native.score_rows(codes_slice, unscaled0_slice, unscaled1_slice) {
-                    return Err(invalid("KV codec native dot rejected arithmetic"));
+            native: self
+                .native
+                .as_ref()
+                .map(bonsai_neon_dot::kv_quant::PreparedQueryPair::scanner),
+        }
+    }
+}
+
+impl<const G: usize> PreparedQueryPairScanner<'_, G> {
+    /// Scores both token query groups (`2 * G` heads) from one packed key row.
+    pub(crate) fn score_pair(&self, packed: &[u8]) -> Result<([f32; G], [f32; G])> {
+        let record = self.quantizer.record(packed)?;
+        self.score_pair_with_record(record)
+    }
+
+    /// Scores strided packed key records directly into head-major `out0` and `out1`.
+    pub(crate) fn score_strided_rows(
+        &self,
+        packed_rows: &[u8],
+        row_stride: usize,
+        head_offset: usize,
+        attn_scales: [f32; 2],
+        out0: &mut [&mut [f32]; G],
+        out1: &mut [&mut [f32]; G],
+    ) -> Result<()> {
+        self.score_strided_rows_inner(
+            packed_rows,
+            row_stride,
+            head_offset,
+            false,
+            attn_scales,
+            out0,
+            out1,
+        )
+    }
+
+    /// Scores strided immutable internal page key records directly into head-major `out0` and `out1`.
+    pub(crate) fn score_strided_rows_trusted(
+        &self,
+        packed_rows: &[u8],
+        row_stride: usize,
+        head_offset: usize,
+        attn_scales: [f32; 2],
+        out0: &mut [&mut [f32]; G],
+        out1: &mut [&mut [f32]; G],
+    ) -> Result<()> {
+        self.score_strided_rows_inner(
+            packed_rows,
+            row_stride,
+            head_offset,
+            true,
+            attn_scales,
+            out0,
+            out1,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared strided pair scoring path keeps trusted and untrusted validation explicit."
+    )]
+    fn score_strided_rows_inner(
+        &self,
+        packed_rows: &[u8],
+        row_stride: usize,
+        head_offset: usize,
+        trusted: bool,
+        attn_scales: [f32; 2],
+        out0: &mut [&mut [f32]; G],
+        out1: &mut [&mut [f32]; G],
+    ) -> Result<()> {
+        let row_count = out0[0].len();
+        if out0.iter().any(|row| row.len() != row_count)
+            || out1.iter().any(|row| row.len() != row_count)
+        {
+            return Err(invalid("KV codec batch output length mismatch"));
+        }
+        let encoded_len = self.quantizer.encoded_len();
+        validate_strided_rows(packed_rows, row_stride, head_offset, encoded_len, row_count)?;
+        if row_count == 0 {
+            return Ok(());
+        }
+        if !trusted {
+            for row in packed_rows.chunks_exact(row_stride) {
+                self.quantizer
+                    .record(&row[head_offset..head_offset + encoded_len])?;
+            }
+        }
+        #[cfg(all(
+            feature = "experimental-neon",
+            target_arch = "aarch64",
+            target_os = "windows",
+            target_env = "msvc"
+        ))]
+        if let Some(native) = &self.native {
+            let span = bonsai_neon_dot::kv_quant::StridedRecordSpan {
+                packed_rows,
+                row_stride,
+                scale_offset: head_offset,
+                code_offset: head_offset + SCALE_BYTES,
+                rows: row_count,
+            };
+            if !native.score_strided_records(span, attn_scales, out0, out1) {
+                return Err(invalid("KV codec native dot rejected arithmetic"));
+            }
+            return Ok(());
+        }
+        for (row_idx, row) in packed_rows.chunks_exact(row_stride).enumerate() {
+            let (scale, codes) = self
+                .quantizer
+                .trusted_record(&row[head_offset..head_offset + encoded_len])?;
+            if scale == 0.0 {
+                let z0 = 0.0_f32 * attn_scales[0];
+                let z1 = 0.0_f32 * attn_scales[1];
+                for head_out in out0.iter_mut() {
+                    head_out[row_idx] = z0;
+                }
+                for head_out in out1.iter_mut() {
+                    head_out[row_idx] = z1;
                 }
             } else {
-                for ((dst0, dst1), codes) in unscaled0_slice
-                    .iter_mut()
-                    .zip(unscaled1_slice.iter_mut())
-                    .zip(codes_slice.chunks_exact(code_bytes))
-                {
-                    *dst0 = self.scalar_dots(codes, 0)?;
-                    *dst1 = self.scalar_dots(codes, 1)?;
+                let scaled0 = scale_dots(self.scalar_dots(codes, 0)?, scale)?;
+                let scaled1 = scale_dots(self.scalar_dots(codes, 1)?, scale)?;
+                for (head_out, score) in out0.iter_mut().zip(scaled0) {
+                    head_out[row_idx] = score * attn_scales[0];
                 }
-            }
-            #[cfg(not(all(
-                feature = "experimental-neon",
-                target_arch = "aarch64",
-                target_os = "windows",
-                target_env = "msvc"
-            )))]
-            for ((dst0, dst1), codes) in unscaled0_slice
-                .iter_mut()
-                .zip(unscaled1_slice.iter_mut())
-                .zip(codes_slice.chunks_exact(code_bytes))
-            {
-                *dst0 = self.scalar_dots(codes, 0)?;
-                *dst1 = self.scalar_dots(codes, 1)?;
-            }
-            for idx in 0..nonzero_count {
-                let row_idx = scratch.nonzero_indices[idx];
-                let scale = scratch.scales[row_idx];
-                out0_chunk[row_idx] = scale_dots(unscaled0[idx], scale)?;
-                out1_chunk[row_idx] = scale_dots(unscaled1[idx], scale)?;
+                for (head_out, score) in out1.iter_mut().zip(scaled1) {
+                    head_out[row_idx] = score * attn_scales[1];
+                }
             }
         }
         Ok(())
@@ -670,100 +680,6 @@ pub(crate) struct ValueGroupPairAccumulator<'a, const G: usize> {
 }
 
 impl<const G: usize> ValueGroupPairAccumulator<'_, G> {
-    /// Accumulates one shared packed value row across both token groups.
-    pub(crate) fn accumulate_pair(
-        &mut self,
-        packed: &[u8],
-        weights0: [f32; G],
-        weights1: [f32; G],
-    ) -> Result<()> {
-        if self.failed {
-            return Err(invalid("KV codec accumulation already failed"));
-        }
-        let result = self
-            .quantizer
-            .record(packed)
-            .and_then(|rec| self.append_pair_with_record(rec, weights0, weights1));
-        self.failed = result.is_err();
-        result
-    }
-
-    fn append_pair_with_record(
-        &mut self,
-        (scale, codes): (f32, &[u8]),
-        weights0: [f32; G],
-        weights1: [f32; G],
-    ) -> Result<()> {
-        if weights0
-            .iter()
-            .chain(weights1.iter())
-            .any(|weight| !weight.is_finite())
-        {
-            return Err(invalid("KV codec weight must be finite"));
-        }
-        let mut weighted_scales = [[0.0_f32; G]; 2];
-        let mut any_nonzero = false;
-        for (dst, weight) in weighted_scales[0].iter_mut().zip(weights0) {
-            let weighted = weight * scale;
-            if !weighted.is_finite() {
-                return Err(invalid("KV codec weighted scale overflow"));
-            }
-            if weighted != 0.0 {
-                any_nonzero = true;
-            }
-            *dst = weighted;
-        }
-        for (dst, weight) in weighted_scales[1].iter_mut().zip(weights1) {
-            let weighted = weight * scale;
-            if !weighted.is_finite() {
-                return Err(invalid("KV codec weighted scale overflow"));
-            }
-            if weighted != 0.0 {
-                any_nonzero = true;
-            }
-            *dst = weighted;
-        }
-        if !any_nonzero {
-            return Ok(());
-        }
-        match &mut self.state {
-            GroupPairAccumulatorState::Scalar(outputs) => {
-                let bits = self.quantizer.identity.bits.bit_width();
-                let centroids = self.quantizer.centroids();
-                for token in 0..2 {
-                    for (output, &weighted_scale) in
-                        outputs[token].iter_mut().zip(&weighted_scales[token])
-                    {
-                        if weighted_scale != 0.0 {
-                            scalar::accumulate_in_place(
-                                codes,
-                                bits,
-                                centroids,
-                                weighted_scale,
-                                output,
-                            )?;
-                        }
-                    }
-                }
-                Ok(())
-            }
-            #[cfg(all(
-                feature = "experimental-neon",
-                target_arch = "aarch64",
-                target_os = "windows",
-                target_env = "msvc"
-            ))]
-            GroupPairAccumulatorState::Native(acc) => {
-                let (ok0, ok1) = acc.accumulate_both(codes, weighted_scales[0], weighted_scales[1]);
-                if ok0.iter().chain(ok1.iter()).all(|&head_ok| head_ok) {
-                    Ok(())
-                } else {
-                    Err(invalid("KV codec native accumulation rejected arithmetic"))
-                }
-            }
-        }
-    }
-
     /// Accumulates the second token's own packed value row across its `G` heads.
     pub(crate) fn accumulate_second(&mut self, packed: &[u8], weights1: [f32; G]) -> Result<()> {
         if self.failed {
@@ -828,157 +744,116 @@ impl<const G: usize> ValueGroupPairAccumulator<'_, G> {
         }
     }
 
-    /// Accumulates `weights0.len()` strided shared packed value rows across both token groups.
-    pub(crate) fn accumulate_rows(
+    /// Accumulates multiple strided KV spans directly from head-major `score_rows0` and
+    /// `score_rows1` without copying packed records or transposing weights.
+    pub(crate) fn accumulate_strided_spans(
         &mut self,
-        packed_rows: &[u8],
+        spans: &[(&[u8], usize, bool)],
         row_stride: usize,
         head_offset: usize,
-        weights0: &[[f32; G]],
-        weights1: &[[f32; G]],
+        score_rows0: [&[f32]; G],
+        score_rows1: [&[f32]; G],
     ) -> Result<()> {
         if self.failed {
             return Err(invalid("KV codec accumulation already failed"));
         }
-        let result = self.accumulate_rows_inner(
-            packed_rows,
+        let result = self.accumulate_strided_spans_inner(
+            spans,
             row_stride,
             head_offset,
-            false,
-            weights0,
-            weights1,
+            score_rows0,
+            score_rows1,
         );
         self.failed = result.is_err();
         result
     }
 
-    /// Accumulates `weights0.len()` strided immutable internal page value rows across both groups.
-    pub(crate) fn accumulate_rows_trusted(
+    fn accumulate_strided_spans_inner(
         &mut self,
-        packed_rows: &[u8],
+        spans: &[(&[u8], usize, bool)],
         row_stride: usize,
         head_offset: usize,
-        weights0: &[[f32; G]],
-        weights1: &[[f32; G]],
+        score_rows0: [&[f32]; G],
+        score_rows1: [&[f32]; G],
     ) -> Result<()> {
-        if self.failed {
-            return Err(invalid("KV codec accumulation already failed"));
-        }
-        let result = self.accumulate_rows_inner(
-            packed_rows,
+        let total = validate_value_spans(
+            self.quantizer,
+            spans,
             row_stride,
             head_offset,
-            true,
-            weights0,
-            weights1,
-        );
-        self.failed = result.is_err();
-        result
-    }
-
-    fn accumulate_rows_inner(
-        &mut self,
-        packed_rows: &[u8],
-        row_stride: usize,
-        head_offset: usize,
-        trusted: bool,
-        weights0: &[[f32; G]],
-        weights1: &[[f32; G]],
-    ) -> Result<()> {
-        if weights0.len() != weights1.len() {
-            return Err(invalid("KV codec batch weight length mismatch"));
-        }
-        let encoded_len = self.quantizer.encoded_len();
-        validate_strided_rows(
-            packed_rows,
-            row_stride,
-            head_offset,
-            encoded_len,
-            weights0.len(),
+            &[&score_rows0, &score_rows1],
         )?;
-        if weights0.is_empty() {
+        if total == 0 {
             return Ok(());
         }
-        let code_bytes = encoded_len - SCALE_BYTES;
-        let mut code_buf = AlignedCodeBatch::new();
-        let mut weighted0 = [[0.0_f32; G]; MAX_BATCH_ROWS];
-        let mut weighted1 = [[0.0_f32; G]; MAX_BATCH_ROWS];
-        for ((row_chunk, w0_chunk), w1_chunk) in packed_rows
-            .chunks(MAX_BATCH_ROWS * row_stride)
-            .zip(weights0.chunks(MAX_BATCH_ROWS))
-            .zip(weights1.chunks(MAX_BATCH_ROWS))
-        {
-            let mut nonzero_count = 0_usize;
-            for ((row, &row_w0), &row_w1) in row_chunk
-                .chunks_exact(row_stride)
-                .zip(w0_chunk)
-                .zip(w1_chunk)
-            {
-                let record = &row[head_offset..head_offset + encoded_len];
-                let (scale, codes) = if trusted {
-                    self.quantizer.trusted_record(record)?
-                } else {
-                    self.quantizer.record(record)?
-                };
-                let (ws0, nz0) = compute_weighted_scales(row_w0, scale)?;
-                let (ws1, nz1) = compute_weighted_scales(row_w1, scale)?;
-                if nz0 || nz1 {
-                    let dst_start = nonzero_count * code_bytes;
-                    code_buf.0[dst_start..dst_start + code_bytes].copy_from_slice(codes);
-                    weighted0[nonzero_count] = ws0;
-                    weighted1[nonzero_count] = ws1;
-                    nonzero_count += 1;
-                }
-            }
-            if nonzero_count == 0 {
-                continue;
-            }
-            let codes_slice = &code_buf.0[..nonzero_count * code_bytes];
-            let ws0_slice = &weighted0[..nonzero_count];
-            let ws1_slice = &weighted1[..nonzero_count];
-            match &mut self.state {
-                GroupPairAccumulatorState::Scalar(outputs) => {
-                    let bits = self.quantizer.identity.bits.bit_width();
-                    let centroids = self.quantizer.centroids();
-                    for ((codes, ws0), ws1) in codes_slice
-                        .chunks_exact(code_bytes)
-                        .zip(ws0_slice)
-                        .zip(ws1_slice)
-                    {
-                        for (output, &weighted_scale) in outputs[0].iter_mut().zip(ws0) {
-                            if weighted_scale != 0.0 {
-                                scalar::accumulate_in_place(
-                                    codes,
-                                    bits,
-                                    centroids,
-                                    weighted_scale,
-                                    output,
-                                )?;
+        let encoded_len = self.quantizer.encoded_len();
+        match &mut self.state {
+            GroupPairAccumulatorState::Scalar(outputs) => {
+                let bits = self.quantizer.identity.bits.bit_width();
+                let centroids = self.quantizer.centroids();
+                let mut token_base = 0_usize;
+                for &(span_bytes, span_rows, _) in spans {
+                    for (r, row) in span_bytes.chunks_exact(row_stride).enumerate() {
+                        let (scale, codes) = self
+                            .quantizer
+                            .trusted_record(&row[head_offset..head_offset + encoded_len])?;
+                        if scale == 0.0 {
+                            continue;
+                        }
+                        let token = token_base + r;
+                        for (output, weights) in outputs[0].iter_mut().zip(&score_rows0) {
+                            let ws = weights[token] * scale;
+                            if ws != 0.0 {
+                                scalar::accumulate_in_place(codes, bits, centroids, ws, output)?;
                             }
                         }
-                        for (output, &weighted_scale) in outputs[1].iter_mut().zip(ws1) {
-                            if weighted_scale != 0.0 {
-                                scalar::accumulate_in_place(
-                                    codes,
-                                    bits,
-                                    centroids,
-                                    weighted_scale,
-                                    output,
-                                )?;
+                        for (output, weights) in outputs[1].iter_mut().zip(&score_rows1) {
+                            let ws = weights[token] * scale;
+                            if ws != 0.0 {
+                                scalar::accumulate_in_place(codes, bits, centroids, ws, output)?;
                             }
                         }
                     }
+                    token_base += span_rows;
                 }
-                #[cfg(all(
-                    feature = "experimental-neon",
-                    target_arch = "aarch64",
-                    target_os = "windows",
-                    target_env = "msvc"
-                ))]
-                GroupPairAccumulatorState::Native(acc) => {
-                    if !acc.accumulate_rows(codes_slice, ws0_slice, ws1_slice) {
+            }
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc"
+            ))]
+            GroupPairAccumulatorState::Native(acc) => {
+                let mut token_base = 0_usize;
+                for span_chunk in spans.chunks(MAX_STRIDED_SPAN_BATCH) {
+                    let mut neon_spans = [bonsai_neon_dot::kv_quant::StridedRecordSpan {
+                        packed_rows: &[],
+                        row_stride,
+                        scale_offset: head_offset,
+                        code_offset: head_offset + SCALE_BYTES,
+                        rows: 0,
+                    }; MAX_STRIDED_SPAN_BATCH];
+                    let mut chunk_rows = 0_usize;
+                    for (dst, &(span_bytes, span_rows, _)) in neon_spans.iter_mut().zip(span_chunk)
+                    {
+                        dst.packed_rows = span_bytes;
+                        dst.rows = span_rows;
+                        chunk_rows += span_rows;
+                    }
+                    let w0_slice: [&[f32]; G] = std::array::from_fn(|head| {
+                        &score_rows0[head][token_base..token_base + chunk_rows]
+                    });
+                    let w1_slice: [&[f32]; G] = std::array::from_fn(|head| {
+                        &score_rows1[head][token_base..token_base + chunk_rows]
+                    });
+                    if !acc.accumulate_strided_record_spans(
+                        &neon_spans[..span_chunk.len()],
+                        w0_slice,
+                        w1_slice,
+                    ) {
                         return Err(invalid("KV codec native accumulation rejected arithmetic"));
                     }
+                    token_base += chunk_rows;
                 }
             }
         }
@@ -1033,58 +908,65 @@ pub(crate) struct ValueGroupAccumulator<'a, const G: usize> {
 }
 
 impl<const G: usize> ValueGroupAccumulator<'_, G> {
-    /// Accumulates one packed value row with `G` per-head probability weights.
-    pub(crate) fn accumulate_group(&mut self, packed: &[u8], weights: [f32; G]) -> Result<()> {
+    /// Accumulates multiple strided KV spans directly from head-major `score_rows`
+    /// without copying packed records or transposing weights.
+    pub(crate) fn accumulate_strided_spans(
+        &mut self,
+        spans: &[(&[u8], usize, bool)],
+        row_stride: usize,
+        head_offset: usize,
+        score_rows: [&[f32]; G],
+    ) -> Result<()> {
         if self.failed {
             return Err(invalid("KV codec accumulation already failed"));
         }
-        let result = self
-            .quantizer
-            .record(packed)
-            .and_then(|rec| self.append_group_with_record(rec, weights));
+        let result =
+            self.accumulate_strided_spans_inner(spans, row_stride, head_offset, score_rows);
         self.failed = result.is_err();
         result
     }
 
-    fn append_group_with_record(
+    fn accumulate_strided_spans_inner(
         &mut self,
-        (scale, codes): (f32, &[u8]),
-        weights: [f32; G],
+        spans: &[(&[u8], usize, bool)],
+        row_stride: usize,
+        head_offset: usize,
+        score_rows: [&[f32]; G],
     ) -> Result<()> {
-        if weights.iter().any(|weight| !weight.is_finite()) {
-            return Err(invalid("KV codec weight must be finite"));
-        }
-        let mut weighted_scales = [0.0; G];
-        let mut any_nonzero = false;
-        for (dst, weight) in weighted_scales.iter_mut().zip(weights) {
-            let weighted = weight * scale;
-            if !weighted.is_finite() {
-                return Err(invalid("KV codec weighted scale overflow"));
-            }
-            if weighted != 0.0 {
-                any_nonzero = true;
-            }
-            *dst = weighted;
-        }
-        if !any_nonzero {
+        let total_rows = validate_value_spans(
+            self.quantizer,
+            spans,
+            row_stride,
+            head_offset,
+            &[&score_rows],
+        )?;
+        if total_rows == 0 {
             return Ok(());
         }
+        let encoded_len = self.quantizer.encoded_len();
         match &mut self.state {
             GroupAccumulatorState::Scalar(outputs) => {
                 let bits = self.quantizer.identity.bits.bit_width();
                 let centroids = self.quantizer.centroids();
-                for (output, &weighted_scale) in outputs.iter_mut().zip(&weighted_scales) {
-                    if weighted_scale != 0.0 {
-                        scalar::accumulate_in_place(
-                            codes,
-                            bits,
-                            centroids,
-                            weighted_scale,
-                            output,
-                        )?;
+                let mut token_base = 0_usize;
+                for &(span_bytes, span_rows, _) in spans {
+                    for (r, row) in span_bytes.chunks_exact(row_stride).enumerate() {
+                        let (scale, codes) = self
+                            .quantizer
+                            .trusted_record(&row[head_offset..head_offset + encoded_len])?;
+                        if scale == 0.0 {
+                            continue;
+                        }
+                        let token = token_base + r;
+                        for (output, weights) in outputs.iter_mut().zip(&score_rows) {
+                            let ws = weights[token] * scale;
+                            if ws != 0.0 {
+                                scalar::accumulate_in_place(codes, bits, centroids, ws, output)?;
+                            }
+                        }
                     }
+                    token_base += span_rows;
                 }
-                Ok(())
             }
             #[cfg(all(
                 feature = "experimental-neon",
@@ -1093,125 +975,31 @@ impl<const G: usize> ValueGroupAccumulator<'_, G> {
                 target_env = "msvc"
             ))]
             GroupAccumulatorState::Native(acc) => {
-                let ok = acc.accumulate(codes, weighted_scales);
-                if ok.iter().all(|&head_ok| head_ok) {
-                    Ok(())
-                } else {
-                    Err(invalid("KV codec native accumulation rejected arithmetic"))
-                }
-            }
-        }
-    }
-
-    /// Accumulates `weights.len()` strided packed value rows across `G` heads.
-    pub(crate) fn accumulate_rows(
-        &mut self,
-        packed_rows: &[u8],
-        row_stride: usize,
-        head_offset: usize,
-        weights: &[[f32; G]],
-    ) -> Result<()> {
-        if self.failed {
-            return Err(invalid("KV codec accumulation already failed"));
-        }
-        let result =
-            self.accumulate_rows_inner(packed_rows, row_stride, head_offset, false, weights);
-        self.failed = result.is_err();
-        result
-    }
-
-    /// Accumulates `weights.len()` strided immutable internal page value rows across `G` heads.
-    pub(crate) fn accumulate_rows_trusted(
-        &mut self,
-        packed_rows: &[u8],
-        row_stride: usize,
-        head_offset: usize,
-        weights: &[[f32; G]],
-    ) -> Result<()> {
-        if self.failed {
-            return Err(invalid("KV codec accumulation already failed"));
-        }
-        let result =
-            self.accumulate_rows_inner(packed_rows, row_stride, head_offset, true, weights);
-        self.failed = result.is_err();
-        result
-    }
-
-    fn accumulate_rows_inner(
-        &mut self,
-        packed_rows: &[u8],
-        row_stride: usize,
-        head_offset: usize,
-        trusted: bool,
-        weights: &[[f32; G]],
-    ) -> Result<()> {
-        let encoded_len = self.quantizer.encoded_len();
-        validate_strided_rows(
-            packed_rows,
-            row_stride,
-            head_offset,
-            encoded_len,
-            weights.len(),
-        )?;
-        if weights.is_empty() {
-            return Ok(());
-        }
-        let code_bytes = encoded_len - SCALE_BYTES;
-        let mut code_buf = AlignedCodeBatch::new();
-        let mut weighted_scales = [[0.0_f32; G]; MAX_BATCH_ROWS];
-        for (row_chunk, w_chunk) in packed_rows
-            .chunks(MAX_BATCH_ROWS * row_stride)
-            .zip(weights.chunks(MAX_BATCH_ROWS))
-        {
-            let mut nonzero_count = 0_usize;
-            for (row, &row_weights) in row_chunk.chunks_exact(row_stride).zip(w_chunk) {
-                let record = &row[head_offset..head_offset + encoded_len];
-                let (scale, codes) = if trusted {
-                    self.quantizer.trusted_record(record)?
-                } else {
-                    self.quantizer.record(record)?
-                };
-                let (ws, any_nonzero) = compute_weighted_scales(row_weights, scale)?;
-                if any_nonzero {
-                    let dst_start = nonzero_count * code_bytes;
-                    code_buf.0[dst_start..dst_start + code_bytes].copy_from_slice(codes);
-                    weighted_scales[nonzero_count] = ws;
-                    nonzero_count += 1;
-                }
-            }
-            if nonzero_count == 0 {
-                continue;
-            }
-            let codes_slice = &code_buf.0[..nonzero_count * code_bytes];
-            let ws_slice = &weighted_scales[..nonzero_count];
-            match &mut self.state {
-                GroupAccumulatorState::Scalar(outputs) => {
-                    let bits = self.quantizer.identity.bits.bit_width();
-                    let centroids = self.quantizer.centroids();
-                    for (codes, ws) in codes_slice.chunks_exact(code_bytes).zip(ws_slice) {
-                        for (output, &weighted_scale) in outputs.iter_mut().zip(ws) {
-                            if weighted_scale != 0.0 {
-                                scalar::accumulate_in_place(
-                                    codes,
-                                    bits,
-                                    centroids,
-                                    weighted_scale,
-                                    output,
-                                )?;
-                            }
-                        }
+                let mut token_base = 0_usize;
+                for span_chunk in spans.chunks(MAX_STRIDED_SPAN_BATCH) {
+                    let mut neon_spans = [bonsai_neon_dot::kv_quant::StridedRecordSpan {
+                        packed_rows: &[],
+                        row_stride,
+                        scale_offset: head_offset,
+                        code_offset: head_offset + SCALE_BYTES,
+                        rows: 0,
+                    }; MAX_STRIDED_SPAN_BATCH];
+                    let mut chunk_rows = 0_usize;
+                    for (dst, &(span_bytes, span_rows, _)) in neon_spans.iter_mut().zip(span_chunk)
+                    {
+                        dst.packed_rows = span_bytes;
+                        dst.rows = span_rows;
+                        chunk_rows += span_rows;
                     }
-                }
-                #[cfg(all(
-                    feature = "experimental-neon",
-                    target_arch = "aarch64",
-                    target_os = "windows",
-                    target_env = "msvc"
-                ))]
-                GroupAccumulatorState::Native(acc) => {
-                    if !acc.accumulate_rows(codes_slice, ws_slice) {
+                    let w_slice: [&[f32]; G] = std::array::from_fn(|head| {
+                        &score_rows[head][token_base..token_base + chunk_rows]
+                    });
+                    if !acc
+                        .accumulate_strided_record_spans(&neon_spans[..span_chunk.len()], w_slice)
+                    {
                         return Err(invalid("KV codec native accumulation rejected arithmetic"));
                     }
+                    token_base += chunk_rows;
                 }
             }
         }
@@ -2087,5 +1875,316 @@ mod neon_encode_tests {
                 }
             }
         }
+    }
+
+    fn build_strided_test_pages(
+        quantizer: &Quantizer,
+        kv_heads: usize,
+        kv_head: usize,
+        page_lens: &[usize],
+    ) -> crate::Result<(usize, usize, Vec<Vec<u8>>)> {
+        let encoded_len = quantizer.encoded_len();
+        let row_stride = kv_heads * encoded_len;
+        let head_offset = kv_head * encoded_len;
+        let mut pages = Vec::with_capacity(page_lens.len());
+        let mut state = 0x2468_ace0_1357_9bdf_u64;
+        let mut global_row = 0_usize;
+        for &rows in page_lens {
+            let mut page = vec![0_u8; rows * row_stride];
+            for r in 0..rows {
+                for kh in 0..kv_heads {
+                    let rec_dst = &mut page[r * row_stride + kh * encoded_len
+                        ..r * row_stride + (kh + 1) * encoded_len];
+                    if kh == kv_head && global_row.is_multiple_of(17) {
+                        quantizer.encode(&[0.0_f32; HEAD_DIM], rec_dst)?;
+                    } else {
+                        let input: [f32; HEAD_DIM] = std::array::from_fn(|idx| {
+                            state = state
+                                .wrapping_mul(6_364_136_223_846_793_005)
+                                .wrapping_add(1_442_695_040_888_963_407);
+                            let signed =
+                                i16::from(u8::try_from((state >> 56) & 0xff).unwrap_or(0)) - 128;
+                            f32::mul_add(
+                                f32::from(signed),
+                                0.03125,
+                                f32::from(u8::try_from(idx & 7).unwrap_or(0)),
+                            )
+                        });
+                        quantizer.encode(&input, rec_dst)?;
+                    }
+                }
+                global_row += 1;
+            }
+            pages.push(page);
+        }
+        Ok((row_stride, head_offset, pages))
+    }
+
+    struct StridedTestLayout<'a> {
+        pages: &'a [Vec<u8>],
+        page_lens: &'a [usize],
+        row_stride: usize,
+        head_offset: usize,
+    }
+
+    fn mut_head_slices<const G: usize>(
+        rows: &mut [Vec<f32>],
+        start: usize,
+        len: usize,
+    ) -> [&mut [f32]; G] {
+        let mut refs: [&mut [f32]; G] = std::array::from_fn(|_| &mut [][..]);
+        for (dst, src) in refs.iter_mut().zip(rows.iter_mut()) {
+            *dst = &mut src[start..start + len];
+        }
+        refs
+    }
+
+    fn assert_rows_bits_match(actual: &[Vec<f32>], expected: &[Vec<f32>]) {
+        for (act, exp) in actual.iter().zip(expected) {
+            assert_eq!(
+                act.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                exp.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    struct StridedPageOut<'a, 'b, const G: usize> {
+        group: &'a mut [&'b mut [f32]; G],
+        pair0: &'a mut [&'b mut [f32]; G],
+        pair1: &'a mut [&'b mut [f32]; G],
+    }
+
+    struct StridedScoreResults {
+        group: Vec<Vec<f32>>,
+        pair1: Vec<Vec<f32>>,
+    }
+
+    fn score_pair_and_group_page<const G: usize>(
+        group_scanner: &super::PreparedQueryGroupScanner<'_, G>,
+        pair_scanner: &super::PreparedQueryPairScanner<'_, G>,
+        page: &[u8],
+        layout: &StridedTestLayout<'_>,
+        trusted: bool,
+        out: &mut StridedPageOut<'_, '_, G>,
+    ) -> crate::Result<()> {
+        if trusted {
+            group_scanner.score_strided_rows_trusted(
+                page,
+                layout.row_stride,
+                layout.head_offset,
+                0.0625,
+                out.group,
+            )?;
+            pair_scanner.score_strided_rows_trusted(
+                page,
+                layout.row_stride,
+                layout.head_offset,
+                [0.0625, -0.125],
+                out.pair0,
+                out.pair1,
+            )?;
+        } else {
+            group_scanner.score_strided_rows(
+                page,
+                layout.row_stride,
+                layout.head_offset,
+                0.0625,
+                out.group,
+            )?;
+            pair_scanner.score_strided_rows(
+                page,
+                layout.row_stride,
+                layout.head_offset,
+                [0.0625, -0.125],
+                out.pair0,
+                out.pair1,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn verify_strided_scoring<const G: usize>(
+        native: &Quantizer,
+        scalar: &Quantizer,
+        layout: &StridedTestLayout<'_>,
+    ) -> crate::Result<StridedScoreResults> {
+        let make_queries = |salt: usize| -> [[f32; HEAD_DIM]; G] {
+            std::array::from_fn(|head| {
+                std::array::from_fn(|idx| {
+                    let val =
+                        f32::from(u8::try_from((idx * (head + salt)) & 0xff).unwrap_or(0)) - 127.5;
+                    val * 0.03125
+                })
+            })
+        };
+        let q0 = make_queries(3);
+        let q1 = make_queries(7);
+        let q0_refs: [&[f32; HEAD_DIM]; G] = std::array::from_fn(|h| &q0[h]);
+        let q1_refs: [&[f32; HEAD_DIM]; G] = std::array::from_fn(|h| &q1[h]);
+
+        let nat_g = native.prepare_query_group(q0_refs)?;
+        let sca_g = scalar.prepare_query_group(q0_refs)?;
+        let nat_group_scanner = nat_g.scanner();
+        let sca_group_scanner = sca_g.scanner();
+        let nat_p = native.prepare_query_pair(q0_refs, q1_refs)?;
+        let sca_p = scalar.prepare_query_pair(q0_refs, q1_refs)?;
+        let nat_pair_scanner = nat_p.scanner();
+        let sca_pair_scanner = sca_p.scanner();
+
+        let total_rows: usize = layout.page_lens.iter().sum();
+        let mut nat_scores = vec![vec![0.0_f32; total_rows]; G];
+        let mut sca_scores = vec![vec![0.0_f32; total_rows]; G];
+        let mut nat_p0 = vec![vec![0.0_f32; total_rows]; G];
+        let mut nat_p1 = vec![vec![0.0_f32; total_rows]; G];
+        let mut sca_p0 = vec![vec![0.0_f32; total_rows]; G];
+        let mut sca_p1 = vec![vec![0.0_f32; total_rows]; G];
+
+        let mut token_base = 0_usize;
+        for (page_idx, (page, &rows)) in layout.pages.iter().zip(layout.page_lens).enumerate() {
+            let trusted = page_idx + 1 < layout.page_lens.len();
+            let mut n_refs = mut_head_slices::<G>(&mut nat_scores, token_base, rows);
+            let mut s_refs = mut_head_slices::<G>(&mut sca_scores, token_base, rows);
+            let mut np0 = mut_head_slices::<G>(&mut nat_p0, token_base, rows);
+            let mut np1 = mut_head_slices::<G>(&mut nat_p1, token_base, rows);
+            let mut sp0 = mut_head_slices::<G>(&mut sca_p0, token_base, rows);
+            let mut sp1 = mut_head_slices::<G>(&mut sca_p1, token_base, rows);
+            score_pair_and_group_page(
+                &nat_group_scanner,
+                &nat_pair_scanner,
+                page,
+                layout,
+                trusted,
+                &mut StridedPageOut {
+                    group: &mut n_refs,
+                    pair0: &mut np0,
+                    pair1: &mut np1,
+                },
+            )?;
+            score_pair_and_group_page(
+                &sca_group_scanner,
+                &sca_pair_scanner,
+                page,
+                layout,
+                trusted,
+                &mut StridedPageOut {
+                    group: &mut s_refs,
+                    pair0: &mut sp0,
+                    pair1: &mut sp1,
+                },
+            )?;
+            token_base += rows;
+        }
+        assert_rows_bits_match(&nat_scores, &sca_scores);
+        assert_rows_bits_match(&nat_p0, &sca_p0);
+        assert_rows_bits_match(&nat_p1, &sca_p1);
+        Ok(StridedScoreResults {
+            group: nat_scores,
+            pair1: nat_p1,
+        })
+    }
+
+    fn verify_strided_value_and_rejection<const G: usize>(
+        native: &Quantizer,
+        scalar: &Quantizer,
+        layout: &StridedTestLayout<'_>,
+        weights: &StridedScoreResults,
+    ) -> crate::Result<()> {
+        let spans: Vec<(&[u8], usize, bool)> = layout
+            .pages
+            .iter()
+            .zip(layout.page_lens)
+            .enumerate()
+            .map(|(idx, (page, &rows))| (page.as_slice(), rows, idx + 1 < layout.page_lens.len()))
+            .collect();
+        let w0: [&[f32]; G] = std::array::from_fn(|h| weights.group[h].as_slice());
+        let w1: [&[f32]; G] = std::array::from_fn(|h| weights.pair1[h].as_slice());
+
+        let mut nat_v_g = native.value_group_accumulator::<G>()?;
+        let mut sca_v_g = scalar.value_group_accumulator::<G>()?;
+        nat_v_g.accumulate_strided_spans(&spans, layout.row_stride, layout.head_offset, w0)?;
+        sca_v_g.accumulate_strided_spans(&spans, layout.row_stride, layout.head_offset, w0)?;
+        let nat_out_g = nat_v_g.finish()?;
+        let sca_out_g = sca_v_g.finish()?;
+        for head in 0..G {
+            assert_eq!(
+                nat_out_g[head].map(f32::to_bits),
+                sca_out_g[head].map(f32::to_bits)
+            );
+        }
+
+        let mut nat_v_p = native.value_group_pair_accumulator::<G>()?;
+        let mut sca_v_p = scalar.value_group_pair_accumulator::<G>()?;
+        nat_v_p.accumulate_strided_spans(&spans, layout.row_stride, layout.head_offset, w0, w1)?;
+        sca_v_p.accumulate_strided_spans(&spans, layout.row_stride, layout.head_offset, w0, w1)?;
+        let nat_out_p = nat_v_p.finish()?;
+        let sca_out_p = sca_v_p.finish()?;
+        for token in 0..2 {
+            for head in 0..G {
+                assert_eq!(
+                    nat_out_p[token][head].map(f32::to_bits),
+                    sca_out_p[token][head].map(f32::to_bits),
+                );
+            }
+        }
+
+        let q_zero = native.prepare_query_group([&[0.0_f32; HEAD_DIM]; G])?;
+        let scan_zero = q_zero.scanner();
+        let mut bad_row = vec![0_u8; layout.row_stride];
+        bad_row[layout.head_offset + 4] = 1;
+        let mut bad_out = vec![vec![0.0_f32; 1]; G];
+        let mut bad_refs = mut_head_slices::<G>(&mut bad_out, 0, 1);
+        assert!(
+            scan_zero
+                .score_strided_rows(
+                    &bad_row,
+                    layout.row_stride,
+                    layout.head_offset,
+                    1.0,
+                    &mut bad_refs,
+                )
+                .is_err()
+        );
+
+        bad_row[layout.head_offset..layout.head_offset + 4]
+            .copy_from_slice(&(-1.0_f32).to_le_bytes());
+        let mut bad_acc = native.value_group_accumulator::<G>()?;
+        assert!(
+            bad_acc
+                .accumulate_strided_spans(
+                    &[(&bad_row, 1, false)],
+                    layout.row_stride,
+                    layout.head_offset,
+                    std::array::from_fn(|_| &[0.5_f32][..]),
+                )
+                .is_err()
+        );
+        assert!(bad_acc.finish().is_err());
+        Ok(())
+    }
+
+    fn verify_strided_group_and_pair<const G: usize>(bits: Bits) -> crate::Result<()> {
+        let native = Quantizer::new(bits, 0x5157_4946_544b_5631);
+        let scalar = Quantizer::scalar(bits, 0x5157_4946_544b_5631);
+        let page_lens = [64_usize, 64, 64, 64, 29];
+        let (row_stride, head_offset, pages) = build_strided_test_pages(&native, 3, 1, &page_lens)?;
+        let layout = StridedTestLayout {
+            pages: &pages,
+            page_lens: &page_lens,
+            row_stride,
+            head_offset,
+        };
+        let weights = verify_strided_scoring::<G>(&native, &scalar, &layout)?;
+        verify_strided_value_and_rejection::<G>(&native, &scalar, &layout, &weights)
+    }
+
+    #[test]
+    fn strided_scanner_and_span_accumulators_match_scalar_0_ulp_across_groups() -> crate::Result<()>
+    {
+        for bits in [Bits::Three, Bits::Four] {
+            verify_strided_group_and_pair::<2>(bits)?;
+            verify_strided_group_and_pair::<3>(bits)?;
+            verify_strided_group_and_pair::<6>(bits)?;
+        }
+        Ok(())
     }
 }

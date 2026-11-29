@@ -23,8 +23,8 @@ const ARRAY_LIMIT: u64 = 2 * 1024 * 1024;
 const TOTAL_ELEMENT_LIMIT: u64 = 8 * 1024 * 1024;
 const BUFFER_BYTES: usize = 65_536;
 
-fn bad(message: impl Into<String>) -> crate::Error {
-    crate::bad(format!("GGUF: {}", message.into()))
+fn gguf_error(message: impl Into<String>) -> crate::Error {
+    crate::invalid_data(format!("GGUF: {}", message.into()))
 }
 
 /// A validated tensor descriptor in GGUF/ggml dimension order.
@@ -43,7 +43,7 @@ pub struct TensorDescriptor {
     /// Product of every tensor dimension.
     pub elements: u64,
     #[cfg(feature = "report")]
-    pub(crate) type_position: u64,
+    pub(crate) type_id_offset: u64,
 }
 
 impl TensorDescriptor {
@@ -66,7 +66,7 @@ impl TensorDescriptor {
             bytes,
             elements,
             #[cfg(feature = "report")]
-            type_position: 0,
+            type_id_offset: 0,
         }
     }
 }
@@ -76,22 +76,22 @@ pub(crate) struct Inspection {
     pub report: Value,
     pub tensors: Vec<TensorDescriptor>,
     #[cfg(feature = "report")]
-    pub file_type_position: Option<u64>,
+    pub file_type_value_offset: Option<u64>,
     pub metadata: Metadata,
     pub retained_bytes: usize,
     pub data_offset: u64,
 }
 
 #[derive(Clone, Copy)]
-struct Kind {
+struct TensorEncoding {
     #[cfg(feature = "report")]
     name: &'static str,
-    block: u64,
-    bytes: u64,
+    block_elements: u64,
+    block_bytes: u64,
 }
 
-const fn kind(id: u32, prism: bool, nariq: bool) -> Option<Kind> {
-    let (name, block, bytes) = match id {
+const fn tensor_encoding(id: u32, allow_prism: bool, allow_nariq: bool) -> Option<TensorEncoding> {
+    let (name, block_elements, block_bytes) = match id {
         0 => ("F32", 1, 4),
         1 => ("F16", 1, 2),
         2 => ("Q4_0", 32, 18),
@@ -127,28 +127,28 @@ const fn kind(id: u32, prism: bool, nariq: bool) -> Option<Kind> {
         40 => ("NVFP4", 64, 36),
         41 => ("Q1_0", 128, 18),
         42 => ("Q2_0", 64, 18),
-        44 if nariq => ("TRL1", 16, 2),
-        45 if nariq => ("TRL2", 16, 4),
-        46 if nariq => ("TRL3", 16, 6),
-        47 if nariq => ("TRL4", 16, 8),
-        48 if nariq => ("TRL5", 16, 10),
-        49 if nariq => ("TRL6", 16, 12),
-        142 if prism => ("PQ2_0", 128, 34),
-        143 if prism => ("PTQ1_0", 128, 28),
+        44 if allow_nariq => ("TRL1", 16, 2),
+        45 if allow_nariq => ("TRL2", 16, 4),
+        46 if allow_nariq => ("TRL3", 16, 6),
+        47 if allow_nariq => ("TRL4", 16, 8),
+        48 if allow_nariq => ("TRL5", 16, 10),
+        49 if allow_nariq => ("TRL6", 16, 12),
+        142 if allow_prism => ("PQ2_0", 128, 34),
+        143 if allow_prism => ("PTQ1_0", 128, 28),
         _ => return None,
     };
     #[cfg(not(feature = "report"))]
     let _ = name;
-    Some(Kind {
+    Some(TensorEncoding {
         #[cfg(feature = "report")]
         name,
-        block,
-        bytes,
+        block_elements,
+        block_bytes,
     })
 }
 
 fn overflow() -> crate::Error {
-    bad("descriptor/count arithmetic overflow.")
+    gguf_error("descriptor/count arithmetic overflow.")
 }
 
 fn add(a: u64, b: u64) -> Result<u64> {
@@ -165,7 +165,7 @@ fn align_up(value: u64, alignment: u64) -> Result<u64> {
         .ok_or_else(overflow)
 }
 
-const fn width(type_id: u32) -> Option<u64> {
+pub(crate) const fn metadata_scalar_bytes(type_id: u32) -> Option<u64> {
     match type_id {
         0 | 1 | 7 => Some(1),
         2 | 3 => Some(2),
@@ -175,18 +175,14 @@ const fn width(type_id: u32) -> Option<u64> {
     }
 }
 
-pub(crate) const fn stock_tensor_layout(type_id: u32, prism: bool) -> Option<(u64, u64)> {
-    match kind(type_id, prism, false) {
-        Some(info) => Some((info.block, info.bytes)),
+pub(crate) const fn tensor_block_layout(type_id: u32, allow_prism: bool) -> Option<(u64, u64)> {
+    match tensor_encoding(type_id, allow_prism, false) {
+        Some(info) => Some((info.block_elements, info.block_bytes)),
         None => None,
     }
 }
 
-pub(crate) const fn scalar_width(type_id: u32) -> Option<u64> {
-    width(type_id)
-}
-
-struct Parser<'a> {
+struct HeaderParser<'a> {
     // One fixed buffer serves scalar reads, skipped booleans and report hashes.
     // Every seek goes through this reader, preserving its logical file cursor.
     reader: BufReader<&'a mut File>,
@@ -196,15 +192,15 @@ struct Parser<'a> {
     file_bytes: u64,
     elements: u64,
     array_summary: Option<(u32, u64)>,
-    retain_budget: Option<usize>,
+    remaining_metadata_budget: Option<usize>,
 }
 
-impl Parser<'_> {
-    fn charge(&mut self, bytes: usize) -> Result<()> {
-        if let Some(remaining) = &mut self.retain_budget {
+impl HeaderParser<'_> {
+    fn charge_metadata_budget(&mut self, bytes: usize) -> Result<()> {
+        if let Some(remaining) = &mut self.remaining_metadata_budget {
             *remaining = remaining
                 .checked_sub(bytes)
-                .ok_or_else(|| bad("retained model metadata exceeds memory budget."))?;
+                .ok_or_else(|| gguf_error("retained model metadata exceeds memory budget."))?;
         }
         Ok(())
     }
@@ -213,44 +209,44 @@ impl Parser<'_> {
         self.position
     }
 
-    fn need(&self, bytes: u64) -> Result<()> {
+    fn check_read_bounds(&self, bytes: u64) -> Result<()> {
         let position = self.position();
         if bytes > self.file_bytes.saturating_sub(position)
             || bytes > HEADER_LIMIT.saturating_sub(position)
         {
-            return Err(bad(
+            return Err(gguf_error(
                 "truncated or over-limit metadata/tensor descriptor region.",
             ));
         }
         Ok(())
     }
 
-    fn read<const N: usize>(&mut self) -> Result<[u8; N]> {
-        self.need(u64::try_from(N)?)?;
+    fn read_bytes<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.check_read_bounds(u64::try_from(N)?)?;
         let mut bytes = [0; N];
         self.reader.read_exact(&mut bytes)?;
         self.position = add(self.position, u64::try_from(N)?)?;
         Ok(bytes)
     }
 
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.read()?))
+    fn read_u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.read_bytes()?))
     }
 
-    fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.read()?))
+    fn read_u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.read_bytes()?))
     }
 
-    fn text(&mut self, limit: u64) -> Result<String> {
-        let size = self.u64()?;
+    fn read_string(&mut self, limit: u64) -> Result<String> {
+        let size = self.read_u64()?;
         if size > limit {
-            return Err(bad("name/string exceeds inspection limit."));
+            return Err(gguf_error("name/string exceeds inspection limit."));
         }
-        self.need(size)?;
-        self.read_text(usize::try_from(size)?)
+        self.check_read_bounds(size)?;
+        self.read_string_payload(usize::try_from(size)?)
     }
 
-    fn read_text(&mut self, size: usize) -> Result<String> {
+    fn read_string_payload(&mut self, size: usize) -> Result<String> {
         let value = if let Some(bytes) = self.reader.fill_buf()?.get(..size) {
             let text = std::str::from_utf8(bytes)?;
             let mut value = String::new();
@@ -276,54 +272,54 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn scalar(&mut self, type_id: u32) -> Result<MetadataValue> {
+    fn read_scalar(&mut self, type_id: u32) -> Result<MetadataValue> {
         Ok(match type_id {
-            0 => MetadataValue::U8(self.read::<1>()?[0]),
-            1 => MetadataValue::I8(i8::from_le_bytes(self.read()?)),
-            2 => MetadataValue::U16(u16::from_le_bytes(self.read()?)),
-            3 => MetadataValue::I16(i16::from_le_bytes(self.read()?)),
-            4 => MetadataValue::U32(self.u32()?),
-            5 => MetadataValue::I32(i32::from_le_bytes(self.read()?)),
-            6 => MetadataValue::F32(self.f32()?),
-            7 => MetadataValue::Bool(self.boolean()?),
-            10 => MetadataValue::U64(self.u64()?),
-            11 => MetadataValue::I64(i64::from_le_bytes(self.read()?)),
-            12 => MetadataValue::F64(self.f64()?),
-            _ => return Err(bad("unknown scalar type.")),
+            0 => MetadataValue::U8(self.read_bytes::<1>()?[0]),
+            1 => MetadataValue::I8(i8::from_le_bytes(self.read_bytes()?)),
+            2 => MetadataValue::U16(u16::from_le_bytes(self.read_bytes()?)),
+            3 => MetadataValue::I16(i16::from_le_bytes(self.read_bytes()?)),
+            4 => MetadataValue::U32(self.read_u32()?),
+            5 => MetadataValue::I32(i32::from_le_bytes(self.read_bytes()?)),
+            6 => MetadataValue::F32(self.read_f32()?),
+            7 => MetadataValue::Bool(self.read_boolean()?),
+            10 => MetadataValue::U64(self.read_u64()?),
+            11 => MetadataValue::I64(i64::from_le_bytes(self.read_bytes()?)),
+            12 => MetadataValue::F64(self.read_f64()?),
+            _ => return Err(gguf_error("unknown scalar type.")),
         })
     }
 
-    fn f32(&mut self) -> Result<f32> {
-        let value = f32::from_le_bytes(self.read()?);
+    fn read_f32(&mut self) -> Result<f32> {
+        let value = f32::from_le_bytes(self.read_bytes()?);
         if !value.is_finite() {
-            return Err(bad("non-finite float metadata."));
+            return Err(gguf_error("non-finite float metadata."));
         }
         Ok(value)
     }
 
-    fn f64(&mut self) -> Result<f64> {
-        let value = f64::from_le_bytes(self.read()?);
+    fn read_f64(&mut self) -> Result<f64> {
+        let value = f64::from_le_bytes(self.read_bytes()?);
         if !value.is_finite() {
-            return Err(bad("non-finite float metadata."));
+            return Err(gguf_error("non-finite float metadata."));
         }
         Ok(value)
     }
 
-    fn boolean(&mut self) -> Result<bool> {
-        match self.read::<1>()?[0] {
+    fn read_boolean(&mut self) -> Result<bool> {
+        match self.read_bytes::<1>()?[0] {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(bad("invalid boolean.")),
+            _ => Err(gguf_error("invalid boolean.")),
         }
     }
 
-    fn array_values<T>(
+    fn read_array_values<T>(
         &mut self,
         count: u64,
         mut read: impl FnMut(&mut Self) -> Result<T>,
     ) -> Result<Vec<T>> {
         let count = usize::try_from(count)?;
-        self.charge(count.checked_mul(size_of::<T>()).ok_or_else(overflow)?)?;
+        self.charge_metadata_budget(count.checked_mul(size_of::<T>()).ok_or_else(overflow)?)?;
         let mut values = Vec::new();
         values.try_reserve_exact(count)?;
         for _ in 0..count {
@@ -332,8 +328,8 @@ impl Parser<'_> {
         Ok(values)
     }
 
-    fn booleans(&mut self, mut count: u64) -> Result<()> {
-        self.need(count)?;
+    fn validate_bool_bytes(&mut self, mut count: u64) -> Result<()> {
+        self.check_read_bounds(count)?;
         while count > 0 {
             let available = self.reader.fill_buf()?;
             if available.is_empty() {
@@ -341,7 +337,7 @@ impl Parser<'_> {
             }
             let size = available.len().min(usize::try_from(count)?);
             if available[..size].iter().any(|value| *value > 1) {
-                return Err(bad("invalid boolean."));
+                return Err(gguf_error("invalid boolean."));
             }
             self.reader.consume(size);
             self.position = add(self.position, u64::try_from(size)?)?;
@@ -350,119 +346,125 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn value(&mut self, type_id: u32, depth: u32, retain: bool) -> Result<Option<MetadataValue>> {
+    fn read_value(
+        &mut self,
+        type_id: u32,
+        depth: u32,
+        retain: bool,
+    ) -> Result<Option<MetadataValue>> {
         if depth > 4 {
-            return Err(bad("array nesting exceeds inspection limit."));
+            return Err(gguf_error("array nesting exceeds inspection limit."));
         }
         if type_id == 8 {
-            let size = self.u64()?;
+            let size = self.read_u64()?;
             if size > STRING_LIMIT {
-                return Err(bad("string exceeds 8 MiB inspection limit."));
+                return Err(gguf_error("string exceeds 8 MiB inspection limit."));
             }
-            self.need(size)?;
-            if retain && self.retain_budget.is_some() {
+            self.check_read_bounds(size)?;
+            if retain && self.remaining_metadata_budget.is_some() {
                 let size = usize::try_from(size)?;
-                self.charge(size)?;
-                return Ok(Some(MetadataValue::String(self.read_text(size)?)));
+                self.charge_metadata_budget(size)?;
+                return Ok(Some(MetadataValue::String(self.read_string_payload(size)?)));
             }
             if retain && size <= u64::try_from(BUFFER_BYTES)? {
                 return Ok(Some(MetadataValue::String(
-                    self.read_text(usize::try_from(size)?)?,
+                    self.read_string_payload(usize::try_from(size)?)?,
                 )));
             }
             self.skip(size)?;
             return Ok(None);
         }
         if type_id != 9 {
-            return Ok(Some(self.scalar(type_id)?));
+            return Ok(Some(self.read_scalar(type_id)?));
         }
-        let item_type = self.u32()?;
-        if item_type > 12 {
-            return Err(bad("unknown array element type."));
+        let element_type_id = self.read_u32()?;
+        if element_type_id > 12 {
+            return Err(gguf_error("unknown array element type."));
         }
-        let count = self.u64()?;
+        let count = self.read_u64()?;
         if count > ARRAY_LIMIT || count > TOTAL_ELEMENT_LIMIT - self.elements {
-            return Err(bad("array element limit exceeded."));
+            return Err(gguf_error("array element limit exceeded."));
         }
         self.elements += count;
         let keep = retain
-            && (self.retain_budget.is_some()
-                || (count <= 4096 && item_type != 8 && item_type != 9));
+            && (self.remaining_metadata_budget.is_some()
+                || (count <= 4096 && element_type_id != 8 && element_type_id != 9));
         if depth == 0 {
-            self.array_summary = Some((item_type, count));
+            self.array_summary = Some((element_type_id, count));
         }
-        if let Some(width) = width(item_type)
+        if let Some(width) = metadata_scalar_bytes(element_type_id)
             && !keep
-            && item_type != 7
+            && element_type_id != 7
         {
             let bytes = mul(count, width)?;
-            self.need(bytes)?;
+            self.check_read_bounds(bytes)?;
             self.skip(bytes)?;
             return Ok(None);
         }
-        if !keep && item_type == 7 {
+        if !keep && element_type_id == 7 {
             if count > 0 && depth == 4 {
-                return Err(bad("array nesting exceeds inspection limit."));
+                return Err(gguf_error("array nesting exceeds inspection limit."));
             }
-            self.booleans(count)?;
+            self.validate_bool_bytes(count)?;
             return Ok(None);
         }
         if count > 0 && depth == 4 {
-            return Err(bad("array nesting exceeds inspection limit."));
+            return Err(gguf_error("array nesting exceeds inspection limit."));
         }
         if !keep {
             for _ in 0..count {
-                self.value(item_type, depth + 1, false)?;
+                self.read_value(element_type_id, depth + 1, false)?;
             }
             return Ok(None);
         }
-        self.retained_array(item_type, count, depth)
+        self.read_retained_array(element_type_id, count, depth)
     }
 
-    fn retained_array(
+    fn read_retained_array(
         &mut self,
-        item_type: u32,
+        element_type_id: u32,
         count: u64,
         depth: u32,
     ) -> Result<Option<MetadataValue>> {
-        let values = match item_type {
-            0 => MetadataArray::U8(self.array_values(count, |parser| Ok(parser.read::<1>()?[0]))?),
-            1 => MetadataArray::I8(
-                self.array_values(count, |parser| Ok(i8::from_le_bytes(parser.read()?)))?,
-            ),
-            2 => MetadataArray::U16(
-                self.array_values(count, |parser| Ok(u16::from_le_bytes(parser.read()?)))?,
-            ),
-            3 => MetadataArray::I16(
-                self.array_values(count, |parser| Ok(i16::from_le_bytes(parser.read()?)))?,
-            ),
-            4 => MetadataArray::U32(self.array_values(count, Self::u32)?),
-            5 => MetadataArray::I32(
-                self.array_values(count, |parser| Ok(i32::from_le_bytes(parser.read()?)))?,
-            ),
-            6 => MetadataArray::F32(self.array_values(count, Self::f32)?),
-            7 => MetadataArray::Bool(self.array_values(count, Self::boolean)?),
-            10 => MetadataArray::U64(self.array_values(count, Self::u64)?),
-            11 => MetadataArray::I64(
-                self.array_values(count, |parser| Ok(i64::from_le_bytes(parser.read()?)))?,
-            ),
-            12 => MetadataArray::F64(self.array_values(count, Self::f64)?),
-            8 => {
-                MetadataArray::String(self.array_values(count, |parser| {
-                    match parser.value(8, depth + 1, true)? {
+        let values =
+            match element_type_id {
+                0 => MetadataArray::U8(
+                    self.read_array_values(count, |parser| Ok(parser.read_bytes::<1>()?[0]))?,
+                ),
+                1 => MetadataArray::I8(self.read_array_values(count, |parser| {
+                    Ok(i8::from_le_bytes(parser.read_bytes()?))
+                })?),
+                2 => MetadataArray::U16(self.read_array_values(count, |parser| {
+                    Ok(u16::from_le_bytes(parser.read_bytes()?))
+                })?),
+                3 => MetadataArray::I16(self.read_array_values(count, |parser| {
+                    Ok(i16::from_le_bytes(parser.read_bytes()?))
+                })?),
+                4 => MetadataArray::U32(self.read_array_values(count, Self::read_u32)?),
+                5 => MetadataArray::I32(self.read_array_values(count, |parser| {
+                    Ok(i32::from_le_bytes(parser.read_bytes()?))
+                })?),
+                6 => MetadataArray::F32(self.read_array_values(count, Self::read_f32)?),
+                7 => MetadataArray::Bool(self.read_array_values(count, Self::read_boolean)?),
+                10 => MetadataArray::U64(self.read_array_values(count, Self::read_u64)?),
+                11 => MetadataArray::I64(self.read_array_values(count, |parser| {
+                    Ok(i64::from_le_bytes(parser.read_bytes()?))
+                })?),
+                12 => MetadataArray::F64(self.read_array_values(count, Self::read_f64)?),
+                8 => MetadataArray::String(self.read_array_values(count, |parser| {
+                    match parser.read_value(8, depth + 1, true)? {
                         Some(MetadataValue::String(value)) => Ok(value),
-                        _ => Err(bad("retained string is required.")),
+                        _ => Err(gguf_error("retained string is required.")),
                     }
-                })?)
-            }
-            9 => MetadataArray::Array(self.array_values(count, |parser| {
-                match parser.value(9, depth + 1, true)? {
-                    Some(MetadataValue::Array(value)) => Ok(value),
-                    _ => Err(bad("retained array is required.")),
-                }
-            })?),
-            _ => return Err(bad("unknown array element type.")),
-        };
+                })?),
+                9 => MetadataArray::Array(self.read_array_values(count, |parser| {
+                    match parser.read_value(9, depth + 1, true)? {
+                        Some(MetadataValue::Array(value)) => Ok(value),
+                        _ => Err(gguf_error("retained array is required.")),
+                    }
+                })?),
+                _ => return Err(gguf_error("unknown array element type.")),
+            };
         Ok(Some(MetadataValue::Array(values)))
     }
 
@@ -498,7 +500,7 @@ impl Parser<'_> {
             let take = usize::try_from(length.min(4096))?;
             self.reader.read_exact(&mut buf[..take])?;
             if buf[..take].iter().any(|&byte| byte != 0) {
-                return Err(bad("non-zero padding or trailing bytes in GGUF."));
+                return Err(gguf_error("non-zero padding or trailing bytes in GGUF."));
             }
             length -= u64::try_from(take)?;
         }
@@ -555,7 +557,7 @@ fn report_array(values: &MetadataArray) -> Result<Value> {
 
 // Match Convert.ToUInt64 for the architecture's count metadata, including its
 // accepted booleans, numeric strings and rounded finite floating point values.
-fn float_count(value: f64) -> Result<u64> {
+fn round_architecture_count(value: f64) -> Result<u64> {
     let rounded = value.round_ties_even();
     if rounded == 0.0 {
         return Ok(0);
@@ -566,7 +568,7 @@ fn float_count(value: f64) -> Result<u64> {
     Ok(format!("{rounded:.0}").parse()?)
 }
 
-fn count_value(value: Option<&MetadataValue>) -> Result<u64> {
+fn parse_architecture_count(value: Option<&MetadataValue>) -> Result<u64> {
     let Some(value) = value else { return Ok(0) };
     if let Some(value) = value.as_u64() {
         return Ok(value);
@@ -583,13 +585,13 @@ fn count_value(value: Option<&MetadataValue>) -> Result<u64> {
             }
             value.parse().map_err(Into::into)
         }
-        MetadataValue::F32(value) => float_count(f64::from(*value)),
-        MetadataValue::F64(value) => float_count(*value),
+        MetadataValue::F32(value) => round_architecture_count(f64::from(*value)),
+        MetadataValue::F64(value) => round_architecture_count(*value),
         MetadataValue::I8(_)
         | MetadataValue::I16(_)
         | MetadataValue::I32(_)
-        | MetadataValue::I64(_) => Err(bad("architecture count cannot be negative.")),
-        _ => Err(bad("invalid architecture count.")),
+        | MetadataValue::I64(_) => Err(gguf_error("architecture count cannot be negative.")),
+        _ => Err(gguf_error("invalid architecture count.")),
     }
 }
 
@@ -630,34 +632,36 @@ fn inspect_with_vocabulary_version(
     legacy_vocabulary: bool,
 ) -> Result<Inspection> {
     if dialect != "Stock" && dialect != PRISM_DIALECT && dialect != NARIQ_DIALECT {
-        return Err(bad("unknown dialect; use Stock, Prism, or NariQ dialect."));
+        return Err(gguf_error(
+            "unknown dialect; use Stock, Prism, or NariQ dialect.",
+        ));
     }
     file.seek(SeekFrom::Start(0))?;
     let file_bytes = file.metadata()?.len();
-    let mut parser = Parser {
+    let mut parser = HeaderParser {
         reader: BufReader::with_capacity(BUFFER_BYTES, file),
         position: 0,
         file_bytes,
         elements: 0,
         array_summary: None,
-        retain_budget: memory_limit,
+        remaining_metadata_budget: memory_limit,
     };
-    if parser.u32()? != 0x4655_4747 {
-        return Err(bad("invalid magic."));
+    if parser.read_u32()? != 0x4655_4747 {
+        return Err(gguf_error("invalid magic."));
     }
-    let version = parser.u32()?;
+    let version = parser.read_u32()?;
     if version != 3 && !(legacy_vocabulary && version == 2) {
-        return Err(bad("only little-endian version 3 is supported."));
+        return Err(gguf_error("only little-endian version 3 is supported."));
     }
-    let tensor_count = parser.u64()?;
+    let tensor_count = parser.read_u64()?;
     if version == 2 && tensor_count != 0 {
-        return Err(bad(
+        return Err(gguf_error(
             "legacy vocabulary files must not contain model tensors.",
         ));
     }
-    let metadata_count = parser.u64()?;
+    let metadata_count = parser.read_u64()?;
     if tensor_count > 100_000 || metadata_count > 10_000 {
-        return Err(bad("tensor/KV count exceeds inspection limit."));
+        return Err(gguf_error("tensor/KV count exceeds inspection limit."));
     }
     let mut keys = HashSet::new();
     let mut scalars = Metadata::new();
@@ -672,7 +676,7 @@ fn inspect_with_vocabulary_version(
     let mut metadata = Metadata::new();
     let mut alignment = 32u32;
     #[cfg(feature = "report")]
-    let mut file_type_position = None;
+    let mut file_type_value_offset = None;
     #[cfg(feature = "report")]
     let mut tokenizer_hash = Hasher::new()?;
     #[cfg(feature = "report")]
@@ -682,30 +686,30 @@ fn inspect_with_vocabulary_version(
     for _ in 0..metadata_count {
         #[cfg(feature = "report")]
         let start = parser.position();
-        let key = parser.text(1024)?;
+        let key = parser.read_string(1024)?;
         #[cfg(feature = "report")]
         let tokenizer = key.starts_with("tokenizer.");
         // Covers tree nodes, duplicated validation keys and native value storage.
         // Payload charges below are checked before reserving string/array space.
-        parser.charge(key.len().checked_add(256).ok_or_else(overflow)?)?;
+        parser.charge_metadata_budget(key.len().checked_add(256).ok_or_else(overflow)?)?;
         if key.is_empty() || !keys.insert(key.clone()) {
-            return Err(bad("empty or duplicate metadata key."));
+            return Err(gguf_error("empty or duplicate metadata key."));
         }
-        let type_id = parser.u32()?;
+        let type_id = parser.read_u32()?;
         #[cfg(feature = "report")]
         if key == "general.file_type" {
-            file_type_position = Some(parser.position());
+            file_type_value_offset = Some(parser.position());
         }
         let template =
             key == "tokenizer.chat_template" || key.starts_with("tokenizer.chat_template.");
         if template && type_id == 8 && memory_limit.is_none() {
             #[cfg(feature = "report")]
             let value_start = parser.position();
-            let size = parser.u64()?;
+            let size = parser.read_u64()?;
             if size > STRING_LIMIT {
-                return Err(bad("template exceeds inspection limit."));
+                return Err(gguf_error("template exceeds inspection limit."));
             }
-            parser.need(size)?;
+            parser.check_read_bounds(size)?;
             parser.skip(size)?;
             #[cfg(feature = "report")]
             {
@@ -715,17 +719,17 @@ fn inspect_with_vocabulary_version(
                 templates.insert(key, json!({"Utf8Bytes": size, "Sha256": digest}));
             }
         } else {
-            let value = parser.value(type_id, 0, true)?;
+            let value = parser.read_value(type_id, 0, true)?;
             #[cfg(feature = "report")]
             if memory_limit.is_none() {
                 if type_id == 9 {
                     let report = if let Some(value) = &value {
                         report_value(value)?
                     } else {
-                        let (item_type, count) = parser
+                        let (element_type_id, count) = parser
                             .array_summary
-                            .ok_or_else(|| bad("array descriptor is required."))?;
-                        json!({"ElementTypeId": item_type, "Count": count})
+                            .ok_or_else(|| gguf_error("array descriptor is required."))?;
+                        json!({"ElementTypeId": element_type_id, "Count": count})
                     };
                     arrays.insert(key.clone(), report);
                 } else if let Some(value) = &value {
@@ -743,7 +747,7 @@ fn inspect_with_vocabulary_version(
             }
             if key.starts_with("tokenizer.") && key.ends_with("_token_id") {
                 if !matches!(type_id, 4 | 5 | 10 | 11) {
-                    return Err(bad("special token ID must be an integer."));
+                    return Err(gguf_error("special token ID must be an integer."));
                 }
                 #[cfg(feature = "report")]
                 if memory_limit.is_none() {
@@ -752,29 +756,30 @@ fn inspect_with_vocabulary_version(
                         report_value(
                             value
                                 .as_ref()
-                                .ok_or_else(|| bad("special token ID is required."))?,
+                                .ok_or_else(|| gguf_error("special token ID is required."))?,
                         )?,
                     );
                 }
             }
             if key == "general.alignment" {
                 if type_id != 4 {
-                    return Err(bad("general.alignment must be UINT32."));
+                    return Err(gguf_error("general.alignment must be UINT32."));
                 }
                 alignment = u32::try_from(
                     value
                         .as_ref()
                         .and_then(MetadataValue::as_u64)
-                        .ok_or_else(|| bad("general.alignment must be UINT32."))?,
+                        .ok_or_else(|| gguf_error("general.alignment must be UINT32."))?,
                 )?;
                 if alignment == 0 || !alignment.is_power_of_two() || alignment > 1_048_576 {
-                    return Err(bad("invalid/over-limit alignment."));
+                    return Err(gguf_error("invalid/over-limit alignment."));
                 }
             }
             if memory_limit.is_some() {
                 metadata.insert(
                     key,
-                    value.ok_or_else(|| bad("retained model metadata value is required."))?,
+                    value
+                        .ok_or_else(|| gguf_error("retained model metadata value is required."))?,
                 );
             }
         }
@@ -797,11 +802,11 @@ fn inspect_with_vocabulary_version(
         .get("general.architecture")
         .and_then(MetadataValue::as_str)
         .filter(|arch| !arch.is_empty())
-        .ok_or_else(|| bad("general.architecture string is required."))?
+        .ok_or_else(|| gguf_error("general.architecture string is required."))?
         .to_owned();
     let mut names = HashSet::new();
     let tensor_count = usize::try_from(tensor_count)?;
-    parser.charge(
+    parser.charge_metadata_budget(
         tensor_count
             .checked_mul(size_of::<TensorDescriptor>())
             .ok_or_else(overflow)?,
@@ -809,44 +814,44 @@ fn inspect_with_vocabulary_version(
     let mut tensors = Vec::new();
     tensors.try_reserve_exact(tensor_count)?;
     for _ in 0..tensor_count {
-        let name = parser.text(1024)?;
+        let name = parser.read_string(1024)?;
         if name.is_empty() || !names.insert(name.clone()) {
-            return Err(bad("empty or duplicate tensor name."));
+            return Err(gguf_error("empty or duplicate tensor name."));
         }
-        let dimension_count = parser.u32()?;
+        let dimension_count = parser.read_u32()?;
         if !(1..=4).contains(&dimension_count) {
-            return Err(bad("invalid tensor dimension count."));
+            return Err(gguf_error("invalid tensor dimension count."));
         }
         let mut elements = 1;
-        let mut first = 0;
+        let mut row_elements = 0;
         let mut dimensions = Vec::with_capacity(usize::try_from(dimension_count)?);
         for dimension in 0..dimension_count {
-            let size = parser.u64()?;
+            let size = parser.read_u64()?;
             if size == 0 || i64::try_from(size).is_err() {
-                return Err(bad("invalid tensor dimension."));
+                return Err(gguf_error("invalid tensor dimension."));
             }
             if dimension == 0 {
-                first = size;
+                row_elements = size;
             }
             elements = mul(elements, size)?;
             dimensions.push(size);
         }
         #[cfg(feature = "report")]
-        let type_position = parser.position();
-        let type_id = parser.u32()?;
-        let kind = kind(type_id, dialect == PRISM_DIALECT, dialect == NARIQ_DIALECT)
-            .ok_or_else(|| bad(format!("unknown/unsupported tensor type ID {type_id}.")))?;
-        if !first.is_multiple_of(kind.block) {
-            return Err(bad(
+        let type_id_offset = parser.position();
+        let type_id = parser.read_u32()?;
+        let encoding = tensor_encoding(type_id, dialect == PRISM_DIALECT, dialect == NARIQ_DIALECT)
+            .ok_or_else(|| gguf_error(format!("unknown/unsupported tensor type ID {type_id}.")))?;
+        if !row_elements.is_multiple_of(encoding.block_elements) {
+            return Err(gguf_error(
                 "tensor row is not divisible by quantization block size.",
             ));
         }
-        let bytes = mul(elements / kind.block, kind.bytes)?;
-        let offset = parser.u64()?;
+        let bytes = mul(elements / encoding.block_elements, encoding.block_bytes)?;
+        let offset = parser.read_u64()?;
         if offset % u64::from(alignment) != 0 {
-            return Err(bad("unaligned tensor offset."));
+            return Err(gguf_error("unaligned tensor offset."));
         }
-        parser.charge(
+        parser.charge_metadata_budget(
             name.len()
                 // A native Model retains a map key and distinct tensor name.
                 .checked_mul(2)
@@ -862,7 +867,7 @@ fn inspect_with_vocabulary_version(
             bytes,
             elements,
             #[cfg(feature = "report")]
-            type_position,
+            type_id_offset,
         });
     }
     let descriptors_end = parser.position();
@@ -875,7 +880,7 @@ fn inspect_with_vocabulary_version(
         descriptors_end
     };
     if data_offset > file_bytes {
-        return Err(bad("tensor data start exceeds file length."));
+        return Err(gguf_error("tensor data start exceeds file length."));
     }
     let align_u64 = u64::from(alignment);
     parser.verify_zero_range(descriptors_end, data_offset - descriptors_end)?;
@@ -887,7 +892,7 @@ fn inspect_with_vocabulary_version(
     if ordered.is_empty() {
         let aligned_end = align_up(descriptors_end, align_u64)?;
         if file_bytes < descriptors_end || file_bytes > aligned_end {
-            return Err(bad("unexpected trailing bytes after GGUF header."));
+            return Err(gguf_error("unexpected trailing bytes after GGUF header."));
         }
         parser.verify_zero_range(descriptors_end, file_bytes - descriptors_end)?;
     } else {
@@ -899,10 +904,12 @@ fn inspect_with_vocabulary_version(
             };
             let end = add(tensor.offset, tensor.bytes)?;
             if end > file_bytes - data_offset || tensor.offset < previous_end {
-                return Err(bad("tensor payload extent is truncated or overlapping."));
+                return Err(gguf_error(
+                    "tensor payload extent is truncated or overlapping.",
+                ));
             }
             if tensor.offset != expected_offset {
-                return Err(bad("unreferenced gap between GGUF tensors."));
+                return Err(gguf_error("unreferenced gap between GGUF tensors."));
             }
             if tensor.offset > previous_end {
                 parser.verify_zero_range(
@@ -915,24 +922,26 @@ fn inspect_with_vocabulary_version(
         let last_abs_end = add(data_offset, previous_end)?;
         let aligned_end = align_up(last_abs_end, align_u64)?;
         if file_bytes < last_abs_end || file_bytes > aligned_end {
-            return Err(bad("unexpected trailing bytes after final GGUF tensor."));
+            return Err(gguf_error(
+                "unexpected trailing bytes after final GGUF tensor.",
+            ));
         }
         parser.verify_zero_range(last_abs_end, file_bytes - last_abs_end)?;
     }
     let block_key = format!("{architecture}.block_count");
-    let nextn_key = format!("{architecture}.nextn_predict_layers");
-    let blocks = count_value(
+    let mtp_block_count_key = format!("{architecture}.nextn_predict_layers");
+    let block_count = parse_architecture_count(
         scalar_metadata
             .get(&block_key)
             .filter(|value| value.as_array().is_none()),
     )?;
-    let nextn = count_value(
+    let mtp_block_count = parse_architecture_count(
         scalar_metadata
-            .get(&nextn_key)
+            .get(&mtp_block_count_key)
             .filter(|value| value.as_array().is_none()),
     )?;
-    if nextn > blocks {
-        return Err(bad("MTP block count exceeds block count."));
+    if mtp_block_count > block_count {
+        return Err(gguf_error("MTP block count exceeds block count."));
     }
     #[cfg(feature = "report")]
     let report = if memory_limit.is_some() {
@@ -947,24 +956,25 @@ fn inspect_with_vocabulary_version(
         }
         let mut histogram = Vec::with_capacity(groups.len());
         for (type_id, (count, bytes, elements)) in groups {
-            let kind = kind(type_id, dialect == PRISM_DIALECT, dialect == NARIQ_DIALECT)
-                .ok_or_else(|| bad("unknown tensor kind."))?;
-            histogram.push(json!({"TypeId": type_id, "Name": kind.name, "Count": count, "Bytes": bytes, "Elements": elements}));
+            let encoding =
+                tensor_encoding(type_id, dialect == PRISM_DIALECT, dialect == NARIQ_DIALECT)
+                    .ok_or_else(|| gguf_error("unknown tensor kind."))?;
+            histogram.push(json!({"TypeId": type_id, "Name": encoding.name, "Count": count, "Bytes": bytes, "Elements": elements}));
         }
-        let mtp: Vec<_> = tensors
+        let mtp_tensor_names: Vec<_> = tensors
             .iter()
             .filter(|tensor| {
                 if tensor.name.starts_with("nextn.") || tensor.name.contains(".nextn.") {
                     return true;
                 }
-                if nextn > 0
+                if mtp_block_count > 0
                     && let Some(rest) = tensor.name.strip_prefix("blk.")
                     && let Some((block, _)) = rest.split_once('.')
                     && !block.is_empty()
                     && block.bytes().all(|byte| byte.is_ascii_digit())
                     && let Ok(block) = block.parse::<u64>()
                 {
-                    return block >= blocks - nextn && block < blocks;
+                    return block >= block_count - mtp_block_count && block < block_count;
                 }
                 false
             })
@@ -977,7 +987,7 @@ fn inspect_with_vocabulary_version(
                 "FileBytes": file_bytes, "Architecture": architecture, "Alignment": alignment, "MetadataCount": metadata_count,
                 "MetadataEndOffset": metadata_end, "TensorDescriptorsEndOffset": descriptors_end, "TensorDataOffset": data_offset,
                 "TensorCount": tensor_count, "TensorTypeHistogram": histogram, "Scalars": scalar_report, "Arrays": arrays,
-                "SpecialTokenIds": special, "EmbeddedTemplates": templates, "MtpTensorCount": mtp.len(), "MtpTensorNames": mtp,
+                "SpecialTokenIds": special, "EmbeddedTemplates": templates, "MtpTensorCount": mtp_tensor_names.len(), "MtpTensorNames": mtp_tensor_names,
                 "TokenizerMetadataSha256": crate::digest_hex(tokenizer_hash)?, "TokenizerMetadataBytes": tokenizer_bytes,
                 "TokenizerMetadataRecords": tokenizer_records,
                 "TokenizerDigestDefinition": "SHA-256 of complete raw serialized tokenizer.* KV records concatenated in file order, including chat templates",
@@ -988,7 +998,7 @@ fn inspect_with_vocabulary_version(
     };
     #[cfg(not(feature = "report"))]
     let _ = path;
-    let retained_bytes = match (memory_limit, parser.retain_budget) {
+    let retained_bytes = match (memory_limit, parser.remaining_metadata_budget) {
         (Some(limit), Some(remaining)) => limit - remaining,
         _ => 0,
     };
@@ -999,7 +1009,7 @@ fn inspect_with_vocabulary_version(
         report,
         tensors,
         #[cfg(feature = "report")]
-        file_type_position,
+        file_type_value_offset,
         metadata,
         retained_bytes,
         data_offset,

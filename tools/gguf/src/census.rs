@@ -10,36 +10,36 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
 const BUFFER_BYTES: usize = 65_536;
-const BLOCK_BYTES: usize = 34;
-const BLOCK_ELEMENTS: u64 = 128;
+const PQ2_BLOCK_BYTES: usize = 34;
+const PQ2_BLOCK_ELEMENTS: u64 = 128;
 
-fn bad(message: impl Into<String>) -> crate::Error {
-    crate::bad(format!("GGUF: {}", message.into()))
+fn gguf_error(message: impl Into<String>) -> crate::Error {
+    crate::invalid_data(format!("GGUF: {}", message.into()))
 }
 
 fn add(a: u64, b: u64) -> Result<u64> {
     a.checked_add(b)
-        .ok_or_else(|| bad("descriptor/count arithmetic overflow."))
+        .ok_or_else(|| gguf_error("descriptor/count arithmetic overflow."))
 }
 
 fn mul(a: u64, b: u64) -> Result<u64> {
     a.checked_mul(b)
-        .ok_or_else(|| bad("descriptor/count arithmetic overflow."))
+        .ok_or_else(|| gguf_error("descriptor/count arithmetic overflow."))
 }
 
-pub(crate) fn census(file: &mut File, inspection: &Inspection) -> Result<Value> {
+pub(crate) fn count_pq2_symbols(file: &mut File, inspection: &Inspection) -> Result<Value> {
     if inspection.report["Dialect"].as_str() != Some(PRISM_DIALECT) {
-        return Err(bad(
+        return Err(gguf_error(
             "PQ2 census requires the explicitly pinned Prism dialect.",
         ));
     }
     let data_offset = inspection.report["TensorDataOffset"]
         .as_u64()
-        .ok_or_else(|| bad("missing tensor data offset."))?;
+        .ok_or_else(|| gguf_error("missing tensor data offset."))?;
     // Each byte contributes four codes into byte-wide lanes. Each block has
     // only 128 codes, so no carry can cross a lane while accumulating a block.
-    let mut code_counts = [0u32; 256];
-    for (value, counts) in code_counts.iter_mut().enumerate() {
+    let mut packed_code_counts = [0u32; 256];
+    for (value, counts) in packed_code_counts.iter_mut().enumerate() {
         for shift in (0..8).step_by(2) {
             *counts += 1u32 << (((value >> shift) & 3) * 8);
         }
@@ -61,15 +61,19 @@ pub(crate) fn census(file: &mut File, inspection: &Inspection) -> Result<Value> 
             continue;
         }
         file.seek(SeekFrom::Start(add(data_offset, tensor.offset)?))?;
-        let blocks = tensor.elements / BLOCK_ELEMENTS;
+        let blocks = tensor.elements / PQ2_BLOCK_ELEMENTS;
         let mut remaining = blocks;
         let mut counts = [0u64; 4];
         let mut zero_scales = 0;
         let mut nonfinite_scales = 0;
         while remaining > 0 {
-            let batch = usize::try_from(remaining.min(u64::try_from(BUFFER_BYTES / BLOCK_BYTES)?))?;
-            file.read_exact(&mut buffer[..batch * BLOCK_BYTES])?;
-            for block in buffer[..batch * BLOCK_BYTES].as_chunks::<BLOCK_BYTES>().0 {
+            let batch =
+                usize::try_from(remaining.min(u64::try_from(BUFFER_BYTES / PQ2_BLOCK_BYTES)?))?;
+            file.read_exact(&mut buffer[..batch * PQ2_BLOCK_BYTES])?;
+            for block in buffer[..batch * PQ2_BLOCK_BYTES]
+                .as_chunks::<PQ2_BLOCK_BYTES>()
+                .0
+            {
                 let scale = u16::from_le_bytes([block[0], block[1]]);
                 if scale.trailing_zeros() >= 15 {
                     zero_scales += 1;
@@ -78,7 +82,7 @@ pub(crate) fn census(file: &mut File, inspection: &Inspection) -> Result<Value> 
                 }
                 let mut block_counts = 0u32;
                 for byte in &block[2..] {
-                    block_counts += code_counts[usize::from(*byte)];
+                    block_counts += packed_code_counts[usize::from(*byte)];
                 }
                 let zeros = u64::from((block_counts >> 8) & 255);
                 counts[0] = add(counts[0], u64::from(block_counts & 255))?;
@@ -107,7 +111,7 @@ pub(crate) fn census(file: &mut File, inspection: &Inspection) -> Result<Value> 
         all_eligible &= eligible;
     }
     if reports.is_empty() {
-        return Err(bad("PQ2 census found no PQ2_0 tensors."));
+        return Err(gguf_error("PQ2 census found no PQ2_0 tensors."));
     }
     Ok(json!({
         "CodecCommit": CODEC_COMMIT, "TensorCount": reports.len(), "Tensors": reports,
@@ -116,7 +120,7 @@ pub(crate) fn census(file: &mut File, inspection: &Inspection) -> Result<Value> 
         "CodeMinusOne": total_codes[0], "CodeZero": total_codes[1], "CodePlusOne": total_codes[2], "CodePlusTwo": total_codes[3],
         "ZeroScaleBlocks": total_zero_scales, "NonfiniteScaleBlocks": total_nonfinite_scales,
         "LosslessThreeSymbolEligible": all_eligible,
-        "PayloadBufferBytes": BUFFER_BYTES, "MaximumBlocksPerRead": BUFFER_BYTES / BLOCK_BYTES,
+        "PayloadBufferBytes": BUFFER_BYTES, "MaximumBlocksPerRead": BUFFER_BYTES / PQ2_BLOCK_BYTES,
         "Definition": "PQ2_0 stores little-endian FP16 scale then 32 bytes of low-to-high 2-bit codes; decoded value is (code-1)*scale. Counts are raw codes, never decoded zeros. Eligibility requires no +2 codes and finite nonzero scales."
     }))
 }

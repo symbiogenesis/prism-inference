@@ -114,8 +114,15 @@ Interpret source results according to the inventory:
   measure isolated native kernels. All timed sources run only in CI.
 - CPU transcriptions of CUDA/Metal-oriented sources qualify only their stated
   host-side assertions. GPU execution remains separate.
-- Optional upstream Python diagnostics report availability and skips explicitly;
-  their absence cannot count as executed coverage.
+- The optional upstream Python schema oracle records `PythonReference.Status=skip`
+  and zero oracle assertions under the tooling-language policy. The pinned
+  source and 78 shared fixtures preserve its provenance. Live oracle coverage
+  requires an independent reference in a supported tooling language.
+  The production and clean-room reference paths still run the mandatory schema
+  conversions, string probes and expected-grammar checks.
+- `TokenizerPython` retains the upstream selector and filename. Its safe Rust
+  port reads the pinned script as input text and exports tokens through the
+  independent Rust reference vocabulary.
 - Defined corrections, platform exclusions and capability skips remain visible.
   Missing prerequisites or unsupported Rust operations stay red.
 

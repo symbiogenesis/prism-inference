@@ -126,7 +126,6 @@ mod reference_tensor_graph;
 mod reference_threadpool;
 mod reference_unicode;
 mod reference_vocab;
-mod schema_python;
 mod tokenizer_roundtrip;
 mod validator;
 mod windows_random;

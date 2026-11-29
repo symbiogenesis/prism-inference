@@ -3,18 +3,14 @@
 //! Source: PrismML-Eng/llama.cpp b87ca7225456b06b0975b8239c66b5aecf07e37c;
 //! see tools/prism/upstream/LICENSE for MIT terms. Raw schema JSON preserves
 //! insertion order and number lexemes; expected grammars are source literals.
-//! The optional independent Python implementation follows the original skip
-//! rules. Expected-grammar validation deliberately checks the root symbol only:
+//! The optional independent Python oracle is reported as skipped. Expected-
+//! grammar validation deliberately checks the root symbol only:
 //! the original source ignores the production parser's boolean return value.
-
-#[cfg(test)]
-use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::engine::Engine;
 use super::llama_grammar::{array, exact_fields, field, uint};
-use super::schema_python::{Availability, PythonReference};
 use super::{Result, invalid, result};
 
 const ID: &str = "tests/test-json-schema-to-grammar.cpp";
@@ -259,40 +255,7 @@ fn run_expectations(engine: &Engine, cases: &[Value], assertions: &mut Assertion
     Ok(())
 }
 
-fn run_python(engine: &Engine, cases: &[Value], assertions: &mut Assertions) -> Result<Value> {
-    match PythonReference::prepare(engine)? {
-        Availability::Skipped(reason) => {
-            Ok(json!({"Status":"skip","Detail":reason,"Assertions":0}))
-        }
-        Availability::Ready(reference) => {
-            let before = assertions.count;
-            let failures = assertions.failures.len();
-            for (index, case) in cases.iter().enumerate() {
-                let output = reference.convert(index, text(case, "SchemaJson")?)?;
-                let name = text(case, "Name")?;
-                assertions.check(
-                    format!("Python status: {name}"),
-                    output.success == (expected_status(case)? == ConversionStatus::Success),
-                );
-                // Unlike the C++ path, the original Python path compares stdout
-                // even for expected failures; those cases expect an empty grammar.
-                assertions.check(
-                    format!("Python grammar: {name}"),
-                    trim(&output.grammar) == trim(text(case, "ExpectedGrammar")?),
-                );
-            }
-            let executed = assertions.count - before;
-            if executed != 156 {
-                return Err(invalid("Python schema assertion extent mismatch"));
-            }
-            Ok(
-                json!({"Status":if failures==assertions.failures.len(){"pass"}else{"fail"},"Cases":78,"Assertions":executed,"Implementation":"pinned examples/json_schema_to_grammar.py"}),
-            )
-        }
-    }
-}
-
-/// Runs all mandatory C++ contracts and the original conditional independent Python path.
+/// Runs all mandatory source contracts and records the optional oracle outcome.
 pub(super) fn run(engine: &Engine) -> Result<Value> {
     let fixture = fixture()?;
     let mut assertions = Assertions::default();
@@ -307,11 +270,8 @@ pub(super) fn run(engine: &Engine) -> Result<Value> {
     let shared = array(&fixture, "Shared")?;
     run_conversions(engine, shared, &mut assertions)?;
     run_conversions(engine, array(&fixture, "CppOnly")?, &mut assertions)?;
-    let before_python = assertions.count;
-    let python = run_python(engine, shared, &mut assertions)?;
-    let python_count = assertions.count - before_python;
     run_expectations(engine, shared, &mut assertions)?;
-    let mandatory = assertions.count - python_count;
+    let mandatory = assertions.count;
     if mandatory != MANDATORY_ASSERTIONS {
         assertions.failures.push(format!(
             "mandatory schema success extent mismatch: {mandatory}"
@@ -321,17 +281,21 @@ pub(super) fn run(engine: &Engine) -> Result<Value> {
         ID,
         assertions.failures.is_empty(),
         format!(
-            "78shared/6C++only conversions (3negative),28string probes,76shared expected-grammar root checks; mandatory={mandatory}; Python assertions={python_count}; failures={:?}; no Node execution or benchmark in source",
+            "78shared/6C++only conversions (3negative),28string probes,76shared expected-grammar root checks; mandatory={mandatory}; Python assertions=0; failures={:?}; no Node execution or benchmark in source",
             assertions.failures
         ),
     );
-    report["PythonReference"] = python;
+    report["PythonReference"] = json!({
+        "Status": "skip",
+        "Assertions": 0,
+        "Implementation": "pinned examples/json_schema_to_grammar.py",
+        "Detail": "Live replay is unavailable under the tooling-language policy and requires an independent supported reference",
+    });
     Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::schema_python::synthetic_limits;
     use super::*;
 
     #[cfg(feature = "cli")]
@@ -400,17 +364,6 @@ mod tests {
         assert!(expectation_has_root(
             &json!({"Parsed":false,"SymbolIds":[{"Name":"root","Id":0}],"Rules":[]})
         )?);
-        assert!(!synthetic_limits(
-            Duration::from_secs(30),
-            16 * 1024 * 1024,
-            1024 * 1024
-        ));
-        assert!(synthetic_limits(
-            Duration::from_secs(30) + Duration::from_nanos(1),
-            0,
-            0
-        ));
-        assert!(synthetic_limits(Duration::ZERO, 16 * 1024 * 1024 + 1, 0));
         Ok(())
     }
 }

@@ -2529,8 +2529,8 @@ mod pinned_gdn_neon_tokens_zero_ulp_tests {
                             single[row].1.to_bits(),
                             "tok_major q vs single width={width} count={count} tok={token} row={row}"
                         );
-                        assert_eq!(row_major_k[row][token].to_bits(), scalar_k.to_bits());
-                        assert_eq!(row_major_q[row][token].to_bits(), scalar_q.to_bits());
+                        assert_eq!(tok_major_k[token][row].to_bits(), scalar_k.to_bits());
+                        assert_eq!(tok_major_q[token][row].to_bits(), scalar_q.to_bits());
                     }
                 }
             }

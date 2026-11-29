@@ -561,7 +561,9 @@ impl<'de: 'a, 'a> Deserialize<'de> for ContentPart<'a> {
                     },
                     ContentPartKind::ImageUrl => match (image_url, text) {
                         (Some(image_url), None) => {
-                            if !valid_image_data_url(&image_url.url) {
+                            if !bonsai_prism_runtime::vision::decode::is_valid_image_data_url(
+                                &image_url.url,
+                            ) {
                                 return Err(de::Error::custom("unsupported image data url"));
                             }
                             Ok(ContentPart::ImageUrl { image_url })
@@ -614,40 +616,6 @@ impl<'de: 'a, 'a> Deserialize<'de> for MessageContent<'a> {
         }
         deserializer.deserialize_any(ContentVisitor(PhantomData))
     }
-}
-
-fn valid_image_data_url(url: &str) -> bool {
-    if url.len() > bonsai_prism_runtime::vision::decode::MAX_DATA_URL_BYTES {
-        return false;
-    }
-    let Some(payload) = url
-        .strip_prefix("data:image/png;base64,")
-        .or_else(|| url.strip_prefix("data:image/x-portable-pixmap;base64,"))
-    else {
-        return false;
-    };
-    let bytes = payload.as_bytes();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-        return false;
-    }
-    let pad = if bytes.ends_with(b"==") {
-        2
-    } else {
-        usize::from(bytes.ends_with(b"="))
-    };
-    let Some(decoded_len) = (bytes.len() / 4)
-        .checked_mul(3)
-        .and_then(|n| n.checked_sub(pad))
-    else {
-        return false;
-    };
-    if decoded_len > bonsai_prism_runtime::vision::decode::MAX_ENCODED_IMAGE_BYTES {
-        return false;
-    }
-    let prefix_len = bytes.len() - pad;
-    bytes[..prefix_len]
-        .iter()
-        .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/'))
 }
 
 fn deserialize_reasoning_content<'de, D: Deserializer<'de>>(
@@ -1246,6 +1214,7 @@ mod tests {
             br#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}"#,
             br#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"file:///c:/a.png"}}]}]}"#,
             br#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]}]}"#,
+            br#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AB=="}}]}]}"#,
             br#"{"messages":[{"role":"user","content":[{"type":"text","text":"hi","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}"#,
         ] {
             assert!(

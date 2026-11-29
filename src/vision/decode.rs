@@ -92,18 +92,42 @@ impl ImageDimensionBudget {
 /// # Errors
 /// Rejects unsupported media types, oversized URLs or payloads, and invalid RFC 4648 base64.
 pub fn decode_image_data_url_raw(url: &str) -> Result<(ImageContainerFormat, Vec<u8>)> {
-    if url.len() > MAX_DATA_URL_BYTES {
-        return Err(invalid("image data URL exceeds 16 MiB limit"));
-    }
-    let (format, payload) = if let Some(rest) = url.strip_prefix("data:image/png;base64,") {
-        (ImageContainerFormat::Png, rest)
-    } else if let Some(rest) = url.strip_prefix("data:image/x-portable-pixmap;base64,") {
-        (ImageContainerFormat::Ppm, rest)
-    } else {
-        return Err(invalid("unsupported image data URL scheme or media type"));
-    };
+    let (format, payload) = image_data_url_parts(url).map_err(invalid)?;
     let raw = decode_base64(payload, MAX_ENCODED_IMAGE_BYTES)?;
     Ok((format, raw))
+}
+
+/// Checks image URL and base64 admission without allocating or inspecting the container.
+#[must_use]
+pub fn is_valid_image_data_url(url: &str) -> bool {
+    let Ok((_, payload)) = image_data_url_parts(url) else {
+        return false;
+    };
+    let bytes = payload.as_bytes();
+    if base64_decoded_len(bytes, MAX_ENCODED_IMAGE_BYTES).is_err() {
+        return false;
+    }
+    // Complete quartets allow only alphabet bytes. The final quartet also carries padding.
+    let (prefix, final_quartet) = bytes.split_at(bytes.len() - 4);
+    prefix
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        && Base64::decode(final_quartet, &mut [0; 3]).is_ok()
+}
+
+fn image_data_url_parts(
+    url: &str,
+) -> std::result::Result<(ImageContainerFormat, &str), &'static str> {
+    if url.len() > MAX_DATA_URL_BYTES {
+        return Err("image data URL exceeds 16 MiB limit");
+    }
+    if let Some(rest) = url.strip_prefix("data:image/png;base64,") {
+        Ok((ImageContainerFormat::Png, rest))
+    } else if let Some(rest) = url.strip_prefix("data:image/x-portable-pixmap;base64,") {
+        Ok((ImageContainerFormat::Ppm, rest))
+    } else {
+        Err("unsupported image data URL scheme or media type")
+    }
 }
 
 /// Decodes raw PNG or PPM container bytes into `RGB8`, guarding dimensions before pixel inflation.
@@ -147,22 +171,7 @@ pub fn decode_image_data_url(url: &str) -> Result<(DecodedImage, Vec<u8>)> {
 /// outputs exceeding `limit`.
 pub fn decode_base64(encoded: &str, limit: usize) -> Result<Vec<u8>> {
     let bytes = encoded.as_bytes();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-        return Err(invalid("base64 payload must be nonempty multiple of four"));
-    }
-    let quartets = bytes.len() / 4;
-    let pad = if bytes.ends_with(b"==") {
-        2
-    } else {
-        usize::from(bytes.ends_with(b"="))
-    };
-    let expected_len = quartets
-        .checked_mul(3)
-        .and_then(|n| n.checked_sub(pad))
-        .ok_or_else(|| invalid("base64 output length overflow"))?;
-    if expected_len > limit {
-        return Err(invalid("decoded base64 payload exceeds limit"));
-    }
+    let expected_len = base64_decoded_len(bytes, limit).map_err(invalid)?;
     let mut output = Vec::new();
     output.try_reserve_exact(expected_len)?;
     output.resize(expected_len, 0);
@@ -173,6 +182,26 @@ pub fn decode_base64(encoded: &str, limit: usize) -> Result<Vec<u8>> {
         return Err(invalid("invalid base64 padding length"));
     }
     Ok(output)
+}
+
+fn base64_decoded_len(bytes: &[u8], limit: usize) -> std::result::Result<usize, &'static str> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err("base64 payload must be nonempty multiple of four");
+    }
+    let quartets = bytes.len() / 4;
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else {
+        usize::from(bytes.ends_with(b"="))
+    };
+    let expected_len = quartets
+        .checked_mul(3)
+        .and_then(|n| n.checked_sub(pad))
+        .ok_or("base64 output length overflow")?;
+    if expected_len > limit {
+        return Err("decoded base64 payload exceeds limit");
+    }
+    Ok(expected_len)
 }
 
 /// Decodes a non-interlaced 8-bit `PNG` (Gray, `GrayAlpha`, RGB, or RGBA) to `RGB8`.
@@ -746,6 +775,20 @@ mod tests {
         png[last] ^= 1; // corrupt IEND CRC
         assert!(decode_png(&png).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn image_url_admission_matches_strict_base64_decode() {
+        for payload in ["AA==", "AAA=", "AAAA", "AAA/AA+A", "AAAAAA=="] {
+            let url = format!("data:image/png;base64,{payload}");
+            assert!(is_valid_image_data_url(&url));
+            assert!(decode_image_data_url_raw(&url).is_ok());
+        }
+        for payload in ["", "AB==", "AAB=", "=AAA", "AA=A", "AAAA\nAAA", "AA==AAAA"] {
+            let url = format!("data:image/png;base64,{payload}");
+            assert!(!is_valid_image_data_url(&url));
+            assert!(decode_image_data_url_raw(&url).is_err());
+        }
     }
 
     #[test]

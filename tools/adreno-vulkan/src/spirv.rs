@@ -90,7 +90,6 @@ const OP_RETURN: u16 = 253;
 const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
 const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u16 = 346;
 const OP_S_DOT: u16 = 4450;
-const OP_S_DOT_ACC_SAT: u16 = 4454;
 
 const CAPABILITY_SHADER: u32 = 1;
 const CAPABILITY_FLOAT64: u32 = 10;
@@ -1728,18 +1727,6 @@ impl ShaderBuilder {
         id
     }
 
-    fn sdot_acc_sat_packed(&mut self, a_u32: u32, b_u32: u32, acc_i32: u32) -> u32 {
-        let a_i = self.bitcast(self.i32_t, a_u32);
-        let b_i = self.bitcast(self.i32_t, b_u32);
-        let id = self.alloc_id();
-        push_inst(
-            &mut self.fn_body,
-            OP_S_DOT_ACC_SAT,
-            &[self.i32_t, id, a_i, b_i, acc_i32, PACKED_FORMAT_4X8_BIT],
-        );
-        id
-    }
-
     const fn uses_subgroup_shuffle(&self) -> bool {
         self.use_subgroup_shuffle
     }
@@ -2629,7 +2616,6 @@ where
 
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "Unifies streaming PTQ1_0 x Q8_0 dot product across K tokens (1-tok GEMV, 4-tok GEMM, and 16-tok/32-tok shared-memory GEMM)."
 )]
 fn emit_ptq1_q8_0_stream_block<const K: usize, LW, LA>(
@@ -2640,7 +2626,6 @@ fn emit_ptq1_q8_0_stream_block<const K: usize, LW, LA>(
     word_stride: u32,
     blk_act_bases: [u32; K],
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     pinned_4lane: bool,
     lane_vars: &[[u32; 4]; K],
 ) where
@@ -2682,41 +2667,22 @@ fn emit_ptq1_q8_0_stream_block<const K: usize, LW, LA>(
             if K == 1 {
                 let act_w_idx = b.uadd(blk_act_bases[0], act_w_off);
                 let aw = load_act(b, act_w_idx);
-                if use_sdot && use_sdot_acc_sat {
-                    let packed_w = swar_bias_minus_one(b, packed_trits);
-                    if pinned_4lane {
-                        lane_sums[0][lane_idx] =
-                            b.sdot_acc_sat_packed(packed_w, aw, lane_sums[0][lane_idx]);
-                    } else {
-                        isums[0] = b.sdot_acc_sat_packed(packed_w, aw, isums[0]);
-                    }
+                let dot = dot_trit_lanes_with_act(b, packed_trits, aw, use_sdot);
+                if pinned_4lane {
+                    lane_sums[0][lane_idx] = b.iadd(lane_sums[0][lane_idx], dot);
                 } else {
-                    let dot = dot_trit_lanes_with_act(b, packed_trits, aw, use_sdot);
-                    if pinned_4lane {
-                        lane_sums[0][lane_idx] = b.iadd(lane_sums[0][lane_idx], dot);
-                    } else {
-                        isums[0] = b.iadd(isums[0], dot);
-                    }
+                    isums[0] = b.iadd(isums[0], dot);
                 }
             } else if use_sdot {
                 let packed_w = swar_bias_minus_one(b, packed_trits);
                 for (k, &base) in blk_act_bases.iter().enumerate() {
                     let act_w_idx = b.uadd(base, act_w_off);
                     let aw = load_act(b, act_w_idx);
-                    if use_sdot_acc_sat {
-                        if pinned_4lane {
-                            lane_sums[k][lane_idx] =
-                                b.sdot_acc_sat_packed(packed_w, aw, lane_sums[k][lane_idx]);
-                        } else {
-                            isums[k] = b.sdot_acc_sat_packed(packed_w, aw, isums[k]);
-                        }
+                    let dot = b.sdot_packed(packed_w, aw);
+                    if pinned_4lane {
+                        lane_sums[k][lane_idx] = b.iadd(lane_sums[k][lane_idx], dot);
                     } else {
-                        let dot = b.sdot_packed(packed_w, aw);
-                        if pinned_4lane {
-                            lane_sums[k][lane_idx] = b.iadd(lane_sums[k][lane_idx], dot);
-                        } else {
-                            isums[k] = b.iadd(isums[k], dot);
-                        }
+                        isums[k] = b.iadd(isums[k], dot);
                     }
                 }
             } else {
@@ -2832,7 +2798,6 @@ pub fn ptq1_q8_0_gemv(use_sdot: bool, pinned_4lane: bool) -> Vec<u32> {
                 1,
                 [blk_act_base],
                 use_sdot,
-                false,
                 pinned_4lane,
                 &[lane_vars],
             );
@@ -3025,20 +2990,15 @@ fn dot_pq2_4digits_acc_words(
     plane_words: [u32; 4],
     init_sum: u32,
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
 ) -> u32 {
     let mut sum = init_sum;
     for (&q_word, &plane) in q.iter().zip(&plane_words) {
-        sum = if use_sdot && use_sdot_acc_sat {
-            b.sdot_acc_sat_packed(q_word, plane, sum)
+        let dot = if use_sdot {
+            b.sdot_packed(q_word, plane)
         } else {
-            let dot = if use_sdot {
-                b.sdot_packed(q_word, plane)
-            } else {
-                portable_dot4_u8_packed4_s8(b, q_word, plane)
-            };
-            b.iadd(sum, dot)
+            portable_dot4_u8_packed4_s8(b, q_word, plane)
         };
+        sum = b.iadd(sum, dot);
     }
     sum
 }
@@ -3050,7 +3010,6 @@ fn dot_pq2_4digits_acc_from_loader<L>(
     act_words_base: u32,
     init_sum: u32,
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
 ) -> u32
 where
     L: FnMut(&mut ShaderBuilder, u32) -> u32,
@@ -3060,7 +3019,7 @@ where
         let act_idx = b.uadd(act_words_base, d_off);
         load_word(b, act_idx)
     });
-    dot_pq2_4digits_acc_words(b, q, plane_words, init_sum, use_sdot, use_sdot_acc_sat)
+    dot_pq2_4digits_acc_words(b, q, plane_words, init_sum, use_sdot)
 }
 
 fn store_maybe_residual_f32(
@@ -3251,7 +3210,6 @@ fn eval_pq2_q8k_uvec4_blocks<const N: usize>(
     weights: [Pq2WeightBlock; N],
     acc_vars: [u32; N],
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     fused: bool,
 ) {
     let c9 = b.const_u32(9);
@@ -3272,14 +3230,7 @@ fn eval_pq2_q8k_uvec4_blocks<const N: usize>(
             let w_vec = if word_j < 4 { w.w_vec0 } else { w.w_vec1 };
             let pq_word = b.composite_extract(b.u32_t, w_vec, w_comp);
             let q = coalesced_pq2_unpack_4digits(b, pq_word);
-            int_sums[k] = dot_pq2_4digits_acc_words(
-                b,
-                q,
-                plane_words,
-                int_sums[k],
-                use_sdot,
-                use_sdot_acc_sat,
-            );
+            int_sums[k] = dot_pq2_4digits_acc_words(b, q, plane_words, int_sums[k], use_sdot);
         }
     }
 
@@ -3312,21 +3263,6 @@ fn eval_pq2_q8k_uvec4_blocks<const N: usize>(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn pq2_q8k_gemv_coalesced(use_sdot: bool, fused: bool, has_residual: bool) -> Vec<u32> {
-    pq2_q8k_gemv_coalesced_with_acc_sat(use_sdot, false, fused, has_residual)
-}
-
-/// Emits coalesced 64-row `PQ2_0` × 4-plane `Q8_K` GEMV SPIR-V 1.6 words with optional `OpSDotAccSat`.
-#[must_use]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "Four orthogonal shader specialization flags (sdot, acc_sat, fused, residual)."
-)]
-pub fn pq2_q8k_gemv_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-    fused: bool,
-    has_residual: bool,
-) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
@@ -3381,7 +3317,6 @@ pub fn pq2_q8k_gemv_coalesced_with_acc_sat(
                     [w],
                     [acc_var],
                     use_sdot,
-                    use_sdot_acc_sat,
                     fused,
                 );
             },
@@ -3403,21 +3338,6 @@ pub fn pq2_q8k_gemv_coalesced_with_acc_sat(
 /// Push constants (`4 Ã— u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn pq2_q8k_gemm_4tok_coalesced(use_sdot: bool, fused: bool, has_residual: bool) -> Vec<u32> {
-    pq2_q8k_gemm_4tok_coalesced_with_acc_sat(use_sdot, false, fused, has_residual)
-}
-
-/// Emits coalesced 64-row × 4-token `PQ2_0` × 4-plane `Q8_K` GEMM SPIR-V 1.6 words with optional `OpSDotAccSat`.
-#[must_use]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "Four orthogonal shader specialization flags (sdot, acc_sat, fused, residual)."
-)]
-pub fn pq2_q8k_gemm_4tok_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-    fused: bool,
-    has_residual: bool,
-) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::U32, AccessMode::ReadOnly);
@@ -3492,7 +3412,6 @@ pub fn pq2_q8k_gemm_4tok_coalesced_with_acc_sat(
                         plane_base,
                         int_sums[t_idx],
                         use_sdot,
-                        use_sdot_acc_sat,
                     );
                 }
             }
@@ -3531,10 +3450,6 @@ pub fn pq2_q8k_gemm_4tok_coalesced_with_acc_sat(
     b.finish()
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Evaluates 1 or 2 (gate/up) PQ2_0 × Q8_0 blocks in lockstep loading each uniform act uvec4 once on demand."
-)]
 fn eval_pq2_q8_0_uvec4_blocks<const N: usize>(
     b: &mut ShaderBuilder,
     act_buf: u32,
@@ -3543,7 +3458,6 @@ fn eval_pq2_q8_0_uvec4_blocks<const N: usize>(
     weights: [Pq2WeightBlock; N],
     acc_vars: [u32; N],
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
 ) {
     let f_zero = b.const_f32(0.0);
     let c8 = b.const_u32(8);
@@ -3581,18 +3495,13 @@ fn eval_pq2_q8_0_uvec4_blocks<const N: usize>(
                 let b2 = b.ushr(pq_word, c16);
                 let b3 = b.ushr(pq_word, c24);
                 for (raw_byte, act_w) in [b0, b1, b2, b3].into_iter().zip(act_words) {
-                    grp_ints[k] = if use_sdot && use_sdot_acc_sat {
+                    let dot = if use_sdot {
                         let packed = swar_pack_4x2bit_to_4xi8(b, raw_byte);
-                        b.sdot_acc_sat_packed(packed, act_w, grp_ints[k])
+                        b.sdot_packed(packed, act_w)
                     } else {
-                        let dot = if use_sdot {
-                            let packed = swar_pack_4x2bit_to_4xi8(b, raw_byte);
-                            b.sdot_packed(packed, act_w)
-                        } else {
-                            portable_dot4_from_2bit_byte(b, raw_byte, act_w)
-                        };
-                        b.iadd(grp_ints[k], dot)
+                        portable_dot4_from_2bit_byte(b, raw_byte, act_w)
                     };
+                    grp_ints[k] = b.iadd(grp_ints[k], dot);
                 }
             }
         }
@@ -3622,12 +3531,6 @@ fn eval_pq2_q8_0_uvec4_blocks<const N: usize>(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn pq2_q8_0_gemv_coalesced(use_sdot: bool) -> Vec<u32> {
-    pq2_q8_0_gemv_coalesced_with_acc_sat(use_sdot, false)
-}
-
-/// Emits coalesced 64-row `PQ2_0` × `Q8_0` GEMV SPIR-V 1.6 words with optional `OpSDotAccSat`.
-#[must_use]
-pub fn pq2_q8_0_gemv_coalesced_with_acc_sat(use_sdot: bool, use_sdot_acc_sat: bool) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
@@ -3681,7 +3584,6 @@ pub fn pq2_q8_0_gemv_coalesced_with_acc_sat(use_sdot: bool, use_sdot_acc_sat: bo
                     [w],
                     [acc_var],
                     use_sdot,
-                    use_sdot_acc_sat,
                 );
             },
         );
@@ -3708,7 +3610,6 @@ fn pq2_q8_0_4tok_group_step(
     blk_act_bases: [u32; 4],
     grp: u32,
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     block_sums: &mut [u32; 4],
 ) {
     let c1 = b.const_u32(1);
@@ -3749,12 +3650,8 @@ fn pq2_q8_0_4tok_group_step(
                 let a3 = b.uadd(a0, c3);
                 for (pb, ai) in packed_bytes.iter().zip([a0, a1, a2, a3]) {
                     let aw = b.load_sb_u32(act_buf, ai);
-                    if use_sdot_acc_sat {
-                        grp_ints[k] = b.sdot_acc_sat_packed(*pb, aw, grp_ints[k]);
-                    } else {
-                        let dot = b.sdot_packed(*pb, aw);
-                        grp_ints[k] = b.iadd(grp_ints[k], dot);
-                    }
+                    let dot = b.sdot_packed(*pb, aw);
+                    grp_ints[k] = b.iadd(grp_ints[k], dot);
                 }
             }
         } else {
@@ -3787,15 +3684,6 @@ fn pq2_q8_0_4tok_group_step(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn pq2_q8_0_gemm_4tok_coalesced(use_sdot: bool) -> Vec<u32> {
-    pq2_q8_0_gemm_4tok_coalesced_with_acc_sat(use_sdot, false)
-}
-
-/// Emits coalesced 64-row `×` 4-token `PQ2_0` `×` `Q8_0` GEMM SPIR-V 1.6 words with optional `OpSDotAccSat`.
-#[must_use]
-pub fn pq2_q8_0_gemm_4tok_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::U32, AccessMode::ReadOnly);
@@ -3862,7 +3750,6 @@ pub fn pq2_q8_0_gemm_4tok_coalesced_with_acc_sat(
                     blk_act_bases,
                     grp,
                     use_sdot,
-                    use_sdot_acc_sat,
                     &mut block_sums,
                 );
             }
@@ -3923,7 +3810,6 @@ fn eval_q8_0_uvec4_block_on_demand(
     tok_act_vec_base: u32,
     weights: &Q8_0WeightBlock,
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
 ) -> u32 {
     let c1 = b.const_u32(1);
     let c2 = b.const_u32(2);
@@ -3944,16 +3830,12 @@ fn eval_q8_0_uvec4_block_on_demand(
         for comp in 0_u32..4 {
             let w_word = b.composite_extract(b.u32_t, w_vec, comp);
             let act_word = b.composite_extract(b.u32_t, aw_vec, comp);
-            isum = if use_sdot && use_sdot_acc_sat {
-                b.sdot_acc_sat_packed(w_word, act_word, isum)
+            let dot = if use_sdot {
+                b.sdot_packed(w_word, act_word)
             } else {
-                let dot = if use_sdot {
-                    b.sdot_packed(w_word, act_word)
-                } else {
-                    portable_dot4_packed4_s8(b, w_word, act_word)
-                };
-                b.iadd(isum, dot)
+                portable_dot4_packed4_s8(b, w_word, act_word)
             };
+            isum = b.iadd(isum, dot);
         }
     }
 
@@ -3973,12 +3855,6 @@ fn eval_q8_0_uvec4_block_on_demand(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn q8_0_q8_0_gemv_coalesced(use_sdot: bool) -> Vec<u32> {
-    q8_0_q8_0_gemv_coalesced_with_acc_sat(use_sdot, false)
-}
-
-/// Emits coalesced 64-row `Q8_0` × `Q8_0` GEMV SPIR-V 1.6 words with optional `OpSDotAccSat`.
-#[must_use]
-pub fn q8_0_q8_0_gemv_coalesced_with_acc_sat(use_sdot: bool, use_sdot_acc_sat: bool) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
@@ -4030,7 +3906,6 @@ pub fn q8_0_q8_0_gemv_coalesced_with_acc_sat(use_sdot: bool, use_sdot_acc_sat: b
                     tok_act_vec_base,
                     &weights,
                     use_sdot,
-                    use_sdot_acc_sat,
                 );
                 let prev = b.load_var_f32(acc_var);
                 let next = b.fadd_nc(prev, contrib);
@@ -4060,7 +3935,6 @@ fn q8_0_q8_0_4tok_block_step(
     act_buf: u32,
     blk_act_bases: [u32; 4],
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     acc_vars: [u32; 4],
 ) {
     let act_scales = blk_act_bases.map(|gb| {
@@ -4082,12 +3956,8 @@ fn q8_0_q8_0_4tok_block_step(
             for (k, &gb) in blk_act_bases.iter().enumerate() {
                 let act_idx = b.uadd(gb, act_off);
                 let aw = b.load_sb_u32(act_buf, act_idx);
-                if use_sdot_acc_sat {
-                    int_sums[k] = b.sdot_acc_sat_packed(w_word, aw, int_sums[k]);
-                } else {
-                    let dot = b.sdot_packed(w_word, aw);
-                    int_sums[k] = b.iadd(int_sums[k], dot);
-                }
+                let dot = b.sdot_packed(w_word, aw);
+                int_sums[k] = b.iadd(int_sums[k], dot);
             }
         } else {
             let weights_i32 = unpack_packed4_s8_to_i32(b, w_word);
@@ -4117,15 +3987,6 @@ fn q8_0_q8_0_4tok_block_step(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn q8_0_q8_0_gemm_4tok_coalesced(use_sdot: bool) -> Vec<u32> {
-    q8_0_q8_0_gemm_4tok_coalesced_with_acc_sat(use_sdot, false)
-}
-
-/// Emits coalesced 64-row × 4-token `Q8_0` × `Q8_0` GEMM SPIR-V 1.6 words with optional `OpSDotAccSat`.
-#[must_use]
-pub fn q8_0_q8_0_gemm_4tok_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::U32, AccessMode::ReadOnly);
@@ -4189,7 +4050,6 @@ pub fn q8_0_q8_0_gemm_4tok_coalesced_with_acc_sat(
                 act_buf,
                 blk_act_bases,
                 use_sdot,
-                use_sdot_acc_sat,
                 acc_vars,
             );
         });
@@ -4294,25 +4154,15 @@ fn accum_ptq1_trits_with_act(
     aw: u32,
     lane_idx: usize,
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     pinned_4lane: bool,
     lane_sums: &mut [u32; 4],
     isum: &mut u32,
 ) {
-    if use_sdot && use_sdot_acc_sat {
-        let packed_w = swar_bias_minus_one(b, packed_trits);
-        if pinned_4lane {
-            lane_sums[lane_idx] = b.sdot_acc_sat_packed(packed_w, aw, lane_sums[lane_idx]);
-        } else {
-            *isum = b.sdot_acc_sat_packed(packed_w, aw, *isum);
-        }
+    let dot = dot_trit_lanes_with_act(b, packed_trits, aw, use_sdot);
+    if pinned_4lane {
+        lane_sums[lane_idx] = b.iadd(lane_sums[lane_idx], dot);
     } else {
-        let dot = dot_trit_lanes_with_act(b, packed_trits, aw, use_sdot);
-        if pinned_4lane {
-            lane_sums[lane_idx] = b.iadd(lane_sums[lane_idx], dot);
-        } else {
-            *isum = b.iadd(*isum, dot);
-        }
+        *isum = b.iadd(*isum, dot);
     }
 }
 
@@ -4356,7 +4206,6 @@ fn eval_ptq1_q8_0_uvec4_gemv_block(
     blk: u32,
     w_words: &[u32; 7],
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     pinned_4lane: bool,
     lane_vars: &[u32; 4],
 ) {
@@ -4395,7 +4244,6 @@ fn eval_ptq1_q8_0_uvec4_gemv_block(
                 aw,
                 lane_idx,
                 use_sdot,
-                use_sdot_acc_sat,
                 pinned_4lane,
                 &mut lane_sums,
                 &mut isum,
@@ -4448,7 +4296,6 @@ fn eval_ptq1_q8_0_dual_uvec4_gemv_block(
     tok_act_vec_base: u32,
     blk: u32,
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     pinned_4lane: bool,
     gate_vars: &[u32; 4],
     up_vars: &[u32; 4],
@@ -4495,7 +4342,6 @@ fn eval_ptq1_q8_0_dual_uvec4_gemv_block(
                 aw,
                 lane_idx,
                 use_sdot,
-                use_sdot_acc_sat,
                 pinned_4lane,
                 &mut g_lane_sums,
                 &mut g_isum,
@@ -4506,7 +4352,6 @@ fn eval_ptq1_q8_0_dual_uvec4_gemv_block(
                 aw,
                 lane_idx,
                 use_sdot,
-                use_sdot_acc_sat,
                 pinned_4lane,
                 &mut u_lane_sums,
                 &mut u_isum,
@@ -4558,16 +4403,6 @@ fn eval_ptq1_q8_0_dual_uvec4_gemv_block(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn ptq1_q8_0_gemv_coalesced(use_sdot: bool, pinned_4lane: bool) -> Vec<u32> {
-    ptq1_q8_0_gemv_coalesced_with_acc_sat(use_sdot, false, pinned_4lane)
-}
-
-/// Emits coalesced 64-row `PTQ1_0` × `Q8_0` GEMV SPIR-V 1.6 words with optional `OpSDotAccSat`.
-#[must_use]
-pub fn ptq1_q8_0_gemv_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-    pinned_4lane: bool,
-) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::U32, AccessMode::ReadOnly);
@@ -4632,7 +4467,6 @@ pub fn ptq1_q8_0_gemv_coalesced_with_acc_sat(
                     w.blk,
                     &w.w_words,
                     use_sdot,
-                    use_sdot_acc_sat,
                     pinned_4lane,
                     &lane_vars,
                 );
@@ -4655,16 +4489,6 @@ pub fn ptq1_q8_0_gemv_coalesced_with_acc_sat(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn ptq1_q8_0_gemm_4tok_coalesced(use_sdot: bool, pinned_4lane: bool) -> Vec<u32> {
-    ptq1_q8_0_gemm_4tok_coalesced_with_acc_sat(use_sdot, false, pinned_4lane)
-}
-
-/// Emits coalesced 64-row × 4-token `PTQ1_0` × `Q8_0` GEMM SPIR-V 1.6 words with optional `OpSDotAccSat`.
-#[must_use]
-pub fn ptq1_q8_0_gemm_4tok_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-    pinned_4lane: bool,
-) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::U32, AccessMode::ReadOnly);
@@ -4739,7 +4563,6 @@ pub fn ptq1_q8_0_gemm_4tok_coalesced_with_acc_sat(
                 64,
                 blk_act_bases,
                 use_sdot,
-                use_sdot_acc_sat,
                 pinned_4lane,
                 &lane_vars,
             );
@@ -4766,12 +4589,6 @@ pub fn ptq1_q8_0_gemm_4tok_coalesced_with_acc_sat(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn ptq1_q8k_gemv_coalesced(use_sdot: bool) -> Vec<u32> {
-    ptq1_q8k_gemv_coalesced_with_acc_sat(use_sdot, false)
-}
-
-/// Emits coalesced 64-row `PTQ1_0` × `Q8_K` GEMV SPIR-V 1.6 words with optional `OpSDotAccSat`.
-#[must_use]
-pub fn ptq1_q8k_gemv_coalesced_with_acc_sat(use_sdot: bool, use_sdot_acc_sat: bool) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::U32, AccessMode::ReadOnly);
@@ -4839,13 +4656,8 @@ pub fn ptq1_q8k_gemv_coalesced_with_acc_sat(use_sdot: bool, use_sdot_acc_sat: bo
                     let act_idx = b.uadd(act_vals_base, off_c);
                     let act_w = b.load_sb_u32(act_buf, act_idx);
                     let prev = b.load_var_i32(sum_var);
-                    let next = if use_sdot && use_sdot_acc_sat {
-                        let packed_w = swar_bias_minus_one(b, lanes);
-                        b.sdot_acc_sat_packed(packed_w, act_w, prev)
-                    } else {
-                        let dot = dot_trit_lanes_with_act(b, lanes, act_w, use_sdot);
-                        b.iadd(prev, dot)
-                    };
+                    let dot = dot_trit_lanes_with_act(b, lanes, act_w, use_sdot);
+                    let next = b.iadd(prev, dot);
                     b.store_var(sum_var, next);
                 },
             );
@@ -4876,28 +4688,7 @@ pub fn ptq1_q8k_gemv_coalesced_with_acc_sat(use_sdot: bool, use_sdot_acc_sat: bo
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn pq2_q8k_gemm_16tok_coalesced(use_sdot: bool, fused: bool, has_residual: bool) -> Vec<u32> {
-    pq2_q8k_gemm_16tok_coalesced_with_acc_sat(use_sdot, false, fused, has_residual)
-}
-
-/// Emits 16-token double-buffered `uvec4` shared-weight `PQ2_0` × 4-plane `Q8_K` prefill GEMM SPIR-V 1.6 (`(64, 8, 1)`) with optional `OpSDotAccSat`.
-#[must_use]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "Four orthogonal shader specialization flags (sdot, acc_sat, fused, residual)."
-)]
-pub fn pq2_q8k_gemm_16tok_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-    fused: bool,
-    has_residual: bool,
-) -> Vec<u32> {
-    emit_pq2_q8k_ntok_gemm::<2>(
-        use_sdot,
-        use_sdot_acc_sat,
-        fused,
-        has_residual,
-        NtokTileOrder::RowFirst,
-    )
+    emit_pq2_q8k_ntok_gemm::<2>(use_sdot, fused, has_residual, NtokTileOrder::RowFirst)
 }
 
 /// Emits 16-token double-buffered `uvec4` shared-weight `Q8_0` × `Q8_0` prefill GEMM SPIR-V 1.6 words (`(64, 8, 1)`).
@@ -4908,16 +4699,7 @@ pub fn pq2_q8k_gemm_16tok_coalesced_with_acc_sat(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn q8_0_q8_0_gemm_16tok_coalesced(use_sdot: bool) -> Vec<u32> {
-    q8_0_q8_0_gemm_16tok_coalesced_with_acc_sat(use_sdot, false)
-}
-
-/// Emits 16-token double-buffered `uvec4` shared-weight `Q8_0` × `Q8_0` prefill GEMM SPIR-V 1.6 words with optional `OpSDotAccSat`.
-#[must_use]
-pub fn q8_0_q8_0_gemm_16tok_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-) -> Vec<u32> {
-    emit_q8_0_q8_0_ntok_gemm::<2>(use_sdot, use_sdot_acc_sat, NtokTileOrder::RowFirst)
+    emit_q8_0_q8_0_ntok_gemm::<2>(use_sdot, NtokTileOrder::RowFirst)
 }
 
 /// Emits 16-token double-buffered `uvec4` shared-weight `PTQ1_0` × `Q8_0` prefill GEMM SPIR-V 1.6 words (`(64, 8, 1)`).
@@ -4928,22 +4710,7 @@ pub fn q8_0_q8_0_gemm_16tok_coalesced_with_acc_sat(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn ptq1_q8_0_gemm_16tok_coalesced(use_sdot: bool, pinned_4lane: bool) -> Vec<u32> {
-    ptq1_q8_0_gemm_16tok_coalesced_with_acc_sat(use_sdot, false, pinned_4lane)
-}
-
-/// Emits 16-token double-buffered `uvec4` shared-weight `PTQ1_0` × `Q8_0` prefill GEMM SPIR-V 1.6 words (`(64, 8, 1)`) with optional `OpSDotAccSat`.
-#[must_use]
-pub fn ptq1_q8_0_gemm_16tok_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-    pinned_4lane: bool,
-) -> Vec<u32> {
-    emit_ptq1_q8_0_ntok_gemm::<2>(
-        use_sdot,
-        use_sdot_acc_sat,
-        pinned_4lane,
-        NtokTileOrder::RowFirst,
-    )
+    emit_ptq1_q8_0_ntok_gemm::<2>(use_sdot, pinned_4lane, NtokTileOrder::RowFirst)
 }
 
 struct WorkgroupMultiTokIds<const K: usize> {
@@ -5318,7 +5085,6 @@ fn emit_pq2_q8k_ntok_block<const K: usize>(
     act_blk_vec_bases: [u32; K],
     acc_vars: [u32; K],
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     fused: bool,
 ) {
     let (w_scale, w_vec0, w_vec1) =
@@ -5337,16 +5103,12 @@ fn emit_pq2_q8k_ntok_block<const K: usize>(
             for (digit, &q_word) in q.iter().enumerate() {
                 let comp = u32::try_from(digit).unwrap_or(0);
                 let plane = b.composite_extract(b.u32_t, plane_vec, comp);
-                *isum = if use_sdot && use_sdot_acc_sat {
-                    b.sdot_acc_sat_packed(q_word, plane, *isum)
+                let dot = if use_sdot {
+                    b.sdot_packed(q_word, plane)
                 } else {
-                    let dot = if use_sdot {
-                        b.sdot_packed(q_word, plane)
-                    } else {
-                        portable_dot4_u8_packed4_s8(b, q_word, plane)
-                    };
-                    b.iadd(*isum, dot)
+                    portable_dot4_u8_packed4_s8(b, q_word, plane)
                 };
+                *isum = b.iadd(*isum, dot);
             }
         }
     }
@@ -5371,13 +5133,8 @@ fn emit_pq2_q8k_ntok_block<const K: usize>(
     }
 }
 
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "Double-buffered shared-weight N-token PQ2 x Q8K GEMM with four orthogonal specialization flags and grid ordering."
-)]
 fn emit_pq2_q8k_ntok_gemm<const K: usize>(
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     fused: bool,
     has_residual: bool,
     tile_order: NtokTileOrder,
@@ -5417,7 +5174,6 @@ fn emit_pq2_q8k_ntok_gemm<const K: usize>(
                     act_blk_vec_bases,
                     acc_vars,
                     use_sdot,
-                    use_sdot_acc_sat,
                     fused,
                 );
             },
@@ -5439,24 +5195,8 @@ fn emit_pq2_q8k_ntok_gemm<const K: usize>(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn pq2_q8k_gemm_32tok_coalesced(use_sdot: bool, fused: bool, has_residual: bool) -> Vec<u32> {
-    pq2_q8k_gemm_32tok_coalesced_with_acc_sat(use_sdot, false, fused, has_residual)
-}
-
-/// Emits 32-token double-buffered `uvec4` shared-weight `PQ2_0` × 4-plane `Q8_K` prefill GEMM SPIR-V 1.6 with optional `OpSDotAccSat`.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "Double-buffered shared-weight 32-token PQ2 x Q8K GEMM with wave-uniform uvec4 activation loads, SSA accumulators, and four orthogonal specialization flags."
-)]
-#[must_use]
-pub fn pq2_q8k_gemm_32tok_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-    fused: bool,
-    has_residual: bool,
-) -> Vec<u32> {
     emit_pq2_q8k_ntok_gemm::<4>(
         use_sdot,
-        use_sdot_acc_sat,
         fused,
         has_residual,
         NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND),
@@ -5476,7 +5216,6 @@ fn emit_q8_0_q8_0_ntok_block<const K: usize>(
     act_blk_vec_bases: [u32; K],
     acc_vars: [u32; K],
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
 ) {
     let c1 = b.const_u32(1);
     let c2 = b.const_u32(2);
@@ -5496,16 +5235,12 @@ fn emit_q8_0_q8_0_ntok_block<const K: usize>(
             let aw_vec = b.load_sb_uvec4(act_buf, aw_idx);
             for (comp, &w_word) in w_words.iter().enumerate() {
                 let aw = b.composite_extract(b.u32_t, aw_vec, u32::try_from(comp).unwrap_or(0));
-                *isum = if use_sdot && use_sdot_acc_sat {
-                    b.sdot_acc_sat_packed(w_word, aw, *isum)
+                let dot = if use_sdot {
+                    b.sdot_packed(w_word, aw)
                 } else {
-                    let dot = if use_sdot {
-                        b.sdot_packed(w_word, aw)
-                    } else {
-                        portable_dot4_packed4_s8(b, w_word, aw)
-                    };
-                    b.iadd(*isum, dot)
+                    portable_dot4_packed4_s8(b, w_word, aw)
                 };
+                *isum = b.iadd(*isum, dot);
             }
         }
     }
@@ -5523,11 +5258,7 @@ fn emit_q8_0_q8_0_ntok_block<const K: usize>(
     }
 }
 
-fn emit_q8_0_q8_0_ntok_gemm<const K: usize>(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-    tile_order: NtokTileOrder,
-) -> Vec<u32> {
+fn emit_q8_0_q8_0_ntok_gemm<const K: usize>(use_sdot: bool, tile_order: NtokTileOrder) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
@@ -5562,7 +5293,6 @@ fn emit_q8_0_q8_0_ntok_gemm<const K: usize>(
                     act_blk_vec_bases,
                     acc_vars,
                     use_sdot,
-                    use_sdot_acc_sat,
                 );
             },
         );
@@ -5583,20 +5313,7 @@ fn emit_q8_0_q8_0_ntok_gemm<const K: usize>(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn q8_0_q8_0_gemm_32tok_coalesced(use_sdot: bool) -> Vec<u32> {
-    q8_0_q8_0_gemm_32tok_coalesced_with_acc_sat(use_sdot, false)
-}
-
-/// Emits 32-token double-buffered `uvec4` shared-weight `Q8_0` × `Q8_0` prefill GEMM SPIR-V 1.6 with optional `OpSDotAccSat`.
-#[must_use]
-pub fn q8_0_q8_0_gemm_32tok_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-) -> Vec<u32> {
-    emit_q8_0_q8_0_ntok_gemm::<4>(
-        use_sdot,
-        use_sdot_acc_sat,
-        NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND),
-    )
+    emit_q8_0_q8_0_ntok_gemm::<4>(use_sdot, NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND))
 }
 
 #[expect(
@@ -5612,7 +5329,6 @@ fn emit_pq2_q8_0_ntok_block<const K: usize>(
     act_blk_vec_bases: [u32; K],
     acc_vars: [u32; K],
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
 ) {
     let f_zero = b.const_f32(0.0);
     let c8 = b.const_u32(8);
@@ -5644,12 +5360,8 @@ fn emit_pq2_q8_0_ntok_block<const K: usize>(
                     for (comp, &pb) in packed_bytes.iter().enumerate() {
                         let comp_u32 = u32::try_from(comp).unwrap_or(0);
                         let aw = b.composite_extract(b.u32_t, aw_vec, comp_u32);
-                        if use_sdot_acc_sat {
-                            *grp_int = b.sdot_acc_sat_packed(pb, aw, *grp_int);
-                        } else {
-                            let dot = b.sdot_packed(pb, aw);
-                            *grp_int = b.iadd(*grp_int, dot);
-                        }
+                        let dot = b.sdot_packed(pb, aw);
+                        *grp_int = b.iadd(*grp_int, dot);
                     }
                 }
             } else {
@@ -5687,11 +5399,7 @@ fn emit_pq2_q8_0_ntok_block<const K: usize>(
     }
 }
 
-fn emit_pq2_q8_0_ntok_gemm<const K: usize>(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-    tile_order: NtokTileOrder,
-) -> Vec<u32> {
+fn emit_pq2_q8_0_ntok_gemm<const K: usize>(use_sdot: bool, tile_order: NtokTileOrder) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
@@ -5726,7 +5434,6 @@ fn emit_pq2_q8_0_ntok_gemm<const K: usize>(
                     act_blk_vec_bases,
                     acc_vars,
                     use_sdot,
-                    use_sdot_acc_sat,
                 );
             },
         );
@@ -5747,16 +5454,7 @@ fn emit_pq2_q8_0_ntok_gemm<const K: usize>(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn pq2_q8_0_gemm_16tok_coalesced(use_sdot: bool) -> Vec<u32> {
-    pq2_q8_0_gemm_16tok_coalesced_with_acc_sat(use_sdot, false)
-}
-
-/// Emits 16-token double-buffered `uvec4` shared-weight `PQ2_0` × `Q8_0` prefill GEMM SPIR-V 1.6 with optional `OpSDotAccSat`.
-#[must_use]
-pub fn pq2_q8_0_gemm_16tok_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-) -> Vec<u32> {
-    emit_pq2_q8_0_ntok_gemm::<2>(use_sdot, use_sdot_acc_sat, NtokTileOrder::RowFirst)
+    emit_pq2_q8_0_ntok_gemm::<2>(use_sdot, NtokTileOrder::RowFirst)
 }
 
 /// Emits 32-token double-buffered `uvec4` shared-weight `PQ2_0` × `Q8_0` prefill GEMM SPIR-V 1.6 (`(64, 8, 1)`).
@@ -5767,20 +5465,7 @@ pub fn pq2_q8_0_gemm_16tok_coalesced_with_acc_sat(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn pq2_q8_0_gemm_32tok_coalesced(use_sdot: bool) -> Vec<u32> {
-    pq2_q8_0_gemm_32tok_coalesced_with_acc_sat(use_sdot, false)
-}
-
-/// Emits 32-token double-buffered `uvec4` shared-weight `PQ2_0` × `Q8_0` prefill GEMM SPIR-V 1.6 with optional `OpSDotAccSat`.
-#[must_use]
-pub fn pq2_q8_0_gemm_32tok_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-) -> Vec<u32> {
-    emit_pq2_q8_0_ntok_gemm::<4>(
-        use_sdot,
-        use_sdot_acc_sat,
-        NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND),
-    )
+    emit_pq2_q8_0_ntok_gemm::<4>(use_sdot, NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND))
 }
 
 #[expect(
@@ -5796,7 +5481,6 @@ fn emit_ptq1_q8_0_ntok_block<const K: usize>(
     lane: u32,
     act_blk_vec_bases: [u32; K],
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     pinned_4lane: bool,
     lane_vars: &[[u32; 4]; K],
 ) {
@@ -5854,20 +5538,11 @@ fn emit_ptq1_q8_0_ntok_block<const K: usize>(
                         for (sub, &packed_w) in packed_ws.iter().enumerate() {
                             let comp_u32 = u32::try_from(sub).unwrap_or(0);
                             let aw = b.composite_extract(b.u32_t, aw_vec, comp_u32);
-                            if use_sdot_acc_sat {
-                                if pinned_4lane {
-                                    lane_sums[k][sub] =
-                                        b.sdot_acc_sat_packed(packed_w, aw, lane_sums[k][sub]);
-                                } else {
-                                    isums[k] = b.sdot_acc_sat_packed(packed_w, aw, isums[k]);
-                                }
+                            let dot = b.sdot_packed(packed_w, aw);
+                            if pinned_4lane {
+                                lane_sums[k][sub] = b.iadd(lane_sums[k][sub], dot);
                             } else {
-                                let dot = b.sdot_packed(packed_w, aw);
-                                if pinned_4lane {
-                                    lane_sums[k][sub] = b.iadd(lane_sums[k][sub], dot);
-                                } else {
-                                    isums[k] = b.iadd(isums[k], dot);
-                                }
+                                isums[k] = b.iadd(isums[k], dot);
                             }
                         }
                     }
@@ -5927,7 +5602,6 @@ fn emit_ptq1_q8_0_ntok_block<const K: usize>(
 
 fn emit_ptq1_q8_0_ntok_gemm<const K: usize>(
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     pinned_4lane: bool,
     tile_order: NtokTileOrder,
 ) -> Vec<u32> {
@@ -5980,7 +5654,6 @@ fn emit_ptq1_q8_0_ntok_gemm<const K: usize>(
                     ids.lane,
                     act_blk_vec_bases,
                     use_sdot,
-                    use_sdot_acc_sat,
                     pinned_4lane,
                     &lane_vars,
                 );
@@ -6003,19 +5676,8 @@ fn emit_ptq1_q8_0_ntok_gemm<const K: usize>(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn ptq1_q8_0_gemm_32tok_coalesced(use_sdot: bool, pinned_4lane: bool) -> Vec<u32> {
-    ptq1_q8_0_gemm_32tok_coalesced_with_acc_sat(use_sdot, false, pinned_4lane)
-}
-
-/// Emits 32-token double-buffered `uvec4` shared-weight `PTQ1_0` × `Q8_0` prefill GEMM SPIR-V 1.6 with optional `OpSDotAccSat`.
-#[must_use]
-pub fn ptq1_q8_0_gemm_32tok_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-    pinned_4lane: bool,
-) -> Vec<u32> {
     emit_ptq1_q8_0_ntok_gemm::<4>(
         use_sdot,
-        use_sdot_acc_sat,
         pinned_4lane,
         NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND),
     )
@@ -6117,21 +5779,6 @@ fn finalize_splitk_store(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn pq2_q8k_gemv_splitk(use_sdot: bool, fused: bool, has_residual: bool) -> Vec<u32> {
-    pq2_q8k_gemv_splitk_with_acc_sat(use_sdot, false, fused, has_residual)
-}
-
-/// Emits intra-workgroup 4-way Split-K coalesced `PQ2_0` × 4-plane `Q8_K` GEMV (`(64, 4, 1)`) with optional `OpSDotAccSat`.
-#[must_use]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "Four orthogonal shader specialization flags (sdot, acc_sat, fused, residual)."
-)]
-pub fn pq2_q8k_gemv_splitk_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-    fused: bool,
-    has_residual: bool,
-) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
@@ -6172,7 +5819,6 @@ pub fn pq2_q8k_gemv_splitk_with_acc_sat(
                         [w],
                         [acc_var],
                         use_sdot,
-                        use_sdot_acc_sat,
                         fused,
                     );
                 },
@@ -6192,12 +5838,6 @@ pub fn pq2_q8k_gemv_splitk_with_acc_sat(
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn pq2_q8_0_gemv_splitk(use_sdot: bool) -> Vec<u32> {
-    pq2_q8_0_gemv_splitk_with_acc_sat(use_sdot, false)
-}
-
-/// Emits intra-workgroup 4-way Split-K coalesced `PQ2_0` × `Q8_0` GEMV (`(64, 4, 1)`) with optional `OpSDotAccSat`.
-#[must_use]
-pub fn pq2_q8_0_gemv_splitk_with_acc_sat(use_sdot: bool, use_sdot_acc_sat: bool) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
@@ -6237,7 +5877,6 @@ pub fn pq2_q8_0_gemv_splitk_with_acc_sat(use_sdot: bool, use_sdot_acc_sat: bool)
                         [w],
                         [acc_var],
                         use_sdot,
-                        use_sdot_acc_sat,
                     );
                 },
             );
@@ -6256,12 +5895,6 @@ pub fn pq2_q8_0_gemv_splitk_with_acc_sat(use_sdot: bool, use_sdot_acc_sat: bool)
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn q8_0_q8_0_gemv_splitk(use_sdot: bool) -> Vec<u32> {
-    q8_0_q8_0_gemv_splitk_with_acc_sat(use_sdot, false)
-}
-
-/// Emits intra-workgroup 4-way Split-K coalesced `Q8_0` × `Q8_0` GEMV (`(64, 4, 1)`) with optional `OpSDotAccSat`.
-#[must_use]
-pub fn q8_0_q8_0_gemv_splitk_with_acc_sat(use_sdot: bool, use_sdot_acc_sat: bool) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
@@ -6299,7 +5932,6 @@ pub fn q8_0_q8_0_gemv_splitk_with_acc_sat(use_sdot: bool, use_sdot_acc_sat: bool
                         tok_act_vec_base,
                         &weights,
                         use_sdot,
-                        use_sdot_acc_sat,
                     );
                     let prev = b.load_var_f32(acc_var);
                     let next = b.fadd_nc(prev, contrib);
@@ -6321,16 +5953,6 @@ pub fn q8_0_q8_0_gemv_splitk_with_acc_sat(use_sdot: bool, use_sdot_acc_sat: bool
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn ptq1_q8_0_gemv_splitk(use_sdot: bool, pinned_4lane: bool) -> Vec<u32> {
-    ptq1_q8_0_gemv_splitk_with_acc_sat(use_sdot, false, pinned_4lane)
-}
-
-/// Emits intra-workgroup 4-way Split-K coalesced `PTQ1_0` × `Q8_0` GEMV (`(64, 4, 1)`) with optional `OpSDotAccSat`.
-#[must_use]
-pub fn ptq1_q8_0_gemv_splitk_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-    pinned_4lane: bool,
-) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let weights_buf = b.storage_buffer(0, ElemType::U32, AccessMode::ReadOnly);
@@ -6381,7 +6003,6 @@ pub fn ptq1_q8_0_gemv_splitk_with_acc_sat(
                         w.blk,
                         &w.w_words,
                         use_sdot,
-                        use_sdot_acc_sat,
                         pinned_4lane,
                         &lane_vars,
                     );
@@ -7795,13 +7416,8 @@ fn store_4tok_gate_up_swiglu_outputs(
 /// `up_weights`, `2` read-only 4-plane `Q8_K` (`9` `uvec4`/block), `3` writable `output` (`f32`).
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "Four orthogonal shader specialization flags (sdot, acc_sat, fused, pinned_swiglu)."
-)]
-pub fn pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(
+pub fn pq2_q8k_gate_up_swiglu_gemv_coalesced(
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     fused: bool,
     pinned_swiglu: bool,
 ) -> Vec<u32> {
@@ -7858,7 +7474,6 @@ pub fn pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(
                 [gw, uw],
                 [gate_acc, up_acc],
                 use_sdot,
-                use_sdot_acc_sat,
                 fused,
             );
         });
@@ -7880,13 +7495,11 @@ pub fn pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(
 /// `3` writable `output` (`f32`). Dispatch grid: `(rows.div_ceil(64), tokens.div_ceil(4), 1)`.
 #[must_use]
 #[expect(
-    clippy::fn_params_excessive_bools,
     clippy::too_many_lines,
     reason = "Fused 4-token PQ2_0 × Q8_K gate+up+SwiGLU GEMM sharing activation loads across both weights."
 )]
-pub fn pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(
+pub fn pq2_q8k_gate_up_swiglu_4tok_coalesced(
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     fused: bool,
     pinned_swiglu: bool,
 ) -> Vec<u32> {
@@ -7972,7 +7585,6 @@ pub fn pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(
                         plane_words,
                         gate_int_sums[t_idx],
                         use_sdot,
-                        use_sdot_acc_sat,
                     );
                     up_int_sums[t_idx] = dot_pq2_4digits_acc_words(
                         b,
@@ -7980,7 +7592,6 @@ pub fn pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(
                         plane_words,
                         up_int_sums[t_idx],
                         use_sdot,
-                        use_sdot_acc_sat,
                     );
                 }
             }
@@ -8035,11 +7646,7 @@ pub fn pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(
 /// Bindings: `0` read-only `gate_weights`, `1` read-only `up_weights`, `2` read-only `Q8Block`
 /// (`3` `uvec4`/block), `3` writable `output` (`f32`).
 #[must_use]
-pub fn pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-    pinned_swiglu: bool,
-) -> Vec<u32> {
+pub fn pq2_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot: bool, pinned_swiglu: bool) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let gate_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
@@ -8093,7 +7700,6 @@ pub fn pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(
                 [gw, uw],
                 [gate_acc, up_acc],
                 use_sdot,
-                use_sdot_acc_sat,
             );
         });
 
@@ -8122,7 +7728,6 @@ fn pq2_q8_0_gate_up_4tok_group_step(
     blk_act_vec_bases: [u32; 4],
     grp: u32,
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     gate_block_sums: &mut [u32; 4],
     up_block_sums: &mut [u32; 4],
 ) {
@@ -8167,15 +7772,10 @@ fn pq2_q8_0_gate_up_4tok_group_step(
                 let aw_vec = b.load_sb_uvec4(act_buf, aw_idx);
                 for comp in 0_usize..4 {
                     let aw = b.composite_extract(b.u32_t, aw_vec, u32::try_from(comp).unwrap_or(0));
-                    if use_sdot_acc_sat {
-                        gate_ints[k] = b.sdot_acc_sat_packed(g_packed[comp], aw, gate_ints[k]);
-                        up_ints[k] = b.sdot_acc_sat_packed(u_packed[comp], aw, up_ints[k]);
-                    } else {
-                        let g_dot = b.sdot_packed(g_packed[comp], aw);
-                        gate_ints[k] = b.iadd(gate_ints[k], g_dot);
-                        let u_dot = b.sdot_packed(u_packed[comp], aw);
-                        up_ints[k] = b.iadd(up_ints[k], u_dot);
-                    }
+                    let g_dot = b.sdot_packed(g_packed[comp], aw);
+                    gate_ints[k] = b.iadd(gate_ints[k], g_dot);
+                    let u_dot = b.sdot_packed(u_packed[comp], aw);
+                    up_ints[k] = b.iadd(up_ints[k], u_dot);
                 }
             }
         } else {
@@ -8213,11 +7813,7 @@ fn pq2_q8_0_gate_up_4tok_group_step(
 /// Bindings: `0` read-only `gate_weights`, `1` read-only `up_weights`, `2` read-only `act_q8_0`
 /// (`3` `uvec4`/32-elem group), `3` writable `output` (`f32`). Dispatch grid: `(rows.div_ceil(64), tokens.div_ceil(4), 1)`.
 #[must_use]
-pub fn pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(
-    use_sdot: bool,
-    use_sdot_acc_sat: bool,
-    pinned_swiglu: bool,
-) -> Vec<u32> {
+pub fn pq2_q8_0_gate_up_swiglu_4tok_coalesced(use_sdot: bool, pinned_swiglu: bool) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let gate_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
@@ -8289,7 +7885,6 @@ pub fn pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(
                     blk_act_vec_bases,
                     grp,
                     use_sdot,
-                    use_sdot_acc_sat,
                     &mut gate_block_sums,
                     &mut up_block_sums,
                 );
@@ -8331,13 +7926,8 @@ pub fn pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(
 /// Bindings: `0` read-only coalesced `gate_weights` (`448` `u32`/block-tile), `1` read-only
 /// `up_weights`, `2` read-only `Q8Block` (`3` `uvec4`/32-elem block), `3` writable `output` (`f32`).
 #[must_use]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "Four orthogonal shader specialization flags (sdot, acc_sat, pinned_4lane, pinned_swiglu)."
-)]
-pub fn ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(
+pub fn ptq1_q8_0_gate_up_swiglu_gemv_coalesced(
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     pinned_4lane: bool,
     pinned_swiglu: bool,
 ) -> Vec<u32> {
@@ -8411,7 +8001,6 @@ pub fn ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(
                 tok_act_vec_base,
                 blk,
                 use_sdot,
-                use_sdot_acc_sat,
                 pinned_4lane,
                 &gate_vars,
                 &up_vars,
@@ -8442,7 +8031,6 @@ fn emit_ptq1_q8_0_dual_4tok_stream_block(
     wbase: u32,
     blk_act_vec_bases: [u32; 4],
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     pinned_4lane: bool,
     gate_vars: &[[u32; 4]; 4],
     up_vars: &[[u32; 4]; 4],
@@ -8503,20 +8091,11 @@ fn emit_ptq1_q8_0_dual_4tok_stream_block(
                 if use_sdot {
                     let packed_w = swar_bias_minus_one(b, trits);
                     for (k, &aw) in aws.iter().enumerate() {
-                        if use_sdot_acc_sat {
-                            if pinned_4lane {
-                                lane_sums[k][lane_idx] =
-                                    b.sdot_acc_sat_packed(packed_w, aw, lane_sums[k][lane_idx]);
-                            } else {
-                                isums[k] = b.sdot_acc_sat_packed(packed_w, aw, isums[k]);
-                            }
+                        let dot = b.sdot_packed(packed_w, aw);
+                        if pinned_4lane {
+                            lane_sums[k][lane_idx] = b.iadd(lane_sums[k][lane_idx], dot);
                         } else {
-                            let dot = b.sdot_packed(packed_w, aw);
-                            if pinned_4lane {
-                                lane_sums[k][lane_idx] = b.iadd(lane_sums[k][lane_idx], dot);
-                            } else {
-                                isums[k] = b.iadd(isums[k], dot);
-                            }
+                            isums[k] = b.iadd(isums[k], dot);
                         }
                     }
                 } else {
@@ -8581,13 +8160,8 @@ fn emit_ptq1_q8_0_dual_4tok_stream_block(
 /// Bindings: `0` read-only `gate_weights`, `1` read-only `up_weights`, `2` read-only `act_q8_0`
 /// (`3` `uvec4`/32-elem block), `3` writable `output` (`f32`). Dispatch grid: `(rows.div_ceil(64), tokens.div_ceil(4), 1)`.
 #[must_use]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "Four orthogonal shader specialization flags (sdot, acc_sat, pinned_4lane, pinned_swiglu)."
-)]
-pub fn ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(
+pub fn ptq1_q8_0_gate_up_swiglu_4tok_coalesced(
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     pinned_4lane: bool,
     pinned_swiglu: bool,
 ) -> Vec<u32> {
@@ -8673,7 +8247,6 @@ pub fn ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(
                 wbase,
                 blk_act_vec_bases,
                 use_sdot,
-                use_sdot_acc_sat,
                 pinned_4lane,
                 &gate_acc,
                 &up_acc,
@@ -17791,17 +17364,6 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 check_id(ops[2], "OpSDot vec1")?;
                 check_id(ops[3], "OpSDot vec2")?;
             }
-            OP_S_DOT_ACC_SAT => {
-                if ops.len() < 6 {
-                    return Err(Error::InvalidInput("OpSDotAccSat truncated".to_owned()));
-                }
-                has_sdot = true;
-                check_id(ops[0], "OpSDotAccSat type")?;
-                register_result(ops[1], "OpSDotAccSat")?;
-                check_id(ops[2], "OpSDotAccSat vec1")?;
-                check_id(ops[3], "OpSDotAccSat vec2")?;
-                check_id(ops[4], "OpSDotAccSat acc")?;
-            }
             OP_GROUP_NON_UNIFORM_SHUFFLE | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR => {
                 if ops.len() != 5 {
                     return Err(Error::InvalidInput(
@@ -18328,47 +17890,22 @@ mod tests {
         for (module, expected_sdot) in [
             (pq2_q8k_gemm_32tok_coalesced(true, true, false), Some(true)),
             (
-                pq2_q8k_gemm_32tok_coalesced_with_acc_sat(true, true, true, false),
-                Some(true),
-            ),
-            (
                 pq2_q8k_gemm_32tok_coalesced(false, false, true),
                 Some(false),
             ),
             (pq2_q8_0_gemm_32tok_coalesced(true), Some(true)),
-            (
-                pq2_q8_0_gemm_32tok_coalesced_with_acc_sat(true, true),
-                Some(true),
-            ),
             (pq2_q8_0_gemm_32tok_coalesced(false), Some(false)),
             (q8_0_q8_0_gemm_32tok_coalesced(true), Some(true)),
-            (
-                q8_0_q8_0_gemm_32tok_coalesced_with_acc_sat(true, true),
-                Some(true),
-            ),
             (q8_0_q8_0_gemm_32tok_coalesced(false), Some(false)),
             (ptq1_q8_0_gemm_32tok_coalesced(true, true), Some(true)),
-            (
-                ptq1_q8_0_gemm_32tok_coalesced_with_acc_sat(true, true, true),
-                Some(true),
-            ),
             (ptq1_q8_0_gemm_32tok_coalesced(false, false), Some(false)),
             (pq2_q8k_gemv_splitk(true, true, false), Some(true)),
-            (
-                pq2_q8k_gemv_splitk_with_acc_sat(true, true, true, false),
-                Some(true),
-            ),
             (pq2_q8k_gemv_splitk(false, false, true), Some(false)),
             (pq2_q8_0_gemv_splitk(true), Some(true)),
             (pq2_q8_0_gemv_splitk(false), Some(false)),
             (q8_0_q8_0_gemv_splitk(true), Some(true)),
-            (q8_0_q8_0_gemv_splitk_with_acc_sat(true, true), Some(true)),
             (q8_0_q8_0_gemv_splitk(false), Some(false)),
             (ptq1_q8_0_gemv_splitk(true, true), Some(true)),
-            (
-                ptq1_q8_0_gemv_splitk_with_acc_sat(true, true, true),
-                Some(true),
-            ),
             (ptq1_q8_0_gemv_splitk(false, false), Some(false)),
             (f16_matvec_with_subgroup(false), Some(false)),
             (f16_matvec_with_subgroup(true), Some(false)),
@@ -18795,71 +18332,44 @@ mod tests {
     #[test]
     fn decode_pq2_gemvs_and_4tok_swiglu_are_valid_spirv() -> Result<(), Error> {
         for use_sdot in [false, true] {
-            let acc_sat_opts: &[bool] = if use_sdot { &[false, true] } else { &[false] };
-            for &use_sdot_acc_sat in acc_sat_opts {
-                for &fused in &[false, true] {
-                    for &has_residual in &[false, true] {
-                        for module in [
-                            pq2_q8k_gemv_coalesced_with_acc_sat(
-                                use_sdot,
-                                use_sdot_acc_sat,
-                                fused,
-                                has_residual,
-                            ),
-                            pq2_q8k_gemv_splitk_with_acc_sat(
-                                use_sdot,
-                                use_sdot_acc_sat,
-                                fused,
-                                has_residual,
-                            ),
-                        ] {
-                            assert_valid_spirv_structure(&module, Some(use_sdot));
-                            assert_eq!(shader_digest(&module)?.len(), 64);
-                        }
-                    }
-                    for &pinned_swiglu in &[false, true] {
-                        for module in [
-                            pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(
-                                use_sdot,
-                                use_sdot_acc_sat,
-                                fused,
-                                pinned_swiglu,
-                            ),
-                            pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(
-                                use_sdot,
-                                use_sdot_acc_sat,
-                                fused,
-                                pinned_swiglu,
-                            ),
-                        ] {
-                            assert_valid_spirv_structure(&module, Some(use_sdot));
-                            assert_eq!(shader_digest(&module)?.len(), 64);
-                        }
+            for &fused in &[false, true] {
+                for &has_residual in &[false, true] {
+                    for module in [
+                        pq2_q8k_gemv_coalesced(use_sdot, fused, has_residual),
+                        pq2_q8k_gemv_splitk(use_sdot, fused, has_residual),
+                    ] {
+                        assert_valid_spirv_structure(&module, Some(use_sdot));
+                        assert_eq!(shader_digest(&module)?.len(), 64);
                     }
                 }
-
-                for module in [
-                    pq2_q8_0_gemv_coalesced_with_acc_sat(use_sdot, use_sdot_acc_sat),
-                    pq2_q8_0_gemv_splitk_with_acc_sat(use_sdot, use_sdot_acc_sat),
-                ] {
-                    assert_valid_spirv_structure(&module, Some(use_sdot));
-                    assert_eq!(shader_digest(&module)?.len(), 64);
-                }
-
                 for &pinned_swiglu in &[false, true] {
-                    let module = pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(
-                        use_sdot,
-                        use_sdot_acc_sat,
-                        pinned_swiglu,
-                    );
-                    assert_valid_spirv_structure(&module, Some(use_sdot));
-                    assert_eq!(shader_digest(&module)?.len(), 64);
+                    for module in [
+                        pq2_q8k_gate_up_swiglu_gemv_coalesced(use_sdot, fused, pinned_swiglu),
+                        pq2_q8k_gate_up_swiglu_4tok_coalesced(use_sdot, fused, pinned_swiglu),
+                    ] {
+                        assert_valid_spirv_structure(&module, Some(use_sdot));
+                        assert_eq!(shader_digest(&module)?.len(), 64);
+                    }
                 }
+            }
+
+            for module in [
+                pq2_q8_0_gemv_coalesced(use_sdot),
+                pq2_q8_0_gemv_splitk(use_sdot),
+            ] {
+                assert_valid_spirv_structure(&module, Some(use_sdot));
+                assert_eq!(shader_digest(&module)?.len(), 64);
+            }
+
+            for &pinned_swiglu in &[false, true] {
+                let module = pq2_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot, pinned_swiglu);
+                assert_valid_spirv_structure(&module, Some(use_sdot));
+                assert_eq!(shader_digest(&module)?.len(), 64);
             }
         }
         assert!(
             count_opcode(
-                &pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, true, true, true),
+                &pq2_q8k_gate_up_swiglu_4tok_coalesced(true, true, true),
                 OP_TYPE_VECTOR,
             ) >= 1
         );
@@ -18869,49 +18379,36 @@ mod tests {
     #[test]
     fn decode_ptq1_gemvs_and_4tok_swiglu_are_valid_spirv() -> Result<(), Error> {
         for use_sdot in [false, true] {
-            let acc_sat_opts: &[bool] = if use_sdot { &[false, true] } else { &[false] };
-            for &use_sdot_acc_sat in acc_sat_opts {
-                for &pinned_4lane in &[false, true] {
+            for &pinned_4lane in &[false, true] {
+                for module in [
+                    ptq1_q8_0_gemv_coalesced(use_sdot, pinned_4lane),
+                    ptq1_q8_0_gemv_splitk(use_sdot, pinned_4lane),
+                ] {
+                    assert_valid_spirv_structure(&module, Some(use_sdot));
+                    assert_eq!(shader_digest(&module)?.len(), 64);
+                }
+                for &pinned_swiglu in &[false, true] {
                     for module in [
-                        ptq1_q8_0_gemv_coalesced_with_acc_sat(
+                        ptq1_q8_0_gate_up_swiglu_gemv_coalesced(
                             use_sdot,
-                            use_sdot_acc_sat,
                             pinned_4lane,
+                            pinned_swiglu,
                         ),
-                        ptq1_q8_0_gemv_splitk_with_acc_sat(
+                        ptq1_q8_0_gate_up_swiglu_4tok_coalesced(
                             use_sdot,
-                            use_sdot_acc_sat,
                             pinned_4lane,
+                            pinned_swiglu,
                         ),
                     ] {
                         assert_valid_spirv_structure(&module, Some(use_sdot));
                         assert_eq!(shader_digest(&module)?.len(), 64);
-                    }
-                    for &pinned_swiglu in &[false, true] {
-                        for module in [
-                            ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(
-                                use_sdot,
-                                use_sdot_acc_sat,
-                                pinned_4lane,
-                                pinned_swiglu,
-                            ),
-                            ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(
-                                use_sdot,
-                                use_sdot_acc_sat,
-                                pinned_4lane,
-                                pinned_swiglu,
-                            ),
-                        ] {
-                            assert_valid_spirv_structure(&module, Some(use_sdot));
-                            assert_eq!(shader_digest(&module)?.len(), 64);
-                        }
                     }
                 }
             }
         }
         assert!(
             count_opcode(
-                &ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, true, true, true),
+                &ptq1_q8_0_gate_up_swiglu_4tok_coalesced(true, true, true),
                 OP_TYPE_VECTOR,
             ) >= 1
         );
@@ -19206,34 +18703,21 @@ mod tests {
     #[test]
     fn x1_double_buffered_16tok_gemm_spirv_contracts() -> Result<(), Error> {
         let mut gemm16_specs: Vec<(Vec<u32>, bool, u32)> = Vec::new();
-        for &(use_sdot, use_acc_sat) in &[(false, false), (true, false), (true, true)] {
+        for use_sdot in [false, true] {
             for &pinned in &[false, true] {
                 gemm16_specs.push((
-                    pq2_q8k_gemm_16tok_coalesced_with_acc_sat(
-                        use_sdot,
-                        use_acc_sat,
-                        pinned,
-                        pinned,
-                    ),
+                    pq2_q8k_gemm_16tok_coalesced(use_sdot, pinned, pinned),
                     use_sdot,
                     272,
                 ));
                 gemm16_specs.push((
-                    ptq1_q8_0_gemm_16tok_coalesced_with_acc_sat(use_sdot, use_acc_sat, pinned),
+                    ptq1_q8_0_gemm_16tok_coalesced(use_sdot, pinned),
                     use_sdot,
                     224,
                 ));
             }
-            gemm16_specs.push((
-                pq2_q8_0_gemm_16tok_coalesced_with_acc_sat(use_sdot, use_acc_sat),
-                use_sdot,
-                272,
-            ));
-            gemm16_specs.push((
-                q8_0_q8_0_gemm_16tok_coalesced_with_acc_sat(use_sdot, use_acc_sat),
-                use_sdot,
-                272,
-            ));
+            gemm16_specs.push((pq2_q8_0_gemm_16tok_coalesced(use_sdot), use_sdot, 272));
+            gemm16_specs.push((q8_0_q8_0_gemm_16tok_coalesced(use_sdot), use_sdot, 272));
         }
         for (words, use_sdot, expected_uvec4_smem) in gemm16_specs {
             assert_valid_spirv_structure(&words, Some(use_sdot));
@@ -19250,10 +18734,6 @@ mod tests {
         assert_ne!(
             shader_digest(&pq2_q8_0_gemm_16tok_coalesced(false))?,
             shader_digest(&pq2_q8_0_gemm_16tok_coalesced(true))?
-        );
-        assert_ne!(
-            shader_digest(&pq2_q8_0_gemm_16tok_coalesced_with_acc_sat(true, false))?,
-            shader_digest(&pq2_q8_0_gemm_16tok_coalesced_with_acc_sat(true, true))?
         );
         Ok(())
     }
@@ -19309,34 +18789,21 @@ mod tests {
     #[test]
     fn banded_32tok_gemm_spirv_contracts() -> Result<(), Error> {
         let mut gemm32_specs: Vec<(Vec<u32>, bool, u32)> = Vec::new();
-        for &(use_sdot, use_acc_sat) in &[(false, false), (true, false), (true, true)] {
+        for use_sdot in [false, true] {
             for &pinned in &[false, true] {
                 gemm32_specs.push((
-                    pq2_q8k_gemm_32tok_coalesced_with_acc_sat(
-                        use_sdot,
-                        use_acc_sat,
-                        pinned,
-                        pinned,
-                    ),
+                    pq2_q8k_gemm_32tok_coalesced(use_sdot, pinned, pinned),
                     use_sdot,
                     272,
                 ));
                 gemm32_specs.push((
-                    ptq1_q8_0_gemm_32tok_coalesced_with_acc_sat(use_sdot, use_acc_sat, pinned),
+                    ptq1_q8_0_gemm_32tok_coalesced(use_sdot, pinned),
                     use_sdot,
                     224,
                 ));
             }
-            gemm32_specs.push((
-                pq2_q8_0_gemm_32tok_coalesced_with_acc_sat(use_sdot, use_acc_sat),
-                use_sdot,
-                272,
-            ));
-            gemm32_specs.push((
-                q8_0_q8_0_gemm_32tok_coalesced_with_acc_sat(use_sdot, use_acc_sat),
-                use_sdot,
-                272,
-            ));
+            gemm32_specs.push((pq2_q8_0_gemm_32tok_coalesced(use_sdot), use_sdot, 272));
+            gemm32_specs.push((q8_0_q8_0_gemm_32tok_coalesced(use_sdot), use_sdot, 272));
         }
         for (words, use_sdot, expected_uvec4_smem) in gemm32_specs {
             assert_valid_spirv_structure(&words, Some(use_sdot));
@@ -19353,10 +18820,6 @@ mod tests {
         assert_ne!(
             shader_digest(&pq2_q8k_gemm_32tok_coalesced(false, true, false))?,
             shader_digest(&pq2_q8k_gemm_32tok_coalesced(true, true, false))?
-        );
-        assert_ne!(
-            shader_digest(&pq2_q8_0_gemm_32tok_coalesced_with_acc_sat(true, false))?,
-            shader_digest(&pq2_q8_0_gemm_32tok_coalesced_with_acc_sat(true, true))?
         );
         Ok(())
     }

@@ -415,7 +415,6 @@ pub struct VulkanLayerPipelines {
     vocab_argmax_stage2: PipelineId,
     residual_project: PipelineId,
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     attn_qk_digest: String,
     attn_qk_f16kv_digest: String,
     attn_softmax_digest: String,
@@ -429,7 +428,6 @@ pub struct VulkanLayerPipelines {
 
 struct PreparedLayerShaders {
     use_sdot: bool,
-    use_sdot_acc_sat: bool,
     use_wave64: bool,
     proj: PreparedProjectionShaders,
     modules: [PreparedShaderSpec; 117],
@@ -439,32 +437,17 @@ struct PreparedLayerShaders {
 impl VulkanLayerPipelines {
     /// Emits and digests every layer, projection, `LoRA`, and attention SPIR-V 1.6 module without
     /// yet opening a Vulkan device or invoking QGLC compilation.
-    fn prepare(
-        use_sdot: bool,
-        use_sdot_acc_sat: bool,
-        use_wave64_shuffle: bool,
-    ) -> Result<PreparedLayerShaders, Error> {
-        Self::prepare_with_subgroup(use_sdot, use_sdot_acc_sat, use_wave64_shuffle)
-    }
-
     #[expect(
         clippy::too_many_lines,
         reason = "Emits and digests all whole-layer, projection, LoRA, batched prefill, and F32/packed-FP16 attention SPIR-V modules sequentially."
     )]
-    fn prepare_with_subgroup(
-        use_sdot: bool,
-        use_sdot_acc_sat: bool,
-        use_wave64_shuffle: bool,
-    ) -> Result<PreparedLayerShaders, Error> {
-        let proj = ProjectionPipelines::prepare_with_sdot_acc_sat(
-            use_sdot,
-            use_sdot_acc_sat,
-            use_wave64_shuffle,
-        )?;
+    fn prepare(use_sdot: bool, use_wave64_shuffle: bool) -> Result<PreparedLayerShaders, Error> {
+        let proj = ProjectionPipelines::prepare(use_sdot, use_wave64_shuffle)?;
         let mut hasher = Hasher::new().map_err(|err| Error::InvalidInput(err.to_string()))?;
         hash_bytes(&mut hasher, b"vulkan-layer-pipelines-v9:")?;
         hash_u32(&mut hasher, u32::from(use_sdot))?;
-        hash_u32(&mut hasher, u32::from(use_sdot_acc_sat))?;
+        // Preserve the v9 digest field for the retired shader variant.
+        hash_u32(&mut hasher, 0)?;
         hash_u32(&mut hasher, u32::from(use_wave64_shuffle))?;
         hash_bytes(&mut hasher, b"proj_bundle:")?;
         hash_bytes(&mut hasher, proj.digest_sha256.as_bytes())?;
@@ -802,129 +785,73 @@ impl VulkanLayerPipelines {
             )?,
             make_spec(
                 b"pq2_q8k_gate_up_swiglu_gemv_unpinned",
-                spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                    false,
-                ),
+                spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(use_sdot, false, false),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_gate_up_swiglu_gemv_pinned",
-                spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    true,
-                    true,
-                ),
+                spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(use_sdot, true, true),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_gate_up_swiglu_4tok_unpinned",
-                spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                    false,
-                ),
+                spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(use_sdot, false, false),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8k_gate_up_swiglu_4tok_pinned",
-                spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    true,
-                    true,
-                ),
+                spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(use_sdot, true, true),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8_0_gate_up_swiglu_gemv_source",
-                spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                ),
+                spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot, false),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8_0_gate_up_swiglu_gemv_pinned",
-                spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    true,
-                ),
+                spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot, true),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8_0_gate_up_swiglu_4tok_source",
-                spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                ),
+                spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced(use_sdot, false),
                 4,
                 4,
             )?,
             make_spec(
                 b"pq2_q8_0_gate_up_swiglu_4tok_pinned",
-                spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    true,
-                ),
+                spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced(use_sdot, true),
                 4,
                 4,
             )?,
             make_spec(
                 b"ptq1_q8_0_gate_up_swiglu_gemv_source",
-                spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                    false,
-                ),
+                spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot, false, false),
                 4,
                 4,
             )?,
             make_spec(
                 b"ptq1_q8_0_gate_up_swiglu_gemv_pinned",
-                spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    true,
-                    true,
-                ),
+                spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot, true, true),
                 4,
                 4,
             )?,
             make_spec(
                 b"ptq1_q8_0_gate_up_swiglu_4tok_source",
-                spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    false,
-                    false,
-                ),
+                spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(use_sdot, false, false),
                 4,
                 4,
             )?,
             make_spec(
                 b"ptq1_q8_0_gate_up_swiglu_4tok_pinned",
-                spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(
-                    use_sdot,
-                    use_sdot_acc_sat,
-                    true,
-                    true,
-                ),
+                spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(use_sdot, true, true),
                 4,
                 4,
             )?,
@@ -1236,7 +1163,6 @@ impl VulkanLayerPipelines {
 
         Ok(PreparedLayerShaders {
             use_sdot,
-            use_sdot_acc_sat,
             use_wave64: use_wave64_shuffle,
             proj,
             modules,
@@ -1520,7 +1446,6 @@ impl VulkanLayerPipelines {
             vocab_argmax_stage2,
             residual_project,
             use_sdot: prepared.use_sdot,
-            use_sdot_acc_sat: prepared.use_sdot_acc_sat,
             attn_qk_digest,
             attn_qk_f16kv_digest,
             attn_softmax_digest,
@@ -1540,8 +1465,7 @@ impl VulkanLayerPipelines {
     /// creation or digest calculation fails.
     pub fn compile(device: &mut AdrenoVulkanDevice, use_sdot: bool) -> Result<Self, Error> {
         let use_wave64 = device.capabilities().wave64_subgroup_shuffle;
-        let use_sdot_acc_sat = use_sdot && device.integer_dot_product_acc_sat_enabled();
-        let prepared = Self::prepare(use_sdot, use_sdot_acc_sat, use_wave64)?;
+        let prepared = Self::prepare(use_sdot, use_wave64)?;
         Self::compile_prepared(device, prepared)
     }
 
@@ -1549,12 +1473,6 @@ impl VulkanLayerPipelines {
     #[must_use]
     pub const fn uses_sdot(&self) -> bool {
         self.use_sdot
-    }
-
-    /// Returns whether this compiled bundle emits saturating integer dot-accumulate (`OpSDotAccSat`).
-    #[must_use]
-    pub const fn uses_sdot_acc_sat(&self) -> bool {
-        self.use_sdot_acc_sat
     }
 
     /// Returns the deterministic SHA-256 digest over all compiled SPIR-V shader modules.
@@ -2285,7 +2203,7 @@ impl VulkanBatchedGraphExecutor {
             config.kernel_path,
             Some(ProjectionKernelPath::PortableIntegerFallback)
         );
-        let prepared = VulkanLayerPipelines::prepare(use_sdot_hint, false, true)?;
+        let prepared = VulkanLayerPipelines::prepare(use_sdot_hint, true)?;
         let cached_blob = read_pipeline_cache_file(&cache_path);
         let (device, loaded_from_cache) = match cached_blob.as_deref() {
             Some(blob) => match AdrenoVulkanDevice::open_with_pipeline_cache_data(
@@ -2308,7 +2226,6 @@ impl VulkanBatchedGraphExecutor {
         )?;
         if (!loaded_from_cache
             || executor.pipelines.uses_sdot() != use_sdot_hint
-            || executor.pipelines.uses_sdot_acc_sat()
             || !executor.device.capabilities().wave64_subgroup_shuffle)
             && let Ok(exported) = executor
                 .device
@@ -2375,7 +2292,6 @@ impl VulkanBatchedGraphExecutor {
         if use_sdot && !device.capabilities().supports_integer_dot_4x8() {
             return Err(Error::Unsupported);
         }
-        let use_sdot_acc_sat = use_sdot && device.integer_dot_product_acc_sat_enabled();
 
         let (geometry, layer_count, recurrent_flags) = parse_model_geometry(model, &config)?;
         let resolved_context_limit = geometry.context_limit;
@@ -2395,9 +2311,7 @@ impl VulkanBatchedGraphExecutor {
         let use_wave64 = device.capabilities().wave64_subgroup_shuffle;
         let pipelines = match prepared_shaders {
             Some(prepared)
-                if prepared.use_sdot == use_sdot
-                    && prepared.use_sdot_acc_sat == use_sdot_acc_sat
-                    && prepared.use_wave64 == use_wave64 =>
+                if prepared.use_sdot == use_sdot && prepared.use_wave64 == use_wave64 =>
             {
                 VulkanLayerPipelines::compile_prepared(&mut device, prepared)?
             }
@@ -11411,23 +11325,18 @@ mod tests {
     #[test]
     fn prepared_layer_pipelines_v9_includes_fused_kernels_and_distinct_digests() -> Result<(), Error>
     {
-        let p_base = VulkanLayerPipelines::prepare(false, false, false)?;
-        let p_sdot = VulkanLayerPipelines::prepare(true, false, false)?;
-        let p_acc_sat = VulkanLayerPipelines::prepare(true, true, false)?;
-        let p_wave = VulkanLayerPipelines::prepare(false, false, true)?;
-        let p_both = VulkanLayerPipelines::prepare(true, true, true)?;
+        let p_base = VulkanLayerPipelines::prepare(false, false)?;
+        let p_sdot = VulkanLayerPipelines::prepare(true, false)?;
+        let p_wave = VulkanLayerPipelines::prepare(false, true)?;
+        let p_both = VulkanLayerPipelines::prepare(true, true)?;
 
         assert_eq!(p_base.modules.len(), 117);
         assert_eq!(p_both.modules.len(), 117);
         assert_eq!(
             p_both.shader_digests_sha256,
-            VulkanLayerPipelines::prepare(true, true, true)?.shader_digests_sha256
+            VulkanLayerPipelines::prepare(true, true)?.shader_digests_sha256
         );
         assert_ne!(p_base.shader_digests_sha256, p_sdot.shader_digests_sha256);
-        assert_ne!(
-            p_sdot.shader_digests_sha256,
-            p_acc_sat.shader_digests_sha256
-        );
         assert_ne!(p_base.shader_digests_sha256, p_wave.shader_digests_sha256);
         assert_ne!(p_base.shader_digests_sha256, p_both.shader_digests_sha256);
 
@@ -12394,7 +12303,7 @@ mod tests {
     #[test]
     fn dual_wave_h1024_capability_bounds_decode_cb_cache_key_and_pool_contracts()
     -> Result<(), Error> {
-        let p_both = VulkanLayerPipelines::prepare(true, true, true)?;
+        let p_both = VulkanLayerPipelines::prepare(true, true)?;
         let by_tag: BTreeMap<&[u8], &PreparedShaderSpec> =
             p_both.modules.iter().map(|m| (m.tag, m)).collect();
         for (tag_256, tag_512) in [

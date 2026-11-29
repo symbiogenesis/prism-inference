@@ -798,51 +798,51 @@ fn spirv_layer_and_helper_modules_pass_structural_validation() {
         ),
         (
             "pq2_q8k_gate_up_swiglu_gemv_portable_unpinned",
-            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(false, false, false, false),
+            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(false, false, false),
         ),
         (
             "pq2_q8k_gate_up_swiglu_gemv_portable_pinned",
-            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(false, false, true, true),
+            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(false, true, true),
         ),
         (
             "pq2_q8k_gate_up_swiglu_4tok_portable_unpinned",
-            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(false, false, false, false),
+            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(false, false, false),
         ),
         (
             "pq2_q8k_gate_up_swiglu_4tok_portable_pinned",
-            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(false, false, true, true),
+            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(false, true, true),
         ),
         (
             "pq2_q8_0_gate_up_swiglu_gemv_portable_source",
-            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(false, false, false),
+            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced(false, false),
         ),
         (
             "pq2_q8_0_gate_up_swiglu_gemv_portable_pinned",
-            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(false, false, true),
+            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced(false, true),
         ),
         (
             "pq2_q8_0_gate_up_swiglu_4tok_portable_source",
-            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(false, false, false),
+            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced(false, false),
         ),
         (
             "pq2_q8_0_gate_up_swiglu_4tok_portable_pinned",
-            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(false, false, true),
+            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced(false, true),
         ),
         (
             "ptq1_q8_0_gate_up_swiglu_gemv_portable_source",
-            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(false, false, false, false),
+            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(false, false, false),
         ),
         (
             "ptq1_q8_0_gate_up_swiglu_gemv_portable_pinned",
-            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(false, false, true, true),
+            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(false, true, true),
         ),
         (
             "ptq1_q8_0_gate_up_swiglu_4tok_portable_source",
-            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(false, false, false, false),
+            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(false, false, false),
         ),
         (
             "ptq1_q8_0_gate_up_swiglu_4tok_portable_pinned",
-            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(false, false, true, true),
+            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(false, true, true),
         ),
         ("f32_gemm_32tok_vec4", spirv::f32_gemm_32tok_vec4()),
         (
@@ -913,99 +913,51 @@ fn spirv_layer_and_helper_modules_pass_structural_validation() {
         ),
         (
             "pq2_q8k_gate_up_swiglu_gemv_sdot_unpinned",
-            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, false, false, false),
+            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(true, false, false),
         ),
         (
             "pq2_q8k_gate_up_swiglu_gemv_sdot_pinned",
-            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, false, true, true),
-        ),
-        (
-            "pq2_q8k_gate_up_swiglu_gemv_accsat_unpinned",
-            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, true, false, false),
-        ),
-        (
-            "pq2_q8k_gate_up_swiglu_gemv_accsat_pinned",
-            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, true, true, true),
+            spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(true, true, true),
         ),
         (
             "pq2_q8k_gate_up_swiglu_4tok_sdot_unpinned",
-            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, false, false, false),
+            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(true, false, false),
         ),
         (
             "pq2_q8k_gate_up_swiglu_4tok_sdot_pinned",
-            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, false, true, true),
-        ),
-        (
-            "pq2_q8k_gate_up_swiglu_4tok_accsat_unpinned",
-            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, true, false, false),
-        ),
-        (
-            "pq2_q8k_gate_up_swiglu_4tok_accsat_pinned",
-            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, true, true, true),
+            spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(true, true, true),
         ),
         (
             "pq2_q8_0_gate_up_swiglu_gemv_sdot_source",
-            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, false, false),
+            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced(true, false),
         ),
         (
             "pq2_q8_0_gate_up_swiglu_gemv_sdot_pinned",
-            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, false, true),
-        ),
-        (
-            "pq2_q8_0_gate_up_swiglu_gemv_accsat_source",
-            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, true, false),
-        ),
-        (
-            "pq2_q8_0_gate_up_swiglu_gemv_accsat_pinned",
-            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, true, true),
+            spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced(true, true),
         ),
         (
             "pq2_q8_0_gate_up_swiglu_4tok_sdot_source",
-            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, false, false),
+            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced(true, false),
         ),
         (
             "pq2_q8_0_gate_up_swiglu_4tok_sdot_pinned",
-            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, false, true),
-        ),
-        (
-            "pq2_q8_0_gate_up_swiglu_4tok_accsat_source",
-            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, true, false),
-        ),
-        (
-            "pq2_q8_0_gate_up_swiglu_4tok_accsat_pinned",
-            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, true, true),
+            spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced(true, true),
         ),
         (
             "ptq1_q8_0_gate_up_swiglu_gemv_sdot_source",
-            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, false, false, false),
+            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(true, false, false),
         ),
         (
             "ptq1_q8_0_gate_up_swiglu_gemv_sdot_pinned",
-            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, false, true, true),
-        ),
-        (
-            "ptq1_q8_0_gate_up_swiglu_gemv_accsat_source",
-            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, true, false, false),
-        ),
-        (
-            "ptq1_q8_0_gate_up_swiglu_gemv_accsat_pinned",
-            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced_with_acc_sat(true, true, true, true),
+            spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(true, true, true),
         ),
         (
             "ptq1_q8_0_gate_up_swiglu_4tok_sdot_source",
-            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, false, false, false),
+            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(true, false, false),
         ),
         (
             "ptq1_q8_0_gate_up_swiglu_4tok_sdot_pinned",
-            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, false, true, true),
-        ),
-        (
-            "ptq1_q8_0_gate_up_swiglu_4tok_accsat_source",
-            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, true, false, false),
-        ),
-        (
-            "ptq1_q8_0_gate_up_swiglu_4tok_accsat_pinned",
-            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced_with_acc_sat(true, true, true, true),
+            spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(true, true, true),
         ),
     ] {
         assert_eq!(

@@ -13760,6 +13760,96 @@ pub fn conv1d_silu_batched_inplace_tap_major_f32() -> Vec<u32> {
     b.finish()
 }
 
+struct TapMajorK4Channel {
+    ch: u32,
+    ch_p1: u32,
+    ch_p2: u32,
+    state_vars: [u32; 3],
+    weights: [u32; 4],
+}
+
+fn load_tap_major_k4_channel(
+    b: &mut ShaderBuilder,
+    state_buf: u32,
+    weight_buf: u32,
+    ch: u32,
+    channels: u32,
+) -> TapMajorK4Channel {
+    let c2 = b.const_u32(2);
+    let c3 = b.const_u32(3);
+    let ch_p1 = b.uadd(ch, channels);
+    let c2_ch = b.umul(c2, channels);
+    let ch_p2 = b.uadd(ch, c2_ch);
+    let c3_ch = b.umul(c3, channels);
+    let ch_p3 = b.uadd(ch, c3_ch);
+
+    let state_vars = [b.local_f32_var(), b.local_f32_var(), b.local_f32_var()];
+    for (&var, idx) in state_vars.iter().zip([ch, ch_p1, ch_p2]) {
+        let init = b.load_sb_f32(state_buf, idx);
+        b.store_var(var, init);
+    }
+
+    let weights = [
+        b.load_sb_f32(weight_buf, ch),
+        b.load_sb_f32(weight_buf, ch_p1),
+        b.load_sb_f32(weight_buf, ch_p2),
+        b.load_sb_f32(weight_buf, ch_p3),
+    ];
+
+    TapMajorK4Channel {
+        ch,
+        ch_p1,
+        ch_p2,
+        state_vars,
+        weights,
+    }
+}
+
+fn emit_conv1d_k4_step_silu(
+    b: &mut ShaderBuilder,
+    chan: &TapMajorK4Channel,
+    cur: u32,
+    f_zero: u32,
+    f_one: u32,
+) -> u32 {
+    let h0 = b.load_var_f32(chan.state_vars[0]);
+    let h1 = b.load_var_f32(chan.state_vars[1]);
+    let h2 = b.load_var_f32(chan.state_vars[2]);
+
+    let p0 = b.fmul_nc(h0, chan.weights[0]);
+    let s0 = b.fadd_nc(f_zero, p0);
+    let p1 = b.fmul_nc(h1, chan.weights[1]);
+    let s1 = b.fadd_nc(s0, p1);
+    let p2 = b.fmul_nc(h2, chan.weights[2]);
+    let s2 = b.fadd_nc(s1, p2);
+    let p3 = b.fmul_nc(cur, chan.weights[3]);
+    let conv_val = b.fadd_nc(s2, p3);
+
+    b.store_var(chan.state_vars[0], h1);
+    b.store_var(chan.state_vars[1], h2);
+    b.store_var(chan.state_vars[2], cur);
+
+    let neg_val = b.fsub_nc(f_zero, conv_val);
+    let e = b.f_exp(neg_val);
+    let denom = b.fadd_nc(f_one, e);
+    b.fdiv(conv_val, denom)
+}
+
+fn store_tap_major_k4_channel_state(
+    b: &mut ShaderBuilder,
+    state_buf: u32,
+    chan: &TapMajorK4Channel,
+) {
+    for (&var, idx) in chan
+        .state_vars
+        .iter()
+        .zip([chan.ch, chan.ch_p1, chan.ch_p2])
+    {
+        let val = b.load_var_f32(var);
+        b.store_sb_f32(state_buf, idx, val);
+    }
+}
+
 /// Emits specialized unrolled `kernel_size == 4` tap-major batched causal `conv1d` + `SiLU` in-place.
 ///
 /// Coalesces `[3, C]` state and `[4, C]` weight reads/writes across `ch = gid.x` with zero tap
@@ -13785,67 +13875,121 @@ pub fn conv1d_silu_batched_inplace_tap_major_k4_f32() -> Vec<u32> {
     b.emit_if(in_bounds, |b| {
         let c0 = b.const_u32(0);
         let c1 = b.const_u32(1);
-        let c2 = b.const_u32(2);
-        let c3 = b.const_u32(3);
         let f_zero = b.const_f32(0.0);
         let f_one = b.const_f32(1.0);
 
-        let ch_p1 = b.uadd(ch, channels);
-        let c2_ch = b.umul(c2, channels);
-        let ch_p2 = b.uadd(ch, c2_ch);
-        let c3_ch = b.umul(c3, channels);
-        let ch_p3 = b.uadd(ch, c3_ch);
-
-        let h0_var = b.local_f32_var();
-        let h1_var = b.local_f32_var();
-        let h2_var = b.local_f32_var();
-        let s0_init = b.load_sb_f32(state_buf, ch);
-        let s1_init = b.load_sb_f32(state_buf, ch_p1);
-        let s2_init = b.load_sb_f32(state_buf, ch_p2);
-        b.store_var(h0_var, s0_init);
-        b.store_var(h1_var, s1_init);
-        b.store_var(h2_var, s2_init);
-
-        let w0 = b.load_sb_f32(weight_buf, ch);
-        let w1 = b.load_sb_f32(weight_buf, ch_p1);
-        let w2 = b.load_sb_f32(weight_buf, ch_p2);
-        let w3 = b.load_sb_f32(weight_buf, ch_p3);
+        let chan = load_tap_major_k4_channel(b, state_buf, weight_buf, ch, channels);
 
         b.emit_for_range(c0, tokens, c1, |b, tok| {
             let tok_off = b.umul(tok, channels);
             let qkv_idx = b.uadd(tok_off, ch);
             let cur = b.load_sb_f32(qkv_buf, qkv_idx);
-
-            let h0 = b.load_var_f32(h0_var);
-            let h1 = b.load_var_f32(h1_var);
-            let h2 = b.load_var_f32(h2_var);
-
-            let p0 = b.fmul_nc(h0, w0);
-            let s0 = b.fadd_nc(f_zero, p0);
-            let p1 = b.fmul_nc(h1, w1);
-            let s1 = b.fadd_nc(s0, p1);
-            let p2 = b.fmul_nc(h2, w2);
-            let s2 = b.fadd_nc(s1, p2);
-            let p3 = b.fmul_nc(cur, w3);
-            let conv_val = b.fadd_nc(s2, p3);
-
-            b.store_var(h0_var, h1);
-            b.store_var(h1_var, h2);
-            b.store_var(h2_var, cur);
-
-            let neg_val = b.fsub_nc(f_zero, conv_val);
-            let e = b.f_exp(neg_val);
-            let denom = b.fadd_nc(f_one, e);
-            let activated = b.fdiv(conv_val, denom);
+            let activated = emit_conv1d_k4_step_silu(b, &chan, cur, f_zero, f_one);
             b.store_sb_f32(qkv_buf, qkv_idx, activated);
         });
 
-        let h0_end = b.load_var_f32(h0_var);
-        let h1_end = b.load_var_f32(h1_var);
-        let h2_end = b.load_var_f32(h2_var);
-        b.store_sb_f32(state_buf, ch, h0_end);
-        b.store_sb_f32(state_buf, ch_p1, h1_end);
-        b.store_sb_f32(state_buf, ch_p2, h2_end);
+        store_tap_major_k4_channel_state(b, state_buf, &chan);
+    });
+
+    b.finish()
+}
+
+/// Emits fused tap-major `k = 4` `Conv1D + SiLU + ClampedL2(head_dim = 128)` SPIR-V 1.6 words.
+///
+/// Each `[64, 1, 1]` workgroup owns one 128-channel head (`ch0 = wid.x * 128 + lid`, `ch1 = ch0 + 64`),
+/// updates `[3, C]` `conv_state` with raw pre-activation values in registers across `tok in 0..tokens`,
+/// L2-normalizes Q/K heads (`wid.x < qk_heads`), and writes V heads directly.
+///
+/// Bindings: `0` read-write `qkv_inout` (`f32`), `1` read-write `conv_state_inout` (`f32`, `[3, C]`),
+/// `2` read-only `conv_weight` (`f32`, `[4, C]`).
+/// Push constants (`4 × u32`): `[channels, tokens, qk_heads, eps_bits]`.
+/// Dispatch: `(channels / 128, 1, 1)`.
+#[must_use]
+pub fn conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32() -> Vec<u32> {
+    conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_with_subgroup(false)
+}
+
+/// Emits fused tap-major `k = 4` `Conv1D + SiLU + ClampedL2(head_dim = 128)` SPIR-V 1.6 words
+/// with optional wave64 subgroup shuffle reduction.
+#[must_use]
+pub fn conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_with_subgroup(
+    use_subgroup_shuffle: bool,
+) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 4);
+    let push_var = push_var.unwrap_or(0);
+    let qkv_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadWrite);
+    let state_buf = b.storage_buffer(1, ElemType::F32, AccessMode::ReadWrite);
+    let weight_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadOnly);
+    let wg_reduce = (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(WORKGROUP_X));
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lid = b.load_input_component(lid_vec, 0);
+    let head_idx = b.load_input_component(wid_vec, 0);
+
+    let channels = b.load_push(push_var, 0);
+    let tokens = b.load_push(push_var, 1);
+    let qk_heads = b.load_push(push_var, 2);
+    let eps_bits = b.load_push(push_var, 3);
+    let eps = b.bitcast(b.f32_t, eps_bits);
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c7 = b.const_u32(7);
+    let c64 = b.const_u32(WORKGROUP_X);
+    let c127 = b.const_u32(127);
+
+    let ch_mod128 = b.uand(channels, c127);
+    let aligned = b.u_eq(ch_mod128, c0);
+    let num_heads = b.ushr(channels, c7);
+    let head_ok = b.u_lt(head_idx, num_heads);
+    let in_bounds = b.logical_and(aligned, head_ok);
+
+    b.emit_if(in_bounds, |b| {
+        let f_zero = b.const_f32(0.0);
+        let f_one = b.const_f32(1.0);
+        let head_base = b.ushl(head_idx, c7);
+        let ch0 = b.uadd(head_base, lid);
+        let ch1 = b.uadd(ch0, c64);
+        let is_qk = b.u_lt(head_idx, qk_heads);
+
+        let chan0 = load_tap_major_k4_channel(b, state_buf, weight_buf, ch0, channels);
+        let chan1 = load_tap_major_k4_channel(b, state_buf, weight_buf, ch1, channels);
+
+        b.emit_for_range(c0, tokens, c1, |b, tok| {
+            let tok_off = b.umul(tok, channels);
+            let idx0 = b.uadd(tok_off, ch0);
+            let idx1 = b.uadd(tok_off, ch1);
+            let cur0 = b.load_sb_f32(qkv_buf, idx0);
+            let cur1 = b.load_sb_f32(qkv_buf, idx1);
+
+            let act0 = emit_conv1d_k4_step_silu(b, &chan0, cur0, f_zero, f_one);
+            let act1 = emit_conv1d_k4_step_silu(b, &chan1, cur1, f_zero, f_one);
+
+            b.emit_if_else(
+                is_qk,
+                |b| {
+                    let sq0 = b.fmul_nc(act0, act0);
+                    let sq1 = b.fmul_nc(act1, act1);
+                    let partial = b.fadd_nc(sq0, sq1);
+                    let sum_sq = emit_wg_reduce_64_val(b, wg_reduce, lid, partial, false);
+                    let norm = b.f_sqrt(sum_sq);
+                    let clamped = b.f_max(norm, eps);
+                    let scale = b.fdiv(f_one, clamped);
+                    let out0 = b.fmul_nc(act0, scale);
+                    let out1 = b.fmul_nc(act1, scale);
+                    b.store_sb_f32(qkv_buf, idx0, out0);
+                    b.store_sb_f32(qkv_buf, idx1, out1);
+                },
+                |b| {
+                    b.store_sb_f32(qkv_buf, idx0, act0);
+                    b.store_sb_f32(qkv_buf, idx1, act1);
+                },
+            );
+        });
+
+        store_tap_major_k4_channel_state(b, state_buf, &chan0);
+        store_tap_major_k4_channel_state(b, state_buf, &chan1);
     });
 
     b.finish()
@@ -16289,6 +16433,92 @@ pub fn f32_matvec_vec4_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
     b.finish()
 }
 
+fn emit_f32_gemm_vec4_accum_four_tokens(
+    b: &mut ShaderBuilder,
+    in_buf: u32,
+    wv: u32,
+    vc: u32,
+    tok_in_bases: &[u32; 4],
+    acc_vars: &[u32; 4],
+) {
+    for (&in_base, &acc_var) in tok_in_bases.iter().zip(acc_vars) {
+        let x_idx = b.uadd(in_base, vc);
+        let xv = b.load_sb_vec4(in_buf, x_idx);
+        let prod = b.fmul_vec4_nc(wv, xv);
+        let sum4 = sum_vec4_components(b, prod);
+        let prev = b.load_var_f32(acc_var);
+        let next = b.fadd_nc(prev, sum4);
+        b.store_var(acc_var, next);
+    }
+}
+
+fn emit_wave64_reduce_lds(
+    b: &mut ShaderBuilder,
+    wg_reduce: u32,
+    wave_y: u32,
+    lid: u32,
+    val: u32,
+) -> u32 {
+    let c64 = b.const_u32(WORKGROUP_X);
+    let wave_base = b.umul(wave_y, c64);
+    let tid = b.uadd(wave_base, lid);
+    b.store_wg_f32(wg_reduce, tid, val);
+    b.workgroup_barrier();
+    for stride in [32_u32, 16, 8, 4, 2, 1] {
+        let sc = b.const_u32(stride);
+        let active = b.u_lt(lid, sc);
+        b.emit_if(active, |b| {
+            let other_idx = b.uadd(tid, sc);
+            let other = b.load_wg_f32(wg_reduce, other_idx);
+            let cur = b.load_wg_f32(wg_reduce, tid);
+            let reduced = b.fadd_nc(cur, other);
+            b.store_wg_f32(wg_reduce, tid, reduced);
+        });
+        b.workgroup_barrier();
+    }
+    b.load_wg_f32(wg_reduce, wave_base)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shares wave64 reduction and conditional token output epilogue across 4-token and 32-token F32 vec4 GEMM kernels."
+)]
+fn emit_f32_gemm_vec4_reduce_and_store(
+    b: &mut ShaderBuilder,
+    out_buf: u32,
+    wg_reduce: Option<u32>,
+    wave_y: Option<u32>,
+    lid: u32,
+    row: u32,
+    rows: u32,
+    tokens: u32,
+    tok_clamped: &[u32; 4],
+    acc_vars: &[u32; 4],
+) {
+    let c0 = b.const_u32(0);
+    for (k, (&tk, &acc_var)) in tok_clamped.iter().zip(acc_vars).enumerate() {
+        if k > 0 && !b.uses_subgroup_shuffle() {
+            b.workgroup_barrier();
+        }
+        let partial = b.load_var_f32(acc_var);
+        let sum = match (b.uses_subgroup_shuffle(), wave_y) {
+            (false, Some(wy)) => {
+                emit_wave64_reduce_lds(b, wg_reduce.unwrap_or(0), wy, lid, partial)
+            }
+            _ => emit_wg_reduce_64_val(b, wg_reduce, lid, partial, false),
+        };
+
+        let is_t0 = b.u_eq(lid, c0);
+        let valid = b.u_lt(tk, tokens);
+        let write_ok = b.logical_and(is_t0, valid);
+        b.emit_if(write_ok, |b| {
+            let tok_out = b.umul(tk, rows);
+            let out_idx = b.uadd(tok_out, row);
+            b.store_sb_f32(out_buf, out_idx, sum);
+        });
+    }
+}
+
 /// Emits batched 4-token `F32` `vec4` GEMM SPIR-V 1.6 words (`cols % 4 == 0`).
 ///
 /// Bindings: `0` read-only `weights` (`vec4`), `1` read-only `input` (`vec4`), `2` writable `output` (`f32`).
@@ -16350,36 +16580,200 @@ pub fn f32_gemm_batched_vec4_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u3
         b.emit_for_range(lid, vec_cols, c64, |b, vc| {
             let w_idx = b.uadd(row_vec_base, vc);
             let wv = b.load_sb_vec4(w_buf, w_idx);
-            for (&in_base, &acc_var) in tok_in_bases.iter().zip(&acc_vars) {
-                let x_idx = b.uadd(in_base, vc);
-                let xv = b.load_sb_vec4(in_buf, x_idx);
-                let prod = b.fmul_vec4_nc(wv, xv);
-                let sum4 = sum_vec4_components(b, prod);
-                let prev = b.load_var_f32(acc_var);
-                let next = b.fadd_nc(prev, sum4);
-                b.store_var(acc_var, next);
-            }
+            emit_f32_gemm_vec4_accum_four_tokens(b, in_buf, wv, vc, &tok_in_bases, &acc_vars);
         });
 
-        for (k, (&tk, &acc_var)) in tok_clamped.iter().zip(&acc_vars).enumerate() {
-            if k > 0 && !b.uses_subgroup_shuffle() {
-                b.workgroup_barrier();
-            }
-            let partial = b.load_var_f32(acc_var);
-            let sum = emit_wg_reduce_64_val(b, wg_reduce, lid, partial, false);
-
-            let is_t0 = b.u_eq(lid, c0);
-            let valid = b.u_lt(tk, tokens);
-            let write_ok = b.logical_and(is_t0, valid);
-            b.emit_if(write_ok, |b| {
-                let tok_out = b.umul(tk, rows);
-                let out_idx = b.uadd(tok_out, row);
-                b.store_sb_f32(out_buf, out_idx, sum);
-            });
-        }
+        emit_f32_gemm_vec4_reduce_and_store(
+            b,
+            out_buf,
+            wg_reduce,
+            None,
+            lid,
+            row,
+            rows,
+            tokens,
+            &tok_clamped,
+            &acc_vars,
+        );
     });
 
     b.finish()
+}
+
+struct F32Gemm32TokLoopCtx {
+    w_buf: u32,
+    in_buf: u32,
+    smem_w: u32,
+    lid: u32,
+    is_wave0: u32,
+    vec_cols: u32,
+    row_vec_base: u32,
+}
+
+fn emit_f32_gemm_32tok_vec4_k_loop(
+    b: &mut ShaderBuilder,
+    ctx: &F32Gemm32TokLoopCtx,
+    tok_in_bases: &[u32; 4],
+    acc_vars: &[u32; 4],
+) {
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c6 = b.const_u32(6);
+    let c64 = b.const_u32(WORKGROUP_X);
+    let w_pre = b.local_vec4_var();
+    let has_vec = b.u_lt(c0, ctx.vec_cols);
+
+    b.emit_if(has_vec, |b| {
+        let vec_cols_m1 = b.usub(ctx.vec_cols, c1);
+        let full_tiles = b.ushr(vec_cols_m1, c6);
+        let num_tiles = b.uadd(full_tiles, c1);
+
+        let lid_in_range = b.u_lt(ctx.lid, ctx.vec_cols);
+        let load0_ok = b.logical_and(ctx.is_wave0, lid_in_range);
+        b.emit_if(load0_ok, |b| {
+            let w_idx = b.uadd(ctx.row_vec_base, ctx.lid);
+            let wv0 = b.load_sb_vec4(ctx.w_buf, w_idx);
+            b.store_wg_vec4(ctx.smem_w, ctx.lid, wv0);
+        });
+        b.workgroup_barrier();
+
+        b.emit_for_range(c0, num_tiles, c1, |b, tile| {
+            let cur_buf = b.uand(tile, c1);
+            let next_buf = b.uxor(cur_buf, c1);
+            let next_tile = b.uadd(tile, c1);
+            let has_next = b.u_lt(next_tile, num_tiles);
+            let next_k_base = b.ushl(next_tile, c6);
+            let next_vc = b.uadd(next_k_base, ctx.lid);
+            let next_vc_ok = b.u_lt(next_vc, ctx.vec_cols);
+            let prefetch_ok = b.logical_and(ctx.is_wave0, next_vc_ok);
+
+            b.emit_if(prefetch_ok, |b| {
+                let w_next_idx = b.uadd(ctx.row_vec_base, next_vc);
+                let w_next_v = b.load_sb_vec4(ctx.w_buf, w_next_idx);
+                b.store_var(w_pre, w_next_v);
+            });
+
+            let cur_k_base = b.ushl(tile, c6);
+            let cur_vc = b.uadd(cur_k_base, ctx.lid);
+            let cur_vc_ok = b.u_lt(cur_vc, ctx.vec_cols);
+            let cur_smem_base = b.umul(cur_buf, c64);
+            b.emit_if(cur_vc_ok, |b| {
+                let smem_idx = b.uadd(cur_smem_base, ctx.lid);
+                let wv = b.load_wg_vec4(ctx.smem_w, smem_idx);
+                emit_f32_gemm_vec4_accum_four_tokens(
+                    b,
+                    ctx.in_buf,
+                    wv,
+                    cur_vc,
+                    tok_in_bases,
+                    acc_vars,
+                );
+            });
+
+            b.emit_if(has_next, |b| {
+                let next_smem_base = b.umul(next_buf, c64);
+                b.emit_if(prefetch_ok, |b| {
+                    let w_next_v = b.load_var_vec4(w_pre);
+                    let next_smem_idx = b.uadd(next_smem_base, ctx.lid);
+                    b.store_wg_vec4(ctx.smem_w, next_smem_idx, w_next_v);
+                });
+                b.workgroup_barrier();
+            });
+        });
+    });
+}
+
+/// Emits 32-token double-buffered shared-weight `F32` `vec4` GEMM SPIR-V 1.6 words (`cols % 4 == 0`).
+///
+/// Uses `local_size = [64, 8, 1]` and `smem_w[2 * 64]` (`vec4f32`, `2 KiB` workgroup shared memory)
+/// to stage 256-col K-tiles once per workgroup while each of the 8 wave64s accumulates 4 tokens
+/// in exact `vc = lid, lid+64, ...` order.
+///
+/// Bindings: `0` read-only `weights` (`vec4`), `1` read-only `input` (`vec4`), `2` writable `output` (`f32`).
+/// Push constants (`3 × u32`): `[cols, rows, tokens]`. Dispatch: `(rows, tokens.div_ceil(32), 1)`.
+#[must_use]
+pub fn f32_gemm_32tok_vec4() -> Vec<u32> {
+    f32_gemm_32tok_vec4_with_subgroup(false)
+}
+
+/// Emits 32-token double-buffered shared-weight `F32` `vec4` GEMM SPIR-V 1.6 words with optional wave64 subgroup shuffle reduction.
+#[must_use]
+pub fn f32_gemm_32tok_vec4_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 3);
+    let push_var = push_var.unwrap_or(0);
+    let w_buf = b.storage_buffer(0, ElemType::Vec4, AccessMode::ReadOnly);
+    let in_buf = b.storage_buffer(1, ElemType::Vec4, AccessMode::ReadOnly);
+    let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
+    let smem_w = b.workgroup_vec4_array(2 * WORKGROUP_X);
+    let wg_reduce = (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(8 * WORKGROUP_X));
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lid = b.load_input_component(lid_vec, 0);
+    let wy = b.load_input_component(lid_vec, 1);
+    let row = b.load_input_component(wid_vec, 0);
+    let tok_tile = b.load_input_component(wid_vec, 1);
+
+    let cols = b.load_push(push_var, 0);
+    let rows = b.load_push(push_var, 1);
+    let tokens = b.load_push(push_var, 2);
+
+    let c0 = b.const_u32(0);
+    let c2 = b.const_u32(2);
+    let c3 = b.const_u32(3);
+    let c4 = b.const_u32(4);
+    let c32 = b.const_u32(32);
+
+    let tok_tile_base = b.umul(tok_tile, c32);
+    let row_ok = b.u_lt(row, rows);
+    let tok_ok = b.u_lt(tok_tile_base, tokens);
+    let cols_mod4 = b.uand(cols, c3);
+    let cols_ok = b.u_eq(cols_mod4, c0);
+    let bounds0 = b.logical_and(row_ok, tok_ok);
+    let in_bounds = b.logical_and(bounds0, cols_ok);
+
+    b.emit_if(in_bounds, |b| {
+        let f_zero = b.const_f32(0.0);
+        let vec_cols = b.ushr(cols, c2);
+        let row_vec_base = b.umul(row, vec_cols);
+        let wy4 = b.umul(wy, c4);
+        let tok_base = b.uadd(tok_tile_base, wy4);
+        let (tok_clamped, tok_in_bases) = clamp_four_token_act_bases(b, tok_base, tokens, vec_cols);
+
+        let acc_vars = [
+            b.local_f32_var(),
+            b.local_f32_var(),
+            b.local_f32_var(),
+            b.local_f32_var(),
+        ];
+        for v in acc_vars {
+            b.store_var(v, f_zero);
+        }
+        let loop_ctx = F32Gemm32TokLoopCtx {
+            w_buf,
+            in_buf,
+            smem_w,
+            lid,
+            is_wave0: b.u_eq(wy, c0),
+            vec_cols,
+            row_vec_base,
+        };
+        emit_f32_gemm_32tok_vec4_k_loop(b, &loop_ctx, &tok_in_bases, &acc_vars);
+        emit_f32_gemm_vec4_reduce_and_store(
+            b,
+            out_buf,
+            wg_reduce,
+            Some(wy),
+            lid,
+            row,
+            rows,
+            tokens,
+            &tok_clamped,
+            &acc_vars,
+        );
+    });
+
+    b.finish_with_local_size([WORKGROUP_X, 8, 1])
 }
 
 /// Emits dense `F32` `LoRA` B accumulation SPIR-V 1.6 words (`output[row] += scale * dot(B[:, row], ranks)`).
@@ -18297,6 +18691,33 @@ mod tests {
             count_spirv_barriers(&f32_gemm_batched_vec4_with_subgroup(true)),
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn f32_32tok_vec4_and_fused_conv1d_l2_norm_kernels_are_valid_spirv() -> Result<(), Error> {
+        let gemm32_lds = f32_gemm_32tok_vec4();
+        let gemm32_sub = f32_gemm_32tok_vec4_with_subgroup(true);
+        let conv_l2_lds = conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32();
+        let conv_l2_sub =
+            conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_with_subgroup(true);
+
+        for module in [&gemm32_lds, &gemm32_sub, &conv_l2_lds, &conv_l2_sub] {
+            assert_valid_spirv_structure(module, Some(false));
+            assert_eq!(shader_digest(module)?.len(), 64);
+        }
+
+        assert_eq!(extract_local_size(&gemm32_lds)?, [64, 8, 1]);
+        assert_eq!(extract_local_size(&gemm32_sub)?, [64, 8, 1]);
+        assert_eq!(extract_local_size(&conv_l2_lds)?, [64, 1, 1]);
+        assert_eq!(extract_local_size(&conv_l2_sub)?, [64, 1, 1]);
+
+        assert_eq!(workgroup_vec4_array_len(&gemm32_lds), Some(128));
+        assert_eq!(workgroup_vec4_array_len(&gemm32_sub), Some(128));
+        assert_ne!(shader_digest(&gemm32_lds)?, shader_digest(&gemm32_sub)?);
+        assert_ne!(shader_digest(&conv_l2_lds)?, shader_digest(&conv_l2_sub)?);
+        assert_eq!(count_spirv_barriers(&conv_l2_sub), 0);
+        assert!(count_spirv_barriers(&conv_l2_lds) > 0);
         Ok(())
     }
 

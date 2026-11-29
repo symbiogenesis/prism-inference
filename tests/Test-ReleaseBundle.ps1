@@ -5,7 +5,10 @@ Checks release source identity and bundle integrity with synthetic PE fixtures.
 #>
 [CmdletBinding()]
 [OutputType([string])]
-param([ValidateSet('Identity','Target','Archive','All')][string]$Case = 'All')
+param(
+    [Parameter(Mandatory)][string]$ReleaseCheckPath,
+    [ValidateSet('Identity','Target','Archive','All')][string]$Case = 'All'
+)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -18,18 +21,20 @@ if (-not [IO.Path]::IsPathFullyQualified($scratch) -or $scratch -match '%[^%]+%'
 $git = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $fixture = Join-Path $scratch 'source'
 $build = Join-Path $scratch 'build'
-foreach ($directory in @($fixture, $build, (Join-Path $fixture 'scripts'), (Join-Path $fixture 'server'))) {
+foreach ($directory in @($fixture, $build, (Join-Path $fixture 'scripts'), (Join-Path $fixture 'src'), (Join-Path $fixture 'server/src'))) {
     [void][IO.Directory]::CreateDirectory($directory)
 }
-foreach ($name in @('New-ReleaseBundle.ps1','check_release_imports.py','Bonsai.Common.psm1','Bonsai.Native.psm1')) {
+foreach ($name in @('New-ReleaseBundle.ps1','Bonsai.Common.psm1','Bonsai.Native.psm1')) {
     [IO.File]::Copy((Join-Path $repo "scripts/$name"), (Join-Path $fixture "scripts/$name"), $false)
 }
 foreach ($name in @('LICENSE','NOTICE','PRISM-LICENSE.txt','CAMELID-LICENSE.txt')) {
     [IO.File]::WriteAllText((Join-Path $fixture $name), "Synthetic $name fixture.")
 }
-[IO.File]::WriteAllText((Join-Path $fixture 'Cargo.toml'), "[package]`nname = `"prism-inference`"`nversion = `"0.1.2`"`n")
+[IO.File]::WriteAllText((Join-Path $fixture 'Cargo.toml'), "[package]`nname = `"prism-inference`"`nversion = `"0.1.2`"`n[workspace]`nmembers = [`"server`"]`n")
 [IO.File]::WriteAllText((Join-Path $fixture 'server/Cargo.toml'), "[package]`nname = `"prism-inference-server`"`nversion = `"0.1.2`"`n[dependencies]`nbonsai-prism-runtime = { package = `"prism-inference`", path = `"..`", version = `"=0.1.2`" }`n")
 [IO.File]::WriteAllText((Join-Path $fixture 'rust-toolchain.toml'), "[toolchain]`nchannel = `"nightly-2026-11-09`"`n")
+[IO.File]::WriteAllText((Join-Path $fixture 'src/lib.rs'), '//! Synthetic runtime fixture.')
+[IO.File]::WriteAllText((Join-Path $fixture 'server/src/lib.rs'), '//! Synthetic server fixture.')
 foreach ($name in @('prism-inference.exe','bonsai-token-worker.exe','bonsai-swift-worker.exe','prism-inference-server.exe','bonsai-gguf.exe')) {
     $bytes = [byte[]]::new(512)
     [BitConverter]::GetBytes([uint16]0x5a4d).CopyTo($bytes, 0)
@@ -82,6 +87,7 @@ $parameters = @{
     SourceRevision = $revision
     Version = '0.1.2'
     Toolchain = 'nightly-2026-11-09-aarch64-pc-windows-msvc'
+    ReleaseCheckPath = $ReleaseCheckPath
     RequireStaticRuntime = $true
 }
 if ($Case -in @('Identity','Archive','All')) {

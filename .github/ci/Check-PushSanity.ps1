@@ -80,7 +80,7 @@ try {
     $arguments = @('-C', $Root, 'archive', '--format=zip', "--output=$archive", $head)
     if (-not $Prepare) { $arguments += @('--', '.github/ci/Check-SourceSnapshot.ps1', '.github/ci/Test-Workflow.ps1') }
     git @arguments
-    Expand-Archive -LiteralPath $archive -DestinationPath $policy
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $policy)
     if ($Prepare) {
         $pin = @(Get-Content -LiteralPath (Join-Path $policy 'rust-toolchain.toml') | Where-Object { $_ -cmatch '^channel\s*=\s*"nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}"\s*$' })
         if ($pin.Count -ne 1) { throw 'Preparation requires one dated nightly compiler pin.' }

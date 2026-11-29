@@ -13,6 +13,7 @@ use super::{Result, Update};
 
 const WORK_LIMIT: Duration = Duration::from_secs(270);
 const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
+const OUTPUT_CHECK_INTERVAL: Duration = Duration::from_millis(20);
 const REMOVED_GIT_ENVIRONMENT: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -148,10 +149,15 @@ impl Work {
                         .into(),
                 );
             }
-            if let Some(code) = child.try_wait().map_err(|error| error.to_string())? {
+            let wait = WORK_LIMIT
+                .saturating_sub(self.started.elapsed())
+                .min(OUTPUT_CHECK_INTERVAL);
+            if let Some(code) = child
+                .wait_for_exit(wait)
+                .map_err(|error| error.to_string())?
+            {
                 break code;
             }
-            std::thread::sleep(Duration::from_millis(20));
         };
         child
             .stop(Duration::from_secs(5))
@@ -208,15 +214,22 @@ impl Work {
         updates: &[Update],
     ) -> Result<BTreeMap<String, BTreeSet<String>>> {
         let mut commits = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut resolved = BTreeMap::new();
+        let mut compared = BTreeSet::new();
         for update in updates {
-            let commit = self
-                .commit(root, &update.tip, false)?
+            for oid in [&update.tip, &update.base] {
+                if !oid.bytes().all(|byte| byte == b'0') && !resolved.contains_key(oid) {
+                    resolved.insert(oid, self.commit(root, oid, true)?);
+                }
+            }
+            let commit = resolved
+                .get(&update.tip)
+                .and_then(Option::as_ref)
                 .ok_or("Missing outgoing commit.")?;
-            let base = if update.base.bytes().all(|byte| byte == b'0') {
-                None
-            } else {
-                self.commit(root, &update.base, true)?
-            };
+            let base = resolved.get(&update.base).and_then(Option::as_ref);
+            if !compared.insert((commit.clone(), base.cloned())) {
+                continue;
+            }
             let changed = if let Some(base) = base {
                 self.git(
                     root,
@@ -226,15 +239,18 @@ impl Work {
                         "--no-renames",
                         "--name-only",
                         "-z",
-                        &base,
-                        &commit,
+                        base,
+                        commit,
                         "--",
                     ],
                 )?
             } else {
-                self.git(root, &["ls-tree", "-r", "--name-only", "-z", &commit])?
+                self.git(root, &["ls-tree", "-r", "--name-only", "-z", commit])?
             };
-            commits.entry(commit).or_default().extend(paths(&changed)?);
+            commits
+                .entry(commit.clone())
+                .or_default()
+                .extend(paths(&changed)?);
         }
         Ok(commits)
     }
@@ -249,24 +265,23 @@ impl Work {
                 .to_string_lossy()
                 .into_owned(),
         )]);
-        self.command(
-            root,
-            "git.exe",
-            &["read-tree".into(), commit.into()],
-            environment.clone(),
-        )?
-        .success("git read-tree")?;
+        // An empty private index and worktree let Git read and check out the
+        // commit in one pass without touching the owner's index or source.
         self.command(
             root,
             "git.exe",
             &[
-                "checkout-index".into(),
-                "--all".into(),
-                format!("--prefix={}/", source.display()).into(),
+                format!("--work-tree={}", source.display()).into(),
+                "read-tree".into(),
+                "--reset".into(),
+                "-u".into(),
+                "--no-sparse-checkout".into(),
+                "--no-recurse-submodules".into(),
+                commit.into(),
             ],
             environment,
         )?
-        .success("git checkout-index")?;
+        .success("git read-tree --reset -u")?;
         // actionlint discovers local composite-action inputs only in a repository.
         // No live Git metadata is copied into this immutable source snapshot.
         fs::create_dir(source.join(".git")).map_err(|error| error.to_string())?;
@@ -567,11 +582,12 @@ mod tests {
                 index,
             } = repository(work)?;
             work.git(&root, &["replace", &broken, &repaired])?;
+            let before = work.sequence;
             let commits = work.commits(
                 &root,
                 &[
                     Update {
-                        tip: tag,
+                        tip: tag.clone(),
                         base: repaired.clone(),
                     },
                     Update {
@@ -582,12 +598,21 @@ mod tests {
                         tip: repaired.clone(),
                         base: broken.clone(),
                     },
+                    Update {
+                        tip: tag,
+                        base: "0".repeat(40),
+                    },
                 ],
             )?;
+            // Four distinct object lookups and three distinct comparisons,
+            // including one full-tree listing shared by the branch and tag.
+            assert_eq!(work.sequence - before, 7);
             assert_eq!(commits.len(), 2);
             assert!(commits[&broken].contains("untouched.md"));
             assert!(!commits[&repaired].contains("untouched.md"));
+            let before = work.sequence;
             let snapshot = work.snapshot(&root, &broken, 0)?;
+            assert_eq!(work.sequence - before, 1);
             assert_eq!(
                 fs::read_to_string(snapshot.join("file with spaces.ps1"))
                     .map_err(|error| error.to_string())?,

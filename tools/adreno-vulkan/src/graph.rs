@@ -3492,7 +3492,7 @@ impl VulkanBatchedGraphExecutor {
     }
 
     fn drain_pipelined_session(&mut self) -> Result<(), Error> {
-        if !self.device.has_unwaited_slots() {
+        if !self.device.has_pending_submissions() {
             self.staging_bank_in_flight = [false; 2];
             return Ok(());
         }
@@ -3576,10 +3576,10 @@ impl VulkanBatchedGraphExecutor {
     }
 
     fn prepare_tile_host_inputs(&mut self, tokens: &[u32]) -> Result<PreparedTileUpload, Error> {
-        if !self.device.has_unwaited_slots() {
+        if !self.device.has_pending_submissions() {
             self.staging_bank_in_flight = [false; 2];
         }
-        let staged_bank = if self.device.has_unwaited_slots() {
+        let staged_bank = if self.device.has_pending_submissions() {
             let bank = self.next_staging_bank;
             self.next_staging_bank ^= 1;
             if self.staging_bank_in_flight[bank] {
@@ -3789,7 +3789,7 @@ impl VulkanBatchedGraphExecutor {
         let min_align = usize::try_from(self.device.min_storage_buffer_offset_alignment().max(1))
             .unwrap_or(256);
 
-        let had_unwaited_before = self.device.has_unwaited_slots();
+        let had_pending_submissions = self.device.has_pending_submissions();
         let mut mutated_gpu = false;
         let run_result = (|| -> Result<(), Error> {
             let prepared = self.prepare_tile_host_inputs(tokens)?;
@@ -3852,7 +3852,7 @@ impl VulkanBatchedGraphExecutor {
                             drain_at_tile_end,
                         )?;
                         self.submits_completed = self.submits_completed.saturating_add(submits);
-                        if !self.device.has_unwaited_slots() {
+                        if !self.device.has_pending_submissions() {
                             self.staging_bank_in_flight = [false; 2];
                         }
                     }
@@ -3887,7 +3887,7 @@ impl VulkanBatchedGraphExecutor {
                     })();
                     self.decode_cb_cache.insert(cache_key, cached);
                     hit_res?;
-                    if !self.device.has_unwaited_slots() {
+                    if !self.device.has_pending_submissions() {
                         self.staging_bank_in_flight = [false; 2];
                     }
                 } else {
@@ -3933,7 +3933,7 @@ impl VulkanBatchedGraphExecutor {
                                     self.submits_completed = self
                                         .submits_completed
                                         .saturating_add(u64::try_from(added).unwrap_or(u64::MAX));
-                                    if !self.device.has_unwaited_slots() {
+                                    if !self.device.has_pending_submissions() {
                                         self.staging_bank_in_flight = [false; 2];
                                     }
                                     continue;
@@ -3953,7 +3953,7 @@ impl VulkanBatchedGraphExecutor {
                                     )?;
                                 self.submits_completed =
                                     self.submits_completed.saturating_add(submits);
-                                if !self.device.has_unwaited_slots() {
+                                if !self.device.has_pending_submissions() {
                                     self.staging_bank_in_flight = [false; 2];
                                 }
                             } else if all_cacheable {
@@ -4008,7 +4008,7 @@ impl VulkanBatchedGraphExecutor {
                             fence_this_chunk,
                         )?;
                         self.submits_completed = self.submits_completed.saturating_add(submits);
-                        if !self.device.has_unwaited_slots() {
+                        if !self.device.has_pending_submissions() {
                             self.staging_bank_in_flight = [false; 2];
                         }
                     }
@@ -4050,7 +4050,7 @@ impl VulkanBatchedGraphExecutor {
         if run_result.is_err() {
             self.device.abort_pipelined_session();
             self.staging_bank_in_flight = [false; 2];
-            if pipelined_error_requires_invalidation(mutated_gpu, had_unwaited_before) {
+            if pipelined_error_requires_invalidation(mutated_gpu, had_pending_submissions) {
                 self.state_consistent = false;
                 self.kv_tracker.invalidate();
             }
@@ -9619,9 +9619,9 @@ fn f64_to_f32_ieee(value: f64) -> f32 {
 
 const fn pipelined_error_requires_invalidation(
     mutated_gpu: bool,
-    had_unwaited_before: bool,
+    had_pending_submissions: bool,
 ) -> bool {
-    mutated_gpu || had_unwaited_before
+    mutated_gpu || had_pending_submissions
 }
 
 fn record_and_submit_layer_chunks<C, E>(

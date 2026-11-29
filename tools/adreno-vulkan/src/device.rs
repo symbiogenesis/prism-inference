@@ -33,7 +33,7 @@ const MAX_PIPELINE_CACHE_BLOB_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_STAGE_BINDINGS: usize = 12;
 const MAX_PUSH_BYTES: usize = 128;
 const MAX_STAGE_PUSH_U32S: usize = MAX_PUSH_BYTES / 4;
-const PIPELINED_CB_COUNT: usize = 16;
+const PIPELINED_COMMAND_SLOT_COUNT: usize = 16;
 const PERSISTENT_MAX_SETS: u32 = 8192;
 const PERSISTENT_MAX_DESCRIPTORS: u32 = 32_768;
 /// Maximum descriptor sets allocated inside one synchronous Vulkan command buffer submission.
@@ -736,7 +736,7 @@ pub struct AdrenoVulkanDevice {
     fence_may_be_signaled: bool,
     command_slots: Vec<CommandSlot>,
     next_slot_idx: usize,
-    unwaited_slots: usize,
+    pending_submission_count: usize,
     pipeline_cache_uuid: [u8; vk::UUID_SIZE],
     pipeline_cache: vk::PipelineCache,
     persistent_descriptor_pool: vk::DescriptorPool,
@@ -1175,7 +1175,11 @@ impl AdrenoVulkanDevice {
         // SAFETY: Creating command pool on live device.
         let command_pool =
             unsafe { device.create_command_pool(&pool_info, None) }.map_err(|err| {
-                destroy_dev_inst_err(&device, &instance, format!("create_command_pool: {err:?}"))
+                destroy_device_and_instance_on_error(
+                    &device,
+                    &instance,
+                    format!("create_command_pool: {err:?}"),
+                )
             })?;
 
         let (command_slots, persistent_descriptor_pool) =
@@ -1184,7 +1188,9 @@ impl AdrenoVulkanDevice {
                 Err(msg) => {
                     // SAFETY: Rollback command pool on slot/descriptor pool error.
                     unsafe { device.destroy_command_pool(command_pool, None) };
-                    return Err(destroy_dev_inst_err(&device, &instance, msg));
+                    return Err(destroy_device_and_instance_on_error(
+                        &device, &instance, msg,
+                    ));
                 }
             };
 
@@ -1202,7 +1208,7 @@ impl AdrenoVulkanDevice {
                     persistent_descriptor_pool,
                     command_pool,
                 );
-                return Err(destroy_dev_inst_err(
+                return Err(destroy_device_and_instance_on_error(
                     &device,
                     &instance,
                     format!("create_pipeline_cache: {err:?}"),
@@ -1223,7 +1229,7 @@ impl AdrenoVulkanDevice {
                     persistent_descriptor_pool,
                     command_pool,
                 );
-                return Err(destroy_dev_inst_err(
+                return Err(destroy_device_and_instance_on_error(
                     &device,
                     &instance,
                     format!("create_fence: {err:?}"),
@@ -1256,7 +1262,7 @@ impl AdrenoVulkanDevice {
             fence_may_be_signaled: false,
             command_slots,
             next_slot_idx: 0,
-            unwaited_slots: 0,
+            pending_submission_count: 0,
             pipeline_cache_uuid,
             pipeline_cache,
             persistent_descriptor_pool,
@@ -1278,8 +1284,8 @@ impl AdrenoVulkanDevice {
         let cmd_alloc = vk::CommandBufferAllocateInfo::default()
             .command_pool(command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(u32::try_from(PIPELINED_CB_COUNT).unwrap_or(16));
-        // SAFETY: Allocating `PIPELINED_CB_COUNT` primary command buffers from `command_pool`.
+            .command_buffer_count(u32::try_from(PIPELINED_COMMAND_SLOT_COUNT).unwrap_or(16));
+        // SAFETY: Allocating `PIPELINED_COMMAND_SLOT_COUNT` primary command buffers from `command_pool`.
         let cmd_bufs = unsafe { device.allocate_command_buffers(&cmd_alloc) }
             .map_err(|err| format!("allocate_command_buffers: {err:?}"))?;
 
@@ -1293,7 +1299,7 @@ impl AdrenoVulkanDevice {
             .flags(vk::DescriptorPoolCreateFlags::empty())
             .max_sets(max_sets_u32)
             .pool_sizes(&pool_sizes);
-        let mut command_slots = Vec::<CommandSlot>::with_capacity(PIPELINED_CB_COUNT);
+        let mut command_slots = Vec::<CommandSlot>::with_capacity(PIPELINED_COMMAND_SLOT_COUNT);
         for command_buffer in cmd_bufs {
             // SAFETY: Creating per-slot resettable transient descriptor pool on live device.
             let descriptor_pool = match unsafe { device.create_descriptor_pool(&desc_info, None) } {
@@ -2302,13 +2308,13 @@ impl AdrenoVulkanDevice {
         res
     }
 
-    pub(crate) const fn has_unwaited_slots(&self) -> bool {
-        self.unwaited_slots > 0
+    pub(crate) const fn has_pending_submissions(&self) -> bool {
+        self.pending_submission_count > 0
     }
 
     pub(crate) fn ensure_pipelined_idle(&self) -> Result<(), Error> {
         self.ensure_healthy()?;
-        if self.unwaited_slots > 0 {
+        if self.pending_submission_count > 0 {
             return Err(Error::InvalidInput(
                 "previous pipelined submission session did not drain before reuse".to_owned(),
             ));
@@ -2364,7 +2370,7 @@ impl AdrenoVulkanDevice {
                 self.free_cached_chunks(recorded);
                 return Ok(None);
             }
-            match self.record_reusable_chunk_cb(
+            match self.record_reusable_chunk(
                 stages
                     .iter()
                     .map(|s| (s.pipeline, s.push_u32s(), s.workgroups, s.barrier_before)),
@@ -2382,11 +2388,11 @@ impl AdrenoVulkanDevice {
 
     pub(crate) fn submit_cached_chunk(&mut self, chunk: &CachedComputeChunk) -> Result<(), Error> {
         self.ensure_healthy()?;
-        let window_full = self.unwaited_slots + 1 >= PIPELINED_CB_COUNT;
+        let window_full = self.pending_submission_count + 1 >= PIPELINED_COMMAND_SLOT_COUNT;
         let attach_fence = chunk.is_final_chunk || window_full;
         self.submit_raw_command_buffer(chunk.command_buffer, attach_fence)?;
         if attach_fence {
-            self.wait_fence_and_clear_unwaited()?;
+            self.wait_for_submission_fence()?;
         }
         Ok(())
     }
@@ -2395,7 +2401,7 @@ impl AdrenoVulkanDevice {
         if chunks.is_empty() {
             return;
         }
-        if !self.faulted && self.unwaited_slots > 0 {
+        if !self.faulted && self.pending_submission_count > 0 {
             self.abort_pipelined_session();
         }
         if !self.faulted {
@@ -2409,14 +2415,14 @@ impl AdrenoVulkanDevice {
     }
 
     pub(crate) fn finish_pipelined_session(&mut self) -> Result<(), Error> {
-        if self.unwaited_slots == 0 {
+        if self.pending_submission_count == 0 {
             return Ok(());
         }
         self.ensure_healthy()?;
-        let drain_res = (|| -> Result<(), Error> {
+        let drain_result = (|| -> Result<(), Error> {
             let slot_idx = self.next_slot_idx;
             let cmd_buf = self.command_slots[slot_idx].command_buffer;
-            // SAFETY: Command slot `slot_idx` is outside the active unwaited window (< PIPELINED_CB_COUNT).
+            // SAFETY: Command slot `slot_idx` is outside the window of pending submissions.
             if let Err(err) = unsafe {
                 self.device
                     .reset_command_buffer(cmd_buf, vk::CommandBufferResetFlags::empty())
@@ -2448,28 +2454,36 @@ impl AdrenoVulkanDevice {
             if let Err(err) = unsafe { self.device.end_command_buffer(cmd_buf) } {
                 return Err(Error::Vulkan(format!("end_command_buffer: {err:?}")));
             }
-            self.submit_cb_slot(slot_idx, cmd_buf, true)?;
-            self.wait_fence_and_clear_unwaited()
+            self.submit_command_slot(slot_idx, cmd_buf, true)?;
+            self.wait_for_submission_fence()
         })();
-        if drain_res.is_err() {
-            fallback_wait_idle_on_drain_error(&mut self.faulted, &mut self.unwaited_slots, || {
-                // SAFETY: Fallback drain when fenced barrier submission failed; latch fault if wait fails.
-                unsafe { self.device.device_wait_idle() }
-            });
+        if drain_result.is_err() {
+            fallback_wait_idle_on_drain_error(
+                &mut self.faulted,
+                &mut self.pending_submission_count,
+                || {
+                    // SAFETY: Fallback drain when fenced barrier submission failed; latch fault if wait fails.
+                    unsafe { self.device.device_wait_idle() }
+                },
+            );
         }
-        drain_res
+        drain_result
     }
 
     pub(crate) fn abort_pipelined_session(&mut self) {
-        if self.faulted || self.unwaited_slots == 0 {
-            self.unwaited_slots = 0;
+        if self.faulted || self.pending_submission_count == 0 {
+            self.pending_submission_count = 0;
             return;
         }
         if self.finish_pipelined_session().is_err() {
-            fallback_wait_idle_on_drain_error(&mut self.faulted, &mut self.unwaited_slots, || {
-                // SAFETY: Fallback drain when fenced barrier submission failed; latch fault if wait fails.
-                unsafe { self.device.device_wait_idle() }
-            });
+            fallback_wait_idle_on_drain_error(
+                &mut self.faulted,
+                &mut self.pending_submission_count,
+                || {
+                    // SAFETY: Fallback drain when fenced barrier submission failed; latch fault if wait fails.
+                    unsafe { self.device.device_wait_idle() }
+                },
+            );
         }
     }
 
@@ -2809,7 +2823,7 @@ impl AdrenoVulkanDevice {
         )
     }
 
-    fn record_cb_stages<'a>(
+    fn record_command_buffer_stages<'a>(
         &self,
         cmd_buf: vk::CommandBuffer,
         stages: impl Iterator<Item = (PipelineId, &'a [u32], [u32; 3], bool)>,
@@ -2882,7 +2896,7 @@ impl AdrenoVulkanDevice {
         Ok(())
     }
 
-    fn record_reusable_chunk_cb<'a>(
+    fn record_reusable_chunk<'a>(
         &self,
         stages: impl Iterator<Item = (PipelineId, &'a [u32], [u32; 3], bool)>,
         is_final_chunk: bool,
@@ -2894,7 +2908,7 @@ impl AdrenoVulkanDevice {
         // SAFETY: Allocating dedicated reusable primary command buffer from `self.command_pool`.
         let cmd_buf = unsafe { self.device.allocate_command_buffers(&alloc) }
             .map_err(|err| Error::Vulkan(format!("allocate_command_buffers: {err:?}")))?[0];
-        if let Err(err) = self.record_cb_stages(
+        if let Err(err) = self.record_command_buffer_stages(
             cmd_buf,
             stages,
             is_final_chunk,
@@ -2927,18 +2941,18 @@ impl AdrenoVulkanDevice {
         } {
             return Err(Error::Vulkan(format!("reset_command_buffer: {err:?}")));
         }
-        self.record_cb_stages(
+        self.record_command_buffer_stages(
             cmd_buf,
             stages,
             is_final_chunk,
             vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
         )?;
 
-        let window_full = self.unwaited_slots + 1 >= PIPELINED_CB_COUNT;
+        let window_full = self.pending_submission_count + 1 >= PIPELINED_COMMAND_SLOT_COUNT;
         let attach_fence = is_final_chunk || window_full;
-        self.submit_cb_slot(slot_idx, cmd_buf, attach_fence)?;
+        self.submit_command_slot(slot_idx, cmd_buf, attach_fence)?;
         if attach_fence {
-            self.wait_fence_and_clear_unwaited()?;
+            self.wait_for_submission_fence()?;
         }
         Ok(())
     }
@@ -3040,27 +3054,27 @@ impl AdrenoVulkanDevice {
             return Err(Error::Vulkan(format!("queue_submit: {err:?}")));
         }
 
-        self.unwaited_slots += 1;
+        self.pending_submission_count += 1;
         Ok(())
     }
 
-    fn submit_cb_slot(
+    fn submit_command_slot(
         &mut self,
         slot_idx: usize,
         cmd_buf: vk::CommandBuffer,
         attach_fence: bool,
     ) -> Result<(), Error> {
         self.submit_raw_command_buffer(cmd_buf, attach_fence)?;
-        self.next_slot_idx = (slot_idx + 1) % PIPELINED_CB_COUNT;
+        self.next_slot_idx = (slot_idx + 1) % PIPELINED_COMMAND_SLOT_COUNT;
         Ok(())
     }
 
-    fn wait_fence_and_clear_unwaited(&mut self) -> Result<(), Error> {
+    fn wait_for_submission_fence(&mut self) -> Result<(), Error> {
         let fences = [self.fence];
         // SAFETY: Waiting up to `FENCE_TIMEOUT_NS` for submitted compute work.
         match unsafe { self.device.wait_for_fences(&fences, true, FENCE_TIMEOUT_NS) } {
             Ok(()) => {
-                self.unwaited_slots = 0;
+                self.pending_submission_count = 0;
                 // SAFETY: Fence is now signaled and no command buffer wait remains; reset cleanly.
                 if let Err(err) = unsafe { self.device.reset_fences(&fences) } {
                     return Err(Error::Vulkan(format!("reset_fences: {err:?}")));
@@ -3070,7 +3084,7 @@ impl AdrenoVulkanDevice {
             }
             Err(vk::Result::TIMEOUT) => {
                 self.faulted = true;
-                self.unwaited_slots = 0;
+                self.pending_submission_count = 0;
                 Err(Error::DeviceFault(
                     "GPU compute submission timed out after 5s; retaining buffers until teardown"
                         .to_owned(),
@@ -3078,14 +3092,14 @@ impl AdrenoVulkanDevice {
             }
             Err(vk::Result::ERROR_DEVICE_LOST) => {
                 self.faulted = true;
-                self.unwaited_slots = 0;
+                self.pending_submission_count = 0;
                 Err(Error::DeviceFault(
                     "GPU device lost while waiting on compute fence".to_owned(),
                 ))
             }
             Err(err) => {
                 self.faulted = true;
-                self.unwaited_slots = 0;
+                self.pending_submission_count = 0;
                 Err(Error::DeviceFault(format!(
                     "wait_for_fences failed ({err:?}); latching terminal fault"
                 )))
@@ -3167,7 +3181,11 @@ fn is_forbidden_vk_env(name: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn destroy_dev_inst_err(device: &ash::Device, instance: &ash::Instance, msg: String) -> Error {
+fn destroy_device_and_instance_on_error(
+    device: &ash::Device,
+    instance: &ash::Instance,
+    msg: String,
+) -> Error {
     // SAFETY: Rollback cleanup on partially initialized device.
     unsafe { device.destroy_device(None) };
     // SAFETY: Rollback cleanup on instance.
@@ -3598,14 +3616,14 @@ fn select_pending_persistent_sets(
 
 fn fallback_wait_idle_on_drain_error(
     faulted: &mut bool,
-    unwaited_slots: &mut usize,
+    pending_submission_count: &mut usize,
     wait_idle: impl FnOnce() -> Result<(), vk::Result>,
 ) {
-    if !*faulted && *unwaited_slots > 0 {
+    if !*faulted && *pending_submission_count > 0 {
         if wait_idle().is_err() {
             *faulted = true;
         }
-        *unwaited_slots = 0;
+        *pending_submission_count = 0;
     }
 }
 

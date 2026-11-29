@@ -2280,6 +2280,10 @@ impl Transforms {
                             | crate::kernels::PTQ1
                             | crate::kernels::BF16
                             | crate::kernels::F32
+                            | crate::kernels::F16
+                            | crate::kernels::Q4_0
+                            | crate::kernels::Q8_0
+                            | 10..=14
                     )
                     && !weights[index..index + cpu_group_len]
                         .iter()
@@ -2304,6 +2308,14 @@ impl Transforms {
                         prepared.matvec_f32_siblings_into(tensors, outputs)?;
                     } else if weights[index].kind == crate::kernels::BF16 {
                         prepared.matvec_bf16_siblings_into(tensors, outputs)?;
+                    } else if weights[index].kind == crate::kernels::F16 {
+                        prepared.matvec_f16_siblings_into(tensors, outputs)?;
+                    } else if weights[index].kind == crate::kernels::Q4_0 {
+                        prepared.matvec_q4_0_siblings_into(tensors, outputs)?;
+                    } else if weights[index].kind == crate::kernels::Q8_0 {
+                        prepared.matvec_q8_0_siblings_into(tensors, outputs)?;
+                    } else if (10..=14).contains(&weights[index].kind) {
+                        prepared.matvec_kquant_siblings_into(tensors, outputs)?;
                     } else if weights[index].kind == crate::kernels::PQ2
                         && weights[index].dimensions[0].is_multiple_of(256)
                     {

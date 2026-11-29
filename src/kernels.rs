@@ -77,11 +77,11 @@ mod neon;
 
 pub(crate) const F32: u32 = 0;
 pub(crate) const F16: u32 = 1;
-const Q4_0: u32 = 2;
+pub(crate) const Q4_0: u32 = 2;
 const Q4_1: u32 = 3;
 const Q5_0: u32 = 6;
 const Q5_1: u32 = 7;
-const Q8_0: u32 = 8;
+pub(crate) const Q8_0: u32 = 8;
 const Q8_1: u32 = 9;
 const Q8_K: u32 = 15;
 pub(crate) const BF16: u32 = 30;
@@ -2916,6 +2916,345 @@ impl PreparedMatvec<'_> {
             }
         }
         Ok(())
+    }
+
+    fn run_siblings_group(
+        &mut self,
+        tensors: &[&Tensor],
+        outputs: &mut [&mut Vec<f32>],
+        run: impl FnOnce(&mut Self, &[&Tensor], &mut [&mut Vec<f32>]) -> Result<()>,
+    ) -> Result<()> {
+        self.scratch.reset_diagnostics();
+        let result = run(self, tensors, outputs);
+        if result.is_err() {
+            for output in outputs {
+                output.clear();
+            }
+        }
+        self.scratch.diagnostics.succeeded = result.is_ok();
+        for _ in tensors {
+            self.scratch.statistics.record(self.scratch.diagnostics);
+        }
+        result
+    }
+
+    fn prepare_sibling_outputs<'a>(
+        &mut self,
+        tensors: &[&'a Tensor],
+        outputs: &mut [&mut Vec<f32>],
+        expected_contract: ActivationContract,
+        allow_kind: impl Fn(u32) -> bool,
+    ) -> Result<(u32, usize, [&'a [u8]; 4])> {
+        if !(2..=4).contains(&tensors.len())
+            || outputs.len() != tensors.len()
+            || !self.quantized
+            || self.contract != expected_contract
+        {
+            return Err(invalid("incompatible prepared sibling group"));
+        }
+        let kind = tensors[0].kind;
+        if !allow_kind(kind) {
+            return Err(invalid("incompatible prepared sibling tensor kind"));
+        }
+        let mut row_bytes = 0_usize;
+        for (tensor, output) in tensors.iter().zip(outputs.iter_mut()) {
+            let (columns, rows, bytes) = dimensions(tensor)?;
+            if tensor.kind != kind || columns != self.input.len() {
+                return Err(invalid("incompatible prepared sibling tensor"));
+            }
+            row_bytes = bytes;
+            if output.len() != rows {
+                output.clear();
+                output.try_reserve_exact(rows)?;
+                output.resize(rows, 0.0);
+            }
+        }
+        self.scratch.diagnostics = self.scratch.diagnostics.select(false);
+        if self.scratch.row_parallelism.workers() > 1 {
+            self.scratch.statistics.grouped_row_dispatches = self
+                .scratch
+                .statistics
+                .grouped_row_dispatches
+                .saturating_add(1);
+            for _ in tensors {
+                self.scratch.statistics.parallel_row_operations = self
+                    .scratch
+                    .statistics
+                    .parallel_row_operations
+                    .saturating_add(1);
+            }
+        }
+        let mut data = [&[][..]; 4];
+        for (slot, tensor) in data.iter_mut().zip(tensors) {
+            *slot = &tensor.data;
+        }
+        Ok((kind, row_bytes, data))
+    }
+
+    /// Executes 2..=4 compatible `F16` siblings sharing one activation buffer and pool join.
+    pub(crate) fn matvec_f16_siblings_into(
+        &mut self,
+        tensors: &[&Tensor],
+        outputs: &mut [&mut Vec<f32>],
+    ) -> Result<()> {
+        self.run_siblings_group(tensors, outputs, |prepared, tensors, outputs| {
+            let (_, row_bytes, data) = prepared.prepare_sibling_outputs(
+                tensors,
+                outputs,
+                ActivationContract::F16,
+                |kind| kind == F16,
+            )?;
+            let columns = prepared.input.len();
+            let scratch = &*prepared.scratch;
+            let activations = &scratch.activations;
+            let pinned = scratch.pinned_accumulation && columns.is_multiple_of(16);
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            if !matches!(scratch.requested_backend(), MatvecBackend::Scalar) {
+                return scratch.row_parallelism.fill_siblings(
+                    &data[..tensors.len()],
+                    row_bytes,
+                    outputs,
+                    |bytes, output| {
+                        parallel_rows::fill_batched_chunk(
+                            bytes,
+                            row_bytes,
+                            output,
+                            &|rows| {
+                                if pinned {
+                                    bonsai_neon_dot::dot_f16_rows_pinned::<8>(rows, activations)
+                                } else {
+                                    bonsai_neon_dot::dot_f16_rows::<8>(rows, activations)
+                                }
+                                .ok_or_else(|| invalid("nonfinite tensor or activation value"))
+                            },
+                            &|rows| {
+                                if pinned {
+                                    bonsai_neon_dot::dot_f16_rows_pinned::<4>(rows, activations)
+                                } else {
+                                    bonsai_neon_dot::dot_f16_rows::<4>(rows, activations)
+                                }
+                                .ok_or_else(|| invalid("nonfinite tensor or activation value"))
+                            },
+                            &|bytes| {
+                                if pinned {
+                                    bonsai_neon_dot::dot_f16_row_pinned(bytes, activations)
+                                } else {
+                                    bonsai_neon_dot::dot_f16_row(bytes, activations)
+                                }
+                                .ok_or_else(|| invalid("nonfinite tensor or activation value"))
+                            },
+                        )
+                    },
+                );
+            }
+            scratch.row_parallelism.fill_siblings(
+                &data[..tensors.len()],
+                row_bytes,
+                outputs,
+                |bytes, output| {
+                    for (row, value) in bytes.chunks_exact(row_bytes).zip(output) {
+                        *value = if pinned {
+                            f16_pinned_dot_scalar(row, activations)?
+                        } else {
+                            f16_f64_dot_scalar(row, activations)?
+                        };
+                    }
+                    Ok(())
+                },
+            )
+        })
+    }
+
+    /// Executes 2..=4 compatible `Q4_0` siblings sharing one `Q8_0` preparation and pool join.
+    pub(crate) fn matvec_q4_0_siblings_into(
+        &mut self,
+        tensors: &[&Tensor],
+        outputs: &mut [&mut Vec<f32>],
+    ) -> Result<()> {
+        self.run_siblings_group(tensors, outputs, |prepared, tensors, outputs| {
+            let (_, row_bytes, data) = prepared.prepare_sibling_outputs(
+                tensors,
+                outputs,
+                ActivationContract::Q8,
+                |kind| kind == Q4_0,
+            )?;
+            let scratch = &*prepared.scratch;
+            let q8 = &scratch.q8;
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            if !matches!(scratch.requested_backend(), MatvecBackend::Scalar) {
+                return scratch.row_parallelism.fill_siblings(
+                    &data[..tensors.len()],
+                    row_bytes,
+                    outputs,
+                    |bytes, output| {
+                        parallel_rows::fill_batched_chunk(
+                            bytes,
+                            row_bytes,
+                            output,
+                            &|rows| neon::dot_q4_0_eight_rows(rows, q8),
+                            &|rows| neon::dot_q4_0_four_rows(rows, q8),
+                            &|bytes| dot_legacy(Q4_0, bytes, q8),
+                        )
+                    },
+                );
+            }
+            scratch.row_parallelism.fill_siblings(
+                &data[..tensors.len()],
+                row_bytes,
+                outputs,
+                |bytes, output| {
+                    for (row, value) in bytes.chunks_exact(row_bytes).zip(output) {
+                        *value = dot_legacy(Q4_0, row, q8)?;
+                    }
+                    Ok(())
+                },
+            )
+        })
+    }
+
+    /// Executes 2..=4 compatible `Q8_0` siblings sharing one `Q8_0` preparation and pool join.
+    pub(crate) fn matvec_q8_0_siblings_into(
+        &mut self,
+        tensors: &[&Tensor],
+        outputs: &mut [&mut Vec<f32>],
+    ) -> Result<()> {
+        self.run_siblings_group(tensors, outputs, |prepared, tensors, outputs| {
+            let (_, row_bytes, data) = prepared.prepare_sibling_outputs(
+                tensors,
+                outputs,
+                ActivationContract::Q8,
+                |kind| kind == Q8_0,
+            )?;
+            let scratch = &*prepared.scratch;
+            let q8 = &scratch.q8;
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            if !matches!(scratch.requested_backend(), MatvecBackend::Scalar) {
+                let block_count = row_bytes / 34;
+                if block_count == 0 || !row_bytes.is_multiple_of(34) || q8.len() != block_count {
+                    return Err(invalid("mismatched q8_0 row byte length"));
+                }
+                let q8_prepared = bonsai_neon_dot::Q8Dotprod::detect()
+                    .map(|detected| {
+                        detected
+                            .prepare_scaled_view(q8)
+                            .ok_or_else(|| invalid("nonfinite tensor or activation value"))
+                    })
+                    .transpose()?;
+                return scratch.row_parallelism.fill_siblings(
+                    &data[..tensors.len()],
+                    row_bytes,
+                    outputs,
+                    |bytes, output| {
+                        parallel_rows::fill_sixteen_batched_chunk(
+                            output,
+                            bytes,
+                            row_bytes,
+                            &|rows| {
+                                q8_prepared.map_or_else(
+                                    || neon::dot_q8_0_sixteen_rows(rows, q8),
+                                    |q8_prepared| {
+                                        q8_prepared.dot_scaled_rows::<16>(rows).ok_or_else(|| {
+                                            invalid("nonfinite tensor or activation value")
+                                        })
+                                    },
+                                )
+                            },
+                            &|rows| {
+                                q8_prepared.map_or_else(
+                                    || neon::dot_q8_0_eight_rows(rows, q8),
+                                    |q8_prepared| {
+                                        q8_prepared.dot_scaled_rows::<8>(rows).ok_or_else(|| {
+                                            invalid("nonfinite tensor or activation value")
+                                        })
+                                    },
+                                )
+                            },
+                            &|rows| {
+                                q8_prepared.map_or_else(
+                                    || neon::dot_q8_0_four_rows(rows, q8),
+                                    |q8_prepared| {
+                                        q8_prepared.dot_scaled_rows::<4>(rows).ok_or_else(|| {
+                                            invalid("nonfinite tensor or activation value")
+                                        })
+                                    },
+                                )
+                            },
+                            &|bytes| {
+                                q8_prepared.map_or_else(
+                                    || neon::dot_q8_0_row(bytes, q8),
+                                    |q8_prepared| {
+                                        q8_prepared
+                                            .dot_scaled_rows::<1>([bytes])
+                                            .map(|[v]| v)
+                                            .ok_or_else(|| {
+                                                invalid("nonfinite tensor or activation value")
+                                            })
+                                    },
+                                )
+                            },
+                        )
+                    },
+                );
+            }
+            scratch.row_parallelism.fill_siblings(
+                &data[..tensors.len()],
+                row_bytes,
+                outputs,
+                |bytes, output| {
+                    for (row, value) in bytes.chunks_exact(row_bytes).zip(output) {
+                        *value = dot_legacy(Q8_0, row, q8)?;
+                    }
+                    Ok(())
+                },
+            )
+        })
+    }
+
+    /// Executes 2..=4 compatible K-quant (`10..=14`) siblings sharing one `Q8_K` preparation and pool join.
+    pub(crate) fn matvec_kquant_siblings_into(
+        &mut self,
+        tensors: &[&Tensor],
+        outputs: &mut [&mut Vec<f32>],
+    ) -> Result<()> {
+        self.run_siblings_group(tensors, outputs, |prepared, tensors, outputs| {
+            let (kind, row_bytes, data) = prepared.prepare_sibling_outputs(
+                tensors,
+                outputs,
+                ActivationContract::Q8K,
+                |kind| matches!(kind, 10..=14),
+            )?;
+            let scratch = &*prepared.scratch;
+            let q8k = &scratch.q8k;
+            scratch.row_parallelism.fill_siblings(
+                &data[..tensors.len()],
+                row_bytes,
+                outputs,
+                |bytes, output| {
+                    for (row, value) in bytes.chunks_exact(row_bytes).zip(output) {
+                        *value = kquants::dot(kind, row, q8k)?;
+                    }
+                    Ok(())
+                },
+            )
+        })
     }
 }
 
@@ -7381,6 +7720,134 @@ mod tests {
                     .is_err()
                 );
                 assert_eq!(ranks_out, [0.0_f32; 0]);
+            }
+        }
+        Ok(())
+    }
+
+    fn make_sibling_test_tensor(
+        kind: u32,
+        columns: usize,
+        rows: usize,
+        seed: usize,
+    ) -> crate::Result<Tensor> {
+        let data = match kind {
+            super::F16 => {
+                let mut bytes = Vec::with_capacity(columns * rows * 2);
+                for row in 0..rows {
+                    for col in 0..columns {
+                        let bits = [0x3c00_u16, 0xbc00, 0x3555, 0xb800, 0x4000, 0x8000]
+                            [(row * 7 + col * 3 + seed) % 6];
+                        bytes.extend_from_slice(&bits.to_le_bytes());
+                    }
+                }
+                bytes
+            }
+            super::Q4_0 => {
+                let block_count = columns / 32 * rows;
+                let mut bytes = Vec::with_capacity(block_count * 18);
+                for blk in 0..block_count {
+                    bytes.extend_from_slice(&0x3555_u16.to_le_bytes());
+                    for byte_idx in 0..16 {
+                        bytes.push(u8::try_from((blk * 19 + byte_idx * 13 + seed) & 0xff)?);
+                    }
+                }
+                bytes
+            }
+            super::Q8_0 => {
+                let block_count = columns / 32 * rows;
+                let mut bytes = Vec::with_capacity(block_count * 34);
+                for blk in 0..block_count {
+                    bytes.extend_from_slice(&0x3555_u16.to_le_bytes());
+                    for byte_idx in 0..32 {
+                        bytes.push(u8::try_from((blk * 29 + byte_idx * 7 + seed) & 0xff)?);
+                    }
+                }
+                bytes
+            }
+            10..=14 => {
+                let input: Vec<f32> = (0..columns * rows)
+                    .map(|idx| [-1.25_f32, 0.5, 2.75, -0.125, 1.5, -3.0][(idx + seed) % 6])
+                    .collect();
+                super::kquants::quantize(kind, &input)?
+            }
+            _ => return Err(crate::invalid("unsupported test tensor kind")),
+        };
+        Ok(Tensor {
+            name: format!("sibling-{kind}-{rows}-{seed}"),
+            dimensions: vec![columns, rows],
+            kind,
+            data: Arc::<[u8]>::from(data).into(),
+        })
+    }
+
+    #[test]
+    fn f16_q4_0_q8_0_and_kquant_decode_siblings_match_sequential_zero_ulp() -> crate::Result<()> {
+        let columns = 256_usize;
+        let input: Vec<f32> = (0..columns)
+            .map(|idx| [1.5_f32, -128.0, 0.25, -0.0, 63.5, -3.25][idx % 6])
+            .collect();
+        for kind in [super::F16, super::Q4_0, super::Q8_0, 10, 11, 12, 13, 14] {
+            let tensors = [
+                make_sibling_test_tensor(kind, columns, 19, 1)?,
+                make_sibling_test_tensor(kind, columns, 7, 2)?,
+                make_sibling_test_tensor(kind, columns, 17, 3)?,
+            ];
+            for backend in [super::MatvecBackend::Scalar, super::MatvecBackend::Auto] {
+                for pinned in [false, true] {
+                    let mut expected = [Vec::new(), Vec::new(), Vec::new()];
+                    for (tensor, out) in tensors.iter().zip(&mut expected) {
+                        let mut seq = if pinned {
+                            MatvecScratch::with_pinned_backend(backend)
+                        } else {
+                            MatvecScratch::with_backend(backend)
+                        };
+                        matvec_into(tensor, &input, out, &mut seq)?;
+                    }
+                    let mut workers_to_test = vec![1_usize];
+                    #[cfg(feature = "parallel-rows")]
+                    workers_to_test.push(4);
+                    for workers in workers_to_test {
+                        let mut scratch = if pinned {
+                            MatvecScratch::with_pinned_backend(backend)
+                        } else {
+                            MatvecScratch::with_backend(backend)
+                        };
+                        scratch.set_row_parallelism(super::RowParallelism::new(workers)?);
+                        let mut actual = [vec![f32::NAN], vec![f32::NAN], vec![f32::NAN]];
+                        let mut prepared = scratch.prepare_borrowed(&tensors[0], &input)?;
+                        let [o0, o1, o2] = &mut actual;
+                        match kind {
+                            super::F16 => prepared
+                                .matvec_f16_siblings_into(&tensors.each_ref(), &mut [o0, o1, o2])?,
+                            super::Q4_0 => prepared.matvec_q4_0_siblings_into(
+                                &tensors.each_ref(),
+                                &mut [o0, o1, o2],
+                            )?,
+                            super::Q8_0 => prepared.matvec_q8_0_siblings_into(
+                                &tensors.each_ref(),
+                                &mut [o0, o1, o2],
+                            )?,
+                            10..=14 => prepared.matvec_kquant_siblings_into(
+                                &tensors.each_ref(),
+                                &mut [o0, o1, o2],
+                            )?,
+                            _ => unreachable!(),
+                        }
+                        for (act, exp) in actual.iter().zip(&expected) {
+                            assert_eq!(
+                                act.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                exp.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                "kind={kind} backend={backend:?} pinned={pinned} workers={workers}"
+                            );
+                        }
+                        assert_eq!(scratch.preparation_count(), 1);
+                        if workers > 1 {
+                            assert_eq!(scratch.statistics().grouped_row_dispatches, 1);
+                            assert_eq!(scratch.statistics().parallel_row_operations, 3);
+                        }
+                    }
+                }
             }
         }
         Ok(())

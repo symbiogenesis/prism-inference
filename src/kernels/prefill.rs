@@ -310,7 +310,10 @@ impl ProjectionTile {
             // The joined scheduler retains the existing per-format row
             // kernels, including Q8_0 for odd PQ2 and PTQ1. Row tails use the
             // same one-row kernel; joining does not require a four-row head.
-            && matches!(first.kind, F32 | BF16 | PQ2 | PTQ1)
+            && matches!(
+                first.kind,
+                F32 | BF16 | F16 | Q4_0 | Q8_0 | 10..=14 | PQ2 | PTQ1
+            )
             && tensors.iter().all(|tensor| {
                 tensor.kind == first.kind
                     && dimensions(tensor).is_ok_and(|(cols, rows, bytes)| {
@@ -610,7 +613,10 @@ impl ProjectionTile {
                 && inputs.len() >= 2
                 && columns.is_multiple_of(32)
                 && !matches!(self.backend, MatvecBackend::Scalar)
-                && rows >= 8
+                && (rows >= 8
+                    || tensors[1..]
+                        .iter()
+                        .any(|t| dimensions(t).is_ok_and(|(_, r, _)| r >= 8)))
             {
                 let q8_blocks = columns / 32;
                 if self.preparations[..inputs.len()]
@@ -869,10 +875,26 @@ impl ProjectionTile {
                         dot_f16_one_scalar(rows4[3])?,
                     ])
                 };
-                return self.row_parallelism.fill_tile_four_rows(
-                    &tensor.data,
+                if tensors.len() == 1 {
+                    return self.row_parallelism.fill_tile_four_rows(
+                        &tensor.data,
+                        block_bytes,
+                        all_outputs[0],
+                        &mut unused_blocks,
+                        check,
+                        dot_eight,
+                        dot_four,
+                        dot_f16_one,
+                    );
+                }
+                let mut data = [&[][..]; 3];
+                for (slot, tensor) in data.iter_mut().zip(tensors) {
+                    *slot = &tensor.data;
+                }
+                return self.row_parallelism.fill_tile_siblings_four_rows(
+                    &data[..tensors.len()],
                     block_bytes,
-                    all_outputs[0],
+                    all_outputs,
                     &mut unused_blocks,
                     check,
                     dot_eight,
@@ -911,72 +933,129 @@ impl ProjectionTile {
                         |row: &[u8], decoded: &mut u64| -> Result<[f32; MAX_TILE_TOKENS]> {
                             dot_quantized_tile_row(tensor.kind, row, preparations, backend, decoded)
                         };
-                    return self.row_parallelism.fill_tile_four_rows(
-                        &tensor.data,
+                    let dot_eight = |rows8: [&[u8]; 8], decoded: &mut u64| {
+                        #[cfg(all(
+                            feature = "experimental-neon",
+                            target_arch = "aarch64",
+                            target_os = "windows",
+                            target_env = "msvc",
+                            target_feature = "neon"
+                        ))]
+                        if let Some(q8_panels) = q8_panels_opt
+                            && let Some(res) = super::neon::dot_q8_0_eight_rows_tile_with_panels::<
+                                MAX_TILE_TOKENS,
+                            >(
+                                rows8, preparations, q8_panels, columns / 32
+                            )
+                        {
+                            return res;
+                        }
+                        if let Some(res) = dot::dot_quantized_eight_rows::<MAX_TILE_TOKENS>(
+                            tensor.kind,
+                            rows8,
+                            preparations,
+                            backend,
+                        ) {
+                            return res;
+                        }
+                        Ok([
+                            dot_quant_one(rows8[0], decoded)?,
+                            dot_quant_one(rows8[1], decoded)?,
+                            dot_quant_one(rows8[2], decoded)?,
+                            dot_quant_one(rows8[3], decoded)?,
+                            dot_quant_one(rows8[4], decoded)?,
+                            dot_quant_one(rows8[5], decoded)?,
+                            dot_quant_one(rows8[6], decoded)?,
+                            dot_quant_one(rows8[7], decoded)?,
+                        ])
+                    };
+                    let dot_four = |rows4: [&[u8]; 4], decoded: &mut u64| {
+                        if let Some(res) = dot::dot_quantized_four_rows::<MAX_TILE_TOKENS>(
+                            tensor.kind,
+                            rows4,
+                            preparations,
+                            backend,
+                        ) {
+                            return res;
+                        }
+                        Ok([
+                            dot_quant_one(rows4[0], decoded)?,
+                            dot_quant_one(rows4[1], decoded)?,
+                            dot_quant_one(rows4[2], decoded)?,
+                            dot_quant_one(rows4[3], decoded)?,
+                        ])
+                    };
+                    if tensors.len() == 1 {
+                        return self.row_parallelism.fill_tile_four_rows(
+                            &tensor.data,
+                            block_bytes,
+                            all_outputs[0],
+                            &mut unused_blocks,
+                            check,
+                            dot_eight,
+                            dot_four,
+                            dot_quant_one,
+                        );
+                    }
+                    let mut data = [&[][..]; 3];
+                    for (slot, tensor) in data.iter_mut().zip(tensors) {
+                        *slot = &tensor.data;
+                    }
+                    return self.row_parallelism.fill_tile_siblings_four_rows(
+                        &data[..tensors.len()],
                         block_bytes,
-                        outputs,
+                        all_outputs,
                         &mut unused_blocks,
                         check,
-                        |rows8, decoded| {
-                            #[cfg(all(
-                                feature = "experimental-neon",
-                                target_arch = "aarch64",
-                                target_os = "windows",
-                                target_env = "msvc",
-                                target_feature = "neon"
-                            ))]
-                            if let Some(q8_panels) = q8_panels_opt
-                                && let Some(res) =
-                                    super::neon::dot_q8_0_eight_rows_tile_with_panels::<
-                                        MAX_TILE_TOKENS,
-                                    >(
-                                        rows8, preparations, q8_panels, columns / 32
-                                    )
-                            {
-                                return res;
-                            }
-                            if let Some(res) = dot::dot_quantized_eight_rows::<MAX_TILE_TOKENS>(
-                                tensor.kind,
-                                rows8,
-                                preparations,
-                                backend,
-                            ) {
-                                return res;
-                            }
-                            Ok([
-                                dot_quant_one(rows8[0], decoded)?,
-                                dot_quant_one(rows8[1], decoded)?,
-                                dot_quant_one(rows8[2], decoded)?,
-                                dot_quant_one(rows8[3], decoded)?,
-                                dot_quant_one(rows8[4], decoded)?,
-                                dot_quant_one(rows8[5], decoded)?,
-                                dot_quant_one(rows8[6], decoded)?,
-                                dot_quant_one(rows8[7], decoded)?,
-                            ])
-                        },
-                        |rows4, decoded| {
-                            if let Some(res) = dot::dot_quantized_four_rows::<MAX_TILE_TOKENS>(
-                                tensor.kind,
-                                rows4,
-                                preparations,
-                                backend,
-                            ) {
-                                return res;
-                            }
-                            Ok([
-                                dot_quant_one(rows4[0], decoded)?,
-                                dot_quant_one(rows4[1], decoded)?,
-                                dot_quant_one(rows4[2], decoded)?,
-                                dot_quant_one(rows4[3], decoded)?,
-                            ])
-                        },
+                        dot_eight,
+                        dot_four,
                         dot_quant_one,
+                    );
+                }
+                if (10..=14).contains(&tensor.kind) && tensors.len() > 1 {
+                    let dot_kquant_one =
+                        |row: &[u8], decoded: &mut u64| -> Result<[f32; MAX_TILE_TOKENS]> {
+                            dot_quantized_tile_row(tensor.kind, row, preparations, backend, decoded)
+                        };
+                    let dot_eight = |rows8: [&[u8]; 8], decoded: &mut u64| {
+                        Ok([
+                            dot_kquant_one(rows8[0], decoded)?,
+                            dot_kquant_one(rows8[1], decoded)?,
+                            dot_kquant_one(rows8[2], decoded)?,
+                            dot_kquant_one(rows8[3], decoded)?,
+                            dot_kquant_one(rows8[4], decoded)?,
+                            dot_kquant_one(rows8[5], decoded)?,
+                            dot_kquant_one(rows8[6], decoded)?,
+                            dot_kquant_one(rows8[7], decoded)?,
+                        ])
+                    };
+                    let dot_four = |rows4: [&[u8]; 4], decoded: &mut u64| {
+                        Ok([
+                            dot_kquant_one(rows4[0], decoded)?,
+                            dot_kquant_one(rows4[1], decoded)?,
+                            dot_kquant_one(rows4[2], decoded)?,
+                            dot_kquant_one(rows4[3], decoded)?,
+                        ])
+                    };
+                    let mut data = [&[][..]; 3];
+                    for (slot, tensor) in data.iter_mut().zip(tensors) {
+                        *slot = &tensor.data;
+                    }
+                    return self.row_parallelism.fill_tile_siblings_four_rows(
+                        &data[..tensors.len()],
+                        block_bytes,
+                        all_outputs,
+                        &mut unused_blocks,
+                        check,
+                        dot_eight,
+                        dot_four,
+                        dot_kquant_one,
                     );
                 }
                 return self.row_parallelism.fill_tile(
                     &tensor.data,
                     block_bytes,
-                    outputs,
+                    all_outputs[0],
                     &mut unused_blocks,
                     check,
                     |row, decoded| {
@@ -987,7 +1066,7 @@ impl ProjectionTile {
             if !matches!(tensor.kind, PQ2 | PTQ1) {
                 for ((input, output), scratch) in inputs
                     .iter()
-                    .zip(outputs.iter_mut())
+                    .zip(all_outputs[0].iter_mut())
                     .zip(self.preparations.iter_mut())
                 {
                     check()?;
@@ -3204,6 +3283,121 @@ mod tests {
                         let eb: Vec<u32> = exp_tok.iter().copied().map(f32::to_bits).collect();
                         let ab: Vec<u32> = act_tok.iter().copied().map(f32::to_bits).collect();
                         assert_eq!(eb, ab, "kind={kind} tok_count={tok_count} pinned={pinned}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn make_prefill_sibling_tensor(
+        kind: u32,
+        columns: usize,
+        rows: usize,
+        seed: usize,
+    ) -> Result<Tensor> {
+        let data = match kind {
+            F16 => {
+                let mut bytes = Vec::with_capacity(columns * rows * 2);
+                for row in 0..rows {
+                    for col in 0..columns {
+                        let bits = [0x3c00_u16, 0xbc00, 0x3555, 0xb800, 0x4000, 0x8000]
+                            [(row * 7 + col * 3 + seed) % 6];
+                        bytes.extend_from_slice(&bits.to_le_bytes());
+                    }
+                }
+                bytes
+            }
+            Q4_0 => {
+                let block_count = columns / 32 * rows;
+                let mut bytes = Vec::with_capacity(block_count * 18);
+                for blk in 0..block_count {
+                    bytes.extend_from_slice(&0x3555_u16.to_le_bytes());
+                    for byte_idx in 0..16 {
+                        bytes.push(u8::try_from((blk * 19 + byte_idx * 13 + seed) & 0xff)?);
+                    }
+                }
+                bytes
+            }
+            Q8_0 => {
+                let block_count = columns / 32 * rows;
+                let mut bytes = Vec::with_capacity(block_count * 34);
+                for blk in 0..block_count {
+                    bytes.extend_from_slice(&0x3555_u16.to_le_bytes());
+                    for byte_idx in 0..32 {
+                        bytes.push(u8::try_from((blk * 29 + byte_idx * 7 + seed) & 0xff)?);
+                    }
+                }
+                bytes
+            }
+            10..=14 => {
+                let input: Vec<f32> = (0..columns * rows)
+                    .map(|idx| [-1.25_f32, 0.5, 2.75, -0.125, 1.5, -3.0][(idx + seed) % 6])
+                    .collect();
+                kquants::quantize(kind, &input)?
+            }
+            _ => return Err(invalid("unsupported prefill sibling test kind")),
+        };
+        Ok(Tensor {
+            name: format!("prefill-sibling-{kind}-{rows}-{seed}"),
+            dimensions: vec![columns, rows],
+            kind,
+            data: Arc::<[u8]>::from(data).into(),
+        })
+    }
+
+    #[test]
+    fn tiled_f16_q4_0_q8_0_and_kquant_siblings_match_sequential_zero_ulp() -> Result<()> {
+        let columns = 256_usize;
+        let workers = if cfg!(feature = "parallel-rows") {
+            4
+        } else {
+            1
+        };
+        for kind in [F16, Q4_0, Q8_0, 10, 11, 12, 13, 14] {
+            let tensors = [
+                make_prefill_sibling_tensor(kind, columns, 5, 1)?,
+                make_prefill_sibling_tensor(kind, columns, 17, 2)?,
+                make_prefill_sibling_tensor(kind, columns, 9, 3)?,
+            ];
+            assert!(ProjectionTile::supports_siblings(&tensors.each_ref()));
+            for tok_count in [2_usize, 9] {
+                let inputs = make_f32_inputs(tok_count, columns, 41 + tok_count);
+                for backend in [MatvecBackend::Scalar, MatvecBackend::Auto] {
+                    for pinned in [false, true] {
+                        let mut tile = ProjectionTile::with_backend(backend);
+                        tile.set_row_parallelism(RowParallelism::new(workers)?);
+                        let mut outputs: [Vec<Vec<f32>>; 3] =
+                            std::array::from_fn(|_| vec![Vec::new(); tok_count]);
+                        let [o0, o1, o2] = &mut outputs;
+                        tile.project_siblings_with_previous(
+                            None,
+                            &tensors.each_ref(),
+                            &inputs,
+                            &mut [o0, o1, o2],
+                            pinned,
+                            &|| Ok(()),
+                        )?;
+                        for (tensor, group) in tensors.iter().zip(&outputs) {
+                            for (input, actual) in inputs.iter().zip(group) {
+                                let mut scratch = if pinned {
+                                    MatvecScratch::with_pinned_backend(backend)
+                                } else {
+                                    MatvecScratch::with_backend(backend)
+                                };
+                                let mut expected = Vec::new();
+                                matvec_into(tensor, input, &mut expected, &mut scratch)?;
+                                assert_eq!(
+                                    actual.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                                    expected
+                                        .iter()
+                                        .copied()
+                                        .map(f32::to_bits)
+                                        .collect::<Vec<_>>(),
+                                    "kind={kind} tok_count={tok_count} backend={backend:?} pinned={pinned}"
+                                );
+                            }
+                        }
                     }
                 }
             }

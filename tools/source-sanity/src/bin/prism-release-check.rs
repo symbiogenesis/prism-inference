@@ -120,11 +120,10 @@ fn run(arguments: &[OsString]) -> Result<String> {
             };
             for image in images {
                 let path = Path::new(image);
-                let inspect = || {
-                    let mut file = File::open(path).map_err(|error| error.to_string())?;
-                    pe::verify(&mut file, machine, check_imports)
-                };
-                inspect().map_err(|error| format!("{}: {error}", path.display()))?;
+                File::open(path)
+                    .map_err(|error| error.to_string())
+                    .and_then(|mut file| pe::verify(&mut file, machine, check_imports))
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
             }
             Ok(format!(
                 "Release PE checks passed for {} executable(s).",

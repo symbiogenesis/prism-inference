@@ -181,7 +181,7 @@ impl Layout {
             .map_err(|_| BAD_PE)?
             .to_ascii_lowercase();
         let external = ["vcruntime", "msvcp", "concrt", "vcomp", "ucrtbased"];
-        if external.iter().any(|prefix| name.starts_with(prefix))
+        if external.into_iter().any(|prefix| name.starts_with(prefix))
             || (name.starts_with("msvcr") && name != "msvcrt.dll")
         {
             return Err(format!(

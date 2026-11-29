@@ -107,13 +107,13 @@ fn workspace_packages(root: &Path) -> Result<BTreeMap<String, String>> {
 }
 
 fn external(path: &Path, root: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() || path.components().any(|item| item == Component::ParentDir) {
+        return Err("Source-package paths must be expanded absolute paths.".into());
+    }
     let parent = path
         .ancestors()
         .find(|parent| parent.exists())
         .ok_or("Missing external storage parent.")?;
-    if !path.is_absolute() || path.components().any(|item| item == Component::ParentDir) {
-        return Err("Source-package paths must be expanded absolute paths.".into());
-    }
     let location = parent.canonicalize()?.join(path.strip_prefix(parent)?);
     if location.starts_with(root) {
         return Err("Source-package builds and consumers must be external.".into());
@@ -214,7 +214,7 @@ impl Work {
                 OsString::from("--locked"),
                 OsString::from("--release"),
             ];
-            args.extend(features.iter().map(OsString::from));
+            args.extend(features.iter().copied().map(OsString::from));
             self.run_cargo(&args)?;
         }
         Ok(())
@@ -264,7 +264,7 @@ fn reserved(part: &str) -> bool {
     matches!(
         upper.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|prefix| {
+    ) || ["COM", "LPT"].into_iter().any(|prefix| {
         upper.strip_prefix(prefix).is_some_and(|suffix| {
             matches!(
                 suffix,
@@ -291,7 +291,7 @@ fn extract_archive(path: &Path, output: &Path, package: &str) -> Result<(u64, St
         return Err("Cargo source archive must be a regular file.".into());
     }
     let length = metadata.len();
-    let mut buffer = vec![0; 65_536];
+    let mut buffer = vec![0; 65_536].into_boxed_slice();
     let digest = bonsai_native_hash::hash_reader(&mut file, length, &mut buffer, &mut || Ok(()))?;
     file.rewind()?;
     let gzip = flate2::read::GzDecoder::new(file).take(MAX_TAR_BYTES + 1);
@@ -314,7 +314,7 @@ fn extract_archive(path: &Path, output: &Path, package: &str) -> Result<(u64, St
             let spelling = directory_spellings
                 .entry(directory.to_lowercase())
                 .or_insert_with(|| directory.to_owned());
-            if spelling != directory {
+            if spelling.as_str() != directory {
                 return Err("Cargo archive uses conflicting directory spellings.".into());
             }
         }

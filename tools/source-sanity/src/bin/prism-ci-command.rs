@@ -44,9 +44,11 @@ fn options(arguments: &[OsString]) -> Result<Options<'_>> {
         let value = &pair[1];
         match pair[0].to_str() {
             Some("--label") if label.is_none() => {
-                label = value
+                let name = value
                     .to_str()
-                    .filter(|value| !value.is_empty() && !value.contains(['\r', '\n']));
+                    .filter(|value| !value.is_empty() && !value.contains(['\r', '\n']))
+                    .ok_or("A nonempty CI command label is required.")?;
+                label = Some(name);
             }
             Some("--workspace") if workspace.is_none() => workspace = Some(Path::new(value)),
             Some("--expect-rust-test") if control.is_none() => {
@@ -85,7 +87,7 @@ struct OutputCheck<'a> {
 }
 
 impl<'a> OutputCheck<'a> {
-    fn new(control: Control<'a>) -> Self {
+    const fn new(control: Control<'a>) -> Self {
         Self {
             control,
             pending: Vec::new(),
@@ -207,7 +209,7 @@ impl Evidence {
             return Err(outside_error.into());
         }
         let ledger = directory.join("command-results.json");
-        let data: Value = match fs::read(&ledger) {
+        let data: Value = match fs::read(ledger) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 json!({"schema_version": 1, "commands": []})
@@ -266,8 +268,10 @@ impl Evidence {
 fn utc(duration: Duration) -> Option<String> {
     let seconds = duration.as_secs();
     let mut days = seconds / 86_400;
-    let mut year = 1970;
-    let leap = |year| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let mut year = 1970_u32;
+    let leap = |year: u32| {
+        year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+    };
     while year <= 9999 {
         let length = if leap(year) { 366 } else { 365 };
         if days < length {

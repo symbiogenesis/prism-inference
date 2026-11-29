@@ -385,7 +385,8 @@ impl ResidualProjection {
             return Err(invalid("residual projection target width mismatch"));
         }
 
-        let (dot_yd, norm_sq_before) = dot_and_optional_norm_sq(y, &self.direction, norm_preserving);
+        let (dot_yd, norm_sq_before) =
+            dot_and_optional_norm_sq(y, &self.direction, norm_preserving);
         let alpha_f64 = f64::from(alpha);
         let coeff_f64 = alpha_f64 * dot_yd;
         if !coeff_f64.is_finite() {
@@ -450,9 +451,7 @@ impl ResidualProjection {
         }
         let (dot_yd, norm_sq_y) = dot_and_optional_norm_sq(y, &self.direction, true);
         if !dot_yd.is_finite() || !norm_sq_y.is_finite() {
-            return Err(invalid(
-                "residual alignment input contains nonfinite value",
-            ));
+            return Err(invalid("residual alignment input contains nonfinite value"));
         }
         let denom = (norm_sq_y * self.d_norm_sq).sqrt();
         if denom == 0.0 || !denom.is_finite() {

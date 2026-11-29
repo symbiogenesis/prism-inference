@@ -2846,8 +2846,9 @@ mod tests {
         SwiftExecutionMemoryLedger, SwiftSession, TextEvent, context_token_memory_bytes,
         emit_decoded_token, kv_token_memory_bytes, max_context_tokens, selected_state_budget,
         state_limit_bytes, validate_context_capacity, validate_context_capacity_with_kv,
-        validate_execution_capacity, validate_execution_capacity_with_kv, validate_multi_rank_scale,
-        validate_prefill_capacity, validate_prompt_owner, validate_residual_projection_option,
+        validate_execution_capacity, validate_execution_capacity_with_kv,
+        validate_multi_rank_scale, validate_prefill_capacity, validate_prompt_owner,
+        validate_residual_projection_option,
     };
     use crate::{
         Result,

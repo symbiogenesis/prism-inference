@@ -1024,14 +1024,15 @@ fn load_prepared_backend(config: &Config) -> io::Result<PreparedBackend> {
             bytes: item.bytes,
             sha256: &item.sha256,
         });
-    let residual_direction = config
-        .residual_direction
-        .as_ref()
-        .map(|item| ResidualProjectionSpec {
-            path: &item.path,
-            bytes: item.bytes,
-            sha256: &item.sha256,
-        });
+    let residual_direction =
+        config
+            .residual_direction
+            .as_ref()
+            .map(|item| ResidualProjectionSpec {
+                path: &item.path,
+                bytes: item.bytes,
+                sha256: &item.sha256,
+            });
     if config.placement == Placement::Vulkan {
         let session = crate::native_backend::VulkanSwiftSession::load_profile_with_all_adapters(
             &config.model,
@@ -2985,7 +2986,10 @@ mod tests {
         let mut bad_bytes = base;
         bad_bytes.extend([
             "--residual-direction".into(),
-            directory.path().join("refusal_dir_fp32.bin").into_os_string(),
+            directory
+                .path()
+                .join("refusal_dir_fp32.bin")
+                .into_os_string(),
             "--residual-direction-bytes".into(),
             "0".into(),
             "--residual-direction-sha256".into(),

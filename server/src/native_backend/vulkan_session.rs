@@ -37,7 +37,9 @@ mod platform {
         Decoder, MAX_PREFILL_BLOCK_TOKENS, Result as RuntimeResult,
         model::{
             Model,
-            lora::{MultiRankAdapter, MultiRankPolicy, ResidualProjection, ResidualProjectionConfig},
+            lora::{
+                MultiRankAdapter, MultiRankPolicy, ResidualProjection, ResidualProjectionConfig,
+            },
             swift,
         },
         runtime::{GenerationTimings, Limits, Prefill, Runtime},
@@ -912,8 +914,11 @@ mod platform {
                 ));
             }
         };
-        let normalized_rp =
-            validate_residual_projection_option(current_rp.is_some(), layer_count, residual_config)?;
+        let normalized_rp = validate_residual_projection_option(
+            current_rp.is_some(),
+            layer_count,
+            residual_config,
+        )?;
         let scales_match = current_mr.map(f32::to_bits) == normalized_mr.map(f32::to_bits);
         let rp_match = current_rp == normalized_rp;
         if matches!(reuse, PromptReuse::Latest | PromptReuse::PromptEndAndLatest)

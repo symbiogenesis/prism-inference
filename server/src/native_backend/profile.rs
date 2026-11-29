@@ -288,8 +288,7 @@ impl ModelProfile {
         if self.residual_projection {
             model["supports_residual_projection"] = json!(true);
             model["residual_projection_scale_range"] = json!([0, 2]);
-            model["residual_projection_sha256"] =
-                json!(self.residual_projection_sha256.as_deref());
+            model["residual_projection_sha256"] = json!(self.residual_projection_sha256.as_deref());
         }
         if self.vision {
             model["vision"] = json!(true);

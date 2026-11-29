@@ -265,13 +265,9 @@ fn dispatch_mode(
             residual_direction,
             row_workers,
         ),
-        "direction-probe" => direction_probe(
-            path,
-            tail,
-            representation,
-            multi_rank_adapter,
-            row_workers,
-        ),
+        "direction-probe" => {
+            direction_probe(path, tail, representation, multi_rank_adapter, row_workers)
+        }
         "request-timing" => {
             request_timing::run(path, tail, representation, multi_rank_adapter, row_workers)
         }

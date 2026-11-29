@@ -2280,7 +2280,10 @@ fn sparse_heterogeneous_multi_rank_keeps_omitted_chain_lora_and_matches_zero_ulp
     rp_exec_graph.ingest(1)?;
     let rp_exec_logits = rp_exec_graph.evaluate(2)?;
     assert_eq!(
-        rp_exec_graph.fusion_statistics().external_ffn_chain.completed,
+        rp_exec_graph
+            .fusion_statistics()
+            .external_ffn_chain
+            .completed,
         10
     );
 

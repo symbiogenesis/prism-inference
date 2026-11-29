@@ -3016,8 +3016,8 @@ impl Qwen35 {
     ) -> Result<String> {
         let base_identity = self.base_identity_before_extensions()?;
         let mr_extra = multi_rank.map_or(0, |(adapter, _)| adapter.execution_identity().len() + 32);
-        let rp_extra = residual_projection
-            .map_or(0, |(proj, _)| proj.execution_identity().len() + 64);
+        let rp_extra =
+            residual_projection.map_or(0, |(proj, _)| proj.execution_identity().len() + 64);
         let compact_extra = compacted_suffix.map_or(0, str::len);
         let mut identity = String::new();
         identity.try_reserve_exact(base_identity.len() + mr_extra + rp_extra + compact_extra)?;
@@ -4211,14 +4211,14 @@ impl Qwen35 {
                 "token is outside the vocabulary or context is exhausted",
             ));
         }
-        let mut collector = ResidualAlignmentCollector::new(
-            probe_dir,
-            self.layers.len(),
-            self.geometry.embedding,
-        )?;
+        let mut collector =
+            ResidualAlignmentCollector::new(probe_dir, self.layers.len(), self.geometry.embedding)?;
         let hidden = &mut self.workspace.hidden;
-        self.embedding
-            .row_into(token_idx, hidden, &mut self.workspace.projection.trellis.tmp)?;
+        self.embedding.row_into(
+            token_idx,
+            hidden,
+            &mut self.workspace.projection.trellis.tmp,
+        )?;
         if self.transforms.inverse_embedding {
             self.transforms.rotate_with_parallelism(
                 hidden,
@@ -4717,10 +4717,8 @@ impl Qwen35 {
             }
             timing::complete(ffn_timer);
             if let Some(collector) = alignment.as_deref_mut() {
-                collector.record_residual(
-                    hidden,
-                    pending_residual.then_some(attention.as_slice()),
-                )?;
+                collector
+                    .record_residual(hidden, pending_residual.then_some(attention.as_slice()))?;
             }
         }
         if let Some(logits) = logits {
@@ -12272,7 +12270,10 @@ mod tests {
             assert_eq!(trace.layers.len(), 4);
             assert!(trace.embedding.is_finite());
             assert!(trace.layers.iter().all(|v| v.is_finite() && *v <= 1.0001));
-            assert!(trace.layers[3] < 1e-4, "final projected residual should be ~orthogonal");
+            assert!(
+                trace.layers[3] < 1e-4,
+                "final projected residual should be ~orthogonal"
+            );
         }
         Ok(())
     }

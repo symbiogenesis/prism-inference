@@ -58,17 +58,30 @@ try {
         $target = Join-Path $scratch 'target'
         foreach ($path in @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/source-sanity/fixture.txt')) { Write-ControlSource -Directory $repository -Path $path -Text 'Inert committed identity fixture; no compiler consumer.' }
         git -C $repository init --quiet
-        git -C $repository add --all
-        git -C $repository -c user.name=Fixture -c user.email=fixture@example.invalid -c core.hooksPath= -c commit.gpgsign=false commit --quiet -m fixture
-        $head = (git -C $repository rev-parse HEAD).Trim()
-        $objects = @(@('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/source-sanity') | ForEach-Object { (git -C $repository rev-parse --verify ('{0}:{1}' -f $head, $_)).Trim() })
-        $objects += 'absent:.cargo'
-        $identity = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($objects -join "`n")))).ToLowerInvariant()
         $image = Join-Path $target 'aarch64-pc-windows-msvc/debug/prism-source-sanity.exe'
         Write-ControlSource -Directory $target -Path 'aarch64-pc-windows-msvc/debug/prism-source-sanity.exe' -Text 'Inert checker must never execute.'
         $digest = (Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash.ToLowerInvariant()
         $receipt = Join-Path $target 'push-checker.json'
         $adapter = Join-Path $PSScriptRoot 'Check-PushSanity.ps1'
+        foreach ($hasConfiguration in @($false, $true)) {
+            if ($hasConfiguration) { Write-ControlSource -Directory $repository -Path '.cargo/config.toml' -Text '# Inert committed configuration identity.' }
+            git -C $repository add --all
+            git -C $repository -c user.name=Fixture -c user.email=fixture@example.invalid -c core.hooksPath= -c commit.gpgsign=false commit --quiet -m "fixture config=$hasConfiguration"
+            $head = (git -C $repository rev-parse HEAD).Trim()
+            $objects = @(@('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tools/source-sanity') | ForEach-Object { (git -C $repository rev-parse --verify ('{0}:{1}' -f $head, $_)).Trim() })
+            $objects += if ($hasConfiguration) { (git -C $repository rev-parse --verify "${head}:.cargo").Trim() } else { 'absent:.cargo' }
+            $identity = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($objects -join "`n")))).ToLowerInvariant()
+            @{ SchemaVersion = 1; SourceIdentity = $identity; Sha256 = $digest } | ConvertTo-Json | Set-Content -LiteralPath $receipt -Encoding utf8NoBOM
+            # The matching receipt admits archive intake. The fixture has no
+            # committed policy paths, so Git fails before the inert image can run.
+            $archiveRejected = $false
+            try { & $adapter -Root $repository -TargetDirectory $target -Commit $head | Out-Null }
+            catch [Management.Automation.NativeCommandExitException] {
+                if ($_.Exception.ExitCode -ne 128) { throw }
+                $archiveRejected = $true
+            }
+            if (-not $archiveRejected) { throw 'Expected Git archive to reject the admitted fixture without committed policy.' }
+        }
         foreach ($state in @('missing', 'malformed', 'stale', 'collection-source', 'collection-digest', 'corrupt')) {
             [IO.File]::Delete($receipt)
             $value = @{ SchemaVersion = 1; SourceIdentity = $identity; Sha256 = $digest }
@@ -82,7 +95,7 @@ try {
             elseif ($state -ne 'missing') { $value | ConvertTo-Json | Set-Content -LiteralPath $receipt -Encoding utf8NoBOM }
             Assert-ControlRejection { & $adapter -Root $repository -TargetDirectory $target -Commit $head } '-Prepare'
         }
-        'Receipt controls passed: missing, malformed, stale, collection-valued and corrupt helpers fail before execution.'
+        'Receipt controls passed: ordered input identities admit the archive step, and invalid receipts fail before execution.'
     }
 } finally {
     $absolute = [IO.Path]::GetFullPath($scratch)

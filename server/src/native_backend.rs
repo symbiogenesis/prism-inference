@@ -472,6 +472,7 @@ fn write_request_failure(
 enum Route {
     Health,
     Models,
+    CompositePlacement,
     Count,
     Generate,
     Warm,
@@ -543,6 +544,15 @@ async fn serve_connection<C: ConnectionStream>(
         Route::Models => {
             return write_json(&mut client, 200, &worker.readiness(), deadline).await;
         }
+        Route::CompositePlacement => {
+            return write_json(
+                &mut client,
+                200,
+                &worker.profile.composite_placement(),
+                deadline,
+            )
+            .await;
+        }
         Route::Warm if !worker.is_idle() => {
             client.close_read();
             write_json(&mut client, 409, &json!({"error":"worker busy"}), deadline).await?;
@@ -555,7 +565,9 @@ async fn serve_connection<C: ConnectionStream>(
         Route::Generate => Input::Generate(received.pending.ok_or(NativeBackendError::Schema)?),
         Route::Warm => Input::Warm(received.pending.ok_or(NativeBackendError::Schema)?),
         Route::Reset => Input::Reset,
-        Route::Health | Route::Models => return Err(NativeBackendError::Configuration),
+        Route::Health | Route::Models | Route::CompositePlacement => {
+            return Err(NativeBackendError::Configuration);
+        }
     };
     let cancellation = Cancellation::default();
     let result = exchange(client, worker, input, &cancellation, deadline).await;
@@ -804,6 +816,7 @@ fn parse_head(bytes: &[u8], policy: &RequestPolicy) -> Result<(Route, usize), Na
     let route = match (parsed.method, parsed.path) {
         (Some("GET"), Some("/health")) => Route::Health,
         (Some("GET"), Some("/v1/models" | "/props")) => Route::Models,
+        (Some("GET"), Some("/diagnostics/composite-placement")) => Route::CompositePlacement,
         (Some("POST"), Some("/v1/chat/completions/input_tokens")) => Route::Count,
         (Some("POST"), Some("/v1/chat/completions")) => Route::Generate,
         (Some("POST"), Some("/v1/chat/warm")) => Route::Warm,
@@ -820,7 +833,10 @@ fn parse_head(bytes: &[u8], policy: &RequestPolicy) -> Result<(Route, usize), Na
             NativeBackendError::Configuration
         }
     };
-    if matches!(route, Route::Health | Route::Models | Route::Reset) {
+    if matches!(
+        route,
+        Route::Health | Route::Models | Route::CompositePlacement | Route::Reset
+    ) {
         if !matches!(
             singleton(parsed.headers, "content-length"),
             Ok(None | Some(b"0"))

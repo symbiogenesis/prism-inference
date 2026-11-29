@@ -15,6 +15,40 @@ use tokio::io::duplex;
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const COMPOSITE_IDENTITY: &str =
+    "composite-projection-v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const COMPOSITE_PLAN_IDENTITY: &str = "heterogeneous-3proc-placement-v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const COMPOSITE_GPU_EXECUTOR_IDENTITY: &str = "adreno-vulkan-v2:x1:0123456789abcdef:dot4x8";
+const COMPOSITE_GPU_DEVICE_SHA256: &str =
+    "0123456789abcdef000000000000000000000000000000000000000000000000";
+
+fn composite_startup(
+    npu_resident_tensors: u64,
+    gpu_resident_tensors: u64,
+    host_metadata_bytes: usize,
+) -> profile::ProjectionStartup {
+    use profile::{CompositeComponentStartup, ProjectionStartup};
+
+    ProjectionStartup::Composite {
+        identity: Arc::from(COMPOSITE_IDENTITY),
+        plan_identity: Arc::from(COMPOSITE_PLAN_IDENTITY),
+        htp_architecture: 73,
+        adreno_identity_sha256: Arc::from(COMPOSITE_GPU_DEVICE_SHA256),
+        npu: CompositeComponentStartup {
+            executor_identity: Arc::from("hexagon-hvx-native-q2-resident-v1-experimental"),
+            layers: 19,
+            resident_tensors: npu_resident_tensors,
+            resident_weight_bytes: 1_800_000_000,
+        },
+        gpu: CompositeComponentStartup {
+            executor_identity: Arc::from(COMPOSITE_GPU_EXECUTOR_IDENTITY),
+            layers: 45,
+            resident_tensors: gpu_resident_tensors,
+            resident_weight_bytes: 3_800_000_000,
+        },
+        host_metadata_bytes,
+    }
+}
 
 fn pending(stream: bool, max_completion_tokens: u32) -> Result<PendingChat, NativeBackendError> {
     let body = serde_json::to_vec(&json!({"messages":[{"role":"user","content":"A scene."}],"stream":stream,"max_completion_tokens":max_completion_tokens})).map_err(|_|NativeBackendError::Schema)?;
@@ -1445,13 +1479,7 @@ fn private_cpu_speculation_allows_mixed_phase_hexagon_and_composite_readiness() 
             ),
             (
                 Placement::Composite,
-                ProjectionStartup::Composite {
-                    identity: Arc::from("composite-projection-v1:abcdef"),
-                    npu_resident_tensors: 168,
-                    gpu_resident_tensors: 232,
-                    resident_weight_bytes: 5_600_000_000,
-                    host_metadata_bytes: 262_144,
-                },
+                composite_startup(109, 273, 262_144),
                 "composite-hexagon-vulkan",
             ),
         ] {
@@ -2767,13 +2795,7 @@ fn explicit_vulkan_and_composite_placements_bind_readiness() -> TestResult {
     assert!(vulkan_observed.terminated.load(Ordering::Acquire));
 
     let composite_observed = Observation {
-        startup_projection: Some(ProjectionStartup::Composite {
-            identity: Arc::from("composite-projection-v1:abcdef"),
-            npu_resident_tensors: 168,
-            gpu_resident_tensors: 232,
-            resident_weight_bytes: 5_600_000_000,
-            host_metadata_bytes: 262_144,
-        }),
+        startup_projection: Some(composite_startup(109, 273, 262_144)),
         ..Observation::default()
     };
     let composite_worker = Worker::with_placement(
@@ -2795,8 +2817,8 @@ fn explicit_vulkan_and_composite_placements_bind_readiness() -> TestResult {
             "schema_version": 1,
             "requested": "composite",
             "effective": "composite-hexagon-vulkan",
-            "identity": "composite-projection-v1:abcdef",
-            "resident_tensors": 400,
+            "identity": COMPOSITE_IDENTITY,
+            "resident_tensors": 382,
             "resident_weight_bytes": 5_600_000_000_u64,
             "host_metadata_bytes": 262_144,
         })
@@ -2804,6 +2826,69 @@ fn explicit_vulkan_and_composite_placements_bind_readiness() -> TestResult {
     drop(composite_worker);
     assert!(composite_observed.terminated.load(Ordering::Acquire));
     Ok(())
+}
+
+#[test]
+fn private_composite_placement_reports_initialized_components_only_after_authentication()
+-> TestResult {
+    run(async {
+        let route = "/diagnostics/composite-placement";
+        let observed = Observation {
+            startup_projection: Some(composite_startup(109, 273, 262_144)),
+            ..Observation::default()
+        };
+        let mut worker = Worker::with_placement(FakeEngine(observed), 42, Placement::Composite)
+            .map_err(|error| format!("{error:?}"))?;
+        let (denied, reply) = perform(&mut worker, request(route, &[], false)).await?;
+        assert_eq!(denied, Err(NativeBackendError::Unauthorized));
+        assert!(reply.starts_with(b"HTTP/1.1 401 Unauthorized\r\n"));
+        assert!(!reply.windows(64).any(|window| window == KEY.as_bytes()));
+
+        let (invalid, _) = perform(&mut worker, request(route, b"{}", true)).await?;
+        assert_eq!(invalid, Err(NativeBackendError::Configuration));
+
+        let (result, reply) = perform(&mut worker, request(route, &[], true)).await?;
+        assert_eq!(result, Ok(()));
+        let end = reply
+            .array_windows()
+            .position(|part| part == b"\r\n\r\n")
+            .ok_or("missing diagnostic response head")?
+            + 4;
+        let body: Value = serde_json::from_slice(&reply[end..])?;
+        assert_eq!(
+            body,
+            json!({
+                "schema_version": 1,
+                "composite_placement": {
+                    "identity": COMPOSITE_IDENTITY,
+                    "plan_identity": COMPOSITE_PLAN_IDENTITY,
+                    "model_sha256": worker.profile.representation.model_sha256(),
+                    "hexagon": {
+                        "htp_architecture": 73,
+                        "executor_identity": "hexagon-hvx-native-q2-resident-v1-experimental",
+                        "first_layer": 0,
+                        "layers": 19,
+                        "resident_tensors": 109,
+                        "resident_weight_bytes": 1_800_000_000_u64,
+                        "host_metadata_bytes": 262_144,
+                    },
+                    "adreno_vulkan": {
+                        "device_identity_sha256": COMPOSITE_GPU_DEVICE_SHA256,
+                        "executor_identity": COMPOSITE_GPU_EXECUTOR_IDENTITY,
+                        "first_layer": 19,
+                        "layers": 45,
+                        "resident_tensors": 273,
+                        "resident_weight_bytes": 3_800_000_000_u64,
+                    },
+                },
+            })
+        );
+        assert_eq!(
+            ModelProfile::default().composite_placement(),
+            json!({"schema_version": 1, "composite_placement": null})
+        );
+        Ok(())
+    })
 }
 
 #[test]
@@ -2829,36 +2914,9 @@ fn explicit_vulkan_and_composite_placements_reject_cpu_fallback_and_bad_profiles
                 resident_weight_bytes: 1,
             }),
         ),
-        (
-            Placement::Composite,
-            Some(ProjectionStartup::Composite {
-                identity: Arc::from("composite-projection-v1:abcdef"),
-                npu_resident_tensors: 0,
-                gpu_resident_tensors: 232,
-                resident_weight_bytes: 1,
-                host_metadata_bytes: 1,
-            }),
-        ),
-        (
-            Placement::Composite,
-            Some(ProjectionStartup::Composite {
-                identity: Arc::from("composite-projection-v1:abcdef"),
-                npu_resident_tensors: 168,
-                gpu_resident_tensors: 0,
-                resident_weight_bytes: 1,
-                host_metadata_bytes: 1,
-            }),
-        ),
-        (
-            Placement::Composite,
-            Some(ProjectionStartup::Composite {
-                identity: Arc::from("composite-projection-v1:abcdef"),
-                npu_resident_tensors: 168,
-                gpu_resident_tensors: 232,
-                resident_weight_bytes: 1,
-                host_metadata_bytes: 0,
-            }),
-        ),
+        (Placement::Composite, Some(composite_startup(0, 273, 1))),
+        (Placement::Composite, Some(composite_startup(109, 0, 1))),
+        (Placement::Composite, Some(composite_startup(109, 273, 0))),
         (
             Placement::Auto,
             Some(ProjectionStartup::AdrenoVulkan {
@@ -2867,16 +2925,7 @@ fn explicit_vulkan_and_composite_placements_reject_cpu_fallback_and_bad_profiles
                 resident_weight_bytes: 5_400_000_000,
             }),
         ),
-        (
-            Placement::Auto,
-            Some(ProjectionStartup::Composite {
-                identity: Arc::from("composite-projection-v1:abcdef"),
-                npu_resident_tensors: 168,
-                gpu_resident_tensors: 232,
-                resident_weight_bytes: 5_600_000_000,
-                host_metadata_bytes: 1,
-            }),
-        ),
+        (Placement::Auto, Some(composite_startup(109, 273, 1))),
     ] {
         let rejected = Observation {
             startup_projection: startup,

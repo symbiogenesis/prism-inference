@@ -712,6 +712,7 @@ mod platform {
                 prepared.prompt_tokens(),
                 first_text,
                 Some(&timings),
+                None,
             );
             result
         }

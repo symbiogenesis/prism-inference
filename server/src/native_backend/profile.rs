@@ -63,11 +63,30 @@ pub(super) enum ProjectionStartup {
     )]
     Composite {
         identity: Arc<str>,
-        npu_resident_tensors: u64,
-        gpu_resident_tensors: u64,
-        resident_weight_bytes: u64,
+        plan_identity: Arc<str>,
+        htp_architecture: u32,
+        adreno_identity_sha256: Arc<str>,
+        npu: CompositeComponentStartup,
+        gpu: CompositeComponentStartup,
         host_metadata_bytes: usize,
     },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CompositeComponentStartup {
+    pub executor_identity: Arc<str>,
+    pub layers: usize,
+    pub resident_tensors: u64,
+    pub resident_weight_bytes: u64,
+}
+
+impl CompositeComponentStartup {
+    fn valid(&self) -> bool {
+        valid_ascii_graphic_identity(&self.executor_identity)
+            && self.layers > 0
+            && self.resident_tensors > 0
+            && self.resident_weight_bytes > 0
+    }
 }
 
 fn valid_ascii_graphic_identity(identity: &str) -> bool {
@@ -117,16 +136,32 @@ impl ProjectionStartup {
             }
             Self::Composite {
                 identity,
-                npu_resident_tensors,
-                gpu_resident_tensors,
-                resident_weight_bytes,
+                plan_identity,
+                htp_architecture,
+                adreno_identity_sha256,
+                npu,
+                gpu,
                 host_metadata_bytes,
             } => {
                 placement == Placement::Composite
                     && valid_ascii_graphic_identity(identity)
-                    && *npu_resident_tensors >= 1
-                    && *gpu_resident_tensors >= 1
-                    && *resident_weight_bytes >= 1
+                    && valid_ascii_graphic_identity(plan_identity)
+                    && matches!(*htp_architecture, 73 | 81)
+                    && adreno_identity_sha256.len() == 64
+                    && adreno_identity_sha256
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                    && npu.valid()
+                    && gpu.valid()
+                    && npu.layers.checked_add(gpu.layers).is_some()
+                    && npu
+                        .resident_tensors
+                        .checked_add(gpu.resident_tensors)
+                        .is_some()
+                    && npu
+                        .resident_weight_bytes
+                        .checked_add(gpu.resident_weight_bytes)
+                        .is_some()
                     && (1..=524_288).contains(host_metadata_bytes)
             }
         }
@@ -175,15 +210,16 @@ impl ProjectionStartup {
             ),
             Self::Composite {
                 identity,
-                npu_resident_tensors,
-                gpu_resident_tensors,
-                resident_weight_bytes,
+                npu,
+                gpu,
                 host_metadata_bytes,
+                ..
             } => (
                 "composite-hexagon-vulkan",
                 Some(identity.as_ref()),
-                npu_resident_tensors.saturating_add(*gpu_resident_tensors),
-                *resident_weight_bytes,
+                npu.resident_tensors.saturating_add(gpu.resident_tensors),
+                npu.resident_weight_bytes
+                    .saturating_add(gpu.resident_weight_bytes),
                 *host_metadata_bytes,
             ),
         };
@@ -253,6 +289,46 @@ impl Default for ModelProfile {
 }
 
 impl ModelProfile {
+    pub(super) fn composite_placement(&self) -> Value {
+        let ProjectionStartup::Composite {
+            identity,
+            plan_identity,
+            htp_architecture,
+            adreno_identity_sha256,
+            npu,
+            gpu,
+            host_metadata_bytes,
+        } = &self.projection_startup
+        else {
+            return json!({"schema_version": 1, "composite_placement": null});
+        };
+        json!({
+            "schema_version": 1,
+            "composite_placement": {
+                "identity": identity.as_ref(),
+                "plan_identity": plan_identity.as_ref(),
+                "model_sha256": self.representation.model_sha256(),
+                "hexagon": {
+                    "htp_architecture": htp_architecture,
+                    "executor_identity": npu.executor_identity.as_ref(),
+                    "first_layer": 0,
+                    "layers": npu.layers,
+                    "resident_tensors": npu.resident_tensors,
+                    "resident_weight_bytes": npu.resident_weight_bytes,
+                    "host_metadata_bytes": host_metadata_bytes,
+                },
+                "adreno_vulkan": {
+                    "device_identity_sha256": adreno_identity_sha256.as_ref(),
+                    "executor_identity": gpu.executor_identity.as_ref(),
+                    "first_layer": npu.layers,
+                    "layers": gpu.layers,
+                    "resident_tensors": gpu.resident_tensors,
+                    "resident_weight_bytes": gpu.resident_weight_bytes,
+                },
+            },
+        })
+    }
+
     pub(super) fn readiness(&self, seed: u32) -> Value {
         let mut model = json!({
             "id": self.representation.model_id(),

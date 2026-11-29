@@ -239,6 +239,28 @@ initialization; `native_backend::serve_with_placement` clears a supplied executo
 CPU readiness adds `placement: "cpu"` and `projection_backend: "cpu"`.
 This selection does not lower fixed/process/state reserves.
 
+For explicit composite placement, authenticated, bodyless
+`GET /diagnostics/composite-placement` reports schema 1 startup observations.
+`composite_placement.identity` matches `startup_projection.identity` in `/v1/models`
+and `model_sha256` identifies the loaded weights. `plan_identity` binds the
+runtime-selected routing plan. `hexagon` and `adreno_vulkan`
+give each executor identity, the `first_layer` and `layers` of its projection
+route, startup resident tensor count and resident weight payload bytes. Hexagon
+includes the active HTP architecture and host metadata bytes. Adreno includes
+the selected Vulkan adapter capability digest. The GPU count comes from cache
+entries retained after prewarm. The ranges describe where eligible projections
+route. Each reported weight total covers storage observed during startup.
+Other placements return `composite_placement: null`.
+
+Composite text generation appends `compositeNpuCompletedProjections`,
+`compositeGpuCompletedProjections` and `compositeFaulted` to the existing private
+generation diagnostic. Counts are worker-thread deltas for the generation call,
+including prefill and completed operations before a failure or cancellation.
+They count completed logical projections through the corresponding child and
+exclude CPU work, warmup requests and partial operations in a failed child call.
+The fault flag is latched at the end of the call. Bind these diagnostics and
+the startup observation to the same owned worker for device qualification.
+
 `--state-bytes` / `Qwen35::with_state_budget` bound configured full-context
 KV/recurrent/convolution element payload before lazy KV allocation; the CLI
 reports `state_budget_bytes`. `--checkpoint-bytes` separately bounds saved/

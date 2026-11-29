@@ -1099,6 +1099,12 @@ impl VulkanPq2Executor {
         self.cached_bytes
     }
 
+    /// Returns the number of tensors currently retained in the GPU weight cache.
+    #[must_use]
+    pub const fn cached_weight_tensor_count(&self) -> usize {
+        self.weight_cache.len()
+    }
+
     /// Returns `true` if a device timeout or fault has latched terminal teardown.
     #[must_use]
     pub const fn is_faulted(&self) -> bool {

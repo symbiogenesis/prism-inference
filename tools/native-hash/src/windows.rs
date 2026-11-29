@@ -31,7 +31,7 @@ impl Sha256 {
                 0,
             )
         };
-        check(status)?;
+        check_cng_status(status)?;
         NonNull::new(handle)
             .map(Self)
             .ok_or_else(|| io::Error::other("Windows returned an invalid SHA-256 state."))
@@ -43,7 +43,9 @@ impl Sha256 {
             let length = u32::try_from(chunk.len()).map_err(io::Error::other)?;
             // SAFETY: this owner exclusively holds a live hash. The immutable
             // input has exactly length bytes; CNG retains no input pointer.
-            check(unsafe { BCryptHashData(self.0.as_ptr(), chunk.as_ptr(), length, 0) })?;
+            check_cng_status(unsafe {
+                BCryptHashData(self.0.as_ptr(), chunk.as_ptr(), length, 0)
+            })?;
         }
         Ok(())
     }
@@ -52,7 +54,7 @@ impl Sha256 {
         let mut digest = [0; 32];
         // SAFETY: the live SHA-256 handle has not been finalized; the output is
         // writable for precisely the algorithm's 32-byte digest size.
-        check(unsafe { BCryptFinishHash(self.0.as_ptr(), digest.as_mut_ptr(), 32, 0) })?;
+        check_cng_status(unsafe { BCryptFinishHash(self.0.as_ptr(), digest.as_mut_ptr(), 32, 0) })?;
         Ok(digest)
     }
 }
@@ -68,7 +70,7 @@ pub(super) fn hash_bytes(bytes: &[u8]) -> io::Result<[u8; 32]> {
         // SAFETY: the pseudo-handle is process-wide valid for SHA-256, `input`
         // points to `length` readable bytes (or null when empty), and `digest`
         // is writable for the 32-byte SHA-256 output.
-        check(unsafe {
+        check_cng_status(unsafe {
             BCryptHash(
                 BCRYPT_SHA256_ALG_HANDLE,
                 ptr::null(),
@@ -95,7 +97,7 @@ impl Drop for Sha256 {
     }
 }
 
-fn check(status: i32) -> io::Result<()> {
+fn check_cng_status(status: i32) -> io::Result<()> {
     if status >= 0 {
         Ok(())
     } else {

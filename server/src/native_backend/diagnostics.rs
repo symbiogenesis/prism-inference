@@ -1,6 +1,8 @@
 //! Fixed request metadata for diagnosing prefill and generation failures.
 
-use bonsai_prism_runtime::runtime::{GenerationPhase, GenerationTimings, PhaseTiming};
+use bonsai_prism_runtime::runtime::{
+    GenerationPhase, GenerationTimings, PhaseTiming, PrefixCapturePhase,
+};
 use std::{
     io::{self, Write},
     time::Duration,
@@ -50,10 +52,15 @@ pub(super) fn write_generation(
         write_optional(writer, timings.reused_tokens)?;
         write!(writer, " committedGeneratedTokens=")?;
         write_optional(writer, timings.committed_generated_tokens)?;
-        for phase in GenerationPhase::ALL {
-            let timing = timings.phase(phase);
+        let baseline = GenerationPhase::ALL
+            .into_iter()
+            .map(|phase| (phase.name(), timings.phase(phase)));
+        let captures = PrefixCapturePhase::ALL
+            .into_iter()
+            .map(|phase| (phase.name(), timings.prefix_capture(phase)));
+        for (name, timing) in baseline.chain(captures) {
             if timing.attempted_calls != 0 {
-                write_phase(writer, phase, timing)?;
+                write_phase(writer, name, timing)?;
             }
         }
     } else {
@@ -80,23 +87,15 @@ fn write_optional(
     }
 }
 
-fn write_phase(
-    writer: &mut impl Write,
-    phase: GenerationPhase,
-    timing: &PhaseTiming,
-) -> io::Result<()> {
+fn write_phase(writer: &mut impl Write, name: &str, timing: &PhaseTiming) -> io::Result<()> {
     write!(
         writer,
-        " {}Micros={} {}Calls={}/{} {}Tokens={}/{} {}PartialUnknown={}",
-        phase.name(),
+        " {name}Micros={} {name}Calls={}/{} {name}Tokens={}/{} {name}PartialUnknown={}",
         timing.elapsed.as_micros(),
-        phase.name(),
         timing.attempted_calls,
         timing.completed_calls,
-        phase.name(),
         timing.attempted_tokens,
         timing.completed_tokens_lower_bound,
-        phase.name(),
         timing.partial_progress_unknown
     )
 }
@@ -131,7 +130,7 @@ mod tests {
             completed_tokens_lower_bound: 64,
             partial_progress_unknown: true,
         };
-        write_phase(&mut bytes, GenerationPhase::PrefillIngestion, &timing)?;
+        write_phase(&mut bytes, GenerationPhase::PrefillIngestion.name(), &timing)?;
         assert_eq!(
             String::from_utf8(bytes).map_err(io::Error::other)?,
             " prefill-ingestionMicros=599000 prefill-ingestionCalls=2/1 prefill-ingestionTokens=128/64 prefill-ingestionPartialUnknown=true"

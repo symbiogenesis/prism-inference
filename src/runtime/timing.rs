@@ -92,6 +92,36 @@ impl GenerationPhase {
     }
 }
 
+/// Additional capture phases for requests with retained prompt state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrefixCapturePhase {
+    /// Capture complete state at an interior prompt stop before resuming prefill.
+    Interior,
+    /// Capture the complete prompt and its terminal logits before decoding.
+    PromptEnd,
+}
+
+impl PrefixCapturePhase {
+    /// Stable capture inventory, independent of baseline generation receipts.
+    pub const ALL: [Self; 2] = [Self::Interior, Self::PromptEnd];
+
+    /// Fixed diagnostic label containing no caller-provided values.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Interior => "interior-prompt-snapshot",
+            Self::PromptEnd => "prompt-end-snapshot",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Interior => 0,
+            Self::PromptEnd => 1,
+        }
+    }
+}
+
 /// Aggregate observations for one fixed operation kind.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PhaseTiming {
@@ -133,7 +163,8 @@ pub struct GenerationTimings {
     pub reused_tokens: Option<usize>,
     /// Committed generated count only on success; absent on every error.
     pub committed_generated_tokens: Option<usize>,
-    phases: [PhaseTiming; 12],
+    phases: [PhaseTiming; GenerationPhase::ALL.len()],
+    prefix_captures: [PhaseTiming; PrefixCapturePhase::ALL.len()],
 }
 
 impl GenerationTimings {
@@ -150,6 +181,12 @@ impl GenerationTimings {
     pub const fn phase(&self, phase: GenerationPhase) -> &PhaseTiming {
         &self.phases[phase.index()]
     }
+
+    /// Capture observations are provisional until the request commits.
+    #[must_use]
+    pub const fn prefix_capture(&self, phase: PrefixCapturePhase) -> &PhaseTiming {
+        &self.prefix_captures[phase.index()]
+    }
 }
 
 pub(super) fn measure<T>(
@@ -158,10 +195,37 @@ pub(super) fn measure<T>(
     tokens: usize,
     operation: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    let started = timings.as_ref().map(|_| Instant::now());
+    observe(
+        timings
+            .as_deref_mut()
+            .map(|timings| &mut timings.phases[phase.index()]),
+        tokens,
+        operation,
+    )
+}
+
+pub(super) fn measure_prefix_capture<T>(
+    timings: &mut Option<&mut GenerationTimings>,
+    phase: PrefixCapturePhase,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    observe(
+        timings
+            .as_deref_mut()
+            .map(|timings| &mut timings.prefix_captures[phase.index()]),
+        0,
+        operation,
+    )
+}
+
+fn observe<T>(
+    timing: Option<&mut PhaseTiming>,
+    tokens: usize,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let started = timing.as_ref().map(|_| Instant::now());
     let result = operation();
-    if let (Some(timings), Some(started)) = (timings.as_deref_mut(), started) {
-        let timing = &mut timings.phases[phase.index()];
+    if let (Some(timing), Some(started)) = (timing, started) {
         timing.elapsed += started.elapsed();
         timing.attempted_calls += 1;
         timing.attempted_tokens += tokens;

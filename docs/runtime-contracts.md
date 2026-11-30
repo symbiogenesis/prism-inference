@@ -155,6 +155,12 @@ prefix preparation, state-only prefill, prompt/decode evaluation, sampling,
 callbacks, optional prefix capture and error restore. Reset-only sampled service
 adds [terminal-ingestion](swift-session-profiles.md#terminal-state-only-ingestion)
 after the eleven existing indexes.
+The separate `PrefixCapturePhase` inventory attributes
+`interior-prompt-snapshot` and `prompt-end-snapshot` within split-and-resume
+prefill. The server diagnostic records these captures separately from the
+baseline receipt inventory, state-only ingestion, terminal evaluation and
+completion capture. Completed-call counts describe provisional snapshots.
+Request success and retention still govern which checkpoints become reusable.
 
 Measurements include checks/allocation rather than isolated kernels. Failed
 phases retain completed lower bounds and unknown partial work. Stop draws have

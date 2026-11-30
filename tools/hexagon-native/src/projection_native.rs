@@ -3673,6 +3673,8 @@ mod tests {
         descriptor: [u32; 4],
         pointer: usize,
         write_error: bool,
+        reply_delay: bool,
+        replies: u32,
         stale_reply: bool,
         bad_numeric: bool,
         bad_member: Option<usize>,
@@ -3688,6 +3690,8 @@ mod tests {
         descriptor: [0; 4],
         pointer: 0,
         write_error: false,
+        reply_delay: false,
+        replies: 0,
         stale_reply: false,
         bad_numeric: false,
         bad_member: None,
@@ -3799,9 +3803,15 @@ mod tests {
         bytes: *mut u32,
         reply: *mut u8,
     ) -> i32 {
-        let Ok(state) = STATE.lock() else {
+        let Ok(mut state) = STATE.lock() else {
             return -77;
         };
+        if std::mem::take(&mut state.reply_delay) {
+            // The device has written a plausible payload but its completion
+            // packet is still pending. The host must poll before consuming it.
+            return 516;
+        }
+        state.replies = state.replies.saturating_add(1);
         let [fd, size, offset, buffer_flags] = state.descriptor;
         let mut response = [0; 88];
         let sequence = if state.stale_reply {
@@ -3872,6 +3882,8 @@ mod tests {
                 state.batch_operations = 1;
                 state.n_bufs = 1;
                 state.write_error = case == 1;
+                state.reply_delay = matches!(case, 0 | 2);
+                state.replies = 0;
                 state.stale_reply = case == 2;
                 state.bad_numeric = case == 3;
                 state.bad_member = None;
@@ -3958,6 +3970,14 @@ mod tests {
                     u32::from(case != 4)
                 );
             }
+            assert_eq!(
+                STATE.lock().map_err(|_| Error::Contract)?.replies,
+                match case {
+                    0 => 2,
+                    2 | 3 => 1,
+                    _ => 0,
+                }
+            );
             assert!(session.report.queue.poisoned);
             assert_eq!(session.report.queue.queue_stop_result, None);
             assert_eq!(session.report.queue.unmapping_result, None);

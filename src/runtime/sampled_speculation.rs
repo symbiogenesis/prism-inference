@@ -8,6 +8,7 @@ use super::{
 use crate::speculative::{
     AdaptiveGateConfig, AdaptiveGateDecision, AdaptiveSpeculationGate, MovingSourceCursor,
 };
+use std::time::Duration;
 
 struct SampledSuffixEffects<'a, S, E> {
     sampler: &'a mut S,
@@ -17,6 +18,7 @@ struct SampledSuffixEffects<'a, S, E> {
 struct SampledRound {
     emitted: usize,
     stopped: bool,
+    eager_replay: Duration,
 }
 
 type PreparedSuffixBatch<C> = Option<(Snapshot<C>, Vec<Vec<f32>>)>;
@@ -311,7 +313,9 @@ impl<D: Decoder> Runtime<D> {
                 )?;
                 let serial_start = Instant::now();
                 let stopped = self.sampled_suffix_single(options, check, effects, &mut stats)?;
-                gate.record_serial_step(serial_start.elapsed());
+                let elapsed = serial_start.elapsed();
+                gate.record_serial_step(elapsed);
+                stats.sampled_suffix_costs.record_serial_step(elapsed);
                 stats.record_adaptive_serial_burst(true);
                 cursor.observe_round(&self.tokens, 0, 0, false);
                 if stopped {
@@ -322,6 +326,7 @@ impl<D: Decoder> Runtime<D> {
                 continue;
             }
 
+            let proposal_start = Instant::now();
             self.suffix_tree.sync(&self.tokens)?;
             let anchor_len = usize::from(pending_anchor.is_some());
             let draft_limit = if folded_enabled {
@@ -339,6 +344,7 @@ impl<D: Decoder> Runtime<D> {
             } else {
                 crate::speculative::CursorDraft::default()
             };
+            let proposal = proposal_start.elapsed();
             if cursor_draft.cursor_tokens > 0 {
                 stats.record_cursor_draft(cursor_draft.cursor_tokens);
             }
@@ -350,6 +356,7 @@ impl<D: Decoder> Runtime<D> {
                     block[0] = anchor;
                 }
                 block[anchor_len..block_len].copy_from_slice(&storage[..cursor_draft.len]);
+                let verify_start = Instant::now();
                 let (round, accepted_draft) = self.sampled_folded_round(
                     &mut carried_tokens,
                     &mut pending_anchor,
@@ -361,6 +368,13 @@ impl<D: Decoder> Runtime<D> {
                     &mut stats,
                     &mut gate,
                 )?;
+                stats.sampled_suffix_costs.by_draft_width[cursor_draft.len - 1].record_round(
+                    accepted_draft,
+                    round.emitted,
+                    proposal,
+                    verify_start.elapsed(),
+                    round.eager_replay,
+                );
                 cursor.observe_round(&self.tokens, cursor_draft.len, accepted_draft, false);
                 completion.generated_tokens += round.emitted;
                 if round.stopped {
@@ -386,9 +400,13 @@ impl<D: Decoder> Runtime<D> {
             )?;
 
             if cursor_draft.len == 0 {
+                let costs = &mut stats.sampled_suffix_costs;
+                costs.unmatched_proposal = costs.unmatched_proposal.saturating_add(proposal);
                 let serial_start = Instant::now();
                 let stopped = self.sampled_suffix_single(options, check, effects, &mut stats)?;
-                gate.record_serial_step(serial_start.elapsed());
+                let elapsed = serial_start.elapsed();
+                gate.record_serial_step(elapsed);
+                stats.sampled_suffix_costs.record_serial_step(elapsed);
                 cursor.observe_round(&self.tokens, 0, 0, false);
                 if stopped {
                     completion.finish = Finish::Stop;
@@ -408,12 +426,20 @@ impl<D: Decoder> Runtime<D> {
                 &mut stats,
                 reserved,
             )?;
+            let verify = verify_start.elapsed();
             gate.record_verify_round(
                 cursor_draft.len,
                 accepted_draft,
                 round.emitted,
-                verify_start.elapsed(),
-                std::time::Duration::ZERO,
+                verify,
+                Duration::ZERO,
+            );
+            stats.sampled_suffix_costs.by_draft_width[cursor_draft.len - 1].record_round(
+                accepted_draft,
+                round.emitted,
+                proposal,
+                verify,
+                round.eager_replay,
             );
             cursor.observe_round(&self.tokens, cursor_draft.len, accepted_draft, false);
             completion.generated_tokens += round.emitted;
@@ -487,6 +513,8 @@ impl<D: Decoder> Runtime<D> {
             let flush_start = Instant::now();
             self.decoder.flush_folded_verification(check)?;
             let elapsed = flush_start.elapsed();
+            let costs = &mut stats.sampled_suffix_costs;
+            costs.folded_flush = costs.folded_flush.saturating_add(elapsed);
             if !carried_tokens.is_empty() {
                 stats.record_folded_flush();
                 gate.charge_flush_overhead(elapsed);
@@ -496,7 +524,10 @@ impl<D: Decoder> Runtime<D> {
         if let Some(anchor) = pending_anchor.take() {
             let serial_start = Instant::now();
             self.evaluate_committed_anchor(anchor, check)?;
-            gate.record_serial_step(serial_start.elapsed());
+            let elapsed = serial_start.elapsed();
+            let costs = &mut stats.sampled_suffix_costs;
+            costs.correction_anchor = costs.correction_anchor.saturating_add(elapsed);
+            gate.record_serial_step(elapsed);
         }
         Ok(())
     }
@@ -595,9 +626,16 @@ impl<D: Decoder> Runtime<D> {
                     accepted,
                     emitted,
                     verify_start.elapsed(),
-                    std::time::Duration::ZERO,
+                    Duration::ZERO,
                 );
-                return Ok((SampledRound { emitted, stopped }, accepted));
+                return Ok((
+                    SampledRound {
+                        emitted,
+                        stopped,
+                        eager_replay: Duration::ZERO,
+                    },
+                    accepted,
+                ));
             }
             self.tokens.push(candidate);
             let previous_logits = std::mem::replace(
@@ -630,12 +668,13 @@ impl<D: Decoder> Runtime<D> {
             accepted,
             draft.len(),
             verify_start.elapsed(),
-            std::time::Duration::ZERO,
+            Duration::ZERO,
         );
         Ok((
             SampledRound {
                 emitted: draft.len(),
                 stopped: false,
+                eager_replay: Duration::ZERO,
             },
             accepted,
         ))
@@ -750,6 +789,7 @@ impl<D: Decoder> Runtime<D> {
             let target = self.sampled_suffix_token(check, effects.sampler)?;
             let stopped = options.stop_tokens.contains(&target);
             if stopped || target != candidate {
+                let replay_start = Instant::now();
                 let (rolled_back, mut replay_tokens) = if let Some((checkpoint, rows)) = batch {
                     self.recycle_batch_rows(rows);
                     self.sampled_suffix_restore(checkpoint, &draft[..index], check)?;
@@ -764,6 +804,13 @@ impl<D: Decoder> Runtime<D> {
                     if rolled_back {
                         replay_tokens += 1;
                     }
+                }
+                let eager_replay = if rolled_back {
+                    replay_start.elapsed()
+                } else {
+                    Duration::ZERO
+                };
+                if !stopped {
                     Self::sampled_suffix_emit(target, check, &mut effects.emit)?;
                 }
                 stats.record_verified_round(VerifiedRound {
@@ -781,6 +828,7 @@ impl<D: Decoder> Runtime<D> {
                     SampledRound {
                         emitted: index + usize::from(!stopped),
                         stopped,
+                        eager_replay,
                     },
                     accepted,
                 ));
@@ -816,6 +864,7 @@ impl<D: Decoder> Runtime<D> {
             SampledRound {
                 emitted: draft.len(),
                 stopped: false,
+                eager_replay: Duration::ZERO,
             },
             accepted,
         ))
@@ -858,7 +907,6 @@ mod tests {
     use crate::speculative::SuffixDrafter;
     use std::cell::Cell;
     use std::rc::Rc;
-    use std::time::Duration;
 
     const PROMPT: [u32; 12] = [0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2, 0];
     const MATCHED: [u32; 6] = [0, 1, 2, 0, 0, 1];
@@ -1005,6 +1053,29 @@ mod tests {
         Ok(config)
     }
 
+    fn assert_width_accounting(stats: &SpeculativeStats, emitted: usize) {
+        let by_width = &stats.sampled_suffix_costs.by_draft_width;
+        assert_eq!(
+            by_width.iter().map(|width| width.rounds).sum::<usize>(),
+            stats.draft_rounds
+        );
+        assert_eq!(
+            by_width
+                .iter()
+                .map(|width| width.emitted_tokens)
+                .sum::<usize>()
+                + usize::try_from(stats.fallback_tokens).unwrap_or(0),
+            emitted
+        );
+        for (position, &total) in stats.position_accepted.iter().enumerate() {
+            let through_position = by_width
+                .iter()
+                .map(|width| width.accepted_through[position])
+                .sum::<usize>();
+            assert_eq!(u64::try_from(through_position), Ok(total));
+        }
+    }
+
     #[test]
     fn sampled_suffix_matches_target_draws_logits_and_full_state_at_every_rejection() -> Result<()>
     {
@@ -1061,11 +1132,13 @@ mod tests {
                 assert_eq!(speculative.logits, ordinary.logits);
                 assert_eq!(speculative.decoder.state, ordinary.decoder.state);
                 assert!(stats.target_evaluations >= actual.len());
+                assert_width_accounting(&stats, actual.len());
                 assert_eq!(speculative.decoder.batches > 0, capacity > 0);
                 if capacity > 0 && rejected == 4 {
                     assert_eq!(speculative.decoder.batches, 4);
                     assert_eq!(stats.target_evaluations, 16);
                     assert_eq!(stats.rollback_restores, 0);
+                    assert_eq!(stats.sampled_suffix_costs.by_draft_width[3].rounds, 4);
                 }
                 if capacity > 0 && rejected < 4 {
                     assert!(stats.rollback_restores > 0);
@@ -1649,6 +1722,14 @@ mod tests {
             assert!(!folded.decoder.has_pending_folded_verification());
             assert_eq!(stats.replay_steps, 0);
             assert_eq!(stats.rollback_restores, 0);
+            assert_width_accounting(&stats, actual.len());
+            assert!(
+                stats
+                    .sampled_suffix_costs
+                    .by_draft_width
+                    .iter()
+                    .all(|width| width.eager_replay.is_zero())
+            );
             assert!(folded.decoder.folded_blocks > 0);
             if rejected < 4 {
                 assert!(stats.cursor_draft_tokens > 0);

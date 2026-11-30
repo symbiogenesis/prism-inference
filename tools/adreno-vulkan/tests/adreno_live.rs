@@ -1769,6 +1769,108 @@ fn bench_arm2_ptq1_q8_0() -> TestResult {
 }
 
 #[test]
+#[ignore = "Requires physical Qualcomm Adreno Vulkan Windows ARM64 hardware."]
+fn attention_verifier_rows_match_causal_rounded_probability_control() -> TestResult {
+    let mut exec = VulkanAttentionExecutor::open(64 * 1024 * 1024)?;
+    for past_len in [56_u32, 504] {
+        for query_len in 2..=8 {
+            let desc = AttentionDescriptor {
+                query_len,
+                total_seq: past_len + query_len,
+                past_len,
+                num_heads: 24,
+                num_kv_heads: 4,
+                head_dim: 256,
+                scale: 1.0 / 16.0,
+                causal: true,
+            };
+            let (q_len, kv_len, score_len) = desc.element_counts()?;
+            let mut q = fill_f32_pattern(q_len, 0.05);
+            let mut k = fill_f32_pattern(kv_len, 0.04);
+            let mut v = fill_f32_pattern(kv_len, 0.03);
+            let stored = usize::try_from((desc.total_seq - 1) * desc.num_kv_heads * desc.head_dim)?;
+            // Only the last token uses values that require F32. Earlier rows
+            // mask that token, and their own K/V fit both fresh and cache operands.
+            for value in k[..stored].iter_mut().chain(&mut v[..stored]) {
+                *value = half_to_float(float_to_half(*value));
+            }
+            let q_last = q_len - q_len / usize::try_from(query_len)?;
+            let head_dim = usize::try_from(desc.head_dim)?;
+            for query in q[q_last..].chunks_exact_mut(head_dim) {
+                query[0] = 1.0;
+            }
+            for (key, value) in k[stored..]
+                .chunks_exact_mut(head_dim)
+                .zip(v[stored..].chunks_exact_mut(head_dim))
+            {
+                key[0] = 512.0;
+                // The dominant current value would round to 1.0 in binary16.
+                value[0] = 1.000_45;
+            }
+            let (reference, _) = cpu_attention_reference(&desc, &q, &k, &v)?;
+            assert!(reference[q_last] > 1.000_1);
+            let fused = exec.execute(
+                &desc,
+                &q,
+                &k,
+                &v,
+                AttentionStrategy::ForceFused,
+                false,
+                || false,
+            )?;
+            let decomposed = exec.execute(
+                &desc,
+                &q,
+                &k,
+                &v,
+                AttentionStrategy::ForceDecomposed,
+                true,
+                || false,
+            )?;
+            let case = format!("GQA-6 past={past_len} queries={query_len}");
+            assert_eq!(
+                fused.witness.plan.path,
+                AdrenoAttentionPath::Fused,
+                "{case}"
+            );
+            assert_eq!(
+                decomposed.witness.plan.path,
+                AdrenoAttentionPath::Decomposed3Stage,
+                "{case}"
+            );
+            for output in [&fused.output, &decomposed.output] {
+                assert!(output.iter().all(|value| value.is_finite()), "{case}");
+                assert_close(output, &reference, 1e-4, &case);
+            }
+            assert_close(&fused.output, &decomposed.output, 1e-5, &case);
+            let stages = decomposed.stages.ok_or("missing decomposed stages")?;
+            assert_eq!(stages.rounded_probs.len(), score_len, "{case}");
+            let sequence = usize::try_from(desc.total_seq)?;
+            let heads = usize::try_from(desc.num_heads)?;
+            let past = usize::try_from(desc.past_len)?;
+            for (row_head, probabilities) in stages.rounded_probs.chunks_exact(sequence).enumerate()
+            {
+                let causal_end = past + row_head / heads + 1;
+                for &probability in &probabilities[..causal_end] {
+                    assert_eq!(
+                        half_to_float(float_to_half(probability)).to_bits(),
+                        probability.to_bits(),
+                        "{case}"
+                    );
+                }
+                assert!(
+                    probabilities[causal_end..]
+                        .iter()
+                        .all(|value| value.to_bits() == 0),
+                    "{case} row-head={row_head}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "Predeclared bounded AC-logged owner-device timing comparison."]
 #[expect(
     clippy::too_many_lines,

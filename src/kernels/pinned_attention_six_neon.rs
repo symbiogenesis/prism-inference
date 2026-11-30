@@ -464,6 +464,101 @@ fn decode_pair_group_weights<const HEADS: usize>(
     )
 }
 
+type ChannelSums<const HEADS: usize> = [[f32x4<Neon>; HEADS]; super::VALUE_TILE / 4];
+
+#[inline]
+fn accumulate_channels<const HEADS: usize>(
+    sums: &mut [f32x4<Neon>; HEADS],
+    value: f32x4<Neon>,
+    weights: &[f32x4<Neon>; HEADS],
+) {
+    for (sum, &weight) in sums.iter_mut().zip(weights) {
+        *sum = value.mul_add_precise(weight, *sum);
+    }
+}
+
+#[inline]
+fn accumulate_cached_channels<const HEADS: usize>(
+    neon: Neon,
+    row: &[u16],
+    weights: [f32; HEADS],
+    sums: &mut ChannelSums<HEADS>,
+) {
+    let weights = weights.map(|weight| f32x4::splat(neon, weight));
+    let (pairs, tail) = row.as_chunks::<8>();
+    for (pair, channels) in pairs.iter().zip(sums.as_chunks_mut::<2>().0) {
+        let (first, second) = crate::kernels::neon::f16_bits_to_f32_x8(neon, pair);
+        accumulate_channels(&mut channels[0], first, &weights);
+        accumulate_channels(&mut channels[1], second, &weights);
+    }
+    if let [last] = tail.as_chunks::<4>().0 {
+        let value = crate::kernels::neon::f16_bits_to_f32_x4(neon, *last);
+        accumulate_channels(&mut sums[pairs.len() * 2], value, &weights);
+    }
+}
+
+// Three heads occupy 12 KiB of temporal accumulators across the full tile.
+// Keep the compact channel-major path for complete six-head groups.
+fn value_tile_small_group_neon<'a, const HEADS: usize>(
+    neon: Neon,
+    mut past: impl Iterator<Item = &'a [u16]>,
+    current: &[f32],
+    weights: &[[u16; HEADS]],
+    range: &std::ops::Range<usize>,
+    outputs: [&mut [f32]; HEADS],
+    gates: [&[f32]; HEADS],
+) -> Result<()> {
+    let zero = f32x4::splat(neon, 0.0);
+    let mut sums: [ChannelSums<HEADS>; 16] = [[[zero; HEADS]; super::VALUE_TILE / 4]; 16];
+    let past_len = weights.len() - 1;
+    let past_weights = &weights[..past_len];
+    let mut next_row = || {
+        past.next()
+            .and_then(|row| row.get(range.clone()))
+            .ok_or_else(|| invalid("pinned attention value row is short"))
+    };
+    let (pairs, tail) = past_weights.as_chunks::<2>();
+    for (pair, &[w0, w1]) in pairs.iter().enumerate() {
+        let (w0, w1) = decode_pair_group_weights(neon, w0, w1);
+        let lane = (pair * 2) % 16;
+        accumulate_cached_channels(neon, next_row()?, w0, &mut sums[lane]);
+        accumulate_cached_channels(neon, next_row()?, w1, &mut sums[lane + 1]);
+    }
+    if let Some(&bits) = tail.first() {
+        let weights = decode_single_group_weights(neon, bits);
+        accumulate_cached_channels(neon, next_row()?, weights, &mut sums[(past_len - 1) % 16]);
+    }
+    if past.next().is_some() {
+        return Err(invalid("pinned attention value row is long"));
+    }
+
+    let current_weights =
+        decode_single_group_weights(neon, weights[past_len]).map(|value| f32x4::splat(neon, value));
+    let (current, _) = current.as_chunks::<4>();
+    for (chunk, channels) in current.iter().zip(&mut sums[past_len % 16]) {
+        accumulate_channels(channels, f32x4::load_array(neon, *chunk), &current_weights);
+    }
+    for token in past_len + 1..padded_dot_steps(past_len + 1) {
+        for channels in &mut sums[token % 16][..current.len()] {
+            accumulate_channels(channels, zero, &[zero; HEADS]);
+        }
+    }
+
+    let mut staged = [[zero; super::VALUE_TILE / 4]; HEADS];
+    let mut finite = zero.is_finite();
+    for (head, output) in staged.iter_mut().enumerate() {
+        for (channel, result) in output[..current.len()].iter_mut().enumerate() {
+            let lanes: [f32x4<Neon>; 4] = std::array::from_fn(|lane| {
+                (sums[lane][channel][head] + sums[8 + lane][channel][head])
+                    + (sums[4 + lane][channel][head] + sums[12 + lane][channel][head])
+            });
+            *result = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+            finite &= result.is_finite();
+        }
+    }
+    gate_and_store(neon, &staged, finite, outputs, gates)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Keep channel-pair accumulation separated from tail handling cleanly."
@@ -587,6 +682,11 @@ pub(super) fn value_tile_group_packed_neon<'a, const HEADS: usize>(
     outputs: [&mut [f32]; HEADS],
     gates: [&[f32]; HEADS],
 ) -> Result<()> {
+    if matches!(HEADS, 2 | 3) {
+        // Widen each row's probabilities once and consume its contiguous
+        // channels in order without collecting cache-row references.
+        return value_tile_small_group_neon(neon, past, current, weights, range, outputs, gates);
+    }
     let zero = f32x4::splat(neon, 0.0);
     let groups = outputs[0].len() / 4;
     let num_pairs = groups / 2;

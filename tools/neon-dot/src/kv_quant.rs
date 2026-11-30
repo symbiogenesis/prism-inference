@@ -906,7 +906,6 @@ impl<'a, const G: usize> ValueGroupAccumulator<'a, G> {
         };
         if self.failed.iter().any(|&failed| failed)
             || score_rows.iter().any(|weights| weights.len() != total_rows)
-            || !valid_span_weighted_scales(spans, &score_rows)
         {
             self.failed = [true; G];
             return false;
@@ -914,6 +913,16 @@ impl<'a, const G: usize> ValueGroupAccumulator<'a, G> {
         if total_rows == 0 {
             return true;
         }
+        let accumulate_portable = |outputs: &mut [[f32; DIMENSION]; G]| {
+            valid_span_weighted_scales(spans, &score_rows)
+                && portable_accumulate_strided_record_spans_group(
+                    spans,
+                    score_rows,
+                    self.bits,
+                    self.centroids,
+                    outputs,
+                )
+        };
         #[cfg(target_arch = "aarch64")]
         let finite = if self.neon {
             native::accumulate_strided_record_spans_group(
@@ -924,22 +933,10 @@ impl<'a, const G: usize> ValueGroupAccumulator<'a, G> {
                 &mut self.outputs,
             )
         } else {
-            portable_accumulate_strided_record_spans_group(
-                spans,
-                score_rows,
-                self.bits,
-                self.centroids,
-                &mut self.outputs,
-            )
+            accumulate_portable(&mut self.outputs)
         };
         #[cfg(not(target_arch = "aarch64"))]
-        let finite = portable_accumulate_strided_record_spans_group(
-            spans,
-            score_rows,
-            self.bits,
-            self.centroids,
-            &mut self.outputs,
-        );
+        let finite = accumulate_portable(&mut self.outputs);
         if !finite {
             self.failed = [true; G];
         }
@@ -5283,9 +5280,24 @@ mod native {
                 let active = &mut weighted[..rows];
                 for (row, dst) in packed_rows.chunks_exact(span.row_stride).zip(&mut *active) {
                     let scale = super::read_inline_scale(row, span.scale_offset);
-                    // Skip only zero row scales, as in the ordinary strip loop.
-                    // Nonzero scales retain each weighted product's signed zero.
-                    *dst = (scale != 0.0).then(|| score_rows.map(|scores| scores[token] * scale));
+                    if !scale.is_finite() {
+                        return false;
+                    }
+                    // Validate as we stage each window. The accumulator remains
+                    // private if a malformed row appears in a later window.
+                    let weights = score_rows.map(|scores| scores[token]);
+                    if scale == 0.0 {
+                        if weights.iter().any(|weight| !weight.is_finite()) {
+                            return false;
+                        }
+                        *dst = None;
+                    } else {
+                        let products = weights.map(|weight| weight * scale);
+                        if products.iter().any(|product| !product.is_finite()) {
+                            return false;
+                        }
+                        *dst = Some(products);
+                    }
                     token += 1;
                 }
 
@@ -5323,10 +5335,13 @@ mod native {
             return true;
         };
         if bits == 4 && matches!(G, 2 | 3) {
-            // SAFETY: caller detects NEON and validates every span and weighted scale.
+            // SAFETY: caller detects NEON and validates span and score extents.
             return unsafe {
                 accumulate_strided_preweighted_v4(spans, score_rows, centroids, outputs)
             };
+        }
+        if !super::valid_span_weighted_scales(spans, &score_rows) {
+            return false;
         }
         if bits == 4 {
             // SAFETY: caller detects NEON and validates all spans and head-major weights.
@@ -7640,6 +7655,48 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    fn verify_late_v4_scale_rejection<const G: usize>() -> Result<(), &'static str> {
+        use super::{StridedRecordSpan, ValueGroupAccumulator};
+
+        const ROWS: usize = 65;
+        const CODE_OFFSET: usize = size_of::<f32>();
+        const ROW_STRIDE: usize = CODE_OFFSET + DIMENSION / 2;
+        let centroids = codebook();
+        for (scale, weight) in [(f32::NAN, 0.25), (-0.0, f32::INFINITY), (2.0, f32::MAX)] {
+            let mut records = vec![0_u8; ROWS * ROW_STRIDE];
+            for row in records.chunks_exact_mut(ROW_STRIDE) {
+                row[..CODE_OFFSET].copy_from_slice(&1.0_f32.to_le_bytes());
+            }
+            let last_offset = (ROWS - 1) * ROW_STRIDE;
+            records[last_offset..last_offset + CODE_OFFSET].copy_from_slice(&scale.to_le_bytes());
+            let span = StridedRecordSpan {
+                packed_rows: &records,
+                row_stride: ROW_STRIDE,
+                scale_offset: 0,
+                code_offset: CODE_OFFSET,
+                rows: ROWS,
+            };
+            let weights = [0.25_f32; ROWS];
+            let mut bad_weights = weights;
+            bad_weights[ROWS - 1] = weight;
+            let mut score_rows = [weights.as_slice(); G];
+            score_rows[G - 1] = &bad_weights;
+            let mut acc =
+                ValueGroupAccumulator::<G>::new(4, &centroids).ok_or("finite codebook")?;
+            assert!(!acc.accumulate_strided_record_spans(&[span], score_rows));
+            assert!(!acc.accumulate_strided_record_spans(&[], [&[]; G]));
+            assert!(acc.finish().iter().all(Option::is_none));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strided_v4_group_rejects_late_malformed_scales_without_publishing()
+    -> Result<(), &'static str> {
+        verify_late_v4_scale_rejection::<2>()?;
+        verify_late_v4_scale_rejection::<3>()
     }
 
     fn verify_strided_non_finite_rejection<const G: usize>(

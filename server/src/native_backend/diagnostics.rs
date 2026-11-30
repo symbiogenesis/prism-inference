@@ -130,7 +130,11 @@ mod tests {
             completed_tokens_lower_bound: 64,
             partial_progress_unknown: true,
         };
-        write_phase(&mut bytes, GenerationPhase::PrefillIngestion.name(), &timing)?;
+        write_phase(
+            &mut bytes,
+            GenerationPhase::PrefillIngestion.name(),
+            &timing,
+        )?;
         assert_eq!(
             String::from_utf8(bytes).map_err(io::Error::other)?,
             " prefill-ingestionMicros=599000 prefill-ingestionCalls=2/1 prefill-ingestionTokens=128/64 prefill-ingestionPartialUnknown=true"

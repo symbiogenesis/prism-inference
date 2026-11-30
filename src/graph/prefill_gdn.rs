@@ -318,7 +318,7 @@ fn sequential_head_into(
 )]
 fn chunkwise_eight_rows_scalar(
     arithmetic: Arithmetic,
-    states: [&[f32]; 8],
+    dot_states: Option<&[&[f32]; 8]>,
     inputs: &[ChunkTokenInput<'_>],
     cumulative: &[f32; 32],
     cross_key: &[[f32; 32]; 32],
@@ -333,8 +333,14 @@ fn chunkwise_eight_rows_scalar(
     let count = inputs.len();
     let mut deltas = [[0.0_f32; 32]; 8];
     for token in 0..count {
-        let pairs =
-            arithmetic.gdn_dot_pair_eight_rows(states, inputs[token].key, inputs[token].query)?;
+        let pairs = match dot_states {
+            Some(states) => arithmetic.gdn_dot_pair_eight_rows(
+                *states,
+                inputs[token].key,
+                inputs[token].query,
+            )?,
+            None => [(0.0, 0.0); 8],
+        };
         let cum = cumulative[token];
         let beta = inputs[token].beta;
         let out_base = token * width + base_row;
@@ -418,7 +424,7 @@ fn collect_eight_row_state_dots(
 )]
 fn try_chunkwise_eight_rows_neon(
     arithmetic: Arithmetic,
-    states: [&[f32]; 8],
+    dot_states: Option<&[&[f32]; 8]>,
     inputs: &[ChunkTokenInput<'_>],
     cumulative: &[f32; 32],
     cross_key: &[[f32; 32]; 32],
@@ -442,7 +448,9 @@ fn try_chunkwise_eight_rows_neon(
     let scale_vec = f32x4::splat(neon, scale);
     let mut key_dots = [[0.0_f32; 8]; 32];
     let mut query_dots = [[0.0_f32; 8]; 32];
-    collect_eight_row_state_dots(arithmetic, states, inputs, &mut key_dots, &mut query_dots)?;
+    if let Some(states) = dot_states {
+        collect_eight_row_state_dots(arithmetic, *states, inputs, &mut key_dots, &mut query_dots)?;
+    }
 
     for token in 0..count {
         let cum_vec = f32x4::splat(neon, cumulative[token]);
@@ -608,11 +616,27 @@ fn chunkwise_head_into(
     let scale = 1.0 / small_float(width)?.sqrt();
     let last = count - 1;
     let last_cumulative = cumulative[last];
+    // Pinned dots start from positive zero, so a zero state and finite
+    // inputs return positive zero even when some products are negative zero.
+    // The state update still scales the original rows before adding deltas.
+    let zero_state_dots = matches!(arithmetic, Arithmetic::PinnedSwift)
+        && count > 1
+        && width.is_multiple_of(8)
+        && previous.iter().all(|value| value.to_bits() == 0);
+    if zero_state_dots {
+        // Shared key dots only witness pairwise scores. Admit the actual
+        // input rows that the skipped state dots would otherwise read.
+        for input in inputs {
+            finite(input.key, "chunkwise GDN key")?;
+            finite(input.query, "chunkwise GDN query")?;
+        }
+    }
     let eight_row_blocks = width / 8;
     for block_idx in 0..eight_row_blocks {
         let base_row = block_idx * 8;
         let states: [&[f32]; 8] =
             std::array::from_fn(|r| &previous[(base_row + r) * width..(base_row + r + 1) * width]);
+        let dot_states = (!zero_state_dots).then_some(&states);
         let mut scaled_deltas = [[0.0_f32; 8]; 32];
         #[cfg(all(
             feature = "experimental-neon",
@@ -623,7 +647,7 @@ fn chunkwise_head_into(
         ))]
         let handled = try_chunkwise_eight_rows_neon(
             arithmetic,
-            states,
+            dot_states,
             inputs,
             &cumulative,
             &cross_key,
@@ -646,7 +670,7 @@ fn chunkwise_head_into(
         if !handled {
             chunkwise_eight_rows_scalar(
                 arithmetic,
-                states,
+                dot_states,
                 inputs,
                 &cumulative,
                 &cross_key,
@@ -2286,7 +2310,7 @@ mod tests {
                 std::array::from_fn(|r| &prev[(base_row + r) * width..(base_row + r + 1) * width]);
             chunkwise_eight_rows_scalar(
                 arithmetic,
-                states,
+                Some(&states),
                 &inputs,
                 &cumulative,
                 &cross_key,
@@ -2310,7 +2334,7 @@ mod tests {
                 let mut neon_sd = [[0.0_f32; 8]; 32];
                 assert!(try_chunkwise_eight_rows_neon(
                     arithmetic,
-                    states,
+                    Some(&states),
                     &inputs,
                     &cumulative,
                     &cross_key,
@@ -2350,6 +2374,114 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn chunkwise_gdn_cold_state_dots_preserve_output_and_state_bits() -> Result<()> {
+        let width = 128;
+        let count = 16;
+        let mut query = vec![-0.0_f32; width];
+        query[0] = -0.25;
+        query[width - 1] = 0.25;
+        let mut key = vec![0.0_f32; width];
+        key[0] = -0.125;
+        key[width - 1] = 0.125;
+        let mut value = vec![-0.0_f32; width];
+        value[0] = -0.5;
+        value[width - 1] = 0.5;
+        let inputs = vec![
+            ChunkTokenInput {
+                query: &query,
+                key: &key,
+                value: &value,
+                decay: 0.875,
+                beta: 0.5,
+            };
+            count
+        ];
+        let mut previous = vec![0.0_f32; width * width];
+        let mut cold_matrix = vec![f32::NAN; previous.len()];
+        let mut ordinary_matrix = cold_matrix.clone();
+        let mut cold_output = vec![f32::NAN; count * width];
+        let mut ordinary_output = cold_output.clone();
+        chunkwise_head_into(
+            Arithmetic::PinnedSwift,
+            &previous,
+            &inputs,
+            None,
+            &mut cold_matrix,
+            &mut cold_output,
+        )?;
+        // Negative zero takes the original dot path. This lane gets a
+        // nonzero update, so its input sign cannot affect the state bits.
+        previous[width * width - 1] = -0.0;
+        chunkwise_head_into(
+            Arithmetic::PinnedSwift,
+            &previous,
+            &inputs,
+            None,
+            &mut ordinary_matrix,
+            &mut ordinary_output,
+        )?;
+        assert!(ordinary_matrix[width * width - 1] > 0.0);
+        assert!(
+            cold_matrix
+                .iter()
+                .chain(&cold_output)
+                .zip(ordinary_matrix.iter().chain(&ordinary_output))
+                .all(|(cold, ordinary)| cold.to_bits() == ordinary.to_bits())
+        );
+        previous[width * width - 1] = 0.125;
+        chunkwise_head_into(
+            Arithmetic::PinnedSwift,
+            &previous,
+            &inputs,
+            None,
+            &mut ordinary_matrix,
+            &mut ordinary_output,
+        )?;
+        assert!(ordinary_output[width - 1].to_bits() != cold_output[width - 1].to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn chunkwise_gdn_cold_state_rejects_nonfinite_inputs_with_shared_dots() {
+        let finite_row = [0.25_f32; 8];
+        let mut poison_row = finite_row;
+        poison_row[7] = f32::INFINITY;
+        let first = ChunkTokenInput {
+            query: &finite_row,
+            key: &finite_row,
+            value: &finite_row,
+            decay: 0.5,
+            beta: 0.5,
+        };
+        let previous = [0.0_f32; 64];
+        let shared_dots = [0.0_f32; KEY_DOT_STRIDE];
+        for second in [
+            ChunkTokenInput {
+                query: &poison_row,
+                ..first
+            },
+            ChunkTokenInput {
+                key: &poison_row,
+                ..first
+            },
+        ] {
+            let mut matrix = previous;
+            let mut output = [0.0_f32; 16];
+            assert!(
+                chunkwise_head_into(
+                    Arithmetic::PinnedSwift,
+                    &previous,
+                    &[first, second],
+                    Some(&shared_dots),
+                    &mut matrix,
+                    &mut output,
+                )
+                .is_err()
+            );
+        }
     }
 
     fn build_folded_carry_tape(

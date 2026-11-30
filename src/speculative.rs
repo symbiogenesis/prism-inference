@@ -128,6 +128,71 @@ pub struct SpeculativeStats {
     pub adaptive_gate_skips: u64,
     /// Exact serial decode tokens generated inside adaptive break-even cooldown bursts.
     pub serial_burst_tokens: u64,
+    /// Attribution for the sampled suffix path, excluding prompt preparation and request checkpoints.
+    pub sampled_suffix_costs: SampledSuffixCosts,
+}
+
+/// Host-wall-clock attribution for completed sampled suffix requests.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SampledSuffixCosts {
+    /// Round costs keyed by realized proposal length minus one, including shortened tails.
+    pub by_draft_width: [SampledSuffixWidthStats; MAX_SPECULATIVE_DRAFT_TOKENS],
+    /// Suffix lookup and cursor work on steps where no proposal was available.
+    pub unmatched_proposal: std::time::Duration,
+    /// Serial fallback and cooldown step time, including sampling and emission.
+    pub serial: std::time::Duration,
+    /// Number of measured serial steps, including Stop draws.
+    pub serial_steps: usize,
+    /// Deferred recurrent state materialization outside a verification block.
+    pub folded_flush: std::time::Duration,
+    /// Evaluation of committed corrections that could not be folded into a following block.
+    pub correction_anchor: std::time::Duration,
+}
+
+/// Costs and prefix survival for sampled rounds of one realized draft width.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SampledSuffixWidthStats {
+    /// Number of rounds that proposed this many tokens.
+    pub rounds: usize,
+    /// Number of rounds accepting every draft token up through each zero-based position.
+    pub accepted_through: [usize; MAX_SPECULATIVE_DRAFT_TOKENS],
+    /// Tokens emitted, including corrections and excluding Stop draws.
+    pub emitted_tokens: usize,
+    /// Suffix-index synchronization, lookup, and cursor proposal work.
+    pub proposal: std::time::Duration,
+    /// Verification including sampling, callbacks, and any replay folded into the same layer pass.
+    pub verification: std::time::Duration,
+    /// Eager rollback, accepted-token replay, and evaluation of the correction after batched rejection.
+    pub eager_replay: std::time::Duration,
+}
+
+impl SampledSuffixWidthStats {
+    pub(crate) fn record_round(
+        &mut self,
+        accepted: usize,
+        emitted: usize,
+        proposal: std::time::Duration,
+        verify_with_replay: std::time::Duration,
+        eager_replay: std::time::Duration,
+    ) {
+        self.rounds = self.rounds.saturating_add(1);
+        for count in self.accepted_through.iter_mut().take(accepted) {
+            *count = count.saturating_add(1);
+        }
+        self.emitted_tokens = self.emitted_tokens.saturating_add(emitted);
+        self.proposal = self.proposal.saturating_add(proposal);
+        self.verification = self
+            .verification
+            .saturating_add(verify_with_replay.saturating_sub(eager_replay));
+        self.eager_replay = self.eager_replay.saturating_add(eager_replay);
+    }
+}
+
+impl SampledSuffixCosts {
+    pub(crate) const fn record_serial_step(&mut self, elapsed: std::time::Duration) {
+        self.serial = self.serial.saturating_add(elapsed);
+        self.serial_steps = self.serial_steps.saturating_add(1);
+    }
 }
 
 impl SpeculativeStats {
@@ -2945,6 +3010,34 @@ mod tests {
         assert_eq!(stats.cursor_draft_tokens, 4);
         assert_eq!(stats.adaptive_gate_skips, 2);
         assert_eq!(stats.serial_burst_tokens, 2);
+    }
+
+    #[test]
+    fn sampled_width_costs_split_eager_replay_without_double_counting() {
+        use super::SampledSuffixWidthStats;
+        use std::time::Duration;
+
+        let mut stats = SampledSuffixWidthStats::default();
+        stats.record_round(
+            2,
+            3,
+            Duration::from_millis(1),
+            Duration::from_millis(8),
+            Duration::from_millis(3),
+        );
+        stats.record_round(
+            4,
+            4,
+            Duration::from_millis(2),
+            Duration::from_millis(6),
+            Duration::ZERO,
+        );
+        assert_eq!(stats.rounds, 2);
+        assert_eq!(stats.accepted_through, [2, 2, 1, 1, 0, 0, 0, 0]);
+        assert_eq!(stats.emitted_tokens, 7);
+        assert_eq!(stats.proposal, Duration::from_millis(3));
+        assert_eq!(stats.verification, Duration::from_millis(11));
+        assert_eq!(stats.eager_replay, Duration::from_millis(3));
     }
 
     fn linear_find_root_edge(tree: &SuffixTree, first_token: u32) -> Option<(usize, u32)> {

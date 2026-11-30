@@ -335,8 +335,8 @@ fn check_group_packed<const HEADS: usize>() -> crate::Result<()> {
         let expected = super::super::dot(key.iter().copied().map(half_to_float), query)?;
         assert_eq!(actual_dot[head].to_bits(), expected.to_bits());
     }
-    for count in [1, 2, 15, 16, 17, 65] {
-        for width in [3, 4, 8, 31, 64] {
+    for count in [1, 2, 15, 16, 17, 65, 258] {
+        for width in [3, 4, 8, 12, 31, 60, 64] {
             let offset = 4;
             let rows: Vec<Vec<u16>> = (0..count - 1)
                 .map(|token| {
@@ -410,6 +410,39 @@ fn group_scores_and_packed_values_match_six_head_oracle() -> crate::Result<()> {
         .is_err()
     );
     Ok(())
+}
+
+#[test]
+fn small_group_packed_values_reject_invalid_rows_before_publishing() {
+    let valid = [0x3c00_u16; 68];
+    let mut poison = valid;
+    poison[67] = 0x7c00;
+    let current = [0.0; 64];
+    let weights = [[0x3400; 3]; 3];
+    let gates = [&current[..]; 3];
+    let short = [&valid[..], &valid[..67]];
+    let nonfinite = [&valid[..], &poison[..]];
+    let extra = [&valid[..]; 3];
+    for rows in [short.as_slice(), nonfinite.as_slice(), extra.as_slice()] {
+        let mut output = [[19.0; 64]; 3];
+        assert!(
+            value_tile_group_packed_gated(
+                rows.iter().copied(),
+                &current,
+                &weights,
+                4,
+                output.each_mut().map(<[f32; 64]>::as_mut_slice),
+                gates,
+            )
+            .is_err()
+        );
+        assert!(
+            output
+                .iter()
+                .flatten()
+                .all(|value| value.to_bits() == 19.0_f32.to_bits())
+        );
+    }
 }
 
 fn assert_partial_head_two_keys(key0: &[u16], key1: &[u16], q0: [&[f32]; 6]) -> crate::Result<()> {

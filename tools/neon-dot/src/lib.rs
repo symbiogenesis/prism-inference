@@ -3025,15 +3025,6 @@ pub fn gdn_step_two_rows_pinned_neon(
     beta: f32,
     outputs: &mut [f32; 2],
 ) -> bool {
-    let width = key.len();
-    if !(16..=256).contains(&width)
-        || !width.is_multiple_of(16)
-        || query.len() != width
-        || previous.iter().any(|row| row.len() != width)
-        || states.iter().any(|row| row.len() != width)
-    {
-        return false;
-    }
     #[cfg(target_arch = "aarch64")]
     {
         aarch64::gdn_step_two_rows_pinned_neon(
@@ -3042,6 +3033,15 @@ pub fn gdn_step_two_rows_pinned_neon(
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        let width = key.len();
+        if !(16..=256).contains(&width)
+            || !width.is_multiple_of(16)
+            || query.len() != width
+            || previous.iter().any(|row| row.len() != width)
+            || states.iter().any(|row| row.len() != width)
+        {
+            return false;
+        }
         let mut scales = [0.0_f32; 2];
         for (r, prev) in previous.iter().enumerate() {
             let mut sums = [[0.0_f32; 4]; 4];
@@ -3106,9 +3106,112 @@ pub fn gdn_step_two_rows_pinned_neon(
     }
 }
 
+/// Steps eight contiguous, unpublished GDN state rows with the same two-row
+/// pinned reduction and update order as [`gdn_step_two_rows_pinned_neon`].
+///
+/// Returns `None` before any stores for invalid geometry. A nonfinite result
+/// can leave partial state in `states`, which the caller must discard or
+/// overwrite from `previous`. Outputs are returned only after all pairs succeed.
+#[must_use]
+pub fn gdn_step_eight_rows_provisional(
+    previous: &[f32],
+    states: &mut [f32],
+    key: &[f32],
+    query: &[f32],
+    decay: f32,
+    values: [f32; 8],
+    beta: f32,
+) -> Option<[f32; 8]> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64::gdn_step_eight_rows_provisional(previous, states, key, query, decay, values, beta)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let width = key.len();
+        if !(16..=256).contains(&width)
+            || !width.is_multiple_of(16)
+            || query.len() != width
+            || previous.len() != width * 8
+            || states.len() != previous.len()
+        {
+            return None;
+        }
+        let mut outputs = [0.0_f32; 8];
+        for (((previous, states), values), output) in previous
+            .chunks_exact(width * 2)
+            .zip(states.chunks_exact_mut(width * 2))
+            .zip(values.as_chunks::<2>().0)
+            .zip(outputs.as_chunks_mut::<2>().0)
+        {
+            let (p0, p1) = previous.split_at(width);
+            let (s0, s1) = states.split_at_mut(width);
+            if !gdn_step_two_rows_pinned_neon(
+                [p0, p1],
+                [s0, s1],
+                key,
+                query,
+                decay,
+                *values,
+                beta,
+                output,
+            ) {
+                return None;
+            }
+        }
+        Some(outputs)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contiguous_gdn_step_rejects_incomplete_rows_before_writing() {
+        let previous = [0.0_f32; 128];
+        let mut states = [f32::NAN; 128];
+        let key = [0.0_f32; 16];
+        let query = [0.0_f32; 16];
+        let values = [0.0_f32; 8];
+        assert!(
+            gdn_step_eight_rows_provisional(
+                &previous[..127],
+                &mut states,
+                &key,
+                &query,
+                1.0,
+                values,
+                1.0,
+            )
+            .is_none()
+        );
+        assert!(
+            gdn_step_eight_rows_provisional(
+                &previous,
+                &mut states[..127],
+                &key,
+                &query,
+                1.0,
+                values,
+                1.0,
+            )
+            .is_none()
+        );
+        assert!(
+            gdn_step_eight_rows_provisional(
+                &previous,
+                &mut states,
+                &key,
+                &query[..15],
+                1.0,
+                values,
+                1.0,
+            )
+            .is_none()
+        );
+        assert!(states.iter().all(|value| value.is_nan()));
+    }
 
     #[test]
     fn x1_pq2_detected_capability_preserves_four_symbols_and_extremes() {

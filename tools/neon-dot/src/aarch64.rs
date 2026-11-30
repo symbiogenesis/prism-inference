@@ -12547,8 +12547,9 @@ macro_rules! gdn_pass2_asm {
     clippy::too_many_lines,
     reason = "Zero-spill two-pass NEON GDN step keeps Pass 1 (17 regs) and Pass 2 (23 regs) in separate asm blocks."
 )]
+#[inline]
 #[target_feature(enable = "neon")]
-fn gdn_step_two_rows_pinned_neon_impl(
+unsafe fn gdn_step_two_rows_pinned_neon_impl(
     previous: [&[f32]; 2],
     states: [&mut [f32]; 2],
     key: &[f32],
@@ -12560,16 +12561,9 @@ fn gdn_step_two_rows_pinned_neon_impl(
 ) -> bool {
     use core::arch::aarch64::{float32x4_t, vaddq_f32, vaddvq_f32, vdupq_n_f32};
 
+    // The callers admit matching rows, query and key at widths 16..=256
+    // divisible by 16, and supply disjoint mutable state rows.
     let width = key.len();
-    if !(16..=256).contains(&width)
-        || !width.is_multiple_of(16)
-        || query.len() != width
-        || previous.iter().any(|row| row.len() != width)
-        || states.iter().any(|row| row.len() != width)
-    {
-        return false;
-    }
-
     let blocks = width / 16;
     let stride2 = width * 2 * size_of::<f32>();
     let decays = vdupq_n_f32(decay);
@@ -12785,10 +12779,67 @@ pub(super) fn gdn_step_two_rows_pinned_neon(
     beta: f32,
     outputs: &mut [f32; 2],
 ) -> bool {
-    // SAFETY: ARMv8-A always provides baseline NEON instructions on `aarch64` targets.
+    let width = key.len();
+    if !(16..=256).contains(&width)
+        || !width.is_multiple_of(16)
+        || query.len() != width
+        || previous.iter().any(|row| row.len() != width)
+        || states.iter().any(|row| row.len() != width)
+    {
+        return false;
+    }
+    // SAFETY: ARMv8-A supplies baseline NEON, and all input and output rows
+    // have the admitted width. The mutable slices cannot alias each other.
     unsafe {
         gdn_step_two_rows_pinned_neon_impl(
             previous, states, key, query, decay, values, beta, outputs,
         )
     }
+}
+
+pub(super) fn gdn_step_eight_rows_provisional(
+    previous: &[f32],
+    states: &mut [f32],
+    key: &[f32],
+    query: &[f32],
+    decay: f32,
+    values: [f32; 8],
+    beta: f32,
+) -> Option<[f32; 8]> {
+    let width = key.len();
+    if !(16..=256).contains(&width)
+        || !width.is_multiple_of(16)
+        || query.len() != width
+        || previous.len() != width * 8
+        || states.len() != previous.len()
+    {
+        return None;
+    }
+    let mut outputs = [0.0_f32; 8];
+    for (((previous, states), values), output) in previous
+        .chunks_exact(width * 2)
+        .zip(states.chunks_exact_mut(width * 2))
+        .zip(values.as_chunks::<2>().0)
+        .zip(outputs.as_chunks_mut::<2>().0)
+    {
+        let (p0, p1) = previous.split_at(width);
+        let (s0, s1) = states.split_at_mut(width);
+        // SAFETY: ARMv8-A supplies baseline NEON. Each pair contains two
+        // exact-width rows and splitting the state pair keeps stores disjoint.
+        if !unsafe {
+            gdn_step_two_rows_pinned_neon_impl(
+                [p0, p1],
+                [s0, s1],
+                key,
+                query,
+                decay,
+                *values,
+                beta,
+                output,
+            )
+        } {
+            return None;
+        }
+    }
+    Some(outputs)
 }

@@ -1453,7 +1453,7 @@ pub(super) fn try_step_head_provisional(
     scale: f32,
     output: &mut [f32],
 ) -> Option<Result<()>> {
-    let neon = fearless_simd::Level::baseline().as_neon()?;
+    fearless_simd::Level::baseline().as_neon()?;
     let width = input.key.len();
     for (((previous, state), values), output) in previous
         .chunks_exact(width * 8)
@@ -1461,32 +1461,30 @@ pub(super) fn try_step_head_provisional(
         .zip(input.value.as_chunks::<8>().0)
         .zip(output.as_chunks_mut::<8>().0)
     {
-        let previous = std::array::from_fn(|row| &previous[row * width..(row + 1) * width]);
-        let (h0, h1) = state.split_at_mut(4 * width);
-        let (s01, s23) = h0.split_at_mut(2 * width);
-        let (s45, s67) = h1.split_at_mut(2 * width);
-        let (s0, s1) = s01.split_at_mut(width);
-        let (s2, s3) = s23.split_at_mut(width);
-        let (s4, s5) = s45.split_at_mut(width);
-        let (s6, s7) = s67.split_at_mut(width);
-        let mut states = [s0, s1, s2, s3, s4, s5, s6, s7];
-        let values = if (16..=256).contains(&width)
-            && width.is_multiple_of(16)
-            && let Some(values) = step_eight_rows_into(
-                neon,
-                previous,
-                &mut states,
-                input.key,
-                input.query,
-                input.decay,
-                *values,
-                input.beta,
-            ) {
+        let values = if let Some(values) = bonsai_neon_dot::gdn_step_eight_rows_provisional(
+            previous,
+            state,
+            input.key,
+            input.query,
+            input.decay,
+            *values,
+            input.beta,
+        ) {
             values
         } else {
+            // Construct the individually borrowed rows only for defensive
+            // replay. Native failure may have dirtied the unpublished state.
+            let previous = std::array::from_fn(|row| &previous[row * width..(row + 1) * width]);
+            let (h0, h1) = state.split_at_mut(4 * width);
+            let (s01, s23) = h0.split_at_mut(2 * width);
+            let (s45, s67) = h1.split_at_mut(2 * width);
+            let (s0, s1) = s01.split_at_mut(width);
+            let (s2, s3) = s23.split_at_mut(width);
+            let (s4, s5) = s45.split_at_mut(width);
+            let (s6, s7) = s67.split_at_mut(width);
             match super::step_eight_rows_from(
                 previous,
-                states,
+                [s0, s1, s2, s3, s4, s5, s6, s7],
                 input.key,
                 input.query,
                 input.decay,
@@ -2429,11 +2427,13 @@ mod two_row_provisional_tests {
                 );
             }
 
-            // Defensive replay must preserve exact error precedence on non-finite row 5.
-            let mut bad_vals = values;
-            bad_vals[5] = f32::NAN;
-            let mut replay_state = vec![f32::NAN; 8 * width];
-            let mut replay_out = [0.0_f32; 8];
+            // A nonfinite row in the second group must preserve the first
+            // group's outputs and leave the failing group's outputs untouched.
+            let mut bad_vals = [values, values].concat();
+            bad_vals[13] = f32::NAN;
+            let replay_previous = previous.repeat(2);
+            let mut replay_state = vec![f32::NAN; 16 * width];
+            let mut replay_out = [f32::NAN; 16];
             let bad_input = ChunkTokenInput {
                 key: &key,
                 query: &query,
@@ -2442,7 +2442,7 @@ mod two_row_provisional_tests {
                 beta: 0.625,
             };
             let res = try_step_head_provisional(
-                &previous,
+                &replay_previous,
                 &mut replay_state,
                 bad_input,
                 0.125,
@@ -2450,6 +2450,10 @@ mod two_row_provisional_tests {
             )
             .ok_or_else(|| crate::invalid("expected provisional path"))?;
             assert!(res.is_err());
+            for (actual, expected) in replay_out[..8].iter().zip(exp_vals) {
+                assert_eq!(actual.to_bits(), (expected * 0.125).to_bits());
+            }
+            assert!(replay_out[8..].iter().all(|value| value.is_nan()));
         }
         Ok(())
     }

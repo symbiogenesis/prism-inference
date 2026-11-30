@@ -112,15 +112,22 @@ fn pack_pair_panels<P: Clone + Send>(
     unit_len: usize,
     pack_pair: impl Fn(usize, &mut [P]) -> Option<()> + Sync,
 ) -> bool {
-    dst.clear();
     let Some(total_elems) = total_pairs.checked_mul(unit_len) else {
         return false;
     };
-    if total_elems == 0 || dst.try_reserve_exact(total_elems).is_err() {
+    if total_elems == 0 {
         return false;
     }
-    dst.resize(total_elems, zeroed);
-    let ok = parallelism
+    // Each successful pack overwrites its whole destination. Keep the
+    // initialized high-water extent across changing projection widths and
+    // token counts, and only admit the active prefix after all pairs join.
+    if total_elems > dst.len() {
+        if dst.try_reserve_exact(total_elems - dst.len()).is_err() {
+            return false;
+        }
+        dst.resize(total_elems, zeroed);
+    }
+    parallelism
         .update_chunks(&mut dst[..total_elems], unit_len, |base_pair, chunk| {
             for (pair_offset, dst_pair) in chunk.chunks_exact_mut(unit_len).enumerate() {
                 pack_pair(base_pair + pair_offset, dst_pair)
@@ -128,11 +135,7 @@ fn pack_pair_panels<P: Clone + Send>(
             }
             Ok(())
         })
-        .is_ok();
-    if !ok {
-        dst.clear();
-    }
-    ok && dst.len() == total_elems
+        .is_ok()
 }
 
 #[derive(Default)]
@@ -3269,12 +3272,11 @@ mod tests {
             } else {
                 &[false, true]
             };
-            for tok_count in [2_usize, 3, 5, 7, 8, 9, 16, 32] {
+            let mut scalar_tile = ProjectionTile::with_backend(MatvecBackend::Scalar);
+            let mut neon_tile = ProjectionTile::with_backend(MatvecBackend::ExperimentalNeon);
+            for tok_count in [16_usize, 2, 32, 3, 9, 5, 8, 7] {
                 let inputs = make_f32_inputs(tok_count, columns, 73 + tok_count);
                 for &pinned in pinned_modes {
-                    let mut scalar_tile = ProjectionTile::with_backend(MatvecBackend::Scalar);
-                    let mut neon_tile =
-                        ProjectionTile::with_backend(MatvecBackend::ExperimentalNeon);
                     let mut expected = vec![Vec::new(); tok_count];
                     let mut actual = vec![Vec::new(); tok_count];
                     scalar_tile.project(&tensor, &inputs, &mut expected, pinned, &|| Ok(()))?;

@@ -404,7 +404,9 @@ mod tests {
     use super::*;
     use crate::hash_bytes;
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
+    #[cfg(not(windows))]
+    use std::sync::atomic::Ordering;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -505,7 +507,7 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn mapped_hash_keeps_checking_cancellation_with_a_full_hint_queue() -> io::Result<()> {
+    fn mapped_hash_keeps_checking_cancellation_with_a_full_hint_queue() {
         use std::{sync::Mutex, time::Duration};
 
         let payload = vec![0_u8; 3 * PREFETCH_WINDOW_BYTES + 1];
@@ -543,7 +545,6 @@ mod tests {
         );
         assert!(hash.is_err_and(|error| error.kind() == io::ErrorKind::Interrupted));
         assert!(joined.load(Ordering::Acquire));
-        Ok(())
     }
 
     #[test]

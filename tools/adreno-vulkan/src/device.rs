@@ -765,6 +765,22 @@ pub struct PipelineCacheBinding<'a> {
     pub shader_bundle_sha256: &'a str,
 }
 
+impl<'a> PipelineCacheBinding<'a> {
+    const fn for_device(
+        caps: &VulkanDeviceCapabilities,
+        pipeline_cache_uuid: [u8; vk::UUID_SIZE],
+        shader_bundle_sha256: &'a str,
+    ) -> Self {
+        Self {
+            vendor_id: caps.vendor_id,
+            device_id: caps.device_id,
+            driver_version: caps.driver_version,
+            pipeline_cache_uuid,
+            shader_bundle_sha256,
+        }
+    }
+}
+
 fn validate_shader_bundle_digest(shader_bundle_sha256: &str) -> Result<(), Error> {
     if shader_bundle_sha256.is_empty()
         || shader_bundle_sha256.len() > MAX_SHADER_BUNDLE_DIGEST_BYTES
@@ -941,7 +957,8 @@ impl AdrenoVulkanDevice {
     /// [`Error::Vulkan`] if Vulkan device/pool creation fails.
     pub fn open() -> Result<Self, Error> {
         check_forbidden_env()?;
-        Self::open_internal(None, None)
+        let (device, ()) = Self::open_internal(|_, _| Ok((None, ())))?;
+        Ok(device)
     }
 
     /// Opens the native Qualcomm Adreno Vulkan device, optionally seeding its `VkPipelineCache`
@@ -959,7 +976,37 @@ impl AdrenoVulkanDevice {
     ) -> Result<Self, Error> {
         check_forbidden_env()?;
         validate_shader_bundle_digest(shader_bundle_sha256)?;
-        Self::open_internal(cache_blob, Some(shader_bundle_sha256))
+        let (device, ()) = Self::open_internal(|caps, uuid| {
+            let binding = PipelineCacheBinding::for_device(caps, uuid, shader_bundle_sha256);
+            let payload = cache_blob
+                .map(|blob| decode_pipeline_cache_envelope(blob, &binding))
+                .transpose()?;
+            Ok((payload, ()))
+        })?;
+        Ok(device)
+    }
+
+    /// Prepares the shader bundle for the selected adapter and seeds its cache from a compatible
+    /// envelope. A malformed or mismatched envelope leaves the new cache empty.
+    pub(crate) fn open_with_selected_pipeline_cache<T>(
+        cache_blob: Option<&[u8]>,
+        prepare: impl FnOnce(&VulkanDeviceCapabilities) -> Result<(String, T), Error>,
+    ) -> Result<(Self, T, bool), Error> {
+        check_forbidden_env()?;
+        let (device, (prepared, reused)) = Self::open_internal(|caps, uuid| {
+            let (shader_bundle_sha256, prepared) = prepare(caps)?;
+            let binding = PipelineCacheBinding::for_device(caps, uuid, &shader_bundle_sha256);
+            let payload = match cache_blob
+                .map(|blob| decode_pipeline_cache_envelope(blob, &binding))
+                .transpose()
+            {
+                Ok(payload) => payload,
+                Err(Error::InvalidInput(_)) => None,
+                Err(err) => return Err(err),
+            };
+            Ok((payload, (prepared, payload.is_some())))
+        })?;
+        Ok((device, prepared, reused))
     }
 
     /// Returns the `VkPhysicalDeviceProperties::pipelineCacheUUID` reported by the active GPU driver.
@@ -974,13 +1021,11 @@ impl AdrenoVulkanDevice {
         &self,
         shader_bundle_sha256: &'a str,
     ) -> PipelineCacheBinding<'a> {
-        PipelineCacheBinding {
-            vendor_id: self.capabilities.vendor_id,
-            device_id: self.capabilities.device_id,
-            driver_version: self.capabilities.driver_version,
-            pipeline_cache_uuid: self.pipeline_cache_uuid,
+        PipelineCacheBinding::for_device(
+            &self.capabilities,
+            self.pipeline_cache_uuid,
             shader_bundle_sha256,
-        }
+        )
     }
 
     /// Exports the live `VkPipelineCache` serialized bytes wrapped in a digest-checked envelope
@@ -1015,18 +1060,22 @@ impl AdrenoVulkanDevice {
     }
 
     #[cfg(not(windows))]
-    fn open_internal(
-        _cache_blob: Option<&[u8]>,
-        _shader_bundle_sha256: Option<&str>,
-    ) -> Result<Self, Error> {
+    fn open_internal<'a, T>(
+        _prepare: impl FnOnce(
+            &VulkanDeviceCapabilities,
+            [u8; vk::UUID_SIZE],
+        ) -> Result<(Option<&'a [u8]>, T), Error>,
+    ) -> Result<(Self, T), Error> {
         Err(Error::Unsupported)
     }
 
     #[cfg(windows)]
-    fn open_internal(
-        cache_blob: Option<&[u8]>,
-        shader_bundle_sha256: Option<&str>,
-    ) -> Result<Self, Error> {
+    fn open_internal<'a, T>(
+        prepare: impl FnOnce(
+            &VulkanDeviceCapabilities,
+            [u8; vk::UUID_SIZE],
+        ) -> Result<(Option<&'a [u8]>, T), Error>,
+    ) -> Result<(Self, T), Error> {
         let library = win_loader::VulkanLibrary::load_system32()?;
         let proc_raw = library.symbol(c"vkGetInstanceProcAddr")?;
         // SAFETY: `vkGetInstanceProcAddr` matches `vk::PFN_vkGetInstanceProcAddr` ABI.
@@ -1063,17 +1112,19 @@ impl AdrenoVulkanDevice {
         let instance =
             unsafe { entry.create_instance(&create_info, None) }.map_err(|_| Error::Unsupported)?;
 
-        Self::init_from_instance(entry, instance, library, cache_blob, shader_bundle_sha256)
+        Self::init_from_instance(entry, instance, library, prepare)
     }
 
     #[cfg(windows)]
-    fn init_from_instance(
+    fn init_from_instance<'a, T>(
         entry: ash::Entry,
         instance: ash::Instance,
         library: win_loader::VulkanLibrary,
-        cache_blob: Option<&[u8]>,
-        shader_bundle_sha256: Option<&str>,
-    ) -> Result<Self, Error> {
+        prepare: impl FnOnce(
+            &VulkanDeviceCapabilities,
+            [u8; vk::UUID_SIZE],
+        ) -> Result<(Option<&'a [u8]>, T), Error>,
+    ) -> Result<(Self, T), Error> {
         // SAFETY: `instance` is valid; enumerates physical devices.
         let physical_devices = match unsafe { instance.enumerate_physical_devices() } {
             Ok(list) => list,
@@ -1095,32 +1146,13 @@ impl AdrenoVulkanDevice {
             return Err(Error::Unsupported);
         };
 
-        let initial_pipeline_cache = match (cache_blob, shader_bundle_sha256) {
-            (Some(blob), Some(shader_sha)) => {
-                let binding = PipelineCacheBinding {
-                    vendor_id: caps.vendor_id,
-                    device_id: caps.device_id,
-                    driver_version: caps.driver_version,
-                    pipeline_cache_uuid,
-                    shader_bundle_sha256: shader_sha,
-                };
-                match decode_pipeline_cache_envelope(blob, &binding) {
-                    Ok(raw) => Some(raw),
-                    Err(err) => {
-                        // SAFETY: Destroying instance before creating device after cache rejection.
-                        unsafe { instance.destroy_instance(None) };
-                        return Err(err);
-                    }
-                }
-            }
-            (Some(_), None) => {
-                // SAFETY: Destroying instance when cache blob supplied without shader digest.
+        let (initial_pipeline_cache, prepared) = match prepare(&caps, pipeline_cache_uuid) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                // SAFETY: Destroy the instance before returning a preparation error.
                 unsafe { instance.destroy_instance(None) };
-                return Err(Error::InvalidInput(
-                    "pipeline cache data requires shader bundle SHA-256".to_owned(),
-                ));
+                return Err(err);
             }
-            (None, _) => None,
         };
 
         let (device, sdot_enabled) =
@@ -1133,7 +1165,7 @@ impl AdrenoVulkanDevice {
                 }
             };
 
-        Self::create_runtime_objects(
+        let device = Self::create_runtime_objects(
             entry,
             instance,
             device,
@@ -1145,7 +1177,8 @@ impl AdrenoVulkanDevice {
             sdot_enabled,
             &mem_properties,
             min_offset_align,
-        )
+        )?;
+        Ok((device, prepared))
     }
 
     #[allow(

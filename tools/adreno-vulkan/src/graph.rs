@@ -434,7 +434,33 @@ struct PreparedLayerShaders {
     shader_digests_sha256: String,
 }
 
+const fn resolve_projection_kernel(
+    requested: Option<ProjectionKernelPath>,
+    supports_sdot: bool,
+) -> Result<ProjectionKernelPath, Error> {
+    use ProjectionKernelPath::{IntegerDotPacked4x8, PortableIntegerFallback};
+
+    match (requested, supports_sdot) {
+        (Some(IntegerDotPacked4x8), false) => Err(Error::Unsupported),
+        (Some(kernel), _) => Ok(kernel),
+        (None, true) => Ok(IntegerDotPacked4x8),
+        (None, false) => Ok(PortableIntegerFallback),
+    }
+}
+
 impl VulkanLayerPipelines {
+    fn prepare_for_capabilities(
+        requested: Option<ProjectionKernelPath>,
+        supports_sdot: bool,
+        use_wave64: bool,
+    ) -> Result<PreparedLayerShaders, Error> {
+        let kernel = resolve_projection_kernel(requested, supports_sdot)?;
+        Self::prepare(
+            kernel == ProjectionKernelPath::IntegerDotPacked4x8,
+            use_wave64,
+        )
+    }
+
     /// Emits and digests every layer, projection, `LoRA`, and attention SPIR-V 1.6 module without
     /// yet opening a Vulkan device or invoking QGLC compilation.
     #[expect(
@@ -2199,23 +2225,20 @@ impl VulkanBatchedGraphExecutor {
         };
 
         config.tdr_policy.validate()?;
-        let use_sdot_hint = !matches!(
-            config.kernel_path,
-            Some(ProjectionKernelPath::PortableIntegerFallback)
-        );
-        let prepared = VulkanLayerPipelines::prepare(use_sdot_hint, true)?;
         let cached_blob = read_pipeline_cache_file(&cache_path);
-        let (device, loaded_from_cache) = match cached_blob.as_deref() {
-            Some(blob) => match AdrenoVulkanDevice::open_with_pipeline_cache_data(
-                Some(blob),
-                &prepared.shader_digests_sha256,
-            ) {
-                Ok(dev) => (dev, true),
-                Err(Error::InvalidInput(_)) => (AdrenoVulkanDevice::open()?, false),
-                Err(err) => return Err(err),
-            },
-            None => (AdrenoVulkanDevice::open()?, false),
-        };
+        // Bind the cache to the shaders this adapter will compile, including capability fallbacks.
+        let (device, prepared, loaded_from_cache) =
+            AdrenoVulkanDevice::open_with_selected_pipeline_cache(
+                cached_blob.as_deref(),
+                |caps| {
+                    let prepared = VulkanLayerPipelines::prepare_for_capabilities(
+                        config.kernel_path,
+                        caps.supports_integer_dot_4x8(),
+                        caps.wave64_subgroup_shuffle,
+                    )?;
+                    Ok((prepared.shader_digests_sha256.clone(), prepared))
+                },
+            )?;
 
         let executor = Self::from_device_with_adapters_prepared(
             device,
@@ -2224,9 +2247,7 @@ impl VulkanBatchedGraphExecutor {
             adapters,
             Some(prepared),
         )?;
-        if (!loaded_from_cache
-            || executor.pipelines.uses_sdot() != use_sdot_hint
-            || !executor.device.capabilities().wave64_subgroup_shuffle)
+        if !loaded_from_cache
             && let Ok(exported) = executor
                 .device
                 .export_pipeline_cache_data(executor.pipelines.shader_digests_sha256())
@@ -2282,16 +2303,11 @@ impl VulkanBatchedGraphExecutor {
                 config.prefill_tile_tokens
             )));
         }
-        let preferred_path = if device.capabilities().supports_integer_dot_4x8() {
-            ProjectionKernelPath::IntegerDotPacked4x8
-        } else {
-            ProjectionKernelPath::PortableIntegerFallback
-        };
-        let kernel_path = config.kernel_path.unwrap_or(preferred_path);
+        let kernel_path = resolve_projection_kernel(
+            config.kernel_path,
+            device.capabilities().supports_integer_dot_4x8(),
+        )?;
         let use_sdot = matches!(kernel_path, ProjectionKernelPath::IntegerDotPacked4x8);
-        if use_sdot && !device.capabilities().supports_integer_dot_4x8() {
-            return Err(Error::Unsupported);
-        }
 
         let (geometry, layer_count, recurrent_flags) = parse_model_geometry(model, &config)?;
         let resolved_context_limit = geometry.context_limit;
@@ -11322,6 +11338,60 @@ mod tests {
             max_matvec_diff <= 1e-4 && max_gemm_diff <= 1e-4,
             "f32_vec4 max_matvec_diff={max_matvec_diff}, max_gemm_diff={max_gemm_diff}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn selected_shader_bundle_reuses_exact_fallback_pipeline_cache() -> Result<(), Error> {
+        use crate::device::{
+            PipelineCacheBinding, decode_pipeline_cache_envelope, encode_pipeline_cache_envelope,
+        };
+        use ProjectionKernelPath::{IntegerDotPacked4x8, PortableIntegerFallback};
+
+        let p_base = VulkanLayerPipelines::prepare_for_capabilities(None, false, false)?;
+        let p_sdot = VulkanLayerPipelines::prepare_for_capabilities(None, true, false)?;
+        let p_wave = VulkanLayerPipelines::prepare_for_capabilities(None, false, true)?;
+        let p_both = VulkanLayerPipelines::prepare_for_capabilities(None, true, true)?;
+        assert_eq!(
+            resolve_projection_kernel(Some(PortableIntegerFallback), true)?,
+            PortableIntegerFallback
+        );
+        assert!(matches!(
+            VulkanLayerPipelines::prepare_for_capabilities(Some(IntegerDotPacked4x8), false, true),
+            Err(Error::Unsupported)
+        ));
+
+        let synthetic_cache_payload = b"pipeline cache";
+        for (prepared, use_sdot, use_wave64) in [
+            (&p_base, false, false),
+            (&p_sdot, true, false),
+            (&p_wave, false, true),
+            (&p_both, true, true),
+        ] {
+            assert_eq!(
+                (prepared.use_sdot, prepared.use_wave64),
+                (use_sdot, use_wave64)
+            );
+            let binding = PipelineCacheBinding {
+                vendor_id: 0x5143,
+                device_id: 0x0630_0001,
+                driver_version: 1,
+                pipeline_cache_uuid: [1; 16],
+                shader_bundle_sha256: &prepared.shader_digests_sha256,
+            };
+            let cache = encode_pipeline_cache_envelope(&binding, synthetic_cache_payload)?;
+            assert_eq!(
+                decode_pipeline_cache_envelope(&cache, &binding)?,
+                synthetic_cache_payload
+            );
+            if !use_sdot || !use_wave64 {
+                let guessed_binding = PipelineCacheBinding {
+                    shader_bundle_sha256: &p_both.shader_digests_sha256,
+                    ..binding
+                };
+                assert!(decode_pipeline_cache_envelope(&cache, &guessed_binding).is_err());
+            }
+        }
         Ok(())
     }
 

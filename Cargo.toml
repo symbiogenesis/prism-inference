@@ -20,6 +20,8 @@ default = ["cli", "experimental-neon"]
 cli = ["dep:serde", "dep:serde_json"]
 experimental-neon = ["dep:fearless_simd", "dep:bonsai-neon-dot"]
 parallel-rows = []
+# Native Windows ARM64 comparison builds only. The released profile uses the original wait.
+experimental-early-row-park = ["parallel-rows"]
 
 [[bin]]
 name = "prism-inference"

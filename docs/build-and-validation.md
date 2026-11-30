@@ -98,6 +98,7 @@ shared cancellation and a fallible text callback. See
 | --- | --- |
 | Defaults: `cli`, `experimental-neon` | JSON driver and eligible Windows ARM64 NEON |
 | `--features parallel-rows` | Persistent packed-row pool; worker count still defaults to one |
+| `--features experimental-early-row-park` | Native Windows ARM64 comparison build with `parallel-rows` and a 256-spin background worker wait |
 | `--no-default-features --features experimental-neon --lib` | NEON library without JSON APIs |
 | `--no-default-features --lib` | Scalar library |
 | `--no-default-features --features cli` | Scalar JSON driver |

@@ -278,7 +278,16 @@ impl RowParallelism {
         }
         #[cfg(feature = "parallel-rows")]
         {
-            let pool = NativeRowPool::new(workers)?;
+            let pool = if cfg!(all(
+                feature = "experimental-early-row-park",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+            )) {
+                NativeRowPool::new_with_early_park(workers)?
+            } else {
+                NativeRowPool::new(workers)?
+            };
             Ok(Self {
                 workers,
                 pool: Some(Arc::new(pool)),

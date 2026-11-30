@@ -14,6 +14,7 @@ use std::time::Duration;
 
 const WORKER_STACK_BYTES: usize = 512 * 1024;
 const SPIN_ITERATIONS: u32 = 32_768;
+const EARLY_PARK_SPIN_ITERATIONS: u32 = 256;
 const COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const SLOT_BITS: u32 = 16;
 const SLOT_MASK: u64 = (1_u64 << SLOT_BITS) - 1;
@@ -262,6 +263,19 @@ impl NativeRowPool {
     /// Rejects a zero worker count or propagates any OS thread creation failure
     /// after shutting down any workers already created.
     pub fn new(worker_count: usize) -> io::Result<Self> {
+        Self::with_worker_spin_iterations(worker_count, SPIN_ITERATIONS)
+    }
+
+    /// Spawns a comparison pool whose background workers park after 256 spins
+    /// instead of 32,768. Dispatch, wakeup and caller completion waits are shared.
+    ///
+    /// # Errors
+    /// Uses the same worker count and thread creation checks as [`Self::new`].
+    pub fn new_with_early_park(worker_count: usize) -> io::Result<Self> {
+        Self::with_worker_spin_iterations(worker_count, EARLY_PARK_SPIN_ITERATIONS)
+    }
+
+    fn with_worker_spin_iterations(worker_count: usize, spin_iterations: u32) -> io::Result<Self> {
         if worker_count == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -320,7 +334,7 @@ impl NativeRowPool {
                 let spawn_result = thread::Builder::new()
                     .name(format!("prism-row-{index}"))
                     .stack_size(WORKER_STACK_BYTES)
-                    .spawn(move || worker_loop(&worker_shared, index));
+                    .spawn(move || worker_loop(&worker_shared, index, spin_iterations));
                 match spawn_result {
                     Ok(handle) => workers.push(handle),
                     Err(error) => {
@@ -579,7 +593,7 @@ fn take_new_dispatch(
     worker_id < active
 }
 
-fn worker_loop(shared: &Shared, worker_id: usize) {
+fn worker_loop(shared: &Shared, worker_id: usize, spin_iterations: u32) {
     let mut seen_generation = 0_u64;
     let ws = &shared.worker_sleeps[worker_id];
     loop {
@@ -596,7 +610,7 @@ fn worker_loop(shared: &Shared, worker_id: usize) {
             ) {
                 break;
             }
-            if spins < SPIN_ITERATIONS {
+            if spins < spin_iterations {
                 std::hint::spin_loop();
                 spins += 1;
                 continue;
@@ -745,7 +759,18 @@ mod tests {
 
     #[test]
     fn rapid_back_to_back_and_idle_sleep_wake_transitions() -> io::Result<()> {
-        let pool = NativeRowPool::new(4)?;
+        exercise_idle_wake_and_shutdown(NativeRowPool::new(4)?);
+        Ok(())
+    }
+
+    #[test]
+    fn early_park_preserves_dispatch_wakeup_and_shutdown() -> io::Result<()> {
+        assert!(NativeRowPool::new_with_early_park(0).is_err());
+        exercise_idle_wake_and_shutdown(NativeRowPool::new_with_early_park(4)?);
+        Ok(())
+    }
+
+    fn exercise_idle_wake_and_shutdown(pool: NativeRowPool) {
         let mut slots = [0_usize; 16];
 
         // Exercise lockless rapid back-to-back spin-phase dispatches.
@@ -759,12 +784,7 @@ mod tests {
         }
 
         // Wait until all 3 background workers finish their spin window and enter idle sleep.
-        let mut waited_ms = 0_u32;
-        while pool.shared.sleeping_workers.load(Ordering::Acquire) < 3 && waited_ms < 500 {
-            thread::sleep(Duration::from_millis(1));
-            waited_ms += 1;
-        }
-        assert_eq!(pool.shared.sleeping_workers.load(Ordering::Acquire), 3);
+        wait_for_idle_workers(&pool);
 
         // Wake all 3 sleeping background workers plus caller across a 4-way barrier.
         // Hold a second barrier after reading `sleeping_workers` so no worker can
@@ -789,7 +809,23 @@ mod tests {
                 assert_eq!(*value, round.wrapping_mul(17).wrapping_add(index));
             }
         }
-        Ok(())
+        // Dropping a fully parked pool must wake and join all of its workers.
+        wait_for_idle_workers(&pool);
+        drop(pool);
+    }
+
+    fn wait_for_idle_workers(pool: &NativeRowPool) {
+        let expected = pool.worker_count() - 1;
+        for _ in 0..500 {
+            if pool.shared.sleeping_workers.load(Ordering::Acquire) == expected {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            pool.shared.sleeping_workers.load(Ordering::Acquire),
+            expected
+        );
     }
 
     #[test]

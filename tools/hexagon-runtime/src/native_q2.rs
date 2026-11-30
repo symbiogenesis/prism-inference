@@ -2617,6 +2617,46 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         }
     }
 
+    fn prepare_ffn_chain_residency(
+        &mut self,
+        tensors: [&Tensor; 3],
+        mut cached: [Option<usize>; 3],
+        token_count: u64,
+    ) -> Result<[usize; 3]> {
+        cached[2] = self
+            .residency
+            .as_ref()
+            .and_then(|cache| cache.find(tensors[2]));
+        let mut weights = Vec::new();
+        let mut indices = [0; 3];
+        for (member, tensor) in tensors.into_iter().enumerate() {
+            indices[member] = if let Some(index) = cached[member] {
+                index
+            } else {
+                self.prepare_resident(tensor, &mut weights, false)?
+                    .ok_or_else(|| invalid("native Q2 resident preparation failed"))?
+            };
+        }
+
+        // Preparation appends projections without moving their indices. Count
+        // evaluations only after every chain member has a resident handle.
+        let cache = self
+            .residency
+            .as_mut()
+            .ok_or_else(|| invalid("native Q2 resident cache is unavailable"))?;
+        for index in indices {
+            let projection = &mut cache.projections[index];
+            let hits = if projection.evaluated {
+                token_count
+            } else {
+                projection.evaluated = true;
+                token_count - 1
+            };
+            cache.statistics.cache_hits = cache.statistics.cache_hits.saturating_add(hits);
+        }
+        Ok(indices)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "Keep full intra-layer FFN VTCM chain validation, optional LoRA side-branch, resident preparation and statistics together."
@@ -2682,29 +2722,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             }
         }
         finite_slice(activation)?;
-        let cached_down = self.residency.as_ref().and_then(|cache| cache.find(down));
-        let cached_all = [cached_gate_up[0], cached_gate_up[1], cached_down];
-        let mut weights = Vec::new();
-        for (member, &tensor) in tensors.iter().enumerate() {
-            if cached_all[member].is_none() {
-                self.prepare_resident(tensor, &mut weights, false)?
-                    .ok_or_else(|| invalid("native Q2 resident preparation failed"))?;
-            }
-        }
-        let mut indices = [0_usize; 3];
-        if let Some(cache) = &mut self.residency {
-            for (member, &tensor) in tensors.iter().enumerate() {
-                let idx = cache
-                    .find(tensor)
-                    .ok_or_else(|| invalid("native Q2 resident preparation failed"))?;
-                if cache.projections[idx].evaluated {
-                    cache.statistics.cache_hits = cache.statistics.cache_hits.saturating_add(1);
-                } else {
-                    cache.projections[idx].evaluated = true;
-                }
-                indices[member] = idx;
-            }
-        }
+        let indices = self.prepare_ffn_chain_residency(tensors, cached_gate_up, 1)?;
         if output.len() != hidden {
             output.clear();
             output
@@ -2829,36 +2847,11 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         for activation in activations {
             finite_slice(activation)?;
         }
-        let cached_down = self.residency.as_ref().and_then(|cache| cache.find(down));
-        let cached_all = [cached_gate_up[0], cached_gate_up[1], cached_down];
-        let mut weights = Vec::new();
-        for (member, &tensor) in tensors.iter().enumerate() {
-            if cached_all[member].is_none() {
-                self.prepare_resident(tensor, &mut weights, false)?
-                    .ok_or_else(|| invalid("native Q2 resident preparation failed"))?;
-            }
-        }
-        let mut indices = [0_usize; 3];
-        if let Some(cache) = &mut self.residency {
-            for (member, &tensor) in tensors.iter().enumerate() {
-                let idx = cache
-                    .find(tensor)
-                    .ok_or_else(|| invalid("native Q2 resident preparation failed"))?;
-                if cache.projections[idx].evaluated {
-                    cache.statistics.cache_hits = cache
-                        .statistics
-                        .cache_hits
-                        .saturating_add(u64::try_from(activations.len())?);
-                } else {
-                    cache.projections[idx].evaluated = true;
-                    cache.statistics.cache_hits = cache
-                        .statistics
-                        .cache_hits
-                        .saturating_add(u64::try_from(activations.len() - 1)?);
-                }
-                indices[member] = idx;
-            }
-        }
+        let indices = self.prepare_ffn_chain_residency(
+            tensors,
+            cached_gate_up,
+            u64::try_from(activations.len())?,
+        )?;
         for output in outputs.iter_mut() {
             if output.len() != hidden {
                 output.clear();
@@ -6911,6 +6904,10 @@ mod tests {
                         executor.statistics().projections_completed,
                         u64::from(tokens) * 3
                     );
+                    assert_eq!(
+                        executor.residency_statistics().cache_hits,
+                        u64::from(tokens.saturating_sub(1)) * 3
+                    );
                     for (token, output) in (0..tokens).zip(&outputs) {
                         assert_eq!(output.len(), 128);
                         assert_eq!(
@@ -6956,6 +6953,42 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_q2_ffn_chain_preparation_failure_preserves_evaluation_state() -> Result<()> {
+        let capacity = 2 * 128 * 36;
+        let limits = NativeQ2ProjectionLimits::new(128, 128, 256, Duration::from_secs(4))?
+            .with_resident_weights(capacity)?;
+        let mut executor =
+            NativeQ2Executor::new(HostReleaseTestSubmitter::new(capacity)?, limits, 1_048_576)
+                .with_resident_weights(4096)?;
+        let gate = lazy_tensor("blk.0.ffn_gate.weight", 128, 128);
+        let up = lazy_tensor("blk.0.ffn_up.weight", 128, 128);
+        let down = lazy_tensor("blk.0.ffn_down.weight", 128, 128);
+        let activation = [0.5; 128];
+        let mut output = Vec::new();
+        executor.project_f32(&up, &activation, true, &mut output)?;
+        let writes = executor.queue_writes_attempted();
+        assert!(
+            executor
+                .project_f32_ffn_chain([&gate, &up, &down], &activation, None, None, &mut output)
+                .is_err()
+        );
+        assert!(output.is_empty());
+        assert_eq!(executor.queue_writes_attempted(), writes);
+        assert_eq!(executor.residency_statistics().tensors_prepared, 2);
+        assert_eq!(executor.residency_statistics().cache_hits, 0);
+        let cache = executor
+            .residency
+            .as_ref()
+            .ok_or_else(|| invalid("cache"))?;
+        let gate_index = cache
+            .find(&gate)
+            .ok_or_else(|| invalid("gate not resident"))?;
+        assert!(!cache.projections[gate_index].evaluated);
+        assert!(cache.find(&down).is_none());
         Ok(())
     }
 

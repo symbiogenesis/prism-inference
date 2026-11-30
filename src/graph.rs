@@ -5405,11 +5405,11 @@ impl Evaluation<'_, '_, '_> {
         }
         resize_into(g.head * g.heads, attended)?;
         let score_len = self.position + 1;
-        let score_rows = if keys.packed.is_some() || values.packed.is_some() {
-            quantized_kv::group_score_rows(keys, values, g.heads, parallelism)
-        } else {
-            g.heads
-        };
+        let packed_schedule =
+            quantized_kv::grouped_decode_schedule(keys, values, g.heads, parallelism);
+        let score_rows = packed_schedule
+            .as_ref()
+            .map_or(g.heads, quantized_kv::DecodeHeadSchedule::score_rows);
         resize_attention_scores(
             score_rows,
             score_len,
@@ -5421,24 +5421,8 @@ impl Evaluation<'_, '_, '_> {
         let query_ref: &[f32] = query_scratch;
         let key_ref: &[f32] = key;
         let value_ref: &[f32] = value;
-        if keys.packed.is_some() || values.packed.is_some() {
-            if packed_preencoded {
-                return quantized_kv::attend_with_preencoded_group_scores(
-                    keys,
-                    values,
-                    query_ref,
-                    projected,
-                    key_ref,
-                    value_ref,
-                    attended,
-                    scores_scratch,
-                    g.heads,
-                    scale,
-                    arithmetic,
-                    self.projection.matvec.row_parallelism(),
-                );
-            }
-            return quantized_kv::attend_with_group_scores(
+        if let Some(schedule) = packed_schedule.as_ref() {
+            return quantized_kv::attend_with_decode_schedule(
                 keys,
                 values,
                 query_ref,
@@ -5447,10 +5431,10 @@ impl Evaluation<'_, '_, '_> {
                 value_ref,
                 attended,
                 scores_scratch,
-                g.heads,
                 scale,
                 arithmetic,
-                self.projection.matvec.row_parallelism(),
+                schedule,
+                packed_preencoded,
             );
         }
         // Preserve KV-aligned Swift decode groups while minimizing worst-case

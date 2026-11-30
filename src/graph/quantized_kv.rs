@@ -719,6 +719,7 @@ impl KvCache {
 
 // Match the balanced contiguous head partitions. Each worker consumes its
 // heads sequentially, so their probability rows have disjoint lifetimes.
+#[cfg(test)]
 pub(super) fn score_rows(heads: usize, parallelism: &RowParallelism) -> usize {
     heads.min(parallelism.workers().max(1))
 }
@@ -830,29 +831,73 @@ fn partition_heads(
     (partitions, task_idx)
 }
 
-pub(super) fn group_score_rows(
+pub(super) struct DecodeHeadSchedule<'a> {
+    heads: usize,
+    kv_heads: usize,
+    partitions: [HeadPartition; MAX_ROW_WORKERS],
+    task_count: usize,
+    score_rows: usize,
+    grouped_scores: bool,
+    parallelism: &'a RowParallelism,
+}
+
+impl<'a> DecodeHeadSchedule<'a> {
+    fn new(
+        heads: usize,
+        kv_heads: usize,
+        parallelism: &'a RowParallelism,
+        grouped_scores: bool,
+    ) -> Self {
+        let (partitions, task_count) = partition_heads(heads, kv_heads, parallelism.workers());
+        let score_rows = if grouped_scores {
+            partitions[..task_count].iter().map(|part| part.unit).sum()
+        } else {
+            task_count
+        };
+        Self {
+            heads,
+            kv_heads,
+            partitions,
+            task_count,
+            score_rows,
+            grouped_scores,
+            parallelism,
+        }
+    }
+
+    pub(super) const fn score_rows(&self) -> usize {
+        self.score_rows
+    }
+}
+
+pub(super) fn grouped_decode_schedule<'a>(
+    keys: &KvCache,
+    values: &KvCache,
+    heads: usize,
+    parallelism: &'a RowParallelism,
+) -> Option<DecodeHeadSchedule<'a>> {
+    // Grouped score rows belong to these exact worker partitions. Reuse the
+    // schedule after reserving scratch so dispatch cannot drift from sizing.
+    let packed = keys.packed.as_ref().or(values.packed.as_ref())?;
+    Some(DecodeHeadSchedule::new(
+        heads,
+        packed.heads,
+        parallelism,
+        true,
+    ))
+}
+
+#[cfg(test)]
+fn group_score_rows(
     keys: &KvCache,
     values: &KvCache,
     heads: usize,
     parallelism: &RowParallelism,
 ) -> usize {
-    let tasks = score_rows(heads, parallelism);
-    let Some(kv_heads) = keys
-        .packed
-        .as_ref()
-        .map(|cache| cache.heads)
-        .or_else(|| values.packed.as_ref().map(|cache| cache.heads))
-    else {
-        return tasks;
-    };
-    if kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
-        return tasks;
-    }
-    let (partitions, count) = partition_heads(heads, kv_heads, parallelism.workers());
-    partitions[..count]
-        .iter()
-        .map(|part| part.unit)
-        .fold(0_usize, usize::saturating_add)
+    grouped_decode_schedule(keys, values, heads, parallelism).map_or_else(
+        || score_rows(heads, parallelism),
+        |schedule| schedule.score_rows(),
+    )
 }
 
 struct AttentionTask<'a> {
@@ -1199,7 +1244,9 @@ pub(super) fn attend(
     arithmetic: super::Arithmetic,
     parallelism: &RowParallelism,
 ) -> Result<()> {
-    attend_with_layout(
+    let kv_heads = keys.packed.as_ref().map_or(0, |cache| cache.heads);
+    let schedule = DecodeHeadSchedule::new(heads, kv_heads, parallelism, false);
+    attend_with_decode_schedule(
         keys,
         values,
         queries,
@@ -1208,15 +1255,14 @@ pub(super) fn attend(
         current_value,
         attended,
         scores,
-        heads,
         scale,
         arithmetic,
-        parallelism,
-        false,
+        &schedule,
         false,
     )
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "Borrow immutable history and provisional current projections separately."
@@ -1235,7 +1281,9 @@ pub(super) fn attend_with_group_scores(
     arithmetic: super::Arithmetic,
     parallelism: &RowParallelism,
 ) -> Result<()> {
-    attend_with_layout(
+    let kv_heads = keys.packed.as_ref().map_or(0, |cache| cache.heads);
+    let schedule = DecodeHeadSchedule::new(heads, kv_heads, parallelism, true);
+    attend_with_decode_schedule(
         keys,
         values,
         queries,
@@ -1244,20 +1292,18 @@ pub(super) fn attend_with_group_scores(
         current_value,
         attended,
         scores,
-        heads,
         scale,
         arithmetic,
-        parallelism,
-        true,
+        &schedule,
         false,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Matches attend_with_group_scores while skipping redundant current-row encoding when pre-encoded in head-parallel prep."
+    reason = "Borrow immutable history, provisional current projections and the scratch layout separately."
 )]
-pub(super) fn attend_with_preencoded_group_scores(
+pub(super) fn attend_with_decode_schedule(
     keys: &mut KvCache,
     values: &mut KvCache,
     queries: &[f32],
@@ -1266,47 +1312,9 @@ pub(super) fn attend_with_preencoded_group_scores(
     current_value: &[f32],
     attended: &mut [f32],
     scores: &mut [f32],
-    heads: usize,
     scale: f32,
     arithmetic: super::Arithmetic,
-    parallelism: &RowParallelism,
-) -> Result<()> {
-    attend_with_layout(
-        keys,
-        values,
-        queries,
-        projected,
-        current_key,
-        current_value,
-        attended,
-        scores,
-        heads,
-        scale,
-        arithmetic,
-        parallelism,
-        true,
-        true,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Share decode packed-KV validation and worker partitioning between single-row and group score layouts."
-)]
-fn attend_with_layout(
-    keys: &mut KvCache,
-    values: &mut KvCache,
-    queries: &[f32],
-    projected: &[f32],
-    current_key: &[f32],
-    current_value: &[f32],
-    attended: &mut [f32],
-    scores: &mut [f32],
-    heads: usize,
-    scale: f32,
-    arithmetic: super::Arithmetic,
-    parallelism: &RowParallelism,
-    grouped_scores: bool,
+    schedule: &DecodeHeadSchedule<'_>,
     pre_encoded_current: bool,
 ) -> Result<()> {
     let key_cache = keys
@@ -1321,9 +1329,11 @@ fn attend_with_layout(
     value_cache.prepared_ready = false;
     let tokens = keys.len / keys.width;
     let stride = checked_sum(tokens, 1)?;
+    let heads = schedule.heads;
     if heads == 0
         || key_cache.heads == 0
         || !heads.is_multiple_of(key_cache.heads)
+        || key_cache.heads != schedule.kv_heads
         || key_cache.heads != value_cache.heads
         || keys.len != values.len
         || queries.len() != heads * HEAD_DIM
@@ -1335,16 +1345,7 @@ fn attend_with_layout(
         return Err(invalid("invalid packed attention geometry"));
     }
     let heads_per_kv = heads / key_cache.heads;
-    let (partitions, task_count) = partition_heads(heads, key_cache.heads, parallelism.workers());
-    let expected_score_rows = if grouped_scores {
-        partitions[..task_count]
-            .iter()
-            .map(|part| part.unit)
-            .fold(0_usize, usize::saturating_add)
-    } else {
-        task_count
-    };
-    if scores.len() != checked_product(&[expected_score_rows, stride])? {
+    if scores.len() != checked_product(&[schedule.score_rows(), stride])? {
         return Err(invalid("invalid packed attention geometry"));
     }
     if pre_encoded_current {
@@ -1373,9 +1374,9 @@ fn attend_with_layout(
         attended,
         scores,
         stride,
-        &partitions[..task_count],
-        grouped_scores,
-        parallelism,
+        &schedule.partitions[..schedule.task_count],
+        schedule.grouped_scores,
+        schedule.parallelism,
     )?;
     key_cache.prepared_ready = true;
     value_cache.prepared_ready = true;

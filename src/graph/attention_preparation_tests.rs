@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use super::{
-    Arithmetic, AttentionScratch, Evaluation, FullAttention, Geometry, KvCache, ProjectionScratch,
-    Transforms,
+    Arithmetic, AttentionScratch, Evaluation, FullAttention, Geometry, KvCache, KvCachePolicy,
+    ProjectionScratch, Transforms,
 };
 use crate::{Result, kernels::RowParallelism, model::Tensor};
 
@@ -21,6 +21,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self> {
+        Self::with_cache_policy(KvCachePolicy::F16)
+    }
+
+    fn with_cache_policy(policy: KvCachePolicy) -> Result<Self> {
         let geometry = Geometry {
             embedding: 256,
             feed_forward: 256,
@@ -58,14 +62,14 @@ impl Fixture {
                 .collect()
         };
         let kv_width = geometry.kv_heads * geometry.head;
-        let mut keys = KvCache::new(kv_width, 3)?;
-        let mut values = KvCache::new(kv_width, 3)?;
+        let mut keys = KvCache::with_policy(kv_width, 3, policy, true, false)?;
+        let mut values = KvCache::with_policy(kv_width, 3, policy, false, false)?;
         for token in 0..2 {
             let past: Vec<f32> = (0..kv_width)
                 .map(|index| pattern[(index + token) % pattern.len()])
                 .collect();
-            keys.reserve_append()?;
-            values.reserve_append()?;
+            keys.prepare_append(&past)?;
+            values.prepare_append(&past)?;
             keys.append(&past);
             values.append(&past);
         }
@@ -153,6 +157,29 @@ fn attention_preparation_preserves_serial_bits_across_worker_partitions() -> Res
             assert_bits_equal(&expected.value, &actual.value);
             assert_bits_equal(&expected.scratch.attended, &actual.scratch.attended);
             assert!(actual.scratch.scores.capacity() <= 24 * 3);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_decode_schedule_preserves_scratch_bounds_and_output_bits() -> Result<()> {
+    #[cfg(feature = "parallel-rows")]
+    let worker_rows = [(1, 6), (2, 12), (3, 18), (8, 24), (12, 24)];
+    #[cfg(not(feature = "parallel-rows"))]
+    let worker_rows = [(1, 6)];
+    for arithmetic in [Arithmetic::Source, Arithmetic::PinnedSwift] {
+        let mut expected = Fixture::with_cache_policy(KvCachePolicy::Rotated4)?;
+        expected.run(arithmetic, 1)?;
+        for (workers, score_rows) in worker_rows {
+            let mut actual = Fixture::with_cache_policy(KvCachePolicy::Rotated4)?;
+            let score_count = score_rows * 3;
+            actual.scratch.scores = vec![f32::NAN; score_count];
+            let score_buffer = actual.scratch.scores.as_ptr();
+            actual.run(arithmetic, workers)?;
+            assert_eq!(actual.scratch.scores.len(), score_count);
+            assert_eq!(actual.scratch.scores.as_ptr(), score_buffer);
+            assert_bits_equal(&expected.scratch.attended, &actual.scratch.attended);
         }
     }
     Ok(())

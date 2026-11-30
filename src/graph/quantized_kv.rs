@@ -1605,11 +1605,9 @@ struct TileWorkerTask<'a> {
     error: Option<(usize, usize, crate::Error)>,
 }
 
-fn reserve_usize_vec(vec: &mut Vec<usize>, needed: usize) -> Result<()> {
+fn clear_and_reserve<T>(vec: &mut Vec<T>, needed: usize) -> Result<()> {
     vec.clear();
-    if needed > vec.capacity() {
-        vec.try_reserve_exact(needed - vec.capacity())?;
-    }
+    vec.try_reserve_exact(needed)?;
     Ok(())
 }
 
@@ -1628,13 +1626,15 @@ pub(super) fn assign_causal_balanced_items_with_order(
     if active_workers == 0 {
         return Ok((0, loads));
     }
-    reserve_usize_vec(order, costs.len())?;
+    clear_and_reserve(order, costs.len())?;
     order.extend(0..costs.len());
-    order.sort_by(|&lhs, &rhs| {
+    order.sort_unstable_by(|&lhs, &rhs| {
         costs[rhs]
             .cmp(&costs[lhs])
             .then_with(|| token_starts[lhs].cmp(&token_starts[rhs]))
             .then_with(|| kv_heads_idx[lhs].cmp(&kv_heads_idx[rhs]))
+            // Preserve the original index order when all scheduling keys tie.
+            .then_with(|| lhs.cmp(&rhs))
     });
     for &idx in order.iter() {
         let mut best_worker = 0_usize;
@@ -1689,19 +1689,14 @@ pub(super) fn prepare_causal_balanced_schedule(
 ) -> Result<BalancedScheduleSummary> {
     let num_token_units = count.div_ceil(2);
     let total_items = checked_product(&[num_token_units, kv_heads])?;
-    reserve_usize_vec(&mut schedule.costs, total_items)?;
-    reserve_usize_vec(&mut schedule.token_starts, total_items)?;
-    reserve_usize_vec(&mut schedule.kv_heads_idx, total_items)?;
-    reserve_usize_vec(&mut schedule.assigned, total_items)?;
+    clear_and_reserve(&mut schedule.costs, total_items)?;
+    clear_and_reserve(&mut schedule.token_starts, total_items)?;
+    clear_and_reserve(&mut schedule.kv_heads_idx, total_items)?;
+    clear_and_reserve(&mut schedule.assigned, total_items)?;
     schedule.assigned.resize(total_items, 0);
-    reserve_usize_vec(&mut schedule.item_offsets, total_items)?;
+    clear_and_reserve(&mut schedule.item_offsets, total_items)?;
     schedule.item_offsets.resize(total_items, 0);
-    schedule.ordered.clear();
-    if total_items > schedule.ordered.capacity() {
-        schedule
-            .ordered
-            .try_reserve_exact(total_items - schedule.ordered.capacity())?;
-    }
+    clear_and_reserve(&mut schedule.ordered, total_items)?;
     schedule
         .ordered
         .resize(total_items, ScheduledWorkItem::default());

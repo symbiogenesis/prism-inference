@@ -1750,6 +1750,173 @@ fn build_sparse_heterogeneous_four_layer_pq2_model() -> Model {
     }
 }
 
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep measured split, cancellation rollback, and fresh state comparison in one fixture"
+)]
+fn split_prefill_checkpoint_restores_complete_hybrid_state_after_cancelled_reuse() -> Result<()> {
+    use super::super::{KvCachePolicy, Qwen35, StateComponent};
+    use crate::runtime::{
+        Cancellation, Generation, GenerationPhase, GenerationTimings, Limits, Prefill,
+        PrefixCapturePhase, Runtime, greedy,
+    };
+    use crate::sampling::Sampler;
+
+    #[derive(Clone, Debug, Default, Eq, PartialEq)]
+    struct ObservedLogits(Vec<Vec<u32>>);
+
+    impl Sampler for ObservedLogits {
+        fn sample(&mut self, logits: &[f32]) -> Result<u32> {
+            self.0
+                .push(logits.iter().map(|value| value.to_bits()).collect());
+            greedy(logits)
+        }
+    }
+
+    let make_runtime = |tiled, checkpoints| -> Result<Runtime<Qwen35>> {
+        let mut model = build_sparse_heterogeneous_four_layer_pq2_model();
+        let embedding = "token_embd.weight";
+        let values: Vec<f32> = (0..512)
+            .map(|index| match (index + index / 128) % 5 {
+                0 => 0.25,
+                1 => -0.125,
+                2 => 0.0625,
+                3 => -0.0625,
+                _ => 0.125,
+            })
+            .collect();
+        model
+            .tensors
+            .insert(embedding.to_owned(), tensor(embedding, &[128, 4], &values));
+        let mut graph = Qwen35::with_adapters_and_kv(
+            model,
+            32,
+            64 * 1024 * 1024,
+            MatvecBackend::Scalar,
+            None,
+            KvCachePolicy::F16,
+        )?;
+        if tiled {
+            let scratch = graph.tiled_prefill_scratch_bytes(8)?;
+            graph = graph.with_tiled_prefill(8, scratch)?;
+        }
+        Runtime::new(
+            graph,
+            Limits {
+                context_tokens: 32,
+                checkpoints,
+                checkpoint_bytes: 8 * 1024 * 1024,
+            },
+        )
+    };
+    let state = |graph: &Qwen35| -> Result<Vec<(usize, StateComponent, Vec<u32>)>> {
+        let mut rows = Vec::new();
+        graph.visit_state(&mut |layer, component, values| {
+            rows.push((
+                layer,
+                component,
+                values.iter().map(|value| value.to_bits()).collect(),
+            ));
+            Ok(())
+        })?;
+        Ok(rows)
+    };
+    let original = [1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
+    let edited = [1, 2, 3, 2, 1, 2, 3, 0, 1, 2, 3];
+    let original_cancel = Cancellation::default();
+    let options = Generation {
+        max_tokens: 2,
+        stop_tokens: Vec::new(),
+    };
+    let prefill = Prefill { block_tokens: 8 };
+    let mut runtime = make_runtime(true, 4)?;
+    runtime.set_prefix_boundary_hint(Some(3));
+    runtime.set_retain_prompt_end(true);
+    let mut timings = GenerationTimings::default();
+    runtime.generate_sampled_until_with_timings(
+        &original,
+        &options,
+        prefill,
+        &original_cancel,
+        None,
+        &mut ObservedLogits::default(),
+        &mut timings,
+        |_| Ok(()),
+    )?;
+    assert_eq!(
+        timings
+            .prefix_capture(PrefixCapturePhase::Interior)
+            .completed_calls,
+        1
+    );
+    assert_eq!(
+        timings
+            .prefix_capture(PrefixCapturePhase::PromptEnd)
+            .completed_calls,
+        1
+    );
+    assert_eq!(runtime.checkpoint_count(), 2);
+    assert!(runtime.has_prompt_end_checkpoint());
+    assert!(runtime.decoder().tiled_prefill_statistics().completed_tiles >= 2);
+    let committed_tokens = runtime.tokens().to_vec();
+    let committed_state = state(runtime.decoder())?;
+
+    let cancelled = Cancellation::default();
+    let mut sampler = ObservedLogits::default();
+    let result = runtime.generate_sampled_until_with_timings(
+        &edited,
+        &options,
+        prefill,
+        &cancelled,
+        None,
+        &mut sampler,
+        &mut timings,
+        |_| {
+            cancelled.cancel();
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(timings.reused_tokens, Some(3));
+    assert_eq!(
+        timings
+            .phase(GenerationPhase::RollbackRestore)
+            .completed_calls,
+        1
+    );
+    assert_eq!(runtime.tokens(), committed_tokens);
+    assert_eq!(state(runtime.decoder())?, committed_state);
+    assert_eq!(runtime.checkpoint_count(), 2);
+    assert!(sampler.0.is_empty());
+
+    let retry = runtime.generate_sampled(
+        &edited,
+        &options,
+        prefill,
+        &original_cancel,
+        &mut sampler,
+        |_| Ok(()),
+    )?;
+    assert_eq!(retry.reused_tokens, 3);
+    let mut fresh = make_runtime(false, 0)?;
+    let mut reference = ObservedLogits::default();
+    fresh.generate_sampled(
+        &edited,
+        &options,
+        Prefill { block_tokens: 1 },
+        &original_cancel,
+        &mut reference,
+        |_| Ok(()),
+    )?;
+    assert_eq!(runtime.tokens(), fresh.tokens());
+    assert_eq!(sampler, reference);
+    let restored_state = state(runtime.decoder())?;
+    assert_ne!(restored_state, committed_state);
+    assert_eq!(restored_state, state(fresh.decoder())?);
+    Ok(())
+}
+
 fn build_sparse_heterogeneous_adapters(base: &Model) -> Result<MultiRankAdapter> {
     let f16_bytes = |vals: &[f32]| -> crate::model::TensorBytes {
         vals.iter()

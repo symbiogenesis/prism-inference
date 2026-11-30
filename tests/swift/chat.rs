@@ -76,6 +76,75 @@ fn swift_pinned_template_disables_reasoning_without_losing_supplied_history() ->
 }
 
 #[test]
+fn swift_reasoning_history_reuse_depends_on_rendered_token_ids() -> Result<()> {
+    let session = SwiftChatSession::from_metadata(&synthetic_swift_metadata()?)?;
+    let history = |reasoning| {
+        json!([
+            {"role":"user","content":"First question."},
+            {"role":"assistant","content":"Visible answer.","reasoning_content":reasoning},
+            {"role":"user","content":"Next question."}
+        ])
+    };
+    let prepare = |reasoning| session.prepare_with_thinking(&history(reasoning), 8, false);
+    let original = prepare("Private thought.")?;
+    let trimmed = prepare("  Private thought. \n")?;
+    let edited = prepare("Vary the thought.")?;
+    assert_ne!(
+        history("Private thought."),
+        history("  Private thought. \n")
+    );
+    assert_eq!(
+        original.tokenization.token_ids,
+        trimmed.tokenization.token_ids
+    );
+
+    let shared = original
+        .tokenization
+        .token_ids
+        .iter()
+        .zip(&edited.tokenization.token_ids)
+        .take_while(|(before, after)| before == after)
+        .count();
+    assert_eq!(original.tokenization.token_ids[shared], u32::from(b'P'));
+    assert_eq!(edited.tokenization.token_ids[shared], u32::from(b'V'));
+    assert!(
+        original
+            .rendered
+            .ends_with("assistant\n<think>\n\n</think>\n\n")
+    );
+    assert!(
+        edited
+            .rendered
+            .ends_with("assistant\n<think>\n\n</think>\n\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn swift_native_chat_rejects_structured_tool_history_before_rendering() -> Result<()> {
+    let session = SwiftChatSession::from_metadata(&synthetic_swift_metadata()?)?;
+    for tool_history in [
+        json!([
+            {"role":"user","content":"Check."},
+            {"role":"assistant","content":"","tool_calls":[{"function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"user","content":"Continue."}
+        ]),
+        json!([
+            {"role":"user","content":"Check."},
+            {"role":"tool","content":"Result."},
+            {"role":"user","content":"Continue."}
+        ]),
+    ] {
+        assert!(
+            session
+                .prepare_with_thinking(&tool_history, 8, false)
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn swift_pinned_template_supports_low_medium_and_xhigh_reasoning_efforts() -> Result<()> {
     let model = synthetic_swift_metadata()?;
     let session = SwiftChatSession::from_metadata(&model)?;

@@ -17,8 +17,8 @@ use std::time::Instant;
 mod sampled_speculation;
 mod timing;
 mod verification;
-use timing::measure;
-pub use timing::{GenerationPhase, GenerationTimings, PhaseTiming};
+pub use timing::{GenerationPhase, GenerationTimings, PhaseTiming, PrefixCapturePhase};
+use timing::{measure, measure_prefix_capture};
 
 const MAX_REUSABLE_CHECKPOINTS: usize = 8;
 const MAX_RECYCLED_CHECKPOINTS: usize = 2;
@@ -1799,7 +1799,7 @@ impl<D: Decoder> Runtime<D> {
         capture: &mut PromptEndCapture<'_, D::Checkpoint>,
         check: &impl Fn() -> Result<()>,
     ) -> Result<()> {
-        self.maybe_capture_prompt_end_with_spans(prompt, &[], capture, check)
+        self.maybe_capture_prompt_end_with_spans(prompt, &[], capture, &mut None, check)
     }
 
     fn maybe_capture_prompt_end_with_spans(
@@ -1807,6 +1807,7 @@ impl<D: Decoder> Runtime<D> {
         prompt: &[u32],
         spans: &[MediaSpan],
         capture: &mut PromptEndCapture<'_, D::Checkpoint>,
+        timings: &mut Option<&mut GenerationTimings>,
         check: &impl Fn() -> Result<()>,
     ) -> Result<()> {
         if !self.retain_prompt_end
@@ -1817,7 +1818,10 @@ impl<D: Decoder> Runtime<D> {
         {
             return Ok(());
         }
-        let candidate = self.capture_transient(capture.reserved, check).ok();
+        let candidate = measure_prefix_capture(timings, PrefixCapturePhase::PromptEnd, || {
+            self.capture_transient(capture.reserved, check)
+        })
+        .ok();
         check()?;
         *capture.slot = candidate;
         Ok(())
@@ -2547,7 +2551,10 @@ impl<D: Decoder> Runtime<D> {
             let reserved = boundary_capture
                 .reserved
                 .saturating_add(boundary_capture.pending_bytes());
-            let captured = self.capture_transient(reserved, check).ok();
+            let captured = measure_prefix_capture(timings, PrefixCapturePhase::Interior, || {
+                self.capture_transient(reserved, check)
+            })
+            .ok();
             check()?;
             if let Some(snap) = captured {
                 if Some(stop) == boundary_capture.boundary {
@@ -2640,6 +2647,7 @@ impl<D: Decoder> Runtime<D> {
             prompt,
             &incoming_spans,
             &mut adjusted_prompt_end,
+            &mut effects.timings,
             check,
         )?;
         let mut completion = Completion {

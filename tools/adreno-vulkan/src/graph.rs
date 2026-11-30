@@ -2168,6 +2168,7 @@ pub struct VulkanBatchedGraphExecutor {
     current_tile_uses_decode_params: bool,
     host_embed_scratch: Vec<f32>,
     host_embed_tile_scratch: Vec<f32>,
+    rope_frequency_plan: Option<RopeFrequencyPlan>,
     host_rope_freqs: Vec<f32>,
     staging_bank_in_flight: [bool; 2],
     next_staging_bank: usize,
@@ -2310,6 +2311,15 @@ impl VulkanBatchedGraphExecutor {
         let use_sdot = matches!(kernel_path, ProjectionKernelPath::IntegerDotPacked4x8);
 
         let (geometry, layer_count, recurrent_flags) = parse_model_geometry(model, &config)?;
+        let rope_frequency_plan = if recurrent_flags.contains(&false) {
+            Some(RopeFrequencyPlan::new(
+                geometry.rope,
+                geometry.rope_sections,
+                geometry.rope_base,
+            )?)
+        } else {
+            None
+        };
         let resolved_context_limit = geometry.context_limit;
         let resolved_pinned_arithmetic = config.pinned_arithmetic.unwrap_or(matches!(
             model.identity.as_str(),
@@ -2512,7 +2522,9 @@ impl VulkanBatchedGraphExecutor {
         let _ = min_align;
         validate_state_and_scratch_isolation(&layers, &scratch)?;
         let alloc_tile = scratch.allocated_tile_tokens;
-        let host_rope_freqs = vec![0.0_f32; alloc_tile * geometry.rope];
+        let host_rope_freqs = rope_frequency_plan
+            .as_ref()
+            .map_or_else(Vec::new, |_| vec![0.0_f32; alloc_tile * geometry.rope]);
         let host_embed_tile_scratch = Vec::with_capacity(alloc_tile * geometry.embedding);
         Ok(Self {
             device,
@@ -2535,6 +2547,7 @@ impl VulkanBatchedGraphExecutor {
             current_tile_uses_decode_params: false,
             host_embed_scratch: Vec::with_capacity(geometry.embedding),
             host_embed_tile_scratch,
+            rope_frequency_plan,
             host_rope_freqs,
             staging_bank_in_flight: [false; 2],
             next_staging_bank: 0,
@@ -3619,11 +3632,7 @@ impl VulkanBatchedGraphExecutor {
 
         self.write_tile_embeddings(tokens, hidden_dst)?;
 
-        let has_full_layers = self
-            .layers
-            .iter()
-            .any(|layer| matches!(layer.attention, GpuLayerAttention::Full { .. }));
-        if has_full_layers {
+        if let Some(plan) = &self.rope_frequency_plan {
             let rope = self.geometry.rope;
             let rope_end = tokens.len() * rope;
             for (t, dst_slice) in self.host_rope_freqs[..rope_end]
@@ -3636,7 +3645,7 @@ impl VulkanBatchedGraphExecutor {
                     self.mrope_positions[2] + t,
                     self.mrope_positions[3],
                 ];
-                fill_rope_frequencies(&self.geometry, tok_mrope, dst_slice)?;
+                plan.fill(tok_mrope, dst_slice)?;
             }
             self.device
                 .write_buffer_f32(rope_dst, &self.host_rope_freqs[..rope_end])?;
@@ -3666,7 +3675,7 @@ impl VulkanBatchedGraphExecutor {
 
         Ok(PreparedTileUpload {
             staged_bank,
-            has_full_layers,
+            has_full_layers: self.rope_frequency_plan.is_some(),
         })
     }
 
@@ -9372,41 +9381,50 @@ fn allocate_scratch(
     })
 }
 
-fn fill_rope_frequencies(
-    geometry: &GraphGeometry,
-    mrope_positions: [usize; 4],
-    dst: &mut [f32],
-) -> Result<(), Error> {
-    let half = geometry.rope / 2;
-    if dst.len() != geometry.rope {
-        return Err(Error::InvalidInput(
-            "rope frequency buffer length mismatch".to_owned(),
-        ));
+struct RopeFrequencyPlan {
+    pairs: Vec<(usize, f64)>,
+}
+
+impl RopeFrequencyPlan {
+    fn new(rope_dim: usize, sections: [usize; 4], base: f32) -> Result<Self, Error> {
+        let dimension = f64::from(
+            u32::try_from(rope_dim)
+                .map_err(|_| Error::ResourceLimit("rope_dim exceeds u32".to_owned()))?,
+        );
+        let mut pairs = Vec::with_capacity(rope_dim / 2);
+        let base = f64::from(base);
+        for pair in 0..rope_dim / 2 {
+            let sector = pair % 3;
+            let axis = if pair < 3 * sections[sector] {
+                sector
+            } else {
+                3
+            };
+            let exponent = f64::from(
+                u32::try_from(pair * 2)
+                    .map_err(|_| Error::ResourceLimit("rope pair index exceeds u32".to_owned()))?,
+            ) / dimension;
+            pairs.push((axis, 1.0_f64 / base.powf(exponent)));
+        }
+        Ok(Self { pairs })
     }
-    let rope_f64 = f64::from(
-        u32::try_from(geometry.rope)
-            .map_err(|_| Error::ResourceLimit("rope_dim exceeds u32".to_owned()))?,
-    );
-    let base_f64 = f64::from(geometry.rope_base);
-    for pair in 0..half {
-        let sector = pair % 3;
-        let axis_idx = if pair < 3 * geometry.rope_sections[sector] {
-            sector
-        } else {
-            3
-        };
-        let pos_u32 = u32::try_from(mrope_positions[axis_idx])
-            .map_err(|_| Error::ResourceLimit("mrope position exceeds u32".to_owned()))?;
-        let exp = f64::from(
-            u32::try_from(pair * 2)
-                .map_err(|_| Error::ResourceLimit("rope pair index exceeds u32".to_owned()))?,
-        ) / rope_f64;
-        let inv_freq = 1.0_f64 / base_f64.powf(exp);
-        let angle = f64::from(pos_u32) * inv_freq;
-        dst[pair * 2] = f64_to_f32_ieee(angle.cos());
-        dst[pair * 2 + 1] = f64_to_f32_ieee(angle.sin());
+
+    fn fill(&self, mrope_positions: [usize; 4], dst: &mut [f32]) -> Result<(), Error> {
+        if dst.len() != self.pairs.len() * 2 {
+            return Err(Error::InvalidInput(
+                "rope frequency buffer length mismatch".to_owned(),
+            ));
+        }
+        let positions = mrope_positions.map(|position| u32::try_from(position).map(f64::from));
+        for (&(axis, inverse_frequency), output) in self.pairs.iter().zip(dst.chunks_exact_mut(2)) {
+            let position = positions[axis]
+                .map_err(|_| Error::ResourceLimit("mrope position exceeds u32".to_owned()))?;
+            let angle = position * inverse_frequency;
+            output[0] = f64_to_f32_ieee(angle.cos());
+            output[1] = f64_to_f32_ieee(angle.sin());
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[expect(
@@ -9851,6 +9869,64 @@ const fn can_fuse_conv1d_silu_l2_norm_k4_d128(geometry: &GraphGeometry) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rope_frequency_plan_matches_uncached_f64() -> Result<(), Box<dyn std::error::Error>> {
+        for (sections, base) in [([16, 8, 8, 0], 10_000.0_f32), ([9, 4, 3, 16], 1_000_000.0)] {
+            let plan = RopeFrequencyPlan::new(64, sections, base)?;
+            let mut actual = [0.0_f32; 64];
+            for positions in [[0_u32; 4], [63, 63, 63, 0], [127, 511, 1023, u32::MAX]] {
+                let [x, y, z, w] = positions;
+                plan.fill(
+                    [
+                        usize::try_from(x)?,
+                        usize::try_from(y)?,
+                        usize::try_from(z)?,
+                        usize::try_from(w)?,
+                    ],
+                    &mut actual,
+                )?;
+                for pair in 0_u32..32 {
+                    let index = usize::try_from(pair)?;
+                    let sector = index % 3;
+                    let position = if index / 3 < sections[sector] {
+                        positions[sector]
+                    } else {
+                        positions[3]
+                    };
+                    let exponent = f64::from(pair * 2) / 64.0;
+                    let angle = f64::from(position) * (1.0_f64 / f64::from(base).powf(exponent));
+                    assert_eq!(
+                        actual[index * 2].to_bits(),
+                        f64_to_f32_ieee(angle.cos()).to_bits()
+                    );
+                    assert_eq!(
+                        actual[index * 2 + 1].to_bits(),
+                        f64_to_f32_ieee(angle.sin()).to_bits()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rope_frequency_plan_checks_output_width_and_used_positions() -> Result<(), Error> {
+        let plan = RopeFrequencyPlan::new(48, [8, 8, 8, 0], 10_000.0)?;
+        assert!(matches!(
+            plan.fill([0; 4], &mut [0.0; 47]),
+            Err(Error::InvalidInput(_))
+        ));
+        if let Ok(too_large) = usize::try_from(u64::from(u32::MAX) + 1) {
+            let mut actual = [0.0; 48];
+            plan.fill([0, 1, 2, too_large], &mut actual)?;
+            assert!(matches!(
+                plan.fill([0, 1, too_large, 0], &mut actual),
+                Err(Error::ResourceLimit(_))
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn tdr_chunk_policy_validates_bounds_and_partitions_layers() -> Result<(), Error> {

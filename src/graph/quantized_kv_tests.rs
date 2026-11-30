@@ -2457,3 +2457,53 @@ fn assign_causal_balanced_items_balances_work_across_workers() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn causal_balanced_order_matches_stable_order_with_ties() -> Result<()> {
+    let costs: [usize; 96] = std::array::from_fn(|index| index % 5);
+    let token_starts: [usize; 96] = std::array::from_fn(|index| index % 3);
+    let kv_heads: [usize; 96] = std::array::from_fn(|index| index % 2);
+    let mut expected: Vec<_> = (0..costs.len()).collect();
+    expected.sort_by_key(|&index| {
+        (
+            std::cmp::Reverse(costs[index]),
+            token_starts[index],
+            kv_heads[index],
+        )
+    });
+    let mut order = Vec::new();
+    let mut assigned = [0; 96];
+    let mut counts = [0; MAX_ROW_WORKERS];
+    assign_causal_balanced_items_with_order(
+        &costs,
+        &token_starts,
+        &kv_heads,
+        8,
+        &mut assigned,
+        &mut counts,
+        &mut order,
+    )?;
+    assert_eq!(order, expected);
+    Ok(())
+}
+
+#[test]
+fn causal_balanced_scratch_reserves_before_refilling_growing_tiles() -> Result<()> {
+    let mut scratch = CausalScheduleScratch::default();
+    for count in [8, 15, 16, 9, 32, 17] {
+        let actual = prepare_causal_balanced_schedule(&mut scratch, count, 13, 4, 1536, 8)?;
+        let mut fresh = CausalScheduleScratch::default();
+        let expected = prepare_causal_balanced_schedule(&mut fresh, count, 13, 4, 1536, 8)?;
+        assert_eq!(actual.used_workers, expected.used_workers);
+        assert_eq!(actual.counts, expected.counts);
+        assert_eq!(actual.worker_out_elems, expected.worker_out_elems);
+        assert_eq!(scratch.item_offsets, fresh.item_offsets);
+        assert_eq!(scratch.order, fresh.order);
+    }
+
+    let needed = scratch.ordered.capacity() + 1;
+    clear_and_reserve(&mut scratch.ordered, needed)?;
+    assert!(scratch.ordered.is_empty());
+    assert!(scratch.ordered.capacity() >= needed);
+    Ok(())
+}

@@ -233,6 +233,12 @@ struct ResidentProjection {
     host_released: bool,
 }
 
+struct F32ProjectionBinding {
+    columns: usize,
+    rows: usize,
+    resident_index: Option<usize>,
+}
+
 struct ResidentCache {
     projections: Vec<ResidentProjection>,
     // Sorted indirection keeps projection indices stable while new sources are
@@ -766,13 +772,50 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
     }
 
     fn tensor_dimensions(&self, tensor: &Tensor) -> Result<(usize, usize)> {
-        if let Some(cache) = &self.residency
-            && let Some(index) = cache.find(tensor)
-            && cache.projections[index].host_released
-        {
-            return released_tensor_dimensions(tensor);
+        self.tensor_binding(tensor)
+            .map(|binding| (binding.columns, binding.rows))
+    }
+
+    fn tensor_binding(&self, tensor: &Tensor) -> Result<F32ProjectionBinding> {
+        let resident = self
+            .residency
+            .as_ref()
+            .and_then(|cache| cache.find(tensor).map(|index| (cache, index)));
+        let (columns, rows) =
+            if resident.is_some_and(|(cache, index)| cache.projections[index].host_released) {
+                released_tensor_dimensions(tensor)?
+            } else {
+                source_tensor_dimensions(tensor)?
+            };
+        Ok(F32ProjectionBinding {
+            columns,
+            rows,
+            resident_index: resident.map(|(_, index)| index),
+        })
+    }
+
+    fn admit_f32_projection(&self, tensor: &Tensor) -> Option<F32ProjectionBinding> {
+        if let Some(allowed) = &self.allowed_tensors {
+            let key = selected_tensor_key(tensor);
+            let (min_addr, max_addr) = self.allowed_addr_range;
+            if key.0 < min_addr || key.0 > max_addr {
+                return None;
+            }
+            let idx = allowed
+                .binary_search_by(|candidate| selected_tensor_key(candidate).cmp(&key))
+                .ok()?;
+            let candidate = &allowed[idx];
+            if !bonsai_prism_runtime::model::TensorBytes::ptr_eq(&candidate.data, &tensor.data)
+                || candidate.kind != tensor.kind
+                || candidate.dimensions != tensor.dimensions
+                || candidate.name != tensor.name
+            {
+                return None;
+            }
         }
-        source_tensor_dimensions(tensor)
+        let binding = self.tensor_binding(tensor).ok()?;
+        let bytes = self.payload_bytes(binding.columns, binding.rows)?;
+        (bytes <= self.maximum_owned_payload_bytes).then_some(binding)
     }
 
     fn prewarm_tensor_with_scratch(
@@ -1097,7 +1140,9 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             return None;
         }
         let cache = self.residency.as_ref()?;
-        let (columns, _) = self.tensor_dimensions(tensors[0]).ok()?;
+        let &[columns, _] = tensors[0].dimensions.as_slice() else {
+            return None;
+        };
         if columns > self.maximum_columns {
             return None;
         }
@@ -1108,19 +1153,19 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         let mut cached_indices = [None; 3];
         let mut uncached_sizes = [0_usize; 3];
         for (member, &tensor) in tensors.iter().enumerate() {
-            if !self.supports_f32(tensor) {
-                return None;
-            }
-            let (cols, rows) = self.tensor_dimensions(tensor).ok()?;
-            if cols != columns || rows > self.maximum_rows || !rows.is_multiple_of(32) {
+            let F32ProjectionBinding {
+                columns: member_columns,
+                rows,
+                resident_index,
+            } = self.admit_f32_projection(tensor)?;
+            if member_columns != columns || rows > self.maximum_rows || !rows.is_multiple_of(32) {
                 return None;
             }
             rows_per_member[member] = rows;
             let out_bytes = rows.checked_mul(4)?;
             total_output_bytes = total_output_bytes.checked_add(out_bytes)?;
-            let cached = cache.find(tensor);
-            cached_indices[member] = cached;
-            if cached.is_none() {
+            cached_indices[member] = resident_index;
+            if resident_index.is_none() {
                 let packed = rows
                     .checked_mul(36)
                     .and_then(|b| b.checked_mul(columns / 128))?;
@@ -2319,23 +2364,28 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             .is_some_and(|(_, rows, _)| rows[0] == rows[1])
     }
 
+    fn admit_f32_ffn_down(
+        &self,
+        down: &Tensor,
+        hidden: usize,
+        ffn_dim: usize,
+    ) -> Option<F32ProjectionBinding> {
+        let binding = self.admit_f32_projection(down)?;
+        (binding.columns == ffn_dim
+            && binding.rows == hidden
+            && binding.columns <= self.maximum_columns
+            && binding.rows <= self.maximum_rows
+            && binding.rows.is_multiple_of(32))
+        .then_some(binding)
+    }
+
     fn supports_f32_ffn_chain_inner(&self, tensors: [&Tensor; 3]) -> bool {
         let [gate, up, down] = tensors;
         let Some((hidden, gate_up_rows, _)) = self.validate_f32_group(&[gate, up]) else {
             return false;
         };
         let ffn_dim = gate_up_rows[0];
-        if gate_up_rows[1] != ffn_dim || !self.supports_f32(down) {
-            return false;
-        }
-        let Ok((down_cols, down_rows)) = self.tensor_dimensions(down) else {
-            return false;
-        };
-        down_cols == ffn_dim
-            && down_rows == hidden
-            && down_cols <= self.maximum_columns
-            && down_rows <= self.maximum_rows
-            && down_rows.is_multiple_of(32)
+        gate_up_rows[1] == ffn_dim && self.admit_f32_ffn_down(down, hidden, ffn_dim).is_some()
     }
 
     fn supports_f32_ffn_chain_lora_inner(&self, tensors: [&Tensor; 3]) -> bool {
@@ -2620,13 +2670,9 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
     fn prepare_ffn_chain_residency(
         &mut self,
         tensors: [&Tensor; 3],
-        mut cached: [Option<usize>; 3],
+        cached: [Option<usize>; 3],
         token_count: u64,
     ) -> Result<[usize; 3]> {
-        cached[2] = self
-            .residency
-            .as_ref()
-            .and_then(|cache| cache.find(tensors[2]));
         let mut weights = Vec::new();
         let mut indices = [0; 3];
         for (member, tensor) in tensors.into_iter().enumerate() {
@@ -2681,25 +2727,19 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             ));
         }
         let [gate, up, down] = tensors;
-        let Some((hidden, gate_up_rows, cached_gate_up)) = self.validate_f32_group(&[gate, up])
-        else {
+        let Some((hidden, gate_up_rows, mut cached)) = self.validate_f32_group(&[gate, up]) else {
             return Err(invalid(
                 "unsupported native Q2 Hexagon fused FFN chain projection group",
             ));
         };
         let ffn_dim = gate_up_rows[0];
-        if gate_up_rows[1] != ffn_dim || activation.len() != hidden || !self.supports_f32(down) {
+        if gate_up_rows[1] != ffn_dim || activation.len() != hidden {
             return Err(invalid("unsupported native Q2 Hexagon projection contract"));
         }
-        let (down_cols, down_rows) = self.tensor_dimensions(down)?;
-        if down_cols != ffn_dim
-            || down_rows != hidden
-            || down_cols > self.maximum_columns
-            || down_rows > self.maximum_rows
-            || !down_rows.is_multiple_of(32)
-        {
+        let Some(down_binding) = self.admit_f32_ffn_down(down, hidden, ffn_dim) else {
             return Err(invalid("unsupported native Q2 Hexagon projection contract"));
-        }
+        };
+        cached[2] = down_binding.resident_index;
         if let Some(res) = residual {
             if res.len() != hidden {
                 return Err(invalid("mismatched FFN chain residual length"));
@@ -2722,7 +2762,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             }
         }
         finite_slice(activation)?;
-        let indices = self.prepare_ffn_chain_residency(tensors, cached_gate_up, 1)?;
+        let indices = self.prepare_ffn_chain_residency(tensors, cached, 1)?;
         if output.len() != hidden {
             output.clear();
             output
@@ -2805,28 +2845,19 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             return Ok(());
         }
         let [gate, up, down] = tensors;
-        let Some((hidden, gate_up_rows, cached_gate_up)) = self.validate_f32_group(&[gate, up])
-        else {
+        let Some((hidden, gate_up_rows, mut cached)) = self.validate_f32_group(&[gate, up]) else {
             return Err(invalid(
                 "unsupported native Q2 Hexagon fused FFN chain projection group",
             ));
         };
         let ffn_dim = gate_up_rows[0];
-        if gate_up_rows[1] != ffn_dim
-            || activations.iter().any(|act| act.len() != hidden)
-            || !self.supports_f32(down)
-        {
+        if gate_up_rows[1] != ffn_dim || activations.iter().any(|act| act.len() != hidden) {
             return Err(invalid("unsupported native Q2 Hexagon projection contract"));
         }
-        let (down_cols, down_rows) = self.tensor_dimensions(down)?;
-        if down_cols != ffn_dim
-            || down_rows != hidden
-            || down_cols > self.maximum_columns
-            || down_rows > self.maximum_rows
-            || !down_rows.is_multiple_of(32)
-        {
+        let Some(down_binding) = self.admit_f32_ffn_down(down, hidden, ffn_dim) else {
             return Err(invalid("unsupported native Q2 Hexagon projection contract"));
-        }
+        };
+        cached[2] = down_binding.resident_index;
         if let Some(residuals) = residuals {
             for res in residuals {
                 if res.len() != hidden {
@@ -2847,11 +2878,8 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         for activation in activations {
             finite_slice(activation)?;
         }
-        let indices = self.prepare_ffn_chain_residency(
-            tensors,
-            cached_gate_up,
-            u64::try_from(activations.len())?,
-        )?;
+        let indices =
+            self.prepare_ffn_chain_residency(tensors, cached, u64::try_from(activations.len())?)?;
         for output in outputs.iter_mut() {
             if output.len() != hidden {
                 output.clear();
@@ -2976,30 +3004,7 @@ impl<S: NativeQ2Submitter> Pq2ProjectionExecutor for NativeQ2Executor<S> {
     }
 
     fn supports_f32(&self, tensor: &Tensor) -> bool {
-        if let Some(allowed) = &self.allowed_tensors {
-            let addr = tensor.data.as_ptr().addr();
-            let (min_addr, max_addr) = self.allowed_addr_range;
-            if addr < min_addr || addr > max_addr {
-                return false;
-            }
-            let Ok(idx) = allowed.binary_search_by(|candidate| {
-                selected_tensor_key(candidate).cmp(&selected_tensor_key(tensor))
-            }) else {
-                return false;
-            };
-            let candidate = &allowed[idx];
-            if !bonsai_prism_runtime::model::TensorBytes::ptr_eq(&candidate.data, &tensor.data)
-                || candidate.kind != tensor.kind
-                || candidate.dimensions != tensor.dimensions
-                || candidate.name != tensor.name
-            {
-                return false;
-            }
-        }
-        self.tensor_dimensions(tensor).is_ok_and(|(columns, rows)| {
-            self.payload_bytes(columns, rows)
-                .is_some_and(|bytes| bytes <= self.maximum_owned_payload_bytes)
-        })
+        self.admit_f32_projection(tensor).is_some()
     }
 
     fn release_host_weight_binding(
@@ -8816,6 +8821,32 @@ mod tests {
         forged.data = TensorBytes::default();
         assert!(!executor.has_released_host_weight(&forged));
         assert!(!executor.supports_f32(&forged));
+        assert!(!executor.supports_f32_group(&[&forged, &up]));
+        let mut forged_down = down.clone();
+        forged_down.name.push_str("-unselected");
+        assert!(executor.has_released_host_weight(&forged_down));
+        assert!(!executor.supports_f32_ffn_chain([&gate, &up, &forged_down]));
+        let before = executor.residency_statistics();
+        let queue_writes = executor.queue_writes_attempted();
+        let mut chain_out = vec![1.0_f32; 128];
+        assert!(
+            executor
+                .project_f32_ffn_chain_common(
+                    [&gate, &up, &forged_down],
+                    &act,
+                    Some(&res),
+                    Some(64),
+                    None,
+                    &mut chain_out,
+                )
+                .is_err()
+        );
+        assert_eq!(chain_out, vec![1.0_f32; 128]);
+        assert_eq!(
+            executor.residency_statistics().cache_hits,
+            before.cache_hits
+        );
+        assert_eq!(executor.queue_writes_attempted(), queue_writes);
         let mut forged_out = Vec::new();
         assert!(
             executor

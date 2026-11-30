@@ -5024,7 +5024,7 @@ mod native {
         }
     }
 
-    trait GroupValueScales {
+    trait GroupValueScales: Copy {
         fn weighted<const H: usize>(
             &self,
             row: &[u8],
@@ -7666,7 +7666,7 @@ mod tests {
         let centroids = codebook();
         for (scale, weight) in [(f32::NAN, 0.25), (-0.0, f32::INFINITY), (2.0, f32::MAX)] {
             let mut records = vec![0_u8; ROWS * ROW_STRIDE];
-            for row in records.chunks_exact_mut(ROW_STRIDE) {
+            for row in records.as_chunks_mut::<ROW_STRIDE>().0 {
                 row[..CODE_OFFSET].copy_from_slice(&1.0_f32.to_le_bytes());
             }
             let last_offset = (ROWS - 1) * ROW_STRIDE;

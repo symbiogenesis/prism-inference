@@ -12822,20 +12822,13 @@ pub(super) fn gdn_step_eight_rows_provisional(
         .zip(values.as_chunks::<2>().0)
         .zip(outputs.as_chunks_mut::<2>().0)
     {
-        let (p0, p1) = previous.split_at(width);
-        let (s0, s1) = states.split_at_mut(width);
+        let previous = previous.split_at(width).into();
+        let states = states.split_at_mut(width).into();
         // SAFETY: ARMv8-A supplies baseline NEON. Each pair contains two
         // exact-width rows and splitting the state pair keeps stores disjoint.
         if !unsafe {
             gdn_step_two_rows_pinned_neon_impl(
-                [p0, p1],
-                [s0, s1],
-                key,
-                query,
-                decay,
-                *values,
-                beta,
-                output,
+                previous, states, key, query, decay, *values, beta, output,
             )
         } {
             return None;

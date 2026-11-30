@@ -1715,6 +1715,25 @@ impl AdrenoVulkanDevice {
         self.read_buffer_f32_at(id, 0, dst)
     }
 
+    /// Replaces `dst` with `len` downloaded floats without first filling their storage.
+    /// Leaves the vector empty on error and retains its allocation for the next read.
+    pub(crate) fn read_buffer_f32_into(
+        &self,
+        id: BufferId,
+        len: usize,
+        dst: &mut Vec<f32>,
+    ) -> Result<(), Error> {
+        dst.clear();
+        let byte_len = len
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| Error::InvalidInput("download byte length overflow".to_owned()))?;
+        dst.try_reserve_exact(len)
+            .map_err(|_| Error::ResourceLimit("download float allocation failed".to_owned()))?;
+        self.with_mapped_slice_mut(id, 0, byte_len, false, true, |src| {
+            append_mapped_f32(dst, src.as_chunks::<4>().0);
+        })
+    }
+
     /// Returns the allocated byte capacity of `id`.
     ///
     /// # Errors
@@ -3627,9 +3646,45 @@ fn fallback_wait_idle_on_drain_error(
     }
 }
 
+fn append_mapped_f32(dst: &mut Vec<f32>, src: &[[u8; 4]]) {
+    let len = dst.len() + src.len();
+    let spare = &mut dst.spare_capacity_mut()[..src.len()];
+    #[cfg(target_endian = "little")]
+    // SAFETY: Both slices cover exactly the same byte count. The source is
+    // mapped GPU memory and the destination is independent vector storage.
+    // All four-byte bit patterns represent valid f32 values.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            src.as_ptr().cast::<u8>(),
+            spare.as_mut_ptr().cast::<u8>(),
+            size_of_val(src),
+        );
+    }
+    #[cfg(not(target_endian = "little"))]
+    for (slot, &bytes) in spare.iter_mut().zip(src) {
+        slot.write(f32::from_le_bytes(bytes));
+    }
+    // SAFETY: The copy or conversion initialized the entire appended range.
+    unsafe { dst.set_len(len) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_floats_initialize_reused_capacity_with_exact_bits() {
+        let bits = [0_u32, 0x8000_0000, 1, 0x3f80_0000, 0x7f80_0000, 0x7fc0_1234];
+        let mut output = vec![1.0_f32; bits.len()];
+        let ptr = output.as_ptr();
+        output.clear();
+        append_mapped_f32(&mut output, &bits.map(u32::to_le_bytes));
+        assert_eq!(output.as_ptr(), ptr);
+        assert_eq!(output.len(), bits.len());
+        for (value, expected) in output.iter().zip(bits) {
+            assert_eq!(value.to_bits(), expected);
+        }
+    }
 
     #[test]
     fn forbidden_vk_env_names_are_rejected_case_insensitively() {

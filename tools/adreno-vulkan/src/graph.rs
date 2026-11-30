@@ -4022,8 +4022,11 @@ impl VulkanBatchedGraphExecutor {
             match target {
                 TileOutputTarget::None => {}
                 TileOutputTarget::Logits(dst) => {
-                    dst.resize(self.geometry.vocabulary, 0.0_f32);
-                    self.device.read_buffer_f32(self.scratch.logits, dst)?;
+                    self.device.read_buffer_f32_into(
+                        self.scratch.logits,
+                        self.geometry.vocabulary,
+                        dst,
+                    )?;
                 }
                 TileOutputTarget::Argmax(out_tok) => {
                     let mut raw = [0_u8; 12];

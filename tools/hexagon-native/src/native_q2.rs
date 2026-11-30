@@ -2148,20 +2148,6 @@ pub(crate) fn image_ffn_swiglu_multi2_resident_for_profile(
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "Used by full intra-layer FFN VTCM chain packet construction and verification"
-)]
-pub(crate) struct FfnFullChainLayout {
-    pub(crate) output_offset: usize,
-    pub(crate) lora_out_offset: Option<usize>,
-    pub(crate) output_end: usize,
-    pub(crate) n_bufs: u32,
-    pub(crate) n_tensors: u32,
-    pub(crate) n_ops: u32,
-}
-
 #[allow(
     dead_code,
     reason = "Keep F32 2D tensor descriptor fields together for intra-layer VTCM chains"
@@ -2206,98 +2192,44 @@ fn write_f32_2d_tensor_desc(
     Ok(())
 }
 
-/// Build a full intra-layer FFN `dspqueue` packet:
-/// `OP_MUL_MAT(gate)` + `OP_MUL_MAT(up)` + `HTP_OP_GLU_SWIGLU` +
-/// optional `HTP_OP_HADAMARD` + `OP_MUL_MAT(down)` + optional `HTP_OP_ADD(residual)`
-/// with VTCM intermediate residency chaining across all stages.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep full intra-layer FFN 4/5/6-op packet inputs together"
-)]
-pub(crate) fn image_ffn_full_chain_resident_for_profile(
-    profile: crate::HtpArchProfile,
-    bytes: &mut [u8],
-    base: u64,
-    fd: u32,
-    arena_start: usize,
-    extra_arenas: &[HtpBufferDesc],
-    gate_handle: &NativeQ2WeightHandle,
-    up_handle: &NativeQ2WeightHandle,
-    down_handle: &NativeQ2WeightHandle,
-    activation: &[f32],
-    residual: Option<&[f32]>,
-    hadamard_block_size: Option<u32>,
-) -> Result<FfnFullChainLayout, Error> {
-    let active = image_ffn_full_chain_resident_batch(
-        profile,
-        bytes,
-        base,
-        fd,
-        arena_start,
-        extra_arenas,
-        gate_handle,
-        up_handle,
-        down_handle,
-        [activation],
-        [residual],
-        hadamard_block_size,
-        None,
-    )?;
-    Ok(FfnFullChainLayout {
-        output_offset: active.output_offsets[0],
-        lora_out_offset: active.lora_out_offsets[0],
-        output_end: active.output_end,
-        n_bufs: active.n_bufs,
-        n_tensors: active.n_tensors,
-        n_ops: active.n_ops,
-    })
+/// Holds the immutable inputs checked before the native session imports any arenas.
+pub(crate) struct FfnChainInputs<'a, const B: usize> {
+    hidden: usize,
+    ffn_dim: usize,
+    activations: [&'a [f32]; B],
+    residuals: [Option<&'a [f32]>; B],
+    lora_a: Option<&'a [f32]>,
 }
 
-/// Build a full intra-layer FFN `dspqueue` packet with an inline `F32` `ffn_down`
-/// rank-one `LoRA` A dot side-branch (`lora_a · SwiGLU(gate(x), up(x))`) before
-/// optional `HTP_OP_HADAMARD` + `OP_MUL_MAT(down)` + optional `HTP_OP_ADD(residual)`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep full intra-layer FFN + LoRA A side-branch packet inputs together"
-)]
-pub(crate) fn image_ffn_full_chain_resident_lora_for_profile(
-    profile: crate::HtpArchProfile,
-    bytes: &mut [u8],
-    base: u64,
-    fd: u32,
-    arena_start: usize,
-    extra_arenas: &[HtpBufferDesc],
-    gate_handle: &NativeQ2WeightHandle,
-    up_handle: &NativeQ2WeightHandle,
-    down_handle: &NativeQ2WeightHandle,
-    activation: &[f32],
-    residual: Option<&[f32]>,
-    hadamard_block_size: Option<u32>,
-    lora_a: &[f32],
-) -> Result<FfnFullChainLayout, Error> {
-    let active = image_ffn_full_chain_resident_batch(
-        profile,
-        bytes,
-        base,
-        fd,
-        arena_start,
-        extra_arenas,
-        gate_handle,
-        up_handle,
-        down_handle,
-        [activation],
-        [residual],
-        hadamard_block_size,
-        Some(lora_a),
-    )?;
-    Ok(FfnFullChainLayout {
-        output_offset: active.output_offsets[0],
-        lora_out_offset: active.lora_out_offsets[0],
-        output_end: active.output_end,
-        n_bufs: active.n_bufs,
-        n_tensors: active.n_tensors,
-        n_ops: active.n_ops,
-    })
+impl<'a, const B: usize> FfnChainInputs<'a, B> {
+    pub(crate) fn new(
+        gate_handle: &NativeQ2WeightHandle,
+        activations: [&'a [f32]; B],
+        residuals: [Option<&'a [f32]>; B],
+        lora_a: Option<&'a [f32]>,
+    ) -> Result<Self, Error> {
+        let hidden = gate_handle.columns;
+        let ffn_dim = gate_handle.rows;
+        if !matches!(B, 1 | 2)
+            || activations
+                .iter()
+                .any(|act| act.len() != hidden || !is_finite_f32_slice(act))
+            || residuals.iter().any(|res| {
+                res.is_some() != residuals[0].is_some()
+                    || res.is_some_and(|res| res.len() != hidden || !is_finite_f32_slice(res))
+            })
+            || lora_a.is_some_and(|a| B != 1 || a.len() != ffn_dim || !is_finite_f32_slice(a))
+        {
+            return Err(Error::Contract);
+        }
+        Ok(Self {
+            hidden,
+            ffn_dim,
+            activations,
+            residuals,
+            lora_a,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2310,11 +2242,15 @@ pub(crate) struct FfnFullChainBatchLayout<const B: usize> {
     pub(crate) n_ops: u32,
 }
 
+/// Build gate, up, SwiGLU and down in one resident packet with VTCM
+/// intermediates. A single-token packet also supports a rank-one LoRA dot
+/// side branch. Hadamard and residual addition are optional in both variants.
 #[expect(
+    clippy::too_many_lines,
     clippy::too_many_arguments,
-    reason = "Keep two-token FFN chain packet inputs together"
+    reason = "Keep exact per-token FFN descriptors, checked offsets and index rebasing in one bounded packet builder"
 )]
-pub(crate) fn image_ffn_full_chain_resident_multi2_for_profile(
+pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
     profile: crate::HtpArchProfile,
     bytes: &mut [u8],
     base: u64,
@@ -2322,66 +2258,25 @@ pub(crate) fn image_ffn_full_chain_resident_multi2_for_profile(
     arena_start: usize,
     extra_arenas: &[HtpBufferDesc],
     handles: [&NativeQ2WeightHandle; 3],
-    activations: [&[f32]; 2],
-    residuals: [Option<&[f32]>; 2],
+    inputs: &FfnChainInputs<'_, B>,
     hadamard_block_size: Option<u32>,
-) -> Result<FfnFullChainBatchLayout<2>, Error> {
-    image_ffn_full_chain_resident_batch(
-        profile,
-        bytes,
-        base,
-        fd,
-        arena_start,
-        extra_arenas,
-        handles[0],
-        handles[1],
-        handles[2],
+) -> Result<FfnFullChainBatchLayout<B>, Error> {
+    let [gate_handle, up_handle, down_handle] = handles;
+    let &FfnChainInputs {
+        hidden,
+        ffn_dim,
         activations,
         residuals,
-        hadamard_block_size,
-        None,
-    )
-}
-
-#[expect(
-    clippy::too_many_lines,
-    clippy::too_many_arguments,
-    reason = "Keep exact per-token FFN descriptors, checked offsets and index rebasing in one bounded packet builder"
-)]
-fn image_ffn_full_chain_resident_batch<const B: usize>(
-    profile: crate::HtpArchProfile,
-    bytes: &mut [u8],
-    base: u64,
-    fd: u32,
-    arena_start: usize,
-    extra_arenas: &[HtpBufferDesc],
-    gate_handle: &NativeQ2WeightHandle,
-    up_handle: &NativeQ2WeightHandle,
-    down_handle: &NativeQ2WeightHandle,
-    activations: [&[f32]; B],
-    residuals: [Option<&[f32]>; B],
-    hadamard_block_size: Option<u32>,
-    lora_a: Option<&[f32]>,
-) -> Result<FfnFullChainBatchLayout<B>, Error> {
-    let hidden = gate_handle.columns;
-    let ffn_dim = gate_handle.rows;
-    if up_handle.columns != hidden
+        lora_a,
+    } = inputs;
+    if gate_handle.columns != hidden
+        || gate_handle.rows != ffn_dim
+        || up_handle.columns != hidden
         || up_handle.rows != ffn_dim
         || down_handle.columns != ffn_dim
         || down_handle.rows != hidden
         || !hidden.is_multiple_of(128)
         || !ffn_dim.is_multiple_of(128)
-        || !matches!(B, 1 | 2)
-        || activations
-            .iter()
-            .any(|act| act.len() != hidden || !is_finite_f32_slice(act))
-        || residuals
-            .iter()
-            .any(|res| res.is_some_and(|res| res.len() != hidden || !is_finite_f32_slice(res)))
-        || residuals
-            .iter()
-            .any(|res| res.is_some() != residuals[0].is_some())
-        || lora_a.is_some_and(|a| B != 1 || a.len() != ffn_dim || !is_finite_f32_slice(a))
     {
         return Err(Error::Contract);
     }
@@ -2416,7 +2311,6 @@ fn image_ffn_full_chain_resident_batch<const B: usize>(
     if arena_start > allocation || arena_start < 4096 {
         return Err(Error::Contract);
     }
-    let handles = [gate_handle, up_handle, down_handle];
     let mut extra_buf_count = 0_usize;
     let mut batch_extra_arena_indices = [0_u16; 3];
     let mut batch_extra_descs = [HtpBufferDesc {
@@ -3409,6 +3303,39 @@ mod tests {
     }
 
     #[test]
+    fn native_q2_validated_ffn_inputs_bind_packet_geometry() -> Result<(), Error> {
+        let mut registry = NativeQ2WeightRegistry::new(65_536)?;
+        let smaller = registry
+            .prepare_validated(128, 128, 4608)?
+            .ok_or(Error::Contract)?;
+        let gate = registry
+            .prepare_validated(256, 128, 9216)?
+            .ok_or(Error::Contract)?;
+        let down = registry
+            .prepare_validated(128, 256, 9216)?
+            .ok_or(Error::Contract)?;
+        let activation = [1.0_f32; 128];
+        let inputs = FfnChainInputs::new(&smaller, [&activation], [None], None)?;
+        let mut image = vec![0xa5_u8; 32_768];
+        assert!(
+            image_ffn_full_chain_resident_batch(
+                crate::HtpArchProfile::v81(),
+                &mut image,
+                0x1000_0000,
+                7,
+                8192,
+                &[],
+                [&gate, &gate, &down],
+                &inputs,
+                None,
+            )
+            .is_err()
+        );
+        assert!(image.iter().all(|&byte| byte == 0xa5));
+        Ok(())
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "Compare every paired chain descriptor with the original single-token builder and reject insufficient scratch"
@@ -3444,7 +3371,16 @@ mod tests {
                 (Some(64), true, 6, 17),
             ] {
                 let mut paired = vec![0_u8; arena_start + 16_384];
-                let pair = image_ffn_full_chain_resident_multi2_for_profile(
+                let inputs = FfnChainInputs::new(
+                    &handle,
+                    [&activation0, &activation1],
+                    [
+                        add.then_some(residual0.as_slice()),
+                        add.then_some(residual1.as_slice()),
+                    ],
+                    None,
+                )?;
+                let pair = image_ffn_full_chain_resident_batch(
                     crate::HtpArchProfile::v81(),
                     &mut paired,
                     0x1000_0000,
@@ -3452,11 +3388,7 @@ mod tests {
                     arena_start,
                     extra,
                     [&handle; 3],
-                    [&activation0, &activation1],
-                    [
-                        add.then_some(residual0.as_slice()),
-                        add.then_some(residual1.as_slice()),
-                    ],
+                    &inputs,
                     hadamard,
                 )?;
                 assert_eq!(
@@ -3478,24 +3410,21 @@ mod tests {
                     let residual =
                         add.then_some([residual0.as_slice(), residual1.as_slice()][token]);
                     let mut single = vec![0_u8; paired.len()];
-                    let original = image_ffn_full_chain_resident_for_profile(
+                    let original = image_ffn_full_chain_resident_batch(
                         crate::HtpArchProfile::v81(),
                         &mut single,
                         0x1000_0000,
                         7,
                         arena_start,
                         extra,
-                        &handle,
-                        &handle,
-                        &handle,
-                        activation,
-                        residual,
+                        [&handle; 3],
+                        &FfnChainInputs::new(&handle, [activation], [residual], None)?,
                         hadamard,
                     )?;
                     let tensor_base = buffers * 24 + token * member_tensors * 56;
                     let ops_base =
                         buffers * 24 + 2 * member_tensors * 56 + token * member_ops * 232;
-                    let shift = pair.output_offsets[token] - original.output_offset;
+                    let shift = pair.output_offsets[token] - original.output_offsets[0];
                     for index in 0..member_tensors {
                         let offset = tensor_base + index * 56;
                         let mut descriptor: [u8; 56] = paired[offset..offset + 56]
@@ -3550,7 +3479,7 @@ mod tests {
                 }
                 let mut insufficient = vec![0_u8; 8192 + 16_384];
                 assert!(
-                    image_ffn_full_chain_resident_multi2_for_profile(
+                    image_ffn_full_chain_resident_batch(
                         crate::HtpArchProfile::v81(),
                         &mut insufficient,
                         0x1000_0000,
@@ -3558,8 +3487,12 @@ mod tests {
                         8192,
                         &[],
                         [&handle; 3],
-                        [&activation0, &activation1],
-                        [None; 2],
+                        &FfnChainInputs::new(
+                            &handle,
+                            [&activation0, &activation1],
+                            [None; 2],
+                            None
+                        )?,
                         hadamard,
                     )
                     .is_err()
@@ -4348,18 +4281,15 @@ mod tests {
             size: 32_768,
             fd: 9,
         }];
-        let chain = image_ffn_full_chain_resident_for_profile(
+        let chain = image_ffn_full_chain_resident_batch(
             crate::HtpArchProfile::v81(),
             &mut arena8,
             0x1000_0000,
             7,
             arena8_start,
             &extra_large,
-            &h_gate128,
-            &h_gate128,
-            &h_down,
-            &activation,
-            Some(&act1),
+            [&h_gate128, &h_gate128, &h_down],
+            &FfnChainInputs::new(&h_gate128, [&activation], [Some(&act1)], None)?,
             Some(64),
         )?;
         assert_eq!(chain.n_bufs, 2);
@@ -4477,31 +4407,31 @@ mod tests {
             (Some(64), true, 7, 20),
         ] {
             let mut arena = vec![0xff_u8; arena_start + 32_768];
-            let layout = image_ffn_full_chain_resident_lora_for_profile(
+            let layout = image_ffn_full_chain_resident_batch(
                 crate::HtpArchProfile::v81(),
                 &mut arena,
                 0x1000_0000,
                 7,
                 arena_start,
                 &[],
-                &h_gate,
-                &h_up,
-                &h_down,
-                &activation,
-                add.then_some(residual.as_slice()),
+                [&h_gate, &h_up, &h_down],
+                &FfnChainInputs::new(
+                    &h_gate,
+                    [&activation],
+                    [add.then_some(residual.as_slice())],
+                    Some(&lora_a),
+                )?,
                 hadamard,
-                &lora_a,
             )?;
             assert_eq!(layout.n_bufs, 1);
             assert_eq!(layout.n_ops, expected_ops);
             assert_eq!(layout.n_tensors, expected_tensors);
-            let lora_off = layout.lora_out_offset.ok_or(Error::Contract)?;
-            assert!(lora_off + 128 <= layout.output_offset);
+            let lora_off = layout.lora_out_offsets[0].ok_or(Error::Contract)?;
+            let output_offset = layout.output_offsets[0];
+            assert!(lora_off + 128 <= output_offset);
             assert!(layout.output_end <= arena_start);
             assert!(!output_valid(&arena[lora_off..lora_off + 128]));
-            assert!(!output_valid(
-                &arena[layout.output_offset..layout.output_offset + 512]
-            ));
+            assert!(!output_valid(&arena[output_offset..output_offset + 512]));
 
             let tensors_base = 24;
             let ops_base =
@@ -4590,45 +4520,10 @@ mod tests {
             }
         }
         // Reject nonfinite lora_a and mismatched length.
-        let mut bad_arena = vec![0_u8; arena_start + 32_768];
         let mut bad_a = lora_a;
         bad_a[17] = f32::NAN;
-        assert!(
-            image_ffn_full_chain_resident_lora_for_profile(
-                crate::HtpArchProfile::v81(),
-                &mut bad_arena,
-                0x1000_0000,
-                7,
-                arena_start,
-                &[],
-                &h_gate,
-                &h_up,
-                &h_down,
-                &activation,
-                None,
-                None,
-                &bad_a,
-            )
-            .is_err()
-        );
-        assert!(
-            image_ffn_full_chain_resident_lora_for_profile(
-                crate::HtpArchProfile::v81(),
-                &mut bad_arena,
-                0x1000_0000,
-                7,
-                arena_start,
-                &[],
-                &h_gate,
-                &h_up,
-                &h_down,
-                &activation,
-                None,
-                None,
-                &bad_a[..127],
-            )
-            .is_err()
-        );
+        assert!(FfnChainInputs::new(&h_gate, [&activation], [None], Some(&bad_a)).is_err());
+        assert!(FfnChainInputs::new(&h_gate, [&activation], [None], Some(&bad_a[..127])).is_err());
         Ok(())
     }
 

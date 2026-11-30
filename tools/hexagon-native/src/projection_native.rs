@@ -1595,18 +1595,15 @@ impl<P: ProgressSink> Session<'_, P> {
                 || rows > max_columns
                 || columns > self.limits.rows
                 || rows > self.limits.rows
-                || activation.len() != columns
                 || output.len() != columns
-                || !native_q2::is_finite_f32_slice(activation)
-                || residual.is_some_and(|values| {
-                    values.len() != columns || !native_q2::is_finite_f32_slice(values)
-                })
-                || lora_a.is_some_and(|values| {
-                    values.len() != rows || !native_q2::is_finite_f32_slice(values)
-                })
             {
                 return Err(self.fail("projection-input-refused-pinned"));
             }
+            let Ok(inputs) =
+                native_q2::FfnChainInputs::new(gate_handle, [activation], [residual], lora_a)
+            else {
+                return Err(self.fail("projection-input-refused-pinned"));
+            };
             for handle in handles {
                 if self.native_resident_weights.range(handle).is_err() {
                     return Err(self.fail("projection-input-refused-pinned"));
@@ -1628,39 +1625,17 @@ impl<P: ProgressSink> Session<'_, P> {
             let image = unsafe {
                 std::slice::from_raw_parts_mut(self.memory.cast::<u8>(), allocation_bytes)
             };
-            let built = if let Some(lora_a) = lora_a {
-                native_q2::image_ffn_full_chain_resident_lora_for_profile(
-                    self.arch_profile,
-                    image,
-                    base,
-                    self.expected.fd,
-                    working_bytes,
-                    &extra_descs[..self.extra_arena_count],
-                    gate_handle,
-                    up_handle,
-                    down_handle,
-                    activation,
-                    residual,
-                    hadamard_block_size,
-                    lora_a,
-                )
-            } else {
-                native_q2::image_ffn_full_chain_resident_for_profile(
-                    self.arch_profile,
-                    image,
-                    base,
-                    self.expected.fd,
-                    working_bytes,
-                    &extra_descs[..self.extra_arena_count],
-                    gate_handle,
-                    up_handle,
-                    down_handle,
-                    activation,
-                    residual,
-                    hadamard_block_size,
-                )
-            };
-            let Ok(active) = built else {
+            let Ok(active) = native_q2::image_ffn_full_chain_resident_batch(
+                self.arch_profile,
+                image,
+                base,
+                self.expected.fd,
+                working_bytes,
+                &extra_descs[..self.extra_arena_count],
+                handles,
+                &inputs,
+                hadamard_block_size,
+            ) else {
                 return Err(self.fail("projection-frame-refused-pinned"));
             };
             if active.n_ops != batch_u32 {
@@ -1725,14 +1700,16 @@ impl<P: ProgressSink> Session<'_, P> {
             // pointer and the exact 12..=20-tensor, 4..=7-op chain geometry.
             let bytes = unsafe {
                 std::slice::from_raw_parts(
-                    self.memory.cast::<u8>().wrapping_add(active.output_offset),
+                    self.memory
+                        .cast::<u8>()
+                        .wrapping_add(active.output_offsets[0]),
                     member_bytes,
                 )
             };
             if !native_q2::copy_and_validate_output(bytes, output) {
                 return Err(self.fail("projection-numeric-refused-pinned"));
             }
-            let lora_dot = if let Some(lora_off) = active.lora_out_offset {
+            let lora_dot = if let Some(lora_off) = active.lora_out_offsets[0] {
                 // SAFETY: exact correlated response validated same FD, active prefix,
                 // pointer and the LoRA side-branch `lora_out[0]` offset inside `output_end`.
                 let lora_bytes = unsafe {
@@ -1822,19 +1799,15 @@ impl<P: ProgressSink> Session<'_, P> {
                 || rows > max_columns
                 || columns > self.limits.rows
                 || rows > self.limits.rows
-                || activations.iter().any(|values| {
-                    values.len() != columns || !native_q2::is_finite_f32_slice(values)
-                })
                 || outputs.iter().any(|values| values.len() != columns)
-                || residuals[0].is_some() != residuals[1].is_some()
-                || residuals.iter().any(|values| {
-                    values.is_some_and(|values| {
-                        values.len() != columns || !native_q2::is_finite_f32_slice(values)
-                    })
-                })
             {
                 return Err(self.fail("projection-input-refused-pinned"));
             }
+            let Ok(inputs) =
+                native_q2::FfnChainInputs::new(gate_handle, activations, residuals, None)
+            else {
+                return Err(self.fail("projection-input-refused-pinned"));
+            };
             for handle in handles {
                 if self.native_resident_weights.range(handle).is_err() {
                     return Err(self.fail("projection-input-refused-pinned"));
@@ -1856,16 +1829,15 @@ impl<P: ProgressSink> Session<'_, P> {
             let image = unsafe {
                 std::slice::from_raw_parts_mut(self.memory.cast::<u8>(), allocation_bytes)
             };
-            let Ok(active) = native_q2::image_ffn_full_chain_resident_multi2_for_profile(
+            let Ok(active) = native_q2::image_ffn_full_chain_resident_batch(
                 self.arch_profile,
                 image,
                 base,
                 self.expected.fd,
                 working_bytes,
                 &extra_descs[..self.extra_arena_count],
-                [gate_handle, up_handle, down_handle],
-                activations,
-                residuals,
+                handles,
+                &inputs,
                 hadamard_block_size,
             ) else {
                 return Err(self.fail("projection-frame-refused-pinned"));

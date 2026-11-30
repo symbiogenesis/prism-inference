@@ -5,6 +5,11 @@ use std::io;
 use std::ops::Deref;
 #[cfg(windows)]
 use std::sync::{Arc, Weak};
+#[cfg(windows)]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 
 #[cfg(windows)]
 use crate::Sha256;
@@ -14,6 +19,66 @@ use crate::mmap_windows::MappingOwner;
 const HASH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(windows)]
 const PREFETCH_WINDOW_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(windows)]
+const MIN_PIPELINED_HASH_BYTES: usize = 4 * PREFETCH_WINDOW_BYTES;
+
+#[cfg(windows)]
+fn hash_mapped_windows(
+    bytes: &[u8],
+    checkpoint: &mut impl FnMut(u64) -> io::Result<()>,
+    mut prefetch_window: impl FnMut(usize, usize),
+) -> io::Result<[u8; 32]> {
+    let mut hash = Sha256::new()?;
+    for (index, chunk) in bytes.chunks(HASH_CHUNK_BYTES).enumerate() {
+        let offset = index * HASH_CHUNK_BYTES;
+        checkpoint(u64::try_from(offset).map_err(io::Error::other)?)?;
+        if offset.is_multiple_of(PREFETCH_WINDOW_BYTES) {
+            prefetch_window(offset, (bytes.len() - offset).min(PREFETCH_WINDOW_BYTES));
+        }
+        hash.update(chunk)?;
+    }
+    checkpoint(u64::try_from(bytes.len()).map_err(io::Error::other)?)?;
+    hash.finish()
+}
+
+#[cfg(windows)]
+fn hash_mapped_windows_pipelined(
+    bytes: &[u8],
+    checkpoint: &mut impl FnMut(u64) -> io::Result<()>,
+    prefetch: &(impl Fn(usize, usize) + Sync),
+) -> io::Result<[u8; 32]> {
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (pending, windows) = mpsc::sync_channel::<(usize, usize)>(1);
+        let worker_finished = &finished;
+        let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || {
+            for (offset, len) in windows {
+                if worker_finished.load(Ordering::Acquire) {
+                    break;
+                }
+                prefetch(offset, len);
+            }
+        }) else {
+            return hash_mapped_windows(bytes, checkpoint, prefetch);
+        };
+        let result = hash_mapped_windows(bytes, checkpoint, |offset, len| {
+            if offset == 0 {
+                prefetch(offset, len);
+            }
+            let next = offset + len;
+            if next < bytes.len() {
+                // Skip an advisory hint if the worker is already busy with its
+                // current and pending windows. Mapped reads still cover every byte.
+                let next_len = (bytes.len() - next).min(PREFETCH_WINDOW_BYTES);
+                let _ = pending.try_send((next, next_len));
+            }
+        });
+        finished.store(true, Ordering::Release);
+        drop(pending);
+        let _ = worker.join();
+        result
+    })
+}
 
 #[cfg(any(windows, test))]
 pub(crate) const fn inward_align_range(
@@ -188,8 +253,9 @@ impl MappedReadOnlyFile {
         }
     }
 
-    /// Computes the SHA-256 digest of the mapped file in 4 MiB chunks with
-    /// OS virtual-memory readahead hints and a per-chunk checkpoint.
+    /// Computes SHA-256 in order with 4 MiB checkpoints and distinct 16 MiB
+    /// read-ahead hints. Large files offer the next window to a bounded worker
+    /// which is joined before returning.
     ///
     /// # Errors
     /// Returns any checkpoint cancellation error or OS SHA-256 error.
@@ -208,19 +274,12 @@ impl MappedReadOnlyFile {
         #[cfg(windows)]
         {
             let bytes = self.as_bytes();
-            let total = bytes.len();
-            let mut hash = Sha256::new()?;
-            let mut offset = 0_usize;
-            while offset < total {
-                let end = offset.saturating_add(HASH_CHUNK_BYTES).min(total);
-                let ahead_end = offset.saturating_add(PREFETCH_WINDOW_BYTES).min(total);
-                self.owner.prefetch_range(offset, ahead_end - offset);
-                checkpoint(u64::try_from(offset).map_err(io::Error::other)?)?;
-                hash.update(&bytes[offset..end])?;
-                offset = end;
+            let prefetch = |offset, len| self.prefetch_range(offset, len);
+            if bytes.len() >= MIN_PIPELINED_HASH_BYTES {
+                hash_mapped_windows_pipelined(bytes, checkpoint, &prefetch)
+            } else {
+                hash_mapped_windows(bytes, checkpoint, prefetch)
             }
-            checkpoint(u64::try_from(total).map_err(io::Error::other)?)?;
-            hash.finish()
         }
     }
 
@@ -366,10 +425,13 @@ mod tests {
             std::process::id()
         ));
         let _guard = TempFile(path.clone());
-        let mut payload = vec![0_u8; 5 * 1024 * 1024 + 123];
-        for (i, byte) in payload.iter_mut().enumerate() {
+        let mut payload = vec![0_u8; MIN_PIPELINED_HASH_BYTES + 123];
+        for (i, byte) in payload.iter_mut().step_by(4093).enumerate() {
             *byte = u8::try_from((i * 131 + 17) & 0xff).map_err(io::Error::other)?;
         }
+        *payload
+            .last_mut()
+            .ok_or_else(|| io::Error::other("missing short tail"))? = 0x79;
         {
             let mut file = File::create(&path)?;
             file.write_all(&payload)?;
@@ -405,6 +467,82 @@ mod tests {
         let mut head = [0_u8; 4];
         recheck.read_exact(&mut head)?;
         assert_eq!(head, payload[..4]);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn mapped_hash_hints_cover_distinct_windows_and_hash_the_short_tail() -> io::Result<()> {
+        let mut payload = vec![0_u8; PREFETCH_WINDOW_BYTES + HASH_CHUNK_BYTES + 3];
+        payload[PREFETCH_WINDOW_BYTES] = 0x9a;
+        let end = payload.len();
+        payload[end - 1] = 0x39;
+        let mut hints = Vec::new();
+        let mut checks = Vec::new();
+        let digest = hash_mapped_windows(
+            &payload,
+            &mut |offset| {
+                checks.push(usize::try_from(offset).map_err(io::Error::other)?);
+                Ok(())
+            },
+            |offset, len| hints.push((offset, len)),
+        )?;
+        assert_eq!(digest, hash_bytes(&payload)?);
+        assert_eq!(
+            hints,
+            [
+                (0, PREFETCH_WINDOW_BYTES),
+                (PREFETCH_WINDOW_BYTES, HASH_CHUNK_BYTES + 3),
+            ]
+        );
+        assert!(
+            checks.into_iter().eq((0..end)
+                .step_by(HASH_CHUNK_BYTES)
+                .chain(std::iter::once(end)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn mapped_hash_keeps_checking_cancellation_with_a_full_hint_queue() -> io::Result<()> {
+        use std::{sync::Mutex, time::Duration};
+
+        let payload = vec![0_u8; 3 * PREFETCH_WINDOW_BYTES + 1];
+        let timeout = Duration::from_secs(5);
+        let (started, wait_for_start) = mpsc::channel();
+        let (cancel, wait_for_cancel) = mpsc::channel();
+        let wait_for_cancel = Mutex::new(wait_for_cancel);
+        let joined = AtomicBool::new(false);
+        let hash = hash_mapped_windows_pipelined(
+            &payload,
+            &mut |offset| {
+                let offset = usize::try_from(offset).map_err(io::Error::other)?;
+                if offset == HASH_CHUNK_BYTES {
+                    wait_for_start
+                        .recv_timeout(timeout)
+                        .map_err(io::Error::other)?;
+                }
+                if offset == 2 * PREFETCH_WINDOW_BYTES + HASH_CHUNK_BYTES {
+                    cancel.send(()).map_err(io::Error::other)?;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                Ok(())
+            },
+            &|offset, _| {
+                if offset == PREFETCH_WINDOW_BYTES {
+                    let _ = started.send(());
+                    joined.store(
+                        wait_for_cancel
+                            .lock()
+                            .is_ok_and(|receiver| receiver.recv_timeout(timeout).is_ok()),
+                        Ordering::Release,
+                    );
+                }
+            },
+        );
+        assert!(hash.is_err_and(|error| error.kind() == io::ErrorKind::Interrupted));
+        assert!(joined.load(Ordering::Acquire));
         Ok(())
     }
 

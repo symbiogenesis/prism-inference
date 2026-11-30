@@ -783,10 +783,22 @@ async fn receive_request<C: AsyncRead + Unpin>(
         bytes
             .try_reserve_exact(length - prefix)
             .map_err(|_| NativeBackendError::Configuration)?;
-        bytes.resize(length, 0);
-        let mut filled = prefix;
-        while filled < length {
-            filled += read_before(client, &mut bytes[filled..], intake_deadline).await?;
+        // Read into spare capacity without zero-filling the unread body.
+        // The allocator can supply excess capacity, so limit the stream as
+        // well as the reservation to the declared request length.
+        let remaining =
+            u64::try_from(length - prefix).map_err(|_| NativeBackendError::Configuration)?;
+        let mut body = client.take(remaining);
+        while bytes.len() < length {
+            ensure_time(intake_deadline)?;
+            let count = timeout_at(intake_deadline, body.read_buf(&mut bytes))
+                .await
+                .map_err(|_| NativeBackendError::Deadline)?
+                .map_err(|_| NativeBackendError::Io)?;
+            ensure_time(intake_deadline)?;
+            if count == 0 {
+                return Err(NativeBackendError::Io);
+            }
         }
         &bytes[..]
     };

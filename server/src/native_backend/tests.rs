@@ -2281,6 +2281,49 @@ fn private_request_failure_diagnostic_contains_only_fixed_error_category() -> Te
 }
 
 #[test]
+fn private_large_body_intake_stops_at_declared_length_and_rejects_truncation() -> TestResult {
+    run(async {
+        let policy = RequestPolicy::new(8080, KEY).map_err(|error| format!("{error:?}"))?;
+        let profile = ModelProfile::default();
+        let sample = pending(true, 128).map_err(|error| format!("{error:?}"))?;
+        let mut body: Value = serde_json::from_slice(&sample.body)?;
+        body["messages"][0]["content"] = json!("雪🌱\n".repeat(MAX_HEADER_BYTES / 2));
+        let body_bytes = serde_json::to_vec(&body)?;
+        assert!(body_bytes.len() > MAX_HEADER_BYTES);
+        let mut wire = request("/v1/chat/completions/input_tokens", &body_bytes, true);
+        let mut truncated = &wire[..wire.len() - 1];
+        assert!(matches!(
+            receive_request(&mut truncated, &policy, &profile, None).await,
+            Err(NativeBackendError::Io)
+        ));
+
+        let tail = b"following bytes";
+        wire.extend_from_slice(tail);
+        let (mut client, mut server) = duplex(4096);
+        let (received, written) = together(
+            async move {
+                let received = receive_request(&mut server, &policy, &profile, None)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+                let mut remaining = [0; b"following bytes".len()];
+                server.read_exact(&mut remaining).await?;
+                assert_eq!(&remaining, tail);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(received)
+            },
+            async move { client.write_all(&wire).await },
+        )
+        .await;
+        let received = received?;
+        written?;
+        assert!(received.route == Route::Count);
+        let accepted: Value =
+            serde_json::from_slice(&received.pending.ok_or("accepted count has no body")?.body)?;
+        assert_eq!(accepted["messages"], body["messages"]);
+        Ok(())
+    })
+}
+
+#[test]
 fn private_uncapped_requests_preserve_header_intake_and_write_limits() -> TestResult {
     run(async {
         let policy = RequestPolicy::new(8080, KEY).map_err(|error| format!("{error:?}"))?;

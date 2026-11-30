@@ -25,6 +25,14 @@ impl CompositeProjectionCounts {
     }
 }
 
+pub(super) enum ProjectionCounts {
+    Composite(CompositeProjectionCounts),
+    #[cfg(windows)]
+    // Counts tracked graph batches. Utility/drain submissions are excluded and
+    // a failed batch sequence can contain additional uncounted submissions.
+    VulkanGraphSubmissions(u64),
+}
+
 pub(super) fn write_generation(
     writer: &mut impl Write,
     succeeded: bool,
@@ -32,7 +40,7 @@ pub(super) fn write_generation(
     prompt_tokens: usize,
     first_text: Option<Duration>,
     timings: Option<&GenerationTimings>,
-    projections: Option<CompositeProjectionCounts>,
+    projections: Option<ProjectionCounts>,
 ) -> io::Result<()> {
     let result = if succeeded { "ok" } else { "failed" };
     write!(
@@ -66,12 +74,17 @@ pub(super) fn write_generation(
     } else {
         write!(writer, " runtime=unavailable-cpu-speculation")?;
     }
-    if let Some(projections) = projections {
-        write!(
+    match projections {
+        Some(ProjectionCounts::Composite(projections)) => write!(
             writer,
             " compositeNpuCompletedProjections={} compositeGpuCompletedProjections={} compositeFaulted={}",
             projections.npu, projections.gpu, projections.faulted
-        )?;
+        )?,
+        #[cfg(windows)]
+        Some(ProjectionCounts::VulkanGraphSubmissions(count)) => {
+            write!(writer, " vulkanTrackedGraphSubmissions={count}")?;
+        }
+        None => {}
     }
     writeln!(writer)
 }
@@ -182,7 +195,7 @@ mod tests {
             100,
             None,
             None,
-            end.completed_since(start),
+            end.completed_since(start).map(ProjectionCounts::Composite),
         )?;
         let summary = String::from_utf8(bytes).map_err(io::Error::other)?;
         assert_eq!(
@@ -190,6 +203,26 @@ mod tests {
             "private-inference-generation result=failed elapsedMicros=6000 promptTokens=100 firstTextMicros=unknown runtime=unavailable-cpu-speculation compositeNpuCompletedProjections=13 compositeGpuCompletedProjections=0 compositeFaulted=true\n"
         );
         assert!(start.completed_since(end).is_none());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vulkan_generation_records_tracked_submissions_on_failure() -> io::Result<()> {
+        let mut bytes = Vec::new();
+        write_generation(
+            &mut bytes,
+            false,
+            Duration::from_millis(6),
+            100,
+            None,
+            Some(&GenerationTimings::default()),
+            Some(ProjectionCounts::VulkanGraphSubmissions(3)),
+        )?;
+        assert_eq!(
+            String::from_utf8(bytes).map_err(io::Error::other)?,
+            "private-inference-generation result=failed elapsedMicros=6000 promptTokens=100 firstTextMicros=unknown runtime=measured entered=false runtimeSucceeded=false runtimeMicros=0 reusedTokens=unknown committedGeneratedTokens=unknown vulkanTrackedGraphSubmissions=3\n"
+        );
         Ok(())
     }
 }

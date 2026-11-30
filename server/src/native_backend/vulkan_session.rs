@@ -72,6 +72,13 @@ mod platform {
             const { RefCell::new(None) };
     }
 
+    fn graph_submission_count() -> Option<u64> {
+        WORKER_VULKAN_RUNTIME.with_borrow(|slot| {
+            let inner = slot.as_ref()?.decoder().shared.try_borrow().ok()?;
+            Some(inner.executor.submits_completed())
+        })
+    }
+
     impl Decoder for VulkanBatchedDecoder {
         type Checkpoint = VulkanBatchedCheckpoint;
 
@@ -656,6 +663,7 @@ mod platform {
             mut emit: impl FnMut(TextEvent<'_>) -> RuntimeResult<()>,
         ) -> RuntimeResult<Completion> {
             let started = Instant::now();
+            let submission_start = graph_submission_count();
             let mut first_text = None;
             let mut observe = |event: TextEvent<'_>| {
                 if matches!(event, TextEvent::Delta(text) if !text.is_empty())
@@ -668,6 +676,10 @@ mod platform {
             let mut timings = GenerationTimings::default();
             let result =
                 self.complete_with_timings(prepared, cancel, deadline, &mut timings, &mut observe);
+            let projections = graph_submission_count()
+                .zip(submission_start)
+                .and_then(|(end, start)| end.checked_sub(start))
+                .map(super::super::diagnostics::ProjectionCounts::VulkanGraphSubmissions);
             let _ = super::super::diagnostics::write_generation(
                 &mut std::io::stderr().lock(),
                 result.is_ok(),
@@ -675,7 +687,7 @@ mod platform {
                 prepared.prompt_tokens(),
                 first_text,
                 Some(&timings),
-                None,
+                projections,
             );
             result
         }

@@ -195,7 +195,8 @@ impl Engine for SwiftSession {
         };
         let projections = composite_projection_snapshot()
             .zip(projection_start)
-            .and_then(|(end, start)| end.completed_since(start));
+            .and_then(|(end, start)| end.completed_since(start))
+            .map(super::diagnostics::ProjectionCounts::Composite);
         let _ = super::diagnostics::write_generation(
             &mut std::io::stderr().lock(),
             result.is_ok(),

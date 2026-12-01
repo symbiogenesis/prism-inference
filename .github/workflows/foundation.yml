@@ -59,10 +59,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep unit tests, doctests, release builds and mutations on different
-        # runners. Cargo metadata assigns every correctness target exactly once;
-        # each shard batches its non-doc selectors in one compiler invocation.
-        lane: [correctness-0, correctness-1, correctness-2, correctness-3, checks, variants]
+        # Cargo metadata assigns every default correctness target exactly once.
+        # Build the production binaries and exercise the alternate feature sets
+        # concurrently with those shards.
+        lane: [correctness-0, correctness-1, correctness-2, correctness-3, checks, scalar, parallel-rows, build]
         runner: [windows-11-arm, windows-2025]
         include:
           - runner: windows-11-arm
@@ -126,7 +126,14 @@ jobs:
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
           $packages = @($env:PRISM_PACKAGES | ConvertFrom-Json)
           if (-not $packages.Count) { throw 'A selected Windows lane requires affected packages.' }
-          cargo +nightly-2026-11-09 build --manifest-path $manifest --locked -p prism-source-sanity --features ci-policy --bin prism-ci-command --bin prism-foundation-shards --bin prism-release-check
+          $helpers = @('--bin', 'prism-ci-command')
+          if ($env:PRISM_LANE.StartsWith('correctness-', [StringComparison]::Ordinal)) {
+            $helpers += @('--features', 'ci-policy', '--bin', 'prism-foundation-shards')
+          }
+          if ($env:PRISM_LANE -ceq 'build' -and $env:PRISM_RELEASE -ceq 'true') {
+            $helpers += @('--bin', 'prism-release-check')
+          }
+          cargo +nightly-2026-11-09 build --manifest-path $manifest --locked -p prism-source-sanity @helpers
           $tools = Join-Path $env:CARGO_TARGET_DIR "$env:CARGO_BUILD_TARGET/debug"
           $command = Join-Path $tools 'prism-ci-command.exe'
           "PRISM_CI_COMMAND=$command" >> $env:GITHUB_ENV
@@ -135,7 +142,7 @@ jobs:
           [void][IO.Directory]::CreateDirectory($env:PRISM_CHECK_EVIDENCE)
           & $command --label 'Foundation Cargo fetch' -- cargo +nightly-2026-11-09 fetch --manifest-path $manifest --locked
       - name: Read the exact bundled package version
-        if: matrix.lane == 'correctness-2' && needs.changes.outputs.release == 'true'
+        if: matrix.lane == 'build' && needs.changes.outputs.release == 'true'
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
@@ -206,7 +213,7 @@ jobs:
             & $env:PRISM_FOUNDATION_SHARDS --index $index --count 4 --manifest (Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml') --evidence $env:PRISM_CHECK_EVIDENCE
           } finally { Stop-Transcript | Out-Null }
       - name: Build selected default-feature executables
-        if: matrix.lane == 'correctness-2'
+        if: matrix.lane == 'build'
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
@@ -233,7 +240,7 @@ jobs:
             }
           } finally { Stop-Transcript | Out-Null }
       - name: Check feature variants and scalar fallback
-        if: matrix.lane == 'variants'
+        if: matrix.lane == 'scalar'
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
@@ -242,7 +249,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
           $packages = @($env:PRISM_PACKAGES | ConvertFrom-Json)
-          Start-Transcript -LiteralPath (Join-Path $env:PRISM_CHECK_EVIDENCE 'feature-variants.log') | Out-Null
+          Start-Transcript -LiteralPath (Join-Path $env:PRISM_CHECK_EVIDENCE 'scalar-variants.log') | Out-Null
           try {
             if ('bonsai-hexagon-runtime' -cin $packages) {
               # Keep the standalone scalar-dependency control: the full workspace
@@ -255,6 +262,22 @@ jobs:
               & $env:PRISM_CI_COMMAND --label 'Foundation Cargo clippy' -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest -p prism-inference --locked --offline --release --no-default-features --all-targets -- -D warnings
               & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest -p prism-inference --locked --offline --release --no-default-features --test backend simd::simd_
             }
+            if ('bonsai-gguf' -cin $packages) {
+              & $env:PRISM_CI_COMMAND --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09 build --manifest-path $manifest -p bonsai-gguf --locked --offline --release --no-default-features --lib
+            }
+          } finally { Stop-Transcript | Out-Null }
+      - name: Check the row-parallel feature and native kernels
+        if: matrix.lane == 'parallel-rows'
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
+          $packages = @($env:PRISM_PACKAGES | ConvertFrom-Json)
+          Start-Transcript -LiteralPath (Join-Path $env:PRISM_CHECK_EVIDENCE 'parallel-rows.log') | Out-Null
+          try {
             $parallelPackages = @()
             $parallelFeatures = @()
             if ('prism-inference' -cin $packages) {
@@ -283,24 +306,9 @@ jobs:
                 & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib native_backend::tests::private_readiness_reports_engine_worker_budget_and_rejects_invalid_counts -- --exact
               }
             }
-            if ('bonsai-gguf' -cin $packages) {
-              & $env:PRISM_CI_COMMAND --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09 build --manifest-path $manifest -p bonsai-gguf --locked --offline --release --no-default-features --lib
-            }
           } finally { Stop-Transcript | Out-Null }
-      - name: Verify immutable reference fixtures and kill the bounded mutation catalog
-        if: matrix.lane == 'correctness-3' && matrix.target == 'aarch64-pc-windows-msvc' && needs.changes.outputs.mutations == 'true'
-        shell: pwsh
-        working-directory: ${{ runner.temp }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $fixtures = Join-Path $env:GITHUB_WORKSPACE 'tools/ternary/tests/fixtures'
-          $provenance = Get-Content -LiteralPath (Join-Path $fixtures 'provenance.json') -Raw | ConvertFrom-Json -DateKind String
-          if ((Get-FileHash -LiteralPath (Join-Path $fixtures 'ptq-reference.bin') -Algorithm SHA256).Hash.ToLowerInvariant() -cne $provenance.fixtureSha256) { throw 'The immutable C++ codec corpus differs from its provenance.' }
-          & (Join-Path $env:GITHUB_WORKSPACE 'tests/Test-Mutations.ps1') -EvidenceDirectory (Join-Path $env:PRISM_CHECK_EVIDENCE 'mutations')
       - name: Package the five checked Windows executables
-        if: matrix.lane == 'correctness-2' && needs.changes.outputs.release == 'true'
+        if: matrix.lane == 'build' && needs.changes.outputs.release == 'true'
         shell: pwsh
         working-directory: ${{ runner.temp }}
         env:
@@ -317,7 +325,7 @@ jobs:
           & (Join-Path $env:GITHUB_WORKSPACE 'scripts/New-ReleaseBundle.ps1') -BuildDirectory $build -OutputDirectory $output -Target $env:RELEASE_TARGET -SourceRevision $env:GITHUB_SHA -Version $env:PRISM_VERSION -Toolchain "nightly-2026-11-09-$env:RELEASE_TARGET" -ReleaseCheckPath $env:PRISM_RELEASE_CHECK | ConvertTo-Json -Depth 8
           "PRISM_BUNDLE_DIRECTORY=$output" >> $env:GITHUB_ENV
       - name: Retain the checked release bundle and source receipt
-        if: matrix.lane == 'correctness-2' && needs.changes.outputs.release == 'true'
+        if: matrix.lane == 'build' && needs.changes.outputs.release == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prism-inference-${{ env.PRISM_VERSION }}-${{ matrix.target }}
@@ -331,6 +339,40 @@ jobs:
         with:
           name: prism-checks-${{ matrix.target }}-${{ matrix.lane }}-${{ github.run_id }}
           path: ${{ env.PRISM_CHECK_EVIDENCE }}
+          if-no-files-found: error
+  mutations:
+    if: github.ref == 'refs/heads/main' && needs.changes.outputs.mutations == 'true'
+    needs: changes
+    runs-on: windows-11-arm
+    timeout-minutes: 35
+    env:
+      CARGO_BUILD_TARGET: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          toolchain: nightly-2026-11-09-aarch64-pc-windows-msvc
+      - name: Verify immutable reference fixtures and kill the bounded mutation catalog
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $evidence = Join-Path $env:RUNNER_TEMP ('PrismInference-Mutations-' + [guid]::NewGuid().ToString('N'))
+          "PRISM_MUTATION_EVIDENCE=$evidence" >> $env:GITHUB_ENV
+          $fixtures = Join-Path $env:GITHUB_WORKSPACE 'tools/ternary/tests/fixtures'
+          $provenance = Get-Content -LiteralPath (Join-Path $fixtures 'provenance.json') -Raw | ConvertFrom-Json -DateKind String
+          if ((Get-FileHash -LiteralPath (Join-Path $fixtures 'ptq-reference.bin') -Algorithm SHA256).Hash.ToLowerInvariant() -cne $provenance.fixtureSha256) { throw 'The immutable C++ codec corpus differs from its provenance.' }
+          & (Join-Path $env:GITHUB_WORKSPACE 'tests/Test-Mutations.ps1') -EvidenceDirectory $evidence
+      - name: Retain the mutation verdicts and diagnostics
+        if: always() && env.PRISM_MUTATION_EVIDENCE != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prism-mutations-aarch64-pc-windows-msvc-${{ github.run_id }}
+          path: ${{ env.PRISM_MUTATION_EVIDENCE }}
           if-no-files-found: error
   rust-regression:
     if: github.ref == 'refs/heads/main' && needs.changes.outputs.conformance == 'true'
@@ -584,7 +626,7 @@ jobs:
 
   foundation:
     if: always() && github.ref == 'refs/heads/main'
-    needs: [changes, windows, rust-regression, codec-native, source-package, cross-native-arm64]
+    needs: [changes, windows, mutations, rust-regression, codec-native, source-package, cross-native-arm64]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 2
     steps:

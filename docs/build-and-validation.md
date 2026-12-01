@@ -192,6 +192,10 @@ dependencies. Shared or unclassified inputs select full validation. Planning
 uses the latest successful ancestor; unavailable history falls back to full
 selection. Aggregate gates require every selected job to succeed.
 
+Foundation schedules production builds, scalar and row-parallel feature checks,
+and the ARM64 mutation catalog alongside the default Cargo correctness shards.
+The production build lane owns the release-bundle compiler cache and artifacts.
+
 Foundation skips changes limited to root Markdown and `docs/`; Source checks
 still validates Markdown. Manual dispatch selects the workflow's complete scope.
 Caches store compiler outputs or verified immutable inputs, never verdicts.

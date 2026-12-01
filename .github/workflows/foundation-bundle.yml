@@ -73,9 +73,9 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
-          key: prism-runtime-v2-aarch64-pc-windows-msvc-correctness-2-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', 'src/**', 'server/**', 'tools/**', 'tests/**', 'scripts/**', 'tools/source-sanity/src/bin/prism-foundation-shards.rs', 'rustfmt.toml', 'rust-toolchain.toml') }}-content-v1
+          key: prism-runtime-v2-aarch64-pc-windows-msvc-build-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', 'src/**', 'server/**', 'tools/**', 'tests/**', 'scripts/**', 'tools/source-sanity/src/bin/prism-foundation-shards.rs', 'rustfmt.toml', 'rust-toolchain.toml') }}-content-v1
           restore-keys: |
-            prism-runtime-v2-aarch64-pc-windows-msvc-correctness-2-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-
+            prism-runtime-v2-aarch64-pc-windows-msvc-build-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-
       - name: Build the source-bound checks and bind the release version
         shell: pwsh
         working-directory: ${{ runner.temp }}

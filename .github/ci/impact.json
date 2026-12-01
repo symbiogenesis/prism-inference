@@ -51,7 +51,7 @@
   },
   "workflows": {
     "foundation": {
-      "windows": "windows", "rust-regression": "conformance",
+      "windows": "windows", "mutations": "mutations", "rust-regression": "conformance",
       "codec-native": "codec", "source-package": "package", "cross-native-arm64": "hexagon"
     },
     "runtime-conformance": {

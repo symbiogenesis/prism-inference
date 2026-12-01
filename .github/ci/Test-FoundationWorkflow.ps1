@@ -43,13 +43,14 @@ function Assert-OmitsText([string]$Text, [string[]]$Unexpected) {
 $foundation = Read-Workflow 'foundation'
 $bundle = Read-Workflow 'foundation-bundle'
 $windows = Get-WorkflowJob $foundation 'windows'
+$mutations = Get-WorkflowJob $foundation 'mutations'
 $aggregate = Get-WorkflowJob $foundation 'foundation'
 $cross = Get-WorkflowJob $foundation 'cross-native-arm64'
 $package = Get-WorkflowJob $foundation 'source-package'
 
 Assert-ContainsText $foundation @("CARGO_UNSTABLE_CHECKSUM_FRESHNESS: 'true'", 'CARGO_BUILD_FINGERPRINT: content')
 Assert-ContainsText $windows @(
-    'lane: [correctness-0, correctness-1, correctness-2, correctness-3, checks, variants]',
+    'lane: [correctness-0, correctness-1, correctness-2, correctness-3, checks, scalar, parallel-rows, build]',
     'fail-fast: false',
     'target: aarch64-pc-windows-msvc',
     'target: x86_64-pc-windows-msvc',
@@ -58,12 +59,12 @@ Assert-ContainsText $windows @(
     'CARGO_BUILD_TARGET: ${{ matrix.target }}',
     'prism-foundation-shards.exe'
 )
-Assert-ContainsText $aggregate @('needs: [changes, windows, rust-regression, codec-native, source-package, cross-native-arm64]')
-foreach ($job in @('windows','rust-regression','codec-native','source-package','cross-native-arm64')) {
+Assert-ContainsText $aggregate @('needs: [changes, windows, mutations, rust-regression, codec-native, source-package, cross-native-arm64]')
+foreach ($job in @('windows','mutations','rust-regression','codec-native','source-package','cross-native-arm64')) {
     Assert-ContainsText (Get-WorkflowJob $foundation $job) @('CARGO_BUILD_TARGET:')
 }
 
-$owner = "if: matrix.lane == 'correctness-2'"
+$owner = "if: matrix.lane == 'build'"
 foreach ($step in @('Read the exact bundled package version', 'Package the five checked Windows executables', 'Retain the checked release bundle and source receipt')) {
     Assert-ContainsText (Get-WorkflowStep $windows $step) @("$owner && needs.changes.outputs.release == 'true'")
 }
@@ -77,12 +78,35 @@ Assert-ContainsText (Get-WorkflowStep $windows 'Retain the checked release bundl
 Assert-ContainsText (Get-WorkflowStep $windows 'Save locked downloads once per architecture') @(
     "if: matrix.lane == 'correctness-0' && steps.downloads.outputs.cache-hit != 'true'"
 )
-Assert-ContainsText (Get-WorkflowStep $windows 'Verify immutable reference fixtures and kill the bounded mutation catalog') @(
-    "if: matrix.lane == 'correctness-3' && matrix.target == 'aarch64-pc-windows-msvc' && needs.changes.outputs.mutations == 'true'",
-    'provenance.fixtureSha256', 'tests/Test-Mutations.ps1'
+Assert-ContainsText (Get-WorkflowStep $windows 'Check feature variants and scalar fallback') @(
+    "if: matrix.lane == 'scalar'", '-p bonsai-hexagon-runtime --locked --offline --release --all-targets',
+    '-p prism-inference --locked --offline --release --no-default-features --features experimental-neon --lib',
+    '--no-default-features --test backend simd::simd_', '-p bonsai-gguf --locked --offline --release --no-default-features --lib'
 )
-Assert-ContainsText $bundle @('prism-runtime-v2-aarch64-pc-windows-msvc-correctness-2-', '--expect-rust-test')
-Assert-OmitsText $bundle @('prism-runtime-v2-aarch64-pc-windows-msvc-correctness-0-', 'timeout-minutes:')
+Assert-ContainsText (Get-WorkflowStep $windows 'Check the row-parallel feature and native kernels') @(
+    "if: matrix.lane == 'parallel-rows'", 'prism-inference/parallel-rows', 'prism-inference-server/parallel-rows',
+    '--lib kernels::packed_pq2::', '--lib kernels::neon::tests::simd_neon_packed_consumption_',
+    '--lib kernels::parallel_rows::tests::', '--example swift_model_check tests::row_worker_prefix_is_bounded_and_composes_with_exact_profile_selection -- --exact',
+    '--test backend parallel_rows::', '--test graph graph_parallel_rows_preserve_logits_checkpoints_and_recovery -- --exact',
+    '--lib native_child::tests::', '--lib native_backend::tests::private_readiness_reports_engine_worker_budget_and_rejects_invalid_counts -- --exact'
+)
+Assert-ContainsText $mutations @(
+    "if: github.ref == 'refs/heads/main' && needs.changes.outputs.mutations == 'true'", 'needs: changes',
+    'runs-on: windows-11-arm', 'CARGO_BUILD_TARGET: aarch64-pc-windows-msvc', 'nightly-2026-11-09-aarch64-pc-windows-msvc'
+)
+Assert-ContainsText (Get-WorkflowStep $mutations 'Verify immutable reference fixtures and kill the bounded mutation catalog') @(
+    'provenance.fixtureSha256', 'tests/Test-Mutations.ps1', '-EvidenceDirectory $evidence'
+)
+Assert-ContainsText (Get-WorkflowStep $mutations 'Retain the mutation verdicts and diagnostics') @(
+    'if: always()', 'path: ${{ env.PRISM_MUTATION_EVIDENCE }}', 'if-no-files-found: error'
+)
+Assert-OmitsText $windows @('tests/Test-Mutations.ps1')
+$impact = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'impact.json') -Raw | ConvertFrom-Json -AsHashtable
+if ($impact.workflows.foundation.mutations -cne 'mutations') {
+    throw 'Foundation must require the independent mutation lane when mutation coverage is selected.'
+}
+Assert-ContainsText $bundle @('prism-runtime-v2-aarch64-pc-windows-msvc-build-', '--expect-rust-test')
+Assert-OmitsText $bundle @('prism-runtime-v2-aarch64-pc-windows-msvc-correctness-', 'timeout-minutes:')
 
 Assert-ContainsText $cross @(
     'runs-on: ubuntu-24.04', 'CARGO_BUILD_TARGET: aarch64-pc-windows-msvc', 'id: rust',

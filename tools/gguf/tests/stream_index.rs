@@ -11,6 +11,9 @@ use bonsai_gguf::{
     read_index_cancellable,
 };
 
+#[cfg(all(windows, target_pointer_width = "64"))]
+mod support;
+
 fn push_bytes_str(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&u64::try_from(bytes.len()).unwrap().to_le_bytes());
     out.extend_from_slice(bytes);
@@ -74,6 +77,129 @@ fn build_gguf(
         out.resize(out.len().next_multiple_of(alignment) + data_bytes, 0);
     }
     out
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+#[allow(
+    unsafe_code,
+    reason = "The Windows fixture must be marked sparse before extending it."
+)]
+fn mark_sparse(file: &std::fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+
+    let mut returned = 0;
+    // SAFETY: The fixture's handle is open for synchronous writing. This
+    // control needs no buffers to enable sparsity, and `returned` stays writable.
+    if unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            null(),
+            0,
+            null_mut(),
+            0,
+            &raw mut returned,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+#[test]
+fn stream_index_reads_sparse_gguf_across_four_gib() -> io::Result<()> {
+    use std::fs::{File, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    use bonsai_native_hash::mmap::MappedReadOnlyFile;
+
+    const FOUR_GIB: u64 = 1 << 32;
+    const DATA_START: u64 = 160;
+    const CROSSING_START: u64 = FOUR_GIB - 32;
+
+    let mut crossing = [0x3C_u8; 256];
+    crossing[31] = 0x21;
+    crossing[32] = 0x43;
+    let after = [0x42_u8; 32];
+    let crossing_bytes = u64::try_from(crossing.len()).unwrap();
+    let after_bytes = u64::try_from(after.len()).unwrap();
+    let after_start = CROSSING_START + crossing_bytes;
+    let file_bytes = after_start + after_bytes;
+
+    // A real preceding tensor fills the logical span without relaxing GGUF's
+    // tight-layout rule. Its all-zero payload occupies a sparse hole.
+    let header = build_gguf(
+        3,
+        32,
+        &[],
+        &[
+            (b"padding", &[(CROSSING_START - DATA_START) / 4], 0, 0),
+            (
+                b"crossing",
+                &[crossing_bytes / 4],
+                0,
+                CROSSING_START - DATA_START,
+            ),
+            (b"after", &[after_bytes / 4], 0, after_start - DATA_START),
+        ],
+        0,
+    );
+    assert_eq!(u64::try_from(header.len()).unwrap(), DATA_START);
+    let scratch = support::ScratchDirectory::new()?;
+    let path = scratch.path().join("offset-boundary.gguf");
+    let mut fixture = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    mark_sparse(&fixture)?;
+    fixture.set_len(file_bytes)?;
+    fixture.write_all(&header)?;
+    fixture.seek(SeekFrom::Start(CROSSING_START))?;
+    fixture.write_all(&crossing)?;
+    fixture.write_all(&after)?;
+    drop(fixture);
+
+    let mut file = File::open(&path)?;
+    let actual_bytes = file.metadata()?.len();
+    assert_eq!(actual_bytes, file_bytes);
+    let policy = IndexPolicy::new();
+    let index = read_index(&mut file, actual_bytes, &policy)?;
+    assert_eq!(index.data_offset, DATA_START);
+    let map = MappedReadOnlyFile::try_map(&file, actual_bytes)?.ok_or_else(|| {
+        io::Error::other("native Windows mapping unavailable for sparse GGUF fixture")
+    })?;
+    for (name, absolute_offset, expected) in [
+        ("crossing", CROSSING_START, crossing.as_slice()),
+        ("after", after_start, after.as_slice()),
+    ] {
+        let tensor = &index.tensors[name];
+        assert_eq!(tensor.relative_offset, absolute_offset - DATA_START);
+        assert_eq!(tensor.offset, absolute_offset);
+        let len = usize::try_from(tensor.bytes).unwrap();
+        assert_eq!(len, expected.len());
+        let mapped = map.slice(usize::try_from(tensor.offset).unwrap(), len)?;
+        let mut buffered = vec![0_u8; len];
+        file.seek(SeekFrom::Start(tensor.offset))?;
+        file.read_exact(&mut buffered)?;
+        assert_eq!(buffered, expected);
+        assert_eq!(mapped.as_slice(), expected);
+    }
+    drop((map, file));
+
+    let mut truncated = OpenOptions::new().read(true).write(true).open(&path)?;
+    truncated.set_len(file_bytes - 1)?;
+    let actual_bytes = truncated.metadata()?.len();
+    assert_eq!(actual_bytes, file_bytes - 1);
+    let error = read_index(&mut truncated, actual_bytes, &policy).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    drop(truncated);
+    scratch.close()
 }
 
 const fn asr_policy<'a>() -> IndexPolicy<'a> {

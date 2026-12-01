@@ -28,5 +28,8 @@ bonsai-ternary = { workspace = true, optional = true }
 hex.workspace = true
 serde_json = { workspace = true, optional = true }
 
+[target.'cfg(all(windows, target_pointer_width = "64"))'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_IO", "Win32_System_Ioctl"] }
+
 [lints]
 workspace = true

@@ -99,6 +99,7 @@ dependencies = [
  "bonsai-ternary",
  "hex",
  "serde_json",
+ "windows-sys",
 ]
 
 [[package]]

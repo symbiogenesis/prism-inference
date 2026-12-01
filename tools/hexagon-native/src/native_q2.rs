@@ -2242,8 +2242,8 @@ pub(crate) struct FfnFullChainBatchLayout<const B: usize> {
     pub(crate) n_ops: u32,
 }
 
-/// Build gate, up, SwiGLU and down in one resident packet with VTCM
-/// intermediates. A single-token packet also supports a rank-one LoRA dot
+/// Build gate, up, `SwiGLU` and down in one resident packet with VTCM
+/// intermediates. A single-token packet also supports a rank-one `LoRA` dot
 /// side branch. Hadamard and residual addition are optional in both variants.
 #[expect(
     clippy::too_many_lines,

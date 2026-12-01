@@ -9,6 +9,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -43,13 +45,14 @@ const CASES: &[&str] = &[
 const REPORT_LIMIT: u64 = 1024 * 1024;
 const CASE_LIMIT: Duration = Duration::from_secs(30);
 const WORKLOAD_LIMIT: Duration = Duration::from_secs(120);
+const MAX_CASE_WORKERS: usize = 4;
 
 struct Run<'a> {
     harness: &'a Path,
     evidence: &'a Path,
     revision: &'a str,
     upstream: &'a str,
-    run_id: Option<&'a str>,
+    workflow_id: Option<&'a str>,
 }
 
 fn git_oid(value: &str) -> bool {
@@ -96,39 +99,70 @@ fn sha256(path: &Path) -> Result<String> {
     Ok(hex::encode(digest))
 }
 
+type CaseOutcome = (usize, std::result::Result<Value, String>);
+
 fn case_results(
     run: &Run<'_>,
     cases: &[&str],
     deadline: Instant,
-    results: &mut Vec<Value>,
-    mut execute: impl FnMut(&Run<'_>, usize, &str, &Path, Instant) -> Result<()>,
-) -> Result<()> {
-    for (ordinal, &source) in cases.iter().enumerate() {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err("The aggregate regression workload exceeded 120 seconds".into());
+    worker_count: usize,
+    execute: impl Fn(&Run<'_>, usize, &str, &Path, Instant) -> Result<()> + Sync,
+) -> Result<Vec<CaseOutcome>> {
+    // Advancing to the end closes dispatch while existing case owners drain.
+    let next_case = AtomicUsize::new(0);
+    let stop_dispatch = || next_case.store(cases.len(), Ordering::Relaxed);
+    let worker = || {
+        let mut outcomes = Vec::new();
+        loop {
+            let ordinal = next_case.fetch_add(1, Ordering::Relaxed);
+            let Some(&source) = cases.get(ordinal) else {
+                break;
+            };
+            let now = Instant::now();
+            if now >= deadline {
+                stop_dispatch();
+                break;
+            }
+            let output = run.evidence.join(format!("case-{ordinal:02}.json"));
+            let outcome = execute(
+                run,
+                ordinal,
+                source,
+                &output,
+                deadline.min(now + CASE_LIMIT),
+            )
+            .and_then(|()| validate(read_report(&output)?, source, run.upstream));
+            if outcome.is_err() {
+                stop_dispatch();
+            }
+            outcomes.push((ordinal, outcome.map_err(|error| error.to_string())));
         }
-        let output = run.evidence.join(format!("case-{ordinal:02}.json"));
-        execute(
-            run,
-            ordinal,
-            source,
-            &output,
-            deadline.min(now + CASE_LIMIT),
-        )?;
-        results.push(validate(read_report(&output)?, source, run.upstream)?);
-    }
-    if Instant::now() > deadline {
-        return Err("The aggregate regression workload exceeded 120 seconds".into());
-    }
-    Ok(())
+        outcomes
+    };
+    let mut outcomes = thread::scope(|scope| -> Result<_> {
+        let workers = (0..worker_count.min(cases.len()))
+            .map(|_| {
+                thread::Builder::new()
+                    .spawn_scoped(scope, worker)
+                    .inspect_err(|_| stop_dispatch())
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut outcomes = Vec::with_capacity(cases.len());
+        for worker in workers {
+            outcomes.extend(worker.join().map_err(|_| "Regression worker panicked")?);
+        }
+        Ok(outcomes)
+    })?;
+    outcomes.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+    Ok(outcomes)
 }
 
 fn run_corpus(
     run: &Run<'_>,
     cases: &[&str],
     summary: Option<&Path>,
-    execute: impl FnMut(&Run<'_>, usize, &str, &Path, Instant) -> Result<()>,
+    worker_count: usize,
+    execute: impl Fn(&Run<'_>, usize, &str, &Path, Instant) -> Result<()> + Sync,
 ) -> Result<()> {
     let harness_hash = sha256(run.harness)?;
     if let Some(parent) = run.evidence.parent() {
@@ -136,8 +170,24 @@ fn run_corpus(
     }
     fs::create_dir(run.evidence)?;
     let started = Instant::now();
+    let deadline = started + WORKLOAD_LIMIT;
     let mut results = Vec::with_capacity(cases.len());
-    let outcome = case_results(run, cases, started + WORKLOAD_LIMIT, &mut results, execute);
+    let mut failures = Vec::new();
+    let outcome = case_results(run, cases, deadline, worker_count, execute).and_then(|outcomes| {
+        for (ordinal, outcome) in outcomes {
+            match outcome {
+                Ok(result) => results.push(result),
+                Err(error) => failures.push((cases[ordinal], error)),
+            }
+        }
+        if let Some((_, error)) = failures.first() {
+            return Err(error.clone().into());
+        }
+        if results.len() != cases.len() || Instant::now() > deadline {
+            return Err("The aggregate regression workload exceeded 120 seconds".into());
+        }
+        Ok(())
+    });
     let status = if outcome.is_ok() { "pass" } else { "fail" };
     let mut receipt = json!({
         "SchemaVersion": 1,
@@ -147,7 +197,7 @@ fn run_corpus(
         "ProjectRevision": run.revision,
         "UpstreamCommit": run.upstream,
         "HarnessSha256": harness_hash,
-        "RunId": run.run_id,
+        "RunId": run.workflow_id,
         "ExpectedIds": cases,
         "Status": status,
         "Cases": results,
@@ -155,6 +205,14 @@ fn run_corpus(
     });
     if let Err(error) = &outcome {
         receipt["Error"] = json!(error.to_string());
+    }
+    if !failures.is_empty() {
+        receipt["CaseFailures"] = json!(
+            failures
+                .iter()
+                .map(|(source, error)| json!({ "Id": source, "Error": error }))
+                .collect::<Vec<_>>()
+        );
     }
     let mut file = File::create_new(run.evidence.join("regression.json"))?;
     serde_json::to_writer_pretty(&mut file, &receipt)?;
@@ -284,7 +342,7 @@ fn run() -> Result<()> {
         .ok_or("Missing or invalid locked upstream commit")?;
     let harness = executable_path(harness)?;
     let evidence = std::path::absolute(evidence)?;
-    let run_id = env::var("GITHUB_RUN_ID").ok();
+    let workflow_id = env::var("GITHUB_RUN_ID").ok();
     let summary = env::var_os("GITHUB_STEP_SUMMARY").filter(|path| !path.is_empty());
     run_corpus(
         &Run {
@@ -292,10 +350,13 @@ fn run() -> Result<()> {
             evidence: &evidence,
             revision: &revision,
             upstream,
-            run_id: run_id.as_deref(),
+            workflow_id: workflow_id.as_deref(),
         },
         CASES,
         summary.as_deref().map(Path::new),
+        thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_CASE_WORKERS),
         execute_case,
     )
 }
@@ -310,6 +371,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, mpsc};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
@@ -361,7 +423,7 @@ mod tests {
         Ok(())
     }
 
-    fn with_receipt(status: &str, timeout: bool, inspect: impl FnOnce(Value, usize)) -> Result<()> {
+    fn with_run(inspect: impl FnOnce(&Run<'_>) -> Result<()>) -> Result<()> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let directory =
             env::temp_dir().join(format!("prism-regression-{}-{nonce}", std::process::id()));
@@ -372,38 +434,47 @@ mod tests {
             let evidence = directory.join("evidence");
             let upstream = "a".repeat(40);
             let revision = "c".repeat(40);
-            let mut calls = 0;
+            inspect(&Run {
+                harness: &harness,
+                evidence: &evidence,
+                revision: &revision,
+                upstream: &upstream,
+                workflow_id: Some("42"),
+            })
+        })();
+        fs::remove_dir_all(directory)?;
+        result
+    }
+
+    fn with_receipt(status: &str, timeout: bool, inspect: impl FnOnce(Value, usize)) -> Result<()> {
+        with_run(|run| {
+            let calls = AtomicUsize::new(0);
             let result = run_corpus(
-                &Run {
-                    harness: &harness,
-                    evidence: &evidence,
-                    revision: &revision,
-                    upstream: &upstream,
-                    run_id: Some("42"),
-                },
+                run,
                 &["source", "another"],
                 None,
-                |_, ordinal, source, output, deadline| {
+                1,
+                |run, ordinal, source, output, deadline| {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     assert!(!remaining.is_zero() && remaining <= CASE_LIMIT);
-                    assert_eq!(ordinal, calls);
-                    calls += 1;
+                    assert_eq!(ordinal, calls.fetch_add(1, Ordering::Relaxed));
                     if timeout {
                         return Err("synthetic owner timeout".into());
                     }
                     fs::write(
                         output,
-                        serde_json::to_vec(&report(&upstream, source, status))?,
+                        serde_json::to_vec(&report(run.upstream, source, status))?,
                     )?;
                     Ok(())
                 },
             );
             assert_eq!(result.is_ok(), status == "pass" && !timeout);
-            inspect(read_report(&evidence.join("regression.json"))?, calls);
-            Ok::<_, Box<dyn Error>>(())
-        })();
-        fs::remove_dir_all(directory)?;
-        result
+            inspect(
+                read_report(&run.evidence.join("regression.json"))?,
+                calls.load(Ordering::Relaxed),
+            );
+            Ok(())
+        })
     }
 
     #[test]
@@ -434,9 +505,74 @@ mod tests {
                 assert_eq!(receipt["FullSourceGate"], false);
                 assert_eq!(receipt["NativeReferenceReplay"], false);
                 assert_eq!(receipt["Cases"], json!([]));
+                assert_eq!(receipt["CaseFailures"][0]["Id"], "source");
+                assert_eq!(receipt["CaseFailures"][0]["Error"], receipt["Error"]);
                 assert_eq!(calls, 1);
             })?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn overlapping_cases_keep_catalog_order_and_stop_after_failure() -> Result<()> {
+        with_run(|run| {
+            let (signal, wait) = mpsc::channel();
+            let wait = Mutex::new(wait);
+            let result = run_corpus(
+                run,
+                &["first", "second", "third", "unstarted"],
+                None,
+                2,
+                |run, ordinal, source, output, _| match ordinal {
+                    0 => {
+                        wait.lock()
+                            .map_err(|_| "Regression test rendezvous was poisoned")?
+                            .recv_timeout(Duration::from_secs(5))?;
+                        Err("first error".into())
+                    }
+                    1 => {
+                        fs::write(
+                            output,
+                            serde_json::to_vec(&report(run.upstream, source, "pass"))?,
+                        )?;
+                        Ok(())
+                    }
+                    2 => {
+                        signal.send(())?;
+                        Err("third error".into())
+                    }
+                    _ => Err("A case started after both workers reported failures".into()),
+                },
+            );
+            assert!(result.is_err());
+            let receipt = read_report(&run.evidence.join("regression.json"))?;
+            assert_eq!(receipt["Status"], "fail");
+            assert_eq!(receipt["Error"], "first error");
+            assert_eq!(
+                receipt["Cases"],
+                json!([{"Id": "second", "Status": "pass"}])
+            );
+            assert_eq!(
+                receipt["CaseFailures"],
+                json!([
+                    {"Id": "first", "Error": "first error"},
+                    {"Id": "third", "Error": "third error"},
+                ])
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn expired_aggregate_deadline_starts_no_cases() -> Result<()> {
+        with_run(|run| {
+            let outcomes =
+                case_results(run, &["unstarted"], Instant::now(), 2, |_, _, _, _, _| {
+                    Err("A case started after the aggregate deadline".into())
+                })?;
+            let expected: [CaseOutcome; 0] = [];
+            assert_eq!(outcomes, expected);
+            Ok(())
+        })
     }
 }

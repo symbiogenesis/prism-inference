@@ -55,7 +55,8 @@ protocols and boundary checks.
 
 The [regression selector](../tools/source-sanity/src/bin/prism-runtime-regression.rs) covers codecs,
 tensor arithmetic, sampling, grammar, templates, allocation, GGUF and PEG.
-It permits 120 seconds after compilation and 30 seconds per source.
+It permits 120 seconds after compilation and 30 seconds per source, with up to
+four source cases running in separate processes at a time.
 Every selected result must pass; missing, duplicate, failed or unsupported
 results reject the job. Receipts explicitly record `FullSourceGate=false`
 and `NativeReferenceReplay=false`.

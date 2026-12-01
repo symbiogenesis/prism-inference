@@ -131,7 +131,7 @@ pub(super) struct PackedTileScratch {
 }
 
 impl PackedTileScratch {
-    pub(super) fn worker_score_memory(&self) -> super::AttentionBufferMemory {
+    pub(super) const fn worker_score_memory(&self) -> super::AttentionBufferMemory {
         super::AttentionBufferMemory::from_vec(&self.worker_scores)
     }
 }

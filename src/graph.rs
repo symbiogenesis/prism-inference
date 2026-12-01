@@ -1501,9 +1501,9 @@ pub struct AttentionBufferMemory {
 }
 
 impl AttentionBufferMemory {
-    fn from_vec<T>(buffer: &Vec<T>) -> Self {
+    const fn from_vec<T>(buffer: &Vec<T>) -> Self {
         Self {
-            len_bytes: std::mem::size_of_val(buffer.as_slice()),
+            len_bytes: size_of_val(buffer.as_slice()),
             capacity_bytes: buffer.capacity() * size_of::<T>(),
         }
     }

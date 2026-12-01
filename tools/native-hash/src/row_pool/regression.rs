@@ -153,8 +153,9 @@ fn check_child(suppress_wake: bool) -> io::Result<()> {
     let mut observed_suppression = false;
     let wait_until = if suppress_wake {
         // Leave room for the full observation interval within the same deadline.
-        let startup_allowance =
-            (deadline - MISSED_WAKE_OBSERVATION).saturating_duration_since(Instant::now());
+        let startup_allowance = deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(MISSED_WAKE_OBSERVATION);
         observed_suppression = confirmation.recv_timeout(startup_allowance).is_ok();
         if observed_suppression {
             (Instant::now() + MISSED_WAKE_OBSERVATION).min(deadline)

@@ -40,7 +40,7 @@ pub(super) fn write_generation(
     prompt_tokens: usize,
     first_text: Option<Duration>,
     timings: Option<&GenerationTimings>,
-    projections: Option<ProjectionCounts>,
+    projections: Option<&ProjectionCounts>,
 ) -> io::Result<()> {
     let result = if succeeded { "ok" } else { "failed" };
     write!(
@@ -195,7 +195,9 @@ mod tests {
             100,
             None,
             None,
-            end.completed_since(start).map(ProjectionCounts::Composite),
+            end.completed_since(start)
+                .map(ProjectionCounts::Composite)
+                .as_ref(),
         )?;
         let summary = String::from_utf8(bytes).map_err(io::Error::other)?;
         assert_eq!(
@@ -217,7 +219,7 @@ mod tests {
             100,
             None,
             Some(&GenerationTimings::default()),
-            Some(ProjectionCounts::VulkanGraphSubmissions(3)),
+            Some(&ProjectionCounts::VulkanGraphSubmissions(3)),
         )?;
         assert_eq!(
             String::from_utf8(bytes).map_err(io::Error::other)?,

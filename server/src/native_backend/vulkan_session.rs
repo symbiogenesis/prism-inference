@@ -687,7 +687,7 @@ mod platform {
                 prepared.prompt_tokens(),
                 first_text,
                 Some(&timings),
-                projections,
+                projections.as_ref(),
             );
             result
         }

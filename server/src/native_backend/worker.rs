@@ -204,7 +204,7 @@ impl Engine for SwiftSession {
             prepared.prompt_tokens(),
             first_text,
             measured.then_some(&timings),
-            projections,
+            projections.as_ref(),
         );
         result
     }

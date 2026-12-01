@@ -6988,7 +6988,7 @@ mod tests {
                 .project_f32_ffn_chain([&gate, &up, &down], &activation, None, None, &mut output)
                 .is_err()
         );
-        assert!(output.is_empty());
+        assert_eq!(output, [0.0_f32; 0]);
         assert_eq!(executor.queue_writes_attempted(), writes);
         assert_eq!(executor.residency_statistics().tensors_prepared, 2);
         assert_eq!(executor.residency_statistics().cache_hits, 0);

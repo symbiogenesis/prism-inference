@@ -3098,3 +3098,231 @@ fn multi_rank_writer_basis_uses_unrotated_activations_across_all_five_npu_friend
     }
     Ok(())
 }
+
+fn build_five_family_full_graph_adapter(base: &Model) -> Result<MultiRankAdapter> {
+    let f16_bytes = |vals: &[f32]| -> crate::model::TensorBytes {
+        vals.iter()
+            .flat_map(|v| crate::kernels::half_bits(*v).to_le_bytes())
+            .collect::<Vec<_>>()
+            .into()
+    };
+    let mut mr_tensors = BTreeMap::new();
+    // blk.1.ffn_down.weight is omitted intentionally to verify sparse heterogeneous coverage
+    // alongside all five NPU-friendly target families (ffn_down, attn_q, attn_k, attn_v, attn_output).
+    for (idx, (target, in_f, out_f, rank)) in [
+        ("blk.0.ffn_down.weight", 128_usize, 128_usize, 2_usize),
+        ("blk.2.ffn_down.weight", 128, 128, 3),
+        ("blk.3.ffn_down.weight", 128, 128, 2),
+        ("blk.3.attn_q.weight", 128, 256, 3),
+        ("blk.3.attn_k.weight", 128, 128, 2),
+        ("blk.3.attn_v.weight", 128, 128, 4),
+        ("blk.3.attn_output.weight", 128, 128, 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let a_vals: Vec<f32> = (0..in_f * rank)
+            .map(|i| match (i + idx) % 5 {
+                0 => 0.125,
+                1 => -0.0625,
+                2 => 0.03125,
+                3 => -0.125,
+                _ => 0.0625,
+            })
+            .collect();
+        let b_vals: Vec<f32> = (0..rank * out_f)
+            .map(|i| match (i + idx) % 4 {
+                0 => 0.25,
+                1 => -0.125,
+                2 => 0.0625,
+                _ => -0.03125,
+            })
+            .collect();
+        mr_tensors.insert(
+            format!("{target}.lora_a"),
+            Tensor {
+                name: format!("{target}.lora_a"),
+                dimensions: vec![in_f, rank],
+                kind: 1,
+                data: f16_bytes(&a_vals),
+            },
+        );
+        mr_tensors.insert(
+            format!("{target}.lora_b"),
+            Tensor {
+                name: format!("{target}.lora_b"),
+                dimensions: vec![rank, out_f],
+                kind: 1,
+                data: f16_bytes(&b_vals),
+            },
+        );
+    }
+    let mr_model = Model {
+        metadata: BTreeMap::from([
+            ("general.architecture".into(), MetadataValue::from("qwen35")),
+            ("general.type".into(), MetadataValue::from("adapter")),
+            ("adapter.type".into(), MetadataValue::from("lora")),
+            ("adapter.lora.alpha".into(), MetadataValue::from(4.0_f32)),
+            ("adapter.lora_alpha".into(), MetadataValue::from(4.0_f32)),
+        ]),
+        tensors: mr_tensors,
+        identity: "e".repeat(64),
+    };
+    MultiRankAdapter::from_model(base, &mr_model, MultiRankPolicy::NpuFriendly)
+}
+
+fn snapshot_graph_state_bits(
+    graph: &super::super::Qwen35,
+) -> Result<Vec<(usize, super::super::StateComponent, Vec<u32>)>> {
+    let mut rows = Vec::new();
+    graph.visit_state(&mut |layer, component, values| {
+        rows.push((
+            layer,
+            component,
+            values.iter().map(|value| value.to_bits()).collect(),
+        ));
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Verifies 5-family Hadamard 4-layer graph zero-scale bit identity, nonzero effect, tiled parity, graph identity, and complete rollback across backends."
+)]
+fn five_family_hadamard_four_layer_graph_preserves_zero_state_identity_and_rollback() -> Result<()>
+{
+    use super::super::{KvCachePolicy, Qwen35};
+    use crate::Decoder as _;
+
+    let base_model = build_sparse_heterogeneous_four_layer_pq2_model();
+    let adapter = build_five_family_full_graph_adapter(&base_model)?;
+    assert_eq!(adapter.max_rank(), 4);
+    assert!(!adapter.has_target("blk.1.ffn_down.weight"));
+
+    for backend in [
+        MatvecBackend::Scalar,
+        MatvecBackend::Auto,
+        MatvecBackend::ExperimentalNeon,
+    ] {
+        let absent = Qwen35::with_adapters_and_kv(
+            build_sparse_heterogeneous_four_layer_pq2_model(),
+            32,
+            64 * 1024 * 1024,
+            backend,
+            None,
+            KvCachePolicy::F16,
+        )?;
+        let zero = Qwen35::with_adapters_and_kv(
+            build_sparse_heterogeneous_four_layer_pq2_model(),
+            32,
+            64 * 1024 * 1024,
+            backend,
+            Some((adapter.clone(), 0.0)),
+            KvCachePolicy::F16,
+        )?;
+        let active = Qwen35::with_adapters_and_kv(
+            build_sparse_heterogeneous_four_layer_pq2_model(),
+            32,
+            64 * 1024 * 1024,
+            backend,
+            Some((adapter.clone(), 1.0)),
+            KvCachePolicy::F16,
+        )?;
+
+        assert_ne!(absent.identity(), zero.identity());
+        assert!(zero.identity().ends_with(":00000000"));
+        assert!(active.identity().ends_with(":3f800000"));
+        assert!(zero.identity().contains(":multi-rank-lora-v1:"));
+
+        let mut absent_graph = absent;
+        absent_graph.ingest(0)?;
+        absent_graph.ingest(1)?;
+        let absent_logits = absent_graph.evaluate(2)?;
+        let absent_state = snapshot_graph_state_bits(&absent_graph)?;
+
+        let mut zero_graph = zero;
+        zero_graph.ingest(0)?;
+        zero_graph.ingest(1)?;
+        let zero_logits = zero_graph.evaluate(2)?;
+        let zero_state = snapshot_graph_state_bits(&zero_graph)?;
+
+        same_bits(
+            &zero_logits,
+            &absent_logits,
+            "5-family zero vs absent logits",
+        );
+        assert_eq!(zero_state, absent_state);
+
+        let mut active_seq = active;
+        active_seq.ingest(0)?;
+        active_seq.ingest(1)?;
+        let active_seq_logits = active_seq.evaluate(2)?;
+        let active_seq_state = snapshot_graph_state_bits(&active_seq)?;
+        assert!(active_seq_logits.iter().all(|v| v.is_finite()));
+        assert!(
+            active_seq_logits
+                .iter()
+                .zip(&absent_logits)
+                .any(|(a, b)| (a - b).abs() > 1e-6),
+            "5-family active scale=1.0 must change graph logits"
+        );
+
+        let mut active_tiled = Qwen35::with_adapters_and_kv(
+            build_sparse_heterogeneous_four_layer_pq2_model(),
+            32,
+            64 * 1024 * 1024,
+            backend,
+            Some((adapter.clone(), 1.0)),
+            KvCachePolicy::F16,
+        )?;
+        let scratch = active_tiled.tiled_prefill_scratch_bytes(8)?;
+        active_tiled = active_tiled.with_tiled_prefill(8, scratch)?;
+        active_tiled.ingest_block(&[0, 1], &|| Ok(()))?;
+        let active_tiled_logits = active_tiled.evaluate(2)?;
+        let active_tiled_state = snapshot_graph_state_bits(&active_tiled)?;
+        same_bits(
+            &active_tiled_logits,
+            &active_seq_logits,
+            "5-family active tiled vs sequential logits",
+        );
+        assert_eq!(active_tiled_state, active_seq_state);
+
+        let mut rollback_graph = Qwen35::with_adapters_and_kv(
+            build_sparse_heterogeneous_four_layer_pq2_model(),
+            32,
+            64 * 1024 * 1024,
+            backend,
+            Some((adapter.clone(), 1.0)),
+            KvCachePolicy::F16,
+        )?;
+        rollback_graph.ingest(0)?;
+        let checkpoint = rollback_graph.checkpoint()?;
+        let _provisional = rollback_graph.evaluate(1)?;
+        rollback_graph.restore(&checkpoint)?;
+        let restored_logits = rollback_graph.evaluate(2)?;
+        let restored_state = snapshot_graph_state_bits(&rollback_graph)?;
+
+        let mut fresh_graph = Qwen35::with_adapters_and_kv(
+            build_sparse_heterogeneous_four_layer_pq2_model(),
+            32,
+            64 * 1024 * 1024,
+            backend,
+            Some((adapter.clone(), 1.0)),
+            KvCachePolicy::F16,
+        )?;
+        fresh_graph.ingest(0)?;
+        let fresh_logits = fresh_graph.evaluate(2)?;
+        let fresh_state = snapshot_graph_state_bits(&fresh_graph)?;
+
+        same_bits(
+            &restored_logits,
+            &fresh_logits,
+            "5-family rollback continuation vs fresh logits",
+        );
+        assert_eq!(restored_state, fresh_state);
+    }
+
+    Ok(())
+}

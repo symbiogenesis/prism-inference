@@ -9413,7 +9413,9 @@ impl RopeFrequencyPlan {
             ));
         }
         let positions = mrope_positions.map(|position| u32::try_from(position).map(f64::from));
-        for (&(axis, inverse_frequency), output) in self.pairs.iter().zip(dst.chunks_exact_mut(2)) {
+        for (&(axis, inverse_frequency), output) in
+            self.pairs.iter().zip(dst.as_chunks_mut::<2>().0)
+        {
             let position = positions[axis]
                 .map_err(|_| Error::ResourceLimit("mrope position exceeds u32".to_owned()))?;
             let angle = position * inverse_frequency;

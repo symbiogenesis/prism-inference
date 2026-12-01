@@ -2460,7 +2460,10 @@ mod tests {
             &mut ordinary_matrix,
             &mut ordinary_output,
         )?;
-        assert!(ordinary_output[width - 1].to_bits() != cold_output[width - 1].to_bits());
+        assert_ne!(
+            ordinary_output[width - 1].to_bits(),
+            cold_output[width - 1].to_bits()
+        );
         Ok(())
     }
 
@@ -2524,19 +2527,19 @@ mod tests {
                     decay: 0.5,
                     beta: 1.0,
                 }];
-                let error = chunkwise_head_into(
+                let result = chunkwise_head_into(
                     Arithmetic::PinnedSwift,
                     &previous,
                     &inputs,
                     None,
                     &mut matrix,
                     &mut output,
-                )
-                .unwrap_err();
+                );
                 assert!(
-                    error
+                    result.as_ref().is_err_and(|error| error
                         .to_string()
-                        .contains("nonfinite values in chunkwise GDN state")
+                        .contains("nonfinite values in chunkwise GDN state")),
+                    "expected a nonfinite chunkwise GDN state error, got {result:?}"
                 );
                 assert!(matrix[(row + 1) * width - 1].is_infinite());
                 assert_eq!(output[row].is_infinite(), query_last > 0.0);

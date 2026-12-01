@@ -1888,7 +1888,7 @@ fn split_prefill_checkpoint_restores_complete_hybrid_state_after_cancelled_reuse
     assert_eq!(runtime.tokens(), committed_tokens);
     assert_eq!(state(runtime.decoder())?, committed_state);
     assert_eq!(runtime.checkpoint_count(), 2);
-    assert!(sampler.0.is_empty());
+    assert_eq!(sampler.0, Vec::<Vec<u32>>::new());
 
     let retry = runtime.generate_sampled(
         &edited,

@@ -127,9 +127,9 @@ dependencies = [
 
 [[package]]
 name = "bonsai-native-hash"
-version = "0.1.10"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc50bcbd031e3fcc4ec0a8c07f79159239efbbd625534877e9019ced3727a920"
+checksum = "b08d2a66d2d0d8f305cb7740a65280f5590d2b05ccc19a17886943d630842be1"
 dependencies = [
  "sha2",
  "windows-sys",
@@ -164,11 +164,11 @@ version = "0.1.12"
 
 [[package]]
 name = "bonsai-windows-credentials"
-version = "0.1.11"
+version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfba10fa2dc216386c482552662c7818dd72279ba42291d28f5638bd4fa1be8c"
+checksum = "923fe8b26a4d228a010fdf94021f315cad49141ae8d7b7fd52f1908f40d5c4f1"
 dependencies = [
- "bonsai-native-hash 0.1.10",
+ "bonsai-native-hash 0.1.9",
  "hex",
  "windows-sys",
  "zeroize",
@@ -914,9 +914,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -1275,9 +1275,9 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.9.2"
+version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
 
 [[package]]
 name = "zlib-rs"

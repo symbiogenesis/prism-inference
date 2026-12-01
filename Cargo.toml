@@ -151,12 +151,12 @@ bonsai-native-hash = { version = "=0.1.13", path = "tools/native-hash" }
 bonsai-neon-dot = { version = "=0.1.16", path = "tools/neon-dot" }
 bonsai-prism = { version = "=0.1.15", path = "tools/prism" }
 bonsai-ternary = { version = "=0.1.12", path = "tools/ternary" }
-bonsai-windows-credentials = "=0.1.11"
+bonsai-windows-credentials = "=0.1.10"
 bonsai-windows-process = "=0.1.10"
 hex = "=0.4.3"
 serde = "=1.0.229"
 serde_json = "=1.0.154"
-sha2 = { version = "=0.11.2", default-features = false }
+sha2 = { version = "=0.11.1", default-features = false }
 windows-sys = "=0.61.2"
 
 [patch.crates-io]

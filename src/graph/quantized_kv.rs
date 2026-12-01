@@ -1330,11 +1330,12 @@ pub(super) fn attend_with_decode_schedule(
     let tokens = keys.len / keys.width;
     let stride = checked_sum(tokens, 1)?;
     let heads = schedule.heads;
+    let kv_heads = schedule.kv_heads;
     if heads == 0
-        || key_cache.heads == 0
-        || !heads.is_multiple_of(key_cache.heads)
-        || key_cache.heads != schedule.kv_heads
-        || key_cache.heads != value_cache.heads
+        || kv_heads == 0
+        || !heads.is_multiple_of(kv_heads)
+        || key_cache.heads != kv_heads
+        || value_cache.heads != kv_heads
         || keys.len != values.len
         || queries.len() != heads * HEAD_DIM
         || attended.len() != queries.len()
@@ -1344,7 +1345,7 @@ pub(super) fn attend_with_decode_schedule(
     {
         return Err(invalid("invalid packed attention geometry"));
     }
-    let heads_per_kv = heads / key_cache.heads;
+    let heads_per_kv = heads / kv_heads;
     if scores.len() != checked_product(&[schedule.score_rows(), stride])? {
         return Err(invalid("invalid packed attention geometry"));
     }

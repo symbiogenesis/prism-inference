@@ -3644,6 +3644,10 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "The queue mock independently controls submission status, reply delay and sequence, and output validity"
+    )]
     struct MockState {
         writes: u32,
         sequence: u64,

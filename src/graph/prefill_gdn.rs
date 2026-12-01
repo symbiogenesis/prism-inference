@@ -632,6 +632,8 @@ fn chunkwise_head_into(
         }
     }
     let eight_row_blocks = width / 8;
+    let mut checked_wy_state = matches!(arithmetic, Arithmetic::PinnedSwift);
+    let mut wy_state_finite = true;
     for block_idx in 0..eight_row_blocks {
         let base_row = block_idx * 8;
         let states: [&[f32]; 8] =
@@ -692,13 +694,17 @@ fn chunkwise_head_into(
         let (m4, m5) = m45.split_at_mut(width);
         let (m6, m7) = m67.split_at_mut(width);
         if matches!(arithmetic, Arithmetic::PinnedSwift) {
-            crate::kernels::pinned_gdn::gdn_wy_update_eight_rows_token_major(
+            if let Some(finite) = crate::kernels::pinned_gdn::gdn_wy_update_eight_rows_token_major(
                 states,
                 last_cumulative,
                 inputs,
                 &scaled_deltas,
                 [m0, m1, m2, m3, m4, m5, m6, m7],
-            );
+            ) {
+                wy_state_finite &= finite;
+            } else {
+                checked_wy_state = false;
+            }
         } else {
             let mut row_major_deltas = [[0.0_f32; 32]; 8];
             for (prior, sd_row) in scaled_deltas[..count].iter().enumerate() {
@@ -790,7 +796,21 @@ fn chunkwise_head_into(
             add_scaled_slice_in_place(matrix_row, inputs[prior].key, scaled_delta);
         }
     }
-    finite(matrix, "chunkwise GDN state")?;
+    // Preserve the matrix-before-output rejection boundary after all arithmetic.
+    if !wy_state_finite {
+        return Err(invalid("nonfinite values in chunkwise GDN state"));
+    }
+    let unchecked_row_start = if checked_wy_state {
+        eight_row_blocks * 8
+    } else {
+        0
+    };
+    if unchecked_row_start < width {
+        finite(
+            &matrix[unchecked_row_start * width..],
+            "chunkwise GDN state",
+        )?;
+    }
     finite(output, "chunkwise GDN output")
 }
 
@@ -2481,6 +2501,46 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn chunkwise_gdn_checks_wy_state_overflow_before_output() {
+        for (width, row) in [(16, 15), (17, 15), (17, 16), (24, 23)] {
+            let mut key = vec![0.0_f32; width];
+            key[width - 1] = 2.0;
+            let mut value = vec![0.0_f32; width];
+            value[row] = f32::MAX;
+            let previous = vec![0.0_f32; width * width];
+            let mut matrix = vec![f32::NAN; previous.len()];
+            let mut output = vec![f32::NAN; width];
+            for query_last in [0.0, 2.0] {
+                let mut query = vec![0.0_f32; width];
+                query[width - 1] = query_last;
+                let inputs = [ChunkTokenInput {
+                    query: &query,
+                    key: &key,
+                    value: &value,
+                    decay: 0.5,
+                    beta: 1.0,
+                }];
+                let error = chunkwise_head_into(
+                    Arithmetic::PinnedSwift,
+                    &previous,
+                    &inputs,
+                    None,
+                    &mut matrix,
+                    &mut output,
+                )
+                .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("nonfinite values in chunkwise GDN state")
+                );
+                assert!(matrix[(row + 1) * width - 1].is_infinite());
+                assert_eq!(output[row].is_infinite(), query_last > 0.0);
+            }
         }
     }
 

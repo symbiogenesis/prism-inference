@@ -277,13 +277,15 @@ pub(crate) fn dot_pair_eight_rows_token_major(
 }
 
 /// Token-major eight-row WY state update, preserving exact non-FMA rounding order.
+/// Returns the final-state finiteness when the native kernel checked its writes.
+/// The portable path writes the same state and leaves the check to the caller.
 pub(crate) fn gdn_wy_update_eight_rows_token_major(
     states: [&[f32]; 8],
     last_cumulative: f32,
     inputs: &[ChunkTokenInput<'_>],
     scaled_deltas: &[[f32; 8]; 32],
     matrix_rows: [&mut [f32]; 8],
-) {
+) -> Option<bool> {
     let [m0, m1, m2, m3, m4, m5, m6, m7] = matrix_rows;
     #[cfg(all(
         feature = "experimental-neon",
@@ -292,14 +294,14 @@ pub(crate) fn gdn_wy_update_eight_rows_token_major(
         target_env = "msvc",
         target_feature = "neon"
     ))]
-    if neon::gdn_wy_update_eight_rows_token_major(
+    if let Some(finite) = neon::gdn_wy_update_eight_rows_token_major(
         states,
         last_cumulative,
         inputs,
         scaled_deltas,
         [m0, m1, m2, m3, m4, m5, m6, m7],
     ) {
-        return;
+        return Some(finite);
     }
     let rows = [m0, m1, m2, m3, m4, m5, m6, m7];
     for (r, matrix_row) in rows.into_iter().enumerate() {
@@ -308,6 +310,7 @@ pub(crate) fn gdn_wy_update_eight_rows_token_major(
             super::add_scaled_slice_in_place(matrix_row, input.key, scaled_deltas[prior][r]);
         }
     }
+    None
 }
 
 // Floating matrix projections deliberately retain scalar diagnostics and their
@@ -1870,12 +1873,15 @@ mod tests {
                 let (m2, m3) = m23.split_at_mut(width);
                 let (m4, m5) = m45.split_at_mut(width);
                 let (m6, m7) = m67.split_at_mut(width);
-                super::gdn_wy_update_eight_rows_token_major(
-                    states,
-                    last_cum,
-                    &inputs[..count],
-                    &scaled_deltas,
-                    [m0, m1, m2, m3, m4, m5, m6, m7],
+                assert_ne!(
+                    super::gdn_wy_update_eight_rows_token_major(
+                        states,
+                        last_cum,
+                        &inputs[..count],
+                        &scaled_deltas,
+                        [m0, m1, m2, m3, m4, m5, m6, m7],
+                    ),
+                    Some(false),
                 );
                 for (r, actual_row) in actual_buf.chunks_exact(width).enumerate() {
                     let mut expected_row = vec![0.0_f32; width];

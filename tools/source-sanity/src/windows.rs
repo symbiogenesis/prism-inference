@@ -3,17 +3,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bonsai_windows_process::{OwnedProcess, ToolProcessSpec};
 
-use super::{RefUpdate, Result};
+use super::{RefUpdate, Result, release_bundle_contract};
 
 const WORK_LIMIT: Duration = Duration::from_secs(270);
 const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
 const OUTPUT_CHECK_INTERVAL: Duration = Duration::from_millis(20);
+const RELEASE_BUNDLE_WORKFLOW: &str = ".github/workflows/foundation-bundle.yml";
+const RELEASE_BUNDLE_INPUT_LIMIT: u64 = 1024 * 1024;
 const REMOVED_GIT_ENVIRONMENT: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -295,6 +297,7 @@ impl CheckSession {
         paths: &BTreeSet<String>,
     ) -> Result<()> {
         let shell = ShellChecks::select(paths)?;
+        check_release_bundle(source, paths)?;
         // Check formatting before calling any interpreter. The candidate contributes
         // source and configuration, while checking scripts come from trusted HEAD.
         if super::should_check_rust_formatting(paths) {
@@ -372,6 +375,41 @@ impl CheckSession {
             .into_stdout("trusted Check-SourceSnapshot.ps1")?;
         Ok(())
     }
+}
+
+fn check_release_bundle(source: &Path, paths: &BTreeSet<String>) -> Result<()> {
+    let workflow = source.join(RELEASE_BUNDLE_WORKFLOW);
+    let checker_changed = paths
+        .iter()
+        .any(|path| path == "Cargo.toml" || path.starts_with("tools/source-sanity/"));
+    let check = paths.contains(RELEASE_BUNDLE_WORKFLOW)
+        || (checker_changed && workflow.try_exists().map_err(|error| error.to_string())?);
+    if !check {
+        return Ok(());
+    }
+
+    let read = |path: &Path| -> Result<String> {
+        let mut text = String::new();
+        fs::File::open(path)
+            .and_then(|file| {
+                file.take(RELEASE_BUNDLE_INPUT_LIMIT + 1)
+                    .read_to_string(&mut text)
+            })
+            .map_err(|error| format!("Push blocked: {}: {error}", path.display()))?;
+        if u64::try_from(text.len()).map_err(|error| error.to_string())?
+            > RELEASE_BUNDLE_INPUT_LIMIT
+        {
+            return Err(format!(
+                "Push blocked: {} exceeds the bundle policy input bound.",
+                path.display()
+            ));
+        }
+        Ok(text)
+    };
+    let workflow = read(&workflow)?;
+    let manifest = read(&source.join("Cargo.toml"))?;
+    release_bundle_contract::verify(&workflow, &manifest)
+        .map_err(|error| format!("Push blocked: {RELEASE_BUNDLE_WORKFLOW}: {error}"))
 }
 
 #[derive(Default)]
@@ -690,6 +728,37 @@ mod tests {
     #[test]
     fn rejects_non_utf8_git_paths() {
         assert!(parse_git_paths(&[b'a', 0, 0xff]).is_err());
+    }
+
+    #[test]
+    fn bundle_check_rejects_wrong_control_count_before_running_commands() -> Result<()> {
+        with_check_session(|work| {
+            let source = work.directory.join("bundle-fixture");
+            fs::create_dir_all(source.join(".github/workflows"))
+                .map_err(|error| error.to_string())?;
+            let workflow = include_str!("../../../.github/workflows/foundation-bundle.yml")
+                .replace(
+                    "--expect-rust-test-count 8 --",
+                    "--expect-rust-test-count 7 --",
+                );
+            fs::write(source.join(RELEASE_BUNDLE_WORKFLOW), workflow)
+                .map_err(|error| error.to_string())?;
+            fs::write(
+                source.join("Cargo.toml"),
+                include_str!("../../../Cargo.toml"),
+            )
+            .map_err(|error| error.to_string())?;
+            let before = work.sequence;
+            for path in [
+                RELEASE_BUNDLE_WORKFLOW,
+                "tools/source-sanity/src/bin/prism-release-check.rs",
+            ] {
+                let result = work.check_snapshot(&source, &source, &BTreeSet::from([path.into()]));
+                assert!(result.is_err_and(|error| error.contains("bundle-release-check-controls")));
+            }
+            assert_eq!(work.sequence, before);
+            Ok(())
+        })
     }
 
     #[test]

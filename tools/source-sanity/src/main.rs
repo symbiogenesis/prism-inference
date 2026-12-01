@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[cfg(windows)]
+mod release_bundle_contract;
+#[cfg(windows)]
 mod windows;
 
 type Result<T> = std::result::Result<T, String>;

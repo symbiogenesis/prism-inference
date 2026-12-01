@@ -67,6 +67,10 @@ select neither check. Non-ASCII paths use PowerShell's native comparisons.
 Workflow checks require its pinned actionlint; Python and model work are never
 invoked by this guard.
 
+Changes to the Foundation bundle workflow, root manifest or checker validate
+the bundle's static contract from the immutable snapshot. The check shares the
+hosted release fixture's exact control commands, limited scope and job cap.
+
 Native child processes and descendants enter an owned Windows Job before
 execution. The original bootstrap elapsed time shares a 270-second admission
 and work deadline, leaving reserve inside the five-minute owner allowance for

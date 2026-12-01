@@ -71,6 +71,8 @@ struct WorkerSleep {
     lock: Mutex<()>,
     cv: Condvar,
     sleeping: AtomicBool,
+    #[cfg(test)]
+    suppress_wake: AtomicBool,
 }
 
 struct Shared {
@@ -303,6 +305,8 @@ impl NativeRowPool {
                     lock: Mutex::new(()),
                     cv: Condvar::new(),
                     sleeping: AtomicBool::new(false),
+                    #[cfg(test)]
+                    suppress_wake: AtomicBool::new(false),
                 }));
                 worker_done.push(CachePadded::new(AtomicU64::new(0)));
             }
@@ -559,6 +563,10 @@ fn wake_sleeping_workers(sleeps: &[CachePadded<WorkerSleep>]) {
     for ws in sleeps {
         if ws.sleeping.load(Ordering::SeqCst) {
             let _guard = ws.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            #[cfg(test)]
+            if ws.suppress_wake.load(Ordering::Relaxed) {
+                continue;
+            }
             ws.cv.notify_one();
         }
     }
@@ -625,12 +633,20 @@ fn worker_loop(shared: &Shared, worker_id: usize, spin_iterations: u32) {
                     drop(guard);
                     return;
                 }
-                if take_new_dispatch(
-                    &shared.dispatch_state,
-                    worker_id,
-                    &mut seen_generation,
-                    Ordering::SeqCst,
-                ) {
+                // Keep the injected missed wake deterministic even if the
+                // condition variable returns spuriously.
+                #[cfg(test)]
+                let suppress_wake = ws.suppress_wake.load(Ordering::Relaxed);
+                #[cfg(not(test))]
+                let suppress_wake = false;
+                if !suppress_wake
+                    && take_new_dispatch(
+                        &shared.dispatch_state,
+                        worker_id,
+                        &mut seen_generation,
+                        Ordering::SeqCst,
+                    )
+                {
                     break;
                 }
                 guard = ws.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
@@ -689,6 +705,9 @@ fn worker_loop(shared: &Shared, worker_id: usize, spin_iterations: u32) {
         }
     }
 }
+
+#[cfg(test)]
+mod regression;
 
 #[cfg(test)]
 mod tests {
@@ -814,7 +833,7 @@ mod tests {
         drop(pool);
     }
 
-    fn wait_for_idle_workers(pool: &NativeRowPool) {
+    pub(super) fn wait_for_idle_workers(pool: &NativeRowPool) {
         let expected = pool.worker_count() - 1;
         for _ in 0..500 {
             if pool.shared.sleeping_workers.load(Ordering::Acquire) == expected {

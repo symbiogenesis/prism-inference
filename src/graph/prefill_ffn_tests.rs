@@ -2476,3 +2476,625 @@ fn sparse_heterogeneous_multi_rank_keeps_omitted_chain_lora_and_matches_zero_ulp
     );
     Ok(())
 }
+
+#[derive(Clone, Copy)]
+struct WriterBasisTargetSpec {
+    name: &'static str,
+    out_features: usize,
+    rank: usize,
+}
+
+const FIVE_FAMILY_SPECS: [WriterBasisTargetSpec; 5] = [
+    WriterBasisTargetSpec {
+        name: "blk.3.ffn_down.weight",
+        out_features: 128,
+        rank: 2,
+    },
+    WriterBasisTargetSpec {
+        name: "blk.3.attn_q.weight",
+        out_features: 256,
+        rank: 3,
+    },
+    WriterBasisTargetSpec {
+        name: "blk.3.attn_k.weight",
+        out_features: 128,
+        rank: 4,
+    },
+    WriterBasisTargetSpec {
+        name: "blk.3.attn_v.weight",
+        out_features: 128,
+        rank: 2,
+    },
+    WriterBasisTargetSpec {
+        name: "blk.3.attn_output.weight",
+        out_features: 128,
+        rank: 3,
+    },
+];
+
+fn five_family_hadamard_metadata(sign_ints: Vec<i32>) -> BTreeMap<String, MetadataValue> {
+    let weight_names: Vec<&str> = FIVE_FAMILY_SPECS.iter().map(|spec| spec.name).collect();
+    BTreeMap::from([
+        (
+            "general.architecture".to_owned(),
+            MetadataValue::from("qwen35"),
+        ),
+        ("qwen35.block_count".to_owned(), MetadataValue::from(4_u32)),
+        (
+            "qwen35.context_length".to_owned(),
+            MetadataValue::from(32_u32),
+        ),
+        (
+            "qwen35.embedding_length".to_owned(),
+            MetadataValue::from(128_u32),
+        ),
+        (
+            "qwen35.feed_forward_length".to_owned(),
+            MetadataValue::from(128_u32),
+        ),
+        (
+            "qwen35.attention.head_count".to_owned(),
+            MetadataValue::from(2_u32),
+        ),
+        (
+            "qwen35.attention.head_count_kv".to_owned(),
+            MetadataValue::from(1_u32),
+        ),
+        (
+            "qwen35.attention.key_length".to_owned(),
+            MetadataValue::from(128_u32),
+        ),
+        (
+            "qwen35.attention.value_length".to_owned(),
+            MetadataValue::from(128_u32),
+        ),
+        (
+            "qwen35.rope.dimension_count".to_owned(),
+            MetadataValue::from(64_u32),
+        ),
+        (
+            "qwen35.rope.freq_base".to_owned(),
+            MetadataValue::from(10_000.0_f32),
+        ),
+        (
+            "qwen35.attention.layer_norm_rms_epsilon".to_owned(),
+            MetadataValue::from(1e-6_f32),
+        ),
+        (
+            "qwen35.full_attention_interval".to_owned(),
+            MetadataValue::from(4_u32),
+        ),
+        (
+            "prism.hadamard.version".to_owned(),
+            MetadataValue::from(1_u32),
+        ),
+        (
+            "prism.hadamard.tied_output".to_owned(),
+            MetadataValue::from(false),
+        ),
+        (
+            "prism.hadamard.block_size".to_owned(),
+            MetadataValue::from(32_u32),
+        ),
+        (
+            "prism.hadamard.transform".to_owned(),
+            MetadataValue::from("normalized-sylvester-walsh-hadamard"),
+        ),
+        (
+            "prism.hadamard.axis".to_owned(),
+            MetadataValue::from("input-last-dimension"),
+        ),
+        (
+            "prism.hadamard.sign_mode".to_owned(),
+            MetadataValue::from("explicit"),
+        ),
+        (
+            "prism.hadamard.sign_widths".to_owned(),
+            MetadataValue::from(vec![128_u32]),
+        ),
+        (
+            "prism.hadamard.sign_values".to_owned(),
+            MetadataValue::from(sign_ints),
+        ),
+        (
+            "prism.hadamard.inverse_weight_names".to_owned(),
+            MetadataValue::from(vec!["token_embd.weight"]),
+        ),
+        (
+            "prism.hadamard.weight_names".to_owned(),
+            MetadataValue::from(weight_names),
+        ),
+    ])
+}
+
+fn build_five_family_hadamard_base_model() -> (Model, Geometry, Vec<f32>) {
+    const WIDTH: usize = 128;
+    const BLOCK: usize = 32;
+    let sign_ints: Vec<i32> = (0..WIDTH)
+        .map(|idx| {
+            if idx.is_multiple_of(3) || idx % 7 == 2 {
+                -1
+            } else {
+                1
+            }
+        })
+        .collect();
+    let sign_floats: Vec<f32> = sign_ints
+        .iter()
+        .map(|&s| if s < 0 { -1.0 } else { 1.0 })
+        .collect();
+    let metadata = five_family_hadamard_metadata(sign_ints);
+    let mut tensors = BTreeMap::from([
+        (
+            "token_embd.weight".to_owned(),
+            tensor("token_embd.weight", &[WIDTH, 4], &vec![0.25_f32; WIDTH * 4]),
+        ),
+        (
+            "output.weight".to_owned(),
+            tensor("output.weight", &[WIDTH, 4], &vec![-0.25_f32; WIDTH * 4]),
+        ),
+    ]);
+    for (idx, spec) in FIVE_FAMILY_SPECS.iter().enumerate() {
+        let seed = u8::try_from(idx * 11 + 3).unwrap_or(1);
+        tensors.insert(
+            spec.name.to_owned(),
+            pq2_rect(spec.name, WIDTH, spec.out_features, seed),
+        );
+    }
+    let model = Model {
+        metadata,
+        tensors,
+        identity: "five-family-hadamard-writer-basis-base".to_owned(),
+    };
+    let geometry = Geometry {
+        embedding: WIDTH,
+        feed_forward: WIDTH,
+        heads: 2,
+        kv_heads: 1,
+        head: WIDTH,
+        rope: 64,
+        rope_sections: [32, 0, 0, 0],
+        rope_base: 10_000.0,
+        epsilon: 1e-6,
+        ssm_head: WIDTH,
+        ssm_keys: 1,
+        ssm_values: 1,
+        convolution: 4,
+    };
+    debug_assert_eq!(BLOCK, 32);
+    (model, geometry, sign_floats)
+}
+
+struct WriterBasisFactors {
+    a: Vec<f32>,
+    b: Vec<f32>,
+}
+
+fn build_five_family_adapter(
+    base: &Model,
+    use_f16: bool,
+    alpha: f32,
+) -> Result<(MultiRankAdapter, Vec<WriterBasisFactors>)> {
+    const IN_FEATURES: usize = 128;
+    const A_PATTERN: [f32; 7] = [0.25, -0.5, 0.375, -0.125, 0.5, -0.25, 0.125];
+    const B_PATTERN: [f32; 5] = [0.5, -0.25, 0.375, -0.5, 0.125];
+
+    let encode_f16 = |vals: &[f32]| -> crate::model::TensorBytes {
+        vals.iter()
+            .flat_map(|v| crate::kernels::half_bits(*v).to_le_bytes())
+            .collect::<Vec<_>>()
+            .into()
+    };
+    let encode_f32 = |vals: &[f32]| -> crate::model::TensorBytes {
+        vals.iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+            .into()
+    };
+
+    let mut tensors = BTreeMap::new();
+    let mut factors = Vec::with_capacity(FIVE_FAMILY_SPECS.len());
+    for (idx, spec) in FIVE_FAMILY_SPECS.iter().enumerate() {
+        let a_raw: Vec<f32> = (0..IN_FEATURES * spec.rank)
+            .map(|i| A_PATTERN[(i * 3 + idx * 5) % A_PATTERN.len()])
+            .collect();
+        let b_raw: Vec<f32> = (0..spec.rank * spec.out_features)
+            .map(|i| B_PATTERN[(i * 7 + idx * 3) % B_PATTERN.len()])
+            .collect();
+        let (a_data, b_data, a_exact, b_exact) = if use_f16 {
+            let a_exact: Vec<f32> = a_raw
+                .iter()
+                .map(|&v| bonsai_ternary::half_to_float(crate::kernels::half_bits(v)))
+                .collect();
+            let b_exact: Vec<f32> = b_raw
+                .iter()
+                .map(|&v| bonsai_ternary::half_to_float(crate::kernels::half_bits(v)))
+                .collect();
+            (encode_f16(&a_raw), encode_f16(&b_raw), a_exact, b_exact)
+        } else {
+            (encode_f32(&a_raw), encode_f32(&b_raw), a_raw, b_raw)
+        };
+        let kind = u32::from(use_f16);
+        tensors.insert(
+            format!("{}.lora_a", spec.name),
+            Tensor {
+                name: format!("{}.lora_a", spec.name),
+                dimensions: vec![IN_FEATURES, spec.rank],
+                kind,
+                data: a_data,
+            },
+        );
+        tensors.insert(
+            format!("{}.lora_b", spec.name),
+            Tensor {
+                name: format!("{}.lora_b", spec.name),
+                dimensions: vec![spec.rank, spec.out_features],
+                kind,
+                data: b_data,
+            },
+        );
+        factors.push(WriterBasisFactors {
+            a: a_exact,
+            b: b_exact,
+        });
+    }
+    let model = Model {
+        metadata: BTreeMap::from([
+            ("general.architecture".into(), MetadataValue::from("qwen35")),
+            ("general.type".into(), MetadataValue::from("adapter")),
+            ("adapter.type".into(), MetadataValue::from("lora")),
+            ("adapter.lora.alpha".into(), MetadataValue::from(alpha)),
+            ("adapter.lora_alpha".into(), MetadataValue::from(alpha)),
+        ]),
+        tensors,
+        identity: if use_f16 {
+            "five-family-f16-adapter".into()
+        } else {
+            "five-family-f32-adapter".into()
+        },
+    };
+    let adapter = MultiRankAdapter::from_model(base, &model, MultiRankPolicy::NpuFriendly)?;
+    Ok((adapter, factors))
+}
+
+fn apply_block_hadamard_signs(input: &[f32], block: usize, signs: &[f32]) -> Result<Vec<f32>> {
+    let mut output = vec![0.0_f32; input.len()];
+    for ((in_blk, sign_blk), out_blk) in input
+        .chunks_exact(block)
+        .zip(signs.chunks_exact(block))
+        .zip(output.chunks_exact_mut(block))
+    {
+        crate::kernels::hadamard_into(in_blk, Some(sign_blk), out_blk)?;
+    }
+    Ok(output)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Evaluates the independent mathematical LoRA reference on explicit inputs."
+)]
+fn eval_lora_reference(
+    a_vals: &[f32],
+    b_vals: &[f32],
+    in_features: usize,
+    out_features: usize,
+    rank: usize,
+    alpha: f32,
+    scale: f32,
+    input: &[f32],
+) -> Result<Vec<f32>> {
+    let effective_scale = scale * (alpha / f32::from(u16::try_from(rank)?));
+    let mut hidden = vec![0.0_f32; rank];
+    for (r_idx, slot) in hidden.iter_mut().enumerate() {
+        let row = &a_vals[r_idx * in_features..(r_idx + 1) * in_features];
+        let mut acc = 0.0_f32;
+        for (&a, &x) in row.iter().zip(input) {
+            acc = f32::mul_add(a, x, acc);
+        }
+        *slot = acc * effective_scale;
+    }
+    let mut out = vec![0.0_f32; out_features];
+    for (o_idx, slot) in out.iter_mut().enumerate() {
+        let row = &b_vals[o_idx * rank..(o_idx + 1) * rank];
+        let mut acc = 0.0_f32;
+        for (&b, &h) in row.iter().zip(&hidden) {
+            acc = f32::mul_add(b, h, acc);
+        }
+        *slot = acc;
+    }
+    Ok(out)
+}
+
+fn eval_single_projection(
+    geometry: &Geometry,
+    transforms: &Transforms,
+    arithmetic: Arithmetic,
+    backend: MatvecBackend,
+    adapters: ActiveAdapters<'_>,
+    tensor: &Tensor,
+    input: &[f32],
+) -> Result<Vec<f32>> {
+    let mut projection = ProjectionScratch {
+        matvec: arithmetic.scratch(backend),
+        ..ProjectionScratch::default()
+    };
+    let mut adapter_scratch =
+        AdapterScratch::new(backend, matches!(arithmetic, Arithmetic::PinnedSwift));
+    let mut evaluation = Evaluation {
+        geometry,
+        arithmetic,
+        transforms,
+        position: 0,
+        mrope_positions: [0; 4],
+        frequencies_ready: false,
+        projection: &mut projection,
+        adapters,
+        adapter_scratch: &mut adapter_scratch,
+        executor: None,
+    };
+    let mut output = Vec::new();
+    evaluation.project_into(tensor, input, &mut output)?;
+    Ok(output)
+}
+
+fn eval_tiled_projection(
+    geometry: &Geometry,
+    transforms: &Transforms,
+    arithmetic: Arithmetic,
+    backend: MatvecBackend,
+    adapters: ActiveAdapters<'_>,
+    tensor: &Tensor,
+    inputs: &[Vec<f32>],
+) -> Result<Vec<Vec<f32>>> {
+    let mut projector = ProjectionTile::with_backend(backend);
+    let mut projection_scratch = arithmetic.scratch(backend);
+    let mut adapter_scratch =
+        AdapterScratch::new(backend, matches!(arithmetic, Arithmetic::PinnedSwift));
+    let mut outputs = vec![Vec::new(); inputs.len()];
+    let mut transformed = vec![Vec::new(); inputs.len()];
+    let _ = project_tile(
+        transforms,
+        geometry,
+        arithmetic,
+        adapters,
+        &mut adapter_scratch,
+        &mut projection_scratch,
+        TileReuse::default(),
+        tensor,
+        inputs,
+        &mut outputs,
+        &mut transformed,
+        &mut projector,
+        None,
+        &|| Ok(()),
+    )?;
+    Ok(outputs)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Verifies unrotated LoRA delta parity and rotated-input discrimination for one token."
+)]
+fn assert_writer_basis_token_delta(
+    label: &str,
+    geometry: &Geometry,
+    transforms: &Transforms,
+    signs: &[f32],
+    spec: WriterBasisTargetSpec,
+    factors: &WriterBasisFactors,
+    alpha: f32,
+    input: &[f32],
+    base_decode: &[f32],
+    active_decode: &[f32],
+) -> Result<()> {
+    let delta: Vec<f32> = active_decode
+        .iter()
+        .zip(base_decode)
+        .map(|(y, b)| y - b)
+        .collect();
+    let unrotated_ref = eval_lora_reference(
+        &factors.a,
+        &factors.b,
+        geometry.embedding,
+        spec.out_features,
+        spec.rank,
+        alpha,
+        1.0,
+        input,
+    )?;
+    let max_unrotated_err = delta
+        .iter()
+        .zip(&unrotated_ref)
+        .fold(0.0_f32, |m, (d, r)| m.max((d - r).abs()));
+    assert!(
+        max_unrotated_err <= 1e-4,
+        "{label}: delta disagreed with unrotated reference (max_err={max_unrotated_err})"
+    );
+
+    let rotated_input = apply_block_hadamard_signs(input, transforms.block, signs)?;
+    let rotated_ref = eval_lora_reference(
+        &factors.a,
+        &factors.b,
+        geometry.embedding,
+        spec.out_features,
+        spec.rank,
+        alpha,
+        1.0,
+        &rotated_input,
+    )?;
+    let max_rotated_diff = delta
+        .iter()
+        .zip(&rotated_ref)
+        .fold(0.0_f32, |m, (d, r)| m.max((d - r).abs()));
+    assert!(
+        max_rotated_diff > 1e-2,
+        "{label}: delta failed to distinguish unrotated vs rotated input (diff={max_rotated_diff})"
+    );
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Verifies zero-scale bit-exactness, unrotated delta, and tiled parity for one target."
+)]
+fn assert_writer_basis_target(
+    base_model: &Model,
+    geometry: &Geometry,
+    transforms: &Transforms,
+    signs: &[f32],
+    arithmetic: Arithmetic,
+    backend: MatvecBackend,
+    adapter: &MultiRankAdapter,
+    spec: WriterBasisTargetSpec,
+    factors: &WriterBasisFactors,
+    alpha: f32,
+    inputs: &[Vec<f32>],
+) -> Result<()> {
+    let tensor = &base_model.tensors[spec.name];
+    let zero_adapters = ActiveAdapters {
+        multi_rank: Some(adapter),
+        multi_rank_scale: 0.0,
+        ..ActiveAdapters::default()
+    };
+    let active_adapters = ActiveAdapters {
+        multi_rank: Some(adapter),
+        multi_rank_scale: 1.0,
+        ..ActiveAdapters::default()
+    };
+    let base_tiled = eval_tiled_projection(
+        geometry,
+        transforms,
+        arithmetic,
+        backend,
+        ActiveAdapters::default(),
+        tensor,
+        inputs,
+    )?;
+    let zero_tiled = eval_tiled_projection(
+        geometry,
+        transforms,
+        arithmetic,
+        backend,
+        zero_adapters,
+        tensor,
+        inputs,
+    )?;
+    let active_tiled = eval_tiled_projection(
+        geometry,
+        transforms,
+        arithmetic,
+        backend,
+        active_adapters,
+        tensor,
+        inputs,
+    )?;
+    for (tok, input) in inputs.iter().enumerate() {
+        let base_decode = eval_single_projection(
+            geometry,
+            transforms,
+            arithmetic,
+            backend,
+            ActiveAdapters::default(),
+            tensor,
+            input,
+        )?;
+        let zero_decode = eval_single_projection(
+            geometry,
+            transforms,
+            arithmetic,
+            backend,
+            zero_adapters,
+            tensor,
+            input,
+        )?;
+        let active_decode = eval_single_projection(
+            geometry,
+            transforms,
+            arithmetic,
+            backend,
+            active_adapters,
+            tensor,
+            input,
+        )?;
+        let arith_name = match arithmetic {
+            Arithmetic::Source => "source",
+            Arithmetic::PinnedSwift => "pinned",
+        };
+        let label = format!("{} {arith_name} {backend:?} tok={tok}", spec.name);
+        same_bits(&zero_decode, &base_decode, &format!("{label} zero decode"));
+        same_bits(
+            &zero_tiled[tok],
+            &base_tiled[tok],
+            &format!("{label} zero tiled"),
+        );
+        same_bits(
+            &active_tiled[tok],
+            &active_decode,
+            &format!("{label} active tiled vs decode"),
+        );
+        assert_writer_basis_token_delta(
+            &label,
+            geometry,
+            transforms,
+            signs,
+            spec,
+            factors,
+            alpha,
+            input,
+            &base_decode,
+            &active_decode,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_rank_writer_basis_uses_unrotated_activations_across_all_five_npu_friendly_families()
+-> Result<()> {
+    let (base_model, geometry, signs) = build_five_family_hadamard_base_model();
+    let transforms = Transforms::read(&base_model, &geometry, 4, 4)?;
+    let inputs: Vec<Vec<f32>> = vec![
+        (0..geometry.embedding)
+            .map(|i| {
+                let centered = f32::from(i8::try_from(i % 11).unwrap_or(0) - 5) * 0.125;
+                centered + if i.is_multiple_of(4) { 0.5 } else { -0.25 }
+            })
+            .collect(),
+        (0..geometry.embedding)
+            .map(|i| {
+                let centered = f32::from(i8::try_from(i % 13).unwrap_or(0) - 6) * 0.125;
+                centered + if i % 5 == 1 { -0.375 } else { 0.25 }
+            })
+            .collect(),
+    ];
+    let alpha = 4.0_f32;
+    let f16_bundle = build_five_family_adapter(&base_model, true, alpha)?;
+    let f32_bundle = build_five_family_adapter(&base_model, false, alpha)?;
+
+    for (adapter, factors_list) in [&f16_bundle, &f32_bundle] {
+        for arithmetic in [Arithmetic::Source, Arithmetic::PinnedSwift] {
+            for backend in [
+                MatvecBackend::Scalar,
+                MatvecBackend::Auto,
+                MatvecBackend::ExperimentalNeon,
+            ] {
+                for (spec, factors) in FIVE_FAMILY_SPECS.iter().zip(factors_list) {
+                    assert_writer_basis_target(
+                        &base_model,
+                        &geometry,
+                        &transforms,
+                        &signs,
+                        arithmetic,
+                        backend,
+                        adapter,
+                        *spec,
+                        factors,
+                        alpha,
+                        &inputs,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}

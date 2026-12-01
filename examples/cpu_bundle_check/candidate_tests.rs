@@ -118,10 +118,6 @@ fn source_candidate_receipts_separate_profile_and_unknown_observations() -> Resu
     ] {
         assert!(receipt[field].is_null());
     }
-    assert_eq!(
-        receipt["attention_scratch"],
-        json!({"before_request": null, "after_request": null})
-    );
     let populated = Observation {
         scratch_before_request: Some(ScratchMemory::default()),
         scratch_after_request: Some(ScratchMemory {
@@ -133,7 +129,8 @@ fn source_candidate_receipts_separate_profile_and_unknown_observations() -> Resu
         }),
         ..Observation::default()
     };
-    let receipt = build_receipt(&selected, &populated, false, Duration::ZERO)?;
+    let mut receipt = build_receipt(&selected, &populated, false, Duration::ZERO)?;
+    add_profile_observations(&mut receipt, &populated);
     assert_eq!(
         receipt["attention_scratch"]["after_request"],
         json!({
@@ -173,14 +170,21 @@ fn source_candidate_failure_keeps_partial_output_and_distinct_create_new_receipt
     let final_path = directory.join("cpu-candidate.json");
     let original = fs::read(&final_path)?;
     let receipt: Value = serde_json::from_slice(&original)?;
+    let start_path = directory.join("cpu-candidate-started.json");
+    let start_record: Value = serde_json::from_slice(&fs::read(&start_path)?)?;
+    assert!(start_record.get("attention_scratch").is_none());
     assert_eq!(receipt["kind"], "swift-cpu-source-candidate-arm");
+    assert_eq!(
+        receipt["attention_scratch"],
+        json!({"before_request": null, "after_request": null})
+    );
     assert_eq!(receipt["output_text"], "partial");
     assert_eq!(receipt["output_committed"], false);
     assert!(!directory.join("cpu-bundle.json").exists());
     assert!(capture(&selected, started, |_, _| Err(reject("must not run"))).is_err());
     assert_eq!(fs::read(&final_path)?, original);
     fs::remove_file(final_path)?;
-    fs::remove_file(directory.join("cpu-candidate-started.json"))?;
+    fs::remove_file(start_path)?;
     fs::remove_dir(directory)?;
     Ok(())
 }

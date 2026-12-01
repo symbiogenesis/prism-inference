@@ -437,7 +437,6 @@ fn build_receipt(
     record["qualification_scope"] = json!(
         "no independent full-state, quality, sustained-use, X1 speedup or promotion verdict; successful bounded external supervision remains required"
     );
-    add_profile_observations(&mut record, observation);
     Ok(record)
 }
 
@@ -472,6 +471,7 @@ fn capture(
         .and_then(|()| check_deadline(selection.generation_deadline));
     let mut final_record =
         build_receipt(selection, &observation, result.is_ok(), started.elapsed())?;
+    add_profile_observations(&mut final_record, &observation);
     final_record["error"] = json!(result.as_ref().err().map(ToString::to_string));
     write_record(&selection.evidence.join(final_name), &final_record)?;
     check_deadline(selection.deadline)?;

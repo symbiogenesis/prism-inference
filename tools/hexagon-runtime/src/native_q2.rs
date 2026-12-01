@@ -1027,13 +1027,20 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                 "native Q2 Hexagon executor requires terminal teardown",
             ));
         }
-        let (columns, rows) = self.tensor_dimensions(tensor)?;
-        if !self.supports_f32(tensor) || activation.len() != columns {
+        let Some(F32ProjectionBinding {
+            columns,
+            rows,
+            resident_index: cached,
+        }) = self.admit_f32_projection(tensor)
+        else {
+            self.tensor_dimensions(tensor)?;
+            return Err(invalid("unsupported native Q2 Hexagon projection contract"));
+        };
+        if activation.len() != columns {
             return Err(invalid("unsupported native Q2 Hexagon projection contract"));
         }
         let single_op =
             columns <= self.maximum_columns && rows <= self.maximum_rows && rows.is_multiple_of(32);
-        let cached = self.residency.as_ref().and_then(|cache| cache.find(tensor));
         if cached.is_none() && !single_op {
             validate_source_scales(tensor)?;
         }

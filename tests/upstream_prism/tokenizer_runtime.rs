@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use bonsai_gguf::{MetadataArray, MetadataValue};
 use bonsai_prism_runtime::tokenizer::gguf::GgufTokenizer;
@@ -18,33 +18,35 @@ use super::super::model_session::{self as native, Reply};
 use super::super::{Result, invalid};
 
 pub(in super::super) struct RustState {
+    resources: RwLock<Resources>,
+    transcript: Mutex<Transcript>,
+    directory: std::path::PathBuf,
+}
+
+struct Resources {
     models: HashMap<u64, Arc<GgufTokenizer>>,
     contexts: HashMap<u64, Arc<GgufTokenizer>>,
     next: u64,
+    closed: bool,
+}
+
+struct Transcript {
     requests: u64,
     request_bytes: usize,
     response_bytes: usize,
     input: File,
     output: File,
-    directory: std::path::PathBuf,
-    closed: bool,
 }
 
 #[derive(Clone)]
 pub(in super::super) enum Client {
     Native(native::Client),
-    Rust(Arc<Mutex<RustState>>),
+    Rust(Arc<RustState>),
 }
 
 pub(in super::super) enum ModelSession {
     Native(native::ModelSession),
-    Rust(Arc<Mutex<RustState>>),
-}
-
-fn lock(state: &Mutex<RustState>) -> Result<std::sync::MutexGuard<'_, RustState>> {
-    state
-        .lock()
-        .map_err(|_| invalid("Rust vocabulary session lock poisoned"))
+    Rust(Arc<RustState>),
 }
 
 fn boolean(value: &Value, key: &str) -> Result<bool> {
@@ -78,18 +80,22 @@ impl ModelSession {
             return Ok(Some(Self::Native(session)));
         }
         let directory = engine.evidence_path(name)?;
-        Ok(Some(Self::Rust(Arc::new(Mutex::new(RustState {
-            models: HashMap::new(),
-            contexts: HashMap::new(),
-            next: 1,
-            requests: 0,
-            request_bytes: 0,
-            response_bytes: 0,
-            input: File::create(directory.join("requests.jsonl"))?,
-            output: File::create(directory.join("responses.jsonl"))?,
+        Ok(Some(Self::Rust(Arc::new(RustState {
+            resources: RwLock::new(Resources {
+                models: HashMap::new(),
+                contexts: HashMap::new(),
+                next: 1,
+                closed: false,
+            }),
+            transcript: Mutex::new(Transcript {
+                requests: 0,
+                request_bytes: 0,
+                response_bytes: 0,
+                input: File::create(directory.join("requests.jsonl"))?,
+                output: File::create(directory.join("responses.jsonl"))?,
+            }),
             directory,
-            closed: false,
-        })))))
+        }))))
     }
 
     pub(in super::super) fn client(&self) -> Client {
@@ -103,18 +109,25 @@ impl ModelSession {
         match self {
             Self::Native(session) => session.finish(),
             Self::Rust(state) => {
-                let mut state = lock(&state)?;
-                if !state.models.is_empty() || !state.contexts.is_empty() || state.closed {
+                let mut resources = state
+                    .resources
+                    .write()
+                    .map_err(|_| invalid("Rust vocabulary resources lock poisoned"))?;
+                if !resources.models.is_empty()
+                    || !resources.contexts.is_empty()
+                    || resources.closed
+                {
                     return Err(invalid(
                         "Rust vocabulary session has live handles or is closed",
                     ));
                 }
-                state.closed = true;
+                resources.closed = true;
                 let path = state.directory.join("session.json");
+                let requests = state.transcript()?.requests;
                 let record = serde_json::to_vec_pretty(
-                    &json!({"SchemaVersion":1,"Runtime":"safe-rust-production-vocabulary","Requests":state.requests,"Completed":true}),
+                    &json!({"SchemaVersion":1,"Runtime":"safe-rust-production-vocabulary","Requests":requests,"Completed":true}),
                 )?;
-                drop(state);
+                drop(resources);
                 fs::write(path, record)?;
                 Ok(())
             }
@@ -137,48 +150,105 @@ impl Client {
                         "Rust vocabulary session worker/callback unsupported",
                     ));
                 }
-                let mut state = lock(state)?;
-                if state.closed || state.requests >= 65536 {
-                    return Err(invalid("Rust vocabulary session is closed or exhausted"));
-                }
-                state.requests += 1;
-                let request = state.requests;
-                let frame = serde_json::to_vec(
-                    &json!({"Id":request,"Worker":worker,"Operation":operation}),
-                )?;
-                if frame.len() > 16 * 1024 * 1024
-                    || state.request_bytes + frame.len() > 64 * 1024 * 1024
-                {
-                    return Err(invalid(
-                        "Rust vocabulary request frame/stream bound exceeded",
-                    ));
-                }
-                state.request_bytes += frame.len();
-                state.input.write_all(&frame)?;
-                state.input.write_all(b"\n")?;
-                let value = state.execute(&operation)?;
-                let frame = serde_json::to_vec(&json!({"Id":request,"Result":value}))?;
-                if frame.len() > 16 * 1024 * 1024
-                    || state.response_bytes + frame.len() > 64 * 1024 * 1024
-                {
-                    return Err(invalid(
-                        "Rust vocabulary response frame/stream bound exceeded",
-                    ));
-                }
-                state.response_bytes += frame.len();
-                state.output.write_all(&frame)?;
-                state.output.write_all(b"\n")?;
-                drop(state);
-                Ok(Reply {
-                    value,
-                    progress: Vec::new(),
-                })
+                state.call(worker, &operation)
             }
         }
     }
 }
 
 impl RustState {
+    fn transcript(&self) -> Result<std::sync::MutexGuard<'_, Transcript>> {
+        self.transcript
+            .lock()
+            .map_err(|_| invalid("Rust vocabulary transcript lock poisoned"))
+    }
+
+    fn call(&self, worker: u32, operation: &Value) -> Result<Reply> {
+        if let Some(
+            op @ ("vocab-tokenize"
+            | "vocab-detokenize"
+            | "raw-vocab-detokenize"
+            | "unicode-encode"
+            | "unicode-decode"),
+        ) = operation.get("Op").and_then(Value::as_str)
+        {
+            // Pure batches share immutable tokenizers. Keep the resource guard
+            // through logging so release and finish wait for complete exchanges.
+            let resources = self
+                .resources
+                .read()
+                .map_err(|_| invalid("Rust vocabulary resources lock poisoned"))?;
+            self.exchange(worker, operation, resources.closed, || {
+                resources.batch(operation, op)
+            })
+        } else {
+            let mut resources = self
+                .resources
+                .write()
+                .map_err(|_| invalid("Rust vocabulary resources lock poisoned"))?;
+            self.exchange(worker, operation, resources.closed, || {
+                resources.execute(operation)
+            })
+        }
+    }
+
+    fn exchange(
+        &self,
+        worker: u32,
+        operation: &Value,
+        closed: bool,
+        execute: impl FnOnce() -> Result<Value>,
+    ) -> Result<Reply> {
+        let request = {
+            let mut transcript = self.transcript()?;
+            if closed || transcript.requests >= 65536 {
+                return Err(invalid("Rust vocabulary session is closed or exhausted"));
+            }
+            transcript.request(worker, operation)?
+        };
+        let value = execute()?;
+        let frame = serde_json::to_vec(&json!({"Id":request,"Result":value}))?;
+        // Concurrent replies retain their request identity and are logged in
+        // completion order, as in the native transport.
+        self.transcript()?.response(&frame)?;
+        Ok(Reply {
+            value,
+            progress: Vec::new(),
+        })
+    }
+}
+
+impl Transcript {
+    fn request(&mut self, worker: u32, operation: &Value) -> Result<u64> {
+        self.requests += 1;
+        let request = self.requests;
+        let frame =
+            serde_json::to_vec(&json!({"Id":request,"Worker":worker,"Operation":operation}))?;
+        if frame.len() > 16 * 1024 * 1024 || self.request_bytes + frame.len() > 64 * 1024 * 1024 {
+            return Err(invalid(
+                "Rust vocabulary request frame/stream bound exceeded",
+            ));
+        }
+        self.request_bytes += frame.len();
+        self.input.write_all(&frame)?;
+        self.input.write_all(b"\n")?;
+        Ok(request)
+    }
+
+    fn response(&mut self, frame: &[u8]) -> Result<()> {
+        if frame.len() > 16 * 1024 * 1024 || self.response_bytes + frame.len() > 64 * 1024 * 1024 {
+            return Err(invalid(
+                "Rust vocabulary response frame/stream bound exceeded",
+            ));
+        }
+        self.response_bytes += frame.len();
+        self.output.write_all(frame)?;
+        self.output.write_all(b"\n")?;
+        Ok(())
+    }
+}
+
+impl Resources {
     fn handle(&mut self) -> Result<u64> {
         if self.next > 1_000_000 || self.models.len() + self.contexts.len() >= 256 {
             return Err(invalid("Rust vocabulary handles exceed bound"));
@@ -277,11 +347,6 @@ impl RustState {
                     .ok_or_else(|| invalid("Rust vocabulary release handle missing"))?;
                 Ok(Value::Null)
             }
-            "vocab-tokenize"
-            | "vocab-detokenize"
-            | "raw-vocab-detokenize"
-            | "unicode-encode"
-            | "unicode-decode" => self.batch(operation, op),
             other => Err(invalid(format!(
                 "Rust vocabulary session operation {other} unsupported"
             ))),
@@ -427,6 +492,66 @@ impl RustState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unicode_batch_runs_under_a_shared_resource_guard_and_retains_evidence() -> Result<()> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let evidence = std::env::temp_dir().join(format!(
+            "Prism-tokenizer-concurrent-{}-{nonce}",
+            std::process::id()
+        ));
+        let engine = Engine::new(
+            super::super::super::engine::Target::Rust,
+            Some(evidence.clone()),
+            None,
+            None,
+        )?;
+        let session =
+            ModelSession::open(&engine, "unicode")?.ok_or("Vocabulary session missing")?;
+        let ModelSession::Rust(state) = &session else {
+            return Err(invalid("Expected the Rust vocabulary session"));
+        };
+        let directory = state.directory.clone();
+        let client = session.client();
+        let operation = json!({"Op":"unicode-encode","CodePoints":[0,128_640]});
+        let reply = std::thread::scope(|scope| -> Result<_> {
+            let resources = state
+                .resources
+                .read()
+                .map_err(|_| invalid("Rust vocabulary resources lock poisoned"))?;
+            let (send, recv) = std::sync::mpsc::sync_channel(1);
+            let batch_client = client.clone();
+            let batch_operation = operation.clone();
+            let worker = scope.spawn(move || {
+                send.send(batch_client.call(1, batch_operation, None))
+                    .map_err(|_| invalid("Unicode batch result receiver closed"))
+            });
+            let reply = recv.recv_timeout(std::time::Duration::from_secs(5));
+            drop(resources);
+            worker
+                .join()
+                .map_err(|_| invalid("Unicode batch worker panicked"))??;
+            reply?
+        })?;
+        let expected = json!({"Values":["00","f09f9a80"],"Errors":[null,null]});
+        assert_eq!(reply.value, expected);
+        session.finish()?;
+        assert!(client.call(1, operation.clone(), None).is_err());
+        drop(client);
+
+        let request: Value = serde_json::from_slice(&fs::read(directory.join("requests.jsonl"))?)?;
+        assert_eq!(request, json!({"Id":1,"Worker":1,"Operation":operation}));
+        let response: Value =
+            serde_json::from_slice(&fs::read(directory.join("responses.jsonl"))?)?;
+        assert_eq!(response, json!({"Id":1,"Result":expected}));
+        let receipt: Value = serde_json::from_slice(&fs::read(directory.join("session.json"))?)?;
+        assert_eq!(receipt["Completed"], true);
+        assert_eq!(receipt["Requests"], 1);
+        fs::remove_dir_all(evidence)?;
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires immutable original vocabulary fixtures in PRISM_TOKENIZER_SOURCE"]

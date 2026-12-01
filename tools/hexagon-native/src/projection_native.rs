@@ -1893,28 +1893,8 @@ impl<P: ProgressSink> Session<'_, P> {
                 return Err(Error::Contract);
             }
             self.dirty_resident_weights = false;
-            // Validate every member before copying any destination. A late bad
-            // value cannot make a partially accepted two-chain result observable.
-            for (member, output) in outputs.iter().enumerate() {
-                // SAFETY: the exact correlated response returned ownership of the
-                // active allocation prefix containing both bounded final outputs.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        self.memory
-                            .cast::<u8>()
-                            .wrapping_add(active.output_offsets[member]),
-                        size_of_val(*output),
-                    )
-                };
-                if !bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .all(|word| u32::from_le_bytes(*word) & 0x7f80_0000 != 0x7f80_0000)
-                {
-                    return Err(self.fail("projection-numeric-refused-pinned"));
-                }
-            }
+            // Both destinations stay exclusively borrowed until this packet
+            // completes. A failure below poisons both before returning.
             for (member, output) in outputs.iter_mut().enumerate() {
                 let member_bytes = size_of_val(*output);
                 // SAFETY: the correlated response validated this exact complete

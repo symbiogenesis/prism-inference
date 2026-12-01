@@ -40,7 +40,7 @@ use crate::{
         PreparedProjectionShaders, PreparedShaderSpec, ProjectionPipelines, Q8_0_WORDS_PER_BLOCK,
         Q8K_4PLANE_WORDS_PER_HALF, attention_push_constants, checked_grid, ensure_finite_f32,
         f32_slice_bytes, hadamard_norm_bits, repack_coalesced_into, supports_32tok_gemm,
-        supports_splitk_gemv, u32_slice_bytes, validate_matrix, validate_weight_scales,
+        supports_splitk_gemv, u32_slice_bytes, validate_matrix,
     },
     hash_bytes, hash_str, hash_u32, hash_u64, hash_usize, select_attention_plan, spirv,
 };
@@ -8746,7 +8746,6 @@ fn upload_matrix_tensor(
     let (encoding, word_len) = match tensor.kind {
         KIND_PQ2 if cols.is_multiple_of(128) => {
             validate_matrix(tensor, KIND_PQ2, 128)?;
-            validate_weight_scales(KIND_PQ2, &tensor.data)?;
             repack_coalesced_into(KIND_PQ2, &tensor.data, cols, rows, repack_scratch)?;
             let enc = if cols.is_multiple_of(256) {
                 WeightEncoding::Pq2Q8k
@@ -8757,13 +8756,11 @@ fn upload_matrix_tensor(
         }
         KIND_PTQ1 if cols.is_multiple_of(128) => {
             validate_matrix(tensor, KIND_PTQ1, 128)?;
-            validate_weight_scales(KIND_PTQ1, &tensor.data)?;
             repack_coalesced_into(KIND_PTQ1, &tensor.data, cols, rows, repack_scratch)?;
             (WeightEncoding::Ptq1Q8_0, repack_scratch.len())
         }
         KIND_Q8_0 if cols.is_multiple_of(32) => {
             validate_matrix(tensor, KIND_Q8_0, 32)?;
-            validate_weight_scales(KIND_Q8_0, &tensor.data)?;
             repack_coalesced_into(KIND_Q8_0, &tensor.data, cols, rows, repack_scratch)?;
             (WeightEncoding::Q8_0, repack_scratch.len())
         }

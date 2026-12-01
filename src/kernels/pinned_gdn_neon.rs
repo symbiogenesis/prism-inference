@@ -2260,7 +2260,8 @@ pub(super) fn step_four_rows_state_only_tokens_from(
 
 /// Token-major 16-column WY state update across eight rows, preserving the exact
 /// separate binary32 multiply and add rounding order (`0 ULP` with scalar
-/// `scale_slice_into` + `add_scaled_slice_in_place`).
+/// `scale_slice_into` + `add_scaled_slice_in_place`). Aggregates finiteness
+/// from the final values before storing them to provisional state.
 #[inline]
 #[expect(
     clippy::suboptimal_flops,
@@ -2272,13 +2273,12 @@ pub(super) fn gdn_wy_update_eight_rows_token_major(
     inputs: &[super::ChunkTokenInput<'_>],
     scaled_deltas: &[[f32; 8]; 32],
     matrix_rows: [&mut [f32]; 8],
-) -> bool {
-    let Some(neon) = fearless_simd::Level::baseline().as_neon() else {
-        return false;
-    };
+) -> Option<bool> {
+    let neon = fearless_simd::Level::baseline().as_neon()?;
     let width = matrix_rows[0].len();
     let count = inputs.len();
     let scale_vec = f32x4::splat(neon, last_cumulative);
+    let mut finite_mask = f32x4::splat(neon, 0.0).is_finite();
     let vec16_blocks = width / 16;
     let [m0, m1, m2, m3, m4, m5, m6, m7] = matrix_rows;
     let mut rows = [m0, m1, m2, m3, m4, m5, m6, m7];
@@ -2313,6 +2313,10 @@ pub(super) fn gdn_wy_update_eight_rows_token_major(
             }
             for (out_row, row_acc) in rows[base_r..base_r + 4].iter_mut().zip(acc.iter()) {
                 let out_block = &mut out_row[offset..offset + 16];
+                finite_mask &= row_acc[0].is_finite()
+                    & row_acc[1].is_finite()
+                    & row_acc[2].is_finite()
+                    & row_acc[3].is_finite();
                 row_acc[0].store_slice(&mut out_block[0..4]);
                 row_acc[1].store_slice(&mut out_block[4..8]);
                 row_acc[2].store_slice(&mut out_block[8..12]);
@@ -2334,10 +2338,12 @@ pub(super) fn gdn_wy_update_eight_rows_token_major(
             }
         }
         for (r, out_row) in rows.iter_mut().enumerate() {
+            finite_mask &= a[r].is_finite();
             a[r].store_slice(&mut out_row[offset..offset + 4]);
         }
     }
     let rem_start = vec4_blocks * 4;
+    let mut tail_finite = true;
     if rem_start < width {
         for (r, out_row) in rows.iter_mut().enumerate() {
             for (idx, out_elem) in out_row.iter_mut().enumerate().take(width).skip(rem_start) {
@@ -2345,11 +2351,12 @@ pub(super) fn gdn_wy_update_eight_rows_token_major(
                 for (prior, input) in inputs[..count].iter().enumerate() {
                     acc += scaled_deltas[prior][r] * input.key[idx];
                 }
+                tail_finite &= acc.is_finite();
                 *out_elem = acc;
             }
         }
     }
-    true
+    Some(finite_mask.all_true() && tail_finite)
 }
 
 #[cfg(test)]

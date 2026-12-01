@@ -1269,7 +1269,6 @@ impl VulkanPq2Executor {
             }
         }
 
-        validate_weight_scales(tensor.kind, &tensor.data)?;
         repack_coalesced_into(
             tensor.kind,
             &tensor.data,
@@ -3212,31 +3211,6 @@ pub(crate) fn validate_matrix(
     Ok((cols, rows))
 }
 
-pub(crate) fn validate_weight_scales(kind: u32, data: &[u8]) -> Result<(), Error> {
-    match kind {
-        KIND_PQ2 => {
-            for block in data.as_chunks::<PQ2_BLOCK_BYTES>().0 {
-                let bits = u16::from_le_bytes([block[0], block[1]]);
-                check_f16_scale(bits)?;
-            }
-        }
-        KIND_Q8_0 => {
-            for block in data.as_chunks::<Q8_0_BLOCK_BYTES>().0 {
-                let bits = u16::from_le_bytes([block[0], block[1]]);
-                check_f16_scale(bits)?;
-            }
-        }
-        KIND_PTQ1 => {
-            for block in data.as_chunks::<PTQ1_BLOCK_BYTES>().0 {
-                let bits = u16::from_le_bytes([block[26], block[27]]);
-                check_f16_scale(bits)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 fn check_f16_scale(bits: u16) -> Result<(), Error> {
     if (bits & 0x7C00) == 0x7C00 {
         return Err(Error::InvalidInput(
@@ -3246,6 +3220,7 @@ fn check_f16_scale(bits: u16) -> Result<(), Error> {
     Ok(())
 }
 
+// Validate scales while reading the packed blocks. Callers upload the result only on success.
 pub(crate) fn repack_coalesced_into(
     kind: u32,
     raw: &[u8],
@@ -3328,6 +3303,8 @@ fn repack_scale_and_32b_coalesced_64(
                 } else {
                     0
                 };
+                check_f16_scale(s_ev)?;
+                check_f16_scale(s_od)?;
                 *scale_slot = u32::from(s_ev) | (u32::from(s_od) << 16);
             }
             for lane in 0..64 {
@@ -3407,6 +3384,7 @@ fn repack_ptq1_coalesced_64(
                     continue;
                 }
                 let block = &raw[r * row_bytes + blk_off..][..PTQ1_BLOCK_BYTES];
+                check_f16_scale(u16::from_le_bytes([block[26], block[27]]))?;
                 for (w_idx, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
                     tile[w_idx * 64 + lane] = u32::from_le_bytes(*chunk);
                 }
@@ -3736,7 +3714,6 @@ mod tests {
             }
         }
 
-        validate_weight_scales(KIND_Q8_0, &raw)?;
         let tensor = Tensor {
             name: "test.q8_0".to_owned(),
             dimensions: vec![cols, rows],
@@ -3803,14 +3780,74 @@ mod tests {
     }
 
     #[test]
-    fn validate_q8_0_matrix_and_scales_reject_invalid_inputs() {
-        let mut raw = vec![0_u8; Q8_0_BLOCK_BYTES];
-        raw[0..2].copy_from_slice(&0x7C00_u16.to_le_bytes()); // +Inf f16 scale
-        assert!(validate_weight_scales(KIND_Q8_0, &raw).is_err());
+    fn repack_coalesced_validates_scale_bits_in_partial_row_tile() -> Result<(), Error> {
+        let rows = 65;
+        let blocks_per_row = 2;
+        for (kind, block_cols, block_bytes, scale_offset, tile_words, scale_word) in [
+            (
+                KIND_PQ2,
+                128,
+                PQ2_BLOCK_BYTES,
+                0,
+                PQ2_COALESCED_TILE_WORDS,
+                0,
+            ),
+            (
+                KIND_PTQ1,
+                128,
+                PTQ1_BLOCK_BYTES,
+                26,
+                PTQ1_COALESCED_TILE_WORDS,
+                6 * 64,
+            ),
+            (
+                KIND_Q8_0,
+                32,
+                Q8_0_BLOCK_BYTES,
+                0,
+                Q8_0_COALESCED_TILE_WORDS,
+                0,
+            ),
+        ] {
+            let cols = block_cols * blocks_per_row;
+            let mut raw = vec![0; rows * blocks_per_row * block_bytes];
+            let scale_start = raw.len() - block_bytes + scale_offset;
+            let scale_range = scale_start..scale_start + 2;
+            let mut dst = Vec::new();
 
-        raw[0..2].copy_from_slice(&0x7E00_u16.to_le_bytes()); // NaN f16 scale
-        assert!(validate_weight_scales(KIND_Q8_0, &raw).is_err());
+            // Reject both non-finite encodings when the only invalid scale is at the end.
+            for bits in [0x7C00_u16, 0xFE00] {
+                raw[scale_range.clone()].copy_from_slice(&bits.to_le_bytes());
+                assert!(matches!(
+                    repack_coalesced_into(kind, &raw, cols, rows, &mut dst),
+                    Err(Error::InvalidInput(message))
+                        if message == "quantized weight block has non-finite f16 scale"
+                ));
+            }
 
+            // Preserve the bits of a finite negative subnormal and zero padding on retry.
+            raw[scale_range].copy_from_slice(&0x8001_u16.to_le_bytes());
+            repack_coalesced_into(kind, &raw, cols, rows, &mut dst)?;
+            assert_eq!(dst.len(), 4 * tile_words);
+            let expected_index = 3 * tile_words + scale_word;
+            let expected_word = if kind == KIND_PTQ1 {
+                0x8001_0000
+            } else {
+                0x8001
+            };
+            let populated: Vec<_> = dst
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, word)| word != 0)
+                .collect();
+            assert_eq!(populated, [(expected_index, expected_word)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_q8_0_matrix_rejects_invalid_dimensions_and_bytes() {
         let bad_cols = Tensor {
             name: "bad.cols".to_owned(),
             dimensions: vec![48, 2],

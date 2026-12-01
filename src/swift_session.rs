@@ -1502,6 +1502,12 @@ impl SwiftSession {
         self.runtime.decoder().state_memory()
     }
 
+    /// Observe retained CPU attention score storage at this request boundary.
+    #[must_use]
+    pub fn attention_scratch_memory(&self) -> crate::graph::AttentionScratchMemory {
+        self.runtime.decoder().attention_scratch_memory()
+    }
+
     /// Current complete graph identity, including an explicitly changed adapter scale.
     #[must_use]
     pub fn decoder_identity(&self) -> &str {

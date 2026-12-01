@@ -10,6 +10,14 @@ const USAGE: &str = "cpu_bundle_check <absolute-original-PQ2> <absolute-approved
 #[derive(Default)]
 struct Profile;
 
+struct ScratchMemory;
+
+const fn observe_scratch(_session: &SwiftSession) -> ScratchMemory {
+    ScratchMemory
+}
+
+const fn add_profile_observations(_record: &mut Value, _observation: &Observation) {}
+
 fn validate_adapter_argument(value: &str) -> Result<()> {
     absolute_path(value).map(drop)
 }

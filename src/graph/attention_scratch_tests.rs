@@ -1,6 +1,8 @@
 //! Initialized scratch reuse, bounded growth and fallible allocation controls.
 
-use super::{MAX_STATE_BYTES, resize_attention_scores, resize_attention_scores_with};
+use super::{
+    AttentionBufferMemory, MAX_STATE_BYTES, resize_attention_scores, resize_attention_scores_with,
+};
 use crate::{Result, invalid};
 
 #[test]
@@ -26,6 +28,13 @@ fn attention_score_growth_preserves_old_storage_and_respects_context_ceiling() -
         let pointer = scores.as_ptr();
         let capacity = scores.capacity();
         resize_attention_scores(rows, 1, 67, &mut scores)?;
+        assert_eq!(
+            AttentionBufferMemory::from_vec(&scores),
+            AttentionBufferMemory {
+                len_bytes: rows * size_of::<f32>(),
+                capacity_bytes: capacity * size_of::<f32>(),
+            }
+        );
         resize_attention_scores(rows, 67, 67, &mut scores)?;
         assert_eq!(scores.as_ptr(), pointer);
         assert_eq!(scores.capacity(), capacity);

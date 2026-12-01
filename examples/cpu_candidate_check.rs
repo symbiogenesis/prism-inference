@@ -5,7 +5,10 @@
 
 include!("cpu_bundle_check/collector.rs");
 
-use bonsai_prism_runtime::{graph::KvCachePolicy, swift_session::CpuPrefill};
+use bonsai_prism_runtime::{
+    graph::{AttentionBufferMemory, AttentionScratchMemory, KvCachePolicy},
+    swift_session::CpuPrefill,
+};
 
 const USAGE: &str = "cpu_candidate_check <absolute-Bonsai-2.5-PQ2> --no-adapter <existing-empty-evidence-directory> <absolute-public-messages.json> <output-1..32> <original-deadline-unix-ms> <source-commit> <f16|k4-v4> <1|8|16|32> <prefill-scratch-bytes>";
 
@@ -13,6 +16,29 @@ const USAGE: &str = "cpu_candidate_check <absolute-Bonsai-2.5-PQ2> --no-adapter 
 struct Profile {
     cache: KvCachePolicy,
     prefill: Option<CpuPrefill>,
+}
+
+type ScratchMemory = AttentionScratchMemory;
+
+fn observe_scratch(session: &SwiftSession) -> ScratchMemory {
+    session.attention_scratch_memory()
+}
+
+fn scratch_snapshot(memory: ScratchMemory) -> Value {
+    let buffer = |payload: AttentionBufferMemory| json!({"len_bytes": payload.len_bytes, "capacity_bytes": payload.capacity_bytes});
+    json!({
+        "shared_scores": buffer(memory.shared_scores),
+        "decode_packed_probabilities": buffer(memory.decode_packed_probabilities),
+        "tiled_f16_task_scores": buffer(memory.tiled_f16_task_scores),
+        "tiled_packed_worker_scores": buffer(memory.tiled_packed_worker_scores),
+    })
+}
+
+fn add_profile_observations(record: &mut Value, observation: &Observation) {
+    record["attention_scratch"] = json!({
+        "before_request": observation.scratch_before_request.map(scratch_snapshot),
+        "after_request": observation.scratch_after_request.map(scratch_snapshot),
+    });
 }
 
 fn validate_adapter_argument(value: &str) -> Result<()> {

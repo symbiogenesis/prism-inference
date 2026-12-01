@@ -3,10 +3,10 @@
 use std::fmt::Write as _;
 
 use super::{
-    ActiveAdapters, Arithmetic, Attention, Evaluation, FullAttention, Geometry, KvCache, Layer,
-    LayerDelta, LayerState, Qwen35, RecurrentAttention, Transforms, add_finite, attention_gate,
-    checked_product, finite, l2_norm, recurrent_decay, resize_attention_scores, resize_into,
-    rope_frequencies, sigmoid, small_float,
+    ActiveAdapters, Arithmetic, Attention, AttentionBufferMemory, AttentionScratchMemory,
+    Evaluation, FullAttention, Geometry, KvCache, Layer, LayerDelta, LayerState, Qwen35,
+    RecurrentAttention, Transforms, add_finite, attention_gate, checked_product, finite, l2_norm,
+    recurrent_decay, resize_attention_scores, resize_into, rope_frequencies, sigmoid, small_float,
 };
 use crate::kernels::{
     MatvecBackend, RowParallelism,
@@ -404,6 +404,27 @@ impl Qwen35 {
         self.tiled_prefill
             .as_ref()
             .map_or(0, |tile| tile.scratch_bytes)
+    }
+
+    /// Observe the reusable attention score buffers without copying their contents.
+    ///
+    /// Query at a request or phase boundary to distinguish initialized length
+    /// from retained capacity. This does not measure temporary peaks while a
+    /// vector grows and does not contribute to admission.
+    #[must_use]
+    pub fn attention_scratch_memory(&self) -> AttentionScratchMemory {
+        let scratch = &self.workspace.attention_scratch;
+        let mut memory = AttentionScratchMemory {
+            shared_scores: AttentionBufferMemory::from_vec(&scratch.scores),
+            decode_packed_probabilities: AttentionBufferMemory::from_vec(&scratch.packed_probs),
+            ..AttentionScratchMemory::default()
+        };
+        if let Some(tile) = &self.tiled_prefill {
+            memory.tiled_f16_task_scores =
+                AttentionBufferMemory::from_vec(&tile.attention_task_scores);
+            memory.tiled_packed_worker_scores = tile.packed_kv.worker_score_memory();
+        }
+        memory
     }
 
     /// Provisional tile work, separate from one-vector backend diagnostics.

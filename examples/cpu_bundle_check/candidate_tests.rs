@@ -118,6 +118,31 @@ fn source_candidate_receipts_separate_profile_and_unknown_observations() -> Resu
     ] {
         assert!(receipt[field].is_null());
     }
+    assert_eq!(
+        receipt["attention_scratch"],
+        json!({"before_request": null, "after_request": null})
+    );
+    let populated = Observation {
+        scratch_before_request: Some(ScratchMemory::default()),
+        scratch_after_request: Some(ScratchMemory {
+            shared_scores: AttentionBufferMemory {
+                len_bytes: 24,
+                capacity_bytes: 64,
+            },
+            ..ScratchMemory::default()
+        }),
+        ..Observation::default()
+    };
+    let receipt = build_receipt(&selected, &populated, false, Duration::ZERO)?;
+    assert_eq!(
+        receipt["attention_scratch"]["after_request"],
+        json!({
+            "shared_scores": {"len_bytes": 24, "capacity_bytes": 64},
+            "decode_packed_probabilities": {"len_bytes": 0, "capacity_bytes": 0},
+            "tiled_f16_task_scores": {"len_bytes": 0, "capacity_bytes": 0},
+            "tiled_packed_worker_scores": {"len_bytes": 0, "capacity_bytes": 0},
+        })
+    );
     Ok(())
 }
 

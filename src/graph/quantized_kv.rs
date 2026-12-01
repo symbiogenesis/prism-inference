@@ -130,6 +130,12 @@ pub(super) struct PackedTileScratch {
     schedule: CausalScheduleScratch,
 }
 
+impl PackedTileScratch {
+    pub(super) fn worker_score_memory(&self) -> super::AttentionBufferMemory {
+        super::AttentionBufferMemory::from_vec(&self.worker_scores)
+    }
+}
+
 pub(super) struct PackedCache {
     pages: Vec<Arc<Vec<u8>>>,
     tail: Vec<u8>,

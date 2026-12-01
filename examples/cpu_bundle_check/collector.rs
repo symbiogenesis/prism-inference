@@ -54,6 +54,8 @@ struct Observation {
     preparation_milliseconds: Option<f64>,
     request_milliseconds: Option<f64>,
     timings: GenerationTimings,
+    scratch_before_request: Option<ScratchMemory>,
+    scratch_after_request: Option<ScratchMemory>,
     completion: Option<Completion>,
     output: CapturedOutput,
 }
@@ -240,6 +242,7 @@ fn complete_request(
     check_deadline(selection.generation_deadline)?;
     observation.stage = "session-generation";
     let mut output = CapturedOutput::default();
+    observation.scratch_before_request = Some(observe_scratch(session));
     let started = Instant::now();
     let completion = session.complete_with_timings(
         &prepared,
@@ -249,6 +252,7 @@ fn complete_request(
         |event| output.push_observed(&event, started.elapsed()),
     );
     observation.request_milliseconds = Some(started.elapsed().as_secs_f64() * 1000.0);
+    observation.scratch_after_request = Some(observe_scratch(session));
     observation.output = output;
     observation.completion = Some(completion?);
     validate_completion(observation, selection.output_tokens)
@@ -433,6 +437,7 @@ fn build_receipt(
     record["qualification_scope"] = json!(
         "no independent full-state, quality, sustained-use, X1 speedup or promotion verdict; successful bounded external supervision remains required"
     );
+    add_profile_observations(&mut record, observation);
     Ok(record)
 }
 

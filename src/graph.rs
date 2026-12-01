@@ -1491,6 +1491,40 @@ struct ProjectionScratch {
     transforms: usize,
 }
 
+/// Heap payload for one score scratch vector at the time of observation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AttentionBufferMemory {
+    /// Bytes initialized through the vector's current length; may include stale scratch.
+    pub len_bytes: usize,
+    /// Bytes available through its retained capacity, excluding allocator overhead.
+    pub capacity_bytes: usize,
+}
+
+impl AttentionBufferMemory {
+    fn from_vec<T>(buffer: &Vec<T>) -> Self {
+        Self {
+            len_bytes: std::mem::size_of_val(buffer.as_slice()),
+            capacity_bytes: buffer.capacity() * size_of::<T>(),
+        }
+    }
+}
+
+/// Payload snapshots for the selected reusable CPU attention score buffers.
+///
+/// Does not include transient allocations during growth, other scratch, KV state,
+/// allocator overhead, or operating-system memory counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AttentionScratchMemory {
+    /// F32 score storage shared by ordinary evaluation and prompt tiles.
+    pub shared_scores: AttentionBufferMemory,
+    /// Packed FP16 probability storage owned by the ordinary attention workspace.
+    pub decode_packed_probabilities: AttentionBufferMemory,
+    /// Extra F32 score storage for parallel FP16-cache prompt tiles.
+    pub tiled_f16_task_scores: AttentionBufferMemory,
+    /// Extra F32 worker score storage for packed-cache prompt tiles.
+    pub tiled_packed_worker_scores: AttentionBufferMemory,
+}
+
 #[derive(Default)]
 struct AttentionScratch {
     // Attention projections finish before the FFN starts. Reuse these two

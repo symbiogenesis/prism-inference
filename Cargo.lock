@@ -74,7 +74,7 @@ dependencies = [
  "ash",
  "bonsai-gguf",
  "bonsai-hexagon-runtime",
- "bonsai-native-hash 0.1.14",
+ "bonsai-native-hash 0.1.15",
  "bonsai-ternary",
  "hex",
  "prism-inference",
@@ -93,9 +93,9 @@ dependencies = [
 
 [[package]]
 name = "bonsai-gguf"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
- "bonsai-native-hash 0.1.14",
+ "bonsai-native-hash 0.1.15",
  "bonsai-ternary",
  "hex",
  "serde_json",
@@ -116,7 +116,7 @@ version = "0.1.0"
 dependencies = [
  "bonsai-gguf",
  "bonsai-hexagon-native",
- "bonsai-native-hash 0.1.14",
+ "bonsai-native-hash 0.1.15",
  "bonsai-ternary",
  "bonsai-windows-process",
  "hex",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "bonsai-native-hash"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "sha2",
  "windows-sys",
@@ -145,14 +145,14 @@ dependencies = [
 
 [[package]]
 name = "bonsai-neon-dot"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "bonsai-ternary",
 ]
 
 [[package]]
 name = "bonsai-prism"
-version = "0.1.16"
+version = "0.1.17"
 
 [[package]]
 name = "bonsai-rust-trial"
@@ -160,7 +160,7 @@ version = "0.1.0"
 
 [[package]]
 name = "bonsai-ternary"
-version = "0.1.13"
+version = "0.1.14"
 
 [[package]]
 name = "bonsai-windows-credentials"
@@ -662,7 +662,7 @@ dependencies = [
 name = "prism-conformance-policy"
 version = "0.1.0"
 dependencies = [
- "bonsai-native-hash 0.1.14",
+ "bonsai-native-hash 0.1.15",
  "hex",
  "serde",
  "serde_json",
@@ -670,12 +670,12 @@ dependencies = [
 
 [[package]]
 name = "prism-inference"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "aho-corasick",
  "base64ct",
  "bonsai-gguf",
- "bonsai-native-hash 0.1.14",
+ "bonsai-native-hash 0.1.15",
  "bonsai-neon-dot",
  "bonsai-prism",
  "bonsai-ternary",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "prism-inference-server"
-version = "0.1.45"
+version = "0.1.46"
 dependencies = [
  "bonsai-adreno-vulkan",
  "bonsai-hexagon-native",
@@ -713,7 +713,7 @@ dependencies = [
 name = "prism-source-sanity"
 version = "0.1.0"
 dependencies = [
- "bonsai-native-hash 0.1.14",
+ "bonsai-native-hash 0.1.15",
  "bonsai-windows-process",
  "flate2",
  "hex",

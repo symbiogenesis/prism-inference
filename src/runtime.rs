@@ -2636,11 +2636,10 @@ impl<D: Decoder> Runtime<D> {
             boundary_capture,
             check,
         )?;
-        let prompt_end_reserved = prompt_end
-            .reserved
-            .saturating_add(boundary_capture.pending_bytes());
         let mut adjusted_prompt_end = PromptEndCapture {
-            reserved: prompt_end_reserved,
+            reserved: prompt_end
+                .reserved
+                .saturating_add(boundary_capture.pending_bytes()),
             slot: prompt_end.slot,
         };
         self.maybe_capture_prompt_end_with_spans(

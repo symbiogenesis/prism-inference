@@ -121,13 +121,14 @@ fn image_data_url_parts(
     if url.len() > MAX_DATA_URL_BYTES {
         return Err("image data URL exceeds 16 MiB limit");
     }
-    if let Some(rest) = url.strip_prefix("data:image/png;base64,") {
-        Ok((ImageContainerFormat::Png, rest))
-    } else if let Some(rest) = url.strip_prefix("data:image/x-portable-pixmap;base64,") {
-        Ok((ImageContainerFormat::Ppm, rest))
-    } else {
-        Err("unsupported image data URL scheme or media type")
-    }
+    url.strip_prefix("data:image/png;base64,").map_or_else(
+        || {
+            url.strip_prefix("data:image/x-portable-pixmap;base64,")
+                .map(|rest| (ImageContainerFormat::Ppm, rest))
+                .ok_or("unsupported image data URL scheme or media type")
+        },
+        |rest| Ok((ImageContainerFormat::Png, rest)),
+    )
 }
 
 /// Decodes raw PNG or PPM container bytes into `RGB8`, guarding dimensions before pixel inflation.

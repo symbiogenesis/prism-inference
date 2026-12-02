@@ -62,14 +62,13 @@ fn validate_strided_rows(
     Ok(())
 }
 
-fn validate_value_spans<const G: usize>(
-    quantizer: &Quantizer,
+fn validate_value_span_layout<const G: usize>(
+    encoded_len: usize,
     spans: &[(&[u8], usize, bool)],
     row_stride: usize,
     head_offset: usize,
     weight_sets: &[&[&[f32]; G]],
 ) -> Result<usize> {
-    let encoded_len = quantizer.encoded_len();
     let mut total_rows = 0_usize;
     for &(span_bytes, span_rows, _) in spans {
         validate_strided_rows(span_bytes, row_stride, head_offset, encoded_len, span_rows)?;
@@ -82,6 +81,17 @@ fn validate_value_spans<const G: usize>(
             return Err(invalid("KV codec batch weight length mismatch"));
         }
     }
+    Ok(total_rows)
+}
+
+fn validate_value_span_rows<const G: usize>(
+    quantizer: &Quantizer,
+    spans: &[(&[u8], usize, bool)],
+    row_stride: usize,
+    head_offset: usize,
+    weight_sets: &[&[&[f32]; G]],
+) -> Result<()> {
+    let encoded_len = quantizer.encoded_len();
     let mut token_base = 0_usize;
     for &(span_bytes, span_rows, trusted) in spans {
         for (r, row) in span_bytes.chunks_exact(row_stride).enumerate() {
@@ -106,7 +116,30 @@ fn validate_value_spans<const G: usize>(
         }
         token_base += span_rows;
     }
-    Ok(total_rows)
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc"
+))]
+fn validate_untrusted_value_span_rows(
+    quantizer: &Quantizer,
+    spans: &[(&[u8], usize, bool)],
+    row_stride: usize,
+    head_offset: usize,
+) -> Result<()> {
+    let encoded_len = quantizer.encoded_len();
+    for &(span_bytes, _, trusted) in spans {
+        if !trusted {
+            for row in span_bytes.chunks_exact(row_stride) {
+                quantizer.record(&row[head_offset..head_offset + encoded_len])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Packed scalar precision; both key and value precision are explicit policies.
@@ -806,8 +839,9 @@ impl<const G: usize> ValueGroupPairAccumulator<'_, G> {
         score_rows0: [&[f32]; G],
         score_rows1: [&[f32]; G],
     ) -> Result<()> {
-        let total = validate_value_spans(
-            self.quantizer,
+        let encoded_len = self.quantizer.encoded_len();
+        let total = validate_value_span_layout(
+            encoded_len,
             spans,
             row_stride,
             head_offset,
@@ -816,9 +850,15 @@ impl<const G: usize> ValueGroupPairAccumulator<'_, G> {
         if total == 0 {
             return Ok(());
         }
-        let encoded_len = self.quantizer.encoded_len();
         match &mut self.state {
             GroupPairAccumulatorState::Scalar(outputs) => {
+                validate_value_span_rows(
+                    self.quantizer,
+                    spans,
+                    row_stride,
+                    head_offset,
+                    &[&score_rows0, &score_rows1],
+                )?;
                 let bits = self.quantizer.identity.bits.bit_width();
                 let centroids = self.quantizer.centroids();
                 let mut token_base = 0_usize;
@@ -854,6 +894,7 @@ impl<const G: usize> ValueGroupPairAccumulator<'_, G> {
                 target_env = "msvc"
             ))]
             GroupPairAccumulatorState::Native(acc) => {
+                validate_untrusted_value_span_rows(self.quantizer, spans, row_stride, head_offset)?;
                 let mut token_base = 0_usize;
                 for span_chunk in spans.chunks(MAX_STRIDED_SPAN_BATCH) {
                     let mut neon_spans = [bonsai_neon_dot::kv_quant::StridedRecordSpan {
@@ -963,8 +1004,9 @@ impl<const G: usize> ValueGroupAccumulator<'_, G> {
         head_offset: usize,
         score_rows: [&[f32]; G],
     ) -> Result<()> {
-        let total_rows = validate_value_spans(
-            self.quantizer,
+        let encoded_len = self.quantizer.encoded_len();
+        let total_rows = validate_value_span_layout(
+            encoded_len,
             spans,
             row_stride,
             head_offset,
@@ -973,9 +1015,15 @@ impl<const G: usize> ValueGroupAccumulator<'_, G> {
         if total_rows == 0 {
             return Ok(());
         }
-        let encoded_len = self.quantizer.encoded_len();
         match &mut self.state {
             GroupAccumulatorState::Scalar(outputs) => {
+                validate_value_span_rows(
+                    self.quantizer,
+                    spans,
+                    row_stride,
+                    head_offset,
+                    &[&score_rows],
+                )?;
                 let bits = self.quantizer.identity.bits.bit_width();
                 let centroids = self.quantizer.centroids();
                 let mut token_base = 0_usize;
@@ -1005,6 +1053,7 @@ impl<const G: usize> ValueGroupAccumulator<'_, G> {
                 target_env = "msvc"
             ))]
             GroupAccumulatorState::Native(acc) => {
+                validate_untrusted_value_span_rows(self.quantizer, spans, row_stride, head_offset)?;
                 let mut token_base = 0_usize;
                 for span_chunk in spans.chunks(MAX_STRIDED_SPAN_BATCH) {
                     let mut neon_spans = [bonsai_neon_dot::kv_quant::StridedRecordSpan {
@@ -2157,16 +2206,43 @@ mod neon_encode_tests {
             }
         }
 
+        let mut with_empty_spans = Vec::with_capacity(spans.len() + 2);
+        with_empty_spans.push((&[][..], 0_usize, true));
+        with_empty_spans.extend_from_slice(&spans);
+        with_empty_spans.push((&[][..], 0_usize, false));
+        let mut empty_nat_g = native.value_group_accumulator::<G>()?;
+        empty_nat_g.accumulate_strided_spans(
+            &with_empty_spans,
+            layout.row_stride,
+            layout.head_offset,
+            w0,
+        )?;
+        let empty_nat_out_g = empty_nat_g.finish()?;
+        for head in 0..G {
+            assert_eq!(
+                empty_nat_out_g[head].map(f32::to_bits),
+                sca_out_g[head].map(f32::to_bits),
+            );
+        }
+
+        verify_untrusted_strided_rejection::<G>(native, layout)?;
+        verify_late_strided_value_rejection::<G>(native, layout)
+    }
+
+    fn verify_untrusted_strided_rejection<const G: usize>(
+        native: &Quantizer,
+        layout: &StridedTestLayout<'_>,
+    ) -> crate::Result<()> {
         let q_zero = native.prepare_query_group([&[0.0_f32; HEAD_DIM]; G])?;
         let scan_zero = q_zero.scanner();
-        let mut bad_row = vec![0_u8; layout.row_stride];
-        bad_row[layout.head_offset + 4] = 1;
+        let mut bad_zero_row = vec![0_u8; layout.row_stride];
+        bad_zero_row[layout.head_offset + 4] = 1;
         let mut bad_out = vec![vec![0.0_f32; 1]; G];
         let mut bad_refs = mut_head_slices::<G>(&mut bad_out, 0, 1);
         assert!(
             scan_zero
                 .score_strided_rows(
-                    &bad_row,
+                    &bad_zero_row,
                     layout.row_stride,
                     layout.head_offset,
                     1.0,
@@ -2175,16 +2251,52 @@ mod neon_encode_tests {
                 .is_err()
         );
 
-        bad_row[layout.head_offset..layout.head_offset + 4]
+        let mixed_weights = vec![0.25_f32; layout.page_lens[0] + 1];
+        let mut bad_zero_g = native.value_group_accumulator::<G>()?;
+        assert!(
+            bad_zero_g
+                .accumulate_strided_spans(
+                    &[
+                        (layout.pages[0].as_slice(), layout.page_lens[0], true),
+                        (&bad_zero_row, 1, false),
+                    ],
+                    layout.row_stride,
+                    layout.head_offset,
+                    [mixed_weights.as_slice(); G],
+                )
+                .is_err()
+        );
+        assert!(bad_zero_g.finish().is_err());
+
+        let one_weight: [&[f32]; G] = std::array::from_fn(|_| &[0.5_f32][..]);
+        let mut bad_zero_p = native.value_group_pair_accumulator::<G>()?;
+        assert!(
+            bad_zero_p
+                .accumulate_strided_spans(
+                    &[
+                        (layout.pages[0].as_slice(), layout.page_lens[0], true),
+                        (&bad_zero_row, 1, false),
+                    ],
+                    layout.row_stride,
+                    layout.head_offset,
+                    [mixed_weights.as_slice(); G],
+                    [mixed_weights.as_slice(); G],
+                )
+                .is_err()
+        );
+        assert!(bad_zero_p.finish().is_err());
+
+        let mut bad_neg_row = vec![0_u8; layout.row_stride];
+        bad_neg_row[layout.head_offset..layout.head_offset + 4]
             .copy_from_slice(&(-1.0_f32).to_le_bytes());
         let mut bad_acc = native.value_group_accumulator::<G>()?;
         assert!(
             bad_acc
                 .accumulate_strided_spans(
-                    &[(&bad_row, 1, false)],
+                    &[(&bad_neg_row, 1, false)],
                     layout.row_stride,
                     layout.head_offset,
-                    std::array::from_fn(|_| &[0.5_f32][..]),
+                    one_weight,
                 )
                 .is_err()
         );
@@ -2192,27 +2304,86 @@ mod neon_encode_tests {
         Ok(())
     }
 
+    fn verify_late_strided_value_rejection<const G: usize>(
+        native: &Quantizer,
+        layout: &StridedTestLayout<'_>,
+    ) -> crate::Result<()> {
+        let head_page = layout.pages[0].as_slice();
+        let head_rows = layout.page_lens[0];
+        let tail_rows = 65_usize;
+        let total_rows = head_rows + tail_rows;
+        for (scale, bad_weight) in [
+            (f32::NAN, 0.25_f32),
+            (f32::INFINITY, 0.25_f32),
+            (1.0_f32, f32::NAN),
+            (0.0_f32, f32::INFINITY),
+            (2.0_f32, f32::MAX),
+        ] {
+            let mut tail_page = vec![0_u8; tail_rows * layout.row_stride];
+            for r in 0..tail_rows {
+                let off = r * layout.row_stride + layout.head_offset;
+                tail_page[off..off + 4].copy_from_slice(&1.0_f32.to_le_bytes());
+            }
+            let last_off = (tail_rows - 1) * layout.row_stride + layout.head_offset;
+            tail_page[last_off..last_off + 4].copy_from_slice(&scale.to_le_bytes());
+            let spans = [(head_page, head_rows, true), (tail_page.as_slice(), tail_rows, true)];
+            let ok_weights = vec![0.25_f32; total_rows];
+            let mut bad_weights = ok_weights.clone();
+            bad_weights[total_rows - 1] = bad_weight;
+            let mut score_rows = [ok_weights.as_slice(); G];
+            score_rows[G - 1] = bad_weights.as_slice();
+
+            let mut acc_g = native.value_group_accumulator::<G>()?;
+            assert!(
+                acc_g
+                    .accumulate_strided_spans(&spans, layout.row_stride, layout.head_offset, score_rows)
+                    .is_err()
+            );
+            assert!(acc_g.finish().is_err());
+
+            let mut acc_p = native.value_group_pair_accumulator::<G>()?;
+            assert!(
+                acc_p
+                    .accumulate_strided_spans(
+                        &spans,
+                        layout.row_stride,
+                        layout.head_offset,
+                        [ok_weights.as_slice(); G],
+                        score_rows,
+                    )
+                    .is_err()
+            );
+            assert!(acc_p.finish().is_err());
+        }
+        Ok(())
+    }
+
     fn verify_strided_group_and_pair<const G: usize>(bits: Bits) -> crate::Result<()> {
         let native = Quantizer::new(bits, 0x5157_4946_544b_5631);
         let scalar = Quantizer::scalar(bits, 0x5157_4946_544b_5631);
-        let page_lens = [64_usize, 64, 64, 64, 29];
-        let (row_stride, head_offset, pages) = build_strided_test_pages(&native, 3, 1, &page_lens)?;
-        let layout = StridedTestLayout {
-            pages: &pages,
-            page_lens: &page_lens,
-            row_stride,
-            head_offset,
-        };
-        let weights = verify_strided_scoring::<G>(&native, &scalar, &layout)?;
-        verify_strided_value_and_rejection::<G>(&native, &scalar, &layout, &weights)
+        for page_lens in [&[256_usize, 73, 1][..], &[37_usize, 1][..]] {
+            let (row_stride, head_offset, pages) =
+                build_strided_test_pages(&native, 3, 1, page_lens)?;
+            let layout = StridedTestLayout {
+                pages: &pages,
+                page_lens,
+                row_stride,
+                head_offset,
+            };
+            let weights = verify_strided_scoring::<G>(&native, &scalar, &layout)?;
+            verify_strided_value_and_rejection::<G>(&native, &scalar, &layout, &weights)?;
+        }
+        Ok(())
     }
 
     #[test]
     fn strided_scanner_and_span_accumulators_match_scalar_0_ulp_across_groups() -> crate::Result<()>
     {
         for bits in [Bits::Three, Bits::Four] {
+            verify_strided_group_and_pair::<1>(bits)?;
             verify_strided_group_and_pair::<2>(bits)?;
             verify_strided_group_and_pair::<3>(bits)?;
+            verify_strided_group_and_pair::<4>(bits)?;
             verify_strided_group_and_pair::<6>(bits)?;
         }
         Ok(())

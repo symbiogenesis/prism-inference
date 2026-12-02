@@ -1694,4 +1694,739 @@ mod tests {
         assert_eq!(owned.telemetry().npu_projections, 1);
         Ok(())
     }
+
+    struct CpuMathPartitionExecutor {
+        id: &'static str,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CpuMathPartitionExecutor {
+        fn matvec(tensor: &Tensor, activation: &[f32], output: &mut Vec<f32>) -> Result<()> {
+            let mut scratch = bonsai_prism_runtime::kernels::MatvecScratch::with_backend(
+                bonsai_prism_runtime::kernels::MatvecBackend::Scalar,
+            );
+            bonsai_prism_runtime::kernels::matvec_into(tensor, activation, output, &mut scratch)
+        }
+    }
+
+    impl Pq2ProjectionExecutor for CpuMathPartitionExecutor {
+        fn identity(&self) -> &str {
+            self.id
+        }
+
+        fn supports(&self, _tensor: &Tensor) -> bool {
+            false
+        }
+
+        fn project(
+            &mut self,
+            _tensor: &Tensor,
+            _activation: &[Q8KBlock],
+            _fused: bool,
+            _output: &mut Vec<f32>,
+        ) -> Result<()> {
+            Err(invalid("unexpected quantized submission"))
+        }
+
+        fn supports_f32(&self, tensor: &Tensor) -> bool {
+            tensor.kind == 142
+        }
+
+        fn project_f32(
+            &mut self,
+            tensor: &Tensor,
+            activation: &[f32],
+            _pinned: bool,
+            output: &mut Vec<f32>,
+        ) -> Result<()> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Self::matvec(tensor, activation, output)
+        }
+
+        fn supports_f32_ffn_swiglu(&self, gate: &Tensor, up: &Tensor) -> bool {
+            gate.kind == 142 && up.kind == 142
+        }
+
+        fn project_f32_ffn_swiglu(
+            &mut self,
+            gate: &Tensor,
+            up: &Tensor,
+            activation: &[f32],
+            _pinned: bool,
+            output: &mut Vec<f32>,
+        ) -> Result<()> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut gate_out = Vec::new();
+            Self::matvec(gate, activation, &mut gate_out)?;
+            Self::matvec(up, activation, output)?;
+            for (up_val, &gate_val) in output.iter_mut().zip(&gate_out) {
+                *up_val *= bonsai_prism_runtime::kernels::silu(gate_val);
+            }
+            Ok(())
+        }
+
+        fn supports_f32_ffn_chain(&self, tensors: [&Tensor; 3]) -> bool {
+            tensors.iter().all(|tensor| tensor.kind == 142)
+        }
+
+        fn project_f32_ffn_chain(
+            &mut self,
+            [gate, up, down]: [&Tensor; 3],
+            activation: &[f32],
+            residual: Option<&[f32]>,
+            hadamard_block_size: Option<u32>,
+            _pinned: bool,
+            output: &mut Vec<f32>,
+        ) -> Result<()> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut gate_out = Vec::new();
+            let mut mid = Vec::new();
+            Self::matvec(gate, activation, &mut gate_out)?;
+            Self::matvec(up, activation, &mut mid)?;
+            for (up_val, &gate_val) in mid.iter_mut().zip(&gate_out) {
+                *up_val *= bonsai_prism_runtime::kernels::silu(gate_val);
+            }
+            if let Some(block_size) = hadamard_block_size {
+                let block = usize::try_from(block_size)?;
+                for chunk in mid.chunks_exact_mut(block) {
+                    bonsai_prism_runtime::kernels::hadamard(chunk)?;
+                }
+            }
+            Self::matvec(down, &mid, output)?;
+            if let Some(res) = residual {
+                for (out_val, &res_val) in output.iter_mut().zip(res) {
+                    *out_val += res_val;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn composite_five_family_pq2_tensor(name: &str, cols: usize, rows: usize, seed: u8) -> Tensor {
+        let mut block = [0_u8; 34];
+        block[0..2].copy_from_slice(&0x3C00_u16.to_le_bytes());
+        for (idx, byte) in block[2..].iter_mut().enumerate() {
+            *byte = seed.wrapping_add(u8::try_from(idx * 7).unwrap_or(0));
+        }
+        let blocks = rows * (cols / 128);
+        let mut data = Vec::with_capacity(blocks * 34);
+        for _ in 0..blocks {
+            data.extend_from_slice(&block);
+        }
+        Tensor {
+            name: name.to_owned(),
+            dimensions: vec![cols, rows],
+            kind: 142,
+            data: Arc::<[u8]>::from(data).into(),
+        }
+    }
+
+    fn composite_five_family_f32_tensor(name: &str, dims: &[usize], val: f32) -> Tensor {
+        let len: usize = dims.iter().product();
+        let bytes: Vec<u8> = (0..len)
+            .flat_map(|idx| {
+                let signed = if idx % 2 == 0 { val } else { -val * 0.5 };
+                signed.to_le_bytes()
+            })
+            .collect();
+        Tensor {
+            name: name.to_owned(),
+            dimensions: dims.to_vec(),
+            kind: 0,
+            data: Arc::<[u8]>::from(bytes).into(),
+        }
+    }
+
+    fn insert_composite_hadamard_metadata(
+        metadata: &mut std::collections::BTreeMap<String, bonsai_gguf::MetadataValue>,
+        mixed_signs: bool,
+    ) {
+        use bonsai_gguf::MetadataValue;
+
+        let signs: Vec<i32> = if mixed_signs {
+            (0..128_usize)
+                .map(|i| if (i * 5 + i / 4) % 3 == 0 { -1 } else { 1 })
+                .collect()
+        } else {
+            vec![1; 128]
+        };
+        for (k, v) in [
+            ("prism.hadamard.version", MetadataValue::from(1_u32)),
+            ("prism.hadamard.block_size", MetadataValue::from(32_u32)),
+            (
+                "prism.hadamard.transform",
+                MetadataValue::from("normalized-sylvester-walsh-hadamard"),
+            ),
+            (
+                "prism.hadamard.axis",
+                MetadataValue::from("input-last-dimension"),
+            ),
+            ("prism.hadamard.sign_mode", MetadataValue::from("explicit")),
+            (
+                "prism.hadamard.sign_widths",
+                MetadataValue::from(vec![128_u32]),
+            ),
+            ("prism.hadamard.sign_values", MetadataValue::from(signs)),
+            (
+                "prism.hadamard.weight_names",
+                MetadataValue::from(vec![
+                    "blk.0.ffn_down.weight",
+                    "blk.1.ffn_down.weight",
+                    "blk.2.ffn_down.weight",
+                    "blk.3.ffn_down.weight",
+                    "blk.0.ssm_out.weight",
+                    "blk.1.ssm_out.weight",
+                    "blk.2.ssm_out.weight",
+                    "blk.3.attn_q.weight",
+                    "blk.3.attn_k.weight",
+                    "blk.3.attn_v.weight",
+                    "blk.3.attn_output.weight",
+                ]),
+            ),
+        ] {
+            metadata.insert(k.to_owned(), v);
+        }
+    }
+
+    fn composite_five_family_metadata(
+        mixed_signs: bool,
+    ) -> std::collections::BTreeMap<String, bonsai_gguf::MetadataValue> {
+        use std::collections::BTreeMap;
+
+        use bonsai_gguf::MetadataValue;
+
+        let mut metadata = BTreeMap::from([
+            (
+                "general.architecture".to_owned(),
+                MetadataValue::from("qwen35"),
+            ),
+            ("qwen35.block_count".to_owned(), MetadataValue::from(4_u32)),
+            (
+                "qwen35.context_length".to_owned(),
+                MetadataValue::from(32_u32),
+            ),
+            (
+                "qwen35.embedding_length".to_owned(),
+                MetadataValue::from(128_u32),
+            ),
+            (
+                "qwen35.feed_forward_length".to_owned(),
+                MetadataValue::from(128_u32),
+            ),
+            (
+                "qwen35.attention.head_count".to_owned(),
+                MetadataValue::from(1_u32),
+            ),
+            (
+                "qwen35.attention.head_count_kv".to_owned(),
+                MetadataValue::from(1_u32),
+            ),
+            (
+                "qwen35.attention.key_length".to_owned(),
+                MetadataValue::from(128_u32),
+            ),
+            (
+                "qwen35.attention.value_length".to_owned(),
+                MetadataValue::from(128_u32),
+            ),
+            (
+                "qwen35.rope.dimension_count".to_owned(),
+                MetadataValue::from(64_u32),
+            ),
+            (
+                "qwen35.rope.freq_base".to_owned(),
+                MetadataValue::from(10_000.0_f32),
+            ),
+            (
+                "qwen35.attention.layer_norm_rms_epsilon".to_owned(),
+                MetadataValue::from(1e-6_f32),
+            ),
+            (
+                "qwen35.full_attention_interval".to_owned(),
+                MetadataValue::from(4_u32),
+            ),
+            (
+                "qwen35.ssm.state_size".to_owned(),
+                MetadataValue::from(128_u32),
+            ),
+            (
+                "qwen35.ssm.group_count".to_owned(),
+                MetadataValue::from(1_u32),
+            ),
+            (
+                "qwen35.ssm.time_step_rank".to_owned(),
+                MetadataValue::from(1_u32),
+            ),
+            (
+                "qwen35.ssm.inner_size".to_owned(),
+                MetadataValue::from(128_u32),
+            ),
+            (
+                "qwen35.ssm.conv_kernel".to_owned(),
+                MetadataValue::from(4_u32),
+            ),
+            (
+                "qwen35.rope.dimension_sections".to_owned(),
+                MetadataValue::from(vec![32_u32, 0, 0, 0]),
+            ),
+            (
+                "qwen35.attention.recurrent_layers".to_owned(),
+                MetadataValue::from(vec![true, true, true, false]),
+            ),
+        ]);
+        insert_composite_hadamard_metadata(&mut metadata, mixed_signs);
+        metadata
+    }
+
+    fn insert_composite_recurrent_tensors(
+        tensors: &mut std::collections::BTreeMap<String, Tensor>,
+        p: &str,
+        seed: u8,
+        ones: &dyn Fn(&str, usize) -> Tensor,
+    ) {
+        for (suffix, tensor) in [
+            (
+                "attn_qkv.weight",
+                composite_five_family_pq2_tensor(&format!("{p}.attn_qkv.weight"), 128, 384, seed + 4),
+            ),
+            (
+                "attn_gate.weight",
+                composite_five_family_pq2_tensor(&format!("{p}.attn_gate.weight"), 128, 128, seed + 5),
+            ),
+            (
+                "ssm_conv1d.weight",
+                composite_five_family_f32_tensor(&format!("{p}.ssm_conv1d.weight"), &[4, 384], 0.125),
+            ),
+            (
+                "ssm_dt.bias",
+                composite_five_family_f32_tensor(&format!("{p}.ssm_dt.bias"), &[1], 0.125),
+            ),
+            (
+                "ssm_a",
+                composite_five_family_f32_tensor(&format!("{p}.ssm_a"), &[1], -0.5),
+            ),
+            (
+                "ssm_beta.weight",
+                composite_five_family_f32_tensor(&format!("{p}.ssm_beta.weight"), &[128, 1], 0.0625),
+            ),
+            (
+                "ssm_alpha.weight",
+                composite_five_family_f32_tensor(&format!("{p}.ssm_alpha.weight"), &[128, 1], -0.0625),
+            ),
+            ("ssm_norm.weight", ones(&format!("{p}.ssm_norm.weight"), 128)),
+            (
+                "ssm_out.weight",
+                composite_five_family_pq2_tensor(&format!("{p}.ssm_out.weight"), 128, 128, seed + 6),
+            ),
+        ] {
+            tensors.insert(format!("{p}.{suffix}"), tensor);
+        }
+    }
+
+    fn insert_composite_layer_tensors(
+        tensors: &mut std::collections::BTreeMap<String, Tensor>,
+        layer: usize,
+        ones: &dyn Fn(&str, usize) -> Tensor,
+    ) {
+        let p = format!("blk.{layer}");
+        let seed = u8::try_from(layer * 16).unwrap_or(0);
+        for (suffix, tensor) in [
+            ("attn_norm.weight", ones(&format!("{p}.attn_norm.weight"), 128)),
+            (
+                "post_attention_norm.weight",
+                ones(&format!("{p}.post_attention_norm.weight"), 128),
+            ),
+            (
+                "ffn_up.weight",
+                composite_five_family_pq2_tensor(&format!("{p}.ffn_up.weight"), 128, 128, seed + 1),
+            ),
+            (
+                "ffn_gate.weight",
+                composite_five_family_pq2_tensor(
+                    &format!("{p}.ffn_gate.weight"),
+                    128,
+                    128,
+                    seed + 2,
+                ),
+            ),
+            (
+                "ffn_down.weight",
+                composite_five_family_pq2_tensor(
+                    &format!("{p}.ffn_down.weight"),
+                    128,
+                    128,
+                    seed + 3,
+                ),
+            ),
+        ] {
+            tensors.insert(format!("{p}.{suffix}"), tensor);
+        }
+        if layer < 3 {
+            insert_composite_recurrent_tensors(tensors, &p, seed, ones);
+        } else {
+            for (suffix, tensor) in [
+                (
+                    "attn_q.weight",
+                    composite_five_family_pq2_tensor(
+                        &format!("{p}.attn_q.weight"),
+                        128,
+                        256,
+                        seed + 4,
+                    ),
+                ),
+                (
+                    "attn_k.weight",
+                    composite_five_family_pq2_tensor(
+                        &format!("{p}.attn_k.weight"),
+                        128,
+                        128,
+                        seed + 5,
+                    ),
+                ),
+                (
+                    "attn_v.weight",
+                    composite_five_family_pq2_tensor(
+                        &format!("{p}.attn_v.weight"),
+                        128,
+                        128,
+                        seed + 6,
+                    ),
+                ),
+                (
+                    "attn_output.weight",
+                    composite_five_family_pq2_tensor(
+                        &format!("{p}.attn_output.weight"),
+                        128,
+                        128,
+                        seed + 7,
+                    ),
+                ),
+                (
+                    "attn_q_norm.weight",
+                    ones(&format!("{p}.attn_q_norm.weight"), 128),
+                ),
+                (
+                    "attn_k_norm.weight",
+                    ones(&format!("{p}.attn_k_norm.weight"), 128),
+                ),
+            ] {
+                tensors.insert(format!("{p}.{suffix}"), tensor);
+            }
+        }
+    }
+
+    fn build_composite_five_family_model(
+        mixed_signs: bool,
+    ) -> bonsai_prism_runtime::model::Model {
+        use std::collections::BTreeMap;
+
+        let metadata = composite_five_family_metadata(mixed_signs);
+        let ones = |name: &str, len: usize| Tensor {
+            name: name.to_owned(),
+            dimensions: vec![len],
+            kind: 0,
+            data: Arc::<[u8]>::from(
+                vec![1.0_f32; len]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .into(),
+        };
+        let mut tensors = BTreeMap::from([
+            (
+                "token_embd.weight".to_owned(),
+                composite_five_family_f32_tensor("token_embd.weight", &[128, 4], 0.25),
+            ),
+            (
+                "output.weight".to_owned(),
+                composite_five_family_f32_tensor("output.weight", &[128, 4], -0.25),
+            ),
+            ("output_norm.weight".to_owned(), ones("output_norm.weight", 128)),
+        ]);
+        for layer in 0..4_usize {
+            insert_composite_layer_tensors(&mut tensors, layer, &ones);
+        }
+        bonsai_prism_runtime::model::Model {
+            metadata,
+            tensors,
+            identity: if mixed_signs {
+                "composite-five-family-mixed-pq2".to_owned()
+            } else {
+                "composite-five-family-unit-pq2".to_owned()
+            },
+        }
+    }
+
+    fn build_composite_five_family_adapter(
+        base: &bonsai_prism_runtime::model::Model,
+    ) -> Result<bonsai_prism_runtime::model::lora::MultiRankAdapter> {
+        use std::collections::BTreeMap;
+
+        use bonsai_gguf::MetadataValue;
+        use bonsai_prism_runtime::model::{
+            Model,
+            lora::{MultiRankAdapter, MultiRankPolicy},
+        };
+
+        let f16_bytes = |vals: &[f32]| -> TensorBytes {
+            vals.iter()
+                .flat_map(|v| {
+                    // Exact binary16 encoding for small dyadic fractions used below.
+                    let sign = u16::from(v.is_sign_negative()) << 15;
+                    let bits = match v.abs().to_bits() {
+                        0 => 0,
+                        0x3E80_0000 => 0x3400, // 0.25
+                        0x3E00_0000 => 0x3000, // 0.125
+                        0x3D80_0000 => 0x2C00, // 0.0625
+                        _ => 0x2800,           // 0.03125
+                    };
+                    (sign | bits).to_le_bytes()
+                })
+                .collect::<Vec<_>>()
+                .into()
+        };
+        let mut tensors = BTreeMap::new();
+        for (idx, (target, in_f, out_f, rank)) in [
+            ("blk.0.ffn_down.weight", 128_usize, 128_usize, 2_usize),
+            ("blk.2.ffn_down.weight", 128, 128, 3),
+            ("blk.3.ffn_down.weight", 128, 128, 2),
+            ("blk.3.attn_q.weight", 128, 256, 3),
+            ("blk.3.attn_k.weight", 128, 128, 2),
+            ("blk.3.attn_v.weight", 128, 128, 4),
+            ("blk.3.attn_output.weight", 128, 128, 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let a_vals: Vec<f32> = (0..in_f * rank)
+                .map(|i| match (i + idx) % 4 {
+                    0 => 0.125,
+                    1 => -0.0625,
+                    2 => 0.03125,
+                    _ => -0.125,
+                })
+                .collect();
+            let b_vals: Vec<f32> = (0..rank * out_f)
+                .map(|i| match (i + idx) % 4 {
+                    0 => 0.25,
+                    1 => -0.125,
+                    2 => 0.0625,
+                    _ => -0.03125,
+                })
+                .collect();
+            tensors.insert(
+                format!("{target}.lora_a"),
+                Tensor {
+                    name: format!("{target}.lora_a"),
+                    dimensions: vec![in_f, rank],
+                    kind: 1,
+                    data: f16_bytes(&a_vals),
+                },
+            );
+            tensors.insert(
+                format!("{target}.lora_b"),
+                Tensor {
+                    name: format!("{target}.lora_b"),
+                    dimensions: vec![rank, out_f],
+                    kind: 1,
+                    data: f16_bytes(&b_vals),
+                },
+            );
+        }
+        let mr = Model {
+            metadata: BTreeMap::from([
+                ("general.architecture".into(), MetadataValue::from("qwen35")),
+                ("general.type".into(), MetadataValue::from("adapter")),
+                ("adapter.type".into(), MetadataValue::from("lora")),
+                ("adapter.lora.alpha".into(), MetadataValue::from(4.0_f32)),
+                ("adapter.lora_alpha".into(), MetadataValue::from(4.0_f32)),
+            ]),
+            tensors,
+            identity: "c".repeat(64),
+        };
+        MultiRankAdapter::from_model(base, &mr, MultiRankPolicy::NpuFriendly)
+    }
+
+    type CompositeStateBits = Vec<(usize, bonsai_prism_runtime::graph::StateComponent, Vec<u32>)>;
+
+    fn snapshot_composite_state_bits(
+        graph: &bonsai_prism_runtime::graph::Qwen35,
+    ) -> Result<CompositeStateBits> {
+        let mut rows = Vec::new();
+        graph.visit_state(&mut |layer, component, values| {
+            rows.push((
+                layer,
+                component,
+                values.iter().map(|v| v.to_bits()).collect(),
+            ));
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    struct CompositeEvalOutcome {
+        logits: Vec<f32>,
+        state: CompositeStateBits,
+        chain: u64,
+        swiglu: u64,
+        npu_count: usize,
+        device_gpu_count: usize,
+    }
+
+    fn run_composite_five_family_eval(
+        het_plan: &HeterogeneousPlacementPlan,
+        adapter: &bonsai_prism_runtime::model::lora::MultiRankAdapter,
+        mixed_signs: bool,
+        scale_opt: Option<f32>,
+        use_composite: bool,
+    ) -> Result<CompositeEvalOutcome> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use bonsai_prism_runtime::{
+            Decoder as _,
+            graph::{KvCachePolicy, Qwen35},
+            kernels::MatvecBackend,
+        };
+
+        let mut graph = Qwen35::with_adapters_and_kv(
+            build_composite_five_family_model(mixed_signs),
+            32,
+            64 * 1024 * 1024,
+            MatvecBackend::Scalar,
+            scale_opt.map(|s| (adapter.clone(), s)),
+            KvCachePolicy::F16,
+        )?;
+        let npu_calls = Arc::new(AtomicUsize::new(0));
+        let gpu_calls = Arc::new(AtomicUsize::new(0));
+        if use_composite {
+            let exec = OwnedCompositeProjectionExecutor::new(
+                het_plan,
+                CpuMathPartitionExecutor {
+                    id: "composite-test-npu",
+                    calls: Arc::clone(&npu_calls),
+                },
+                CpuMathPartitionExecutor {
+                    id: "composite-test-gpu",
+                    calls: Arc::clone(&gpu_calls),
+                },
+            )?;
+            graph.set_projection_executor(Some(Box::new(exec)));
+        }
+        graph.ingest(0)?;
+        graph.ingest(1)?;
+        let logits = graph.evaluate(2)?;
+        let state = snapshot_composite_state_bits(&graph)?;
+        let fusions = graph.fusion_statistics();
+        Ok(CompositeEvalOutcome {
+            logits,
+            state,
+            chain: fusions.external_ffn_chain.completed,
+            swiglu: fusions.external_ffn_swiglu.completed,
+            npu_count: npu_calls.load(Ordering::Relaxed),
+            device_gpu_count: gpu_calls.load(Ordering::Relaxed),
+        })
+    }
+
+    fn verify_composite_five_family_case(
+        mixed_signs: bool,
+        expected_zero: (u64, u64),
+        expected_active: (u64, u64),
+    ) -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        use bonsai_prism_runtime::{
+            Decoder as _,
+            graph::{KvCachePolicy, Qwen35},
+            kernels::MatvecBackend,
+        };
+
+        let het_plan =
+            crate::plan_three_processor_placement(4, 2, 2, 4, AcceleratorTarget::AdrenoGpuVulkan)?;
+        let base_model = build_composite_five_family_model(mixed_signs);
+        let adapter = build_composite_five_family_adapter(&base_model)?;
+        assert!(!adapter.has_target("blk.1.ffn_down.weight"));
+
+        let absent = run_composite_five_family_eval(&het_plan, &adapter, mixed_signs, None, false)?;
+        let zero =
+            run_composite_five_family_eval(&het_plan, &adapter, mixed_signs, Some(0.0), true)?;
+        assert_eq!((zero.chain, zero.swiglu), expected_zero);
+        assert!(zero.npu_count > 0 && zero.device_gpu_count > 0);
+        assert_eq!(
+            zero.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            absent.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(zero.state, absent.state);
+
+        let active_cpu =
+            run_composite_five_family_eval(&het_plan, &adapter, mixed_signs, Some(1.0), false)?;
+        let active_comp =
+            run_composite_five_family_eval(&het_plan, &adapter, mixed_signs, Some(1.0), true)?;
+        assert_eq!((active_comp.chain, active_comp.swiglu), expected_active);
+        assert!(active_comp.npu_count > 0 && active_comp.device_gpu_count > 0);
+        assert_eq!(
+            active_comp
+                .logits
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            active_cpu
+                .logits
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(active_comp.state, active_cpu.state);
+
+        let make_rollback_graph = || -> Result<Qwen35> {
+            let mut graph = Qwen35::with_adapters_and_kv(
+                build_composite_five_family_model(mixed_signs),
+                32,
+                64 * 1024 * 1024,
+                MatvecBackend::Scalar,
+                Some((adapter.clone(), 1.0)),
+                KvCachePolicy::F16,
+            )?;
+            let exec = OwnedCompositeProjectionExecutor::new(
+                &het_plan,
+                CpuMathPartitionExecutor {
+                    id: "composite-rollback-npu",
+                    calls: Arc::new(AtomicUsize::new(0)),
+                },
+                CpuMathPartitionExecutor {
+                    id: "composite-rollback-gpu",
+                    calls: Arc::new(AtomicUsize::new(0)),
+                },
+            )?;
+            graph.set_projection_executor(Some(Box::new(exec)));
+            Ok(graph)
+        };
+        let mut rollback = make_rollback_graph()?;
+        rollback.ingest(0)?;
+        let checkpoint = rollback.checkpoint()?;
+        let _provisional = rollback.evaluate(1)?;
+        rollback.restore(&checkpoint)?;
+        let restored_logits = rollback.evaluate(2)?;
+        let restored_state = snapshot_composite_state_bits(&rollback)?;
+
+        let mut fresh = make_rollback_graph()?;
+        fresh.ingest(0)?;
+        let fresh_logits = fresh.evaluate(2)?;
+        let fresh_state = snapshot_composite_state_bits(&fresh)?;
+        assert_eq!(
+            restored_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            fresh_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(restored_state, fresh_state);
+        Ok(())
+    }
+
+    #[test]
+    fn composite_routes_five_family_hadamard_multi_rank_ffn_chain_and_swiglu() -> Result<()> {
+        verify_composite_five_family_case(false, (10, 0), (3, 7))?;
+        verify_composite_five_family_case(true, (0, 10), (0, 10))
+    }
 }

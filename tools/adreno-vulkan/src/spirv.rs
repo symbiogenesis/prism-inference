@@ -4793,8 +4793,9 @@ struct WorkgroupMultiTokIds<const K: usize> {
     tks: [u32; K],
 }
 
-/// Default row-tile band width (`8` x 64-row tiles = `512` rows) for L2-resident 32-token GEMMs.
-pub const GEMM_L2_ROW_TILE_BAND: u32 = 8;
+/// Default row-tile band width (`4` x 128-row tiles = `512` rows) for L2-resident `128x32` GEMMs.
+pub const GEMM_L2_ROW_TILE_BAND: u32 = 4;
+const GEMM_L2_ROW_TILE_BAND_64: u32 = 8;
 
 /// Bijective workgroup remap for L2-banded `[tok_tiles, row_tiles, 1]` dispatches.
 ///
@@ -4837,6 +4838,53 @@ enum NtokTileOrder {
     RowBanded(u32),
 }
 
+fn compute_banded_tile_coords(
+    b: &mut ShaderBuilder,
+    rows: u32,
+    tokens: u32,
+    row_tile_shift: u32,
+    tok_tile_stride: u32,
+    band_width: u32,
+) -> (u32, u32) {
+    let wid = b.workgroup_id();
+    let wid_x = b.load_input_component(wid, 0);
+    let wid_y = b.load_input_component(wid, 1);
+    let c1 = b.const_u32(1);
+    let c_shift = b.const_u32(row_tile_shift);
+    let c_row_m1 = b.const_u32((1_u32 << row_tile_shift) - 1);
+    let c_band = b.const_u32(band_width.max(1));
+    let c_tok_stride = b.const_u32(tok_tile_stride);
+    let c_tok_m1 = b.const_u32(tok_tile_stride - 1);
+
+    let rows_p = b.uadd(rows, c_row_m1);
+    let raw_row_tiles = b.ushr(rows_p, c_shift);
+    let row_tiles_zero = b.u_lt(raw_row_tiles, c1);
+    let row_tiles = b.select(b.u32_t, row_tiles_zero, c1, raw_row_tiles);
+
+    let toks_p = b.uadd(tokens, c_tok_m1);
+    let raw_tok_tiles = b.udiv(toks_p, c_tok_stride);
+    let tok_tiles_zero = b.u_lt(raw_tok_tiles, c1);
+    let tok_tiles = b.select(b.u32_t, tok_tiles_zero, c1, raw_tok_tiles);
+
+    let y_times_t = b.umul(wid_y, tok_tiles);
+    let linear = b.uadd(y_times_t, wid_x);
+    let band_wgs = b.umul(c_band, tok_tiles);
+    let band = b.udiv(linear, band_wgs);
+    let band_offset = b.umul(band, band_wgs);
+    let in_band = b.usub(linear, band_offset);
+    let band_rg_base = b.umul(band, c_band);
+    let rem_raw = b.usub(row_tiles, band_rg_base);
+    let has_rem = b.u_lt(band_rg_base, row_tiles);
+    let rem_rgs = b.select(b.u32_t, has_rem, rem_raw, c1);
+    let rem_lt_band = b.u_lt(rem_rgs, c_band);
+    let band_rows = b.select(b.u32_t, rem_lt_band, rem_rgs, c_band);
+    let tok_tile = b.udiv(in_band, band_rows);
+    let tok_times_br = b.umul(tok_tile, band_rows);
+    let rg_in_band = b.usub(in_band, tok_times_br);
+    let rg = b.uadd(band_rg_base, rg_in_band);
+    (tok_tile, rg)
+}
+
 fn setup_ntok_workgroup<const K: usize>(
     b: &mut ShaderBuilder,
     push_var: u32,
@@ -4864,41 +4912,7 @@ fn setup_ntok_workgroup<const K: usize>(
             b.load_input_component(wid, 0),
         ),
         NtokTileOrder::RowBanded(band_width) => {
-            let wid_x = b.load_input_component(wid, 0);
-            let wid_y = b.load_input_component(wid, 1);
-            let c1 = b.const_u32(1);
-            let c6 = b.const_u32(6);
-            let c63 = b.const_u32(63);
-            let c_band = b.const_u32(band_width.max(1));
-            let c_tok_m1 = b.const_u32(8 * k_u32 - 1);
-
-            let rows_p = b.uadd(rows, c63);
-            let raw_row_tiles = b.ushr(rows_p, c6);
-            let row_tiles_zero = b.u_lt(raw_row_tiles, c1);
-            let row_tiles = b.select(b.u32_t, row_tiles_zero, c1, raw_row_tiles);
-
-            let toks_p = b.uadd(tokens, c_tok_m1);
-            let raw_tok_tiles = b.udiv(toks_p, c_tok_tile_stride);
-            let tok_tiles_zero = b.u_lt(raw_tok_tiles, c1);
-            let tok_tiles = b.select(b.u32_t, tok_tiles_zero, c1, raw_tok_tiles);
-
-            let y_times_t = b.umul(wid_y, tok_tiles);
-            let linear = b.uadd(y_times_t, wid_x);
-            let band_wgs = b.umul(c_band, tok_tiles);
-            let band = b.udiv(linear, band_wgs);
-            let band_offset = b.umul(band, band_wgs);
-            let in_band = b.usub(linear, band_offset);
-            let band_rg_base = b.umul(band, c_band);
-            let rem_raw = b.usub(row_tiles, band_rg_base);
-            let has_rem = b.u_lt(band_rg_base, row_tiles);
-            let rem_rgs = b.select(b.u32_t, has_rem, rem_raw, c1);
-            let rem_lt_band = b.u_lt(rem_rgs, c_band);
-            let band_rows = b.select(b.u32_t, rem_lt_band, rem_rgs, c_band);
-            let tok_tile = b.udiv(in_band, band_rows);
-            let tok_times_br = b.umul(tok_tile, band_rows);
-            let rg_in_band = b.usub(in_band, tok_times_br);
-            let rg = b.uadd(band_rg_base, rg_in_band);
-            (tok_tile, rg)
+            compute_banded_tile_coords(b, rows, tokens, 6, 8 * k_u32, band_width)
         }
     };
 
@@ -4977,6 +4991,46 @@ fn select_four_f32(b: &mut ShaderBuilder, idx: u32, vals: [u32; 4]) -> u32 {
     select_four_with_type(b, b.f32_t, idx, vals)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SmemStageMode {
+    Uvec4,
+    ScalarU32,
+}
+
+fn store_uvec4_to_u32_smem(b: &mut ShaderBuilder, smem: u32, smem_u32_base: u32, vec: u32) {
+    for comp in 0_u32..4 {
+        let word = b.composite_extract(b.u32_t, vec, comp);
+        let dst = if comp == 0 {
+            smem_u32_base
+        } else {
+            let off = b.const_u32(comp);
+            b.uadd(smem_u32_base, off)
+        };
+        b.store_wg_u32(smem, dst, word);
+    }
+}
+
+fn stage_uvec4_into_smem(
+    b: &mut ShaderBuilder,
+    smem: u32,
+    dst_vec: u32,
+    vec: u32,
+    stage_mode: SmemStageMode,
+) {
+    match stage_mode {
+        SmemStageMode::Uvec4 => b.store_wg_uvec4(smem, dst_vec, vec),
+        SmemStageMode::ScalarU32 => {
+            let c2 = b.const_u32(2);
+            let dst_u32 = b.ushl(dst_vec, c2);
+            store_uvec4_to_u32_smem(b, smem, dst_u32, vec);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Loads initial uvec4 weight vectors into uvec4 or scalar u32 workgroup LDS."
+)]
 fn load_uvec4_to_smem(
     b: &mut ShaderBuilder,
     buf: u32,
@@ -4985,14 +5039,15 @@ fn load_uvec4_to_smem(
     smem_vec_base: u32,
     tid: u32,
     vec_count: u32,
+    stage_mode: SmemStageMode,
 ) {
     let limit = b.const_u32(vec_count);
     let ok = b.u_lt(tid, limit);
     b.emit_if(ok, |b| {
         let g_idx = b.uadd(vec_base, tid);
         let vec = b.load_sb_uvec4(buf, g_idx);
-        let dst = b.uadd(smem_vec_base, tid);
-        b.store_wg_uvec4(smem, dst, vec);
+        let dst_vec = b.uadd(smem_vec_base, tid);
+        stage_uvec4_into_smem(b, smem, dst_vec, vec, stage_mode);
     });
 }
 
@@ -5020,13 +5075,14 @@ fn commit_var_to_smem_uvec4(
     tid: u32,
     vec_count: u32,
     var: u32,
+    stage_mode: SmemStageMode,
 ) {
     let limit = b.const_u32(vec_count);
     let ok = b.u_lt(tid, limit);
     b.emit_if(ok, |b| {
         let vec = b.load_var_uvec4(var);
-        let dst = b.uadd(smem_vec_base, tid);
-        b.store_wg_uvec4(smem, dst, vec);
+        let dst_vec = b.uadd(smem_vec_base, tid);
+        stage_uvec4_into_smem(b, smem, dst_vec, vec, stage_mode);
     });
 }
 
@@ -5076,6 +5132,10 @@ fn store_ntok_outputs<const K: usize, F>(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Double-buffered shared-weight K-loop supporting both uvec4 and scalar u32 workgroup LDS staging."
+)]
 fn emit_double_buffered_uvec4_k_loop<const K: usize, F>(
     b: &mut ShaderBuilder,
     weights_buf: u32,
@@ -5083,6 +5143,7 @@ fn emit_double_buffered_uvec4_k_loop<const K: usize, F>(
     ids: &WorkgroupMultiTokIds<K>,
     tile_vecs: u32,
     act_blk_vecs: u32,
+    stage_mode: SmemStageMode,
     mut emit_block: F,
 ) where
     F: FnMut(&mut ShaderBuilder, u32, [u32; K]),
@@ -5092,6 +5153,10 @@ fn emit_double_buffered_uvec4_k_loop<const K: usize, F>(
     let c1 = b.const_u32(1);
     let c2 = b.const_u32(2);
     let w_tile_vecs = b.const_u32(tile_vecs);
+    let w_cur_stride = match stage_mode {
+        SmemStageMode::Uvec4 => w_tile_vecs,
+        SmemStageMode::ScalarU32 => b.const_u32(tile_vecs * 4),
+    };
     let act_blk_vecs_c = b.const_u32(act_blk_vecs);
 
     let act_vecs_per_token = b.ushr(ids.act_words_per_token, c2);
@@ -5108,6 +5173,7 @@ fn emit_double_buffered_uvec4_k_loop<const K: usize, F>(
             c0,
             ids.tid,
             tile_vecs,
+            stage_mode,
         );
         b.workgroup_barrier();
 
@@ -5123,7 +5189,7 @@ fn emit_double_buffered_uvec4_k_loop<const K: usize, F>(
                 prefetch_uvec4_to_var(b, weights_buf, next_vec_base, ids.tid, tile_vecs, w_pre);
             });
 
-            let w_cur_base = b.umul(cur_buf, w_tile_vecs);
+            let w_cur_base = b.umul(cur_buf, w_cur_stride);
             let act_vec_off = b.umul(blk, act_blk_vecs_c);
             let act_blk_vec_bases = tok_act_vec_bases.map(|base| b.uadd(base, act_vec_off));
 
@@ -5131,7 +5197,203 @@ fn emit_double_buffered_uvec4_k_loop<const K: usize, F>(
 
             b.emit_if(has_next, |b| {
                 let w_next_base = b.umul(next_buf, w_tile_vecs);
-                commit_var_to_smem_uvec4(b, smem_w, w_next_base, ids.tid, tile_vecs, w_pre);
+                commit_var_to_smem_uvec4(
+                    b,
+                    smem_w,
+                    w_next_base,
+                    ids.tid,
+                    tile_vecs,
+                    w_pre,
+                    stage_mode,
+                );
+                b.workgroup_barrier();
+            });
+        });
+    });
+}
+
+struct WorkgroupMultiTok128Ids {
+    lane: u32,
+    tid: u32,
+    row_a: u32,
+    row_b: u32,
+    rows: u32,
+    blocks_per_row: u32,
+    tokens: u32,
+    act_words_per_token: u32,
+    rg_a_vec_base: u32,
+    rg_b_vec_base: u32,
+    has_rg_b: u32,
+    row_a_ok: u32,
+    row_b_ok: u32,
+    wg_ok: u32,
+    tks: [u32; 4],
+}
+
+fn setup_ntok_128_workgroup(b: &mut ShaderBuilder, push_var: u32) -> WorkgroupMultiTok128Ids {
+    let lid = b.local_invocation_id();
+    let lane = b.load_input_component(lid, 0);
+    let wy = b.load_input_component(lid, 1);
+
+    let rows = b.load_push(push_var, 0);
+    let blocks_per_row = b.load_push(push_var, 1);
+    let tokens = b.load_push(push_var, 2);
+    let act_words_per_token = b.load_push(push_var, 3);
+
+    let (tok_tile, rg128) =
+        compute_banded_tile_coords(b, rows, tokens, 7, 32, GEMM_L2_ROW_TILE_BAND);
+    let c1 = b.const_u32(1);
+    let c4 = b.const_u32(4);
+    let c32 = b.const_u32(32);
+    let c64 = b.const_u32(64);
+    let c128 = b.const_u32(128);
+    let c136 = b.const_u32(136);
+
+    let tid_hi = b.umul(wy, c64);
+    let tid = b.uadd(tid_hi, lane);
+    let top_rg_start = b.umul(rg128, c128);
+    let bot_rg_start = b.uadd(top_rg_start, c64);
+    let row_a = b.uadd(top_rg_start, lane);
+    let row_b = b.uadd(bot_rg_start, lane);
+    let tok_base = b.umul(tok_tile, c32);
+
+    let wy_k = b.umul(wy, c4);
+    let tk0 = b.uadd(tok_base, wy_k);
+    let tks = std::array::from_fn(|i| {
+        if i == 0 {
+            tk0
+        } else {
+            let off = b.const_u32(u32::try_from(i).unwrap_or(0));
+            b.uadd(tk0, off)
+        }
+    });
+
+    let rg_a = b.ushl(rg128, c1);
+    let rg_stride = b.umul(blocks_per_row, c136);
+    let top_rg_vec_base = b.umul(rg_a, rg_stride);
+    let bot_rg_vec_base = b.uadd(top_rg_vec_base, rg_stride);
+    let has_rg_b = b.u_lt(bot_rg_start, rows);
+
+    let rg_ok = b.u_lt(top_rg_start, rows);
+    let tok_ok = b.u_lt(tok_base, tokens);
+    let wg_ok = b.logical_and(rg_ok, tok_ok);
+    let top_row_ok = b.u_lt(row_a, rows);
+    let bot_row_ok = b.u_lt(row_b, rows);
+
+    WorkgroupMultiTok128Ids {
+        lane,
+        tid,
+        row_a,
+        row_b,
+        rows,
+        blocks_per_row,
+        tokens,
+        act_words_per_token,
+        rg_a_vec_base: top_rg_vec_base,
+        rg_b_vec_base: bot_rg_vec_base,
+        has_rg_b,
+        row_a_ok: top_row_ok,
+        row_b_ok: bot_row_ok,
+        wg_ok,
+        tks,
+    }
+}
+
+fn store_ntok_128_outputs<F>(
+    b: &mut ShaderBuilder,
+    out_buf: u32,
+    res_buf: Option<u32>,
+    ids: &WorkgroupMultiTok128Ids,
+    mut read_final: F,
+) where
+    F: FnMut(&mut ShaderBuilder, usize) -> (u32, u32),
+{
+    for (tok_idx, &tk) in ids.tks.iter().enumerate() {
+        let tok_ok = b.u_lt(tk, ids.tokens);
+        let tok_out = b.umul(tk, ids.rows);
+        let (val_a, val_b) = read_final(b, tok_idx);
+        let write_top = b.logical_and(ids.row_a_ok, tok_ok);
+        b.emit_if(write_top, |b| {
+            let out_idx = b.uadd(tok_out, ids.row_a);
+            store_maybe_residual_f32(b, out_buf, res_buf, out_idx, val_a);
+        });
+        let write_bot = b.logical_and(ids.row_b_ok, tok_ok);
+        b.emit_if(write_bot, |b| {
+            let out_idx = b.uadd(tok_out, ids.row_b);
+            store_maybe_residual_f32(b, out_buf, res_buf, out_idx, val_b);
+        });
+    }
+}
+
+fn emit_double_buffered_128_uvec4_k_loop<F>(
+    b: &mut ShaderBuilder,
+    weights_buf: u32,
+    smem_w: u32,
+    ids: &WorkgroupMultiTok128Ids,
+    act_blk_vecs: u32,
+    mut emit_block: F,
+) where
+    F: FnMut(&mut ShaderBuilder, u32, [u32; 4]),
+{
+    let w_pre = b.local_uvec4_var();
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c136 = b.const_u32(136);
+    let c272 = b.const_u32(272);
+    let act_blk_vecs_c = b.const_u32(act_blk_vecs);
+
+    let act_vecs_per_token = b.ushr(ids.act_words_per_token, c2);
+    let tok_act_vec_bases =
+        clamp_n_token_bases_from_tks(b, ids.tks, ids.tokens, act_vecs_per_token);
+
+    let in_a = b.u_lt(ids.tid, c136);
+    let in_272 = b.u_lt(ids.tid, c272);
+    let is_b = b.u_ge(ids.tid, c136);
+    let b_allowed = b.logical_or(in_a, ids.has_rg_b);
+    let load_ok = b.logical_and(in_272, b_allowed);
+    let tid_sub_136 = b.usub(ids.tid, c136);
+    let local_vec = b.select(b.u32_t, is_b, tid_sub_136, ids.tid);
+    let src_rg_base = b.select(b.u32_t, is_b, ids.rg_b_vec_base, ids.rg_a_vec_base);
+
+    let has_any_blk = b.u_lt(c0, ids.blocks_per_row);
+    b.emit_if(has_any_blk, |b| {
+        b.emit_if(load_ok, |b| {
+            let g_idx = b.uadd(src_rg_base, local_vec);
+            let vec = b.load_sb_uvec4(weights_buf, g_idx);
+            b.store_wg_uvec4(smem_w, ids.tid, vec);
+        });
+        b.workgroup_barrier();
+
+        b.emit_for_range(c0, ids.blocks_per_row, c1, |b, blk| {
+            let cur_buf = b.uand(blk, c1);
+            let next_buf = b.uxor(cur_buf, c1);
+            let next_blk = b.uadd(blk, c1);
+            let has_next = b.u_lt(next_blk, ids.blocks_per_row);
+
+            b.emit_if(has_next, |b| {
+                b.emit_if(load_ok, |b| {
+                    let next_vec_off = b.umul(next_blk, c136);
+                    let next_rg_base = b.uadd(src_rg_base, next_vec_off);
+                    let g_idx = b.uadd(next_rg_base, local_vec);
+                    let vec = b.load_sb_uvec4(weights_buf, g_idx);
+                    b.store_var(w_pre, vec);
+                });
+            });
+
+            let w_cur_base = b.umul(cur_buf, c272);
+            let act_vec_off = b.umul(blk, act_blk_vecs_c);
+            let act_blk_vec_bases = tok_act_vec_bases.map(|base| b.uadd(base, act_vec_off));
+
+            emit_block(b, w_cur_base, act_blk_vec_bases);
+
+            b.emit_if(has_next, |b| {
+                b.emit_if(load_ok, |b| {
+                    let w_next_base = b.umul(next_buf, c272);
+                    let dst = b.uadd(w_next_base, ids.tid);
+                    let vec = b.load_var_uvec4(w_pre);
+                    b.store_wg_uvec4(smem_w, dst, vec);
+                });
                 b.workgroup_barrier();
             });
         });
@@ -5230,6 +5492,7 @@ fn emit_pq2_q8k_ntok_gemm<const K: usize>(
             &ids,
             136,
             9,
+            SmemStageMode::Uvec4,
             |b, w_cur_base, act_blk_vec_bases| {
                 emit_pq2_q8k_ntok_block(
                     b,
@@ -5265,8 +5528,143 @@ pub fn pq2_q8k_gemm_32tok_coalesced(use_sdot: bool, fused: bool, has_residual: b
         use_sdot,
         fused,
         has_residual,
-        NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND),
+        NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND_64),
     )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "2-row/thread 128x32 PQ2_0 x Q8K block accumulation sharing every activation uvec4 load across both row groups."
+)]
+fn emit_pq2_q8k_128x32_block(
+    b: &mut ShaderBuilder,
+    smem_w: u32,
+    act_buf: u32,
+    w_cur_base: u32,
+    coords: &Coalesced544LaneCoords,
+    act_blk_vec_bases: [u32; 4],
+    acc_a: [u32; 4],
+    acc_b: [u32; 4],
+    use_sdot: bool,
+    fused: bool,
+) {
+    let c136 = b.const_u32(136);
+    let w_b_base = b.uadd(w_cur_base, c136);
+    let (w_scale_a, w_vec0_a, w_vec1_a) =
+        coalesced_544_scale_and_vecs_from_wg(b, smem_w, w_cur_base, coords);
+    let (w_scale_b, w_vec0_b, w_vec1_b) =
+        coalesced_544_scale_and_vecs_from_wg(b, smem_w, w_b_base, coords);
+    let mut isums_a = [b.const_i32(0); 4];
+    let mut isums_b = [b.const_i32(0); 4];
+
+    for word_j in 0_u32..8 {
+        let sel_a = if word_j < 4 { w_vec0_a } else { w_vec1_a };
+        let sel_b = if word_j < 4 { w_vec0_b } else { w_vec1_b };
+        let pq_a = b.composite_extract(b.u32_t, sel_a, word_j % 4);
+        let pq_b = b.composite_extract(b.u32_t, sel_b, word_j % 4);
+        let q_a = coalesced_pq2_unpack_4digits(b, pq_a);
+        let q_b = coalesced_pq2_unpack_4digits(b, pq_b);
+        let plane_vec_off = b.const_u32(1 + word_j);
+
+        for (k, &a_base) in act_blk_vec_bases.iter().enumerate() {
+            let p_idx = b.uadd(a_base, plane_vec_off);
+            let plane_vec = b.load_sb_uvec4(act_buf, p_idx);
+            let planes: [u32; 4] = std::array::from_fn(|digit| {
+                b.composite_extract(b.u32_t, plane_vec, u32::try_from(digit).unwrap_or(0))
+            });
+            isums_a[k] = dot_pq2_4digits_acc_words(b, q_a, planes, isums_a[k], use_sdot);
+            isums_b[k] = dot_pq2_4digits_acc_words(b, q_b, planes, isums_b[k], use_sdot);
+        }
+    }
+
+    for (k, &a_base) in act_blk_vec_bases.iter().enumerate() {
+        let hdr_vec = b.load_sb_uvec4(act_buf, a_base);
+        let act_scale_u32 = b.composite_extract(b.u32_t, hdr_vec, 0);
+        let act_scale = b.bitcast(b.f32_t, act_scale_u32);
+        let hsum_u32 = b.composite_extract(b.u32_t, hdr_vec, 1);
+        let half_sum = b.bitcast(b.i32_t, hsum_u32);
+        for (int_sum, w_scale, av) in [
+            (isums_a[k], w_scale_a, acc_a[k]),
+            (isums_b[k], w_scale_b, acc_b[k]),
+        ] {
+            let corrected = b.isub(int_sum, half_sum);
+            let float_dot = b.i32_to_f32(corrected);
+            let d = b.fmul_nc(w_scale, act_scale);
+            let prev = b.load_var_f32(av);
+            let next = if fused {
+                b.fma(d, float_dot, prev)
+            } else {
+                let prod = b.fmul_nc(d, float_dot);
+                b.fadd_nc(prev, prod)
+            };
+            b.store_var(av, next);
+        }
+    }
+}
+
+/// Emits 2-row/thread `128x32` double-buffered `uvec4` shared-weight `PQ2_0` × 4-plane `Q8_K` prefill GEMM (`(64, 8, 1)`).
+///
+/// Dispatch grid: `(tokens.div_ceil(32), rows.div_ceil(128), 1)`.
+/// Uses `smem_w[2 * 272]` (`uvec4`, `8,704 B` workgroup shared memory) staging two consecutive
+/// 64-row groups per K-block and reusing every activation `uvec4` load across both row groups.
+/// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
+#[must_use]
+pub fn pq2_q8k_gemm_32tok_128x32_coalesced(
+    use_sdot: bool,
+    fused: bool,
+    has_residual: bool,
+) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
+    let push_var = push_var.unwrap_or(0);
+    let weights_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
+    let act_buf = b.storage_buffer(1, ElemType::Uvec4, AccessMode::ReadOnly);
+    let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
+    let res_buf = has_residual.then(|| b.storage_buffer(3, ElemType::F32, AccessMode::ReadOnly));
+
+    let smem_w = b.workgroup_uvec4_array(2 * 272);
+    let ids = setup_ntok_128_workgroup(&mut b, push_var);
+
+    b.emit_if(ids.wg_ok, |b| {
+        let acc_a: [u32; 4] = std::array::from_fn(|_| b.local_f32_var());
+        let acc_b: [u32; 4] = std::array::from_fn(|_| b.local_f32_var());
+        let f_zero = b.const_f32(0.0);
+        for (&va, &vb) in acc_a.iter().zip(&acc_b) {
+            b.store_var(va, f_zero);
+            b.store_var(vb, f_zero);
+        }
+        let coords = coalesced_544_lane_coords(b, ids.lane);
+
+        emit_double_buffered_128_uvec4_k_loop(
+            b,
+            weights_buf,
+            smem_w,
+            &ids,
+            9,
+            |b, w_cur_base, act_blk_vec_bases| {
+                emit_pq2_q8k_128x32_block(
+                    b,
+                    smem_w,
+                    act_buf,
+                    w_cur_base,
+                    &coords,
+                    act_blk_vec_bases,
+                    acc_a,
+                    acc_b,
+                    use_sdot,
+                    fused,
+                );
+            },
+        );
+
+        store_ntok_128_outputs(b, out_buf, res_buf, &ids, |b, tok_idx| {
+            (
+                b.load_var_f32(acc_a[tok_idx]),
+                b.load_var_f32(acc_b[tok_idx]),
+            )
+        });
+    });
+
+    b.finish_with_local_size([64, 8, 1])
 }
 
 #[expect(
@@ -5349,6 +5747,7 @@ fn emit_q8_0_q8_0_ntok_gemm<const K: usize>(use_sdot: bool, tile_order: NtokTile
             &ids,
             136,
             3,
+            SmemStageMode::Uvec4,
             |b, w_cur_base, act_blk_vec_bases| {
                 emit_q8_0_q8_0_ntok_block(
                     b,
@@ -5379,7 +5778,143 @@ fn emit_q8_0_q8_0_ntok_gemm<const K: usize>(use_sdot: bool, tile_order: NtokTile
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn q8_0_q8_0_gemm_32tok_coalesced(use_sdot: bool) -> Vec<u32> {
-    emit_q8_0_q8_0_ntok_gemm::<4>(use_sdot, NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND))
+    emit_q8_0_q8_0_ntok_gemm::<4>(use_sdot, NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND_64))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "2-row/thread 128x32 Q8_0 x Q8_0 block accumulation sharing every activation uvec4 load across both row groups."
+)]
+fn emit_q8_0_q8_0_128x32_block(
+    b: &mut ShaderBuilder,
+    smem_w: u32,
+    act_buf: u32,
+    w_cur_base: u32,
+    coords: &Coalesced544LaneCoords,
+    act_blk_vec_bases: [u32; 4],
+    acc_a: [u32; 4],
+    acc_b: [u32; 4],
+    use_sdot: bool,
+) {
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c136 = b.const_u32(136);
+    let w_b_base = b.uadd(w_cur_base, c136);
+    let (w_scale_a, w_vec0_a, w_vec1_a) =
+        coalesced_544_scale_and_vecs_from_wg(b, smem_w, w_cur_base, coords);
+    let (w_scale_b, w_vec0_b, w_vec1_b) =
+        coalesced_544_scale_and_vecs_from_wg(b, smem_w, w_b_base, coords);
+
+    let mut isums_a = [b.const_i32(0); 4];
+    let mut isums_b = [b.const_i32(0); 4];
+    for half in 0_u32..2 {
+        let sel_a = if half == 0 { w_vec0_a } else { w_vec1_a };
+        let sel_b = if half == 0 { w_vec0_b } else { w_vec1_b };
+        let aw_off = if half == 0 { c1 } else { c2 };
+        let w_words_a: [u32; 4] = std::array::from_fn(|comp| {
+            b.composite_extract(b.u32_t, sel_a, u32::try_from(comp).unwrap_or(0))
+        });
+        let w_words_b: [u32; 4] = std::array::from_fn(|comp| {
+            b.composite_extract(b.u32_t, sel_b, u32::try_from(comp).unwrap_or(0))
+        });
+
+        for (k, &a_base) in act_blk_vec_bases.iter().enumerate() {
+            let aw_idx = b.uadd(a_base, aw_off);
+            let aw_vec = b.load_sb_uvec4(act_buf, aw_idx);
+            for comp in 0_usize..4 {
+                let aw = b.composite_extract(b.u32_t, aw_vec, u32::try_from(comp).unwrap_or(0));
+                let (dot_a, dot_b) = if use_sdot {
+                    (
+                        b.sdot_packed(w_words_a[comp], aw),
+                        b.sdot_packed(w_words_b[comp], aw),
+                    )
+                } else {
+                    (
+                        portable_dot4_packed4_s8(b, w_words_a[comp], aw),
+                        portable_dot4_packed4_s8(b, w_words_b[comp], aw),
+                    )
+                };
+                isums_a[k] = b.iadd(isums_a[k], dot_a);
+                isums_b[k] = b.iadd(isums_b[k], dot_b);
+            }
+        }
+    }
+
+    for (k, &a_base) in act_blk_vec_bases.iter().enumerate() {
+        let hdr_vec = b.load_sb_uvec4(act_buf, a_base);
+        let act_scale_u32 = b.composite_extract(b.u32_t, hdr_vec, 0);
+        let act_scale = b.bitcast(b.f32_t, act_scale_u32);
+        for (int_sum, w_scale, av) in [
+            (isums_a[k], w_scale_a, acc_a[k]),
+            (isums_b[k], w_scale_b, acc_b[k]),
+        ] {
+            let d = b.fmul_nc(w_scale, act_scale);
+            let sum_f32 = b.i32_to_f32(int_sum);
+            let contrib = b.fmul_nc(d, sum_f32);
+            let prev = b.load_var_f32(av);
+            let next = b.fadd_nc(prev, contrib);
+            b.store_var(av, next);
+        }
+    }
+}
+
+/// Emits 2-row/thread `128x32` double-buffered `uvec4` shared-weight `Q8_0` × `Q8_0` prefill GEMM (`(64, 8, 1)`).
+///
+/// Dispatch grid: `(tokens.div_ceil(32), rows.div_ceil(128), 1)`.
+/// Uses `smem_w[2 * 272]` (`uvec4`, `8,704 B` workgroup shared memory) staging two consecutive
+/// 64-row groups per K-block and reusing every activation `uvec4` load across both row groups.
+/// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
+#[must_use]
+pub fn q8_0_q8_0_gemm_32tok_128x32_coalesced(use_sdot: bool) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
+    let push_var = push_var.unwrap_or(0);
+    let weights_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
+    let act_buf = b.storage_buffer(1, ElemType::Uvec4, AccessMode::ReadOnly);
+    let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
+
+    let smem_w = b.workgroup_uvec4_array(2 * 272);
+    let ids = setup_ntok_128_workgroup(&mut b, push_var);
+
+    b.emit_if(ids.wg_ok, |b| {
+        let acc_a: [u32; 4] = std::array::from_fn(|_| b.local_f32_var());
+        let acc_b: [u32; 4] = std::array::from_fn(|_| b.local_f32_var());
+        let f_zero = b.const_f32(0.0);
+        for (&va, &vb) in acc_a.iter().zip(&acc_b) {
+            b.store_var(va, f_zero);
+            b.store_var(vb, f_zero);
+        }
+        let coords = coalesced_544_lane_coords(b, ids.lane);
+
+        emit_double_buffered_128_uvec4_k_loop(
+            b,
+            weights_buf,
+            smem_w,
+            &ids,
+            3,
+            |b, w_cur_base, act_blk_vec_bases| {
+                emit_q8_0_q8_0_128x32_block(
+                    b,
+                    smem_w,
+                    act_buf,
+                    w_cur_base,
+                    &coords,
+                    act_blk_vec_bases,
+                    acc_a,
+                    acc_b,
+                    use_sdot,
+                );
+            },
+        );
+
+        store_ntok_128_outputs(b, out_buf, None, &ids, |b, tok_idx| {
+            (
+                b.load_var_f32(acc_a[tok_idx]),
+                b.load_var_f32(acc_b[tok_idx]),
+            )
+        });
+    });
+
+    b.finish_with_local_size([64, 8, 1])
 }
 
 #[expect(
@@ -5490,6 +6025,7 @@ fn emit_pq2_q8_0_ntok_gemm<const K: usize>(use_sdot: bool, tile_order: NtokTileO
             &ids,
             136,
             12,
+            SmemStageMode::Uvec4,
             |b, w_cur_base, act_blk_vec_bases| {
                 emit_pq2_q8_0_ntok_block(
                     b,
@@ -5531,30 +6067,188 @@ pub fn pq2_q8_0_gemm_16tok_coalesced(use_sdot: bool) -> Vec<u32> {
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn pq2_q8_0_gemm_32tok_coalesced(use_sdot: bool) -> Vec<u32> {
-    emit_pq2_q8_0_ntok_gemm::<4>(use_sdot, NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND))
+    emit_pq2_q8_0_ntok_gemm::<4>(use_sdot, NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND_64))
 }
 
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
+    reason = "2-row/thread 128x32 PQ2_0 x Q8_0 block accumulation sharing every activation uvec4 load across both row groups."
+)]
+fn emit_pq2_q8_0_128x32_block(
+    b: &mut ShaderBuilder,
+    smem_w: u32,
+    act_buf: u32,
+    w_cur_base: u32,
+    coords: &Coalesced544LaneCoords,
+    act_blk_vec_bases: [u32; 4],
+    acc_a: [u32; 4],
+    acc_b: [u32; 4],
+    use_sdot: bool,
+) {
+    let f_zero = b.const_f32(0.0);
+    let c8 = b.const_u32(8);
+    let c16 = b.const_u32(16);
+    let c24 = b.const_u32(24);
+    let c_tile_vecs = b.const_u32(136);
+    let w_b_base = b.uadd(w_cur_base, c_tile_vecs);
+    let (w_scale_a, w_vec0_a, w_vec1_a) =
+        coalesced_544_scale_and_vecs_from_wg(b, smem_w, w_cur_base, coords);
+    let (w_scale_b, w_vec0_b, w_vec1_b) =
+        coalesced_544_scale_and_vecs_from_wg(b, smem_w, w_b_base, coords);
+    let mut block_sums_a = [f_zero; 4];
+    let mut block_sums_b = [f_zero; 4];
+
+    for grp in 0_u32..4 {
+        let mut grp_ints_a = [b.const_i32(0); 4];
+        let mut grp_ints_b = [b.const_i32(0); 4];
+
+        for pair_idx in 0_u32..2 {
+            let word_j = grp * 2 + pair_idx;
+            let sel_a = if word_j < 4 { w_vec0_a } else { w_vec1_a };
+            let sel_b = if word_j < 4 { w_vec0_b } else { w_vec1_b };
+            let pq_a = b.composite_extract(b.u32_t, sel_a, word_j % 4);
+            let pq_b = b.composite_extract(b.u32_t, sel_b, word_j % 4);
+            let raw_a = [pq_a, b.ushr(pq_a, c8), b.ushr(pq_a, c16), b.ushr(pq_a, c24)];
+            let raw_b = [pq_b, b.ushr(pq_b, c8), b.ushr(pq_b, c16), b.ushr(pq_b, c24)];
+            let aw_vec_off = b.const_u32(grp * 3 + 1 + pair_idx);
+            if use_sdot {
+                let packed_a = raw_a.map(|rb| swar_pack_4x2bit_to_4xi8(b, rb));
+                let packed_b = raw_b.map(|rb| swar_pack_4x2bit_to_4xi8(b, rb));
+                for (k, &a_base) in act_blk_vec_bases.iter().enumerate() {
+                    let a_idx = b.uadd(a_base, aw_vec_off);
+                    let aw_vec = b.load_sb_uvec4(act_buf, a_idx);
+                    for comp in 0_usize..4 {
+                        let aw =
+                            b.composite_extract(b.u32_t, aw_vec, u32::try_from(comp).unwrap_or(0));
+                        let dot_a = b.sdot_packed(packed_a[comp], aw);
+                        let dot_b = b.sdot_packed(packed_b[comp], aw);
+                        grp_ints_a[k] = b.iadd(grp_ints_a[k], dot_a);
+                        grp_ints_b[k] = b.iadd(grp_ints_b[k], dot_b);
+                    }
+                }
+            } else {
+                let unpacked_a = raw_a.map(|rb| unpack_2bit_byte_to_i32_weights(b, rb));
+                let unpacked_b = raw_b.map(|rb| unpack_2bit_byte_to_i32_weights(b, rb));
+                for (k, &a_base) in act_blk_vec_bases.iter().enumerate() {
+                    let a_idx = b.uadd(a_base, aw_vec_off);
+                    let aw_vec = b.load_sb_uvec4(act_buf, a_idx);
+                    for comp in 0_usize..4 {
+                        let aw =
+                            b.composite_extract(b.u32_t, aw_vec, u32::try_from(comp).unwrap_or(0));
+                        let dot_a = portable_dot4_i32_weights(b, unpacked_a[comp], aw);
+                        let dot_b = portable_dot4_i32_weights(b, unpacked_b[comp], aw);
+                        grp_ints_a[k] = b.iadd(grp_ints_a[k], dot_a);
+                        grp_ints_b[k] = b.iadd(grp_ints_b[k], dot_b);
+                    }
+                }
+            }
+        }
+
+        let hdr_off = b.const_u32(grp * 3);
+        for (k, &a_base) in act_blk_vec_bases.iter().enumerate() {
+            let s_idx = b.uadd(a_base, hdr_off);
+            let hdr_vec = b.load_sb_uvec4(act_buf, s_idx);
+            let u = b.composite_extract(b.u32_t, hdr_vec, 0);
+            let act_scale = b.bitcast(b.f32_t, u);
+            for (grp_int, block_sum) in [
+                (grp_ints_a[k], &mut block_sums_a[k]),
+                (grp_ints_b[k], &mut block_sums_b[k]),
+            ] {
+                let grp_f32 = b.i32_to_f32(grp_int);
+                let scaled = b.fmul_nc(act_scale, grp_f32);
+                *block_sum = b.fadd_nc(*block_sum, scaled);
+            }
+        }
+    }
+
+    for k in 0_usize..4 {
+        for (av, block_sum, w_scale) in [
+            (acc_a[k], block_sums_a[k], w_scale_a),
+            (acc_b[k], block_sums_b[k], w_scale_b),
+        ] {
+            let prev = b.load_var_f32(av);
+            let contrib = b.fmul_nc(w_scale, block_sum);
+            let next = b.fadd_nc(prev, contrib);
+            b.store_var(av, next);
+        }
+    }
+}
+
+/// Emits 2-row/thread `128x32` double-buffered `uvec4` shared-weight `PQ2_0` × `Q8_0` prefill GEMM (`(64, 8, 1)`).
+///
+/// Dispatch grid: `(tokens.div_ceil(32), rows.div_ceil(128), 1)`.
+/// Uses `smem_w[2 * 272]` (`uvec4`, `8,704 B` workgroup shared memory) staging two consecutive
+/// 64-row groups per K-block and reusing every activation `uvec4` load across both row groups.
+/// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
+#[must_use]
+pub fn pq2_q8_0_gemm_32tok_128x32_coalesced(use_sdot: bool) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
+    let push_var = push_var.unwrap_or(0);
+    let weights_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
+    let act_buf = b.storage_buffer(1, ElemType::Uvec4, AccessMode::ReadOnly);
+    let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
+
+    let smem_w = b.workgroup_uvec4_array(2 * 272);
+    let ids = setup_ntok_128_workgroup(&mut b, push_var);
+
+    b.emit_if(ids.wg_ok, |b| {
+        let acc_a: [u32; 4] = std::array::from_fn(|_| b.local_f32_var());
+        let acc_b: [u32; 4] = std::array::from_fn(|_| b.local_f32_var());
+        let f_zero = b.const_f32(0.0);
+        for (&va, &vb) in acc_a.iter().zip(&acc_b) {
+            b.store_var(va, f_zero);
+            b.store_var(vb, f_zero);
+        }
+        let coords = coalesced_544_lane_coords(b, ids.lane);
+
+        emit_double_buffered_128_uvec4_k_loop(
+            b,
+            weights_buf,
+            smem_w,
+            &ids,
+            12,
+            |b, w_cur_base, act_blk_vec_bases| {
+                emit_pq2_q8_0_128x32_block(
+                    b,
+                    smem_w,
+                    act_buf,
+                    w_cur_base,
+                    &coords,
+                    act_blk_vec_bases,
+                    acc_a,
+                    acc_b,
+                    use_sdot,
+                );
+            },
+        );
+
+        store_ntok_128_outputs(b, out_buf, None, &ids, |b, tok_idx| {
+            (
+                b.load_var_f32(acc_a[tok_idx]),
+                b.load_var_f32(acc_b[tok_idx]),
+            )
+        });
+    });
+
+    b.finish_with_local_size([64, 8, 1])
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "Inner shared-weight K-block accumulation helper for 16-token and 32-token PTQ1_0 x Q8_0 GEMM with streamed wave-uniform activation loads."
 )]
 fn emit_ptq1_q8_0_ntok_block<const K: usize>(
     b: &mut ShaderBuilder,
     smem_w: u32,
     act_buf: u32,
-    w_cur_vec_base: u32,
+    w_cur_u32_base: u32,
     lane: u32,
     act_blk_vec_bases: [u32; K],
     use_sdot: bool,
     pinned_4lane: bool,
     lane_vars: &[[u32; 4]; K],
 ) {
-    let c2 = b.const_u32(2);
-    let c3 = b.const_u32(3);
-    let lane_vec = b.ushr(lane, c2);
-    let lane_comp = b.uand(lane, c3);
-    let w_lane_vec_base = b.uadd(w_cur_vec_base, lane_vec);
+    let w_lane_u32_base = b.uadd(w_cur_u32_base, lane);
 
     let f_zero = b.const_f32(0.0);
     let i_zero = b.const_i32(0);
@@ -5567,19 +6261,12 @@ fn emit_ptq1_q8_0_ntok_block<const K: usize>(
         b,
         |b, j| {
             let idx = if j == 0 {
-                w_lane_vec_base
+                w_lane_u32_base
             } else {
-                let off = b.const_u32(u32::try_from(j * 16).unwrap_or(0));
-                b.uadd(w_lane_vec_base, off)
+                let off = b.const_u32(u32::try_from(j * 64).unwrap_or(0));
+                b.uadd(w_lane_u32_base, off)
             };
-            let w_vec = b.load_wg_uvec4(smem_w, idx);
-            let words = [
-                b.composite_extract(b.u32_t, w_vec, 0),
-                b.composite_extract(b.u32_t, w_vec, 1),
-                b.composite_extract(b.u32_t, w_vec, 2),
-                b.composite_extract(b.u32_t, w_vec, 3),
-            ];
-            select_four_u32(b, lane_comp, words)
+            b.load_wg_u32(smem_w, idx)
         },
         |b, word_idx, packed_trits, w_scale| {
             let grp = word_idx / 8;
@@ -5677,7 +6364,7 @@ fn emit_ptq1_q8_0_ntok_gemm<const K: usize>(
     let act_buf = b.storage_buffer(1, ElemType::Uvec4, AccessMode::ReadOnly);
     let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
 
-    let smem_w = b.workgroup_uvec4_array(2 * 112);
+    let smem_w = b.workgroup_u32_array(2 * 448);
     let ids = setup_ntok_workgroup::<K>(&mut b, push_var, 448, tile_order);
 
     b.emit_if(ids.wg_ok, |b| {
@@ -5711,6 +6398,7 @@ fn emit_ptq1_q8_0_ntok_gemm<const K: usize>(
             &ids,
             112,
             12,
+            SmemStageMode::ScalarU32,
             |b, w_cur_base, act_blk_vec_bases| {
                 emit_ptq1_q8_0_ntok_block(
                     b,
@@ -5734,18 +6422,19 @@ fn emit_ptq1_q8_0_ntok_gemm<const K: usize>(
     b.finish_with_local_size([64, 8, 1])
 }
 
-/// Emits 32-token double-buffered `uvec4` shared-weight `PTQ1_0` × `Q8_0` prefill GEMM SPIR-V 1.6 (`(64, 8, 1)`).
+/// Emits 32-token double-buffered scalar `u32` shared-weight `PTQ1_0` × `Q8_0` prefill GEMM SPIR-V 1.6 (`(64, 8, 1)`).
 ///
 /// Dispatch grid: `(tokens.div_ceil(32), rows.div_ceil(64), 1)`.
-/// Uses `smem_w[2 * 112]` (`uvec4`, `3,584 B` workgroup shared memory) with 128-bit `uvec4`
-/// weight staging, streamed wave-uniform direct `uvec4` activation loads, and 1 barrier per K-block.
+/// Uses `smem_w[2 * 448]` (`u32`, `3,584 B` workgroup shared memory) with 128-bit `uvec4`
+/// weight prefetch unpacked to scalar `u32` LDS reads, streamed wave-uniform direct `uvec4`
+/// activation loads, and 1 barrier per K-block.
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
 pub fn ptq1_q8_0_gemm_32tok_coalesced(use_sdot: bool, pinned_4lane: bool) -> Vec<u32> {
     emit_ptq1_q8_0_ntok_gemm::<4>(
         use_sdot,
         pinned_4lane,
-        NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND),
+        NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND_64),
     )
 }
 
@@ -19153,36 +19842,51 @@ mod tests {
         Ok(())
     }
 
+    type GemmSmemSpec = (Vec<u32>, bool, Vec<u32>, Vec<u32>);
+
     #[test]
     fn x1_double_buffered_16tok_gemm_spirv_contracts() -> Result<(), Error> {
-        let mut gemm16_specs: Vec<(Vec<u32>, bool, u32)> = Vec::new();
+        let mut gemm16_specs: Vec<GemmSmemSpec> = Vec::new();
         for use_sdot in [false, true] {
             for &pinned in &[false, true] {
                 gemm16_specs.push((
                     pq2_q8k_gemm_16tok_coalesced(use_sdot, pinned, pinned),
                     use_sdot,
-                    272,
+                    Vec::new(),
+                    vec![272],
                 ));
                 gemm16_specs.push((
                     ptq1_q8_0_gemm_16tok_coalesced(use_sdot, pinned),
                     use_sdot,
-                    224,
+                    vec![896],
+                    Vec::new(),
                 ));
             }
-            gemm16_specs.push((pq2_q8_0_gemm_16tok_coalesced(use_sdot), use_sdot, 272));
-            gemm16_specs.push((q8_0_q8_0_gemm_16tok_coalesced(use_sdot), use_sdot, 272));
+            gemm16_specs.push((
+                pq2_q8_0_gemm_16tok_coalesced(use_sdot),
+                use_sdot,
+                Vec::new(),
+                vec![272],
+            ));
+            gemm16_specs.push((
+                q8_0_q8_0_gemm_16tok_coalesced(use_sdot),
+                use_sdot,
+                Vec::new(),
+                vec![272],
+            ));
         }
-        for (words, use_sdot, expected_uvec4_smem) in gemm16_specs {
+        for (words, use_sdot, expected_u32_smem, expected_uvec4_smem) in gemm16_specs {
             assert_valid_spirv_structure(&words, Some(use_sdot));
             assert_eq!(shader_digest(&words)?.len(), 64);
             assert_eq!(extract_local_size(&words)?, [64, 8, 1]);
             assert_eq!(count_spirv_barriers(&words), 2);
-            let (f32_lens, _, _, uvec4_lens) = workgroup_array_lens_by_elem(&words);
+            let (f32_lens, _, u32_lens, uvec4_lens) = workgroup_array_lens_by_elem(&words);
             assert!(
                 f32_lens.is_empty(),
                 "double-buffered 16tok GEMM should not allocate f32 smem_act: {f32_lens:?}"
             );
-            assert_eq!(uvec4_lens, vec![expected_uvec4_smem]);
+            assert_eq!(u32_lens, expected_u32_smem);
+            assert_eq!(uvec4_lens, expected_uvec4_smem);
         }
         assert_ne!(
             shader_digest(&pq2_q8_0_gemm_16tok_coalesced(false))?,
@@ -19241,39 +19945,83 @@ mod tests {
 
     #[test]
     fn banded_32tok_gemm_spirv_contracts() -> Result<(), Error> {
-        let mut gemm32_specs: Vec<(Vec<u32>, bool, u32)> = Vec::new();
+        let mut gemm32_specs: Vec<GemmSmemSpec> = Vec::new();
         for use_sdot in [false, true] {
             for &pinned in &[false, true] {
                 gemm32_specs.push((
                     pq2_q8k_gemm_32tok_coalesced(use_sdot, pinned, pinned),
                     use_sdot,
-                    272,
+                    Vec::new(),
+                    vec![272],
+                ));
+                gemm32_specs.push((
+                    pq2_q8k_gemm_32tok_128x32_coalesced(use_sdot, pinned, pinned),
+                    use_sdot,
+                    Vec::new(),
+                    vec![544],
                 ));
                 gemm32_specs.push((
                     ptq1_q8_0_gemm_32tok_coalesced(use_sdot, pinned),
                     use_sdot,
-                    224,
+                    vec![896],
+                    Vec::new(),
                 ));
             }
-            gemm32_specs.push((pq2_q8_0_gemm_32tok_coalesced(use_sdot), use_sdot, 272));
-            gemm32_specs.push((q8_0_q8_0_gemm_32tok_coalesced(use_sdot), use_sdot, 272));
+            gemm32_specs.push((
+                pq2_q8_0_gemm_32tok_coalesced(use_sdot),
+                use_sdot,
+                Vec::new(),
+                vec![272],
+            ));
+            gemm32_specs.push((
+                pq2_q8_0_gemm_32tok_128x32_coalesced(use_sdot),
+                use_sdot,
+                Vec::new(),
+                vec![544],
+            ));
+            gemm32_specs.push((
+                q8_0_q8_0_gemm_32tok_coalesced(use_sdot),
+                use_sdot,
+                Vec::new(),
+                vec![272],
+            ));
+            gemm32_specs.push((
+                q8_0_q8_0_gemm_32tok_128x32_coalesced(use_sdot),
+                use_sdot,
+                Vec::new(),
+                vec![544],
+            ));
         }
-        for (words, use_sdot, expected_uvec4_smem) in gemm32_specs {
+        for (words, use_sdot, expected_u32_smem, expected_uvec4_smem) in gemm32_specs {
             assert_valid_spirv_structure(&words, Some(use_sdot));
             assert_eq!(shader_digest(&words)?.len(), 64);
             assert_eq!(extract_local_size(&words)?, [64, 8, 1]);
             assert_eq!(count_spirv_barriers(&words), 2);
-            let (f32_lens, _, _, uvec4_lens) = workgroup_array_lens_by_elem(&words);
+            let (f32_lens, _, u32_lens, uvec4_lens) = workgroup_array_lens_by_elem(&words);
             assert!(
                 f32_lens.is_empty(),
                 "double-buffered banded 32tok GEMM should not allocate f32 smem_act: {f32_lens:?}"
             );
-            assert_eq!(uvec4_lens, vec![expected_uvec4_smem]);
+            assert_eq!(u32_lens, expected_u32_smem);
+            assert_eq!(uvec4_lens, expected_uvec4_smem);
         }
         assert_ne!(
             shader_digest(&pq2_q8k_gemm_32tok_coalesced(false, true, false))?,
             shader_digest(&pq2_q8k_gemm_32tok_coalesced(true, true, false))?
         );
+        assert_ne!(
+            shader_digest(&pq2_q8k_gemm_32tok_128x32_coalesced(false, true, false))?,
+            shader_digest(&pq2_q8k_gemm_32tok_coalesced(false, true, false))?
+        );
+        assert_ne!(
+            shader_digest(&pq2_q8_0_gemm_32tok_128x32_coalesced(false))?,
+            shader_digest(&pq2_q8_0_gemm_32tok_128x32_coalesced(true))?
+        );
+        assert_ne!(
+            shader_digest(&q8_0_q8_0_gemm_32tok_128x32_coalesced(false))?,
+            shader_digest(&q8_0_q8_0_gemm_32tok_128x32_coalesced(true))?
+        );
+        assert_eq!(GEMM_L2_ROW_TILE_BAND, 4);
         Ok(())
     }
 

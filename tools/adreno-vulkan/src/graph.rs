@@ -41,8 +41,8 @@ use crate::{
         Q8K_4PLANE_WORDS_PER_HALF, ShaderModuleDescriptor, attention_push_constants, checked_grid,
         ensure_finite_f32, f32_slice_bytes, hadamard_norm_bits, prepare_shader_specs_parallel,
         repack_coalesced_into_bytes, repack_coalesced_word_count,
-        should_use_gate_up_swiglu_splitk_limits, supports_32tok_gemm, supports_splitk_gemv,
-        u32_slice_bytes, validate_matrix,
+        should_use_gate_up_swiglu_splitk_limits, supports_32tok_128x32, supports_32tok_gemm,
+        supports_splitk_gemv, u32_slice_bytes, validate_matrix,
     },
     hash_bytes, hash_str, hash_u32, hash_u64, hash_usize, select_attention_plan, spirv,
 };
@@ -7254,7 +7254,8 @@ impl VulkanBatchedGraphExecutor {
         let multi_token = tokens > 1;
         let use_decode_splitk = !multi_token && cols > 1024 && supports_splitk_gemv(&self.device);
         let batch_path = BatchTokenPath::for_tokens(&self.device, tokens);
-        let tok_tiles_16y = batch_path.grid_y(tokens_u32);
+        let use_128x32 =
+            batch_path == BatchTokenPath::ThirtyTwo && supports_32tok_128x32(&self.device);
 
         for (idx, (weight, out_buf)) in group.iter().enumerate() {
             let rows_u32 = u32::try_from(weight.rows)
@@ -7280,13 +7281,10 @@ impl VulkanBatchedGraphExecutor {
                             self.resolved_pinned_arithmetic,
                             batch_path,
                             false,
+                            use_128x32,
                         )
                     };
-                    let pq2_grid = if batch_path == BatchTokenPath::ThirtyTwo {
-                        [tok_tiles_16y, rows_u32.div_ceil(WORKGROUP_X), 1]
-                    } else {
-                        [rows_u32.div_ceil(WORKGROUP_X), tok_tiles_16y, 1]
-                    };
+                    let pq2_grid = batch_path.gemm_grid_for_rows(rows_u32, tokens_u32, use_128x32);
                     self.batch_recorder.push(
                         pipe,
                         &[
@@ -7313,14 +7311,14 @@ impl VulkanBatchedGraphExecutor {
                     let splitk = use_decode_splitk
                         && ((rows_u32 <= 4096 && blocks_per_row >= 8)
                             || (rows_u32 <= 12_288 && blocks_per_row >= 32));
-                    let (pipe, tok_tiles_y) = match weight.encoding {
+                    let (pipe, use_tile_128) = match weight.encoding {
                         WeightEncoding::Pq2Q8_0 => (
                             if splitk {
                                 self.pipelines.proj.select_pq2_q8_0_decode_splitk()
                             } else {
-                                self.pipelines.proj.select_pq2_q8_0(batch_path)
+                                self.pipelines.proj.select_pq2_q8_0(batch_path, use_128x32)
                             },
-                            tok_tiles_16y,
+                            use_128x32,
                         ),
                         WeightEncoding::Ptq1Q8_0 => (
                             if splitk {
@@ -7332,26 +7330,22 @@ impl VulkanBatchedGraphExecutor {
                                     .proj
                                     .select_ptq1_q8_0(self.resolved_pinned_arithmetic, batch_path)
                             },
-                            tok_tiles_16y,
+                            false,
                         ),
                         WeightEncoding::Q8_0 => (
                             if splitk {
                                 self.pipelines.proj.select_q8_0_q8_0_decode_splitk()
                             } else {
-                                self.pipelines.proj.select_q8_0_q8_0(batch_path)
+                                self.pipelines.proj.select_q8_0_q8_0(batch_path, use_128x32)
                             },
-                            tok_tiles_16y,
+                            use_128x32,
                         ),
                         WeightEncoding::Pq2Q8k | WeightEncoding::F32 => {
                             return Err(Error::InvalidInput("unexpected encoding".to_owned()));
                         }
                     };
-                    let tile_rows = rows_u32.div_ceil(WORKGROUP_X);
-                    let proj_grid = if batch_path == BatchTokenPath::ThirtyTwo {
-                        [tok_tiles_y, tile_rows, 1]
-                    } else {
-                        [tile_rows, tok_tiles_y, 1]
-                    };
+                    let proj_grid =
+                        batch_path.gemm_grid_for_rows(rows_u32, tokens_u32, use_tile_128);
                     self.batch_recorder.push(
                         pipe,
                         &[

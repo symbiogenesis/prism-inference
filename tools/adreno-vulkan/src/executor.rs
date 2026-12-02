@@ -262,6 +262,10 @@ pub(crate) struct ProjectionPipelines {
     pub(crate) pq2_q8k_32tok_unfused: PipelineId,
     pub(crate) pq2_q8k_32tok_fused_res: PipelineId,
     pub(crate) pq2_q8k_32tok_unfused_res: PipelineId,
+    pub(crate) pq2_q8k_32tok_128x32_fused: PipelineId,
+    pub(crate) pq2_q8k_32tok_128x32_unfused: PipelineId,
+    pub(crate) pq2_q8k_32tok_128x32_fused_res: PipelineId,
+    pub(crate) pq2_q8k_32tok_128x32_unfused_res: PipelineId,
     pub(crate) pq2_q8k_splitk_fused: PipelineId,
     pub(crate) pq2_q8k_splitk_unfused: PipelineId,
     pub(crate) pq2_q8k_splitk_fused_res: PipelineId,
@@ -270,6 +274,7 @@ pub(crate) struct ProjectionPipelines {
     pub(crate) pq2_q8_0_4tok: PipelineId,
     pub(crate) pq2_q8_0_16tok: PipelineId,
     pub(crate) pq2_q8_0_32tok: PipelineId,
+    pub(crate) pq2_q8_0_32tok_128x32: PipelineId,
     pub(crate) pq2_q8_0_splitk: PipelineId,
     pub(crate) ptq1_q8_0: PipelineId,
     pub(crate) ptq1_q8_0_pinned: PipelineId,
@@ -285,6 +290,7 @@ pub(crate) struct ProjectionPipelines {
     pub(crate) q8_0_q8_0_4tok: PipelineId,
     pub(crate) q8_0_q8_0_16tok: PipelineId,
     pub(crate) q8_0_q8_0_32tok: PipelineId,
+    pub(crate) q8_0_q8_0_32tok_128x32: PipelineId,
     pub(crate) q8_0_q8_0_splitk: PipelineId,
     pub(crate) ptq1_q8k: PipelineId,
     pub(crate) quant_q8k_pinned: PipelineId,
@@ -361,6 +367,23 @@ impl BatchTokenPath {
             Self::Single | Self::Four | Self::Sixteen => [row_tiles, tok_tiles, 1],
         }
     }
+
+    pub(crate) const fn row_tile_rows(self, use_128x32: bool) -> u32 {
+        match self {
+            Self::ThirtyTwo if use_128x32 => 128,
+            Self::Single | Self::Four | Self::Sixteen | Self::ThirtyTwo => 64,
+        }
+    }
+
+    pub(crate) const fn gemm_grid_for_rows(
+        self,
+        rows_u32: u32,
+        tokens_u32: u32,
+        use_128x32: bool,
+    ) -> [u32; 3] {
+        let row_tiles = rows_u32.div_ceil(self.row_tile_rows(use_128x32));
+        self.gemm_grid(row_tiles, tokens_u32)
+    }
 }
 
 pub(crate) const fn supports_16tok_gemm_limits(limits: &VulkanComputeLimits) -> bool {
@@ -372,6 +395,14 @@ pub(crate) const fn supports_16tok_gemm_limits(limits: &VulkanComputeLimits) -> 
 
 pub(crate) const fn supports_32tok_gemm(device: &AdrenoVulkanDevice) -> bool {
     supports_16tok_gemm_limits(&device.capabilities().compute_limits)
+}
+
+pub(crate) const fn supports_32tok_128x32_limits(limits: &VulkanComputeLimits) -> bool {
+    supports_16tok_gemm_limits(limits) && limits.max_compute_shared_memory_size >= 8_704
+}
+
+pub(crate) const fn supports_32tok_128x32(device: &AdrenoVulkanDevice) -> bool {
+    supports_32tok_128x32_limits(&device.capabilities().compute_limits)
 }
 
 pub(crate) const fn supports_splitk_gemv_limits(limits: &VulkanComputeLimits) -> bool {
@@ -497,7 +528,7 @@ pub(crate) fn prepare_shader_specs_parallel<const N: usize>(
 
 pub(crate) struct PreparedProjectionShaders {
     pub(crate) digest_sha256: String,
-    modules: [PreparedShaderSpec; 72],
+    modules: [PreparedShaderSpec; 78],
 }
 
 impl ProjectionPipelines {
@@ -515,7 +546,7 @@ impl ProjectionPipelines {
         hash_u32(&mut hasher, 0)?;
         hash_u32(&mut hasher, u32::from(use_wave64_shuffle))?;
 
-        let descriptors: [ShaderModuleDescriptor; 72] = [
+        let descriptors: [ShaderModuleDescriptor; 78] = [
             (b"pq2_q8k_fused", 3, 4, |sdot, _| {
                 spirv::pq2_q8k_gemv_coalesced(sdot, true, false)
             }),
@@ -564,6 +595,18 @@ impl ProjectionPipelines {
             (b"pq2_q8k_32tok_unfused_res", 4, 4, |sdot, _| {
                 spirv::pq2_q8k_gemm_32tok_coalesced(sdot, false, true)
             }),
+            (b"pq2_q8k_32tok_128x32_fused", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_32tok_128x32_coalesced(sdot, true, false)
+            }),
+            (b"pq2_q8k_32tok_128x32_unfused", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_32tok_128x32_coalesced(sdot, false, false)
+            }),
+            (b"pq2_q8k_32tok_128x32_fused_res", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_32tok_128x32_coalesced(sdot, true, true)
+            }),
+            (b"pq2_q8k_32tok_128x32_unfused_res", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_32tok_128x32_coalesced(sdot, false, true)
+            }),
             (b"pq2_q8k_splitk_fused", 3, 4, |sdot, _| {
                 spirv::pq2_q8k_gemv_splitk(sdot, true, false)
             }),
@@ -587,6 +630,9 @@ impl ProjectionPipelines {
             }),
             (b"pq2_q8_0_32tok", 3, 4, |sdot, _| {
                 spirv::pq2_q8_0_gemm_32tok_coalesced(sdot)
+            }),
+            (b"pq2_q8_0_32tok_128x32", 3, 4, |sdot, _| {
+                spirv::pq2_q8_0_gemm_32tok_128x32_coalesced(sdot)
             }),
             (b"pq2_q8_0_splitk", 3, 4, |sdot, _| {
                 spirv::pq2_q8_0_gemv_splitk(sdot)
@@ -632,6 +678,9 @@ impl ProjectionPipelines {
             }),
             (b"q8_0_q8_0_32tok", 3, 4, |sdot, _| {
                 spirv::q8_0_q8_0_gemm_32tok_coalesced(sdot)
+            }),
+            (b"q8_0_q8_0_32tok_128x32", 3, 4, |sdot, _| {
+                spirv::q8_0_q8_0_gemm_32tok_128x32_coalesced(sdot)
             }),
             (b"q8_0_q8_0_splitk", 3, 4, |sdot, _| {
                 spirv::q8_0_q8_0_gemv_splitk(sdot)
@@ -784,6 +833,10 @@ impl ProjectionPipelines {
             pq2_q8k_32tok_unfused,
             pq2_q8k_32tok_fused_res,
             pq2_q8k_32tok_unfused_res,
+            pq2_q8k_32tok_128x32_fused,
+            pq2_q8k_32tok_128x32_unfused,
+            pq2_q8k_32tok_128x32_fused_res,
+            pq2_q8k_32tok_128x32_unfused_res,
             pq2_q8k_splitk_fused,
             pq2_q8k_splitk_unfused,
             pq2_q8k_splitk_fused_res,
@@ -792,6 +845,7 @@ impl ProjectionPipelines {
             pq2_q8_0_4tok,
             pq2_q8_0_16tok,
             pq2_q8_0_32tok,
+            pq2_q8_0_32tok_128x32,
             pq2_q8_0_splitk,
             ptq1_q8_0,
             ptq1_q8_0_pinned,
@@ -807,6 +861,7 @@ impl ProjectionPipelines {
             q8_0_q8_0_4tok,
             q8_0_q8_0_16tok,
             q8_0_q8_0_32tok,
+            q8_0_q8_0_32tok_128x32,
             q8_0_q8_0_splitk,
             ptq1_q8k,
             quant_q8k_pinned,
@@ -840,7 +895,7 @@ impl ProjectionPipelines {
             hadamard,
             dot_scalar,
             residual_add,
-        ]: [PipelineId; 72] = ids
+        ]: [PipelineId; 78] = ids
             .try_into()
             .map_err(|_| Error::InvalidInput("projection pipeline count mismatch".to_owned()))?;
 
@@ -861,6 +916,10 @@ impl ProjectionPipelines {
             pq2_q8k_32tok_unfused,
             pq2_q8k_32tok_fused_res,
             pq2_q8k_32tok_unfused_res,
+            pq2_q8k_32tok_128x32_fused,
+            pq2_q8k_32tok_128x32_unfused,
+            pq2_q8k_32tok_128x32_fused_res,
+            pq2_q8k_32tok_128x32_unfused_res,
             pq2_q8k_splitk_fused,
             pq2_q8k_splitk_unfused,
             pq2_q8k_splitk_fused_res,
@@ -869,6 +928,7 @@ impl ProjectionPipelines {
             pq2_q8_0_4tok,
             pq2_q8_0_16tok,
             pq2_q8_0_32tok,
+            pq2_q8_0_32tok_128x32,
             pq2_q8_0_splitk,
             ptq1_q8_0,
             ptq1_q8_0_pinned,
@@ -884,6 +944,7 @@ impl ProjectionPipelines {
             q8_0_q8_0_4tok,
             q8_0_q8_0_16tok,
             q8_0_q8_0_32tok,
+            q8_0_q8_0_32tok_128x32,
             q8_0_q8_0_splitk,
             ptq1_q8k,
             quant_q8k_pinned,
@@ -925,6 +986,7 @@ impl ProjectionPipelines {
         fused: bool,
         path: BatchTokenPath,
         has_residual: bool,
+        use_128x32: bool,
     ) -> PipelineId {
         match (path, fused, has_residual) {
             (BatchTokenPath::Single, true, false) => self.pq2_q8k_fused,
@@ -939,6 +1001,18 @@ impl ProjectionPipelines {
             (BatchTokenPath::Sixteen, false, false) => self.pq2_q8k_16tok_unfused,
             (BatchTokenPath::Sixteen, true, true) => self.pq2_q8k_16tok_fused_res,
             (BatchTokenPath::Sixteen, false, true) => self.pq2_q8k_16tok_unfused_res,
+            (BatchTokenPath::ThirtyTwo, true, false) if use_128x32 => {
+                self.pq2_q8k_32tok_128x32_fused
+            }
+            (BatchTokenPath::ThirtyTwo, false, false) if use_128x32 => {
+                self.pq2_q8k_32tok_128x32_unfused
+            }
+            (BatchTokenPath::ThirtyTwo, true, true) if use_128x32 => {
+                self.pq2_q8k_32tok_128x32_fused_res
+            }
+            (BatchTokenPath::ThirtyTwo, false, true) if use_128x32 => {
+                self.pq2_q8k_32tok_128x32_unfused_res
+            }
             (BatchTokenPath::ThirtyTwo, true, false) => self.pq2_q8k_32tok_fused,
             (BatchTokenPath::ThirtyTwo, false, false) => self.pq2_q8k_32tok_unfused,
             (BatchTokenPath::ThirtyTwo, true, true) => self.pq2_q8k_32tok_fused_res,
@@ -959,11 +1033,16 @@ impl ProjectionPipelines {
         }
     }
 
-    pub(crate) const fn select_pq2_q8_0(&self, path: BatchTokenPath) -> PipelineId {
+    pub(crate) const fn select_pq2_q8_0(
+        &self,
+        path: BatchTokenPath,
+        use_128x32: bool,
+    ) -> PipelineId {
         match path {
             BatchTokenPath::Single => self.pq2_q8_0,
             BatchTokenPath::Four => self.pq2_q8_0_4tok,
             BatchTokenPath::Sixteen => self.pq2_q8_0_16tok,
+            BatchTokenPath::ThirtyTwo if use_128x32 => self.pq2_q8_0_32tok_128x32,
             BatchTokenPath::ThirtyTwo => self.pq2_q8_0_32tok,
         }
     }
@@ -993,11 +1072,16 @@ impl ProjectionPipelines {
         }
     }
 
-    pub(crate) const fn select_q8_0_q8_0(&self, path: BatchTokenPath) -> PipelineId {
+    pub(crate) const fn select_q8_0_q8_0(
+        &self,
+        path: BatchTokenPath,
+        use_128x32: bool,
+    ) -> PipelineId {
         match path {
             BatchTokenPath::Single => self.q8_0_q8_0,
             BatchTokenPath::Four => self.q8_0_q8_0_4tok,
             BatchTokenPath::Sixteen => self.q8_0_q8_0_16tok,
+            BatchTokenPath::ThirtyTwo if use_128x32 => self.q8_0_q8_0_32tok_128x32,
             BatchTokenPath::ThirtyTwo => self.q8_0_q8_0_32tok,
         }
     }
@@ -1087,6 +1171,10 @@ impl ProjectionPipelines {
         }
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "Selects F32-quantized GEMV/Split-K/GEMM pipeline including 128x32 vs 64x32 tile fallback."
+    )]
     pub(crate) const fn select_f32_gemm(
         &self,
         kind: u32,
@@ -1094,6 +1182,7 @@ impl ProjectionPipelines {
         path: BatchTokenPath,
         splitk: bool,
         has_residual: bool,
+        use_128x32: bool,
     ) -> PipelineId {
         if kind == KIND_PTQ1 {
             if splitk {
@@ -1104,7 +1193,7 @@ impl ProjectionPipelines {
         } else if splitk {
             self.select_pq2_q8k_decode_splitk(pinned, has_residual)
         } else {
-            self.select_pq2_q8k(pinned, path, has_residual)
+            self.select_pq2_q8k(pinned, path, has_residual, use_128x32)
         }
     }
 }
@@ -1354,7 +1443,8 @@ impl VulkanPq2Executor {
         let act_words_per_token = u32::try_from(blocks_per_row * Q8K_4PLANE_WORDS_PER_HALF)
             .map_err(|_| Error::ResourceLimit("activation word count overflow".to_owned()))?;
         let path = BatchTokenPath::for_tokens(&self.device, tokens);
-        let pipe = self.pipes.select_pq2_q8k(fused, path, false);
+        let use_128x32 = path == BatchTokenPath::ThirtyTwo && supports_32tok_128x32(&self.device);
+        let pipe = self.pipes.select_pq2_q8k(fused, path, false, use_128x32);
         let words = std::mem::take(&mut self.act_pack_scratch);
         let res = self.dispatch_single_word_gemv(
             tensor,
@@ -1394,7 +1484,9 @@ impl VulkanPq2Executor {
             .ok_or_else(|| Error::ResourceLimit("projection output count overflow".to_owned()))?;
         let act_bytes = u32_slice_bytes(act_words.len())?;
         let out_bytes = f32_slice_bytes(total_outputs)?;
-        let raw_grid = if is_32tok_pipeline(&self.pipes, pipeline) {
+        let raw_grid = if is_32tok_128x32_pipeline(&self.pipes, pipeline) {
+            [tokens_u32.div_ceil(32), rows_u32.div_ceil(128), 1]
+        } else if is_32tok_pipeline(&self.pipes, pipeline) {
             [tokens_u32.div_ceil(32), rows_u32.div_ceil(64), 1]
         } else {
             let grid_y = if is_16tok_pipeline(&self.pipes, pipeline) {
@@ -2168,7 +2260,7 @@ impl Pq2ProjectionExecutor for VulkanPq2Executor {
         })?;
         let pipeline = self
             .pipes
-            .select_pq2_q8k(fused, BatchTokenPath::Single, false);
+            .select_pq2_q8k(fused, BatchTokenPath::Single, false, false);
         let words = std::mem::take(&mut self.act_pack_scratch);
         let res = self.dispatch_single_word_gemv(
             tensor,
@@ -3029,6 +3121,15 @@ fn is_4tok_pipeline(pipes: &ProjectionPipelines, pipe: PipelineId) -> bool {
         || pipe == pipes.q8_0_q8_0_4tok
 }
 
+fn is_32tok_128x32_pipeline(pipes: &ProjectionPipelines, pipe: PipelineId) -> bool {
+    pipe == pipes.pq2_q8k_32tok_128x32_fused
+        || pipe == pipes.pq2_q8k_32tok_128x32_unfused
+        || pipe == pipes.pq2_q8k_32tok_128x32_fused_res
+        || pipe == pipes.pq2_q8k_32tok_128x32_unfused_res
+        || pipe == pipes.pq2_q8_0_32tok_128x32
+        || pipe == pipes.q8_0_q8_0_32tok_128x32
+}
+
 fn is_32tok_pipeline(pipes: &ProjectionPipelines, pipe: PipelineId) -> bool {
     pipe == pipes.pq2_q8k_32tok_fused
         || pipe == pipes.pq2_q8k_32tok_unfused
@@ -3219,13 +3320,17 @@ fn record_f32_group_batch(
     let act_words_per_token = u32::try_from(f32_quant_act_words_per_token(kind, cols)?)
         .map_err(|_| Error::ResourceLimit("activation words exceed u32".to_owned()))?;
     let path = BatchTokenPath::for_tokens_limits(limits, tokens);
+    let use_128x32 = kind != KIND_PTQ1
+        && path == BatchTokenPath::ThirtyTwo
+        && supports_32tok_128x32_limits(limits);
 
     for (idx, &(w_span, rows, out_buf)) in weights.iter().enumerate() {
         let rows_u32 = u32::try_from(rows)
             .map_err(|_| Error::ResourceLimit("row count exceeds u32".to_owned()))?;
         let splitk = should_use_decode_splitk_limits(limits, tokens, cols, rows, blocks_per_row);
-        let pipe = pipes.select_f32_gemm(kind, pinned, path, splitk, false);
-        let grid = checked_grid_limits(limits, path.gemm_grid(rows_u32.div_ceil(64), t_u32))?;
+        let pipe = pipes.select_f32_gemm(kind, pinned, path, splitk, false, use_128x32);
+        let grid =
+            checked_grid_limits(limits, path.gemm_grid_for_rows(rows_u32, t_u32, use_128x32))?;
         batch.push(
             pipe,
             &[
@@ -3300,10 +3405,14 @@ fn record_ffn_swiglu_batch(
     let mid_elems_u32 = u32::try_from(tokens * inter_rows)
         .map_err(|_| Error::ResourceLimit("SwiGLU count exceeds u32".to_owned()))?;
     let path = BatchTokenPath::for_tokens_limits(limits, tokens);
+    let use_128x32 = kind != KIND_PTQ1
+        && path == BatchTokenPath::ThirtyTwo
+        && supports_32tok_128x32_limits(limits);
     let splitk = should_use_decode_splitk_limits(limits, tokens, cols, inter_rows, blocks_per_row);
-    let gemm_pipe = pipes.select_f32_gemm(kind, pinned, path, splitk, false);
+    let gemm_pipe = pipes.select_f32_gemm(kind, pinned, path, splitk, false, use_128x32);
     let gemm_push = [rows_u32, blocks_u32, t_u32, act_words_per_token];
-    let gemm_grid = checked_grid_limits(limits, path.gemm_grid(rows_u32.div_ceil(64), t_u32))?;
+    let gemm_grid =
+        checked_grid_limits(limits, path.gemm_grid_for_rows(rows_u32, t_u32, use_128x32))?;
     let swiglu_pipe = if pinned {
         pipes.swiglu_pinned
     } else {
@@ -3403,45 +3512,50 @@ fn record_ffn_chain_batch(
     )?;
 
     let path = BatchTokenPath::for_tokens_limits(limits, tokens);
+    let use_128x32 = kind != KIND_PTQ1
+        && path == BatchTokenPath::ThirtyTwo
+        && supports_32tok_128x32_limits(limits);
     let splitk_fused =
         should_use_gate_up_swiglu_splitk_limits(limits, tokens, in_cols, inter_rows, in_blocks);
-    let used_fused_gate_up = if let Some(fused_pipe) =
-        pipes.select_gate_up_swiglu(kind, pinned, tokens, splitk_fused)
-    {
-        let grid = checked_grid_limits(limits, [inter_u32.div_ceil(64), t_u32.div_ceil(4), 1])?;
-        batch.push_barrier(
-            fused_pipe,
-            &[w_gate, w_up, q_in_span, mid_span],
-            &[inter_u32, in_blocks_u32, t_u32, in_act_words],
-            grid,
-        );
-        true
-    } else {
-        let out_a = bufs
-            .out_a
-            .ok_or_else(|| Error::InvalidInput("missing out_a buffer for FFN chain".to_owned()))?;
-        let out_b = bufs
-            .out_b
-            .ok_or_else(|| Error::InvalidInput("missing out_b buffer for FFN chain".to_owned()))?;
-        let up_splitk =
-            should_use_decode_splitk_limits(limits, tokens, in_cols, inter_rows, in_blocks);
-        let up_pipe = pipes.select_f32_gemm(kind, pinned, path, up_splitk, false);
-        let up_push = [inter_u32, in_blocks_u32, t_u32, in_act_words];
-        let up_grid = checked_grid_limits(limits, path.gemm_grid(inter_u32.div_ceil(64), t_u32))?;
-        batch.push_barrier(
-            up_pipe,
-            &[w_gate, q_in_span, BufferSpan::whole(out_a)],
-            &up_push,
-            up_grid,
-        );
-        batch.push_concurrent(
-            up_pipe,
-            &[w_up, q_in_span, BufferSpan::whole(out_b)],
-            &up_push,
-            up_grid,
-        );
-        false
-    };
+    let used_fused_gate_up =
+        if let Some(fused_pipe) = pipes.select_gate_up_swiglu(kind, pinned, tokens, splitk_fused) {
+            let grid = checked_grid_limits(limits, [inter_u32.div_ceil(64), t_u32.div_ceil(4), 1])?;
+            batch.push_barrier(
+                fused_pipe,
+                &[w_gate, w_up, q_in_span, mid_span],
+                &[inter_u32, in_blocks_u32, t_u32, in_act_words],
+                grid,
+            );
+            true
+        } else {
+            let out_a = bufs.out_a.ok_or_else(|| {
+                Error::InvalidInput("missing out_a buffer for FFN chain".to_owned())
+            })?;
+            let out_b = bufs.out_b.ok_or_else(|| {
+                Error::InvalidInput("missing out_b buffer for FFN chain".to_owned())
+            })?;
+            let up_splitk =
+                should_use_decode_splitk_limits(limits, tokens, in_cols, inter_rows, in_blocks);
+            let up_pipe = pipes.select_f32_gemm(kind, pinned, path, up_splitk, false, use_128x32);
+            let up_push = [inter_u32, in_blocks_u32, t_u32, in_act_words];
+            let up_grid = checked_grid_limits(
+                limits,
+                path.gemm_grid_for_rows(inter_u32, t_u32, use_128x32),
+            )?;
+            batch.push_barrier(
+                up_pipe,
+                &[w_gate, q_in_span, BufferSpan::whole(out_a)],
+                &up_push,
+                up_grid,
+            );
+            batch.push_concurrent(
+                up_pipe,
+                &[w_up, q_in_span, BufferSpan::whole(out_b)],
+                &up_push,
+                up_grid,
+            );
+            false
+        };
 
     let use_h1024 = hadamard_blk == Some(1024) && inter_rows.is_multiple_of(1024);
     if use_h1024 {
@@ -3525,8 +3639,12 @@ fn record_ffn_chain_batch(
     let down_splitk =
         should_use_decode_splitk_limits(limits, tokens, inter_rows, in_cols, mid_blocks);
     let fused_down_res = kind != KIND_PTQ1 && res_buf.is_some();
-    let down_pipe = pipes.select_f32_gemm(kind, pinned, path, down_splitk, fused_down_res);
-    let down_grid = checked_grid_limits(limits, path.gemm_grid(in_cols_u32.div_ceil(64), t_u32))?;
+    let down_pipe =
+        pipes.select_f32_gemm(kind, pinned, path, down_splitk, fused_down_res, use_128x32);
+    let down_grid = checked_grid_limits(
+        limits,
+        path.gemm_grid_for_rows(in_cols_u32, t_u32, use_128x32),
+    )?;
     let down_push = [in_cols_u32, mid_blocks_u32, t_u32, mid_act_words];
     if fused_down_res && let Some(rb) = res_buf {
         batch.push_barrier(
@@ -5015,10 +5133,10 @@ mod tests {
         let p_wave_port = ProjectionPipelines::prepare(false, true)?;
         let p_wave = ProjectionPipelines::prepare(true, true)?;
 
-        assert_eq!(p_port.modules.len(), 72);
-        assert_eq!(p_sdot.modules.len(), 72);
-        assert_eq!(p_wave_port.modules.len(), 72);
-        assert_eq!(p_wave.modules.len(), 72);
+        assert_eq!(p_port.modules.len(), 78);
+        assert_eq!(p_sdot.modules.len(), 78);
+        assert_eq!(p_wave_port.modules.len(), 78);
+        assert_eq!(p_wave.modules.len(), 78);
         assert_eq!(
             p_wave.digest_sha256,
             ProjectionPipelines::prepare(true, true)?.digest_sha256
@@ -5040,7 +5158,7 @@ mod tests {
 
         let tags: BTreeMap<&[u8], &PreparedShaderSpec> =
             p_wave.modules.iter().map(|m| (m.tag, m)).collect();
-        assert_eq!(tags.len(), 72);
+        assert_eq!(tags.len(), 78);
         let pq2_16 = tags
             .get(b"pq2_q8_0_16tok".as_slice())
             .ok_or_else(|| Error::InvalidInput("missing pq2_q8_0_16tok spec".to_owned()))?;
@@ -5048,6 +5166,12 @@ mod tests {
         assert_eq!(pq2_16.push_u32s, 4);
         assert_eq!(pq2_16.digest.len(), 64);
         assert_eq!(spirv::extract_local_size(&pq2_16.words)?, [64, 8, 1]);
+        assert!(tags.contains_key(b"pq2_q8k_32tok_128x32_fused".as_slice()));
+        assert!(tags.contains_key(b"pq2_q8k_32tok_128x32_unfused".as_slice()));
+        assert!(tags.contains_key(b"pq2_q8k_32tok_128x32_fused_res".as_slice()));
+        assert!(tags.contains_key(b"pq2_q8k_32tok_128x32_unfused_res".as_slice()));
+        assert!(tags.contains_key(b"pq2_q8_0_32tok_128x32".as_slice()));
+        assert!(tags.contains_key(b"q8_0_q8_0_32tok_128x32".as_slice()));
         assert!(tags.contains_key(b"quant_q8_0_pinned_native_batched".as_slice()));
         assert!(tags.contains_key(b"pq2_q8k_gate_up_swiglu_splitk_unpinned".as_slice()));
         assert!(tags.contains_key(b"pq2_q8k_gate_up_swiglu_splitk_pinned".as_slice()));
@@ -5229,6 +5353,10 @@ mod tests {
             pq2_q8k_32tok_unfused: next(),
             pq2_q8k_32tok_fused_res: next(),
             pq2_q8k_32tok_unfused_res: next(),
+            pq2_q8k_32tok_128x32_fused: next(),
+            pq2_q8k_32tok_128x32_unfused: next(),
+            pq2_q8k_32tok_128x32_fused_res: next(),
+            pq2_q8k_32tok_128x32_unfused_res: next(),
             pq2_q8k_splitk_fused: next(),
             pq2_q8k_splitk_unfused: next(),
             pq2_q8k_splitk_fused_res: next(),
@@ -5237,6 +5365,7 @@ mod tests {
             pq2_q8_0_4tok: next(),
             pq2_q8_0_16tok: next(),
             pq2_q8_0_32tok: next(),
+            pq2_q8_0_32tok_128x32: next(),
             pq2_q8_0_splitk: next(),
             ptq1_q8_0: next(),
             ptq1_q8_0_pinned: next(),
@@ -5252,6 +5381,7 @@ mod tests {
             q8_0_q8_0_4tok: next(),
             q8_0_q8_0_16tok: next(),
             q8_0_q8_0_32tok: next(),
+            q8_0_q8_0_32tok_128x32: next(),
             q8_0_q8_0_splitk: next(),
             ptq1_q8k: next(),
             quant_q8k_pinned: next(),
@@ -5590,6 +5720,97 @@ mod tests {
                 "expected ffn_hadamard_f32 fallback for inter_rows={inter_rows}, blk={blk:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn gemm_32tok_128x32_limits_grid_and_ptq1_fallback_contracts() -> Result<(), Error> {
+        let pipes = test_projection_pipelines();
+        let low_smem_limits = test_compute_limits();
+        assert_eq!(low_smem_limits.max_compute_shared_memory_size, 8_192);
+        assert!(supports_16tok_gemm_limits(&low_smem_limits));
+        assert!(!supports_32tok_128x32_limits(&low_smem_limits));
+
+        let mut high_smem_limits = low_smem_limits;
+        high_smem_limits.max_compute_shared_memory_size = 8_704;
+        assert!(supports_32tok_128x32_limits(&high_smem_limits));
+
+        assert_eq!(
+            BatchTokenPath::ThirtyTwo.gemm_grid_for_rows(320, 64, true),
+            [2, 3, 1]
+        );
+        assert_eq!(
+            BatchTokenPath::ThirtyTwo.gemm_grid_for_rows(320, 64, false),
+            [2, 5, 1]
+        );
+
+        let mut batch = CommandBatchRecorder::new();
+        let weights = [(BufferSpan::whole(BufferId(10)), 320_usize, BufferId(20))];
+
+        // With 8,704 B shared memory, PQ2_Q8K 32tok uses 128x32 (`[2, 3, 1]`) and PTQ1 stays at 64x32 (`[2, 5, 1]`).
+        record_f32_group_batch(
+            &mut batch,
+            &pipes,
+            &high_smem_limits,
+            KIND_PQ2,
+            true,
+            1024,
+            64,
+            BufferId(1),
+            BufferId(2),
+            &weights,
+        )?;
+        assert_eq!(batch.stages()[1].pipeline, pipes.pq2_q8k_32tok_128x32_fused);
+        assert_eq!(batch.stages()[1].workgroups, [2, 3, 1]);
+
+        batch.clear();
+        record_f32_group_batch(
+            &mut batch,
+            &pipes,
+            &high_smem_limits,
+            KIND_PTQ1,
+            true,
+            1024,
+            64,
+            BufferId(1),
+            BufferId(2),
+            &weights,
+        )?;
+        assert_eq!(batch.stages()[1].pipeline, pipes.ptq1_q8_0_32tok_pinned);
+        assert_eq!(batch.stages()[1].workgroups, [2, 5, 1]);
+
+        // Below 8,704 B shared memory (e.g. 8,192 B), PQ2_Q8K falls back cleanly to 64x32 (`[2, 5, 1]`).
+        batch.clear();
+        record_f32_group_batch(
+            &mut batch,
+            &pipes,
+            &low_smem_limits,
+            KIND_PQ2,
+            false,
+            1024,
+            64,
+            BufferId(1),
+            BufferId(2),
+            &weights,
+        )?;
+        assert_eq!(batch.stages()[1].pipeline, pipes.pq2_q8k_32tok_unfused);
+        assert_eq!(batch.stages()[1].workgroups, [2, 5, 1]);
+        assert_eq!(
+            pipes.select_pq2_q8_0(BatchTokenPath::ThirtyTwo, true),
+            pipes.pq2_q8_0_32tok_128x32
+        );
+        assert_eq!(
+            pipes.select_pq2_q8_0(BatchTokenPath::ThirtyTwo, false),
+            pipes.pq2_q8_0_32tok
+        );
+        assert_eq!(
+            pipes.select_q8_0_q8_0(BatchTokenPath::ThirtyTwo, true),
+            pipes.q8_0_q8_0_32tok_128x32
+        );
+        assert_eq!(
+            pipes.select_q8_0_q8_0(BatchTokenPath::ThirtyTwo, false),
+            pipes.q8_0_q8_0_32tok
+        );
         Ok(())
     }
 }

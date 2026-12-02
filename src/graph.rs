@@ -1484,6 +1484,7 @@ enum LayerDelta {
 struct ProjectionScratch {
     transformed: Vec<f32>,
     pre_transformed_len: Option<usize>,
+    pre_transformed_grouped: bool,
     matvec: MatvecScratch,
     trellis: crate::kernels::trellis::TrellisScratch,
     fusions: FusionStatistics,
@@ -2199,6 +2200,7 @@ impl Transforms {
         executor: &mut Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
     ) -> Result<()> {
         let mut pre_transformed = scratch.pre_transformed_len.take();
+        let mut pre_transformed_grouped = std::mem::take(&mut scratch.pre_transformed_grouped);
         let mut shared_transformed_ready = false;
         let parallel_row_workers = scratch.matvec.row_workers() > 1;
         let result = (|| {
@@ -2236,10 +2238,12 @@ impl Transforms {
                 }
                 let basis = self.basis(weights[index]);
                 let activation = if basis.0 {
-                    let can_reuse = !basis.1
-                        && scratch.transformed.len() == input.len()
-                        && (shared_transformed_ready || pre_transformed == Some(input.len()));
+                    let can_reuse = scratch.transformed.len() == input.len()
+                        && ((!basis.1 && shared_transformed_ready)
+                            || (pre_transformed == Some(input.len())
+                                && pre_transformed_grouped == basis.1));
                     pre_transformed = None;
+                    pre_transformed_grouped = false;
                     if !can_reuse {
                         self.transform_into_with_parallelism(
                             weights[index],
@@ -2475,6 +2479,26 @@ impl Transforms {
             && len > 0
             && len.is_multiple_of(self.block)
             && self.signs.get(&len).is_none_or(|signs| signs.len() >= len)
+    }
+
+    pub(super) fn can_fuse_gdn_grouped_hadamard_48x8(
+        &self,
+        weight: &Tensor,
+        geometry: &Geometry,
+    ) -> bool {
+        self.can_grouped_block_hadamard(weight, geometry)
+            && geometry.ssm_values == 48
+            && geometry.ssm_keys == 16
+            && self.block == 1024
+            && geometry.ssm_head == 128
+            && geometry.value_width() == 48 * 128
+    }
+
+    pub(super) fn grouped_block_signs(&self, len: usize) -> Option<&[f32]> {
+        self.signs
+            .get(&len)
+            .map(Vec::as_slice)
+            .filter(|signs| signs.len() >= len)
     }
 
     pub(super) fn transform_grouped_strided_into_with_parallelism(
@@ -4895,6 +4919,7 @@ impl Evaluation<'_, '_, '_> {
         output: &mut Vec<f32>,
     ) -> Result<()> {
         self.projection.pre_transformed_len = None;
+        self.projection.pre_transformed_grouped = false;
         self.arithmetic
             .normalize(input, weight, self.geometry.epsilon, output)
     }
@@ -4907,6 +4932,7 @@ impl Evaluation<'_, '_, '_> {
         first_target: &Tensor,
     ) -> Result<()> {
         self.projection.pre_transformed_len = None;
+        self.projection.pre_transformed_grouped = false;
         if self.transforms.basis(first_target) == (true, false)
             && self
                 .transforms
@@ -4932,6 +4958,7 @@ impl Evaluation<'_, '_, '_> {
             {
                 self.projection.fusions.norm_hadamard.complete();
                 self.projection.pre_transformed_len = Some(input.len());
+                self.projection.pre_transformed_grouped = false;
                 return Ok(());
             }
             self.projection.fusions.norm_hadamard.fallback();
@@ -4965,6 +4992,7 @@ impl Evaluation<'_, '_, '_> {
         first_target: &Tensor,
     ) -> Result<()> {
         self.projection.pre_transformed_len = None;
+        self.projection.pre_transformed_grouped = false;
         if self.transforms.basis(first_target) == (true, false)
             && self
                 .transforms
@@ -4988,6 +5016,7 @@ impl Evaluation<'_, '_, '_> {
                 Ok(()) => {
                     self.projection.fusions.add_norm_hadamard.complete();
                     self.projection.pre_transformed_len = Some(values.len());
+                    self.projection.pre_transformed_grouped = false;
                     return Ok(());
                 }
                 Err(error) => {
@@ -5002,11 +5031,13 @@ impl Evaluation<'_, '_, '_> {
 
     fn prepare_ffn_activation(&mut self, gate_weight: &Tensor, input: &[f32]) -> Result<bool> {
         let pre_transformed = self.projection.pre_transformed_len.take();
+        let pre_transformed_grouped = std::mem::take(&mut self.projection.pre_transformed_grouped);
         let basis = self.transforms.basis(gate_weight);
         if !basis.0 {
             return Ok(false);
         }
         if basis.1
+            || pre_transformed_grouped
             || pre_transformed != Some(input.len())
             || self.projection.transformed.len() != input.len()
         {
@@ -5140,6 +5171,7 @@ impl Evaluation<'_, '_, '_> {
             )?;
             self.projection.fusions.adapter_swiglu_hadamard.complete();
             self.projection.pre_transformed_len = Some(up.len());
+            self.projection.pre_transformed_grouped = false;
             return Ok(());
         }
         if !self.adapters.has_target(&down_weight.name)
@@ -5165,6 +5197,7 @@ impl Evaluation<'_, '_, '_> {
             {
                 self.projection.fusions.swiglu_hadamard.complete();
                 self.projection.pre_transformed_len = Some(up.len());
+                self.projection.pre_transformed_grouped = false;
                 return Ok(());
             }
             self.projection.fusions.swiglu_hadamard.fallback();
@@ -5823,16 +5856,16 @@ impl Evaluation<'_, '_, '_> {
                 &mut scratch.alpha,
             ],
         )?;
-        self.recurrent_attention_state(
+        self.recurrent_attention_state_for_output(
             layer,
             &mut scratch.projected,
-            Some(&scratch.gate),
+            &scratch.gate,
             &scratch.beta,
             &scratch.alpha,
             history,
             previous,
             delta,
-            Some(&mut scratch.attended),
+            &mut scratch.attended,
         )?;
         self.project_into(&layer.output, &scratch.attended, output)
     }
@@ -5869,10 +5902,6 @@ impl Evaluation<'_, '_, '_> {
     }
 
     #[expect(
-        clippy::too_many_lines,
-        reason = "Keep validation and graph operation order auditable together."
-    )]
-    #[expect(
         clippy::too_many_arguments,
         reason = "Separate immutable committed state from reusable transactional scratch."
     )]
@@ -5888,11 +5917,105 @@ impl Evaluation<'_, '_, '_> {
         delta: &mut LayerDelta,
         attended: Option<&mut Vec<f32>>,
     ) -> Result<()> {
+        self.recurrent_attention_conv_step(layer, mixed, history, delta)?;
         let LayerDelta::Recurrent {
             convolution,
             matrix,
         } = delta
         else {
+            return Err(invalid("decoder recurrent-attention delta kind mismatch"));
+        };
+        resize_into(previous.len(), matrix)?;
+        if let Some((gate_ref, attended)) = gate_ref.zip(attended) {
+            Self::recurrent_attention_gated_heads(
+                self.geometry,
+                self.arithmetic,
+                self.projection.matvec.row_parallelism(),
+                layer,
+                mixed,
+                gate_ref,
+                beta_ref,
+                alpha_ref,
+                previous,
+                matrix,
+                attended,
+                None,
+            )?;
+        } else {
+            self.recurrent_attention_state_heads(
+                layer, mixed, beta_ref, alpha_ref, previous, matrix,
+            )?;
+        }
+        finite(convolution, "convolution state")
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Separate immutable committed state from reusable transactional scratch and fused output projection."
+    )]
+    fn recurrent_attention_state_for_output(
+        &mut self,
+        layer: &RecurrentAttention,
+        mixed: &mut [f32],
+        gate_ref: &[f32],
+        beta_ref: &[f32],
+        alpha_ref: &[f32],
+        history: &[f32],
+        previous: &[f32],
+        delta: &mut LayerDelta,
+        attended: &mut Vec<f32>,
+    ) -> Result<()> {
+        self.recurrent_attention_conv_step(layer, mixed, history, delta)?;
+        let LayerDelta::Recurrent {
+            convolution,
+            matrix,
+        } = delta
+        else {
+            return Err(invalid("decoder recurrent-attention delta kind mismatch"));
+        };
+        resize_into(previous.len(), matrix)?;
+        let parallelism = self.projection.matvec.row_parallelism();
+        let mut pre_transformed = None;
+        let mut pre_transformed_grouped = false;
+        self.projection.pre_transformed_len = None;
+        self.projection.pre_transformed_grouped = false;
+        Self::recurrent_attention_gated_heads(
+            self.geometry,
+            self.arithmetic,
+            parallelism,
+            layer,
+            mixed,
+            gate_ref,
+            beta_ref,
+            alpha_ref,
+            previous,
+            matrix,
+            attended,
+            Some(FusedGdnDecodeOutput {
+                transforms: self.transforms,
+                adapters: self.adapters,
+                transformed: &mut self.projection.transformed,
+                pre_transformed_len: &mut pre_transformed,
+                pre_transformed_grouped: &mut pre_transformed_grouped,
+            }),
+        )?;
+        self.projection.pre_transformed_len = pre_transformed;
+        self.projection.pre_transformed_grouped = pre_transformed_grouped;
+        finite(convolution, "convolution state")
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep convolution and silu/l2 normalization order auditable together."
+    )]
+    fn recurrent_attention_conv_step(
+        &self,
+        layer: &RecurrentAttention,
+        mixed: &mut [f32],
+        history: &[f32],
+        delta: &mut LayerDelta,
+    ) -> Result<()> {
+        let LayerDelta::Recurrent { convolution, .. } = delta else {
             return Err(invalid("decoder recurrent-attention delta kind mismatch"));
         };
         let g = self.geometry;
@@ -6017,29 +6140,21 @@ impl Evaluation<'_, '_, '_> {
                 l2_norm(head, g.epsilon);
             }
         }
-        resize_into(previous.len(), matrix)?;
-        if let Some((gate_ref, attended)) = gate_ref.zip(attended) {
-            self.recurrent_attention_gated_heads(
-                layer, mixed, gate_ref, beta_ref, alpha_ref, previous, matrix, attended,
-            )?;
-        } else {
-            self.recurrent_attention_state_heads(
-                layer, mixed, beta_ref, alpha_ref, previous, matrix,
-            )?;
-        }
-        finite(convolution, "convolution state")
+        Ok(())
     }
 
     #[expect(
         clippy::too_many_lines,
-        reason = "Keep per-head gated GDN matrix update and normalized gate parity auditable together."
+        reason = "Fused 48-head GDN + 6-block Hadamard dispatch keeps AtomicU8 barrier, OnceLock staging, and error handling explicit."
     )]
     #[expect(
         clippy::too_many_arguments,
-        reason = "Separate immutable committed state from output gate and attended buffers."
+        reason = "Separate immutable committed state from output gate, attended, and optional fused transform buffers."
     )]
     fn recurrent_attention_gated_heads(
-        &self,
+        geometry: &Geometry,
+        arithmetic: Arithmetic,
+        parallelism: &RowParallelism,
         layer: &RecurrentAttention,
         mixed: &[f32],
         gate_ref: &[f32],
@@ -6048,148 +6163,142 @@ impl Evaluation<'_, '_, '_> {
         previous: &[f32],
         matrix: &mut [f32],
         attended: &mut Vec<f32>,
+        fused_output: Option<FusedGdnDecodeOutput<'_>>,
     ) -> Result<()> {
-        let g = self.geometry;
-        let key_width = g.key_width();
-        resize_into(g.value_width(), attended)?;
+        let g = geometry;
+        let value_width = g.value_width();
+        resize_into(value_width, attended)?;
         let scale = 1.0 / small_float(g.ssm_head)?.sqrt();
         let head_state_len = g.ssm_head * g.ssm_head;
-        let arithmetic = self.arithmetic;
         let norm = RmsNormWeights::new(&layer.norm)?;
-        self.projection
-            .matvec
-            .row_parallelism()
-            .update_paired_chunks(
-                matrix,
-                head_state_len,
-                attended,
-                g.ssm_head,
-                |base_head, state_chunk, attended_chunk| {
-                    for (offset, (state, output)) in state_chunk
-                        .chunks_exact_mut(head_state_len)
-                        .zip(attended_chunk.chunks_exact_mut(g.ssm_head))
-                        .enumerate()
+        let ctx = DecodeGdnHeadContext {
+            g,
+            arithmetic,
+            layer,
+            norm,
+            mixed,
+            gate_ref,
+            beta_ref,
+            alpha_ref,
+            previous,
+            scale,
+        };
+        if let Some(FusedGdnDecodeOutput {
+            transforms,
+            adapters,
+            transformed,
+            pre_transformed_len,
+            pre_transformed_grouped,
+        }) = fused_output
+            && transforms.can_fuse_gdn_grouped_hadamard_48x8(&layer.output, g)
+            && !adapters.has_target(&layer.output.name)
+        {
+            *pre_transformed_len = None;
+            *pre_transformed_grouped = false;
+            resize_into(value_width, transformed)?;
+            let valid_signs = transforms.grouped_block_signs(value_width);
+            let remaining: [std::sync::atomic::AtomicU8; 6] =
+                std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(8));
+            let finished_heads: [std::sync::OnceLock<&mut [f32]>; 48] =
+                std::array::from_fn(|_| std::sync::OnceLock::new());
+            let block_out_slots: [std::sync::Mutex<Option<&mut [f32]>>; 6] =
+                std::array::from_fn(|_| std::sync::Mutex::new(None));
+            for (slot, out_block) in block_out_slots
+                .iter()
+                .zip(transformed.as_chunks_mut::<1024>().0.iter_mut())
+            {
+                let Ok(mut guard) = slot.lock() else {
+                    return Err(invalid("decode GDN block output lock poisoned"));
+                };
+                *guard = Some(out_block.as_mut_slice());
+            }
+            let mut tasks: [Option<DecodeGdnHeadTask<'_>>; 48] = std::array::from_fn(|_| None);
+            for (source_head, (state_slice, out_slice)) in matrix
+                .chunks_exact_mut(head_state_len)
+                .zip(attended.chunks_exact_mut(g.ssm_head))
+                .enumerate()
+            {
+                let target_head = (source_head % 16) * 3 + (source_head / 16);
+                tasks[target_head] = Some(DecodeGdnHeadTask {
+                    target_head,
+                    source_head,
+                    state: state_slice,
+                    output: Some(out_slice),
+                    error: None,
+                });
+            }
+            parallelism.dispatch_tasks_with_wait(
+                &mut tasks,
+                |_, slot| {
+                    let Some(task) = slot else {
+                        return;
+                    };
+                    let Some(out_head) = task.output.take() else {
+                        task.error = Some(invalid("missing decode GDN head output slice"));
+                        return;
+                    };
+                    if let Err(err) =
+                        run_gdn_decode_gated_head(&ctx, task.source_head, task.state, out_head)
                     {
-                        let head = base_head + offset;
-                        let prev_state =
-                            &previous[head * head_state_len..(head + 1) * head_state_len];
-                        // ggml repeat tiles key groups; it does not repeat each key head contiguously.
-                        let key_head = head % g.ssm_keys;
-                        let q = &mixed[key_head * g.ssm_head..(key_head + 1) * g.ssm_head];
-                        let k = &mixed[key_width + key_head * g.ssm_head
-                            ..key_width + (key_head + 1) * g.ssm_head];
-                        let v = &mixed[2 * key_width + head * g.ssm_head
-                            ..2 * key_width + (head + 1) * g.ssm_head];
-                        let decay = recurrent_decay(
-                            alpha_ref[head],
-                            layer.time_bias[head],
-                            layer.decay[head],
-                        )?;
-                        let update = sigmoid(beta_ref[head]);
-                        let handled = matches!(arithmetic, Arithmetic::PinnedSwift)
-                            && crate::kernels::pinned_gdn::try_step_head_provisional(
-                                prev_state,
-                                state,
-                                crate::kernels::pinned_gdn::ChunkTokenInput {
-                                    query: q,
-                                    key: k,
-                                    value: v,
-                                    decay,
-                                    beta: update,
-                                },
-                                scale,
-                                output,
-                            )
-                            .transpose()?
-                            .is_some();
-                        if !handled {
-                            let row_stride = g.ssm_head;
-                            let row_count = v.len();
-                            let eight_row_blocks = row_count / 8;
-                            for block_idx in 0..eight_row_blocks {
-                                let row_idx = block_idx * 8;
-                                let prev_rows: [&[f32]; 8] = std::array::from_fn(|r| {
-                                    &prev_state
-                                        [(row_idx + r) * row_stride..(row_idx + r + 1) * row_stride]
-                                });
-                                let state_slice =
-                                    &mut state[row_idx * row_stride..(row_idx + 8) * row_stride];
-                                let (h0, h1) = state_slice.split_at_mut(4 * row_stride);
-                                let (s01, s23) = h0.split_at_mut(2 * row_stride);
-                                let (s45, s67) = h1.split_at_mut(2 * row_stride);
-                                let (s0, s1) = s01.split_at_mut(row_stride);
-                                let (s2, s3) = s23.split_at_mut(row_stride);
-                                let (s4, s5) = s45.split_at_mut(row_stride);
-                                let (s6, s7) = s67.split_at_mut(row_stride);
-                                let values: [f32; 8] = std::array::from_fn(|r| v[row_idx + r]);
-                                let outs = arithmetic.gdn_step_eight_rows_from(
-                                    prev_rows,
-                                    [s0, s1, s2, s3, s4, s5, s6, s7],
-                                    k,
-                                    q,
-                                    decay,
-                                    values,
-                                    update,
-                                )?;
-                                for (r, &out_val) in outs.iter().enumerate() {
-                                    output[row_idx + r] = out_val * scale;
-                                }
-                            }
-                            let four_row_blocks = row_count / 4;
-                            for block_idx in (eight_row_blocks * 2)..four_row_blocks {
-                                let row_idx = block_idx * 4;
-                                let prev_rows = [
-                                    &prev_state[row_idx * row_stride..(row_idx + 1) * row_stride],
-                                    &prev_state
-                                        [(row_idx + 1) * row_stride..(row_idx + 2) * row_stride],
-                                    &prev_state
-                                        [(row_idx + 2) * row_stride..(row_idx + 3) * row_stride],
-                                    &prev_state
-                                        [(row_idx + 3) * row_stride..(row_idx + 4) * row_stride],
-                                ];
-                                let state_slice =
-                                    &mut state[row_idx * row_stride..(row_idx + 4) * row_stride];
-                                let (s01, s23) = state_slice.split_at_mut(2 * row_stride);
-                                let (s0, s1) = s01.split_at_mut(row_stride);
-                                let (s2, s3) = s23.split_at_mut(row_stride);
-                                let values =
-                                    [v[row_idx], v[row_idx + 1], v[row_idx + 2], v[row_idx + 3]];
-                                let outs = arithmetic.gdn_step_four_rows_from(
-                                    prev_rows,
-                                    [s0, s1, s2, s3],
-                                    k,
-                                    q,
-                                    decay,
-                                    values,
-                                    update,
-                                )?;
-                                output[row_idx] = outs[0] * scale;
-                                output[row_idx + 1] = outs[1] * scale;
-                                output[row_idx + 2] = outs[2] * scale;
-                                output[row_idx + 3] = outs[3] * scale;
-                            }
-                            for row_idx in (four_row_blocks * 4)..row_count {
-                                let prev_row =
-                                    &prev_state[row_idx * row_stride..(row_idx + 1) * row_stride];
-                                let state_row =
-                                    &mut state[row_idx * row_stride..(row_idx + 1) * row_stride];
-                                output[row_idx] = arithmetic.gdn_step_row_from(
-                                    prev_row, state_row, k, q, decay, v[row_idx], update,
-                                )? * scale;
-                            }
-                        }
-                        // Pinned qwen35.cpp build_norm_gated explicitly uses
-                        // ggml_swiglu_split(gate, normalized), not separate SiLU/MUL nodes.
-                        arithmetic.normalize_swiglu_in_place(
-                            output,
-                            norm,
-                            g.epsilon,
-                            &gate_ref[head * g.ssm_head..(head + 1) * g.ssm_head],
-                        )?;
+                        task.error = Some(err);
+                        return;
                     }
-                    Ok(())
+                    if finished_heads[task.target_head].set(out_head).is_err() {
+                        task.error = Some(invalid("duplicate decode GDN head completion"));
+                        return;
+                    }
+                    let block_idx = task.target_head / 8;
+                    if remaining[block_idx].fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                        let taken = {
+                            let Ok(mut guard) = block_out_slots[block_idx].lock() else {
+                                task.error = Some(invalid("decode GDN block output lock poisoned"));
+                                return;
+                            };
+                            guard.take()
+                        };
+                        let Some(out_block) = taken else {
+                            task.error = Some(invalid("missing decode GDN block output slice"));
+                            return;
+                        };
+                        if let Err(err) = hadamard_grouped_block_from_heads(
+                            &finished_heads,
+                            block_idx,
+                            0,
+                            valid_signs,
+                            out_block,
+                        ) {
+                            task.error = Some(err);
+                        }
+                    }
                 },
-            )
+                || {},
+            )?;
+            if let Some(err) = tasks
+                .iter_mut()
+                .find_map(|slot| slot.as_mut().and_then(|task| task.error.take()))
+            {
+                return Err(err);
+            }
+            *pre_transformed_len = Some(value_width);
+            *pre_transformed_grouped = true;
+            return Ok(());
+        }
+        parallelism.update_paired_chunks(
+            matrix,
+            head_state_len,
+            attended,
+            g.ssm_head,
+            |base_head, state_chunk, attended_chunk| {
+                for (offset, (state, output)) in state_chunk
+                    .chunks_exact_mut(head_state_len)
+                    .zip(attended_chunk.chunks_exact_mut(g.ssm_head))
+                    .enumerate()
+                {
+                    run_gdn_decode_gated_head(&ctx, base_head + offset, state, output)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     fn recurrent_attention_state_heads(
@@ -6237,6 +6346,184 @@ impl Evaluation<'_, '_, '_> {
             },
         )
     }
+}
+
+struct DecodeGdnHeadContext<'a> {
+    g: &'a Geometry,
+    arithmetic: Arithmetic,
+    layer: &'a RecurrentAttention,
+    norm: RmsNormWeights<'a>,
+    mixed: &'a [f32],
+    gate_ref: &'a [f32],
+    beta_ref: &'a [f32],
+    alpha_ref: &'a [f32],
+    previous: &'a [f32],
+    scale: f32,
+}
+
+struct DecodeGdnHeadTask<'a> {
+    target_head: usize,
+    source_head: usize,
+    state: &'a mut [f32],
+    output: Option<&'a mut [f32]>,
+    error: Option<crate::Error>,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep per-head gated GDN matrix update and normalized gate parity auditable together."
+)]
+fn run_gdn_decode_gated_head(
+    ctx: &DecodeGdnHeadContext<'_>,
+    head: usize,
+    state: &mut [f32],
+    output: &mut [f32],
+) -> Result<()> {
+    let g = ctx.g;
+    let arithmetic = ctx.arithmetic;
+    let layer = ctx.layer;
+    let key_width = g.key_width();
+    let head_state_len = g.ssm_head * g.ssm_head;
+    let prev_state = &ctx.previous[head * head_state_len..(head + 1) * head_state_len];
+    // ggml repeat tiles key groups; it does not repeat each key head contiguously.
+    let key_head = head % g.ssm_keys;
+    let q = &ctx.mixed[key_head * g.ssm_head..(key_head + 1) * g.ssm_head];
+    let k = &ctx.mixed[key_width + key_head * g.ssm_head..key_width + (key_head + 1) * g.ssm_head];
+    let v = &ctx.mixed[2 * key_width + head * g.ssm_head..2 * key_width + (head + 1) * g.ssm_head];
+    let decay = recurrent_decay(
+        ctx.alpha_ref[head],
+        layer.time_bias[head],
+        layer.decay[head],
+    )?;
+    let update = sigmoid(ctx.beta_ref[head]);
+    let handled = matches!(arithmetic, Arithmetic::PinnedSwift)
+        && crate::kernels::pinned_gdn::try_step_head_provisional(
+            prev_state,
+            state,
+            crate::kernels::pinned_gdn::ChunkTokenInput {
+                query: q,
+                key: k,
+                value: v,
+                decay,
+                beta: update,
+            },
+            ctx.scale,
+            output,
+        )
+        .transpose()?
+        .is_some();
+    if !handled {
+        let row_stride = g.ssm_head;
+        let row_count = v.len();
+        let eight_row_blocks = row_count / 8;
+        for block_idx in 0..eight_row_blocks {
+            let row_idx = block_idx * 8;
+            let prev_rows: [&[f32]; 8] = std::array::from_fn(|r| {
+                &prev_state[(row_idx + r) * row_stride..(row_idx + r + 1) * row_stride]
+            });
+            let state_slice = &mut state[row_idx * row_stride..(row_idx + 8) * row_stride];
+            let (h0, h1) = state_slice.split_at_mut(4 * row_stride);
+            let (s01, s23) = h0.split_at_mut(2 * row_stride);
+            let (s45, s67) = h1.split_at_mut(2 * row_stride);
+            let (s0, s1) = s01.split_at_mut(row_stride);
+            let (s2, s3) = s23.split_at_mut(row_stride);
+            let (s4, s5) = s45.split_at_mut(row_stride);
+            let (s6, s7) = s67.split_at_mut(row_stride);
+            let values: [f32; 8] = std::array::from_fn(|r| v[row_idx + r]);
+            let outs = arithmetic.gdn_step_eight_rows_from(
+                prev_rows,
+                [s0, s1, s2, s3, s4, s5, s6, s7],
+                k,
+                q,
+                decay,
+                values,
+                update,
+            )?;
+            for (r, &out_val) in outs.iter().enumerate() {
+                output[row_idx + r] = out_val * ctx.scale;
+            }
+        }
+        let four_row_blocks = row_count / 4;
+        for block_idx in (eight_row_blocks * 2)..four_row_blocks {
+            let row_idx = block_idx * 4;
+            let prev_rows = [
+                &prev_state[row_idx * row_stride..(row_idx + 1) * row_stride],
+                &prev_state[(row_idx + 1) * row_stride..(row_idx + 2) * row_stride],
+                &prev_state[(row_idx + 2) * row_stride..(row_idx + 3) * row_stride],
+                &prev_state[(row_idx + 3) * row_stride..(row_idx + 4) * row_stride],
+            ];
+            let state_slice = &mut state[row_idx * row_stride..(row_idx + 4) * row_stride];
+            let (s01, s23) = state_slice.split_at_mut(2 * row_stride);
+            let (s0, s1) = s01.split_at_mut(row_stride);
+            let (s2, s3) = s23.split_at_mut(row_stride);
+            let values = [v[row_idx], v[row_idx + 1], v[row_idx + 2], v[row_idx + 3]];
+            let outs = arithmetic.gdn_step_four_rows_from(
+                prev_rows,
+                [s0, s1, s2, s3],
+                k,
+                q,
+                decay,
+                values,
+                update,
+            )?;
+            output[row_idx] = outs[0] * ctx.scale;
+            output[row_idx + 1] = outs[1] * ctx.scale;
+            output[row_idx + 2] = outs[2] * ctx.scale;
+            output[row_idx + 3] = outs[3] * ctx.scale;
+        }
+        for row_idx in (four_row_blocks * 4)..row_count {
+            let prev_row = &prev_state[row_idx * row_stride..(row_idx + 1) * row_stride];
+            let state_row = &mut state[row_idx * row_stride..(row_idx + 1) * row_stride];
+            output[row_idx] = arithmetic
+                .gdn_step_row_from(prev_row, state_row, k, q, decay, v[row_idx], update)?
+                * ctx.scale;
+        }
+    }
+    // Pinned qwen35.cpp build_norm_gated explicitly uses
+    // ggml_swiglu_split(gate, normalized), not separate SiLU/MUL nodes.
+    arithmetic.normalize_swiglu_in_place(
+        output,
+        ctx.norm,
+        g.epsilon,
+        &ctx.gate_ref[head * g.ssm_head..(head + 1) * g.ssm_head],
+    )
+}
+
+struct FusedGdnDecodeOutput<'a> {
+    transforms: &'a Transforms,
+    adapters: ActiveAdapters<'a>,
+    transformed: &'a mut Vec<f32>,
+    pre_transformed_len: &'a mut Option<usize>,
+    pre_transformed_grouped: &'a mut bool,
+}
+
+fn hadamard_grouped_block_from_heads(
+    finished_heads: &[std::sync::OnceLock<&mut [f32]>; 48],
+    block_idx: usize,
+    tok: usize,
+    valid_signs: Option<&[f32]>,
+    out_block: &mut [f32],
+) -> Result<()> {
+    let mut block_in = [0.0_f32; 1024];
+    let head_off = tok * 128;
+    for (h, dst) in block_in.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+        let head_slice = finished_heads[block_idx * 8 + h]
+            .get()
+            .ok_or_else(|| invalid("missing completed GDN head for fused Hadamard"))?;
+        dst.copy_from_slice(&head_slice[head_off..head_off + 128]);
+    }
+    let block_signs = valid_signs.map(|s| &s[block_idx * 1024..(block_idx + 1) * 1024]);
+    crate::kernels::hadamard_grouped_strided_block_into(
+        &block_in,
+        128,
+        block_signs,
+        0,
+        8,
+        1,
+        1,
+        128,
+        out_block,
+    )
 }
 
 impl Decoder for Qwen35 {
@@ -12293,6 +12580,232 @@ mod tests {
                 trace.layers[3] < 1e-4,
                 "final projected residual should be ~orthogonal"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies decode 48-head fused post-GDN grouped Hadamard matches unfused path bit-for-bit, reuses transform buffer, and clears state on nonfinite input."
+    )]
+    fn fused_decode_gdn_grouped_hadamard_matches_unfused_and_rejects_nonfinite() -> Result<()> {
+        use super::{
+            ActiveAdapters, AdapterScratch, AttentionScratch, Evaluation, LayerDelta,
+            RecurrentAttention, invalid,
+        };
+        use crate::kernels::RowParallelism;
+
+        #[cfg(feature = "parallel-rows")]
+        let worker_counts = [1_usize, 4];
+        #[cfg(not(feature = "parallel-rows"))]
+        let worker_counts = [1_usize];
+
+        let embedding = 32_usize;
+        let ssm_keys = 16_usize;
+        let ssm_values = 48_usize;
+        let ssm_head = 128_usize;
+        let geometry = Geometry {
+            embedding,
+            feed_forward: 32,
+            heads: 1,
+            kv_heads: 1,
+            head: 32,
+            rope: 4,
+            rope_sections: [2, 0, 0, 0],
+            rope_base: 10_000.0,
+            epsilon: 1e-6,
+            ssm_head,
+            ssm_keys,
+            ssm_values,
+            convolution: 4,
+        };
+        let f32_mat = |name: &str, cols: usize, rows: usize, salt: usize| -> Tensor {
+            let mut data = Vec::with_capacity(rows * cols * 4);
+            for r in 0..rows {
+                for c in 0..cols {
+                    let v = (f32::from(i8::try_from((r * 7 + c * 11 + salt) % 13).unwrap_or(0))
+                        - 6.0)
+                        * 0.03125;
+                    data.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            Tensor {
+                name: name.to_owned(),
+                dimensions: vec![cols, rows],
+                kind: 0,
+                data: Arc::<[u8]>::from(data).into(),
+            }
+        };
+        let conv_width = geometry.convolution_width();
+        let value_width = geometry.value_width();
+        let coeffs: Vec<f32> = (0..conv_width * geometry.convolution)
+            .map(|i| (f32::from(i8::try_from(i % 11).unwrap_or(0)) - 5.0) * 0.0625)
+            .collect();
+        let layer = RecurrentAttention {
+            qkv: f32_mat("blk.0.attn_qkv.weight", embedding, conv_width, 1),
+            gate: f32_mat("blk.0.attn_gate.weight", embedding, value_width, 2),
+            beta: f32_mat("blk.0.ssm_beta.weight", embedding, ssm_values, 3),
+            alpha: f32_mat("blk.0.ssm_alpha.weight", embedding, ssm_values, 4),
+            convolution: crate::kernels::pinned_convolution::Coefficients::new(
+                coeffs,
+                geometry.convolution,
+                true,
+            ),
+            time_bias: (0..ssm_values)
+                .map(|i| (f32::from(u8::try_from(i % 5).unwrap_or(0)) - 2.0) * 0.125)
+                .collect(),
+            decay: (0..ssm_values)
+                .map(|i| f32::mul_add(f32::from(u8::try_from(i % 4).unwrap_or(0)), -0.0625, -0.25))
+                .collect(),
+            norm: vec![1.125; ssm_head],
+            output: f32_mat("blk.0.ssm_out.weight", value_width, embedding, 5),
+        };
+        let signs: Vec<f32> = (0..value_width)
+            .map(|i| if (i * 5 + 1) % 3 == 0 { -1.0 } else { 1.0 })
+            .collect();
+        let transforms = Transforms {
+            block: 1024,
+            weights: BTreeSet::from(["blk.0.ssm_out.weight".to_owned()]),
+            grouped_values: true,
+            signs: BTreeMap::from([(value_width, signs)]),
+            ..Transforms::default()
+        };
+        let input: Vec<f32> = (0..embedding)
+            .map(|i| (f32::from(i8::try_from(i % 9).unwrap_or(0)) - 4.0) * 0.0625)
+            .collect();
+        let history: Vec<f32> = (0..conv_width * (geometry.convolution - 1))
+            .map(|i| (f32::from(i8::try_from(i % 7).unwrap_or(0)) - 3.0) * 0.0625)
+            .collect();
+        let previous: Vec<f32> = (0..ssm_values * ssm_head * ssm_head)
+            .map(|i| (f32::from(i8::try_from((i * 3) % 11).unwrap_or(0)) - 5.0) * 0.015_625)
+            .collect();
+
+        // Baseline unfused reference (1 worker): run `recurrent_attention_state` then `project_into`.
+        let mut ref_proj = ProjectionScratch::default();
+        ref_proj.matvec.set_row_parallelism(RowParallelism::new(1)?);
+        let mut ref_adapter_scratch = AdapterScratch::default();
+        let mut ref_eval = Evaluation {
+            geometry: &geometry,
+            arithmetic: Arithmetic::PinnedSwift,
+            transforms: &transforms,
+            position: 0,
+            mrope_positions: [0; 4],
+            frequencies_ready: false,
+            projection: &mut ref_proj,
+            adapters: ActiveAdapters::default(),
+            adapter_scratch: &mut ref_adapter_scratch,
+            executor: None,
+        };
+        let mut ref_scratch = AttentionScratch::default();
+        let mut ref_delta = LayerDelta::Recurrent {
+            convolution: Vec::new(),
+            matrix: Vec::new(),
+        };
+        ref_eval.project_group_into(
+            [&layer.qkv, &layer.gate, &layer.beta, &layer.alpha],
+            &input,
+            [
+                &mut ref_scratch.projected,
+                &mut ref_scratch.gate,
+                &mut ref_scratch.beta,
+                &mut ref_scratch.alpha,
+            ],
+        )?;
+        ref_eval.recurrent_attention_state(
+            &layer,
+            &mut ref_scratch.projected,
+            Some(&ref_scratch.gate),
+            &ref_scratch.beta,
+            &ref_scratch.alpha,
+            &history,
+            &previous,
+            &mut ref_delta,
+            Some(&mut ref_scratch.attended),
+        )?;
+        let mut ref_output = Vec::new();
+        ref_eval.project_into(&layer.output, &ref_scratch.attended, &mut ref_output)?;
+        assert_eq!(ref_eval.projection.transforms, 1);
+
+        for &workers in &worker_counts {
+            let mut fused_proj = ProjectionScratch::default();
+            fused_proj
+                .matvec
+                .set_row_parallelism(RowParallelism::new(workers)?);
+            let mut fused_adapter_scratch = AdapterScratch::default();
+            let mut fused_eval = Evaluation {
+                geometry: &geometry,
+                arithmetic: Arithmetic::PinnedSwift,
+                transforms: &transforms,
+                position: 0,
+                mrope_positions: [0; 4],
+                frequencies_ready: false,
+                projection: &mut fused_proj,
+                adapters: ActiveAdapters::default(),
+                adapter_scratch: &mut fused_adapter_scratch,
+                executor: None,
+            };
+            let mut fused_scratch = AttentionScratch::default();
+            let mut fused_delta = LayerDelta::Recurrent {
+                convolution: Vec::new(),
+                matrix: Vec::new(),
+            };
+            let mut fused_output = Vec::new();
+            fused_eval.recurrent_attention(
+                &layer,
+                &input,
+                &history,
+                &previous,
+                &mut fused_scratch,
+                &mut fused_delta,
+                &mut fused_output,
+            )?;
+            assert_eq!(
+                fused_eval.projection.transforms, 0,
+                "workers={workers} should reuse fused grouped Hadamard without running Transforms::transform_into"
+            );
+            assert_eq!(
+                fused_output.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_output.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "decode output mismatch workers={workers}"
+            );
+            let (
+                LayerDelta::Recurrent {
+                    convolution: fc,
+                    matrix: fm,
+                },
+                LayerDelta::Recurrent {
+                    convolution: rc,
+                    matrix: rm,
+                },
+            ) = (&fused_delta, &ref_delta)
+            else {
+                return Err(invalid("expected recurrent delta"));
+            };
+            assert_eq!(
+                fc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                rc.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                fm.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                rm.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+
+            // Nonfinite input must abort without publishing pre_transformed state.
+            let mut bad_previous = previous.clone();
+            bad_previous[ssm_values * ssm_head * ssm_head - 1] = f32::NAN;
+            let err = fused_eval.recurrent_attention(
+                &layer,
+                &input,
+                &history,
+                &bad_previous,
+                &mut fused_scratch,
+                &mut fused_delta,
+                &mut fused_output,
+            );
+            assert!(err.is_err());
+            assert_eq!(fused_eval.projection.pre_transformed_len, None);
+            assert!(!fused_eval.projection.pre_transformed_grouped);
         }
         Ok(())
     }

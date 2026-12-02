@@ -2075,190 +2075,223 @@ fn recurrent_tile_with_tape<'a>(
             geometry.ssm_values * head_out_len,
             &mut tile.gdn_head_outputs,
         )?;
+        let value_width = geometry.value_width();
+        let fuse_hadamard = transforms.can_fuse_gdn_grouped_hadamard_48x8(&layer.output, geometry)
+            && !adapters.has_target(&layer.output.name)
+            && count <= GDN_INPUT_CAPACITY;
+        if fuse_hadamard {
+            for target in &mut tile.transformed[..count] {
+                resize_into(value_width, target)?;
+            }
+        }
         let mixed_ref: &[Vec<f32>] = &tile.mixed[..count];
-        let conv_ref: &[f32] = &tile.gdn_conv_outputs;
+        let conv_ref: Option<&[f32]> = conv_head_major.then_some(&tile.gdn_conv_outputs[..]);
         let alpha_ref: &[Vec<f32>] = &tile.alpha[..count];
         let beta_ref: &[Vec<f32>] = &tile.beta[..count];
         let gate_ref: &[Vec<f32>] = &tile.recurrent_gate[..count];
         let prev_ref: &[f32] = previous;
-        let key_dots_ref: &[f32] = &tile.gdn_key_dots;
-        tile.projector.row_parallelism().update_paired_chunks(
-            matrix,
-            head_state_len,
-            &mut tile.gdn_head_outputs,
+        let key_dots_ref: Option<&[f32]> = use_shared_key_dots.then_some(&tile.gdn_key_dots[..]);
+        let ctx = PrefillParallelHeadContext {
+            geometry,
+            arithmetic,
+            layer,
+            norm,
+            width,
+            count,
             head_out_len,
-            |base_head, matrix_chunk, out_chunk| {
-                with_worker_carry_state(|carry_state| {
-                    let mut inputs: [ChunkTokenInput<'_>; GDN_INPUT_CAPACITY] =
-                        std::array::from_fn(|_| ChunkTokenInput {
-                            query: &[],
-                            key: &[],
-                            value: &[],
-                            decay: 0.0,
-                            beta: 0.0,
-                        });
-                    for (offset, (head_matrix, head_out)) in matrix_chunk
-                        .chunks_exact_mut(head_state_len)
-                        .zip(out_chunk.chunks_exact_mut(head_out_len))
-                        .enumerate()
-                    {
-                        let head_index = base_head + offset;
-                        let key_head = head_index % geometry.ssm_keys;
-                        let head_time_bias = layer.time_bias[head_index];
-                        let head_decay = layer.decay[head_index];
-                        if conv_head_major {
-                            let q_head =
-                                &conv_ref[key_head * head_out_len..(key_head + 1) * head_out_len];
-                            let k_head_idx = geometry.ssm_keys + key_head;
-                            let k_head = &conv_ref
-                                [k_head_idx * head_out_len..(k_head_idx + 1) * head_out_len];
-                            let v_head_idx = 2 * geometry.ssm_keys + head_index;
-                            let v_head = &conv_ref
-                                [v_head_idx * head_out_len..(v_head_idx + 1) * head_out_len];
-                            for (token, slot) in inputs[..count].iter_mut().enumerate() {
-                                let (decay, beta) = if defer_decay_beta {
-                                    gdn_decay_beta(
-                                        alpha_ref[token][head_index],
-                                        beta_ref[token][head_index],
-                                        head_time_bias,
-                                        head_decay,
-                                    )
-                                } else {
-                                    (alpha_ref[token][head_index], beta_ref[token][head_index])
-                                };
-                                *slot = ChunkTokenInput {
-                                    query: &q_head[token * width..(token + 1) * width],
-                                    key: &k_head[token * width..(token + 1) * width],
-                                    value: &v_head[token * width..(token + 1) * width],
-                                    decay,
-                                    beta,
-                                };
+            head_dot_stride,
+            defer_decay_beta,
+            chunkwise,
+            mixed_ref,
+            conv_ref,
+            alpha_ref,
+            beta_ref,
+            gate_ref,
+            prev_ref,
+            key_dots_ref,
+        };
+        if fuse_hadamard {
+            let valid_signs = transforms.grouped_block_signs(value_width);
+            let remaining: [std::sync::atomic::AtomicU8; 6] =
+                std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(8));
+            let finished_heads: [std::sync::OnceLock<&mut [f32]>; 48] =
+                std::array::from_fn(|_| std::sync::OnceLock::new());
+            let mut tok_block_arrays: [[&mut [f32]; GDN_INPUT_CAPACITY]; 6] =
+                std::array::from_fn(|_| std::array::from_fn(|_| &mut [][..]));
+            for (tok, transformed_tok) in tile.transformed[..count].iter_mut().enumerate() {
+                for (block_idx, block_slice) in transformed_tok
+                    .as_chunks_mut::<1024>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                {
+                    tok_block_arrays[block_idx][tok] = block_slice.as_mut_slice();
+                }
+            }
+            let block_out_slots: [std::sync::Mutex<Option<[&mut [f32]; GDN_INPUT_CAPACITY]>>; 6] =
+                tok_block_arrays.map(|arr| std::sync::Mutex::new(Some(arr)));
+            let mut tasks: [Option<PrefillGdnHeadTask<'_>>; 48] = std::array::from_fn(|_| None);
+            for (source_head, (head_matrix, head_out)) in matrix
+                .chunks_exact_mut(head_state_len)
+                .zip(tile.gdn_head_outputs.chunks_exact_mut(head_out_len))
+                .enumerate()
+            {
+                let target_head = (source_head % 16) * 3 + (source_head / 16);
+                tasks[target_head] = Some(PrefillGdnHeadTask {
+                    target_head,
+                    source_head,
+                    head_matrix,
+                    head_out: Some(head_out),
+                    error: None,
+                });
+            }
+            tile.projector.row_parallelism().dispatch_tasks_with_wait(
+                &mut tasks,
+                |_, slot| {
+                    let Some(task) = slot else {
+                        return;
+                    };
+                    let Some(head_out) = task.head_out.take() else {
+                        task.error = Some(invalid("missing prefill GDN head output slice"));
+                        return;
+                    };
+                    if let Err(err) = run_prefill_gdn_parallel_head(
+                        &ctx,
+                        task.source_head,
+                        task.head_matrix,
+                        head_out,
+                    ) {
+                        task.error = Some(err);
+                        return;
+                    }
+                    if finished_heads[task.target_head].set(head_out).is_err() {
+                        task.error = Some(invalid("duplicate prefill GDN head completion"));
+                        return;
+                    }
+                    let block_idx = task.target_head / 8;
+                    if remaining[block_idx].fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                        let taken = {
+                            let Ok(mut guard) = block_out_slots[block_idx].lock() else {
+                                task.error =
+                                    Some(invalid("prefill GDN block output lock poisoned"));
+                                return;
+                            };
+                            guard.take()
+                        };
+                        let Some(mut tok_blocks) = taken else {
+                            task.error = Some(invalid("missing prefill GDN block output slices"));
+                            return;
+                        };
+                        for (tok, out_block) in tok_blocks[..count].iter_mut().enumerate() {
+                            if let Err(err) = super::super::hadamard_grouped_block_from_heads(
+                                &finished_heads,
+                                block_idx,
+                                tok,
+                                valid_signs,
+                                out_block,
+                            ) {
+                                task.error = Some(err);
+                                return;
                             }
-                        } else {
-                            for (token, slot) in inputs[..count].iter_mut().enumerate() {
-                                let mixed = &mixed_ref[token];
-                                let (decay, beta) = if defer_decay_beta {
-                                    gdn_decay_beta(
-                                        alpha_ref[token][head_index],
-                                        beta_ref[token][head_index],
-                                        head_time_bias,
-                                        head_decay,
-                                    )
-                                } else {
-                                    (alpha_ref[token][head_index], beta_ref[token][head_index])
-                                };
-                                *slot = ChunkTokenInput {
-                                    query: &mixed[key_head * width..(key_head + 1) * width],
-                                    key: &mixed[geometry.key_width() + key_head * width
-                                        ..geometry.key_width() + (key_head + 1) * width],
-                                    value: &mixed[2 * geometry.key_width() + head_index * width
-                                        ..2 * geometry.key_width() + (head_index + 1) * width],
-                                    decay,
-                                    beta,
-                                };
-                            }
-                        }
-                        let prev_head = &prev_ref
-                            [head_index * head_state_len..(head_index + 1) * head_state_len];
-                        if chunkwise {
-                            let head_dots = use_shared_key_dots.then(|| {
-                                &key_dots_ref
-                                    [key_head * head_dot_stride..(key_head + 1) * head_dot_stride]
-                            });
-                            chunkwise_head_subchunks_into(
-                                arithmetic,
-                                prev_head,
-                                &inputs[..count],
-                                head_dots,
-                                width,
-                                carry_state,
-                                head_matrix,
-                                head_out,
-                            )?;
-                        } else {
-                            sequential_head_into(
-                                arithmetic,
-                                prev_head,
-                                &inputs[..count],
-                                head_matrix,
-                                head_out,
-                            )?;
-                        }
-                        for token in 0..count {
-                            let token_out = &mut head_out[token * width..(token + 1) * width];
-                            arithmetic.normalize_swiglu_in_place(
-                                token_out,
-                                norm,
-                                geometry.epsilon,
-                                &gate_ref[token][head_index * width..(head_index + 1) * width],
-                            )?;
                         }
                     }
-                    Ok(())
-                })
-            },
-        )?;
-        if transforms.can_grouped_block_hadamard(&layer.output, geometry)
-            && !adapters.has_target(&layer.output.name)
-        {
-            let head_outputs = &tile.gdn_head_outputs;
-            let parallelism = tile.projector.row_parallelism();
-            if count > 1 {
-                let single_worker = RowParallelism::default();
-                parallelism.update_chunks(
-                    &mut tile.transformed[..count],
-                    1,
-                    |base_tok, chunk| {
-                        for (offset, target) in chunk.iter_mut().enumerate() {
-                            let tok = base_tok + offset;
-                            transforms.transform_grouped_strided_into_with_parallelism(
-                                &head_outputs[tok * width..],
-                                head_out_len,
-                                geometry,
-                                &single_worker,
-                                target,
-                            )?;
-                        }
-                        Ok(())
-                    },
-                )?;
-            } else {
-                transforms.transform_grouped_strided_into_with_parallelism(
-                    head_outputs,
-                    head_out_len,
-                    geometry,
-                    parallelism,
-                    &mut tile.transformed[0],
-                )?;
+                },
+                || {},
+            )?;
+            if let Some(err) = tasks
+                .iter_mut()
+                .find_map(|slot| slot.as_mut().and_then(|task| task.error.take()))
+            {
+                return Err(err);
             }
             output_reuse = TileReuse {
                 basis: Some(&layer.output),
                 prepared: None,
             };
-        } else if count > 1 {
-            let head_outputs = &tile.gdn_head_outputs;
-            let ssm_values = geometry.ssm_values;
-            tile.projector.row_parallelism().update_chunks(
-                &mut tile.attended[..count],
-                1,
-                |base_tok, chunk| {
-                    for (offset, attended_tok) in chunk.iter_mut().enumerate() {
-                        let tok = base_tok + offset;
-                        for head_index in 0..ssm_values {
-                            let src_start = head_index * head_out_len + tok * width;
-                            attended_tok[head_index * width..(head_index + 1) * width]
-                                .copy_from_slice(&head_outputs[src_start..src_start + width]);
-                        }
+        } else {
+            tile.projector.row_parallelism().update_paired_chunks(
+                matrix,
+                head_state_len,
+                &mut tile.gdn_head_outputs,
+                head_out_len,
+                |base_head, matrix_chunk, out_chunk| {
+                    for (offset, (head_matrix, head_out)) in matrix_chunk
+                        .chunks_exact_mut(head_state_len)
+                        .zip(out_chunk.chunks_exact_mut(head_out_len))
+                        .enumerate()
+                    {
+                        run_prefill_gdn_parallel_head(
+                            &ctx,
+                            base_head + offset,
+                            head_matrix,
+                            head_out,
+                        )?;
                     }
                     Ok(())
                 },
             )?;
-        } else {
-            for head_index in 0..geometry.ssm_values {
-                let head_out = &tile.gdn_head_outputs
-                    [head_index * head_out_len..(head_index + 1) * head_out_len];
-                tile.attended[0][head_index * width..(head_index + 1) * width]
-                    .copy_from_slice(&head_out[..width]);
+            if transforms.can_grouped_block_hadamard(&layer.output, geometry)
+                && !adapters.has_target(&layer.output.name)
+            {
+                let head_outputs = &tile.gdn_head_outputs;
+                let parallelism = tile.projector.row_parallelism();
+                if count > 1 {
+                    let single_worker = RowParallelism::default();
+                    parallelism.update_chunks(
+                        &mut tile.transformed[..count],
+                        1,
+                        |base_tok, chunk| {
+                            for (offset, target) in chunk.iter_mut().enumerate() {
+                                let tok = base_tok + offset;
+                                transforms.transform_grouped_strided_into_with_parallelism(
+                                    &head_outputs[tok * width..],
+                                    head_out_len,
+                                    geometry,
+                                    &single_worker,
+                                    target,
+                                )?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                } else {
+                    transforms.transform_grouped_strided_into_with_parallelism(
+                        head_outputs,
+                        head_out_len,
+                        geometry,
+                        parallelism,
+                        &mut tile.transformed[0],
+                    )?;
+                }
+                output_reuse = TileReuse {
+                    basis: Some(&layer.output),
+                    prepared: None,
+                };
+            } else if count > 1 {
+                let head_outputs = &tile.gdn_head_outputs;
+                let ssm_values = geometry.ssm_values;
+                tile.projector.row_parallelism().update_chunks(
+                    &mut tile.attended[..count],
+                    1,
+                    |base_tok, chunk| {
+                        for (offset, attended_tok) in chunk.iter_mut().enumerate() {
+                            let tok = base_tok + offset;
+                            for head_index in 0..ssm_values {
+                                let src_start = head_index * head_out_len + tok * width;
+                                attended_tok[head_index * width..(head_index + 1) * width]
+                                    .copy_from_slice(&head_outputs[src_start..src_start + width]);
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+            } else {
+                for head_index in 0..geometry.ssm_values {
+                    let head_out = &tile.gdn_head_outputs
+                        [head_index * head_out_len..(head_index + 1) * head_out_len];
+                    tile.attended[0][head_index * width..(head_index + 1) * width]
+                        .copy_from_slice(&head_out[..width]);
+                }
             }
         }
         if chunkwise {
@@ -2382,6 +2415,153 @@ fn recurrent_tile_with_tape<'a>(
         std::mem::swap(previous, matrix);
     }
     Ok(())
+}
+
+struct PrefillParallelHeadContext<'a> {
+    geometry: &'a Geometry,
+    arithmetic: Arithmetic,
+    layer: &'a RecurrentAttention,
+    norm: RmsNormWeights<'a>,
+    width: usize,
+    count: usize,
+    head_out_len: usize,
+    head_dot_stride: usize,
+    defer_decay_beta: bool,
+    chunkwise: bool,
+    mixed_ref: &'a [Vec<f32>],
+    conv_ref: Option<&'a [f32]>,
+    alpha_ref: &'a [Vec<f32>],
+    beta_ref: &'a [Vec<f32>],
+    gate_ref: &'a [Vec<f32>],
+    prev_ref: &'a [f32],
+    key_dots_ref: Option<&'a [f32]>,
+}
+
+struct PrefillGdnHeadTask<'a> {
+    target_head: usize,
+    source_head: usize,
+    head_matrix: &'a mut [f32],
+    head_out: Option<&'a mut [f32]>,
+    error: Option<crate::Error>,
+}
+
+fn populate_prefill_head_inputs<'a>(
+    ctx: &'a PrefillParallelHeadContext<'a>,
+    head_index: usize,
+    key_head: usize,
+    inputs: &mut [ChunkTokenInput<'a>],
+) {
+    let geometry = ctx.geometry;
+    let width = ctx.width;
+    let count = ctx.count;
+    let head_out_len = ctx.head_out_len;
+    let head_time_bias = ctx.layer.time_bias[head_index];
+    let head_decay = ctx.layer.decay[head_index];
+    for (token, slot) in inputs[..count].iter_mut().enumerate() {
+        let (decay, beta) = if ctx.defer_decay_beta {
+            gdn_decay_beta(
+                ctx.alpha_ref[token][head_index],
+                ctx.beta_ref[token][head_index],
+                head_time_bias,
+                head_decay,
+            )
+        } else {
+            (
+                ctx.alpha_ref[token][head_index],
+                ctx.beta_ref[token][head_index],
+            )
+        };
+        let (query, key, value) = ctx.conv_ref.map_or_else(
+            || {
+                let mixed = &ctx.mixed_ref[token];
+                (
+                    &mixed[key_head * width..(key_head + 1) * width],
+                    &mixed[geometry.key_width() + key_head * width
+                        ..geometry.key_width() + (key_head + 1) * width],
+                    &mixed[2 * geometry.key_width() + head_index * width
+                        ..2 * geometry.key_width() + (head_index + 1) * width],
+                )
+            },
+            |conv_ref| {
+                let q_head = &conv_ref[key_head * head_out_len..(key_head + 1) * head_out_len];
+                let k_head_idx = geometry.ssm_keys + key_head;
+                let k_head = &conv_ref[k_head_idx * head_out_len..(k_head_idx + 1) * head_out_len];
+                let v_head_idx = 2 * geometry.ssm_keys + head_index;
+                let v_head = &conv_ref[v_head_idx * head_out_len..(v_head_idx + 1) * head_out_len];
+                (
+                    &q_head[token * width..(token + 1) * width],
+                    &k_head[token * width..(token + 1) * width],
+                    &v_head[token * width..(token + 1) * width],
+                )
+            },
+        );
+        *slot = ChunkTokenInput {
+            query,
+            key,
+            value,
+            decay,
+            beta,
+        };
+    }
+}
+
+fn run_prefill_gdn_parallel_head(
+    ctx: &PrefillParallelHeadContext<'_>,
+    head_index: usize,
+    head_matrix: &mut [f32],
+    head_out: &mut [f32],
+) -> Result<()> {
+    with_worker_carry_state(|carry_state| {
+        let mut inputs: [ChunkTokenInput<'_>; GDN_INPUT_CAPACITY] =
+            std::array::from_fn(|_| ChunkTokenInput {
+                query: &[],
+                key: &[],
+                value: &[],
+                decay: 0.0,
+                beta: 0.0,
+            });
+        let geometry = ctx.geometry;
+        let width = ctx.width;
+        let count = ctx.count;
+        let head_state_len = width * width;
+        let key_head = head_index % geometry.ssm_keys;
+        populate_prefill_head_inputs(ctx, head_index, key_head, &mut inputs);
+        let prev_head =
+            &ctx.prev_ref[head_index * head_state_len..(head_index + 1) * head_state_len];
+        if ctx.chunkwise {
+            let head_dots = ctx.key_dots_ref.map(|dots| {
+                &dots[key_head * ctx.head_dot_stride..(key_head + 1) * ctx.head_dot_stride]
+            });
+            chunkwise_head_subchunks_into(
+                ctx.arithmetic,
+                prev_head,
+                &inputs[..count],
+                head_dots,
+                width,
+                carry_state,
+                head_matrix,
+                head_out,
+            )?;
+        } else {
+            sequential_head_into(
+                ctx.arithmetic,
+                prev_head,
+                &inputs[..count],
+                head_matrix,
+                head_out,
+            )?;
+        }
+        for token in 0..count {
+            let token_out = &mut head_out[token * width..(token + 1) * width];
+            ctx.arithmetic.normalize_swiglu_in_place(
+                token_out,
+                ctx.norm,
+                geometry.epsilon,
+                &ctx.gate_ref[token][head_index * width..(head_index + 1) * width],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -3881,6 +4061,228 @@ mod tests {
         {
             assert!(convolution.iter().all(|v| v.is_finite()));
             assert!(matrix.iter().all(|v| v.is_finite()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Compares fused 48-head post-GDN grouped Hadamard prefill against unfused path across workers, tile counts, and error abort."
+    )]
+    fn fused_post_gdn_grouped_hadamard_matches_unfused_zero_ulp() -> Result<()> {
+        #[cfg(feature = "parallel-rows")]
+        let worker_counts = [1_usize, 4];
+        #[cfg(not(feature = "parallel-rows"))]
+        let worker_counts = [1_usize];
+
+        let run_case = |arithmetic: Arithmetic, count: usize, workers: usize| -> Result<()> {
+            let (geometry, mut layer) = build_recurrent_fixture(arithmetic, 16, 48, 128);
+            layer.output.name = "blk.0.ssm_out.weight".to_owned();
+
+            let value_width = geometry.value_width();
+            let signs: Vec<f32> = (0..value_width)
+                .map(|i| if (i * 7 + 3) % 5 < 2 { -1.0 } else { 1.0 })
+                .collect();
+            let transforms = Transforms {
+                block: 1024,
+                weights: std::collections::BTreeSet::from(["blk.0.ssm_out.weight".to_owned()]),
+                grouped_values: true,
+                signs: std::collections::BTreeMap::from([(value_width, signs)]),
+                ..Transforms::default()
+            };
+            assert!(transforms.can_fuse_gdn_grouped_hadamard_48x8(&layer.output, &geometry));
+
+            let conv_hist_len = geometry.convolution_width() * (geometry.convolution - 1);
+            let matrix_len = geometry.ssm_values * geometry.ssm_head * geometry.ssm_head;
+            let initial_hist: Vec<f32> = (0..conv_hist_len)
+                .map(|i| (f32::from(i8::try_from(i % 9).unwrap_or(0)) - 4.0) * 0.0625)
+                .collect();
+            let initial_matrix: Vec<f32> = (0..matrix_len)
+                .map(|i| (f32::from(i8::try_from((i * 3) % 13).unwrap_or(0)) - 6.0) * 0.015_625)
+                .collect();
+            let max_w = geometry
+                .embedding
+                .max(geometry.convolution_width())
+                .max(value_width);
+
+            let setup_tile = |workers_count: usize| -> Result<TiledPrefill> {
+                let parallelism = RowParallelism::new(workers_count)?;
+                let mut tile = TiledPrefill::new(
+                    count,
+                    max_w,
+                    0,
+                    crate::kernels::MatvecBackend::Auto,
+                    parallelism,
+                )?;
+                tile.chunkwise_gdn = true;
+                for (t, row) in tile.normalized[..count].iter_mut().enumerate() {
+                    row.resize(geometry.embedding, 0.0);
+                    for (c, slot) in row.iter_mut().enumerate() {
+                        *slot = (f32::from(i8::try_from((t * 5 + c * 3) % 15).unwrap_or(0)) - 7.0)
+                            * 0.0625;
+                    }
+                }
+                Ok(tile)
+            };
+
+            let mut tile_ref = setup_tile(1)?;
+            let mut state_ref = LayerState::Recurrent {
+                convolution: initial_hist.clone(),
+                matrix: initial_matrix.clone(),
+            };
+            let mut delta_ref = LayerDelta::Recurrent {
+                convolution: Vec::new(),
+                matrix: Vec::new(),
+            };
+            let mut adapter_scratch = AdapterScratch::default();
+            let mut proj_ref = crate::kernels::MatvecScratch::default();
+            recurrent_tile_with_tape(
+                &layer,
+                &mut state_ref,
+                &mut delta_ref,
+                &geometry,
+                arithmetic,
+                &transforms,
+                ActiveAdapters::default(),
+                &mut adapter_scratch,
+                &mut proj_ref,
+                TileReuse::default(),
+                count,
+                &|| Ok(()),
+                &mut tile_ref,
+                None,
+                None,
+                false,
+            )?;
+
+            let mut tile_fused = setup_tile(workers)?;
+            let mut state_fused = LayerState::Recurrent {
+                convolution: initial_hist.clone(),
+                matrix: initial_matrix.clone(),
+            };
+            let mut delta_fused = LayerDelta::Recurrent {
+                convolution: Vec::new(),
+                matrix: Vec::new(),
+            };
+            let mut proj_fused = crate::kernels::MatvecScratch::default();
+            proj_fused.set_row_parallelism(RowParallelism::new(workers)?);
+            recurrent_tile_with_tape(
+                &layer,
+                &mut state_fused,
+                &mut delta_fused,
+                &geometry,
+                arithmetic,
+                &transforms,
+                ActiveAdapters::default(),
+                &mut adapter_scratch,
+                &mut proj_fused,
+                TileReuse::default(),
+                count,
+                &|| Ok(()),
+                &mut tile_fused,
+                None,
+                None,
+                true,
+            )?;
+
+            let (
+                LayerState::Recurrent {
+                    convolution: rc,
+                    matrix: rm,
+                },
+                LayerState::Recurrent {
+                    convolution: fc,
+                    matrix: fm,
+                },
+            ) = (&state_ref, &state_fused)
+            else {
+                return Err(invalid("expected recurrent states"));
+            };
+            assert_eq!(
+                fc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                rc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                fm.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                rm.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            );
+            for t in 0..count {
+                assert_eq!(
+                    tile_fused.transformed[t]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    tile_ref.transformed[t]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    "fused transformed mismatch tok={t} count={count} workers={workers}"
+                );
+                assert_eq!(
+                    tile_fused.attention[t]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    tile_ref.attention[t]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    "fused attention mismatch tok={t} count={count} workers={workers}"
+                );
+            }
+
+            // Inject NaN into the final token and ensure failure aborts without state mutation.
+            tile_fused.normalized[count - 1][0] = f32::NAN;
+            let mut state_err = LayerState::Recurrent {
+                convolution: initial_hist.clone(),
+                matrix: initial_matrix.clone(),
+            };
+            let err = recurrent_tile_with_tape(
+                &layer,
+                &mut state_err,
+                &mut delta_fused,
+                &geometry,
+                arithmetic,
+                &transforms,
+                ActiveAdapters::default(),
+                &mut adapter_scratch,
+                &mut proj_fused,
+                TileReuse::default(),
+                count,
+                &|| Ok(()),
+                &mut tile_fused,
+                None,
+                None,
+                true,
+            );
+            assert!(err.is_err());
+            if let LayerState::Recurrent {
+                convolution,
+                matrix,
+            } = &state_err
+            {
+                assert_eq!(
+                    convolution.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    initial_hist.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    matrix.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    initial_matrix
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                );
+            }
+            Ok(())
+        };
+
+        for arithmetic in [Arithmetic::PinnedSwift, Arithmetic::Source] {
+            for count in [1_usize, 4] {
+                for &workers in &worker_counts {
+                    run_case(arithmetic, count, workers)?;
+                }
+            }
         }
         Ok(())
     }

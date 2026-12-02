@@ -157,8 +157,14 @@ $actualPaths = @($cachePaths.Trim() -split '\n' | ForEach-Object { $_.Trim() })
 if (($actualPaths -join "`n") -cne ($expectedPaths -join "`n")) {
     throw 'Source-package cache must retain only compiler outputs.'
 }
-Assert-ContainsText $packageCache @('steps.package-toolchain.outputs.image-identity', 'steps.package-toolchain.outputs.compiler-identity')
+Assert-ContainsText $packageCache @(
+    'id: package-compiler', 'steps.package-toolchain.outputs.image-identity',
+    'steps.package-toolchain.outputs.compiler-identity', '-${{ github.sha }}-content-v1'
+)
 $validation = Get-WorkflowStep $package 'Verify normalized packages and an external library consumer'
-Assert-ContainsText $validation @('prism-source-package$extension', 'if ($IsWindows)')
+Assert-ContainsText $validation @(
+    'prism-source-package$extension', 'if ($IsWindows)',
+    'PRISM_PACKAGE_COMPILER_CACHE_EXACT: ${{ steps.package-compiler.outputs.cache-hit }}'
+)
 Assert-OmitsText $validation @('if:')
 Write-Output 'Foundation scheduling and native build contracts passed.'

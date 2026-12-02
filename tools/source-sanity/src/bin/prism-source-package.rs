@@ -156,17 +156,29 @@ impl Work {
         checkout: &Path,
         versions: &BTreeMap<String, String>,
     ) -> Result<Vec<Value>> {
-        let mut args: Vec<OsString> = ["package", "--registry", "crates-io", "--locked"]
-            .into_iter()
-            .map(OsString::from)
-            .collect();
-        for name in PACKAGES {
-            args.extend([OsString::from("-p"), OsString::from(name)]);
+        let package_args = |command: &[&str]| {
+            let mut args: Vec<_> = command.iter().copied().map(OsString::from).collect();
+            for name in PACKAGES {
+                args.extend([OsString::from("-p"), OsString::from(name)]);
+            }
+            args
+        };
+        if env::var("PRISM_PACKAGE_COMPILER_CACHE_EXACT").as_deref() != Ok("true") {
+            // Cargo treats the temporary registry's package names and versions
+            // as immutable. A prefix-restored cache can contain earlier checkout
+            // bytes under the same identity. Keep third-party outputs warm.
+            self.run_cargo(
+                checkout,
+                &package_args(&["clean", "--locked", "--profile", "dev"]),
+            )?;
         }
         // Resolve the manifest from the checkout, as the publisher does.
         // Cargo on Windows can drop tracked targets when its manifest argument
         // uses the verbatim path returned by canonicalize().
-        self.run_cargo(checkout, &args)?;
+        self.run_cargo(
+            checkout,
+            &package_args(&["package", "--registry", "crates-io", "--locked"]),
+        )?;
         let extracted = self.evidence.join("archives");
         fs::create_dir(&extracted)?;
         let mut inventory = Vec::new();

@@ -540,6 +540,7 @@ jobs:
             ~/.cargo/registry/cache
           key: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Reuse only source-package compiler outputs
+        id: package-compiler
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
@@ -550,12 +551,14 @@ jobs:
             ${{ env.CARGO_TARGET_DIR }}/release
             ${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/debug
             ${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/release
-          key: prism-source-package-v2-${{ matrix.target }}-${{ steps.package-toolchain.outputs.image-identity }}-${{ steps.package-toolchain.outputs.compiler-identity }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml', '.cargo/**', 'src/**', 'examples/**', 'tools/**') }}-content-v1
+          key: prism-source-package-v3-${{ matrix.target }}-${{ steps.package-toolchain.outputs.image-identity }}-${{ steps.package-toolchain.outputs.compiler-identity }}-${{ github.sha }}-content-v1
           restore-keys: |
-            prism-source-package-v2-${{ matrix.target }}-${{ steps.package-toolchain.outputs.image-identity }}-${{ steps.package-toolchain.outputs.compiler-identity }}-
+            prism-source-package-v3-${{ matrix.target }}-${{ steps.package-toolchain.outputs.image-identity }}-${{ steps.package-toolchain.outputs.compiler-identity }}-
       - name: Verify normalized packages and an external library consumer
         shell: pwsh
         working-directory: ${{ runner.temp }}
+        env:
+          PRISM_PACKAGE_COMPILER_CACHE_EXACT: ${{ steps.package-compiler.outputs.cache-hit }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true

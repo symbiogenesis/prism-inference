@@ -303,10 +303,14 @@ pub(crate) struct ProjectionPipelines {
     pub(crate) swiglu_hadamard1024_q8_0_pinned_native: PipelineId,
     pub(crate) pq2_q8k_gate_up_swiglu_gemv_unpinned: PipelineId,
     pub(crate) pq2_q8k_gate_up_swiglu_gemv_pinned: PipelineId,
+    pub(crate) pq2_q8k_gate_up_swiglu_splitk_unpinned: PipelineId,
+    pub(crate) pq2_q8k_gate_up_swiglu_splitk_pinned: PipelineId,
     pub(crate) pq2_q8k_gate_up_swiglu_4tok_unpinned: PipelineId,
     pub(crate) pq2_q8k_gate_up_swiglu_4tok_pinned: PipelineId,
     pub(crate) ptq1_q8_0_gate_up_swiglu_gemv_source: PipelineId,
     pub(crate) ptq1_q8_0_gate_up_swiglu_gemv_pinned: PipelineId,
+    pub(crate) ptq1_q8_0_gate_up_swiglu_splitk_source: PipelineId,
+    pub(crate) ptq1_q8_0_gate_up_swiglu_splitk_pinned: PipelineId,
     pub(crate) ptq1_q8_0_gate_up_swiglu_4tok_source: PipelineId,
     pub(crate) ptq1_q8_0_gate_up_swiglu_4tok_pinned: PipelineId,
     pub(crate) swiglu_pinned: PipelineId,
@@ -381,6 +385,10 @@ pub(crate) const fn supports_splitk_gemv(device: &AdrenoVulkanDevice) -> bool {
     supports_splitk_gemv_limits(&device.capabilities().compute_limits)
 }
 
+pub(crate) const fn supports_splitk_gate_up_swiglu_limits(limits: &VulkanComputeLimits) -> bool {
+    supports_splitk_gemv_limits(limits) && limits.max_compute_shared_memory_size >= 2_048
+}
+
 pub(crate) const fn should_use_decode_splitk_limits(
     limits: &VulkanComputeLimits,
     tokens: usize,
@@ -391,6 +399,19 @@ pub(crate) const fn should_use_decode_splitk_limits(
     tokens == 1
         && cols > 1024
         && supports_splitk_gemv_limits(limits)
+        && ((rows <= 4096 && blocks_per_row >= 8) || (rows <= 12_288 && blocks_per_row >= 32))
+}
+
+pub(crate) const fn should_use_gate_up_swiglu_splitk_limits(
+    limits: &VulkanComputeLimits,
+    tokens: usize,
+    cols: usize,
+    rows: usize,
+    blocks_per_row: usize,
+) -> bool {
+    tokens == 1
+        && cols > 1024
+        && supports_splitk_gate_up_swiglu_limits(limits)
         && ((rows <= 4096 && blocks_per_row >= 8) || (rows <= 12_288 && blocks_per_row >= 32))
 }
 
@@ -476,7 +497,7 @@ pub(crate) fn prepare_shader_specs_parallel<const N: usize>(
 
 pub(crate) struct PreparedProjectionShaders {
     pub(crate) digest_sha256: String,
-    modules: [PreparedShaderSpec; 68],
+    modules: [PreparedShaderSpec; 72],
 }
 
 impl ProjectionPipelines {
@@ -494,7 +515,7 @@ impl ProjectionPipelines {
         hash_u32(&mut hasher, 0)?;
         hash_u32(&mut hasher, u32::from(use_wave64_shuffle))?;
 
-        let descriptors: [ShaderModuleDescriptor; 68] = [
+        let descriptors: [ShaderModuleDescriptor; 72] = [
             (b"pq2_q8k_fused", 3, 4, |sdot, _| {
                 spirv::pq2_q8k_gemv_coalesced(sdot, true, false)
             }),
@@ -672,6 +693,15 @@ impl ProjectionPipelines {
             (b"pq2_q8k_gate_up_swiglu_gemv_pinned", 4, 4, |sdot, _| {
                 spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(sdot, true, true)
             }),
+            (
+                b"pq2_q8k_gate_up_swiglu_splitk_unpinned",
+                4,
+                4,
+                |sdot, _| spirv::pq2_q8k_gate_up_swiglu_gemv_splitk(sdot, false, false),
+            ),
+            (b"pq2_q8k_gate_up_swiglu_splitk_pinned", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gate_up_swiglu_gemv_splitk(sdot, true, true)
+            }),
             (b"pq2_q8k_gate_up_swiglu_4tok_unpinned", 4, 4, |sdot, _| {
                 spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(sdot, false, false)
             }),
@@ -684,6 +714,18 @@ impl ProjectionPipelines {
             (b"ptq1_q8_0_gate_up_swiglu_gemv_pinned", 4, 4, |sdot, _| {
                 spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(sdot, true, true)
             }),
+            (
+                b"ptq1_q8_0_gate_up_swiglu_splitk_source",
+                4,
+                4,
+                |sdot, _| spirv::ptq1_q8_0_gate_up_swiglu_gemv_splitk(sdot, false, false),
+            ),
+            (
+                b"ptq1_q8_0_gate_up_swiglu_splitk_pinned",
+                4,
+                4,
+                |sdot, _| spirv::ptq1_q8_0_gate_up_swiglu_gemv_splitk(sdot, true, true),
+            ),
             (b"ptq1_q8_0_gate_up_swiglu_4tok_source", 4, 4, |sdot, _| {
                 spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(sdot, false, false)
             }),
@@ -783,10 +825,14 @@ impl ProjectionPipelines {
             swiglu_hadamard1024_q8_0_pinned_native,
             pq2_q8k_gate_up_swiglu_gemv_unpinned,
             pq2_q8k_gate_up_swiglu_gemv_pinned,
+            pq2_q8k_gate_up_swiglu_splitk_unpinned,
+            pq2_q8k_gate_up_swiglu_splitk_pinned,
             pq2_q8k_gate_up_swiglu_4tok_unpinned,
             pq2_q8k_gate_up_swiglu_4tok_pinned,
             ptq1_q8_0_gate_up_swiglu_gemv_source,
             ptq1_q8_0_gate_up_swiglu_gemv_pinned,
+            ptq1_q8_0_gate_up_swiglu_splitk_source,
+            ptq1_q8_0_gate_up_swiglu_splitk_pinned,
             ptq1_q8_0_gate_up_swiglu_4tok_source,
             ptq1_q8_0_gate_up_swiglu_4tok_pinned,
             swiglu_pinned,
@@ -794,7 +840,7 @@ impl ProjectionPipelines {
             hadamard,
             dot_scalar,
             residual_add,
-        ]: [PipelineId; 68] = ids
+        ]: [PipelineId; 72] = ids
             .try_into()
             .map_err(|_| Error::InvalidInput("projection pipeline count mismatch".to_owned()))?;
 
@@ -856,10 +902,14 @@ impl ProjectionPipelines {
             swiglu_hadamard1024_q8_0_pinned_native,
             pq2_q8k_gate_up_swiglu_gemv_unpinned,
             pq2_q8k_gate_up_swiglu_gemv_pinned,
+            pq2_q8k_gate_up_swiglu_splitk_unpinned,
+            pq2_q8k_gate_up_swiglu_splitk_pinned,
             pq2_q8k_gate_up_swiglu_4tok_unpinned,
             pq2_q8k_gate_up_swiglu_4tok_pinned,
             ptq1_q8_0_gate_up_swiglu_gemv_source,
             ptq1_q8_0_gate_up_swiglu_gemv_pinned,
+            ptq1_q8_0_gate_up_swiglu_splitk_source,
+            ptq1_q8_0_gate_up_swiglu_splitk_pinned,
             ptq1_q8_0_gate_up_swiglu_4tok_source,
             ptq1_q8_0_gate_up_swiglu_4tok_pinned,
             swiglu_pinned,
@@ -1009,24 +1059,30 @@ impl ProjectionPipelines {
         kind: u32,
         pinned: bool,
         tokens: usize,
+        splitk: bool,
     ) -> Option<PipelineId> {
         if tokens == 0 || tokens > 4 {
             return None;
         }
         let single_token = tokens == 1;
+        let use_splitk = single_token && splitk;
         if kind == KIND_PTQ1 {
-            Some(match (single_token, pinned) {
-                (true, false) => self.ptq1_q8_0_gate_up_swiglu_gemv_source,
-                (true, true) => self.ptq1_q8_0_gate_up_swiglu_gemv_pinned,
-                (false, false) => self.ptq1_q8_0_gate_up_swiglu_4tok_source,
-                (false, true) => self.ptq1_q8_0_gate_up_swiglu_4tok_pinned,
+            Some(match (single_token, use_splitk, pinned) {
+                (true, true, false) => self.ptq1_q8_0_gate_up_swiglu_splitk_source,
+                (true, true, true) => self.ptq1_q8_0_gate_up_swiglu_splitk_pinned,
+                (true, false, false) => self.ptq1_q8_0_gate_up_swiglu_gemv_source,
+                (true, false, true) => self.ptq1_q8_0_gate_up_swiglu_gemv_pinned,
+                (false, _, false) => self.ptq1_q8_0_gate_up_swiglu_4tok_source,
+                (false, _, true) => self.ptq1_q8_0_gate_up_swiglu_4tok_pinned,
             })
         } else {
-            Some(match (single_token, pinned) {
-                (true, false) => self.pq2_q8k_gate_up_swiglu_gemv_unpinned,
-                (true, true) => self.pq2_q8k_gate_up_swiglu_gemv_pinned,
-                (false, false) => self.pq2_q8k_gate_up_swiglu_4tok_unpinned,
-                (false, true) => self.pq2_q8k_gate_up_swiglu_4tok_pinned,
+            Some(match (single_token, use_splitk, pinned) {
+                (true, true, false) => self.pq2_q8k_gate_up_swiglu_splitk_unpinned,
+                (true, true, true) => self.pq2_q8k_gate_up_swiglu_splitk_pinned,
+                (true, false, false) => self.pq2_q8k_gate_up_swiglu_gemv_unpinned,
+                (true, false, true) => self.pq2_q8k_gate_up_swiglu_gemv_pinned,
+                (false, _, false) => self.pq2_q8k_gate_up_swiglu_4tok_unpinned,
+                (false, _, true) => self.pq2_q8k_gate_up_swiglu_4tok_pinned,
             })
         }
     }
@@ -3219,7 +3275,9 @@ fn record_ffn_swiglu_batch(
     let act_words_per_token = u32::try_from(f32_quant_act_words_per_token(kind, cols)?)
         .map_err(|_| Error::ResourceLimit("activation words exceed u32".to_owned()))?;
 
-    if let Some(fused_pipe) = pipes.select_gate_up_swiglu(kind, pinned, tokens) {
+    let splitk_fused =
+        should_use_gate_up_swiglu_splitk_limits(limits, tokens, cols, inter_rows, blocks_per_row);
+    if let Some(fused_pipe) = pipes.select_gate_up_swiglu(kind, pinned, tokens, splitk_fused) {
         let grid = checked_grid_limits(limits, [rows_u32.div_ceil(64), t_u32.div_ceil(4), 1])?;
         batch.push_barrier(
             fused_pipe,
@@ -3345,8 +3403,10 @@ fn record_ffn_chain_batch(
     )?;
 
     let path = BatchTokenPath::for_tokens_limits(limits, tokens);
+    let splitk_fused =
+        should_use_gate_up_swiglu_splitk_limits(limits, tokens, in_cols, inter_rows, in_blocks);
     let used_fused_gate_up = if let Some(fused_pipe) =
-        pipes.select_gate_up_swiglu(kind, pinned, tokens)
+        pipes.select_gate_up_swiglu(kind, pinned, tokens, splitk_fused)
     {
         let grid = checked_grid_limits(limits, [inter_u32.div_ceil(64), t_u32.div_ceil(4), 1])?;
         batch.push_barrier(
@@ -4955,10 +5015,10 @@ mod tests {
         let p_wave_port = ProjectionPipelines::prepare(false, true)?;
         let p_wave = ProjectionPipelines::prepare(true, true)?;
 
-        assert_eq!(p_port.modules.len(), 68);
-        assert_eq!(p_sdot.modules.len(), 68);
-        assert_eq!(p_wave_port.modules.len(), 68);
-        assert_eq!(p_wave.modules.len(), 68);
+        assert_eq!(p_port.modules.len(), 72);
+        assert_eq!(p_sdot.modules.len(), 72);
+        assert_eq!(p_wave_port.modules.len(), 72);
+        assert_eq!(p_wave.modules.len(), 72);
         assert_eq!(
             p_wave.digest_sha256,
             ProjectionPipelines::prepare(true, true)?.digest_sha256
@@ -4980,7 +5040,7 @@ mod tests {
 
         let tags: BTreeMap<&[u8], &PreparedShaderSpec> =
             p_wave.modules.iter().map(|m| (m.tag, m)).collect();
-        assert_eq!(tags.len(), 68);
+        assert_eq!(tags.len(), 72);
         let pq2_16 = tags
             .get(b"pq2_q8_0_16tok".as_slice())
             .ok_or_else(|| Error::InvalidInput("missing pq2_q8_0_16tok spec".to_owned()))?;
@@ -4989,6 +5049,10 @@ mod tests {
         assert_eq!(pq2_16.digest.len(), 64);
         assert_eq!(spirv::extract_local_size(&pq2_16.words)?, [64, 8, 1]);
         assert!(tags.contains_key(b"quant_q8_0_pinned_native_batched".as_slice()));
+        assert!(tags.contains_key(b"pq2_q8k_gate_up_swiglu_splitk_unpinned".as_slice()));
+        assert!(tags.contains_key(b"pq2_q8k_gate_up_swiglu_splitk_pinned".as_slice()));
+        assert!(tags.contains_key(b"ptq1_q8_0_gate_up_swiglu_splitk_source".as_slice()));
+        assert!(tags.contains_key(b"ptq1_q8_0_gate_up_swiglu_splitk_pinned".as_slice()));
         assert!(tags.contains_key(b"ptq1_q8_0_gate_up_swiglu_4tok_pinned".as_slice()));
         assert!(tags.contains_key(b"fused_hadamard1024_q8_0_pinned_native".as_slice()));
         assert!(tags.contains_key(b"swiglu_hadamard1024_q8_0_pinned_native".as_slice()));
@@ -5206,10 +5270,14 @@ mod tests {
             swiglu_hadamard1024_q8_0_pinned_native: next(),
             pq2_q8k_gate_up_swiglu_gemv_unpinned: next(),
             pq2_q8k_gate_up_swiglu_gemv_pinned: next(),
+            pq2_q8k_gate_up_swiglu_splitk_unpinned: next(),
+            pq2_q8k_gate_up_swiglu_splitk_pinned: next(),
             pq2_q8k_gate_up_swiglu_4tok_unpinned: next(),
             pq2_q8k_gate_up_swiglu_4tok_pinned: next(),
             ptq1_q8_0_gate_up_swiglu_gemv_source: next(),
             ptq1_q8_0_gate_up_swiglu_gemv_pinned: next(),
+            ptq1_q8_0_gate_up_swiglu_splitk_source: next(),
+            ptq1_q8_0_gate_up_swiglu_splitk_pinned: next(),
             ptq1_q8_0_gate_up_swiglu_4tok_source: next(),
             ptq1_q8_0_gate_up_swiglu_4tok_pinned: next(),
             swiglu_pinned: next(),
@@ -5380,7 +5448,7 @@ mod tests {
             out_c: BufferId(8),
         };
 
-        // `tokens = 1` + `H1024` + LoRA + PTQ1 residual uses `gate_up_swiglu`,
+        // `tokens = 1` + `H1024` + LoRA + PTQ1 residual uses Split-K `gate_up_swiglu`,
         // `fused_hadamard1024`, Split-K `down`, concurrent `dot_scalar`, and `residual_add`.
         record_ffn_chain_batch(
             &mut batch,
@@ -5402,7 +5470,7 @@ mod tests {
         let st = batch.stages();
         assert_eq!(st.len(), 6);
         assert_eq!(st[0].pipeline, pipes.quant_q8_0_pinned_native);
-        assert_eq!(st[1].pipeline, pipes.ptq1_q8_0_gate_up_swiglu_gemv_pinned);
+        assert_eq!(st[1].pipeline, pipes.ptq1_q8_0_gate_up_swiglu_splitk_pinned);
         assert!(st[1].barrier_before);
         assert_eq!(st[2].pipeline, pipes.fused_hadamard1024_q8_0_pinned_native);
         assert!(st[2].barrier_before);
@@ -5412,6 +5480,54 @@ mod tests {
         assert!(!st[4].barrier_before);
         assert_eq!(st[5].pipeline, pipes.residual_add);
         assert!(st[5].barrier_before);
+
+        // Low shared memory (`1024 B < 2048 B`) falls back to `[64, 1, 1]` fused `gate_up_swiglu`
+        // while single-output Split-K (`1024 B`) still remains eligible.
+        Ok(())
+    }
+
+    #[test]
+    fn ffn_chain_gate_up_swiglu_splitk_and_fallback_stage_plans() -> Result<(), Error> {
+        let pipes = test_projection_pipelines();
+        let limits = test_compute_limits();
+        let mut batch = CommandBatchRecorder::new();
+        let bufs = FfnChainScratchIds {
+            f32_in: BufferId(1),
+            q_in: BufferId(2),
+            out_a: Some(BufferId(3)),
+            out_b: Some(BufferId(4)),
+            mid: BufferId(5),
+            mid_rot: Some(BufferId(6)),
+            q_mid: BufferId(7),
+            out_c: BufferId(8),
+        };
+
+        let mut low_smem_limits = limits;
+        low_smem_limits.max_compute_shared_memory_size = 1_024;
+        assert!(!supports_splitk_gate_up_swiglu_limits(&low_smem_limits));
+        assert!(supports_splitk_gemv_limits(&low_smem_limits));
+        record_ffn_chain_batch(
+            &mut batch,
+            &pipes,
+            &low_smem_limits,
+            bufs,
+            BufferSpan::whole(BufferId(10)),
+            BufferSpan::whole(BufferId(11)),
+            BufferSpan::whole(BufferId(12)),
+            KIND_PTQ1,
+            2048,
+            2048,
+            1,
+            true,
+            Some(1024),
+            None,
+            None,
+        )?;
+        assert_eq!(
+            batch.stages()[1].pipeline,
+            pipes.ptq1_q8_0_gate_up_swiglu_gemv_pinned
+        );
+        assert_eq!(batch.stages()[3].pipeline, pipes.ptq1_q8_0_splitk_pinned);
 
         // `tokens = 8` + `H1024` + LoRA uses concurrent `up` and
         // `swiglu_hadamard1024` with `write_mid == 1`, plus concurrent `dot_scalar`.

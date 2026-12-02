@@ -2544,6 +2544,8 @@ where
     };
     let mut g_scale = 0_u32;
     let mut u_scale = 0_u32;
+    let mut g6_head_cached: Option<u32> = None;
+    let mut u6_head_cached: Option<u32> = None;
 
     let mut g_state = [0_u32; 4];
     let mut u_state = [0_u32; 4];
@@ -2558,10 +2560,12 @@ where
             let u_packed = step_ptq1_packed_state(b, &mut u_state[g], n < 4, consts);
 
             if need_early_scale && word_idx == 7 {
-                let g6_head = load_gate_word(b, 6);
-                let u6_head = load_up_word(b, 6);
-                g_scale = extract_scale(b, g6_head);
-                u_scale = extract_scale(b, u6_head);
+                let g6 = load_gate_word(b, 6);
+                let u6 = load_up_word(b, 6);
+                g6_head_cached = Some(g6);
+                u6_head_cached = Some(u6);
+                g_scale = extract_scale(b, g6);
+                u_scale = extract_scale(b, u6);
             }
             consume_word(b, word_idx, g_packed, u_packed, g_scale, u_scale);
         }
@@ -2581,8 +2585,8 @@ where
         }
     }
 
-    let g6_head = load_gate_word(b, 6);
-    let u6_head = load_up_word(b, 6);
+    let g6_head = g6_head_cached.unwrap_or_else(|| load_gate_word(b, 6));
+    let u6_head = u6_head_cached.unwrap_or_else(|| load_up_word(b, 6));
     if !need_early_scale {
         g_scale = extract_scale(b, g6_head);
         u_scale = extract_scale(b, u6_head);
@@ -3195,6 +3199,43 @@ fn load_pq2_weight_block(
         w_scale,
         w_vec0,
         w_vec1,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pq2DualWeightBlock {
+    gate: Pq2WeightBlock,
+    up: Pq2WeightBlock,
+}
+
+fn load_pq2_dual_weight_block(
+    b: &mut ShaderBuilder,
+    gate_buf: u32,
+    up_buf: u32,
+    rg_vec_base: u32,
+    coords: &Coalesced544LaneCoords,
+    blk: u32,
+) -> Pq2DualWeightBlock {
+    let c136 = b.const_u32(136);
+    let tile_vec_off = b.umul(blk, c136);
+    let tile_vec_base = b.uadd(rg_vec_base, tile_vec_off);
+    let (g_scale, g_vec0, g_vec1) =
+        load_coalesced_544_scale_and_vecs(b, gate_buf, tile_vec_base, coords);
+    let (u_scale, u_vec0, u_vec1) =
+        load_coalesced_544_scale_and_vecs(b, up_buf, tile_vec_base, coords);
+    Pq2DualWeightBlock {
+        gate: Pq2WeightBlock {
+            blk,
+            w_scale: g_scale,
+            w_vec0: g_vec0,
+            w_vec1: g_vec1,
+        },
+        up: Pq2WeightBlock {
+            blk,
+            w_scale: u_scale,
+            w_vec0: u_vec0,
+            w_vec1: u_vec1,
+        },
     }
 }
 
@@ -4283,18 +4324,43 @@ fn load_ptq1_tile_word(b: &mut ShaderBuilder, buf: u32, wbase: u32, word_i: usiz
     b.load_sb_u32(buf, idx)
 }
 
+#[derive(Clone, Copy)]
+struct Ptq1DualWeightBlock {
+    blk: u32,
+    gate_words: [u32; 7],
+    up_words: [u32; 7],
+}
+
+fn load_ptq1_dual_weight_block(
+    b: &mut ShaderBuilder,
+    gate_buf: u32,
+    up_buf: u32,
+    rg_base: u32,
+    lane: u32,
+    blk: u32,
+) -> Ptq1DualWeightBlock {
+    let c448 = b.const_u32(448);
+    let blk_off = b.umul(blk, c448);
+    let tile_base = b.uadd(rg_base, blk_off);
+    let wbase = b.uadd(tile_base, lane);
+    let gate_words = load_ptq1_uvec4_weight_words(b, gate_buf, wbase);
+    let up_words = load_ptq1_uvec4_weight_words(b, up_buf, wbase);
+    Ptq1DualWeightBlock {
+        blk,
+        gate_words,
+        up_words,
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Streams dual PTQ1_0 gate+up blocks in lockstep while loading each uniform act uvec4 once on demand."
 )]
 fn eval_ptq1_q8_0_dual_uvec4_gemv_block(
     b: &mut ShaderBuilder,
-    gate_buf: u32,
-    up_buf: u32,
     act_buf: u32,
-    wbase: u32,
     tok_act_vec_base: u32,
-    blk: u32,
+    weights: &Ptq1DualWeightBlock,
     use_sdot: bool,
     pinned_4lane: bool,
     gate_vars: &[u32; 4],
@@ -4303,7 +4369,7 @@ fn eval_ptq1_q8_0_dual_uvec4_gemv_block(
     let f_zero = b.const_f32(0.0);
     let i_zero = b.const_i32(0);
     let c12 = b.const_u32(12);
-    let blk_act_vec_off = b.umul(blk, c12);
+    let blk_act_vec_off = b.umul(weights.blk, c12);
     let blk_act_vec_base = b.uadd(tok_act_vec_base, blk_act_vec_off);
     let mut g_block_sum = f_zero;
     let mut u_block_sum = f_zero;
@@ -4316,8 +4382,8 @@ fn eval_ptq1_q8_0_dual_uvec4_gemv_block(
     let (g_scale, u_scale) = stream_ptq1_dual_block_by_index(
         b,
         pinned_4lane,
-        |b, word_i| load_ptq1_tile_word(b, gate_buf, wbase, word_i),
-        |b, word_i| load_ptq1_tile_word(b, up_buf, wbase, word_i),
+        |_, word_i| weights.gate_words[word_i],
+        |_, word_i| weights.up_words[word_i],
         |b, word_idx, g_trits, u_trits, g_scale, u_scale| {
             let grp = word_idx / 8;
             let in_grp = word_idx % 8;
@@ -5770,6 +5836,57 @@ fn finalize_splitk_store(
         let tok_out = b.umul(ids.token, ids.rows);
         let out_idx = b.uadd(tok_out, ids.row);
         store_maybe_residual_f32(b, out_buf, res_buf, out_idx, total);
+    });
+}
+
+fn finalize_splitk_gate_up_swiglu_store(
+    b: &mut ShaderBuilder,
+    smem_acc: u32,
+    out_buf: u32,
+    ids: &SplitKGemvIds,
+    gate_partial: u32,
+    up_partial: u32,
+    pinned_swiglu: bool,
+) {
+    let c0 = b.const_u32(0);
+    let c64 = b.const_u32(64);
+    let c256 = b.const_u32(256);
+
+    let wy64 = b.umul(ids.wy, c64);
+    let gate_smem_idx = b.uadd(wy64, ids.lane);
+    let up_smem_idx = b.uadd(gate_smem_idx, c256);
+    let gate_bits = b.bitcast(b.u32_t, gate_partial);
+    let up_bits = b.bitcast(b.u32_t, up_partial);
+    b.store_wg_u32(smem_acc, gate_smem_idx, gate_bits);
+    b.store_wg_u32(smem_acc, up_smem_idx, up_bits);
+    b.workgroup_barrier();
+
+    let is_wy0 = b.u_eq(ids.wy, c0);
+    let write_ok = b.logical_and(is_wy0, ids.row_ok);
+    b.emit_if(write_ok, |b| {
+        let reduce_four = |b: &mut ShaderBuilder, base: u32| -> u32 {
+            let mut vals = [0_u32; 4];
+            for (s, slot) in vals.iter_mut().enumerate() {
+                let off = base + u32::try_from(s).unwrap_or(0) * 64;
+                let idx = if off == 0 {
+                    ids.lane
+                } else {
+                    let off_c = b.const_u32(off);
+                    b.uadd(off_c, ids.lane)
+                };
+                let bits = b.load_wg_u32(smem_acc, idx);
+                *slot = b.bitcast(b.f32_t, bits);
+            }
+            let s01 = b.fadd_nc(vals[0], vals[1]);
+            let s23 = b.fadd_nc(vals[2], vals[3]);
+            b.fadd_nc(s01, s23)
+        };
+        let gate_total = reduce_four(b, 0);
+        let up_total = reduce_four(b, 256);
+        let res = emit_silu_mul(b, gate_total, up_total, pinned_swiglu);
+        let tok_out = b.umul(ids.token, ids.rows);
+        let out_idx = b.uadd(tok_out, ids.row);
+        b.store_sb_f32(out_buf, out_idx, res);
     });
 }
 
@@ -7410,16 +7527,85 @@ fn store_4tok_gate_up_swiglu_outputs(
     }
 }
 
-/// Emits fused coalesced 64-row `PQ2_0` × 4-plane `Q8_K` `gate + up + SwiGLU` GEMV SPIR-V 1.6 words.
-///
-/// Bindings: `0` read-only coalesced `gate_weights` (`136` `uvec4`/tile), `1` read-only coalesced
-/// `up_weights`, `2` read-only 4-plane `Q8_K` (`9` `uvec4`/block), `3` writable `output` (`f32`).
-/// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
-#[must_use]
-pub fn pq2_q8k_gate_up_swiglu_gemv_coalesced(
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum GateUpGemvDispatch {
+    Coalesced,
+    SplitK,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Emits Split-K body for PQ2_0 x Q8_K gate+up+SwiGLU GEMV."
+)]
+fn emit_pq2_q8k_gate_up_swiglu_splitk_body(
+    b: &mut ShaderBuilder,
+    push_var: u32,
+    gate_buf: u32,
+    up_buf: u32,
+    act_buf: u32,
+    out_buf: u32,
     use_sdot: bool,
     fused: bool,
     pinned_swiglu: bool,
+) {
+    let smem_acc = b.workgroup_u32_array(512);
+    let ids = setup_splitk_gemv(b, push_var);
+    b.emit_if(ids.wg_ok, |b| {
+        let gate_acc = b.local_f32_var();
+        let up_acc = b.local_f32_var();
+        let f_zero = b.const_f32(0.0);
+        b.store_var(gate_acc, f_zero);
+        b.store_var(up_acc, f_zero);
+
+        b.emit_if(ids.row_ok, |b| {
+            let c2 = b.const_u32(2);
+            let c136 = b.const_u32(136);
+            let coords = coalesced_544_lane_coords(b, ids.lane);
+            let rg_tiles = b.umul(ids.rg, ids.blocks_per_row);
+            let rg_vec_base = b.umul(rg_tiles, c136);
+            let act_vecs_per_token = b.ushr(ids.act_words_per_token, c2);
+            let tok_act_vec_base = b.umul(ids.token, act_vecs_per_token);
+
+            emit_2x_k_loop(
+                b,
+                ids.wy,
+                ids.blocks_per_row,
+                4,
+                |b, blk| load_pq2_dual_weight_block(b, gate_buf, up_buf, rg_vec_base, &coords, blk),
+                |b, w| {
+                    eval_pq2_q8k_uvec4_blocks(
+                        b,
+                        act_buf,
+                        tok_act_vec_base,
+                        w.gate.blk,
+                        [w.gate, w.up],
+                        [gate_acc, up_acc],
+                        use_sdot,
+                        fused,
+                    );
+                },
+            );
+        });
+
+        let gate_partial = b.load_var_f32(gate_acc);
+        let up_partial = b.load_var_f32(up_acc);
+        finalize_splitk_gate_up_swiglu_store(
+            b,
+            smem_acc,
+            out_buf,
+            &ids,
+            gate_partial,
+            up_partial,
+            pinned_swiglu,
+        );
+    });
+}
+
+fn emit_pq2_q8k_gate_up_swiglu_gemv(
+    use_sdot: bool,
+    fused: bool,
+    pinned_swiglu: bool,
+    dispatch: GateUpGemvDispatch,
 ) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
@@ -7427,6 +7613,21 @@ pub fn pq2_q8k_gate_up_swiglu_gemv_coalesced(
     let up_buf = b.storage_buffer(1, ElemType::Uvec4, AccessMode::ReadOnly);
     let act_buf = b.storage_buffer(2, ElemType::Uvec4, AccessMode::ReadOnly);
     let out_buf = b.storage_buffer(3, ElemType::F32, AccessMode::ReadWrite);
+
+    if dispatch == GateUpGemvDispatch::SplitK {
+        emit_pq2_q8k_gate_up_swiglu_splitk_body(
+            &mut b,
+            push_var,
+            gate_buf,
+            up_buf,
+            act_buf,
+            out_buf,
+            use_sdot,
+            fused,
+            pinned_swiglu,
+        );
+        return b.finish_with_local_size([64, 4, 1]);
+    }
 
     let gid = b.global_invocation_id();
     let row = b.load_input_component(gid, 0);
@@ -7449,7 +7650,6 @@ pub fn pq2_q8k_gate_up_swiglu_gemv_coalesced(
         b.store_var(up_acc, f_zero);
 
         let c0 = b.const_u32(0);
-        let c1 = b.const_u32(1);
         let c2 = b.const_u32(2);
         let c6 = b.const_u32(6);
         let c63 = b.const_u32(63);
@@ -7463,20 +7663,25 @@ pub fn pq2_q8k_gate_up_swiglu_gemv_coalesced(
         let act_vecs_per_token = b.ushr(act_words_per_token, c2);
         let tok_act_vec_base = b.umul(token, act_vecs_per_token);
 
-        b.emit_for_range(c0, blocks_per_row, c1, |b, blk| {
-            let gw = load_pq2_weight_block(b, gate_buf, rg_vec_base, &coords, blk);
-            let uw = load_pq2_weight_block(b, up_buf, rg_vec_base, &coords, blk);
-            eval_pq2_q8k_uvec4_blocks(
-                b,
-                act_buf,
-                tok_act_vec_base,
-                blk,
-                [gw, uw],
-                [gate_acc, up_acc],
-                use_sdot,
-                fused,
-            );
-        });
+        emit_2x_k_loop(
+            b,
+            c0,
+            blocks_per_row,
+            1,
+            |b, blk| load_pq2_dual_weight_block(b, gate_buf, up_buf, rg_vec_base, &coords, blk),
+            |b, w| {
+                eval_pq2_q8k_uvec4_blocks(
+                    b,
+                    act_buf,
+                    tok_act_vec_base,
+                    w.gate.blk,
+                    [w.gate, w.up],
+                    [gate_acc, up_acc],
+                    use_sdot,
+                    fused,
+                );
+            },
+        );
 
         let tok_out = b.umul(token, rows);
         let out_idx = b.uadd(tok_out, row);
@@ -7487,6 +7692,39 @@ pub fn pq2_q8k_gate_up_swiglu_gemv_coalesced(
     });
 
     b.finish()
+}
+
+/// Emits fused coalesced 64-row `PQ2_0` × 4-plane `Q8_K` `gate + up + SwiGLU` GEMV SPIR-V 1.6 words.
+///
+/// Bindings: `0` read-only coalesced `gate_weights` (`136` `uvec4`/tile), `1` read-only coalesced
+/// `up_weights`, `2` read-only 4-plane `Q8_K` (`9` `uvec4`/block), `3` writable `output` (`f32`).
+/// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
+#[must_use]
+pub fn pq2_q8k_gate_up_swiglu_gemv_coalesced(
+    use_sdot: bool,
+    fused: bool,
+    pinned_swiglu: bool,
+) -> Vec<u32> {
+    emit_pq2_q8k_gate_up_swiglu_gemv(
+        use_sdot,
+        fused,
+        pinned_swiglu,
+        GateUpGemvDispatch::Coalesced,
+    )
+}
+
+/// Emits intra-workgroup 4-way Split-K fused coalesced `PQ2_0` × 4-plane `Q8_K` `gate + up + SwiGLU` GEMV (`(64, 4, 1)`).
+///
+/// Uses `smem_acc[2 * 64 * 4]` (`2 KiB`) to reduce `gate` and `up` partial sums across `wy`, executing
+/// `SwiGLU` on `wy == 0`. Dispatch grid: `(rows.div_ceil(64), tokens, 1)`.
+/// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
+#[must_use]
+pub fn pq2_q8k_gate_up_swiglu_gemv_splitk(
+    use_sdot: bool,
+    fused: bool,
+    pinned_swiglu: bool,
+) -> Vec<u32> {
+    emit_pq2_q8k_gate_up_swiglu_gemv(use_sdot, fused, pinned_swiglu, GateUpGemvDispatch::SplitK)
 }
 
 /// Emits fused coalesced 64-row × 4-token `PQ2_0` × 4-plane `Q8_K` `gate + up + SwiGLU` GEMM SPIR-V 1.6 words.
@@ -7641,18 +7879,97 @@ pub fn pq2_q8k_gate_up_swiglu_4tok_coalesced(
     b.finish()
 }
 
-/// Emits fused coalesced 64-row `PQ2_0` × `Q8_0` `gate + up + SwiGLU` GEMV SPIR-V 1.6 words.
-///
-/// Bindings: `0` read-only `gate_weights`, `1` read-only `up_weights`, `2` read-only `Q8Block`
-/// (`3` `uvec4`/block), `3` writable `output` (`f32`).
-#[must_use]
-pub fn pq2_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot: bool, pinned_swiglu: bool) -> Vec<u32> {
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Emits Split-K body for PQ2_0 x Q8_0 gate+up+SwiGLU GEMV."
+)]
+fn emit_pq2_q8_0_gate_up_swiglu_splitk_body(
+    b: &mut ShaderBuilder,
+    push_var: u32,
+    gate_buf: u32,
+    up_buf: u32,
+    act_buf: u32,
+    out_buf: u32,
+    use_sdot: bool,
+    pinned_swiglu: bool,
+) {
+    let smem_acc = b.workgroup_u32_array(512);
+    let ids = setup_splitk_gemv(b, push_var);
+    b.emit_if(ids.wg_ok, |b| {
+        let gate_acc = b.local_f32_var();
+        let up_acc = b.local_f32_var();
+        let f_zero = b.const_f32(0.0);
+        b.store_var(gate_acc, f_zero);
+        b.store_var(up_acc, f_zero);
+
+        b.emit_if(ids.row_ok, |b| {
+            let c2 = b.const_u32(2);
+            let c136 = b.const_u32(136);
+            let coords = coalesced_544_lane_coords(b, ids.lane);
+            let rg_tiles = b.umul(ids.rg, ids.blocks_per_row);
+            let rg_vec_base = b.umul(rg_tiles, c136);
+            let act_vecs_per_token = b.ushr(ids.act_words_per_token, c2);
+            let tok_act_vec_base = b.umul(ids.token, act_vecs_per_token);
+
+            emit_2x_k_loop(
+                b,
+                ids.wy,
+                ids.blocks_per_row,
+                4,
+                |b, blk| load_pq2_dual_weight_block(b, gate_buf, up_buf, rg_vec_base, &coords, blk),
+                |b, w| {
+                    eval_pq2_q8_0_uvec4_blocks(
+                        b,
+                        act_buf,
+                        tok_act_vec_base,
+                        w.gate.blk,
+                        [w.gate, w.up],
+                        [gate_acc, up_acc],
+                        use_sdot,
+                    );
+                },
+            );
+        });
+
+        let gate_partial = b.load_var_f32(gate_acc);
+        let up_partial = b.load_var_f32(up_acc);
+        finalize_splitk_gate_up_swiglu_store(
+            b,
+            smem_acc,
+            out_buf,
+            &ids,
+            gate_partial,
+            up_partial,
+            pinned_swiglu,
+        );
+    });
+}
+
+fn emit_pq2_q8_0_gate_up_swiglu_gemv(
+    use_sdot: bool,
+    pinned_swiglu: bool,
+    dispatch: GateUpGemvDispatch,
+) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
     let gate_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
     let up_buf = b.storage_buffer(1, ElemType::Uvec4, AccessMode::ReadOnly);
     let act_buf = b.storage_buffer(2, ElemType::Uvec4, AccessMode::ReadOnly);
     let out_buf = b.storage_buffer(3, ElemType::F32, AccessMode::ReadWrite);
+
+    if dispatch == GateUpGemvDispatch::SplitK {
+        emit_pq2_q8_0_gate_up_swiglu_splitk_body(
+            &mut b,
+            push_var,
+            gate_buf,
+            up_buf,
+            act_buf,
+            out_buf,
+            use_sdot,
+            pinned_swiglu,
+        );
+        return b.finish_with_local_size([64, 4, 1]);
+    }
 
     let gid = b.global_invocation_id();
     let row = b.load_input_component(gid, 0);
@@ -7675,7 +7992,6 @@ pub fn pq2_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot: bool, pinned_swiglu: boo
         b.store_var(up_acc, f_zero);
 
         let c0 = b.const_u32(0);
-        let c1 = b.const_u32(1);
         let c2 = b.const_u32(2);
         let c6 = b.const_u32(6);
         let c63 = b.const_u32(63);
@@ -7689,19 +8005,24 @@ pub fn pq2_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot: bool, pinned_swiglu: boo
         let act_vecs_per_token = b.ushr(act_words_per_token, c2);
         let tok_act_vec_base = b.umul(token, act_vecs_per_token);
 
-        b.emit_for_range(c0, blocks_per_row, c1, |b, blk| {
-            let gw = load_pq2_weight_block(b, gate_buf, rg_vec_base, &coords, blk);
-            let uw = load_pq2_weight_block(b, up_buf, rg_vec_base, &coords, blk);
-            eval_pq2_q8_0_uvec4_blocks(
-                b,
-                act_buf,
-                tok_act_vec_base,
-                blk,
-                [gw, uw],
-                [gate_acc, up_acc],
-                use_sdot,
-            );
-        });
+        emit_2x_k_loop(
+            b,
+            c0,
+            blocks_per_row,
+            1,
+            |b, blk| load_pq2_dual_weight_block(b, gate_buf, up_buf, rg_vec_base, &coords, blk),
+            |b, w| {
+                eval_pq2_q8_0_uvec4_blocks(
+                    b,
+                    act_buf,
+                    tok_act_vec_base,
+                    w.gate.blk,
+                    [w.gate, w.up],
+                    [gate_acc, up_acc],
+                    use_sdot,
+                );
+            },
+        );
 
         let tok_out = b.umul(token, rows);
         let out_idx = b.uadd(tok_out, row);
@@ -7712,6 +8033,25 @@ pub fn pq2_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot: bool, pinned_swiglu: boo
     });
 
     b.finish()
+}
+
+/// Emits fused coalesced 64-row `PQ2_0` × `Q8_0` `gate + up + SwiGLU` GEMV SPIR-V 1.6 words.
+///
+/// Bindings: `0` read-only `gate_weights`, `1` read-only `up_weights`, `2` read-only `Q8Block`
+/// (`3` `uvec4`/block), `3` writable `output` (`f32`).
+#[must_use]
+pub fn pq2_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot: bool, pinned_swiglu: bool) -> Vec<u32> {
+    emit_pq2_q8_0_gate_up_swiglu_gemv(use_sdot, pinned_swiglu, GateUpGemvDispatch::Coalesced)
+}
+
+/// Emits intra-workgroup 4-way Split-K fused coalesced `PQ2_0` × `Q8_0` `gate + up + SwiGLU` GEMV (`(64, 4, 1)`).
+///
+/// Uses `smem_acc[2 * 64 * 4]` (`2 KiB`) to reduce `gate` and `up` partial sums across `wy`, executing
+/// `SwiGLU` on `wy == 0`. Dispatch grid: `(rows.div_ceil(64), tokens, 1)`.
+/// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
+#[must_use]
+pub fn pq2_q8_0_gate_up_swiglu_gemv_splitk(use_sdot: bool, pinned_swiglu: bool) -> Vec<u32> {
+    emit_pq2_q8_0_gate_up_swiglu_gemv(use_sdot, pinned_swiglu, GateUpGemvDispatch::SplitK)
 }
 
 #[expect(
@@ -7921,15 +8261,95 @@ pub fn pq2_q8_0_gate_up_swiglu_4tok_coalesced(use_sdot: bool, pinned_swiglu: boo
     b.finish()
 }
 
-/// Emits fused coalesced 64-row `PTQ1_0` × `Q8_0` `gate + up + SwiGLU` GEMV SPIR-V 1.6 words.
-///
-/// Bindings: `0` read-only coalesced `gate_weights` (`448` `u32`/block-tile), `1` read-only
-/// `up_weights`, `2` read-only `Q8Block` (`3` `uvec4`/32-elem block), `3` writable `output` (`f32`).
-#[must_use]
-pub fn ptq1_q8_0_gate_up_swiglu_gemv_coalesced(
+fn init_ptq1_lane_vars(b: &mut ShaderBuilder, pinned_4lane: bool) -> [u32; 4] {
+    let f_zero = b.const_f32(0.0);
+    let vars = if pinned_4lane {
+        [
+            b.local_f32_var(),
+            b.local_f32_var(),
+            b.local_f32_var(),
+            b.local_f32_var(),
+        ]
+    } else {
+        let v = b.local_f32_var();
+        [v, v, v, v]
+    };
+    let init_count = if pinned_4lane { 4 } else { 1 };
+    for &var in &vars[..init_count] {
+        b.store_var(var, f_zero);
+    }
+    vars
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Emits Split-K body for PTQ1_0 x Q8_0 gate+up+SwiGLU GEMV."
+)]
+fn emit_ptq1_q8_0_gate_up_swiglu_splitk_body(
+    b: &mut ShaderBuilder,
+    push_var: u32,
+    gate_buf: u32,
+    up_buf: u32,
+    act_buf: u32,
+    out_buf: u32,
     use_sdot: bool,
     pinned_4lane: bool,
     pinned_swiglu: bool,
+) {
+    let smem_acc = b.workgroup_u32_array(512);
+    let ids = setup_splitk_gemv(b, push_var);
+    b.emit_if(ids.wg_ok, |b| {
+        let gate_vars = init_ptq1_lane_vars(b, pinned_4lane);
+        let up_vars = init_ptq1_lane_vars(b, pinned_4lane);
+
+        b.emit_if(ids.row_ok, |b| {
+            let c2 = b.const_u32(2);
+            let c448 = b.const_u32(448);
+            let rg_tiles = b.umul(ids.rg, ids.blocks_per_row);
+            let rg_base = b.umul(rg_tiles, c448);
+            let act_vecs_per_token = b.ushr(ids.act_words_per_token, c2);
+            let tok_act_vec_base = b.umul(ids.token, act_vecs_per_token);
+
+            emit_2x_k_loop(
+                b,
+                ids.wy,
+                ids.blocks_per_row,
+                4,
+                |b, blk| load_ptq1_dual_weight_block(b, gate_buf, up_buf, rg_base, ids.lane, blk),
+                |b, w| {
+                    eval_ptq1_q8_0_dual_uvec4_gemv_block(
+                        b,
+                        act_buf,
+                        tok_act_vec_base,
+                        &w,
+                        use_sdot,
+                        pinned_4lane,
+                        &gate_vars,
+                        &up_vars,
+                    );
+                },
+            );
+        });
+
+        let gate_partial = finalize_ptq1_lane_vars(b, &gate_vars, pinned_4lane);
+        let up_partial = finalize_ptq1_lane_vars(b, &up_vars, pinned_4lane);
+        finalize_splitk_gate_up_swiglu_store(
+            b,
+            smem_acc,
+            out_buf,
+            &ids,
+            gate_partial,
+            up_partial,
+            pinned_swiglu,
+        );
+    });
+}
+
+fn emit_ptq1_q8_0_gate_up_swiglu_gemv(
+    use_sdot: bool,
+    pinned_4lane: bool,
+    pinned_swiglu: bool,
+    dispatch: GateUpGemvDispatch,
 ) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
@@ -7937,6 +8357,21 @@ pub fn ptq1_q8_0_gate_up_swiglu_gemv_coalesced(
     let up_buf = b.storage_buffer(1, ElemType::U32, AccessMode::ReadOnly);
     let act_buf = b.storage_buffer(2, ElemType::Uvec4, AccessMode::ReadOnly);
     let out_buf = b.storage_buffer(3, ElemType::F32, AccessMode::ReadWrite);
+
+    if dispatch == GateUpGemvDispatch::SplitK {
+        emit_ptq1_q8_0_gate_up_swiglu_splitk_body(
+            &mut b,
+            push_var,
+            gate_buf,
+            up_buf,
+            act_buf,
+            out_buf,
+            use_sdot,
+            pinned_4lane,
+            pinned_swiglu,
+        );
+        return b.finish_with_local_size([64, 4, 1]);
+    }
 
     let gid = b.global_invocation_id();
     let row = b.load_input_component(gid, 0);
@@ -7952,30 +8387,10 @@ pub fn ptq1_q8_0_gate_up_swiglu_gemv_coalesced(
     let in_bounds = b.logical_and(row_ok, tok_ok);
 
     b.emit_if(in_bounds, |b| {
-        let f_zero = b.const_f32(0.0);
-        let init_lane_vars = |b: &mut ShaderBuilder| {
-            let vars = if pinned_4lane {
-                [
-                    b.local_f32_var(),
-                    b.local_f32_var(),
-                    b.local_f32_var(),
-                    b.local_f32_var(),
-                ]
-            } else {
-                let v = b.local_f32_var();
-                [v, v, v, v]
-            };
-            let init_count = if pinned_4lane { 4 } else { 1 };
-            for &var in &vars[..init_count] {
-                b.store_var(var, f_zero);
-            }
-            vars
-        };
-        let gate_vars = init_lane_vars(b);
-        let up_vars = init_lane_vars(b);
+        let gate_vars = init_ptq1_lane_vars(b, pinned_4lane);
+        let up_vars = init_ptq1_lane_vars(b, pinned_4lane);
 
         let c0 = b.const_u32(0);
-        let c1 = b.const_u32(1);
         let c2 = b.const_u32(2);
         let c6 = b.const_u32(6);
         let c63 = b.const_u32(63);
@@ -7988,24 +8403,25 @@ pub fn ptq1_q8_0_gate_up_swiglu_gemv_coalesced(
         let act_vecs_per_token = b.ushr(act_words_per_token, c2);
         let tok_act_vec_base = b.umul(token, act_vecs_per_token);
 
-        b.emit_for_range(c0, blocks_per_row, c1, |b, blk| {
-            let blk_off = b.umul(blk, c448);
-            let tile_base = b.uadd(rg_base, blk_off);
-            let wbase = b.uadd(tile_base, lane);
-            eval_ptq1_q8_0_dual_uvec4_gemv_block(
-                b,
-                gate_buf,
-                up_buf,
-                act_buf,
-                wbase,
-                tok_act_vec_base,
-                blk,
-                use_sdot,
-                pinned_4lane,
-                &gate_vars,
-                &up_vars,
-            );
-        });
+        emit_2x_k_loop(
+            b,
+            c0,
+            blocks_per_row,
+            1,
+            |b, blk| load_ptq1_dual_weight_block(b, gate_buf, up_buf, rg_base, lane, blk),
+            |b, w| {
+                eval_ptq1_q8_0_dual_uvec4_gemv_block(
+                    b,
+                    act_buf,
+                    tok_act_vec_base,
+                    &w,
+                    use_sdot,
+                    pinned_4lane,
+                    &gate_vars,
+                    &up_vars,
+                );
+            },
+        );
 
         let gate_val = finalize_ptq1_lane_vars(b, &gate_vars, pinned_4lane);
         let up_val = finalize_ptq1_lane_vars(b, &up_vars, pinned_4lane);
@@ -8016,6 +8432,43 @@ pub fn ptq1_q8_0_gate_up_swiglu_gemv_coalesced(
     });
 
     b.finish()
+}
+
+/// Emits fused coalesced 64-row `PTQ1_0` × `Q8_0` `gate + up + SwiGLU` GEMV SPIR-V 1.6 words.
+///
+/// Bindings: `0` read-only coalesced `gate_weights` (`448` `u32`/block-tile), `1` read-only
+/// `up_weights`, `2` read-only `Q8Block` (`3` `uvec4`/32-elem block), `3` writable `output` (`f32`).
+#[must_use]
+pub fn ptq1_q8_0_gate_up_swiglu_gemv_coalesced(
+    use_sdot: bool,
+    pinned_4lane: bool,
+    pinned_swiglu: bool,
+) -> Vec<u32> {
+    emit_ptq1_q8_0_gate_up_swiglu_gemv(
+        use_sdot,
+        pinned_4lane,
+        pinned_swiglu,
+        GateUpGemvDispatch::Coalesced,
+    )
+}
+
+/// Emits intra-workgroup 4-way Split-K fused coalesced `PTQ1_0` × `Q8_0` `gate + up + SwiGLU` GEMV (`(64, 4, 1)`).
+///
+/// Uses `smem_acc[2 * 64 * 4]` (`2 KiB`) to reduce `gate` and `up` partial sums across `wy`, executing
+/// `SwiGLU` on `wy == 0`. Dispatch grid: `(rows.div_ceil(64), tokens, 1)`.
+/// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
+#[must_use]
+pub fn ptq1_q8_0_gate_up_swiglu_gemv_splitk(
+    use_sdot: bool,
+    pinned_4lane: bool,
+    pinned_swiglu: bool,
+) -> Vec<u32> {
+    emit_ptq1_q8_0_gate_up_swiglu_gemv(
+        use_sdot,
+        pinned_4lane,
+        pinned_swiglu,
+        GateUpGemvDispatch::SplitK,
+    )
 }
 
 #[expect(
@@ -18821,6 +19274,70 @@ mod tests {
             shader_digest(&pq2_q8k_gemm_32tok_coalesced(false, true, false))?,
             shader_digest(&pq2_q8k_gemm_32tok_coalesced(true, true, false))?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn gate_up_swiglu_splitk_and_ptq1_dual_cache_spirv_contracts() -> Result<(), Error> {
+        for use_sdot in [false, true] {
+            for &pinned_swiglu in &[false, true] {
+                for &fused in &[false, true] {
+                    let splitk = pq2_q8k_gate_up_swiglu_gemv_splitk(use_sdot, fused, pinned_swiglu);
+                    let direct =
+                        pq2_q8k_gate_up_swiglu_gemv_coalesced(use_sdot, fused, pinned_swiglu);
+                    assert_valid_spirv_structure(&splitk, Some(use_sdot));
+                    assert_valid_spirv_structure(&direct, Some(use_sdot));
+                    assert_eq!(extract_local_size(&splitk)?, [64, 4, 1]);
+                    assert_eq!(extract_local_size(&direct)?, [64, 1, 1]);
+                    assert_eq!(count_spirv_barriers(&splitk), 1);
+                    assert_eq!(count_spirv_barriers(&direct), 0);
+                    let (f32_lens, _, u32_lens, uvec4_lens) = workgroup_array_lens_by_elem(&splitk);
+                    assert_eq!(f32_lens, Vec::<u32>::new());
+                    assert_eq!(u32_lens, vec![512]);
+                    assert_eq!(uvec4_lens, Vec::<u32>::new());
+                    assert_ne!(shader_digest(&splitk)?, shader_digest(&direct)?);
+                }
+
+                let pq2_q8_splitk = pq2_q8_0_gate_up_swiglu_gemv_splitk(use_sdot, pinned_swiglu);
+                let pq2_q8_direct = pq2_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot, pinned_swiglu);
+                assert_valid_spirv_structure(&pq2_q8_splitk, Some(use_sdot));
+                assert_valid_spirv_structure(&pq2_q8_direct, Some(use_sdot));
+                assert_eq!(extract_local_size(&pq2_q8_splitk)?, [64, 4, 1]);
+                assert_eq!(count_spirv_barriers(&pq2_q8_splitk), 1);
+                assert_eq!(count_spirv_barriers(&pq2_q8_direct), 0);
+                let (_, _, u32_lens, _) = workgroup_array_lens_by_elem(&pq2_q8_splitk);
+                assert_eq!(u32_lens, vec![512]);
+                assert_ne!(
+                    shader_digest(&pq2_q8_splitk)?,
+                    shader_digest(&pq2_q8_direct)?
+                );
+
+                for &pinned_4lane in &[false, true] {
+                    let ptq1_splitk =
+                        ptq1_q8_0_gate_up_swiglu_gemv_splitk(use_sdot, pinned_4lane, pinned_swiglu);
+                    let ptq1_direct = ptq1_q8_0_gate_up_swiglu_gemv_coalesced(
+                        use_sdot,
+                        pinned_4lane,
+                        pinned_swiglu,
+                    );
+                    let ptq1_4tok = ptq1_q8_0_gate_up_swiglu_4tok_coalesced(
+                        use_sdot,
+                        pinned_4lane,
+                        pinned_swiglu,
+                    );
+                    for words in [&ptq1_splitk, &ptq1_direct, &ptq1_4tok] {
+                        assert_valid_spirv_structure(words, Some(use_sdot));
+                        assert_eq!(shader_digest(words)?.len(), 64);
+                    }
+                    assert_eq!(extract_local_size(&ptq1_splitk)?, [64, 4, 1]);
+                    assert_eq!(count_spirv_barriers(&ptq1_splitk), 1);
+                    assert_eq!(count_spirv_barriers(&ptq1_direct), 0);
+                    let (_, _, u32_lens, _) = workgroup_array_lens_by_elem(&ptq1_splitk);
+                    assert_eq!(u32_lens, vec![512]);
+                    assert_ne!(shader_digest(&ptq1_splitk)?, shader_digest(&ptq1_direct)?);
+                }
+            }
+        }
         Ok(())
     }
 }

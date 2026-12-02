@@ -40,8 +40,9 @@ use crate::{
         PreparedProjectionShaders, PreparedShaderSpec, ProjectionPipelines, Q8_0_WORDS_PER_BLOCK,
         Q8K_4PLANE_WORDS_PER_HALF, ShaderModuleDescriptor, attention_push_constants, checked_grid,
         ensure_finite_f32, f32_slice_bytes, hadamard_norm_bits, prepare_shader_specs_parallel,
-        repack_coalesced_into_bytes, repack_coalesced_word_count, supports_32tok_gemm,
-        supports_splitk_gemv, u32_slice_bytes, validate_matrix,
+        repack_coalesced_into_bytes, repack_coalesced_word_count,
+        should_use_gate_up_swiglu_splitk_limits, supports_32tok_gemm, supports_splitk_gemv,
+        u32_slice_bytes, validate_matrix,
     },
     hash_bytes, hash_str, hash_u32, hash_u64, hash_usize, select_attention_plan, spirv,
 };
@@ -361,14 +362,20 @@ pub struct VulkanLayerPipelines {
     swiglu_hadamard1024_q8_0_pinned_native: PipelineId,
     pq2_q8k_gate_up_swiglu_gemv_unpinned: PipelineId,
     pq2_q8k_gate_up_swiglu_gemv_pinned: PipelineId,
+    pq2_q8k_gate_up_swiglu_splitk_unpinned: PipelineId,
+    pq2_q8k_gate_up_swiglu_splitk_pinned: PipelineId,
     pq2_q8k_gate_up_swiglu_4tok_unpinned: PipelineId,
     pq2_q8k_gate_up_swiglu_4tok_pinned: PipelineId,
     pq2_q8_0_gate_up_swiglu_gemv_source: PipelineId,
     pq2_q8_0_gate_up_swiglu_gemv_pinned: PipelineId,
+    pq2_q8_0_gate_up_swiglu_splitk_source: PipelineId,
+    pq2_q8_0_gate_up_swiglu_splitk_pinned: PipelineId,
     pq2_q8_0_gate_up_swiglu_4tok_source: PipelineId,
     pq2_q8_0_gate_up_swiglu_4tok_pinned: PipelineId,
     ptq1_q8_0_gate_up_swiglu_gemv_source: PipelineId,
     ptq1_q8_0_gate_up_swiglu_gemv_pinned: PipelineId,
+    ptq1_q8_0_gate_up_swiglu_splitk_source: PipelineId,
+    ptq1_q8_0_gate_up_swiglu_splitk_pinned: PipelineId,
     ptq1_q8_0_gate_up_swiglu_4tok_source: PipelineId,
     ptq1_q8_0_gate_up_swiglu_4tok_pinned: PipelineId,
     fused_hadamard1024_q8_0_source: PipelineId,
@@ -431,7 +438,7 @@ struct PreparedLayerShaders {
     use_sdot: bool,
     use_wave64: bool,
     proj: PreparedProjectionShaders,
-    modules: [PreparedShaderSpec; 117],
+    modules: [PreparedShaderSpec; 123],
     shader_digests_sha256: String,
 }
 
@@ -479,7 +486,7 @@ impl VulkanLayerPipelines {
         hash_bytes(&mut hasher, b"proj_bundle:")?;
         hash_bytes(&mut hasher, proj.digest_sha256.as_bytes())?;
 
-        let descriptors: [ShaderModuleDescriptor; 117] = [
+        let descriptors: [ShaderModuleDescriptor; 123] = [
             (b"attn_qk_scores", 3, 8, |_, _| spirv::attn_qk_scores()),
             (b"attn_qk_scores_f16kv", 3, 8, |_, _| {
                 spirv::attn_qk_scores_f16kv()
@@ -673,6 +680,15 @@ impl VulkanLayerPipelines {
             (b"pq2_q8k_gate_up_swiglu_gemv_pinned", 4, 4, |sdot, _| {
                 spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(sdot, true, true)
             }),
+            (
+                b"pq2_q8k_gate_up_swiglu_splitk_unpinned",
+                4,
+                4,
+                |sdot, _| spirv::pq2_q8k_gate_up_swiglu_gemv_splitk(sdot, false, false),
+            ),
+            (b"pq2_q8k_gate_up_swiglu_splitk_pinned", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gate_up_swiglu_gemv_splitk(sdot, true, true)
+            }),
             (b"pq2_q8k_gate_up_swiglu_4tok_unpinned", 4, 4, |sdot, _| {
                 spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(sdot, false, false)
             }),
@@ -684,6 +700,12 @@ impl VulkanLayerPipelines {
             }),
             (b"pq2_q8_0_gate_up_swiglu_gemv_pinned", 4, 4, |sdot, _| {
                 spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced(sdot, true)
+            }),
+            (b"pq2_q8_0_gate_up_swiglu_splitk_source", 4, 4, |sdot, _| {
+                spirv::pq2_q8_0_gate_up_swiglu_gemv_splitk(sdot, false)
+            }),
+            (b"pq2_q8_0_gate_up_swiglu_splitk_pinned", 4, 4, |sdot, _| {
+                spirv::pq2_q8_0_gate_up_swiglu_gemv_splitk(sdot, true)
             }),
             (b"pq2_q8_0_gate_up_swiglu_4tok_source", 4, 4, |sdot, _| {
                 spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced(sdot, false)
@@ -697,6 +719,18 @@ impl VulkanLayerPipelines {
             (b"ptq1_q8_0_gate_up_swiglu_gemv_pinned", 4, 4, |sdot, _| {
                 spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(sdot, true, true)
             }),
+            (
+                b"ptq1_q8_0_gate_up_swiglu_splitk_source",
+                4,
+                4,
+                |sdot, _| spirv::ptq1_q8_0_gate_up_swiglu_gemv_splitk(sdot, false, false),
+            ),
+            (
+                b"ptq1_q8_0_gate_up_swiglu_splitk_pinned",
+                4,
+                4,
+                |sdot, _| spirv::ptq1_q8_0_gate_up_swiglu_gemv_splitk(sdot, true, true),
+            ),
             (b"ptq1_q8_0_gate_up_swiglu_4tok_source", 4, 4, |sdot, _| {
                 spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(sdot, false, false)
             }),
@@ -1030,14 +1064,20 @@ impl VulkanLayerPipelines {
             swiglu_hadamard1024_q8_0_pinned_native,
             pq2_q8k_gate_up_swiglu_gemv_unpinned,
             pq2_q8k_gate_up_swiglu_gemv_pinned,
+            pq2_q8k_gate_up_swiglu_splitk_unpinned,
+            pq2_q8k_gate_up_swiglu_splitk_pinned,
             pq2_q8k_gate_up_swiglu_4tok_unpinned,
             pq2_q8k_gate_up_swiglu_4tok_pinned,
             pq2_q8_0_gate_up_swiglu_gemv_source,
             pq2_q8_0_gate_up_swiglu_gemv_pinned,
+            pq2_q8_0_gate_up_swiglu_splitk_source,
+            pq2_q8_0_gate_up_swiglu_splitk_pinned,
             pq2_q8_0_gate_up_swiglu_4tok_source,
             pq2_q8_0_gate_up_swiglu_4tok_pinned,
             ptq1_q8_0_gate_up_swiglu_gemv_source,
             ptq1_q8_0_gate_up_swiglu_gemv_pinned,
+            ptq1_q8_0_gate_up_swiglu_splitk_source,
+            ptq1_q8_0_gate_up_swiglu_splitk_pinned,
             ptq1_q8_0_gate_up_swiglu_4tok_source,
             ptq1_q8_0_gate_up_swiglu_4tok_pinned,
             fused_hadamard1024_q8_0_source,
@@ -1084,7 +1124,7 @@ impl VulkanLayerPipelines {
             vocab_argmax_stage1,
             vocab_argmax_stage2,
             residual_project,
-        ]: [PipelineId; 117] = ids
+        ]: [PipelineId; 123] = ids
             .try_into()
             .map_err(|_| Error::InvalidInput("layer pipeline count mismatch".to_owned()))?;
 
@@ -1153,14 +1193,20 @@ impl VulkanLayerPipelines {
             swiglu_hadamard1024_q8_0_pinned_native,
             pq2_q8k_gate_up_swiglu_gemv_unpinned,
             pq2_q8k_gate_up_swiglu_gemv_pinned,
+            pq2_q8k_gate_up_swiglu_splitk_unpinned,
+            pq2_q8k_gate_up_swiglu_splitk_pinned,
             pq2_q8k_gate_up_swiglu_4tok_unpinned,
             pq2_q8k_gate_up_swiglu_4tok_pinned,
             pq2_q8_0_gate_up_swiglu_gemv_source,
             pq2_q8_0_gate_up_swiglu_gemv_pinned,
+            pq2_q8_0_gate_up_swiglu_splitk_source,
+            pq2_q8_0_gate_up_swiglu_splitk_pinned,
             pq2_q8_0_gate_up_swiglu_4tok_source,
             pq2_q8_0_gate_up_swiglu_4tok_pinned,
             ptq1_q8_0_gate_up_swiglu_gemv_source,
             ptq1_q8_0_gate_up_swiglu_gemv_pinned,
+            ptq1_q8_0_gate_up_swiglu_splitk_source,
+            ptq1_q8_0_gate_up_swiglu_splitk_pinned,
             ptq1_q8_0_gate_up_swiglu_4tok_source,
             ptq1_q8_0_gate_up_swiglu_4tok_pinned,
             fused_hadamard1024_q8_0_source,
@@ -5830,27 +5876,35 @@ impl VulkanBatchedGraphExecutor {
         &self,
         encoding: WeightEncoding,
         tokens: usize,
+        splitk: bool,
     ) -> Option<PipelineId> {
         let single_token = tokens == 1;
+        let use_splitk = single_token && splitk;
         let pinned = self.resolved_pinned_arithmetic;
         match encoding {
-            WeightEncoding::Pq2Q8k => Some(match (single_token, pinned) {
-                (true, false) => self.pipelines.pq2_q8k_gate_up_swiglu_gemv_unpinned,
-                (true, true) => self.pipelines.pq2_q8k_gate_up_swiglu_gemv_pinned,
-                (false, false) => self.pipelines.pq2_q8k_gate_up_swiglu_4tok_unpinned,
-                (false, true) => self.pipelines.pq2_q8k_gate_up_swiglu_4tok_pinned,
+            WeightEncoding::Pq2Q8k => Some(match (single_token, use_splitk, pinned) {
+                (true, true, false) => self.pipelines.pq2_q8k_gate_up_swiglu_splitk_unpinned,
+                (true, true, true) => self.pipelines.pq2_q8k_gate_up_swiglu_splitk_pinned,
+                (true, false, false) => self.pipelines.pq2_q8k_gate_up_swiglu_gemv_unpinned,
+                (true, false, true) => self.pipelines.pq2_q8k_gate_up_swiglu_gemv_pinned,
+                (false, _, false) => self.pipelines.pq2_q8k_gate_up_swiglu_4tok_unpinned,
+                (false, _, true) => self.pipelines.pq2_q8k_gate_up_swiglu_4tok_pinned,
             }),
-            WeightEncoding::Pq2Q8_0 => Some(match (single_token, pinned) {
-                (true, false) => self.pipelines.pq2_q8_0_gate_up_swiglu_gemv_source,
-                (true, true) => self.pipelines.pq2_q8_0_gate_up_swiglu_gemv_pinned,
-                (false, false) => self.pipelines.pq2_q8_0_gate_up_swiglu_4tok_source,
-                (false, true) => self.pipelines.pq2_q8_0_gate_up_swiglu_4tok_pinned,
+            WeightEncoding::Pq2Q8_0 => Some(match (single_token, use_splitk, pinned) {
+                (true, true, false) => self.pipelines.pq2_q8_0_gate_up_swiglu_splitk_source,
+                (true, true, true) => self.pipelines.pq2_q8_0_gate_up_swiglu_splitk_pinned,
+                (true, false, false) => self.pipelines.pq2_q8_0_gate_up_swiglu_gemv_source,
+                (true, false, true) => self.pipelines.pq2_q8_0_gate_up_swiglu_gemv_pinned,
+                (false, _, false) => self.pipelines.pq2_q8_0_gate_up_swiglu_4tok_source,
+                (false, _, true) => self.pipelines.pq2_q8_0_gate_up_swiglu_4tok_pinned,
             }),
-            WeightEncoding::Ptq1Q8_0 => Some(match (single_token, pinned) {
-                (true, false) => self.pipelines.ptq1_q8_0_gate_up_swiglu_gemv_source,
-                (true, true) => self.pipelines.ptq1_q8_0_gate_up_swiglu_gemv_pinned,
-                (false, false) => self.pipelines.ptq1_q8_0_gate_up_swiglu_4tok_source,
-                (false, true) => self.pipelines.ptq1_q8_0_gate_up_swiglu_4tok_pinned,
+            WeightEncoding::Ptq1Q8_0 => Some(match (single_token, use_splitk, pinned) {
+                (true, true, false) => self.pipelines.ptq1_q8_0_gate_up_swiglu_splitk_source,
+                (true, true, true) => self.pipelines.ptq1_q8_0_gate_up_swiglu_splitk_pinned,
+                (true, false, false) => self.pipelines.ptq1_q8_0_gate_up_swiglu_gemv_source,
+                (true, false, true) => self.pipelines.ptq1_q8_0_gate_up_swiglu_gemv_pinned,
+                (false, _, false) => self.pipelines.ptq1_q8_0_gate_up_swiglu_4tok_source,
+                (false, _, true) => self.pipelines.ptq1_q8_0_gate_up_swiglu_4tok_pinned,
             }),
             WeightEncoding::Q8_0 | WeightEncoding::F32 => None,
         }
@@ -6012,7 +6066,16 @@ impl VulkanBatchedGraphExecutor {
         {
             return Ok(false);
         }
-        let Some(pipe) = self.select_fused_ffn_gate_up_swiglu_pipe(ffn_gate.encoding, tokens)
+        let blocks_per_row = ffn_gate.cols / 128;
+        let splitk = should_use_gate_up_swiglu_splitk_limits(
+            &self.device.capabilities().compute_limits,
+            tokens,
+            ffn_gate.cols,
+            ffn_gate.rows,
+            blocks_per_row,
+        );
+        let Some(pipe) =
+            self.select_fused_ffn_gate_up_swiglu_pipe(ffn_gate.encoding, tokens, splitk)
         else {
             return Ok(false);
         };
@@ -6020,7 +6083,6 @@ impl VulkanBatchedGraphExecutor {
             self.prepare_fused_ffn_activation(src_buf, ffn_gate, mid_buf, tokens, prequantized)?;
         let rows_u32 = u32::try_from(ffn_gate.rows)
             .map_err(|_| Error::ResourceLimit("projection rows exceed u32".to_owned()))?;
-        let blocks_per_row = ffn_gate.cols / 128;
         let blocks_u32 = u32::try_from(blocks_per_row)
             .map_err(|_| Error::ResourceLimit("blocks_per_row exceed u32".to_owned()))?;
         let tokens_u32 = u32::try_from(tokens)
@@ -10225,6 +10287,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Validates 5-family Hadamard adapter preparation, scratch allocation, and executor identities."
+    )]
     fn five_family_hadamard_npu_friendly_adapter_prepares_bytes_scratch_and_identities()
     -> Result<(), Error> {
         let geometry = GraphGeometry {
@@ -11447,8 +11513,8 @@ mod tests {
         let p_wave = VulkanLayerPipelines::prepare(false, true)?;
         let p_both = VulkanLayerPipelines::prepare(true, true)?;
 
-        assert_eq!(p_base.modules.len(), 117);
-        assert_eq!(p_both.modules.len(), 117);
+        assert_eq!(p_base.modules.len(), 123);
+        assert_eq!(p_both.modules.len(), 123);
         assert_eq!(
             p_both.shader_digests_sha256,
             VulkanLayerPipelines::prepare(true, true)?.shader_digests_sha256
@@ -11481,14 +11547,20 @@ mod tests {
             b"swiglu_hadamard1024_q8_0_pinned_native".as_slice(),
             b"pq2_q8k_gate_up_swiglu_gemv_unpinned".as_slice(),
             b"pq2_q8k_gate_up_swiglu_gemv_pinned".as_slice(),
+            b"pq2_q8k_gate_up_swiglu_splitk_unpinned".as_slice(),
+            b"pq2_q8k_gate_up_swiglu_splitk_pinned".as_slice(),
             b"pq2_q8k_gate_up_swiglu_4tok_unpinned".as_slice(),
             b"pq2_q8k_gate_up_swiglu_4tok_pinned".as_slice(),
             b"pq2_q8_0_gate_up_swiglu_gemv_source".as_slice(),
             b"pq2_q8_0_gate_up_swiglu_gemv_pinned".as_slice(),
+            b"pq2_q8_0_gate_up_swiglu_splitk_source".as_slice(),
+            b"pq2_q8_0_gate_up_swiglu_splitk_pinned".as_slice(),
             b"pq2_q8_0_gate_up_swiglu_4tok_source".as_slice(),
             b"pq2_q8_0_gate_up_swiglu_4tok_pinned".as_slice(),
             b"ptq1_q8_0_gate_up_swiglu_gemv_source".as_slice(),
             b"ptq1_q8_0_gate_up_swiglu_gemv_pinned".as_slice(),
+            b"ptq1_q8_0_gate_up_swiglu_splitk_source".as_slice(),
+            b"ptq1_q8_0_gate_up_swiglu_splitk_pinned".as_slice(),
             b"ptq1_q8_0_gate_up_swiglu_4tok_source".as_slice(),
             b"ptq1_q8_0_gate_up_swiglu_4tok_pinned".as_slice(),
             b"add_rms_norm_hadamard1024_q8k_pinned".as_slice(),

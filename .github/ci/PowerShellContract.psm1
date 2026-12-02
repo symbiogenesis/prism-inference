@@ -22,6 +22,14 @@ function Assert-ParameterContract {
 }
 
 function Assert-PrismPowerShellContract {
+    <#
+    .SYNOPSIS
+    Validates the PowerShell source contract against a parsed syntax tree.
+    .PARAMETER ScriptAst
+    The successfully parsed script or module syntax tree.
+    .PARAMETER Path
+    The source path used for extension checks and diagnostics.
+    #>
     [CmdletBinding()]
     [OutputType([void])]
     param(

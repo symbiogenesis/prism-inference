@@ -28,7 +28,7 @@ function Assert-ReceiptDirectory {
     return $full
 }
 
-function Assert-NoUnexpectedReceiptFields {
+function Assert-ReceiptFieldSet {
     [CmdletBinding()]
     [OutputType([void])]
     param([Parameter(Mandatory)][Collections.IDictionary]$Value, [Parameter(Mandatory)][string[]]$Fields)
@@ -46,7 +46,7 @@ function Assert-PublicReceipt {
         [Parameter(Mandatory)][string]$RunAttempt
     )
     if ($Name -ceq 'hosted-build.json') {
-        Assert-NoUnexpectedReceiptFields -Value $Value -Fields @('schemaVersion', 'repository', 'revision', 'gitRef', 'workflowPath', 'runId', 'runAttempt',
+        Assert-ReceiptFieldSet -Value $Value -Fields @('schemaVersion', 'repository', 'revision', 'gitRef', 'workflowPath', 'runId', 'runAttempt',
             'architecture', 'modelExecuted', 'scope', 'runnerOwnerRevision', 'ownerSourceSha256', 'compilerIdentity', 'files')
         if ($Value.schemaVersion -ne 2 -or $Value.repository -cne 'symbiogenesis/prism-inference' -or
             $Value.revision -cne $Revision -or $Value.gitRef -cne 'refs/heads/main' -or
@@ -55,7 +55,7 @@ function Assert-PublicReceipt {
             throw 'The hosted receipt does not bind this execution.'
         }
         foreach ($file in $Value.files) {
-            Assert-NoUnexpectedReceiptFields -Value $file -Fields @('name', 'bytes', 'sha256')
+            Assert-ReceiptFieldSet -Value $file -Fields @('name', 'bytes', 'sha256')
             if ($file.name -cnotin @('private-service-check.exe', 'private-service-owner.exe')) { throw 'Unexpected hosted file.' }
         }
         return
@@ -66,7 +66,7 @@ function Assert-PublicReceipt {
     }
     switch -CaseSensitive ($Name) {
         'host.json' {
-            Assert-NoUnexpectedReceiptFields -Value $Value -Fields @('schemaVersion', 'status', 'stage', 'repository', 'harnessRevision', 'gitRef', 'runId', 'runAttempt',
+            Assert-ReceiptFieldSet -Value $Value -Fields @('schemaVersion', 'status', 'stage', 'repository', 'harnessRevision', 'gitRef', 'runId', 'runAttempt',
                 'workflowPath', 'artifactId', 'artifactName', 'artifactDigest', 'runnerOwnerRevision', 'jobStartedUtc', 'wholeOwnerMaximumSeconds',
                 'ownerWorkSeconds', 'ownerProcessTotalSeconds', 'postWorkProcessReserveSeconds', 'retainedIntakeReserveSeconds', 'cpu', 'architecture',
                 'os', 'ownerElapsedSeconds', 'jobElapsedSeconds', 'ownerSoftSeconds', 'ownerHardSeconds', 'ownerExitCode', 'defaultPromotionQualified')
@@ -76,20 +76,20 @@ function Assert-PublicReceipt {
             }
         }
         'owner.json' {
-            Assert-NoUnexpectedReceiptFields -Value $Value -Fields @('schemaVersion', 'status', 'harnessRevision', 'runnerOwnerRevision', 'aggregateOwnerAllowanceSeconds',
+            Assert-ReceiptFieldSet -Value $Value -Fields @('schemaVersion', 'status', 'harnessRevision', 'runnerOwnerRevision', 'aggregateOwnerAllowanceSeconds',
                 'elapsedMilliseconds', 'profile', 'rowWorkersRequested', 'releasedFilesAndArchiveVerified', 'authenticatedOwnedReadiness', 'ownedJobEmpty',
                 'listenersReleased', 'checkerSucceeded', 'separateJsonlWorkerExecuted', 'activeGraphCancellationQualified', 'completeStateRollbackQualified',
                 'defaultPromotionQualified', 'testedRuntime')
             if ($Value.harnessRevision -cne $Revision) { throw 'The owner receipt does not bind this source.' }
             if ($Value.Contains('testedRuntime')) {
-                Assert-NoUnexpectedReceiptFields -Value $Value.testedRuntime -Fields @('revision', 'version', 'archiveSha256', 'serverSha256', 'workerSha256')
+                Assert-ReceiptFieldSet -Value $Value.testedRuntime -Fields @('revision', 'version', 'archiveSha256', 'serverSha256', 'workerSha256')
             }
         }
         'service.json' {
-            Assert-NoUnexpectedReceiptFields -Value $Value -Fields @('schemaVersion', 'status', 'completedSteps', 'readiness', 'scope', 'fullStateNumericalParityQualified',
+            Assert-ReceiptFieldSet -Value $Value -Fields @('schemaVersion', 'status', 'completedSteps', 'readiness', 'scope', 'fullStateNumericalParityQualified',
                 'performanceQualified', 'activeGraphCancellationQualified', 'completeStateRollbackQualified', 'processOwnershipQualified', 'defaultPromotionQualified')
             if ($null -ne $Value.readiness) {
-                Assert-NoUnexpectedReceiptFields -Value $Value.readiness -Fields @('modelSha256', 'templateSha256', 'adapterSha256', 'seed', 'contextTokens',
+                Assert-ReceiptFieldSet -Value $Value.readiness -Fields @('modelSha256', 'templateSha256', 'adapterSha256', 'seed', 'contextTokens',
                     'weightRepresentation', 'servingStatePolicy')
             }
         }

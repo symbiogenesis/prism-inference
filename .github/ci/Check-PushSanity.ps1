@@ -53,8 +53,8 @@ function Invoke-PushCheckerRepair {
     if (-not $supervisor -and $env:LOCALAPPDATA) {
         foreach ($product in @('SnapdragonBonsai', 'SwiftBonsai2')) {
             $build = Join-Path $env:LOCALAPPDATA "$product/build/maintenance"
-            foreach ($profile in @('aarch64-pc-windows-msvc/release', 'release')) {
-                $candidate = Join-Path $build "$profile/bonsai-tools.exe"
+            foreach ($cargoProfile in @('aarch64-pc-windows-msvc/release', 'release')) {
+                $candidate = Join-Path $build "$cargoProfile/bonsai-tools.exe"
                 if (Test-Path -LiteralPath $candidate -PathType Leaf) { $supervisor = $candidate; break }
             }
             if ($supervisor) { break }

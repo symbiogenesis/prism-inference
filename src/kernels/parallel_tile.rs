@@ -652,7 +652,11 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
 
+    #[test]
+    fn prefill_tiles_match_serial_zero_ulp_and_errors() -> Result<()> {
         let serial = RowParallelism::default();
         let parallel = RowParallelism::new(4)?;
         let rows = 132_usize;
@@ -714,7 +718,19 @@ mod tests {
                     p.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
                 );
             }
+        }
+        Ok(())
+    }
 
+    #[test]
+    fn prefill_tiles_preserve_serial_error_order() -> Result<()> {
+        let serial = RowParallelism::default();
+        let parallel = RowParallelism::new(4)?;
+        let rows = 132_usize;
+        let data: Vec<u8> = (0..rows)
+            .map(|r| u8::try_from((r * 7 + 3) % 251).unwrap_or(0))
+            .collect();
+        for tokens in [1_usize, 4, 8, 16] {
             let mut serial_err_out: Vec<Vec<f32>> =
                 (0..tokens).map(|_| Vec::with_capacity(rows)).collect();
             let mut parallel_err_out: Vec<Vec<f32>> =

@@ -18,6 +18,7 @@ struct SiblingTask<'a, const TOKENS: usize> {
 impl RowParallelism {
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "Keep bounded sibling borrows, joined cancellation and ordered failures together."
     )]
     pub(in crate::kernels) fn fill_tile_siblings_four_rows<const TOKENS: usize>(
@@ -262,33 +263,33 @@ mod work_factor_tests {
             }))
         };
         for tokens in [1_usize, 4, 8, 16] {
-            let mut s_out: [Vec<Vec<f32>>; 3] = std::array::from_fn(|g| {
+            let mut serial_outputs: [Vec<Vec<f32>>; 3] = std::array::from_fn(|g| {
                 (0..tokens)
                     .map(|_| Vec::with_capacity(data[g].len()))
                     .collect()
             });
-            let mut p_out: [Vec<Vec<f32>>; 3] = std::array::from_fn(|g| {
+            let mut parallel_outputs: [Vec<Vec<f32>>; 3] = std::array::from_fn(|g| {
                 (0..tokens)
                     .map(|_| Vec::with_capacity(data[g].len()))
                     .collect()
             });
             let (mut sb, mut pb) = (0, 0);
-            let [sa, sb_out, sc] = &mut s_out;
+            let [sa, sb_vec, sc] = &mut serial_outputs;
             serial.fill_tile_siblings_four_rows::<16>(
                 &slices,
                 1,
-                &mut [sa, sb_out, sc],
+                &mut [sa, sb_vec, sc],
                 &mut sb,
                 &|| Ok(()),
                 dot8,
                 dot4,
                 dot1,
             )?;
-            let [pa, pb_out, pc] = &mut p_out;
+            let [pa, pb_vec, pc] = &mut parallel_outputs;
             parallel.fill_tile_siblings_four_rows::<16>(
                 &slices,
                 1,
-                &mut [pa, pb_out, pc],
+                &mut [pa, pb_vec, pc],
                 &mut pb,
                 &|| Ok(()),
                 dot8,
@@ -296,7 +297,7 @@ mod work_factor_tests {
                 dot1,
             )?;
             assert_eq!(sb, pb);
-            for (s_group, p_group) in s_out.iter().zip(&p_out) {
+            for (s_group, p_group) in serial_outputs.iter().zip(&parallel_outputs) {
                 for (s, p) in s_group.iter().zip(p_group) {
                     assert_eq!(
                         s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),

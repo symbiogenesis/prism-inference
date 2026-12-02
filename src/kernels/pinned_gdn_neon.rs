@@ -246,12 +246,12 @@ fn dot_two_rows_two_tokens(
         .zip(v0_chunks)
         .zip(v1_chunks)
     {
-        for (r, st_block) in [st0_block, st1_block].into_iter().enumerate() {
+        for (r, st_block) in [(0_usize, st0_block), (1_usize, st1_block)] {
             let s0 = f32x4::from_slice(neon, &st_block[0..4]);
             let s1 = f32x4::from_slice(neon, &st_block[4..8]);
             let s2 = f32x4::from_slice(neon, &st_block[8..12]);
             let s3 = f32x4::from_slice(neon, &st_block[12..16]);
-            for (t, vb) in [v0_block, v1_block].into_iter().enumerate() {
+            for (t, vb) in [(0_usize, v0_block), (1_usize, v1_block)] {
                 let x0 = f32x4::from_slice(neon, &vb[0..4]);
                 let x1 = f32x4::from_slice(neon, &vb[4..8]);
                 let x2 = f32x4::from_slice(neon, &vb[8..12]);
@@ -2271,7 +2271,7 @@ pub(super) fn gdn_wy_update_eight_rows_token_major(
     let mut rows = [m0, m1, m2, m3, m4, m5, m6, m7];
     for b in 0..vec8_blocks {
         let offset = b * 8;
-        let mut acc: [[f32x4<Neon>; 2]; 8] = if let Some(states) = states {
+        let mut acc: [[f32x4<Neon>; 2]; 8] = states.map_or([[zero; 2]; 8], |states| {
             std::array::from_fn(|r| {
                 let s = &states[r][offset..offset + 8];
                 [
@@ -2279,9 +2279,7 @@ pub(super) fn gdn_wy_update_eight_rows_token_major(
                     scale_vec * f32x4::from_slice(neon, &s[4..8]),
                 ]
             })
-        } else {
-            [[zero; 2]; 8]
-        };
+        });
         for (prior, input) in inputs[..count].iter().enumerate() {
             let kb = &input.key[offset..offset + 8];
             let k0 = f32x4::from_slice(neon, &kb[0..4]);
@@ -2303,13 +2301,11 @@ pub(super) fn gdn_wy_update_eight_rows_token_major(
     let vec4_blocks = width / 4;
     for b in (vec8_blocks * 2)..vec4_blocks {
         let offset = b * 4;
-        let mut a: [f32x4<Neon>; 8] = if let Some(states) = states {
+        let mut a: [f32x4<Neon>; 8] = states.map_or([zero; 8], |states| {
             std::array::from_fn(|r| {
                 scale_vec * f32x4::from_slice(neon, &states[r][offset..offset + 4])
             })
-        } else {
-            [zero; 8]
-        };
+        });
         for (prior, input) in inputs[..count].iter().enumerate() {
             let k = f32x4::from_slice(neon, &input.key[offset..offset + 4]);
             let sd_row = &scaled_deltas[prior];
@@ -2327,10 +2323,7 @@ pub(super) fn gdn_wy_update_eight_rows_token_major(
     if rem_start < width {
         for (r, out_row) in rows.iter_mut().enumerate() {
             for (idx, out_elem) in out_row.iter_mut().enumerate().take(width).skip(rem_start) {
-                let mut acc = match states {
-                    Some(states) => last_cumulative * states[r][idx],
-                    None => 0.0,
-                };
+                let mut acc = states.map_or(0.0, |states| last_cumulative * states[r][idx]);
                 for (prior, input) in inputs[..count].iter().enumerate() {
                     acc += scaled_deltas[prior][r] * input.key[idx];
                 }

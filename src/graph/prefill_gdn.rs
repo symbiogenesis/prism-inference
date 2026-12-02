@@ -1297,6 +1297,7 @@ pub(super) fn recurrent_tile<'a>(
         tile,
         executor,
         None,
+        true,
     )
 }
 
@@ -1337,6 +1338,7 @@ pub(super) fn recurrent_tile_folded<'a>(
         tile,
         executor,
         Some(folded),
+        true,
     )
 }
 
@@ -1353,6 +1355,376 @@ fn gdn_decay_beta(raw_alpha: f32, raw_beta: f32, time_bias: f32, decay_weight: f
         (1.0 + activation.exp()).ln()
     };
     ((softplus * decay_weight).exp(), sigmoid(raw_beta))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared single-head Conv1d + SiLU (+ optional L2) helper for both fused and unfused head-major paths."
+)]
+fn run_conv_head_major(
+    head: usize,
+    is_qk: bool,
+    hist_slice: &[f32],
+    head_conv: &mut [f32],
+    head_out: &mut [f32],
+    mixed_ref: &[Vec<f32>],
+    layer: &RecurrentAttention,
+    geometry: &Geometry,
+    arithmetic: Arithmetic,
+    width: usize,
+    hist_width: usize,
+    head_coeff: usize,
+) -> Result<()> {
+    let c_slice = layer
+        .convolution
+        .range(head * head_coeff..(head + 1) * head_coeff);
+    if matches!(arithmetic, Arithmetic::PinnedSwift) {
+        if is_qk {
+            crate::kernels::pinned_convolution::step_silu_clamped_l2_token_rows_from_coefficients(
+                hist_slice,
+                head_conv,
+                mixed_ref,
+                &(head * width..(head + 1) * width),
+                c_slice,
+                geometry.convolution,
+                geometry.epsilon,
+                head_out,
+            )?;
+        } else {
+            crate::kernels::pinned_convolution::step_silu_token_rows_from_coefficients(
+                hist_slice,
+                head_conv,
+                mixed_ref,
+                &(head * width..(head + 1) * width),
+                c_slice,
+                geometry.convolution,
+                head_out,
+            )?;
+        }
+    } else {
+        for (token, token_mixed) in mixed_ref.iter().enumerate() {
+            head_out[token * width..(token + 1) * width]
+                .copy_from_slice(&token_mixed[head * width..(head + 1) * width]);
+        }
+        for head_mixed in head_out.chunks_exact_mut(width) {
+            for (channel, value) in head_mixed.iter_mut().enumerate() {
+                let projected = *value;
+                let start = channel * hist_width;
+                let coefficients = &c_slice.source()
+                    [channel * geometry.convolution..(channel + 1) * geometry.convolution];
+                *value = arithmetic.convolution_row(
+                    &head_conv[start..start + hist_width],
+                    projected,
+                    coefficients,
+                )?;
+                head_conv[start..start + hist_width].rotate_left(1);
+                head_conv[start + hist_width - 1] = projected;
+            }
+            arithmetic.silu(head_mixed);
+        }
+        if is_qk {
+            for head_mixed in head_out.chunks_exact_mut(width) {
+                l2_norm(head_mixed, geometry.epsilon);
+            }
+        }
+    }
+    Ok(())
+}
+
+enum FusedConvTask<'a> {
+    QkAndDots {
+        key_head: usize,
+        q_hist: &'a [f32],
+        q_conv: &'a mut [f32],
+        q_out: &'a mut [f32],
+        k_hist: &'a [f32],
+        k_conv: &'a mut [f32],
+        k_out: &'a mut [f32],
+        key_dots: &'a mut [f32],
+        error: Option<crate::Error>,
+    },
+    Value {
+        head: usize,
+        v_hist: &'a [f32],
+        v_conv: &'a mut [f32],
+        v_out: &'a mut [f32],
+        error: Option<crate::Error>,
+    },
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Executes fused Q/K Conv1d + key_dots and V Conv1d tasks over one pool barrier."
+)]
+fn dispatch_fused_conv_tasks(
+    row_parallelism: &RowParallelism,
+    tasks: &mut [Option<FusedConvTask<'_>>],
+    mixed_ref: &[Vec<f32>],
+    layer: &RecurrentAttention,
+    geometry: &Geometry,
+    arithmetic: Arithmetic,
+    count: usize,
+    width: usize,
+    hist_width: usize,
+    head_coeff: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let ssm_keys = geometry.ssm_keys;
+    let cancelled = AtomicBool::new(false);
+    let mut cancellation: Option<crate::Error> = None;
+    row_parallelism.dispatch_tasks_with_wait(
+        tasks,
+        |_, slot| {
+            let Some(task) = slot.as_mut() else {
+                return;
+            };
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let result = match task {
+                FusedConvTask::QkAndDots {
+                    key_head,
+                    q_hist,
+                    q_conv,
+                    q_out,
+                    k_hist,
+                    k_conv,
+                    k_out,
+                    key_dots,
+                    ..
+                } => run_conv_head_major(
+                    *key_head,
+                    true,
+                    q_hist,
+                    q_conv,
+                    q_out,
+                    mixed_ref,
+                    layer,
+                    geometry,
+                    arithmetic,
+                    width,
+                    hist_width,
+                    head_coeff,
+                )
+                .and_then(|()| {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    run_conv_head_major(
+                        ssm_keys + *key_head,
+                        true,
+                        k_hist,
+                        k_conv,
+                        k_out,
+                        mixed_ref,
+                        layer,
+                        geometry,
+                        arithmetic,
+                        width,
+                        hist_width,
+                        head_coeff,
+                    )
+                })
+                .and_then(|()| {
+                    for (chunk_idx, dots) in key_dots
+                        .as_chunks_mut::<KEY_DOT_STRIDE>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        if cancelled.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let c_start = chunk_idx * WY_CHUNK_TOKENS;
+                        let c_end = (c_start + WY_CHUNK_TOKENS).min(count);
+                        fill_key_dots_from_head_major(
+                            arithmetic,
+                            &q_out[c_start * width..c_end * width],
+                            &k_out[c_start * width..c_end * width],
+                            c_end - c_start,
+                            width,
+                            dots,
+                        )?;
+                    }
+                    Ok(())
+                }),
+                FusedConvTask::Value {
+                    head,
+                    v_hist,
+                    v_conv,
+                    v_out,
+                    ..
+                } => run_conv_head_major(
+                    *head,
+                    false,
+                    v_hist,
+                    v_conv,
+                    v_out,
+                    mixed_ref,
+                    layer,
+                    geometry,
+                    arithmetic,
+                    width,
+                    hist_width,
+                    head_coeff,
+                ),
+            };
+            if let Err(err) = result {
+                match task {
+                    FusedConvTask::QkAndDots { error, .. } | FusedConvTask::Value { error, .. } => {
+                        *error = Some(err);
+                    }
+                }
+            }
+        },
+        || {
+            if cancellation.is_none()
+                && let Err(error) = check()
+            {
+                cancellation = Some(error);
+                cancelled.store(true, Ordering::Release);
+            }
+        },
+    )?;
+    if let Some(error) = cancellation {
+        return Err(error);
+    }
+    for slot in tasks.iter_mut() {
+        if let Some(FusedConvTask::QkAndDots { error, .. } | FusedConvTask::Value { error, .. }) =
+            slot
+            && let Some(err) = error.take()
+        {
+            return Err(err);
+        }
+    }
+    check()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Splits Q/K/V slices cleanly and builds LPT-ordered tasks for Conv1d + key_dots fusion."
+)]
+fn run_fused_conv_and_key_dots(
+    row_parallelism: &RowParallelism,
+    history: &[f32],
+    convolution: &mut [f32],
+    gdn_conv_outputs: &mut [f32],
+    gdn_key_dots: &mut [f32],
+    mixed_ref: &[Vec<f32>],
+    layer: &RecurrentAttention,
+    geometry: &Geometry,
+    arithmetic: Arithmetic,
+    count: usize,
+    width: usize,
+    hist_width: usize,
+    head_dot_stride: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    const FUSED_CONV_STACK_CAP: usize = 64;
+
+    let head_hist = width * hist_width;
+    let head_coeff = width * geometry.convolution;
+    let head_out_len = count * width;
+    let ssm_keys = geometry.ssm_keys;
+    let ssm_values = geometry.ssm_values;
+    let num_conv_heads = 2 * ssm_keys + ssm_values;
+    if history.len() != num_conv_heads * head_hist
+        || convolution.len() != history.len()
+        || gdn_conv_outputs.len() != num_conv_heads * head_out_len
+        || gdn_key_dots.len() != ssm_keys * head_dot_stride
+    {
+        return Err(invalid("fused Conv1d + key_dots buffer geometry mismatch"));
+    }
+
+    let q_hist_len = ssm_keys * head_hist;
+    let q_out_len = ssm_keys * head_out_len;
+    let (hist_q, hist_rest) = history.split_at(q_hist_len);
+    let (hist_k, hist_v) = hist_rest.split_at(q_hist_len);
+    let (conv_q, conv_rest) = convolution.split_at_mut(q_hist_len);
+    let (conv_k, conv_v) = conv_rest.split_at_mut(q_hist_len);
+    let (out_q, out_rest) = gdn_conv_outputs.split_at_mut(q_out_len);
+    let (out_k, out_v) = out_rest.split_at_mut(q_out_len);
+
+    let total_tasks = ssm_keys + ssm_values;
+    let mut stack_tasks: [Option<FusedConvTask<'_>>; FUSED_CONV_STACK_CAP] =
+        std::array::from_fn(|_| None);
+    let mut heap_tasks = Vec::new();
+    let tasks: &mut [Option<FusedConvTask<'_>>] = if total_tasks <= FUSED_CONV_STACK_CAP {
+        &mut stack_tasks[..total_tasks]
+    } else {
+        heap_tasks.try_reserve_exact(total_tasks)?;
+        heap_tasks.resize_with(total_tasks, || None);
+        &mut heap_tasks[..total_tasks]
+    };
+
+    let (qk_slots, v_slots) = tasks.split_at_mut(ssm_keys);
+    for (
+        key_head,
+        (
+            slot,
+            ((((((q_hist, q_conv), q_out), k_hist), k_conv), k_out), key_dots),
+        ),
+    ) in qk_slots
+        .iter_mut()
+        .zip(
+            hist_q
+                .chunks_exact(head_hist)
+                .zip(conv_q.chunks_exact_mut(head_hist))
+                .zip(out_q.chunks_exact_mut(head_out_len))
+                .zip(hist_k.chunks_exact(head_hist))
+                .zip(conv_k.chunks_exact_mut(head_hist))
+                .zip(out_k.chunks_exact_mut(head_out_len))
+                .zip(gdn_key_dots.chunks_exact_mut(head_dot_stride)),
+        )
+        .enumerate()
+    {
+        *slot = Some(FusedConvTask::QkAndDots {
+            key_head,
+            q_hist,
+            q_conv,
+            q_out,
+            k_hist,
+            k_conv,
+            k_out,
+            key_dots,
+            error: None,
+        });
+    }
+    for (val_head, (slot, ((v_hist, v_conv), v_out))) in v_slots
+        .iter_mut()
+        .zip(
+            hist_v
+                .chunks_exact(head_hist)
+                .zip(conv_v.chunks_exact_mut(head_hist))
+                .zip(out_v.chunks_exact_mut(head_out_len)),
+        )
+        .enumerate()
+    {
+        *slot = Some(FusedConvTask::Value {
+            head: 2 * ssm_keys + val_head,
+            v_hist,
+            v_conv,
+            v_out,
+            error: None,
+        });
+    }
+
+    dispatch_fused_conv_tasks(
+        row_parallelism,
+        tasks,
+        mixed_ref,
+        layer,
+        geometry,
+        arithmetic,
+        count,
+        width,
+        hist_width,
+        head_coeff,
+        check,
+    )
 }
 
 #[expect(
@@ -1376,6 +1748,7 @@ fn recurrent_tile_with_tape<'a>(
     tile: &mut TiledPrefill,
     mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
     mut folded: Option<&mut FoldedRecurrentLayerTape>,
+    allow_fused: bool,
 ) -> Result<()> {
     let (
         LayerState::Recurrent {
@@ -1437,6 +1810,20 @@ fn recurrent_tile_with_tape<'a>(
     let parallelize_conv = conv_aligned && tile.projector.row_parallelism().workers() > 1;
     let parallelize_post_conv = tile.projector.row_parallelism().workers() > 1 && count > 1;
     let conv_head_major = conv_aligned && count > 1;
+    let chunkwise = tile.chunkwise_gdn && folded.is_none();
+    let wy_chunks = if chunkwise {
+        count.div_ceil(WY_CHUNK_TOKENS)
+    } else {
+        1
+    };
+    let head_dot_stride = wy_chunks * KEY_DOT_STRIDE;
+    let use_shared_key_dots =
+        chunkwise && width > 0 && geometry.ssm_values > geometry.ssm_keys && geometry.ssm_keys > 0;
+    let fuse_conv_key_dots = allow_fused
+        && conv_head_major
+        && use_shared_key_dots
+        && folded.is_none()
+        && geometry.convolution_width() == (2 * geometry.ssm_keys + geometry.ssm_values) * width;
     if let Some(layer_tape) = folded.as_deref_mut() {
         layer_tape.capture_raw_conv(&tile.mixed[..count])?;
     }
@@ -1459,75 +1846,56 @@ fn recurrent_tile_with_tape<'a>(
         let qk_heads = (2 * geometry.key_width()) / width;
         resize_into(num_conv_heads * head_out_len, &mut tile.gdn_conv_outputs)?;
         let mixed_ref: &[Vec<f32>] = &tile.mixed[..count];
-        tile.projector.row_parallelism().update_paired_chunks(
-            convolution,
-            head_hist,
-            &mut tile.gdn_conv_outputs,
-            head_out_len,
-            |base_head, conv_chunk, out_chunk| {
-                for (offset, (head_conv, head_out)) in conv_chunk
-                    .chunks_exact_mut(head_hist)
-                    .zip(out_chunk.chunks_exact_mut(head_out_len))
-                    .enumerate()
-                {
-                    let head = base_head + offset;
-                    let c_slice = layer
-                        .convolution
-                        .range(head * head_coeff..(head + 1) * head_coeff);
-                    if matches!(arithmetic, Arithmetic::PinnedSwift) {
-                        if head < qk_heads {
-                            crate::kernels::pinned_convolution::step_silu_clamped_l2_token_rows_from_coefficients(
-                                &history[head * head_hist..(head + 1) * head_hist],
-                                head_conv,
-                                mixed_ref,
-                                &(head * width..(head + 1) * width),
-                                c_slice,
-                                geometry.convolution,
-                                geometry.epsilon,
-                                head_out,
-                            )?;
-                        } else {
-                            crate::kernels::pinned_convolution::step_silu_token_rows_from_coefficients(
-                                &history[head * head_hist..(head + 1) * head_hist],
-                                head_conv,
-                                mixed_ref,
-                                &(head * width..(head + 1) * width),
-                                c_slice,
-                                geometry.convolution,
-                                head_out,
-                            )?;
-                        }
-                    } else {
-                        for (token, token_mixed) in mixed_ref.iter().enumerate() {
-                            head_out[token * width..(token + 1) * width]
-                                .copy_from_slice(&token_mixed[head * width..(head + 1) * width]);
-                        }
-                        for head_mixed in head_out.chunks_exact_mut(width) {
-                            for (channel, value) in head_mixed.iter_mut().enumerate() {
-                                let projected = *value;
-                                let start = channel * hist_width;
-                                let coefficients = &c_slice.source()[channel * geometry.convolution
-                                    ..(channel + 1) * geometry.convolution];
-                                *value = arithmetic.convolution_row(
-                                    &head_conv[start..start + hist_width],
-                                    projected,
-                                    coefficients,
-                                )?;
-                                head_conv[start..start + hist_width].rotate_left(1);
-                                head_conv[start + hist_width - 1] = projected;
-                            }
-                            arithmetic.silu(head_mixed);
-                        }
-                        if head < qk_heads {
-                            for head_mixed in head_out.chunks_exact_mut(width) {
-                                l2_norm(head_mixed, geometry.epsilon);
-                            }
-                        }
+        if fuse_conv_key_dots {
+            resize_into(geometry.ssm_keys * head_dot_stride, &mut tile.gdn_key_dots)?;
+            run_fused_conv_and_key_dots(
+                tile.projector.row_parallelism(),
+                history,
+                convolution,
+                &mut tile.gdn_conv_outputs,
+                &mut tile.gdn_key_dots,
+                mixed_ref,
+                layer,
+                geometry,
+                arithmetic,
+                count,
+                width,
+                hist_width,
+                head_dot_stride,
+                check,
+            )?;
+        } else {
+            tile.projector.row_parallelism().update_paired_chunks(
+                convolution,
+                head_hist,
+                &mut tile.gdn_conv_outputs,
+                head_out_len,
+                |base_head, conv_chunk, out_chunk| {
+                    for (offset, (head_conv, head_out)) in conv_chunk
+                        .chunks_exact_mut(head_hist)
+                        .zip(out_chunk.chunks_exact_mut(head_out_len))
+                        .enumerate()
+                    {
+                        let head = base_head + offset;
+                        run_conv_head_major(
+                            head,
+                            head < qk_heads,
+                            &history[head * head_hist..(head + 1) * head_hist],
+                            head_conv,
+                            head_out,
+                            mixed_ref,
+                            layer,
+                            geometry,
+                            arithmetic,
+                            width,
+                            hist_width,
+                            head_coeff,
+                        )?;
                     }
-                }
-                Ok(())
-            },
-        )?;
+                    Ok(())
+                },
+            )?;
+        }
     } else {
         for token in 0..count {
             check()?;
@@ -1672,16 +2040,7 @@ fn recurrent_tile_with_tape<'a>(
             &tile.beta[..count],
         )?;
     }
-    let chunkwise = tile.chunkwise_gdn && folded.is_none();
-    let wy_chunks = if chunkwise {
-        count.div_ceil(WY_CHUNK_TOKENS)
-    } else {
-        1
-    };
-    let head_dot_stride = wy_chunks * KEY_DOT_STRIDE;
-    let use_shared_key_dots =
-        chunkwise && width > 0 && geometry.ssm_values > geometry.ssm_keys && geometry.ssm_keys > 0;
-    if use_shared_key_dots {
+    if use_shared_key_dots && !fuse_conv_key_dots {
         resize_into(geometry.ssm_keys * head_dot_stride, &mut tile.gdn_key_dots)?;
         let mixed_ref: &[Vec<f32>] = &tile.mixed[..count];
         let conv_ref: &[f32] = &tile.gdn_conv_outputs;
@@ -2939,6 +3298,610 @@ mod tests {
         assert_eq!(tape.carried_values.len(), 2 * tape.value_width);
         assert_eq!(tape.carried_decay.len(), 2 * tape.ssm_values);
         assert_eq!(tape.carried_beta.len(), 2 * tape.ssm_values);
+        Ok(())
+    }
+
+    fn make_pattern_rows(count: usize, width: usize, a: usize, b: usize, bias: f32) -> Vec<Vec<f32>> {
+        (0..count)
+            .map(|t| {
+                (0..width)
+                    .map(|c| {
+                        (f32::from(i8::try_from((t * a + c * b) % 17).unwrap_or(0)) - bias)
+                            * 0.03125
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exercises positive zero_state_init, -0.0 state/decay, and NaN/negative last_cumulative controls."
+    )]
+    fn chunkwise_zero_state_init_matches_source_zero_ulp_and_preserves_negative_nan_controls()
+    -> Result<()> {
+        for width in [8_usize, 12, 16, 20, 32] {
+            for count in [2_usize, 8, 32] {
+                let q = make_pattern_rows(count, width, 5, 3, 7.0);
+                let k = make_pattern_rows(count, width, 7, 11, 6.0);
+                let v = make_pattern_rows(count, width, 13, 5, 8.0);
+                for decay_mode in [0_u8, 1, 2] {
+                    let inputs: Vec<ChunkTokenInput<'_>> = (0..count)
+                        .map(|t| ChunkTokenInput {
+                            query: &q[t],
+                            key: &k[t],
+                            value: if decay_mode == 2 { &q[t] } else { &v[t] },
+                            decay: match decay_mode {
+                                1 if t + 1 == count => 0.0,
+                                2 if t + 1 == count => -0.0,
+                                _ => [0.875_f32, 0.75, 0.625, 0.5][t % 4],
+                            },
+                            beta: if decay_mode == 2 {
+                                0.0
+                            } else {
+                                [0.125_f32, 0.25, 0.375, 0.5][t % 4]
+                            },
+                        })
+                        .collect();
+
+                    for use_neg_zero_state in [false, true] {
+                        let mut previous = vec![0.0_f32; width * width];
+                        if use_neg_zero_state {
+                            previous[0] = -0.0;
+                        }
+                        let mut src_matrix = vec![f32::NAN; width * width];
+                        let mut src_out = vec![f32::NAN; count * width];
+                        chunkwise_head_into(
+                            Arithmetic::Source,
+                            &previous,
+                            &inputs,
+                            None,
+                            &mut src_matrix,
+                            &mut src_out,
+                        )?;
+
+                        let mut pin_matrix = vec![f32::NAN; width * width];
+                        let mut pin_out = vec![f32::NAN; count * width];
+                        chunkwise_head_into(
+                            Arithmetic::PinnedSwift,
+                            &previous,
+                            &inputs,
+                            None,
+                            &mut pin_matrix,
+                            &mut pin_out,
+                        )?;
+
+                        assert_eq!(
+                            pin_matrix.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                            src_matrix.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                            "zero_state_init matrix mismatch width={width} count={count} decay_mode={decay_mode} neg0={use_neg_zero_state}"
+                        );
+                        assert_eq!(
+                            pin_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                            src_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                            "zero_state_init output mismatch width={width} count={count} decay_mode={decay_mode} neg0={use_neg_zero_state}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Negative control on gdn_wy_update_eight_rows_token_major:
+        // NaN or negative last_cumulative must NOT skip state multiplication, while
+        // finite sign-positive last_cumulative with None matches Some(zero_states) at 0 ULP.
+        for width in [8_usize, 12, 16, 20, 31, 32] {
+            let zero_row = vec![0.0_f32; width];
+            let zero_states = [zero_row.as_slice(); 8];
+            let key_rows = make_pattern_rows(4, width, 3, 7, 5.0);
+            let dummy = vec![0.0_f32; width];
+            let inputs: Vec<ChunkTokenInput<'_>> = key_rows
+                .iter()
+                .map(|k| ChunkTokenInput {
+                    query: &dummy,
+                    key: k,
+                    value: &dummy,
+                    decay: 0.5,
+                    beta: 0.25,
+                })
+                .collect();
+            let mut scaled_deltas = [[0.0_f32; 8]; 32];
+            for (t, row) in scaled_deltas[..4].iter_mut().enumerate() {
+                for (r, slot) in row.iter_mut().enumerate() {
+                    *slot = f32::from(i8::try_from((t * 5 + r * 3) % 9).unwrap_or(0) - 4) * 0.0625;
+                }
+            }
+
+            for pos_cum in [0.0_f32, 0.75] {
+                let mut some_buf = vec![f32::NAN; 8 * width];
+                let mut none_buf = vec![f32::NAN; 8 * width];
+                let mut some_vec: Vec<&mut [f32]> = some_buf.chunks_exact_mut(width).collect();
+                let [s0, s1, s2, s3, s4, s5, s6, s7] = some_vec.as_mut_slice() else {
+                    return Err(invalid("bad slice split"));
+                };
+                let some_fin = crate::kernels::pinned_gdn::gdn_wy_update_eight_rows_token_major(
+                    Some(zero_states),
+                    pos_cum,
+                    &inputs,
+                    &scaled_deltas,
+                    [s0, s1, s2, s3, s4, s5, s6, s7],
+                );
+                let mut none_vec: Vec<&mut [f32]> = none_buf.chunks_exact_mut(width).collect();
+                let [n0, n1, n2, n3, n4, n5, n6, n7] = none_vec.as_mut_slice() else {
+                    return Err(invalid("bad slice split"));
+                };
+                let none_fin = crate::kernels::pinned_gdn::gdn_wy_update_eight_rows_token_major(
+                    None,
+                    pos_cum,
+                    &inputs,
+                    &scaled_deltas,
+                    [n0, n1, n2, n3, n4, n5, n6, n7],
+                );
+                assert_ne!(some_fin, Some(false));
+                assert_eq!(some_fin, none_fin);
+                assert_eq!(
+                    none_buf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    some_buf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "None vs Some(zero) mismatch width={width} pos_cum={pos_cum}"
+                );
+            }
+
+            // NaN last_cumulative with zero state + zero deltas must produce NaN (0.0 * NaN = NaN).
+            let zero_deltas = [[0.0_f32; 8]; 32];
+            let mut nan_buf = vec![0.0_f32; 8 * width];
+            let mut nan_vec: Vec<&mut [f32]> = nan_buf.chunks_exact_mut(width).collect();
+            let [a0, a1, a2, a3, a4, a5, a6, a7] = nan_vec.as_mut_slice() else {
+                return Err(invalid("bad slice split"));
+            };
+            let nan_fin = crate::kernels::pinned_gdn::gdn_wy_update_eight_rows_token_major(
+                Some(zero_states),
+                f32::NAN,
+                &inputs,
+                &zero_deltas,
+                [a0, a1, a2, a3, a4, a5, a6, a7],
+            );
+            assert!(nan_buf.iter().all(|v| v.is_nan()));
+            if let Some(finite) = nan_fin {
+                assert!(!finite);
+            }
+
+            // Negative last_cumulative with zero state + zero updates must preserve -0.0
+            // (whereas skipping state reads with None would produce +0.0).
+            let mut neg_buf = vec![0.0_f32; 8 * width];
+            let mut neg_vec: Vec<&mut [f32]> = neg_buf.chunks_exact_mut(width).collect();
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = neg_vec.as_mut_slice() else {
+                return Err(invalid("bad slice split"));
+            };
+            let _ = crate::kernels::pinned_gdn::gdn_wy_update_eight_rows_token_major(
+                Some(zero_states),
+                -1.0,
+                &inputs[..0],
+                &zero_deltas,
+                [b0, b1, b2, b3, b4, b5, b6, b7],
+            );
+            assert!(neg_buf.iter().all(|v| v.to_bits() == (-0.0_f32).to_bits()));
+
+            let mut none_neg_buf = vec![f32::NAN; 8 * width];
+            let mut none_neg_vec: Vec<&mut [f32]> = none_neg_buf.chunks_exact_mut(width).collect();
+            let [c0, c1, c2, c3, c4, c5, c6, c7] = none_neg_vec.as_mut_slice() else {
+                return Err(invalid("bad slice split"));
+            };
+            let _ = crate::kernels::pinned_gdn::gdn_wy_update_eight_rows_token_major(
+                None,
+                -1.0,
+                &inputs[..0],
+                &zero_deltas,
+                [c0, c1, c2, c3, c4, c5, c6, c7],
+            );
+            assert!(none_neg_buf.iter().all(|v| v.to_bits() == 0_u32));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chunkwise_gdn_non_multiple_widths_match_source_zero_ulp() -> Result<()> {
+        for width in [11_usize, 12, 19, 20, 24, 25, 28] {
+            let mut previous: Vec<f32> = (0..width * width)
+                .map(|i| {
+                    (f32::from(i8::try_from((i * 7) % 19).unwrap_or(0)) - 9.0) * 0.015_625
+                })
+                .collect();
+            previous[0] = -0.0;
+            previous[width * width - 1] = f32::from_bits(1);
+
+            for count in [2_usize, 7, 13, 32] {
+                let q = make_pattern_rows(count, width, 5, 9, 6.0);
+                let k = make_pattern_rows(count, width, 11, 3, 7.0);
+                let v = make_pattern_rows(count, width, 13, 7, 8.0);
+                let inputs: Vec<ChunkTokenInput<'_>> = (0..count)
+                    .map(|t| ChunkTokenInput {
+                        query: &q[t],
+                        key: &k[t],
+                        value: &v[t],
+                        decay: [0.9_f32, 0.8125, 0.75, 0.625][t % 4],
+                        beta: [0.125_f32, 0.25, 0.375, 0.5][t % 4],
+                    })
+                    .collect();
+                let mut src_matrix = vec![f32::NAN; width * width];
+                let mut src_out = vec![f32::NAN; count * width];
+                chunkwise_head_into(
+                    Arithmetic::Source,
+                    &previous,
+                    &inputs,
+                    None,
+                    &mut src_matrix,
+                    &mut src_out,
+                )?;
+                let mut pin_matrix = vec![f32::NAN; width * width];
+                let mut pin_out = vec![f32::NAN; count * width];
+                chunkwise_head_into(
+                    Arithmetic::PinnedSwift,
+                    &previous,
+                    &inputs,
+                    None,
+                    &mut pin_matrix,
+                    &mut pin_out,
+                )?;
+                assert_eq!(
+                    pin_matrix.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    src_matrix.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "non-multiple matrix mismatch width={width} count={count}"
+                );
+                assert_eq!(
+                    pin_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    src_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "non-multiple output mismatch width={width} count={count}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn f32_tensor(name: &str, cols: usize, rows: usize, seed: usize) -> crate::model::Tensor {
+        let mut bytes = Vec::with_capacity(cols * rows * 4);
+        for i in 0..cols * rows {
+            let val =
+                (f32::from(i8::try_from((i * 7 + seed) % 13).unwrap_or(0)) - 6.0) * 0.03125;
+            bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        crate::model::Tensor {
+            name: name.to_owned(),
+            dimensions: vec![cols, rows],
+            kind: 0,
+            data: std::sync::Arc::<[u8]>::from(bytes).into(),
+        }
+    }
+
+    fn build_recurrent_fixture(
+        arithmetic: Arithmetic,
+        ssm_keys: usize,
+        ssm_values: usize,
+        ssm_head: usize,
+    ) -> (Geometry, RecurrentAttention) {
+        let embedding = 32_usize;
+        let geometry = Geometry {
+            embedding,
+            feed_forward: 32,
+            heads: 1,
+            kv_heads: 1,
+            head: 32,
+            rope: 4,
+            rope_sections: [2, 0, 0, 0],
+            rope_base: 10_000.0,
+            epsilon: 1e-6,
+            ssm_head,
+            ssm_keys,
+            ssm_values,
+            convolution: 4,
+        };
+        let conv_width = geometry.convolution_width();
+        let coeffs: Vec<f32> = (0..conv_width * geometry.convolution)
+            .map(|i| (f32::from(i8::try_from(i % 11).unwrap_or(0)) - 5.0) * 0.0625)
+            .collect();
+        let layer = RecurrentAttention {
+            qkv: f32_tensor("qkv", embedding, conv_width, 1),
+            gate: f32_tensor("gate", embedding, geometry.value_width(), 2),
+            beta: f32_tensor("beta", embedding, ssm_values, 3),
+            alpha: f32_tensor("alpha", embedding, ssm_values, 4),
+            convolution: crate::kernels::pinned_convolution::Coefficients::new(
+                coeffs,
+                geometry.convolution,
+                matches!(arithmetic, Arithmetic::PinnedSwift),
+            ),
+            time_bias: (0..ssm_values)
+                .map(|i| (f32::from(u8::try_from(i % 5).unwrap_or(0)) - 2.0) * 0.125)
+                .collect(),
+            decay: (0..ssm_values)
+                .map(|i| f32::mul_add(f32::from(u8::try_from(i % 4).unwrap_or(0)), -0.0625, -0.25))
+                .collect(),
+            norm: vec![1.125; ssm_head],
+            output: f32_tensor("output", geometry.value_width(), embedding, 5),
+        };
+        (geometry, layer)
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Compares 64-task fused Conv1d + key_dots against unfused path across workers and tile sizes."
+    )]
+    fn fused_conv_and_key_dots_matches_unfused_zero_ulp() -> Result<()> {
+        #[cfg(feature = "parallel-rows")]
+        let worker_counts = [1_usize, 4];
+        #[cfg(not(feature = "parallel-rows"))]
+        let worker_counts = [1_usize];
+
+        for arithmetic in [Arithmetic::PinnedSwift, Arithmetic::Source] {
+            let (geometry, layer) = build_recurrent_fixture(arithmetic, 16, 48, 16);
+            let conv_hist_len = geometry.convolution_width() * (geometry.convolution - 1);
+            let matrix_len = geometry.ssm_values * geometry.ssm_head * geometry.ssm_head;
+            let initial_hist: Vec<f32> = (0..conv_hist_len)
+                .map(|i| (f32::from(i8::try_from(i % 9).unwrap_or(0)) - 4.0) * 0.0625)
+                .collect();
+            let initial_matrix: Vec<f32> = (0..matrix_len)
+                .map(|i| (f32::from(i8::try_from((i * 3) % 13).unwrap_or(0)) - 6.0) * 0.015_625)
+                .collect();
+
+            for count in [16_usize, 35] {
+                let mut ref_hist = Vec::new();
+                let mut ref_matrix = Vec::new();
+                let mut ref_attention = Vec::new();
+
+                for &workers in &worker_counts {
+                    for allow_fused in [false, true] {
+                        let parallelism = RowParallelism::new(workers)?;
+                        let max_w = geometry
+                            .embedding
+                            .max(geometry.convolution_width())
+                            .max(geometry.value_width());
+                        let mut tile = TiledPrefill::new(
+                            count,
+                            max_w,
+                            0,
+                            crate::kernels::MatvecBackend::Auto,
+                            parallelism.clone(),
+                        )?;
+                        tile.chunkwise_gdn = true;
+                        for (t, row) in tile.normalized[..count].iter_mut().enumerate() {
+                            row.resize(geometry.embedding, 0.0);
+                            for (c, slot) in row.iter_mut().enumerate() {
+                                *slot = (f32::from(i8::try_from((t * 5 + c * 3) % 15).unwrap_or(0))
+                                    - 7.0)
+                                    * 0.0625;
+                            }
+                        }
+                        let mut state = LayerState::Recurrent {
+                            convolution: initial_hist.clone(),
+                            matrix: initial_matrix.clone(),
+                        };
+                        let mut delta = LayerDelta::Recurrent {
+                            convolution: Vec::new(),
+                            matrix: Vec::new(),
+                        };
+                        let transforms = Transforms::default();
+                        let mut adapter_scratch = AdapterScratch::default();
+                        let mut projection_scratch = crate::kernels::MatvecScratch::default();
+                        projection_scratch.set_row_parallelism(parallelism);
+
+                        recurrent_tile_with_tape(
+                            &layer,
+                            &mut state,
+                            &mut delta,
+                            &geometry,
+                            arithmetic,
+                            &transforms,
+                            ActiveAdapters::default(),
+                            &mut adapter_scratch,
+                            &mut projection_scratch,
+                            TileReuse::default(),
+                            count,
+                            &|| Ok(()),
+                            &mut tile,
+                            None,
+                            None,
+                            allow_fused,
+                        )?;
+
+                        let LayerState::Recurrent {
+                            convolution: out_hist,
+                            matrix: out_matrix,
+                        } = state
+                        else {
+                            return Err(invalid("expected recurrent state"));
+                        };
+                        if !allow_fused && workers == 1 {
+                            ref_hist = out_hist;
+                            ref_matrix = out_matrix;
+                            ref_attention = tile.attention[..count].to_vec();
+                        } else {
+                            assert_eq!(
+                                out_hist.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                ref_hist.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                "history mismatch workers={workers} fused={allow_fused} count={count}"
+                            );
+                            assert_eq!(
+                                out_matrix.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                ref_matrix.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                "matrix mismatch workers={workers} fused={allow_fused} count={count}"
+                            );
+                            for (t, (act, exp)) in
+                                tile.attention[..count].iter().zip(&ref_attention).enumerate()
+                            {
+                                assert_eq!(
+                                    act.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                    exp.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                    "attention mismatch tok={t} workers={workers} fused={allow_fused} count={count}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies cancellation rollback, non-finite rollback, and subsequent clean recovery."
+    )]
+    fn fused_conv_and_key_dots_preserves_state_on_cancellation_and_nonfinite_rollback() -> Result<()>
+    {
+        #[cfg(feature = "parallel-rows")]
+        let workers = 4_usize;
+        #[cfg(not(feature = "parallel-rows"))]
+        let workers = 1_usize;
+
+        let (geometry, layer) = build_recurrent_fixture(Arithmetic::PinnedSwift, 16, 48, 16);
+        let count = 8_usize;
+        let conv_hist_len = geometry.convolution_width() * (geometry.convolution - 1);
+        let matrix_len = geometry.ssm_values * geometry.ssm_head * geometry.ssm_head;
+        let initial_hist = vec![0.125_f32; conv_hist_len];
+        let initial_matrix = vec![0.0625_f32; matrix_len];
+        let init_hist_bits: Vec<u32> = initial_hist.iter().map(|v| v.to_bits()).collect();
+        let init_mat_bits: Vec<u32> = initial_matrix.iter().map(|v| v.to_bits()).collect();
+
+        let parallelism = RowParallelism::new(workers)?;
+        let max_w = geometry
+            .embedding
+            .max(geometry.convolution_width())
+            .max(geometry.value_width());
+        let mut tile = TiledPrefill::new(
+            count,
+            max_w,
+            0,
+            crate::kernels::MatvecBackend::Auto,
+            parallelism.clone(),
+        )?;
+        tile.chunkwise_gdn = true;
+        let fill_clean = |tile: &mut TiledPrefill| {
+            for (t, row) in tile.normalized[..count].iter_mut().enumerate() {
+                row.resize(geometry.embedding, 0.0);
+                for (c, slot) in row.iter_mut().enumerate() {
+                    *slot = (f32::from(i8::try_from((t * 3 + c) % 11).unwrap_or(0)) - 5.0)
+                        * 0.0625;
+                }
+            }
+        };
+        fill_clean(&mut tile);
+
+        let mut state = LayerState::Recurrent {
+            convolution: initial_hist,
+            matrix: initial_matrix,
+        };
+        let mut delta = LayerDelta::Recurrent {
+            convolution: Vec::new(),
+            matrix: Vec::new(),
+        };
+        let transforms = Transforms::default();
+        let mut adapter_scratch = AdapterScratch::default();
+        let mut projection_scratch = crate::kernels::MatvecScratch::default();
+        projection_scratch.set_row_parallelism(parallelism);
+
+        // 1. Cancellation during fused dispatch leaves state uncommitted.
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let cancel_err = recurrent_tile(
+            &layer,
+            &mut state,
+            &mut delta,
+            &geometry,
+            Arithmetic::PinnedSwift,
+            &transforms,
+            ActiveAdapters::default(),
+            &mut adapter_scratch,
+            &mut projection_scratch,
+            TileReuse::default(),
+            count,
+            &|| {
+                if checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 4 {
+                    Err(invalid("cancelled fused gdn"))
+                } else {
+                    Ok(())
+                }
+            },
+            &mut tile,
+            None,
+        );
+        assert_eq!(
+            cancel_err.map_err(|e| e.to_string()),
+            Err("cancelled fused gdn".to_owned())
+        );
+        if let LayerState::Recurrent {
+            convolution,
+            matrix,
+        } = &state
+        {
+            assert_eq!(
+                convolution.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                init_hist_bits
+            );
+            assert_eq!(
+                matrix.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                init_mat_bits
+            );
+        }
+
+        // 2. Non-finite input propagating through fused Conv1d + key_dots leaves state uncommitted.
+        tile.normalized[3][0] = f32::NAN;
+        let nan_err = recurrent_tile(
+            &layer,
+            &mut state,
+            &mut delta,
+            &geometry,
+            Arithmetic::PinnedSwift,
+            &transforms,
+            ActiveAdapters::default(),
+            &mut adapter_scratch,
+            &mut projection_scratch,
+            TileReuse::default(),
+            count,
+            &|| Ok(()),
+            &mut tile,
+            None,
+        );
+        assert!(nan_err.is_err());
+        if let LayerState::Recurrent {
+            convolution,
+            matrix,
+        } = &state
+        {
+            assert_eq!(
+                convolution.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                init_hist_bits
+            );
+            assert_eq!(
+                matrix.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                init_mat_bits
+            );
+        }
+
+        // 3. Subsequent clean call succeeds cleanly without residual dirty delta corruption.
+        fill_clean(&mut tile);
+        recurrent_tile(
+            &layer,
+            &mut state,
+            &mut delta,
+            &geometry,
+            Arithmetic::PinnedSwift,
+            &transforms,
+            ActiveAdapters::default(),
+            &mut adapter_scratch,
+            &mut projection_scratch,
+            TileReuse::default(),
+            count,
+            &|| Ok(()),
+            &mut tile,
+            None,
+        )?;
+        if let LayerState::Recurrent {
+            convolution,
+            matrix,
+        } = &state
+        {
+            assert!(convolution.iter().all(|v| v.is_finite()));
+            assert!(matrix.iter().all(|v| v.is_finite()));
+        }
         Ok(())
     }
 }

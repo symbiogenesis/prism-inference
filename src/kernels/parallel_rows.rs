@@ -730,6 +730,45 @@ impl RowParallelism {
         update(0, first, second, third, fourth, fifth)
     }
 
+    /// Dispatches heterogeneous per-task mutable slots across the private pool
+    /// with a caller-side wait hook, or runs serially when `workers == 1` or
+    /// `tasks.len() <= 1`.
+    ///
+    /// # Errors
+    /// Rejects unavailable `parallel-rows` support when multiple workers are
+    /// configured for more than one task.
+    #[cfg_attr(
+        feature = "parallel-rows",
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "Returns Result consistently with non-parallel builds that reject multi-worker pool requests."
+        )
+    )]
+    pub(crate) fn dispatch_tasks_with_wait<T: Send>(
+        &self,
+        tasks: &mut [T],
+        run: impl Fn(usize, &mut T) + Sync,
+        mut wait: impl FnMut(),
+    ) -> Result<()> {
+        let count = tasks.len();
+        #[cfg(not(feature = "parallel-rows"))]
+        if self.uses_pool(count) {
+            return Err(invalid("multiple row workers require parallel-rows"));
+        }
+        #[cfg(feature = "parallel-rows")]
+        if let Some(pool) = &self.pool
+            && count > 1
+        {
+            pool.dispatch_mut_with_max_workers_and_wait(tasks, self.workers, run, wait);
+            return Ok(());
+        }
+        for (index, task) in tasks.iter_mut().enumerate() {
+            wait();
+            run(index, task);
+        }
+        Ok(())
+    }
+
     pub(super) const fn uses_pool(&self, rows: usize) -> bool {
         self.workers > 1 && rows > 1
     }

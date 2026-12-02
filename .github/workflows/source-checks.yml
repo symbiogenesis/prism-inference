@@ -330,23 +330,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/rust-toolchain
-        id: audit-compiler
-        with:
-          toolchain: nightly-2026-11-29-aarch64-unknown-linux-gnu
-          components: ''
-      - name: Restore the pinned audit tool
-        id: audit-tool
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        continue-on-error: true
-        with:
-          path: ${{ runner.temp }}/prism-cargo-audit
-          key: prism-cargo-audit-v1-${{ steps.audit-compiler.outputs.image-identity }}-${{ steps.audit-compiler.outputs.compiler-identity }}-0.22.2
-      - name: Install the pinned audit tool
-        if: steps.audit-tool.outputs.cache-hit != 'true'
+      - name: Install the verified RustSec ARM64 release
         shell: pwsh
         working-directory: ${{ runner.temp }}
-        run: cargo +nightly-2026-11-29 install cargo-audit --version 0.22.2 --locked --root (Join-Path $env:RUNNER_TEMP 'prism-cargo-audit')
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          # RustSec's v0.22.2 release builds this target with --locked and default features.
+          $archiveRoot = 'cargo-audit-aarch64-unknown-linux-gnu-v0.22.2'
+          $archive = "$archiveRoot.tgz"
+          $expected = 'c6603814ddaa45e51263dafd31c0ac98808f688d26f7395804f9670b0fd599dd'
+          $bin = Join-Path $env:RUNNER_TEMP 'prism-cargo-audit/bin'
+          try {
+            curl --fail --silent --show-error --location --retry 3 --retry-delay 2 --retry-max-time 90 --connect-timeout 15 --proto '=https' --tlsv1.2 --max-time 60 `
+              --output $archive "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.22.2/$archive"
+            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected) {
+              throw 'The RustSec cargo-audit archive differs from the reviewed release asset.'
+            }
+            [void][IO.Directory]::CreateDirectory($bin)
+            tar -xzf $archive -C $bin --strip-components=1 "$archiveRoot/cargo-audit"
+          } finally {
+            if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive }
+          }
       - name: Audit the Prism lockfile against fresh RustSec advisories
         shell: pwsh
         working-directory: ${{ runner.temp }}

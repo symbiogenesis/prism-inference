@@ -11,7 +11,43 @@ use bonsai_gguf::{
     Metadata, MetadataArray, MetadataValue, MetadataValueRef, NARIQ_DIALECT, PRISM_DIALECT,
     TensorDescriptor, VerifiedModel,
 };
+pub use bonsai_native_hash::mmap::MappedReadOnlyFile;
 use bonsai_native_hash::{Hasher, hash_bytes};
+
+/// Maps an inherited read-only OS section handle covering `expected_bytes`.
+///
+/// # Errors
+/// Returns an I/O error if the platform does not support inherited section
+/// mapping or if the handle fails read-only committed size validation.
+pub fn map_inherited_section(
+    raw_handle: usize,
+    expected_bytes: u64,
+) -> std::io::Result<MappedReadOnlyFile> {
+    #[cfg(windows)]
+    {
+        MappedReadOnlyFile::from_inherited_section(raw_handle, expected_bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (raw_handle, expected_bytes);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Inherited section mapping is only supported on Windows.",
+        ))
+    }
+}
+
+/// Closes an unconsumed inherited OS section handle without mapping a view.
+pub fn close_inherited_section_handle(raw_handle: usize) {
+    #[cfg(windows)]
+    {
+        bonsai_native_hash::mmap::close_inherited_handle(raw_handle);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = raw_handle;
+    }
+}
 
 use super::Model;
 use crate::{Result, invalid};
@@ -244,7 +280,26 @@ pub fn load_representation(
     memory_limit: usize,
     representation: Representation,
 ) -> Result<(Model, LoadReceipt)> {
-    let (reader, receipt) = verify(path, memory_limit, representation)?;
+    load_representation_with_mapping(path, None, memory_limit, representation)
+}
+
+/// Loads the selected representation, optionally reusing a pre-verified read-only mapping.
+///
+/// When `mapping` is `Some`, header parsing and tensor loading use the inherited
+/// verified section directly without reopening `path` or re-hashing its bytes.
+/// Standalone callers pass `None` to retain full file-based SHA-256 verification.
+///
+/// # Errors
+/// Rejects changed artifacts, mixed representations, mapping size mismatches,
+/// inventory/metadata drift, insufficient retained-storage budgets, and invalid
+/// executable tensor values.
+pub fn load_representation_with_mapping(
+    path: &Path,
+    mapping: Option<MappedReadOnlyFile>,
+    memory_limit: usize,
+    representation: Representation,
+) -> Result<(Model, LoadReceipt)> {
+    let (reader, receipt) = verify_with_mapping(path, mapping, memory_limit, representation)?;
     let model = Model::load_verified(
         reader,
         representation.model_sha256(),
@@ -252,6 +307,38 @@ pub fn load_representation(
         &mut |_| Ok(true),
     )?;
     Ok((model, receipt))
+}
+
+/// Loads a `PRISM_DIALECT` GGUF artifact (such as a verified `LoRA` adapter),
+/// optionally reusing a pre-verified read-only mapping.
+///
+/// # Errors
+/// Rejects identity/size mismatches, malformed GGUF headers/tensors, and
+/// retained-storage budget overflow.
+pub fn load_prism_model_with_mapping(
+    path: &Path,
+    mapping: Option<MappedReadOnlyFile>,
+    expected_bytes: u64,
+    expected_sha256: &str,
+    memory_limit: usize,
+) -> Result<Model> {
+    let reader = match mapping {
+        Some(mapped) => VerifiedModel::from_verified_mapping(
+            mapped,
+            PRISM_DIALECT,
+            expected_bytes,
+            expected_sha256,
+            memory_limit,
+        )?,
+        None => VerifiedModel::open(
+            path,
+            PRISM_DIALECT,
+            expected_bytes,
+            expected_sha256,
+            memory_limit,
+        )?,
+    };
+    Model::load_verified(reader, expected_sha256, memory_limit, &mut |_| Ok(true))
 }
 
 /// Verifies the full artifact and its strict header without retaining weights.
@@ -302,7 +389,22 @@ pub struct MmprojLoadReceipt {
 /// Rejects artifact drift, malformed metadata, any extra or missing tensor,
 /// encoding/dimension drift, insufficient storage budgets, and I/O errors.
 pub fn load_mmproj(path: &Path, memory_limit: usize) -> Result<(Model, MmprojLoadReceipt)> {
-    let (reader, receipt) = verify_mmproj(path, memory_limit)?;
+    load_mmproj_with_mapping(path, None, memory_limit)
+}
+
+/// Loads the pinned Swift multimodal projector, optionally reusing a pre-verified
+/// read-only mapping without reopening `path` or re-hashing.
+///
+/// # Errors
+/// Rejects artifact drift, mapping size mismatches, malformed metadata, any
+/// extra or missing tensor, encoding/dimension drift, insufficient storage budgets,
+/// and I/O errors.
+pub fn load_mmproj_with_mapping(
+    path: &Path,
+    mapping: Option<MappedReadOnlyFile>,
+    memory_limit: usize,
+) -> Result<(Model, MmprojLoadReceipt)> {
+    let (reader, receipt) = verify_mmproj_with_mapping(path, mapping, memory_limit)?;
     let model = Model::load_verified(reader, MMPROJ_SHA256, memory_limit, &mut |_| Ok(true))?;
     Ok((model, receipt))
 }
@@ -312,11 +414,24 @@ pub fn load_mmproj(path: &Path, memory_limit: usize) -> Result<(Model, MmprojLoa
 /// # Errors
 /// Rejects changed identity, declarations, inventory, or the storage budget.
 pub fn inspect_mmproj(path: &Path, memory_limit: usize) -> Result<MmprojLoadReceipt> {
-    Ok(verify_mmproj(path, memory_limit)?.1)
+    Ok(verify_mmproj_with_mapping(path, None, memory_limit)?.1)
 }
 
-fn verify_mmproj(path: &Path, memory_limit: usize) -> Result<(VerifiedModel, MmprojLoadReceipt)> {
-    let reader = VerifiedModel::open(path, "Stock", MMPROJ_BYTES, MMPROJ_SHA256, memory_limit)?;
+fn verify_mmproj_with_mapping(
+    path: &Path,
+    mapping: Option<MappedReadOnlyFile>,
+    memory_limit: usize,
+) -> Result<(VerifiedModel, MmprojLoadReceipt)> {
+    let reader = match mapping {
+        Some(mapped) => VerifiedModel::from_verified_mapping(
+            mapped,
+            "Stock",
+            MMPROJ_BYTES,
+            MMPROJ_SHA256,
+            memory_limit,
+        )?,
+        None => VerifiedModel::open(path, "Stock", MMPROJ_BYTES, MMPROJ_SHA256, memory_limit)?,
+    };
     validate_mmproj_metadata(reader.metadata())?;
     let (tensor_counts, tensor_payload_bytes, largest_tensor_bytes) = validate_mmproj_layouts(
         reader.tensors().len(),
@@ -569,13 +684,31 @@ fn verify(
     memory_limit: usize,
     representation: Representation,
 ) -> Result<(VerifiedModel, LoadReceipt)> {
-    let reader = VerifiedModel::open(
-        path,
-        representation.dialect(),
-        representation.model_bytes(),
-        representation.model_sha256(),
-        memory_limit,
-    )?;
+    verify_with_mapping(path, None, memory_limit, representation)
+}
+
+fn verify_with_mapping(
+    path: &Path,
+    mapping: Option<MappedReadOnlyFile>,
+    memory_limit: usize,
+    representation: Representation,
+) -> Result<(VerifiedModel, LoadReceipt)> {
+    let reader = match mapping {
+        Some(mapped) => VerifiedModel::from_verified_mapping(
+            mapped,
+            representation.dialect(),
+            representation.model_bytes(),
+            representation.model_sha256(),
+            memory_limit,
+        )?,
+        None => VerifiedModel::open(
+            path,
+            representation.dialect(),
+            representation.model_bytes(),
+            representation.model_sha256(),
+            memory_limit,
+        )?,
+    };
     if representation.is_nariq() {
         validate_nariq_metadata(reader.metadata(), representation)?;
     } else {
@@ -1759,6 +1892,118 @@ mod tests {
             missing_min_p.remove("general.sampling.min_p");
             assert!(validate_metadata_for(&missing_min_p, repr).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn verified_model_from_verified_mapping_matches_open_and_rejects_invalid_gguf() -> Result<()> {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3_u32.to_le_bytes());
+        bytes.extend(1_u64.to_le_bytes());
+        bytes.extend(1_u64.to_le_bytes());
+        bytes.extend(20_u64.to_le_bytes());
+        bytes.extend(b"general.architecture");
+        bytes.extend(8_u32.to_le_bytes());
+        bytes.extend(9_u64.to_le_bytes());
+        bytes.extend(b"synthetic");
+
+        bytes.extend(1_u64.to_le_bytes());
+        bytes.extend(b"w");
+        bytes.extend(1_u32.to_le_bytes());
+        bytes.extend(4_u64.to_le_bytes());
+        bytes.extend(0_u32.to_le_bytes()); // F32
+        bytes.extend(0_u64.to_le_bytes());
+
+        let data_offset = bytes.len().div_ceil(32) * 32;
+        bytes.resize(data_offset, 0);
+        let payload: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        bytes.extend_from_slice(&payload);
+
+        let dir = std::env::temp_dir().join(format!(
+            "prism-verified-mapping-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("valid.gguf");
+        std::fs::write(&path, &bytes)?;
+
+        let expected_bytes = u64::try_from(bytes.len())?;
+        let expected_sha = hex::encode(hash_bytes(&bytes)?);
+
+        let file = std::fs::File::open(&path)?;
+        let mapping = MappedReadOnlyFile::try_map(&file, expected_bytes)?
+            .ok_or_else(|| invalid("expected Windows file mapping"))?;
+        let mut from_map = VerifiedModel::from_verified_mapping(
+            mapping.clone(),
+            "Stock",
+            expected_bytes,
+            &expected_sha,
+            64 * 1024,
+        )?;
+        let from_open =
+            VerifiedModel::open(&path, "Stock", expected_bytes, &expected_sha, 64 * 1024)?;
+
+        assert!(from_map.is_mapped());
+        assert_eq!(from_map.metadata(), from_open.metadata());
+        assert_eq!(from_map.tensors().len(), from_open.tensors().len());
+        assert_eq!(from_map.tensors()[0].name, from_open.tensors()[0].name);
+        let mapped_slice = from_map
+            .mapped_tensor(0, 16)?
+            .ok_or_else(|| invalid("expected mapped tensor slice"))?;
+        assert_eq!(&*mapped_slice, &payload);
+        let mut read_buf = Vec::new();
+        from_map.read_tensor_into(0, &mut read_buf, 16)?;
+        assert_eq!(read_buf, payload);
+
+        // Size mismatch and invalid SHA-256 format are rejected.
+        assert!(
+            VerifiedModel::from_verified_mapping(
+                mapping.clone(),
+                "Stock",
+                expected_bytes + 1,
+                &expected_sha,
+                64 * 1024,
+            )
+            .is_err()
+        );
+        assert!(
+            VerifiedModel::from_verified_mapping(
+                mapping,
+                "Stock",
+                expected_bytes,
+                "not-a-sha256",
+                64 * 1024,
+            )
+            .is_err()
+        );
+
+        // Non-zero padding between descriptor end and tensor data is rejected identically.
+        let mut dirty = bytes.clone();
+        dirty[data_offset - 1] = 0xff;
+        let dirty_path = dir.join("dirty.gguf");
+        std::fs::write(&dirty_path, &dirty)?;
+        let dirty_sha = hex::encode(hash_bytes(&dirty)?);
+        let dirty_file = std::fs::File::open(&dirty_path)?;
+        let dirty_map = MappedReadOnlyFile::try_map(&dirty_file, expected_bytes)?
+            .ok_or_else(|| invalid("expected Windows file mapping"))?;
+        assert!(
+            VerifiedModel::from_verified_mapping(
+                dirty_map,
+                "Stock",
+                expected_bytes,
+                &dirty_sha,
+                64 * 1024,
+            )
+            .is_err()
+        );
+
+        drop(mapped_slice);
+        drop(from_map);
+        drop(from_open);
+        drop(file);
+        drop(dirty_file);
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

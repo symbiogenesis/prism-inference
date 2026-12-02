@@ -14,7 +14,7 @@ use super::{
 use crate::{AdmittedChat, PendingChat, Rejection};
 use bonsai_prism_runtime::{
     graph::KvCachePolicy,
-    model::swift::Representation,
+    model::swift::{MappedReadOnlyFile, Representation},
     runtime::{Cancellation, Completion, PromptReuse},
     swift_session::{BranchCheckpoints, MultiRankAdapterSpec, ResidualProjectionSpec, TextEvent},
 };
@@ -23,8 +23,8 @@ use std::{path::Path, sync::Arc, time::Instant};
 mod platform {
     use super::{
         AdmittedChat, Arc, BranchCheckpoints, Cancellation, Completion, Engine, Instant,
-        KvCachePolicy, ModelProfile, MultiRankAdapterSpec, NativeBackendError, Path, PendingChat,
-        Placement, ProjectionStartup, PromptReuse, Rejection, Representation,
+        KvCachePolicy, MappedReadOnlyFile, ModelProfile, MultiRankAdapterSpec, NativeBackendError,
+        Path, PendingChat, Placement, ProjectionStartup, PromptReuse, Rejection, Representation,
         ResidualProjectionSpec, TextEvent, WorkerOptions,
     };
     use bonsai_adreno_vulkan::{
@@ -338,6 +338,7 @@ mod platform {
     }
 
     impl VulkanSwiftSession {
+        #[cfg(test)]
         #[expect(
             clippy::too_many_arguments,
             reason = "Matches SwiftSession::load_profile_with_all_adapters configuration boundary cleanly."
@@ -346,6 +347,38 @@ mod platform {
             path: &Path,
             representation: Representation,
             multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
+            residual_projection: Option<ResidualProjectionSpec<'_>>,
+            seed: u32,
+            row_workers: usize,
+            context_tokens: usize,
+            prompt_reuse: PromptReuse,
+            branch_checkpoints: BranchCheckpoints,
+        ) -> RuntimeResult<Self> {
+            Self::load_profile_with_verified_mappings(
+                path,
+                None,
+                representation,
+                multi_rank_adapter,
+                None,
+                residual_projection,
+                seed,
+                row_workers,
+                context_tokens,
+                prompt_reuse,
+                branch_checkpoints,
+            )
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "Matches SwiftSession::load_profile_with_verified_mappings configuration boundary cleanly."
+        )]
+        pub(crate) fn load_profile_with_verified_mappings(
+            path: &Path,
+            model_mapping: Option<MappedReadOnlyFile>,
+            representation: Representation,
+            multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
+            adapter_mapping: Option<MappedReadOnlyFile>,
             residual_projection: Option<ResidualProjectionSpec<'_>>,
             seed: u32,
             row_workers: usize,
@@ -373,8 +406,12 @@ mod platform {
                 .checked_add(branch_budget)
                 .ok_or_else(|| runtime_invalid("Swift checkpoint reservation overflow"))?;
             let sampler = SwiftSampler::new(seed)?;
-            let (model, _receipt) =
-                swift::load_representation(path, MODEL_MEMORY_BYTES, representation)?;
+            let (model, _receipt) = swift::load_representation_with_mapping(
+                path,
+                model_mapping,
+                MODEL_MEMORY_BYTES,
+                representation,
+            )?;
             let chat = SwiftChatSession::from_model_representation(&model, representation)?
                 .with_context_tokens(context_tokens)?;
             let vocabulary = Vocabulary::from_metadata(&model.metadata, swift::VOCAB_SIZE)?;
@@ -390,7 +427,7 @@ mod platform {
                 match multi_rank_adapter {
                     Some(spec) => {
                         let (loaded, id, max_rank) =
-                            load_verified_multi_rank_adapter(&model, spec)?;
+                            load_verified_multi_rank_adapter(&model, spec, adapter_mapping)?;
                         (Some(loaded), Some(id), Some(max_rank))
                     }
                     None => (None, None, None),
@@ -1041,14 +1078,16 @@ mod platform {
     fn load_verified_multi_rank_adapter(
         model: &Model,
         spec: MultiRankAdapterSpec<'_>,
+        adapter_mapping: Option<MappedReadOnlyFile>,
     ) -> RuntimeResult<(Model, Arc<str>, u16)> {
         if !spec.path.is_absolute() || spec.bytes == 0 {
             return Err(runtime_invalid(
                 "multi-rank adapter requires an absolute path and a positive byte length",
             ));
         }
-        let loaded = Model::load(
+        let loaded = swift::load_prism_model_with_mapping(
             spec.path,
+            adapter_mapping,
             spec.bytes,
             spec.sha256,
             MultiRankAdapter::DEFAULT_MEMORY_LIMIT,

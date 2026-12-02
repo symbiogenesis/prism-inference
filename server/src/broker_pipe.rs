@@ -303,9 +303,34 @@ pub(crate) struct ServerEndpoint {
     outgoing: Arc<OutgoingQueue>,
     sections: Arc<SectionShared>,
     verified_sections: OnceLock<Vec<VerifiedSectionDescriptor>>,
+    sections_taken: AtomicBool,
     #[cfg(test)]
     pool: Arc<BufferPool>,
     _closer: Arc<OutgoingQueueCloser>,
+}
+
+fn close_unconsumed_section(handle: u64) {
+    if let Ok(raw_handle) = usize::try_from(handle) {
+        bonsai_prism_runtime::model::swift::close_inherited_section_handle(raw_handle);
+    }
+}
+
+impl Drop for ServerEndpoint {
+    fn drop(&mut self) {
+        let mut unconsumed = {
+            let mut section_state = lock_unpoisoned(&self.sections.state);
+            section_state.sealed = true;
+            std::mem::take(&mut section_state.sections)
+        };
+        if !self.sections_taken.swap(true, Ordering::AcqRel)
+            && let Some(sealed) = self.verified_sections.get()
+        {
+            unconsumed.extend_from_slice(sealed);
+        }
+        for descriptor in unconsumed {
+            close_unconsumed_section(descriptor.handle);
+        }
+    }
 }
 
 impl ServerEndpoint {
@@ -395,6 +420,7 @@ impl ServerEndpoint {
                 outgoing,
                 sections,
                 verified_sections: OnceLock::new(),
+                sections_taken: AtomicBool::new(false),
                 #[cfg(test)]
                 pool,
                 _closer: closer,
@@ -404,13 +430,25 @@ impl ServerEndpoint {
     }
 
     /// Returns broker-attested section descriptors sealed before readiness.
+    #[cfg(test)]
     #[must_use]
-    #[expect(
-        unreachable_pub,
-        reason = "broker_pipe is crate-private until attested section intake is exposed externally."
-    )]
-    pub fn verified_sections(&self) -> &[VerifiedSectionDescriptor] {
+    pub(crate) fn verified_sections(&self) -> &[VerifiedSectionDescriptor] {
+        if self.sections_taken.load(Ordering::Acquire) {
+            return &[];
+        }
         self.verified_sections.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// Transfers ownership of sealed attested section descriptors out of this endpoint.
+    ///
+    /// Once taken, subsequent calls and [`Drop`] observe an empty set so the caller
+    /// owns closing or mapping every returned inherited handle without double-close.
+    #[must_use]
+    pub(crate) fn take_verified_sections(&self) -> Vec<VerifiedSectionDescriptor> {
+        if self.sections_taken.swap(true, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        self.verified_sections.get().cloned().unwrap_or_default()
     }
 
     /// Waits up to `timeout` for exactly `expected` attested section frames and
@@ -459,7 +497,7 @@ impl ServerEndpoint {
                 ));
             }
             guard.sealed = true;
-            guard.sections.clone()
+            std::mem::take(&mut guard.sections)
         };
         let _ = self.verified_sections.set(snapshot);
         Ok(())
@@ -489,9 +527,14 @@ impl ServerEndpoint {
                 ));
             }
             section_state.ready = true;
-            section_state.sections.clone()
+            (!section_state.sealed).then(|| {
+                section_state.sealed = true;
+                std::mem::take(&mut section_state.sections)
+            })
         };
-        let _ = self.verified_sections.set(snapshot);
+        if let Some(snapshot) = snapshot {
+            let _ = self.verified_sections.set(snapshot);
+        }
         let mut state = lock_unpoisoned(&self.outgoing.state);
         if state.closed || state.failed {
             return Err(io::Error::new(
@@ -854,6 +897,8 @@ fn handle_verified_section_frame<R: Read>(
             .iter()
             .any(|existing| existing.slot == descriptor.slot)
     {
+        drop(section_state);
+        close_unconsumed_section(descriptor.handle);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "rejected verified section descriptor",
@@ -1429,6 +1474,9 @@ mod tests {
                 (0, KIND_SERVER_READY, Vec::new())
             );
             assert_eq!(endpoint.verified_sections(), expected.as_slice());
+            assert_eq!(endpoint.take_verified_sections(), expected);
+            assert_eq!(endpoint.verified_sections(), []);
+            assert_eq!(endpoint.take_verified_sections(), []);
 
             write_frame(&mut p_to_c_w, 1, KIND_OPEN, &[])?;
             write_frame(&mut p_to_c_w, 1, KIND_DATA, b"ping")?;

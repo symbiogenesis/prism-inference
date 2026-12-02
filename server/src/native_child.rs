@@ -758,11 +758,79 @@ fn expected_verified_sections(config: &Config) -> io::Result<Vec<(u32, u64, [u8;
     Ok(expected)
 }
 
+struct AttestedSections {
+    model: crate::broker_pipe::VerifiedSectionDescriptor,
+    daisyrose: Option<crate::broker_pipe::VerifiedSectionDescriptor>,
+    mmproj: Option<crate::broker_pipe::VerifiedSectionDescriptor>,
+}
+
+fn close_section_handle(handle: u64) {
+    if handle != 0
+        && let Ok(raw_handle) = usize::try_from(handle)
+    {
+        bonsai_prism_runtime::model::swift::close_inherited_section_handle(raw_handle);
+    }
+}
+
+fn map_section_descriptor(
+    descriptor: &mut crate::broker_pipe::VerifiedSectionDescriptor,
+) -> io::Result<bonsai_prism_runtime::model::swift::MappedReadOnlyFile> {
+    let handle = std::mem::replace(&mut descriptor.handle, 0);
+    let raw_handle = usize::try_from(handle).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "broker-pipe section handle exceeds address space",
+        )
+    })?;
+    bonsai_prism_runtime::model::swift::map_inherited_section(raw_handle, descriptor.byte_len)
+}
+
+impl Drop for AttestedSections {
+    fn drop(&mut self) {
+        close_section_handle(self.model.handle);
+        if let Some(ref daisyrose) = self.daisyrose {
+            close_section_handle(daisyrose.handle);
+        }
+        if let Some(ref mmproj) = self.mmproj {
+            close_section_handle(mmproj.handle);
+        }
+    }
+}
+
+struct PendingSections(Vec<crate::broker_pipe::VerifiedSectionDescriptor>);
+
+impl Drop for PendingSections {
+    fn drop(&mut self) {
+        for descriptor in self.0.drain(..) {
+            close_section_handle(descriptor.handle);
+        }
+    }
+}
+
 fn verify_broker_pipe_sections(
     endpoint: &crate::broker_pipe::ServerEndpoint,
     config: &Config,
     expected_count: usize,
-) -> io::Result<()> {
+) -> io::Result<AttestedSections> {
+    if !bonsai_windows_credentials::is_app_container()
+        .map_err(|error| startup::classify_at_stage(Stage::Environment, &error))?
+    {
+        return Err(startup::classify_at_stage(
+            Stage::Environment,
+            &io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "broker-pipe verified sections require an AppContainer token",
+            ),
+        ));
+    }
+    verify_broker_pipe_sections_attested(endpoint, config, expected_count)
+}
+
+fn verify_broker_pipe_sections_attested(
+    endpoint: &crate::broker_pipe::ServerEndpoint,
+    config: &Config,
+    expected_count: usize,
+) -> io::Result<AttestedSections> {
     let expected = expected_verified_sections(config)
         .map_err(|error| startup::classify_at_stage(Stage::Arguments, &error))?;
     if expected.len() != expected_count {
@@ -771,8 +839,8 @@ fn verify_broker_pipe_sections(
     endpoint
         .wait_for_verified_sections(expected_count, std::time::Duration::from_secs(15))
         .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
-    let received = endpoint.verified_sections();
-    if received.len() != expected.len() {
+    let mut received = PendingSections(endpoint.take_verified_sections());
+    if received.0.len() != expected.len() {
         return Err(startup::classify_at_stage(
             Stage::Model,
             &io::Error::new(
@@ -781,19 +849,22 @@ fn verify_broker_pipe_sections(
             ),
         ));
     }
+    let mut matched_slots = Vec::with_capacity(expected.len());
     for (slot, byte_len, sha256) in expected {
-        let matched = received
+        let Some(pos) = received
+            .0
             .iter()
-            .find(|descriptor| descriptor.slot == slot)
-            .ok_or_else(|| {
-                startup::classify_at_stage(
-                    Stage::Model,
-                    &io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "missing broker-pipe verified section slot",
-                    ),
-                )
-            })?;
+            .position(|descriptor| descriptor.slot == slot)
+        else {
+            return Err(startup::classify_at_stage(
+                Stage::Model,
+                &io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing broker-pipe verified section slot",
+                ),
+            ));
+        };
+        let matched = received.0[pos];
         if matched.handle == 0 || matched.byte_len != byte_len || matched.sha256 != sha256 {
             return Err(startup::classify_at_stage(
                 Stage::Model,
@@ -803,8 +874,49 @@ fn verify_broker_pipe_sections(
                 ),
             ));
         }
+        matched_slots.push(received.0.swap_remove(pos));
     }
-    Ok(())
+    let mut iter = matched_slots.into_iter();
+    let model = iter.next().ok_or_else(|| {
+        startup::classify_at_stage(
+            Stage::Model,
+            &io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing broker-pipe model verified section",
+            ),
+        )
+    })?;
+    let daisyrose = if config.daisyrose_lora.is_some() {
+        Some(iter.next().ok_or_else(|| {
+            startup::classify_at_stage(
+                Stage::Model,
+                &io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing broker-pipe daisyrose verified section",
+                ),
+            )
+        })?)
+    } else {
+        None
+    };
+    let mmproj = if config.mmproj.is_some() {
+        Some(iter.next().ok_or_else(|| {
+            startup::classify_at_stage(
+                Stage::Model,
+                &io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing broker-pipe mmproj verified section",
+                ),
+            )
+        })?)
+    } else {
+        None
+    };
+    Ok(AttestedSections {
+        model,
+        daisyrose,
+        mmproj,
+    })
 }
 
 enum PreparedTransport {
@@ -992,7 +1104,30 @@ async fn serve_prepared_backend(
     })
 }
 
-fn load_prepared_backend(config: &Config) -> io::Result<PreparedBackend> {
+fn load_prepared_backend(
+    config: &Config,
+    mut attested_sections: Option<AttestedSections>,
+) -> io::Result<PreparedBackend> {
+    let (model_mapping, daisyrose_mapping, mmproj_mapping) = match attested_sections.as_mut() {
+        Some(sections) => {
+            let model = map_section_descriptor(&mut sections.model)
+                .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
+            let daisyrose = sections
+                .daisyrose
+                .as_mut()
+                .map(map_section_descriptor)
+                .transpose()
+                .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
+            let mmproj = sections
+                .mmproj
+                .as_mut()
+                .map(map_section_descriptor)
+                .transpose()
+                .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
+            (Some(model), daisyrose, mmproj)
+        }
+        None => (None, None, None),
+    };
     let context_tokens = config.capacity.map_or(
         bonsai_prism_runtime::model::swift::CONTEXT_TOKENS,
         |(tokens, _)| tokens,
@@ -1015,27 +1150,32 @@ fn load_prepared_backend(config: &Config) -> io::Result<PreparedBackend> {
                 sha256: &item.sha256,
             });
     if config.placement == Placement::Vulkan {
-        let session = crate::native_backend::VulkanSwiftSession::load_profile_with_all_adapters(
-            &config.model,
-            config.representation,
-            daisyrose,
-            residual_direction,
-            config.seed,
-            config.row_workers,
-            context_tokens,
-            config.prompt_reuse,
-            config.branch_checkpoints,
-        )
-        .map_err(|error| startup::classify_at_stage(Stage::Model, error.as_ref()))?;
+        let session =
+            crate::native_backend::VulkanSwiftSession::load_profile_with_verified_mappings(
+                &config.model,
+                model_mapping,
+                config.representation,
+                daisyrose,
+                daisyrose_mapping,
+                residual_direction,
+                config.seed,
+                config.row_workers,
+                context_tokens,
+                config.prompt_reuse,
+                config.branch_checkpoints,
+            )
+            .map_err(|error| startup::classify_at_stage(Stage::Model, error.as_ref()))?;
         return Ok(PreparedBackend::Vulkan(Box::new(session)));
     }
     let (parallelism, prefill_parallelism) =
         RowParallelism::new_pair(config.row_workers, config.prefill_row_workers)
             .map_err(|error| startup::classify_at_stage(Stage::Arguments, error.as_ref()))?;
-    let mut session = SwiftSession::load_profile_with_all_adapters(
+    let mut session = SwiftSession::load_profile_with_verified_mappings(
         &config.model,
+        model_mapping,
         config.representation,
         daisyrose,
+        daisyrose_mapping,
         residual_direction,
         MatvecBackend::Auto,
         config.seed,
@@ -1051,7 +1191,7 @@ fn load_prepared_backend(config: &Config) -> io::Result<PreparedBackend> {
     session.set_prefill_row_parallelism(prefill_parallelism);
     if let Some(ref mmproj) = config.mmproj {
         session
-            .load_vision(mmproj, config.image_max_tokens)
+            .load_vision_with_mapping(mmproj, mmproj_mapping, config.image_max_tokens)
             .map_err(|error| startup::classify_at_stage(Stage::Model, error.as_ref()))?;
     }
     Ok(PreparedBackend::Cpu {
@@ -1100,12 +1240,19 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> io::Result<()> {
         ));
     }
     let prepared_transport = prepare_transport(&config.transport)?;
-    if let (PreparedTransport::BrokerPipe { endpoint, .. }, Some(expected_sections)) =
-        (&prepared_transport, config.verified_sections)
-    {
-        verify_broker_pipe_sections(endpoint, &config, expected_sections)?;
-    }
-    let backend = load_prepared_backend(&config)?;
+    let attested_sections =
+        if let (PreparedTransport::BrokerPipe { endpoint, .. }, Some(expected_sections)) =
+            (&prepared_transport, config.verified_sections)
+        {
+            Some(verify_broker_pipe_sections(
+                endpoint,
+                &config,
+                expected_sections,
+            )?)
+        } else {
+            None
+        };
+    let backend = load_prepared_backend(&config, attested_sections)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2977,6 +3124,113 @@ mod tests {
             dir_hash.into(),
         ]);
         assert!(parse(bad_bytes).is_err());
+        Ok(())
+    }
+
+    fn open_test_broker_endpoint(
+        frames: Vec<(u32, u64, [u8; 32])>,
+    ) -> io::Result<crate::broker_pipe::ServerEndpoint> {
+        use std::io::{Read, Write};
+
+        let (p_to_c_r, mut p_to_c_w) = io::pipe()?;
+        let (mut c_to_p_r, c_to_p_w) = io::pipe()?;
+        let key = "0123456789abcdef".repeat(4);
+        let writer = std::thread::spawn(move || -> io::Result<()> {
+            p_to_c_w.write_all(b"SB2PIPE1")?;
+            p_to_c_w.write_all(key.as_bytes())?;
+            p_to_c_w.flush()?;
+            let mut ack = [0_u8; 8];
+            c_to_p_r.read_exact(&mut ack)?;
+            for (slot, byte_len, sha256) in frames {
+                let handle = 0x2000_u64 + u64::from(slot) * 4;
+                let mut frame = Vec::with_capacity(9 + 52);
+                frame.extend_from_slice(&0_u32.to_be_bytes());
+                frame.push(6_u8); // KIND_VERIFIED_SECTION
+                frame.extend_from_slice(&52_u32.to_be_bytes());
+                frame.extend_from_slice(&slot.to_le_bytes());
+                frame.extend_from_slice(&handle.to_le_bytes());
+                frame.extend_from_slice(&byte_len.to_le_bytes());
+                frame.extend_from_slice(&sha256);
+                p_to_c_w.write_all(&frame)?;
+            }
+            p_to_c_w.flush()?;
+            Ok(())
+        });
+        let (endpoint, _) = crate::broker_pipe::ServerEndpoint::from_io(p_to_c_r, c_to_p_w)?;
+        writer
+            .join()
+            .map_err(|_| io::Error::other("pipe writer panicked"))??;
+        Ok(endpoint)
+    }
+
+    #[test]
+    fn verify_broker_pipe_sections_enforces_app_container_and_exact_slot_attestation()
+    -> io::Result<()> {
+        let directory =
+            bonsai_windows_credentials::PrivateDirectory::create(&std::env::temp_dir())?;
+        let model = directory.path().join("model.gguf");
+        let daisy = directory.path().join("daisy.gguf");
+        let mmproj = directory.path().join("mmproj.gguf");
+        for path in [&model, &daisy, &mmproj] {
+            std::fs::write(path, b"placeholder")?;
+        }
+        let cfg = parse(vec![
+            "--native-engine-child".into(),
+            "--model".into(),
+            model.into_os_string(),
+            "--broker-pipe".into(),
+            "--seed".into(),
+            "42".into(),
+            "--daisyrose-lora".into(),
+            daisy.into_os_string(),
+            "--daisyrose-lora-bytes".into(),
+            "4096".into(),
+            "--daisyrose-lora-sha256".into(),
+            "ab".repeat(32).into(),
+            "--mmproj".into(),
+            mmproj.into_os_string(),
+            "--verified-sections".into(),
+            "3".into(),
+        ])?;
+        let expected = expected_verified_sections(&cfg)?;
+        assert_eq!(expected.len(), 3);
+
+        // 1. Valid 3-slot attestation (reverse delivery order) + AppContainer gate.
+        let reversed = expected.iter().copied().rev().collect();
+        let endpoint = open_test_broker_endpoint(reversed)?;
+        if !bonsai_windows_credentials::is_app_container()? {
+            assert!(verify_broker_pipe_sections(&endpoint, &cfg, 3).is_err());
+        }
+        let mut attested = verify_broker_pipe_sections_attested(&endpoint, &cfg, 3)?;
+        assert_eq!(attested.model.slot, 0);
+        assert_eq!(attested.model.byte_len, expected[0].1);
+        assert_eq!(
+            attested
+                .daisyrose
+                .as_ref()
+                .map(|item| (item.slot, item.byte_len)),
+            Some((1, 4096))
+        );
+        assert_eq!(
+            attested
+                .mmproj
+                .as_ref()
+                .map(|item| (item.slot, item.byte_len)),
+            Some((2, expected[2].1))
+        );
+        attested.model.handle = 0;
+        if let Some(ref mut d) = attested.daisyrose {
+            d.handle = 0;
+        }
+        if let Some(ref mut m) = attested.mmproj {
+            m.handle = 0;
+        }
+
+        // 2. Digest mismatch in slot 1 fails closed.
+        let mut bad_digest = expected;
+        bad_digest[1].2[0] ^= 0xff;
+        let bad_endpoint = open_test_broker_endpoint(bad_digest)?;
+        assert!(verify_broker_pipe_sections_attested(&bad_endpoint, &cfg, 3).is_err());
         Ok(())
     }
 }

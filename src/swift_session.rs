@@ -14,7 +14,7 @@ use crate::{
     kernels::{MatvecBackend, RowParallelism},
     model::{
         lora::{MultiRankAdapter, MultiRankPolicy, ResidualProjection, ResidualProjectionConfig},
-        swift::{self, LoadReceipt, MmprojLoadReceipt, Representation},
+        swift::{self, LoadReceipt, MappedReadOnlyFile, MmprojLoadReceipt, Representation},
     },
     runtime::{
         Cancellation, Completion, GenerationTimings, Limits, MediaSpan, MultimodalChunk, Prefill,
@@ -1247,7 +1247,9 @@ impl SwiftSession {
     ) -> Result<Self> {
         Self::load_selected_profile(
             path,
+            None,
             representation,
+            None,
             None,
             None,
             backend,
@@ -1287,8 +1289,10 @@ impl SwiftSession {
     ) -> Result<Self> {
         Self::load_selected_profile(
             path,
+            None,
             representation,
             multi_rank_adapter,
+            None,
             None,
             backend,
             seed,
@@ -1328,8 +1332,55 @@ impl SwiftSession {
     ) -> Result<Self> {
         Self::load_selected_profile(
             path,
+            None,
             representation,
             multi_rank_adapter,
+            None,
+            residual_projection,
+            backend,
+            seed,
+            parallelism,
+            kv_cache,
+            context_tokens,
+            cpu_prefill,
+            cpu_speculation,
+            prompt_reuse,
+            branch_checkpoints,
+        )
+    }
+
+    /// Loads a model representation and optional multi-rank `LoRA` adapter, reusing
+    /// caller-attested read-only mappings when provided instead of reopening and re-hashing.
+    ///
+    /// # Errors
+    /// Rejects artifact/adapter/direction digest mismatches, capacity mismatches, and graph errors.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "All profile selections share one immutable execution loader."
+    )]
+    pub fn load_profile_with_verified_mappings(
+        path: &Path,
+        model_mapping: Option<MappedReadOnlyFile>,
+        representation: Representation,
+        multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
+        adapter_mapping: Option<MappedReadOnlyFile>,
+        residual_projection: Option<ResidualProjectionSpec<'_>>,
+        backend: MatvecBackend,
+        seed: u32,
+        parallelism: RowParallelism,
+        kv_cache: KvCachePolicy,
+        context_tokens: usize,
+        cpu_prefill: Option<CpuPrefill>,
+        cpu_speculation: Option<CpuSpeculation>,
+        prompt_reuse: PromptReuse,
+        branch_checkpoints: BranchCheckpoints,
+    ) -> Result<Self> {
+        Self::load_selected_profile(
+            path,
+            model_mapping,
+            representation,
+            multi_rank_adapter,
+            adapter_mapping,
             residual_projection,
             backend,
             seed,
@@ -1349,8 +1400,10 @@ impl SwiftSession {
     )]
     fn load_selected_profile(
         path: &Path,
+        model_mapping: Option<MappedReadOnlyFile>,
         representation: Representation,
         multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
+        adapter_mapping: Option<MappedReadOnlyFile>,
         residual_projection: Option<ResidualProjectionSpec<'_>>,
         backend: MatvecBackend,
         seed: u32,
@@ -1380,15 +1433,16 @@ impl SwiftSession {
             .and_then(|bytes| bytes.checked_add(branch_budget))
             .ok_or_else(|| invalid("Swift checkpoint reservation overflow"))?;
         let sampler = SwiftSampler::new(seed)?;
-        let (model, receipt) = swift::load_representation(
+        let (model, receipt) = swift::load_representation_with_mapping(
             path,
+            model_mapping,
             representation.model_memory_limit_bytes(),
             representation,
         )?;
         let chat = SwiftChatSession::from_model_representation(&model, representation)?
             .with_context_tokens(context_tokens)?;
         let vocabulary = Vocabulary::from_metadata(&model.metadata, swift::VOCAB_SIZE)?;
-        let secondary = load_secondary_adapter(&model, multi_rank_adapter)?;
+        let secondary = load_secondary_adapter(&model, multi_rank_adapter, adapter_mapping)?;
         let secondary_adapter = secondary.adapter;
         let secondary_adapter_identity = secondary.identity;
         let secondary_adapter_max_rank = secondary.max_rank;
@@ -1740,6 +1794,21 @@ impl SwiftSession {
         mmproj_path: &Path,
         max_image_tokens: usize,
     ) -> Result<&MmprojLoadReceipt> {
+        self.load_vision_with_mapping(mmproj_path, None, max_image_tokens)
+    }
+
+    /// Loads the pinned Qwen3-VL `mmproj` projector, optionally reusing a
+    /// pre-verified read-only mapping instead of reopening and re-hashing.
+    ///
+    /// # Errors
+    /// Rejects closed admission, out-of-range image token budgets, hash/metadata
+    /// drift, or storage budget exhaustion before enabling vision encoding.
+    pub fn load_vision_with_mapping(
+        &mut self,
+        mmproj_path: &Path,
+        mapping: Option<MappedReadOnlyFile>,
+        max_image_tokens: usize,
+    ) -> Result<&MmprojLoadReceipt> {
         if self.is_faulted() {
             return Err(invalid("Swift session requires reset"));
         }
@@ -1749,12 +1818,27 @@ impl SwiftSession {
             ));
         }
         validate_vision_token_budget(max_image_tokens)?;
-        let (encoder, receipt) = SwiftVisionEncoder::load(
-            mmproj_path,
-            MMPROJ_MEMORY_BYTES,
-            self.requested_backend(),
-            self.clone_row_parallelism(),
-        )?;
+        let (encoder, receipt) = match mapping {
+            Some(mapped) => {
+                let (model, receipt) = swift::load_mmproj_with_mapping(
+                    mmproj_path,
+                    Some(mapped),
+                    MMPROJ_MEMORY_BYTES,
+                )?;
+                let encoder = SwiftVisionEncoder::from_model(
+                    &model,
+                    self.requested_backend(),
+                    self.clone_row_parallelism(),
+                )?;
+                (encoder, receipt)
+            }
+            None => SwiftVisionEncoder::load(
+                mmproj_path,
+                MMPROJ_MEMORY_BYTES,
+                self.requested_backend(),
+                self.clone_row_parallelism(),
+            )?,
+        };
         self.vision = Some(Arc::new(encoder));
         self.max_image_tokens = max_image_tokens;
         Ok(self.mmproj_receipt.insert(receipt))
@@ -2744,19 +2828,41 @@ struct LoadedSecondaryAdapter {
 fn load_secondary_adapter(
     model: &crate::model::Model,
     spec: Option<MultiRankAdapterSpec<'_>>,
+    adapter_mapping: Option<MappedReadOnlyFile>,
 ) -> Result<LoadedSecondaryAdapter> {
-    let adapter = spec
-        .map(|entry| {
-            MultiRankAdapter::load_verified(
-                model,
+    let adapter = match (spec, adapter_mapping) {
+        (Some(entry), Some(mapped)) => {
+            if !entry.path.is_absolute()
+                || entry.bytes == 0
+                || MultiRankAdapter::DEFAULT_MEMORY_LIMIT == 0
+            {
+                return Err(invalid(
+                    "multi-rank adapter requires an absolute path, positive byte length, and memory limit",
+                ));
+            }
+            let loaded = swift::load_prism_model_with_mapping(
                 entry.path,
+                Some(mapped),
                 entry.bytes,
                 entry.sha256,
                 MultiRankAdapter::DEFAULT_MEMORY_LIMIT,
+            )?;
+            Some(MultiRankAdapter::from_model(
+                model,
+                &loaded,
                 MultiRankPolicy::NpuFriendly,
-            )
-        })
-        .transpose()?;
+            )?)
+        }
+        (Some(entry), None) => Some(MultiRankAdapter::load_verified(
+            model,
+            entry.path,
+            entry.bytes,
+            entry.sha256,
+            MultiRankAdapter::DEFAULT_MEMORY_LIMIT,
+            MultiRankPolicy::NpuFriendly,
+        )?),
+        (None, _) => None,
+    };
     let identity = adapter.as_ref().map(|item| item.identity().to_owned());
     let max_rank = adapter.as_ref().map(MultiRankAdapter::max_rank);
     let storage_bytes = adapter.as_ref().map(MultiRankAdapter::storage_bytes);

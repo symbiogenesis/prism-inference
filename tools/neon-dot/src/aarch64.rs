@@ -3700,87 +3700,167 @@ fn unpack_pq2_8rows_block_i8mm(
 }
 
 #[inline]
+#[target_feature(enable = "neon")]
+fn unpack_pq2_4rows_block_i8mm(
+    half_chunks: [&[[u8; 34]]; 4],
+    block_idx: usize,
+    mask: uint8x16_t,
+    mask_7fff: core::arch::aarch64::uint16x4_t,
+    umax_scales: &mut core::arch::aarch64::uint16x4_t,
+    out_weights: &mut [([int8x16_t; 2], [int8x16_t; 2]); 8],
+    out_scale: &mut core::arch::aarch64::float32x4_t,
+) {
+    use core::arch::aarch64::{vand_u16, vcvt_f32_f16, vmax_u16, vreinterpret_f16_u16};
+    let blocks: [&[u8; 34]; 4] = [
+        &half_chunks[0][block_idx],
+        &half_chunks[1][block_idx],
+        &half_chunks[2][block_idx],
+        &half_chunks[3][block_idx],
+    ];
+    let scale_u16 = load_f16_scales_x4_pq2(blocks);
+    *umax_scales = vmax_u16(*umax_scales, vand_u16(scale_u16, mask_7fff));
+    *out_scale = vcvt_f32_f16(vreinterpret_f16_u16(scale_u16));
+    for half in 0..2 {
+        let raw_rows = [
+            load_u8x16(&blocks[0][2..].as_chunks::<16>().0[half]),
+            load_u8x16(&blocks[1][2..].as_chunks::<16>().0[half]),
+            load_u8x16(&blocks[2][2..].as_chunks::<16>().0[half]),
+            load_u8x16(&blocks[3][2..].as_chunks::<16>().0[half]),
+        ];
+        for plane in 0..4 {
+            let (w01_lo, w01_hi, w23_lo, w23_hi) = unpack_pq2_paired_plane(raw_rows, plane, mask);
+            let slot = &mut out_weights[half * 4 + plane];
+            slot.0 = [w01_lo, w23_lo];
+            slot.1 = [w01_hi, w23_hi];
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn unpack_pq2_4rows_tile_i8mm<const K_TILE: usize>(
+    half_chunks: [&[[u8; 34]]; 4],
+    k_range: core::ops::Range<usize>,
+    mask: uint8x16_t,
+    mask_7fff: core::arch::aarch64::uint16x4_t,
+    umax_scales: &mut core::arch::aarch64::uint16x4_t,
+    tile_weights: &mut [[([int8x16_t; 2], [int8x16_t; 2]); 8]; K_TILE],
+    tile_scales: &mut [core::arch::aarch64::float32x4_t; K_TILE],
+) {
+    let k_start = k_range.start;
+    let k_end = k_range.end;
+    let tile_len = k_end - k_start;
+    for k_off in 0..tile_len {
+        let block_idx = k_start + k_off;
+        if block_idx + 2 < k_end {
+            for row in &half_chunks {
+                prefetch_l1(row[block_idx + 2].as_ptr());
+            }
+        }
+        unpack_pq2_4rows_block_i8mm(
+            half_chunks,
+            block_idx,
+            mask,
+            mask_7fff,
+            umax_scales,
+            &mut tile_weights[k_off],
+            &mut tile_scales[k_off],
+        );
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn load_pq2_f_acc_4x8(
+    out_half: &[[f32; 8]; 4],
+    zero_init: bool,
+) -> [[core::arch::aarch64::float32x4_t; 2]; 4] {
+    use core::arch::aarch64::vdupq_n_f32;
+    if zero_init {
+        [[vdupq_n_f32(0.0); 2]; 4]
+    } else {
+        std::array::from_fn(|r| {
+            let quads = out_half[r].as_chunks::<4>().0;
+            [load_f32x4_neon(&quads[0]), load_f32x4_neon(&quads[1])]
+        })
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn store_pq2_f_acc_4x8(
+    f_acc: &[[core::arch::aarch64::float32x4_t; 2]; 4],
+    out_half: &mut [[f32; 8]; 4],
+) {
+    for (acc_pair, out_row) in f_acc.iter().zip(out_half.iter_mut()) {
+        let quads = out_row.as_chunks_mut::<4>().0;
+        store_f32x4_neon(acc_pair[0], &mut quads[0]);
+        store_f32x4_neon(acc_pair[1], &mut quads[1]);
+    }
+}
+
+#[inline]
 #[target_feature(enable = "neon,i8mm")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "4x4 outer-product SMMLA block step holds 16 i32 accumulators plus 4 weight and 4 activation registers with zero spills."
-)]
-fn pq2_8x_panel_8tok_i8mm<const FUSED: bool, const HI_PAIRS: usize, const HI_HAS_ODD: bool>(
-    weights: &[([int8x16_t; 4], [int8x16_t; 4]); 8],
+fn pq2_4x_panel_8tok_i8mm_step<const FUSED: bool, const HI_PAIRS: usize, const HI_HAS_ODD: bool>(
+    weights: &[([int8x16_t; 2], [int8x16_t; 2]); 8],
     panels: &[&[super::Pq2I8mmPairBlock]],
     odd_act: Option<&super::Pq2Activation>,
     block_idx: usize,
-    row_scales: [core::arch::aarch64::float32x4_t; 2],
-    zero_init: bool,
-    out_chunk: &mut [[f32; 8]; 8],
+    row_scales: core::arch::aarch64::float32x4_t,
+    f_acc: &mut [[core::arch::aarch64::float32x4_t; 2]; 4],
 ) {
-    use core::arch::aarch64::{vdup_n_s8, vdupq_n_f32};
+    use core::arch::aarch64::vdup_n_s8;
     let p0 = &panels[0][block_idx];
     let p1 = &panels[1][block_idx];
-    let mut acc = [[vdupq_n_s32(0); 4]; 4];
+    let mut acc_lo = [vdupq_n_s32(0); 4];
+    let mut acc_hi = [vdupq_n_s32(0); 4];
     for (chunk, (w_lo, w_hi)) in weights.iter().enumerate() {
-        let [w01_lo, w23_lo, w45_lo, w67_lo] = *w_lo;
+        let [w01_lo, w23_lo] = *w_lo;
         let a0_lo = load_s8x16(&p0.planes[chunk].0);
         let a1_lo = load_s8x16(&p1.planes[chunk].0);
-        for (tp, a_lo) in [a0_lo, a1_lo].into_iter().enumerate() {
-            acc[0][tp] = smmla_s32(acc[0][tp], w01_lo, a_lo);
-            acc[1][tp] = smmla_s32(acc[1][tp], w23_lo, a_lo);
-            acc[2][tp] = smmla_s32(acc[2][tp], w45_lo, a_lo);
-            acc[3][tp] = smmla_s32(acc[3][tp], w67_lo, a_lo);
-        }
+        acc_lo[0] = smmla_s32(acc_lo[0], w01_lo, a0_lo);
+        acc_lo[2] = smmla_s32(acc_lo[2], w23_lo, a0_lo);
+        acc_lo[1] = smmla_s32(acc_lo[1], w01_lo, a1_lo);
+        acc_lo[3] = smmla_s32(acc_lo[3], w23_lo, a1_lo);
         if HI_PAIRS >= 1 {
             let a2_lo = load_s8x16(&panels[2][block_idx].planes[chunk].0);
-            acc[0][2] = smmla_s32(acc[0][2], w01_lo, a2_lo);
-            acc[1][2] = smmla_s32(acc[1][2], w23_lo, a2_lo);
-            acc[2][2] = smmla_s32(acc[2][2], w45_lo, a2_lo);
-            acc[3][2] = smmla_s32(acc[3][2], w67_lo, a2_lo);
+            acc_hi[0] = smmla_s32(acc_hi[0], w01_lo, a2_lo);
+            acc_hi[2] = smmla_s32(acc_hi[2], w23_lo, a2_lo);
         }
         if HI_PAIRS == 2 {
             let a3_lo = load_s8x16(&panels[3][block_idx].planes[chunk].0);
-            acc[0][3] = smmla_s32(acc[0][3], w01_lo, a3_lo);
-            acc[1][3] = smmla_s32(acc[1][3], w23_lo, a3_lo);
-            acc[2][3] = smmla_s32(acc[2][3], w45_lo, a3_lo);
-            acc[3][3] = smmla_s32(acc[3][3], w67_lo, a3_lo);
+            acc_hi[1] = smmla_s32(acc_hi[1], w01_lo, a3_lo);
+            acc_hi[3] = smmla_s32(acc_hi[3], w23_lo, a3_lo);
         }
         if HI_HAS_ODD && let Some(odd) = odd_act {
             let odd_lo = vcombine_s8(vget_low_s8(plane_s8x16(&odd.values, chunk)), vdup_n_s8(0));
-            let tp_odd = 2 + HI_PAIRS;
-            acc[0][tp_odd] = smmla_s32(acc[0][tp_odd], w01_lo, odd_lo);
-            acc[1][tp_odd] = smmla_s32(acc[1][tp_odd], w23_lo, odd_lo);
-            acc[2][tp_odd] = smmla_s32(acc[2][tp_odd], w45_lo, odd_lo);
-            acc[3][tp_odd] = smmla_s32(acc[3][tp_odd], w67_lo, odd_lo);
+            let tp_odd = HI_PAIRS;
+            acc_hi[tp_odd] = smmla_s32(acc_hi[tp_odd], w01_lo, odd_lo);
+            acc_hi[tp_odd + 2] = smmla_s32(acc_hi[tp_odd + 2], w23_lo, odd_lo);
         }
 
-        let [w01_hi, w23_hi, w45_hi, w67_hi] = *w_hi;
+        let [w01_hi, w23_hi] = *w_hi;
         let a0_hi = load_s8x16(&p0.planes[chunk].1);
         let a1_hi = load_s8x16(&p1.planes[chunk].1);
-        for (tp, a_hi) in [a0_hi, a1_hi].into_iter().enumerate() {
-            acc[0][tp] = smmla_s32(acc[0][tp], w01_hi, a_hi);
-            acc[1][tp] = smmla_s32(acc[1][tp], w23_hi, a_hi);
-            acc[2][tp] = smmla_s32(acc[2][tp], w45_hi, a_hi);
-            acc[3][tp] = smmla_s32(acc[3][tp], w67_hi, a_hi);
-        }
+        acc_lo[0] = smmla_s32(acc_lo[0], w01_hi, a0_hi);
+        acc_lo[2] = smmla_s32(acc_lo[2], w23_hi, a0_hi);
+        acc_lo[1] = smmla_s32(acc_lo[1], w01_hi, a1_hi);
+        acc_lo[3] = smmla_s32(acc_lo[3], w23_hi, a1_hi);
         if HI_PAIRS >= 1 {
             let a2_hi = load_s8x16(&panels[2][block_idx].planes[chunk].1);
-            acc[0][2] = smmla_s32(acc[0][2], w01_hi, a2_hi);
-            acc[1][2] = smmla_s32(acc[1][2], w23_hi, a2_hi);
-            acc[2][2] = smmla_s32(acc[2][2], w45_hi, a2_hi);
-            acc[3][2] = smmla_s32(acc[3][2], w67_hi, a2_hi);
+            acc_hi[0] = smmla_s32(acc_hi[0], w01_hi, a2_hi);
+            acc_hi[2] = smmla_s32(acc_hi[2], w23_hi, a2_hi);
         }
         if HI_PAIRS == 2 {
             let a3_hi = load_s8x16(&panels[3][block_idx].planes[chunk].1);
-            acc[0][3] = smmla_s32(acc[0][3], w01_hi, a3_hi);
-            acc[1][3] = smmla_s32(acc[1][3], w23_hi, a3_hi);
-            acc[2][3] = smmla_s32(acc[2][3], w45_hi, a3_hi);
-            acc[3][3] = smmla_s32(acc[3][3], w67_hi, a3_hi);
+            acc_hi[1] = smmla_s32(acc_hi[1], w01_hi, a3_hi);
+            acc_hi[3] = smmla_s32(acc_hi[3], w23_hi, a3_hi);
         }
         if HI_HAS_ODD && let Some(odd) = odd_act {
             let odd_hi = vcombine_s8(vget_high_s8(plane_s8x16(&odd.values, chunk)), vdup_n_s8(0));
-            let tp_odd = 2 + HI_PAIRS;
-            acc[0][tp_odd] = smmla_s32(acc[0][tp_odd], w01_hi, odd_hi);
-            acc[1][tp_odd] = smmla_s32(acc[1][tp_odd], w23_hi, odd_hi);
-            acc[2][tp_odd] = smmla_s32(acc[2][tp_odd], w45_hi, odd_hi);
-            acc[3][tp_odd] = smmla_s32(acc[3][tp_odd], w67_hi, odd_hi);
+            let tp_odd = HI_PAIRS;
+            acc_hi[tp_odd] = smmla_s32(acc_hi[tp_odd], w01_hi, odd_hi);
+            acc_hi[tp_odd + 2] = smmla_s32(acc_hi[tp_odd + 2], w23_hi, odd_hi);
         }
     }
 
@@ -3803,37 +3883,24 @@ fn pq2_8x_panel_8tok_i8mm<const FUSED: bool, const HI_PAIRS: usize, const HI_HAS
     let sums_hi = load_s32x4(&sums_hi_arr);
     let act_scales_hi = load_f32x4_neon(&scales_hi_arr);
 
-    for (row_half, out_half) in out_chunk.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let mut f_acc_lo: [core::arch::aarch64::float32x4_t; 4] = if zero_init {
-            [vdupq_n_f32(0.0); 4]
-        } else {
-            std::array::from_fn(|r| load_f32x4_neon(&out_half[r].as_chunks::<4>().0[0]))
-        };
-        let mut f_acc_hi: [core::arch::aarch64::float32x4_t; 4] = if zero_init {
-            [vdupq_n_f32(0.0); 4]
-        } else {
-            std::array::from_fn(|r| load_f32x4_neon(&out_half[r].as_chunks::<4>().0[1]))
-        };
-        let rp = row_half * 2;
-        finish_reg_scaled_4x4_accum_i8mm::<FUSED>(
-            [acc[rp][0], acc[rp][1], acc[rp + 1][0], acc[rp + 1][1]],
-            sums_lo,
-            row_scales[row_half],
-            act_scales_lo,
-            &mut f_acc_lo,
-        );
-        finish_reg_scaled_4x4_accum_i8mm::<FUSED>(
-            [acc[rp][2], acc[rp][3], acc[rp + 1][2], acc[rp + 1][3]],
-            sums_hi,
-            row_scales[row_half],
-            act_scales_hi,
-            &mut f_acc_hi,
-        );
-        for (r, out_row) in out_half.iter_mut().enumerate() {
-            let quads = out_row.as_chunks_mut::<4>().0;
-            store_f32x4_neon(f_acc_lo[r], &mut quads[0]);
-            store_f32x4_neon(f_acc_hi[r], &mut quads[1]);
-        }
+    let mut f_acc_lo = [f_acc[0][0], f_acc[1][0], f_acc[2][0], f_acc[3][0]];
+    let mut f_acc_hi = [f_acc[0][1], f_acc[1][1], f_acc[2][1], f_acc[3][1]];
+    finish_reg_scaled_4x4_accum_i8mm::<FUSED>(
+        acc_lo,
+        sums_lo,
+        row_scales,
+        act_scales_lo,
+        &mut f_acc_lo,
+    );
+    finish_reg_scaled_4x4_accum_i8mm::<FUSED>(
+        acc_hi,
+        sums_hi,
+        row_scales,
+        act_scales_hi,
+        &mut f_acc_hi,
+    );
+    for r in 0..4 {
+        f_acc[r] = [f_acc_lo[r], f_acc_hi[r]];
     }
 }
 
@@ -3844,7 +3911,7 @@ fn dot_scaled_8x8_chunks_panels_i8mm<const FUSED: bool>(
     outputs: &mut [[[f32; 8]; 8]],
 ) -> Option<()> {
     use core::arch::aarch64::{vdup_n_u16, vdupq_n_f32, vdupq_n_s8, vmaxv_u16};
-    const K_TILE: usize = 4;
+    const K_TILE: usize = 8;
     let block_count = panels[0][0].len();
     if block_count == 0 {
         outputs.fill([[0.0_f32; 8]; 8]);
@@ -3858,44 +3925,47 @@ fn dot_scaled_8x8_chunks_panels_i8mm<const FUSED: bool>(
     for k_start in (0..block_count).step_by(K_TILE) {
         let k_end = (k_start + K_TILE).min(block_count);
         let tile_len = k_end - k_start;
-        let mut tile_scales = [[vdupq_n_f32(0.0); 2]; K_TILE];
-        let mut tile_weights = [[([vdupq_n_s8(0); 4], [vdupq_n_s8(0); 4]); 8]; K_TILE];
 
-        for k_off in 0..tile_len {
-            let block_idx = k_start + k_off;
-            if block_idx + 2 < k_end {
-                for row in &row_chunks {
-                    prefetch_l1(row[block_idx + 2].as_ptr());
-                }
-            }
-            unpack_pq2_8rows_block_i8mm(
-                &row_chunks,
-                block_idx,
+        for row_half in 0..2 {
+            let rbase = row_half * 4;
+            let half_chunks: [&[[u8; 34]]; 4] = [
+                row_chunks[rbase],
+                row_chunks[rbase + 1],
+                row_chunks[rbase + 2],
+                row_chunks[rbase + 3],
+            ];
+            let mut tile_scales = [vdupq_n_f32(0.0); K_TILE];
+            let mut tile_weights = [[([vdupq_n_s8(0); 2], [vdupq_n_s8(0); 2]); 8]; K_TILE];
+            unpack_pq2_4rows_tile_i8mm::<K_TILE>(
+                half_chunks,
+                k_start..k_end,
                 mask,
                 mask_7fff,
                 &mut umax_scales,
-                &mut tile_weights[k_off],
-                &mut tile_scales[k_off],
+                &mut tile_weights,
+                &mut tile_scales,
             );
-        }
 
-        for (chunk_panels, out_chunk) in panels.iter().zip(outputs.iter_mut()) {
-            for k_off in 0..tile_len {
-                let block_idx = k_start + k_off;
-                if block_idx + 2 < k_end {
-                    for pair_slice in chunk_panels {
-                        prefetch_l1(pair_slice[block_idx + 2].planes.as_ptr().cast::<u8>());
+            for (chunk_panels, out_chunk) in panels.iter().zip(outputs.iter_mut()) {
+                let out_halves = out_chunk.as_chunks_mut::<4>().0;
+                let mut f_acc = load_pq2_f_acc_4x8(&out_halves[row_half], k_start == 0);
+                for k_off in 0..tile_len {
+                    let block_idx = k_start + k_off;
+                    if block_idx + 2 < k_end {
+                        for pair_slice in chunk_panels {
+                            prefetch_l1(pair_slice[block_idx + 2].planes.as_ptr().cast::<u8>());
+                        }
                     }
+                    pq2_4x_panel_8tok_i8mm_step::<FUSED, 2, false>(
+                        &tile_weights[k_off],
+                        chunk_panels,
+                        None,
+                        block_idx,
+                        tile_scales[k_off],
+                        &mut f_acc,
+                    );
                 }
-                pq2_8x_panel_8tok_i8mm::<FUSED, 2, false>(
-                    &tile_weights[k_off],
-                    chunk_panels,
-                    None,
-                    block_idx,
-                    tile_scales[k_off],
-                    k_start == 0 && k_off == 0,
-                    out_chunk,
-                );
+                store_pq2_f_acc_4x8(&f_acc, &mut out_halves[row_half]);
             }
         }
     }
@@ -4648,6 +4718,159 @@ fn pq2_8x_panel_4tok_i8mm<const FUSED: bool, const LO_PAIRS: usize, const LO_HAS
 }
 
 #[target_feature(enable = "neon,i8mm")]
+fn dot_scaled_8x_tokens_panels_hi_i8mm<
+    const FUSED: bool,
+    const TOKENS: usize,
+    const HI_PAIRS: usize,
+    const HI_HAS_ODD: bool,
+>(
+    row_chunks: [&[[u8; 34]]; 8],
+    tokens: &[&[super::Pq2Activation]],
+    panels: &[&[super::Pq2I8mmPairBlock]],
+    umax_scales: &mut core::arch::aarch64::uint16x4_t,
+    out_buf: &mut [[f32; 8]; 8],
+) {
+    use core::arch::aarch64::{vdup_n_u16, vdupq_n_f32, vdupq_n_s8};
+    const K_TILE: usize = 8;
+    let block_count = tokens[0].len();
+    let odd_idx = TOKENS - 1;
+    let mask = vdupq_n_u8(3);
+    let mask_7fff = vdup_n_u16(0x7fff);
+
+    for k_start in (0..block_count).step_by(K_TILE) {
+        let k_end = (k_start + K_TILE).min(block_count);
+        let tile_len = k_end - k_start;
+        for row_half in 0..2 {
+            let rbase = row_half * 4;
+            let half_chunks: [&[[u8; 34]]; 4] = [
+                row_chunks[rbase],
+                row_chunks[rbase + 1],
+                row_chunks[rbase + 2],
+                row_chunks[rbase + 3],
+            ];
+            let mut tile_scales = [vdupq_n_f32(0.0); K_TILE];
+            let mut tile_weights = [[([vdupq_n_s8(0); 2], [vdupq_n_s8(0); 2]); 8]; K_TILE];
+            unpack_pq2_4rows_tile_i8mm::<K_TILE>(
+                half_chunks,
+                k_start..k_end,
+                mask,
+                mask_7fff,
+                umax_scales,
+                &mut tile_weights,
+                &mut tile_scales,
+            );
+
+            let out_halves = out_buf.as_chunks_mut::<4>().0;
+            let mut f_acc = load_pq2_f_acc_4x8(&out_halves[row_half], k_start == 0);
+            for k_off in 0..tile_len {
+                let block_idx = k_start + k_off;
+                if block_idx + 2 < k_end {
+                    for pair_slice in panels {
+                        prefetch_l1(pair_slice[block_idx + 2].planes.as_ptr().cast::<u8>());
+                    }
+                    if HI_HAS_ODD {
+                        let ptr = tokens[odd_idx][block_idx + 2].values.as_ptr().cast::<u8>();
+                        prefetch_l1(ptr);
+                        prefetch_l1(ptr.wrapping_add(64));
+                    }
+                }
+                let odd_act = if HI_HAS_ODD {
+                    Some(&tokens[odd_idx][block_idx])
+                } else {
+                    None
+                };
+                pq2_4x_panel_8tok_i8mm_step::<FUSED, HI_PAIRS, HI_HAS_ODD>(
+                    &tile_weights[k_off],
+                    panels,
+                    odd_act,
+                    block_idx,
+                    tile_scales[k_off],
+                    &mut f_acc,
+                );
+            }
+            store_pq2_f_acc_4x8(&f_acc, &mut out_halves[row_half]);
+        }
+    }
+    for row in out_buf {
+        row[TOKENS..].fill(0.0);
+    }
+}
+
+#[target_feature(enable = "neon,i8mm")]
+fn dot_scaled_8x_tokens_panels_lo_i8mm<
+    const FUSED: bool,
+    const TOKENS: usize,
+    const LO_PAIRS: usize,
+    const LO_HAS_ODD: bool,
+>(
+    row_chunks: [&[[u8; 34]]; 8],
+    tokens: &[&[super::Pq2Activation]],
+    panels: &[&[super::Pq2I8mmPairBlock]],
+    umax_scales: &mut core::arch::aarch64::uint16x4_t,
+    out_buf: &mut [[f32; 8]; 8],
+) {
+    use core::arch::aarch64::{vdup_n_u16, vdupq_n_f32, vdupq_n_s8};
+    let block_count = tokens[0].len();
+    let odd_idx = TOKENS - 1;
+    let mask = vdupq_n_u8(3);
+    let mask_7fff = vdup_n_u16(0x7fff);
+    let mut f_acc_0 = [vdupq_n_f32(0.0); 4];
+    let mut f_acc_1 = [vdupq_n_f32(0.0); 4];
+
+    for block_idx in 0..block_count {
+        if block_idx + 2 < block_count {
+            for row in &row_chunks {
+                prefetch_l1(row[block_idx + 2].as_ptr());
+            }
+            for pair_slice in panels {
+                prefetch_l1(pair_slice[block_idx + 2].planes.as_ptr().cast::<u8>());
+            }
+            if LO_HAS_ODD {
+                let ptr = tokens[odd_idx][block_idx + 2].values.as_ptr().cast::<u8>();
+                prefetch_l1(ptr);
+                prefetch_l1(ptr.wrapping_add(64));
+            }
+        }
+        let mut block_scales = [vdupq_n_f32(0.0); 2];
+        let mut block_weights = [([vdupq_n_s8(0); 4], [vdupq_n_s8(0); 4]); 8];
+        unpack_pq2_8rows_block_i8mm(
+            &row_chunks,
+            block_idx,
+            mask,
+            mask_7fff,
+            umax_scales,
+            &mut block_weights,
+            &mut block_scales,
+        );
+        let odd_act = if LO_HAS_ODD {
+            Some(&tokens[odd_idx][block_idx])
+        } else {
+            None
+        };
+        pq2_8x_panel_4tok_i8mm::<FUSED, LO_PAIRS, LO_HAS_ODD>(
+            &block_weights,
+            panels,
+            odd_act,
+            block_idx,
+            block_scales,
+            &mut f_acc_0,
+            &mut f_acc_1,
+        );
+    }
+
+    for (r, &vec) in f_acc_0.iter().enumerate() {
+        let mut tmp = [0.0_f32; 4];
+        store_f32x4_neon(vec, &mut tmp);
+        out_buf[r][..TOKENS].copy_from_slice(&tmp[..TOKENS]);
+    }
+    for (r, &vec) in f_acc_1.iter().enumerate() {
+        let mut tmp = [0.0_f32; 4];
+        store_f32x4_neon(vec, &mut tmp);
+        out_buf[4 + r][..TOKENS].copy_from_slice(&tmp[..TOKENS]);
+    }
+}
+
+#[target_feature(enable = "neon,i8mm")]
 fn dot_scaled_8x_tokens_panels_i8mm<
     const FUSED: bool,
     const TOKENS: usize,
@@ -4661,88 +4884,27 @@ fn dot_scaled_8x_tokens_panels_i8mm<
     panels: &[&[super::Pq2I8mmPairBlock]],
     out: &mut [[f32; 8]; 8],
 ) -> Option<()> {
-    use core::arch::aarch64::{vdup_n_u16, vdupq_n_f32, vdupq_n_s8, vmaxv_u16};
-    let has_odd = LO_HAS_ODD || HI_HAS_ODD;
-    let has_hi = TOKENS > 4;
-    let odd_idx = TOKENS - 1;
-
-    let block_count = tokens[0].len();
-    let mask = vdupq_n_u8(3);
-    let mask_7fff = vdup_n_u16(0x7fff);
+    use core::arch::aarch64::{vdup_n_u16, vmaxv_u16};
     let mut umax_scales = vdup_n_u16(0);
     let row_chunks = rows.map(|row| row.as_chunks::<34>().0);
     let mut out_buf = [[0.0_f32; 8]; 8];
-    let mut f_acc_0 = [vdupq_n_f32(0.0); 4];
-    let mut f_acc_1 = [vdupq_n_f32(0.0); 4];
 
-    for block_idx in 0..block_count {
-        if block_idx + 2 < block_count {
-            for row in &row_chunks {
-                prefetch_l1(row[block_idx + 2].as_ptr());
-            }
-            for pair_slice in panels {
-                prefetch_l1(pair_slice[block_idx + 2].planes.as_ptr().cast::<u8>());
-            }
-            if has_odd {
-                let ptr = tokens[odd_idx][block_idx + 2].values.as_ptr().cast::<u8>();
-                prefetch_l1(ptr);
-                prefetch_l1(ptr.wrapping_add(64));
-            }
-        }
-        let mut block_scales = [vdupq_n_f32(0.0); 2];
-        let mut block_weights = [([vdupq_n_s8(0); 4], [vdupq_n_s8(0); 4]); 8];
-        unpack_pq2_8rows_block_i8mm(
-            &row_chunks,
-            block_idx,
-            mask,
-            mask_7fff,
+    if TOKENS > 4 {
+        dot_scaled_8x_tokens_panels_hi_i8mm::<FUSED, TOKENS, HI_PAIRS, HI_HAS_ODD>(
+            row_chunks,
+            tokens,
+            panels,
             &mut umax_scales,
-            &mut block_weights,
-            &mut block_scales,
+            &mut out_buf,
         );
-        let odd_act = if has_odd {
-            Some(&tokens[odd_idx][block_idx])
-        } else {
-            None
-        };
-        if has_hi {
-            pq2_8x_panel_8tok_i8mm::<FUSED, HI_PAIRS, HI_HAS_ODD>(
-                &block_weights,
-                panels,
-                if HI_HAS_ODD { odd_act } else { None },
-                block_idx,
-                block_scales,
-                block_idx == 0,
-                &mut out_buf,
-            );
-        } else {
-            pq2_8x_panel_4tok_i8mm::<FUSED, LO_PAIRS, LO_HAS_ODD>(
-                &block_weights,
-                panels,
-                if LO_HAS_ODD { odd_act } else { None },
-                block_idx,
-                block_scales,
-                &mut f_acc_0,
-                &mut f_acc_1,
-            );
-        }
-    }
-
-    if has_hi {
-        for row in &mut out_buf {
-            row[TOKENS..].fill(0.0);
-        }
     } else {
-        for (r, &vec) in f_acc_0.iter().enumerate() {
-            let mut tmp = [0.0_f32; 4];
-            store_f32x4_neon(vec, &mut tmp);
-            out_buf[r][..TOKENS].copy_from_slice(&tmp[..TOKENS]);
-        }
-        for (r, &vec) in f_acc_1.iter().enumerate() {
-            let mut tmp = [0.0_f32; 4];
-            store_f32x4_neon(vec, &mut tmp);
-            out_buf[4 + r][..TOKENS].copy_from_slice(&tmp[..TOKENS]);
-        }
+        dot_scaled_8x_tokens_panels_lo_i8mm::<FUSED, TOKENS, LO_PAIRS, LO_HAS_ODD>(
+            row_chunks,
+            tokens,
+            panels,
+            &mut umax_scales,
+            &mut out_buf,
+        );
     }
 
     if vmaxv_u16(umax_scales) >= 0x7c00 || !out_buf.iter().flatten().all(|v| v.is_finite()) {

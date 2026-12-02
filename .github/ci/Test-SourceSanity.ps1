@@ -1,5 +1,5 @@
 #Requires -Version 7.6
-<# Focused syntax, checking-policy isolation and fail-closed checker receipt controls. #>
+<# Focused syntax, PowerShell contracts, checking-policy isolation and checker receipt controls. #>
 [CmdletBinding()]
 [OutputType([string])]
 param([ValidateSet('all', 'syntax', 'receipts')][string]$Case = 'all')
@@ -29,9 +29,24 @@ try {
         $candidate = Join-Path $scratch 'candidate'
         $paths = Join-Path $scratch 'paths.json'
         $checker = Join-Path $PSScriptRoot 'Check-SourceSnapshot.ps1'
-        Write-ControlSource -Directory $candidate -Path 'scripts/file with spaces.ps1' -Text "throw 'Candidate bodies must never execute.'`n"
+        $contract = @'
+#Requires -Version 7.6
+[CmdletBinding()]
+[OutputType([void])]
+param()
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+throw 'Candidate bodies must never execute.'
+'@
+        $scriptPath = 'scripts/file with spaces.ps1'
+        Write-ControlSource -Directory $candidate -Path $scriptPath -Text $contract
         [IO.File]::WriteAllText($paths, '["scripts/file with spaces.ps1","scripts/deleted.ps1"]')
         & $checker -Root $candidate -PathsFile $paths
+        Write-ControlSource -Directory $candidate -Path $scriptPath -Text ($contract + "`nfunction Test-Unannotated { param([int]`$Value) }")
+        Assert-ControlRejection { & $checker -Root $candidate -PathsFile $paths } 'Test-Unannotated: declare CmdletBinding.'
+        Write-ControlSource -Directory $candidate -Path $scriptPath -Text ($contract.Replace('[OutputType([void])]', ''))
+        Assert-ControlRejection { & $checker -Root $candidate -PathsFile $paths } 'declare an explicit OutputType'
         Write-ControlSource -Directory $candidate -Path 'scripts/file with spaces.ps1' -Text 'function Broken {'
         Assert-ControlRejection { & $checker -Root $candidate -PathsFile $paths } 'PowerShell syntax failed'
         [IO.File]::WriteAllText($paths, '["../escaped.ps1"]')
@@ -39,6 +54,9 @@ try {
         $policy = Join-Path $scratch 'policy/.github/ci'
         [void][IO.Directory]::CreateDirectory($policy)
         [IO.File]::Copy($checker, (Join-Path $policy 'Check-SourceSnapshot.ps1'))
+        $contractModule = 'PowerShellContract.psm1'
+        [IO.File]::Copy((Join-Path $PSScriptRoot $contractModule), (Join-Path $policy $contractModule))
+        Write-ControlSource -Directory $candidate -Path ".github/ci/$contractModule" -Text "throw 'Candidate contract policy must never execute.'"
         Write-ControlSource -Directory $candidate -Path '.github/ci/Test-Workflow.ps1' -Text "throw 'Candidate checking policy must never execute.'`n"
         Write-ControlSource -Directory $policy -Path 'Test-Workflow.ps1' -Text 'param([string]$Root); [IO.File]::WriteAllText((Join-Path $PSScriptRoot "observed-root.txt"), $Root); $global:LASTEXITCODE = 0'
         [IO.File]::WriteAllText($paths, '[]')
@@ -51,7 +69,7 @@ try {
             else { $env:PRISM_ACTIONLINT_PATH = $previousLinter }
         }
         if ([IO.File]::ReadAllText((Join-Path $policy 'observed-root.txt')) -cne [IO.Path]::GetFullPath($candidate)) { throw 'Trusted workflow checker did not receive the candidate snapshot.' }
-        'Snapshot controls passed: parse-only intake, syntax rejection, deleted sources, path containment and trusted policy selection.'
+        'Snapshot controls passed: parse-only intake, syntax and contract rejection, deleted sources, path containment and trusted policy selection.'
     }
     if ($Case -in @('all', 'receipts')) {
         $repository = Join-Path $scratch 'repository'

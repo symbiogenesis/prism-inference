@@ -31,6 +31,8 @@ function Test-PushCheckerReceipt {
     } catch { return $false }
 }
 function Lock-PushCheckerCache {
+    [CmdletBinding()]
+    [OutputType([IO.FileStream])]
     param([string]$Target, [Diagnostics.Stopwatch]$Started)
     [void][IO.Directory]::CreateDirectory($Target)
     $lock = Join-Path $Target 'push-checker.lock'
@@ -44,6 +46,8 @@ function Lock-PushCheckerCache {
     throw 'Push blocked: checker cache lock could not be acquired within the original allowance.'
 }
 function Invoke-PushCheckerRepair {
+    [CmdletBinding()]
+    [OutputType([void])]
     param([string]$Scratch, [string[]]$BuildArguments, [hashtable]$BuildEnvironment, [Diagnostics.Stopwatch]$Started)
     $supervisor = $env:BONSAI_TOOLS_PATH
     if (-not $supervisor -and $env:LOCALAPPDATA) {
@@ -197,7 +201,7 @@ try {
         }
     }
     if (-not $needsBuild) {
-        git @arguments -- .github/ci/Check-SourceSnapshot.ps1 .github/ci/Test-Workflow.ps1
+        git @arguments -- .github/ci/Check-SourceSnapshot.ps1 .github/ci/PowerShellContract.psm1 .github/ci/Test-Workflow.ps1
         [IO.Compression.ZipFile]::ExtractToDirectory($archive, $policy)
     }
     $arguments = @('--root', $Root, '--policy-root', $policy, '--bootstrap-milliseconds', $started.ElapsedMilliseconds)

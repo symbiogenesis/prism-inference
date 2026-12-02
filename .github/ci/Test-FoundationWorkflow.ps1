@@ -1,30 +1,44 @@
 #Requires -Version 7.6
 [CmdletBinding()]
+[OutputType([string])]
 param()
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 
-function Read-Workflow([string]$Name) {
+function Read-Workflow {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([string]$Name)
     return [IO.File]::ReadAllText((Join-Path $root ".github/workflows/$Name.yml")).Replace("`r`n", "`n")
 }
 
-function Get-WorkflowJob([string]$Workflow, [string]$Name) {
+function Get-WorkflowJob {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([string]$Workflow, [string]$Name)
     $pattern = '(?ms)^  ' + [regex]::Escape($Name) + ':\n(.+?)(?=^  [\w-]+:\n|\z)'
     $match = [regex]::Match($Workflow, $pattern)
     if (-not $match.Success) { throw "Missing workflow job $Name." }
     return $match.Groups[1].Value
 }
 
-function Get-WorkflowStep([string]$Job, [string]$Name) {
+function Get-WorkflowStep {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([string]$Job, [string]$Name)
     $pattern = '(?ms)^      - name: ' + [regex]::Escape($Name) + '\n(.+?)(?=^      - |\z)'
     $match = [regex]::Match($Job, $pattern)
     if (-not $match.Success) { throw "Missing workflow step $Name." }
     return $match.Groups[1].Value
 }
 
-function Assert-ContainsText([string]$Text, [string[]]$Expected) {
+function Assert-ContainsText {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param([string]$Text, [string[]]$Expected)
     foreach ($value in $Expected) {
         if (-not $Text.Contains($value, [StringComparison]::Ordinal)) {
             throw "Expected workflow contract fragment: $value"
@@ -32,7 +46,10 @@ function Assert-ContainsText([string]$Text, [string[]]$Expected) {
     }
 }
 
-function Assert-OmitsText([string]$Text, [string[]]$Unexpected) {
+function Assert-OmitsText {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param([string]$Text, [string[]]$Unexpected)
     foreach ($value in $Unexpected) {
         if ($Text.Contains($value, [StringComparison]::Ordinal)) {
             throw "Unexpected workflow contract fragment: $value"

@@ -60,10 +60,10 @@ and local replacement refs cannot substitute other objects for outgoing IDs.
 Rust/build/formatter changes select `cargo fmt --all -- --check` with the
 outgoing snapshot's dated compiler pin and its resolved Rustfmt executable.
 Toolchain auto-installation and Cargo network access are disabled. Formatting
-precedes the trusted PowerShell policy, which parses selected PowerShell files
-without executing candidate scripts and routes workflow changes through Prism's
-existing workflow validator. The native checker skips PowerShell when ASCII paths
-select neither check. Non-ASCII paths use PowerShell's native comparisons.
+precedes the trusted PowerShell policy, which checks selected scripts for syntax
+and script contracts without executing them. It routes workflow changes through
+Prism's existing workflow validator. The native checker skips PowerShell when
+ASCII paths select neither check. Non-ASCII paths use PowerShell's native comparisons.
 Workflow checks require its pinned actionlint; Python and model work are never
 invoked by this guard.
 

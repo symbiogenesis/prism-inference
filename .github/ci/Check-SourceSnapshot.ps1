@@ -1,5 +1,5 @@
 #Requires -Version 7.6
-<# Parse selected candidate scripts; run workflow checks from committed checking policy. #>
+<# Check candidate PowerShell contracts and workflow syntax using committed checking policy. #>
 [CmdletBinding()]
 [OutputType([string])]
 param(
@@ -10,6 +10,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+Import-Module (Join-Path $PSScriptRoot 'PowerShellContract.psm1')
 $repository = [IO.Path]::GetFullPath($Root)
 $prefix = [IO.Path]::TrimEndingDirectorySeparator($repository) + [IO.Path]::DirectorySeparatorChar
 $paths = @(Get-Content -LiteralPath $PathsFile -Raw | ConvertFrom-Json)
@@ -27,7 +28,11 @@ foreach ($path in $paths) {
     if ([IO.Path]::GetExtension($path) -notin @('.ps1', '.psm1', '.psd1') -or -not (Test-Path -LiteralPath $source -PathType Leaf)) { continue }
     $tokens = $null
     $parseErrors = $null
-    [void][Management.Automation.Language.Parser]::ParseFile($source, [ref]$tokens, [ref]$parseErrors)
+    $ast = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count -eq 0) {
+        Assert-PrismPowerShellContract -ScriptAst $ast -Path $path
+        continue
+    }
     foreach ($problem in $parseErrors) {
         [Console]::Error.WriteLine("${path}:$($problem.Extent.StartLineNumber): $($problem.Message)")
         $failed = $true
@@ -41,4 +46,4 @@ if ($workflows) {
     & (Join-Path $PSScriptRoot 'Test-Workflow.ps1') @parameters
     if ($LASTEXITCODE) { throw 'Snapshot workflow syntax failed.' }
 }
-'Selected snapshot PowerShell and workflow syntax passed.'
+'Selected snapshot PowerShell contracts and workflow syntax passed.'

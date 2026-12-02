@@ -18,6 +18,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Import-Module (Join-Path $PSScriptRoot '../scripts/Bonsai.Native.psm1')
+Import-Module (Join-Path $PSScriptRoot '../.github/ci/PowerShellContract.psm1')
 
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $settings = Join-Path $repoRoot 'PSScriptAnalyzerSettings.psd1'
@@ -34,24 +35,6 @@ if ($AnalyzerModulePath) {
 if ($analyzer.Name -ne 'PSScriptAnalyzer' -or $analyzer.Version -ne $requiredAnalyzerVersion) {
     throw "Standards validation requires exactly PSScriptAnalyzer $requiredAnalyzerVersion."
 }
-function Assert-ParameterContract {
-    [CmdletBinding()]
-    [OutputType([void])]
-    param(
-        [Parameter(Mandatory)][Management.Automation.Language.ParamBlockAst]$ParamBlock,
-        [Parameter(Mandatory)][string]$Context,
-        [switch]$RequireOutputType
-    )
-    foreach ($parameter in $ParamBlock.Parameters) {
-        if (-not $parameter.Attributes.Where({ $_ -is [Management.Automation.Language.TypeConstraintAst] }, 'First').Count) {
-            throw "${Context}: parameter $($parameter.Name) must declare a type."
-        }
-    }
-    $attributes = @($ParamBlock.Attributes.TypeName.Name)
-    if ('CmdletBinding' -notin $attributes) { throw "${Context}: declare CmdletBinding. Paste a param() block for parameterless functions." }
-    if ($RequireOutputType -and 'OutputType' -notin $attributes) { throw "${Context}: declare an explicit OutputType, including void for commands with no output." }
-}
-
 $scratch = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) ('Prism-Standards-' + [guid]::NewGuid().ToString('N'))))
 if (-not [IO.Path]::IsPathFullyQualified($scratch) -or $scratch -match '%[^%]+%') { throw 'The system temp path must be expanded and absolute.' }
 $embeddedDirectory = Join-Path $scratch 'embedded-csharp'
@@ -62,7 +45,7 @@ $directories.Push($repoRoot)
 while ($directories.Count) {
     foreach ($entry in (Get-ChildItem -LiteralPath $directories.Pop() -Force)) {
         if ($entry.PSIsContainer) {
-            if ($entry.Name -notin @('.git', '.agents', '.codex', 'target', 'bin', 'obj', 'artifacts', 'node_modules', '.venv')) {
+            if ($entry.Name -notin @('.git', '.agents', '.codex', '.worktrees', 'target', 'bin', 'obj', 'artifacts', 'node_modules', '.venv')) {
                 if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Do not hide repository source behind a directory link: $($entry.FullName)" }
                 $directories.Push($entry.FullName)
             }
@@ -80,32 +63,8 @@ foreach ($file in ($files | Sort-Object -Property FullName -Unique)) {
     $parseErrors = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$parseErrors)
     if ($parseErrors.Count) { throw "Parse errors in $($file.FullName): $($parseErrors.Message -join '; ')" }
+    Assert-PrismPowerShellContract -ScriptAst $ast -Path $file.FullName
     if ($file.Extension -ne '.psd1') {
-        if ($null -eq $ast.ScriptRequirements -or $ast.ScriptRequirements.RequiredPSVersion -lt [version]'7.6') {
-            throw "$($file.FullName): declare #requires -Version 7.6 or later."
-        }
-        if ($file.Extension -eq '.ps1') {
-            if ($null -eq $ast.ParamBlock) { throw "$($file.FullName): declare a typed script param block." }
-            Assert-ParameterContract -ParamBlock $ast.ParamBlock -Context $file.FullName -RequireOutputType
-        }
-        $statements = $ast.EndBlock.Statements
-        if (-not $statements.Where({ $_.Extent.Text -match '^Set-StrictMode\s+-Version\s+Latest$' }, 'First').Count) {
-            throw "$($file.FullName): enable Set-StrictMode -Version Latest at script scope."
-        }
-        foreach ($preference in @('ErrorActionPreference', 'PSNativeCommandUseErrorActionPreference')) {
-            $expected = if ($preference -eq 'ErrorActionPreference') { "'Stop'" } else { '$true' }
-            if (-not $statements.Where({
-                $_ -is [Management.Automation.Language.AssignmentStatementAst] -and
-                $_.Left.Extent.Text -ceq ('$' + $preference) -and $_.Right.Extent.Text -ceq $expected
-            }, 'First').Count) { throw "$($file.FullName): set `$$preference = $expected at script scope." }
-        }
-        $functions = $ast.FindAll({ param([Management.Automation.Language.Ast]$Node) $Node -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)
-        foreach ($function in $functions) {
-            if ($null -eq $function.Body.ParamBlock -or ($null -ne $function.Parameters -and $function.Parameters.Count)) {
-                throw "$($file.FullName): $($function.Name) must use a typed advanced-function param block."
-            }
-            Assert-ParameterContract -ParamBlock $function.Body.ParamBlock -Context "$($file.Name)/$($function.Name)" -RequireOutputType
-        }
         $addTypeCommands = $ast.FindAll({
             param([Management.Automation.Language.Ast]$Node)
             $Node -is [Management.Automation.Language.CommandAst] -and $Node.GetCommandName() -eq 'Add-Type'

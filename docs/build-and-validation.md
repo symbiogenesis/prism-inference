@@ -247,13 +247,14 @@ maintenance supervisor and the local Cargo cache, then verifies the rebuilt
 checker before screening the original outgoing refs. Failed repair blocks the
 push. The checker guide covers supervisor discovery and manual preparation.
 
-The screen parses changed PowerShell without executing it, checks workspace
-Rust formatting when Rust/build/formatter inputs change, and uses the existing
-workflow syntax, local-action-input and immutable-reference checks when workflow
-inputs change. A supplied `PRISM_ACTIONLINT_PATH` is a trusted, preprovisioned
+The screen checks changed PowerShell syntax and script contracts without executing
+the source, checks workspace Rust formatting when Rust/build/formatter inputs
+change, and uses the existing workflow syntax, local-action-input and immutable
+reference checks when workflow inputs change. A supplied `PRISM_ACTIONLINT_PATH` is a trusted, preprovisioned
 actionlint 1.7.12 executable; otherwise the existing workflow adapter verifies
 its pinned release archive. The screen invokes no Python or model workloads.
-Prism's existing language and hosted standards policies continue to apply.
+The hosted standards job uses the same PowerShell script contract across the
+repository, then applies pinned PSScriptAnalyzer and the strict C# policy.
 
 Commands run inside native Windows Jobs with bounded output and one aggregate
 allowance, including bootstrap and snapshot intake. New work stops at 270

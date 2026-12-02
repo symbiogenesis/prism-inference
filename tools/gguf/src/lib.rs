@@ -104,11 +104,7 @@ pub(crate) fn hash_range(file: &mut File, start: u64, length: u64) -> Result<Str
     result
 }
 
-fn verify_with_optional_mapping(
-    file: &mut File,
-    expected_bytes: u64,
-    expected_sha256: &str,
-) -> Result<Option<MappedReadOnlyFile>> {
+fn validate_expected_identity(expected_bytes: u64, expected_sha256: &str) -> Result<()> {
     if expected_bytes == 0
         || expected_sha256.len() != 64
         || !expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -117,6 +113,15 @@ fn verify_with_optional_mapping(
             "GGUF: a positive byte count and 64-digit SHA-256 are required.",
         ));
     }
+    Ok(())
+}
+
+fn verify_with_optional_mapping(
+    file: &mut File,
+    expected_bytes: u64,
+    expected_sha256: &str,
+) -> Result<Option<MappedReadOnlyFile>> {
+    validate_expected_identity(expected_bytes, expected_sha256)?;
     if file.metadata()?.len() != expected_bytes {
         return Err(invalid_data("GGUF: artifact size mismatch."));
     }
@@ -171,7 +176,7 @@ pub fn read_vocabulary(
 /// their validated absolute offsets through the same verified file handle.
 /// On Windows the handle denies concurrent writes and deletion for its lifetime.
 pub struct VerifiedModel {
-    file: File,
+    file: Option<File>,
     mapped: Option<MappedReadOnlyFile>,
     inspection: inspect::Inspection,
 }
@@ -192,10 +197,53 @@ impl VerifiedModel {
     ) -> Result<Self> {
         let mut file = open_read(path)?;
         let mapped = verify_with_optional_mapping(&mut file, expected_bytes, expected_sha256)?;
-        let inspection = inspect::inspect_retained(&mut file, path, dialect, Some(memory_limit))?;
+        let inspection = if let Some(ref mapped_file) = mapped {
+            inspect::inspect_retained_slice(
+                mapped_file.as_bytes(),
+                path,
+                dialect,
+                Some(memory_limit),
+            )?
+        } else {
+            inspect::inspect_retained(&mut file, path, dialect, Some(memory_limit))?
+        };
         Ok(Self {
-            file,
+            file: Some(file),
             mapped,
+            inspection,
+        })
+    }
+
+    /// Parses a pre-verified read-only mapping directly without reopening or re-hashing.
+    ///
+    /// The caller is responsible for cryptographic attestation of `mapping`'s contents
+    /// before calling this constructor (for example via an inherited read-only OS section
+    /// attested by a trusted parent broker).
+    ///
+    /// # Errors
+    /// Rejects invalid expected identity parameters, byte-length mismatches, malformed
+    /// GGUF metadata/descriptors, unsupported dialects/encodings, invalid extents,
+    /// allocation failures, and metadata exceeding `memory_limit`.
+    pub fn from_verified_mapping(
+        mapping: MappedReadOnlyFile,
+        dialect: &str,
+        expected_bytes: u64,
+        expected_sha256: &str,
+        memory_limit: usize,
+    ) -> Result<Self> {
+        validate_expected_identity(expected_bytes, expected_sha256)?;
+        if u64::try_from(mapping.len())? != expected_bytes {
+            return Err(invalid_data("GGUF: artifact size mismatch."));
+        }
+        let inspection = inspect::inspect_retained_slice(
+            mapping.as_bytes(),
+            Path::new("attested.gguf"),
+            dialect,
+            Some(memory_limit),
+        )?;
+        Ok(Self {
+            file: None,
+            mapped: Some(mapping),
             inspection,
         })
     }
@@ -272,14 +320,33 @@ impl VerifiedModel {
             .data_offset
             .checked_add(tensor.offset)
             .ok_or_else(|| invalid_data("GGUF: tensor payload offset overflow."))?;
-        self.file.seek(SeekFrom::Start(offset))?;
-        if length > dst.capacity() {
-            dst.try_reserve_exact(length)?;
-        }
-        dst.resize(length, 0);
-        if let Err(error) = self.file.read_exact(&mut dst[..length]) {
-            dst.clear();
-            return Err(error.into());
+        if let Some(file) = &mut self.file {
+            file.seek(SeekFrom::Start(offset))?;
+            if length > dst.capacity() {
+                dst.try_reserve_exact(length)?;
+            }
+            dst.resize(length, 0);
+            if let Err(error) = file.read_exact(&mut dst[..length]) {
+                dst.clear();
+                return Err(error.into());
+            }
+        } else if let Some(mapped) = &self.mapped {
+            let start = usize::try_from(offset)?;
+            let end = start
+                .checked_add(length)
+                .ok_or_else(|| invalid_data("GGUF: tensor payload offset overflow."))?;
+            let src = mapped
+                .as_bytes()
+                .get(start..end)
+                .ok_or_else(|| invalid_data("GGUF: tensor payload exceeds mapped bounds."))?;
+            if length > dst.capacity() {
+                dst.try_reserve_exact(length)?;
+            }
+            dst.extend_from_slice(src);
+        } else {
+            return Err(invalid_data(
+                "GGUF: verified model has neither file handle nor mapping.",
+            ));
         }
         Ok(())
     }

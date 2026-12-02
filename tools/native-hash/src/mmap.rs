@@ -110,6 +110,12 @@ pub const fn is_supported() -> bool {
     cfg!(windows)
 }
 
+/// Closes an unconsumed inherited Windows section handle without mapping a view.
+#[cfg(windows)]
+pub fn close_inherited_handle(raw_handle: usize) {
+    MappingOwner::close_inherited_handle(raw_handle);
+}
+
 /// An immutable whole-file read-only memory mapping backed by an open shared file lock.
 #[derive(Clone, Debug)]
 pub struct MappedReadOnlyFile {
@@ -163,6 +169,21 @@ impl MappedReadOnlyFile {
             let _ = (file, expected_bytes);
             Ok(None)
         }
+    }
+
+    /// Maps an inherited read-only Windows section handle covering `expected_bytes`.
+    ///
+    /// Takes ownership of `raw_handle` immediately and closes it on every error
+    /// path as well as on [`Drop`]. Rejects null/invalid handles, zero sizes,
+    /// writable section handles, uncommitted views, non-`PAGE_READONLY` views,
+    /// and undersized sections.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the handle is invalid, permits write access,
+    /// fails `MapViewOfFile`, or fails `VirtualQuery` verification.
+    #[cfg(windows)]
+    pub fn from_inherited_section(raw_handle: usize, expected_bytes: u64) -> io::Result<Self> {
+        MappingOwner::map_inherited_section(raw_handle, expected_bytes).map(|owner| Self { owner })
     }
 
     /// Returns the total byte length of the mapped file.
@@ -621,6 +642,85 @@ mod tests {
 
         // Live view and all slice bytes must remain readable after working-set retirement.
         assert_eq!(&*slice, &payload[slice_start..slice_start + slice_len]);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn inherited_section_accepts_readonly_and_rejects_invalid_undersized_and_writable()
+    -> io::Result<()> {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "bonsai-native-hash-inherited-{}-{id}.bin",
+            std::process::id()
+        ));
+        let _guard = TempFile(path.clone());
+        let mut payload = vec![0x3a_u8; 8192];
+        payload[0] = 0x11;
+        payload[4096] = 0x55;
+        payload[8191] = 0xee;
+        {
+            let mut file = File::create(&path)?;
+            file.write_all(&payload)?;
+            file.flush()?;
+        }
+
+        // Valid PAGE_READONLY inherited section maps exact bytes and matches SHA-256.
+        {
+            let file = File::open(&path)?;
+            let raw = crate::mmap_windows::create_test_section(&file, false)?;
+            drop(file);
+            let mapped = MappedReadOnlyFile::from_inherited_section(raw, 8192)?;
+            assert_eq!(mapped.len(), 8192);
+            assert_eq!(mapped.as_bytes(), payload.as_slice());
+            assert_eq!(mapped.sha256()?, hash_bytes(&payload)?);
+            let slice = mapped.slice(4096, 4096)?;
+            assert_eq!(&*slice, &payload[4096..8192]);
+        }
+
+        // Invalid raw handles and zero expected_bytes fail closed (and close valid handle).
+        assert!(MappedReadOnlyFile::from_inherited_section(0, 4096).is_err());
+        assert!(MappedReadOnlyFile::from_inherited_section(usize::MAX, 4096).is_err());
+        assert!(
+            MappedReadOnlyFile::from_inherited_section(
+                usize::try_from(u32::MAX).unwrap_or(0),
+                4096
+            )
+            .is_err()
+        );
+        {
+            let file = File::open(&path)?;
+            let raw = crate::mmap_windows::create_test_section(&file, false)?;
+            drop(file);
+            assert!(MappedReadOnlyFile::from_inherited_section(raw, 0).is_err());
+        }
+
+        // Undersized section fails closed and closes the handle.
+        {
+            let file = File::open(&path)?;
+            let raw = crate::mmap_windows::create_test_section(&file, false)?;
+            drop(file);
+            assert!(MappedReadOnlyFile::from_inherited_section(raw, 16_384).is_err());
+        }
+
+        // Writable PAGE_READWRITE section fails closed and closes the handle.
+        {
+            let writable_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)?;
+            let raw = crate::mmap_windows::create_test_section(&writable_file, true)?;
+            drop(writable_file);
+            let Err(err) = MappedReadOnlyFile::from_inherited_section(raw, 8192) else {
+                return Err(io::Error::other(
+                    "expected writable PAGE_READWRITE section rejection",
+                ));
+            };
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // All section handles and views were closed on drop/error, so file removal succeeds.
+        std::fs::remove_file(&path)?;
         Ok(())
     }
 }

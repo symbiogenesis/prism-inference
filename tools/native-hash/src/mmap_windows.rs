@@ -11,10 +11,15 @@ use std::os::windows::io::AsRawHandle;
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, OnceLock};
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NOT_LOCKED, GetLastError, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_NOT_LOCKED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+};
+#[cfg(test)]
+use windows_sys::Win32::System::Memory::PAGE_READWRITE;
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
-    PrefetchVirtualMemory, UnmapViewOfFile, VirtualUnlock, WIN32_MEMORY_RANGE_ENTRY,
+    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEMORY_BASIC_INFORMATION,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY, PrefetchVirtualMemory,
+    UnmapViewOfFile, VirtualQuery, VirtualUnlock, WIN32_MEMORY_RANGE_ENTRY,
 };
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -58,7 +63,7 @@ pub(crate) struct MappingOwner {
     len: usize,
     view: Option<MappedView>,
     _mapping: Option<MappingHandle>,
-    _file: File,
+    _file: Option<File>,
 }
 
 impl std::fmt::Debug for MappingOwner {
@@ -86,7 +91,7 @@ impl MappingOwner {
                 len: 0,
                 view: None,
                 _mapping: None,
-                _file: owned,
+                _file: Some(owned),
             }));
         }
 
@@ -121,7 +126,101 @@ impl MappingOwner {
             len,
             view: Some(view),
             _mapping: Some(mapping),
-            _file: owned,
+            _file: Some(owned),
+        }))
+    }
+
+    pub(crate) fn close_inherited_handle(raw_handle: usize) {
+        let handle: HANDLE = ptr::without_provenance_mut::<c_void>(raw_handle);
+        if raw_handle == 0
+            || raw_handle == usize::MAX
+            || u64::try_from(raw_handle).is_ok_and(|value| value == u64::from(u32::MAX))
+            || handle.is_null()
+            || ptr::eq(handle, INVALID_HANDLE_VALUE)
+        {
+            return;
+        }
+        drop(MappingHandle(handle));
+    }
+
+    pub(crate) fn map_inherited_section(
+        raw_handle: usize,
+        expected_bytes: u64,
+    ) -> io::Result<Arc<Self>> {
+        let handle: HANDLE = ptr::without_provenance_mut::<c_void>(raw_handle);
+        if raw_handle == 0
+            || raw_handle == usize::MAX
+            || u64::try_from(raw_handle).is_ok_and(|value| value == u64::from(u32::MAX))
+            || handle.is_null()
+            || ptr::eq(handle, INVALID_HANDLE_VALUE)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Inherited section handle is invalid.",
+            ));
+        }
+        // Immediately wrap the inherited handle so every error path closes it once on Drop.
+        let mapping = MappingHandle(handle);
+
+        if expected_bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Inherited section requires a positive byte length.",
+            ));
+        }
+        let len = usize::try_from(expected_bytes)
+            .map_err(|_| io::Error::other("Inherited section length exceeds address space."))?;
+
+        // SAFETY: `mapping.0` is a non-null inherited handle owned by `MappingHandle`.
+        // Probing `FILE_MAP_WRITE` must fail for a read-only section; if Windows
+        // grants a writable view, unmap it immediately via `MappedView` and fail closed.
+        let writable_addr = unsafe { MapViewOfFile(mapping.0, FILE_MAP_WRITE, 0, 0, 1) };
+        if let Some(writable_base) = NonNull::new(writable_addr.Value.cast::<u8>()) {
+            let _writable_view = MappedView(writable_base);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Inherited section handle must not permit writable mapping.",
+            ));
+        }
+
+        // SAFETY: `mapping.0` is a non-writable section handle wrapped in `MappingHandle`;
+        // requesting a read-only view of `len` bytes from offset 0 returns either null
+        // or a view base whose commitment, protection, and size are checked below.
+        let view_addr = unsafe { MapViewOfFile(mapping.0, FILE_MAP_READ, 0, 0, len) };
+        let Some(base) = NonNull::new(view_addr.Value.cast::<u8>()) else {
+            return Err(io::Error::last_os_error());
+        };
+        let view = MappedView(base);
+
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `base` is the live mapped view base and `mbi` is a mutable
+        // `MEMORY_BASIC_INFORMATION` buffer of exact struct byte length.
+        let queried = unsafe {
+            VirtualQuery(
+                base.as_ptr().cast::<c_void>(),
+                &raw mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if queried < size_of::<MEMORY_BASIC_INFORMATION>()
+            || mbi.State != MEM_COMMIT
+            || mbi.Protect != PAGE_READONLY
+            || mbi.RegionSize < len
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Inherited section failed committed PAGE_READONLY size verification.",
+            ));
+        }
+
+        Ok(Arc::new(Self {
+            len,
+            view: Some(view),
+            _mapping: Some(mapping),
+            _file: None,
         }))
     }
 
@@ -225,4 +324,29 @@ pub(crate) fn is_page_resident(addr: *const u8) -> io::Result<bool> {
     // reading `Flags` inspects bit 0 (`Valid`) without violating alignment or aliasing.
     let flags = unsafe { info.VirtualAttributes.Flags };
     Ok((flags & 1) != 0)
+}
+
+#[cfg(test)]
+pub(crate) fn create_test_section(file: &File, writable: bool) -> io::Result<usize> {
+    let protect = if writable {
+        PAGE_READWRITE
+    } else {
+        PAGE_READONLY
+    };
+    // SAFETY: `file` is an open file handle; creating an unnamed section for its
+    // full extent returns either null or a valid section handle owned by the caller.
+    let handle = unsafe {
+        CreateFileMappingW(
+            file.as_raw_handle(),
+            ptr::null(),
+            protect,
+            0,
+            0,
+            ptr::null(),
+        )
+    };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(handle.addr())
 }

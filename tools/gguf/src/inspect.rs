@@ -182,10 +182,15 @@ pub(crate) const fn tensor_block_layout(type_id: u32, allow_prism: bool) -> Opti
     }
 }
 
+enum HeaderSource<'a> {
+    File(BufReader<&'a mut File>),
+    Slice(&'a [u8]),
+}
+
 struct HeaderParser<'a> {
-    // One fixed buffer serves scalar reads, skipped booleans and report hashes.
-    // Every seek goes through this reader, preserving its logical file cursor.
-    reader: BufReader<&'a mut File>,
+    // One fixed buffer (or mapped slice) serves scalar reads, skipped booleans and report hashes.
+    // Every file seek goes through this reader, preserving its logical file cursor.
+    source: HeaderSource<'a>,
     // Reads and skips advance this cursor; hashing restores the file cursor.
     // Tracking it avoids an OS position query for every scalar/limit check.
     position: u64,
@@ -224,7 +229,17 @@ impl HeaderParser<'_> {
     fn read_bytes<const N: usize>(&mut self) -> Result<[u8; N]> {
         self.check_read_bounds(u64::try_from(N)?)?;
         let mut bytes = [0; N];
-        self.reader.read_exact(&mut bytes)?;
+        match &mut self.source {
+            HeaderSource::File(reader) => reader.read_exact(&mut bytes)?,
+            HeaderSource::Slice(slice) => {
+                let start = usize::try_from(self.position)?;
+                let end = start.checked_add(N).ok_or_else(overflow)?;
+                let src = slice
+                    .get(start..end)
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+                bytes.copy_from_slice(src);
+            }
+        }
         self.position = add(self.position, u64::try_from(N)?)?;
         Ok(bytes)
     }
@@ -247,27 +262,47 @@ impl HeaderParser<'_> {
     }
 
     fn read_string_payload(&mut self, size: usize) -> Result<String> {
-        let value = if let Some(bytes) = self.reader.fill_buf()?.get(..size) {
-            let text = std::str::from_utf8(bytes)?;
-            let mut value = String::new();
-            value.try_reserve_exact(size)?;
-            value.push_str(text);
-            self.reader.consume(size);
-            value
-        } else {
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(size)?;
-            bytes.resize(size, 0);
-            self.reader.read_exact(&mut bytes)?;
-            String::from_utf8(bytes)?
+        let pos = self.position;
+        let value = match &mut self.source {
+            HeaderSource::File(reader) => {
+                if let Some(bytes) = reader.fill_buf()?.get(..size) {
+                    let text = std::str::from_utf8(bytes)?;
+                    let mut value = String::new();
+                    value.try_reserve_exact(size)?;
+                    value.push_str(text);
+                    reader.consume(size);
+                    value
+                } else {
+                    let mut bytes = Vec::new();
+                    bytes.try_reserve_exact(size)?;
+                    bytes.resize(size, 0);
+                    reader.read_exact(&mut bytes)?;
+                    String::from_utf8(bytes)?
+                }
+            }
+            HeaderSource::Slice(slice) => {
+                let start = usize::try_from(pos)?;
+                let end = start.checked_add(size).ok_or_else(overflow)?;
+                let bytes = slice
+                    .get(start..end)
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+                let text = std::str::from_utf8(bytes)?;
+                let mut value = String::new();
+                value.try_reserve_exact(size)?;
+                value.push_str(text);
+                value
+            }
         };
-        self.position = add(self.position, u64::try_from(size)?)?;
+        self.position = add(pos, u64::try_from(size)?)?;
         Ok(value)
     }
 
     fn skip(&mut self, bytes: u64) -> Result<()> {
+        self.check_read_bounds(bytes)?;
         let position = add(self.position(), bytes)?;
-        self.reader.seek_relative(i64::try_from(bytes)?)?;
+        if let HeaderSource::File(reader) = &mut self.source {
+            reader.seek_relative(i64::try_from(bytes)?)?;
+        }
         self.position = position;
         Ok(())
     }
@@ -330,18 +365,34 @@ impl HeaderParser<'_> {
 
     fn validate_bool_bytes(&mut self, mut count: u64) -> Result<()> {
         self.check_read_bounds(count)?;
-        while count > 0 {
-            let available = self.reader.fill_buf()?;
-            if available.is_empty() {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        match &mut self.source {
+            HeaderSource::File(reader) => {
+                while count > 0 {
+                    let available = reader.fill_buf()?;
+                    if available.is_empty() {
+                        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                    }
+                    let size = available.len().min(usize::try_from(count)?);
+                    if available[..size].iter().any(|value| *value > 1) {
+                        return Err(gguf_error("invalid boolean."));
+                    }
+                    reader.consume(size);
+                    self.position = add(self.position, u64::try_from(size)?)?;
+                    count -= u64::try_from(size)?;
+                }
             }
-            let size = available.len().min(usize::try_from(count)?);
-            if available[..size].iter().any(|value| *value > 1) {
-                return Err(gguf_error("invalid boolean."));
+            HeaderSource::Slice(slice) => {
+                let start = usize::try_from(self.position)?;
+                let len = usize::try_from(count)?;
+                let end = start.checked_add(len).ok_or_else(overflow)?;
+                let bytes = slice
+                    .get(start..end)
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+                if bytes.iter().any(|&value| value > 1) {
+                    return Err(gguf_error("invalid boolean."));
+                }
+                self.position = add(self.position, count)?;
             }
-            self.reader.consume(size);
-            self.position = add(self.position, u64::try_from(size)?)?;
-            count -= u64::try_from(size)?;
         }
         Ok(())
     }
@@ -470,39 +521,70 @@ impl HeaderParser<'_> {
 
     #[cfg(feature = "report")]
     fn hash_record(&mut self, hash: &mut Hasher, start: u64, length: u64) -> Result<()> {
-        let restore = self.position();
-        self.reader.seek(SeekFrom::Start(start))?;
-        let result = (|| -> Result<()> {
-            let mut remaining = length;
-            while remaining > 0 {
-                let available = self.reader.fill_buf()?;
-                if available.is_empty() {
-                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
-                }
-                let size = available.len().min(usize::try_from(remaining)?);
-                hash.update(&available[..size])?;
-                self.reader.consume(size);
-                remaining -= u64::try_from(size)?;
+        match &mut self.source {
+            HeaderSource::File(reader) => {
+                let restore = self.position;
+                reader.seek(SeekFrom::Start(start))?;
+                let result = (|| -> Result<()> {
+                    let mut remaining = length;
+                    while remaining > 0 {
+                        let available = reader.fill_buf()?;
+                        if available.is_empty() {
+                            return Err(
+                                std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()
+                            );
+                        }
+                        let size = available.len().min(usize::try_from(remaining)?);
+                        hash.update(&available[..size])?;
+                        reader.consume(size);
+                        remaining -= u64::try_from(size)?;
+                    }
+                    Ok(())
+                })();
+                reader.seek(SeekFrom::Start(restore))?;
+                result
             }
-            Ok(())
-        })();
-        self.reader.seek(SeekFrom::Start(restore))?;
-        result
+            HeaderSource::Slice(slice) => {
+                let start_u = usize::try_from(start)?;
+                let len_u = usize::try_from(length)?;
+                let end_u = start_u.checked_add(len_u).ok_or_else(overflow)?;
+                let bytes = slice
+                    .get(start_u..end_u)
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+                hash.update(bytes)?;
+                Ok(())
+            }
+        }
     }
 
     fn verify_zero_range(&mut self, start: u64, mut length: u64) -> Result<()> {
         if length == 0 {
             return Ok(());
         }
-        self.reader.seek(SeekFrom::Start(start))?;
-        let mut buf = [0_u8; 4096];
-        while length > 0 {
-            let take = usize::try_from(length.min(4096))?;
-            self.reader.read_exact(&mut buf[..take])?;
-            if buf[..take].iter().any(|&byte| byte != 0) {
-                return Err(gguf_error("non-zero padding or trailing bytes in GGUF."));
+        match &mut self.source {
+            HeaderSource::File(reader) => {
+                reader.seek(SeekFrom::Start(start))?;
+                let mut buf = [0_u8; 4096];
+                while length > 0 {
+                    let take = usize::try_from(length.min(4096))?;
+                    reader.read_exact(&mut buf[..take])?;
+                    if buf[..take].iter().any(|&byte| byte != 0) {
+                        return Err(gguf_error("non-zero padding or trailing bytes in GGUF."));
+                    }
+                    length -= u64::try_from(take)?;
+                }
             }
-            length -= u64::try_from(take)?;
+            HeaderSource::Slice(slice) => {
+                let start_u = usize::try_from(start)?;
+                let len_u = usize::try_from(length)?;
+                let end_u = start_u.checked_add(len_u).ok_or_else(overflow)?;
+                let bytes = slice
+                    .get(start_u..end_u)
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+                if bytes.iter().any(|&byte| byte != 0) {
+                    return Err(gguf_error("non-zero padding or trailing bytes in GGUF."));
+                }
+            }
         }
         Ok(())
     }
@@ -612,6 +694,29 @@ pub(crate) fn inspect_retained(
     inspect_with_vocabulary_version(file, path, dialect, memory_limit, false)
 }
 
+pub(crate) fn inspect_retained_slice(
+    bytes: &[u8],
+    path: &Path,
+    dialect: &str,
+    memory_limit: Option<usize>,
+) -> Result<Inspection> {
+    if dialect != "Stock" && dialect != PRISM_DIALECT && dialect != NARIQ_DIALECT {
+        return Err(gguf_error(
+            "unknown dialect; use Stock, Prism, or NariQ dialect.",
+        ));
+    }
+    let file_bytes = u64::try_from(bytes.len())?;
+    let parser = HeaderParser {
+        source: HeaderSource::Slice(bytes),
+        position: 0,
+        file_bytes,
+        elements: 0,
+        array_summary: None,
+        remaining_metadata_budget: memory_limit,
+    };
+    inspect_with_parser(parser, path, dialect, memory_limit, false)
+}
+
 pub(crate) fn inspect_vocabulary(
     file: &mut File,
     path: &Path,
@@ -620,10 +725,6 @@ pub(crate) fn inspect_vocabulary(
     inspect_with_vocabulary_version(file, path, "Stock", Some(memory_limit), true)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Keep descriptor validation and report assembly together in serialized order."
-)]
 fn inspect_with_vocabulary_version(
     file: &mut File,
     path: &Path,
@@ -638,14 +739,29 @@ fn inspect_with_vocabulary_version(
     }
     file.seek(SeekFrom::Start(0))?;
     let file_bytes = file.metadata()?.len();
-    let mut parser = HeaderParser {
-        reader: BufReader::with_capacity(BUFFER_BYTES, file),
+    let parser = HeaderParser {
+        source: HeaderSource::File(BufReader::with_capacity(BUFFER_BYTES, file)),
         position: 0,
         file_bytes,
         elements: 0,
         array_summary: None,
         remaining_metadata_budget: memory_limit,
     };
+    inspect_with_parser(parser, path, dialect, memory_limit, legacy_vocabulary)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep descriptor validation and report assembly together in serialized order."
+)]
+fn inspect_with_parser(
+    mut parser: HeaderParser<'_>,
+    path: &Path,
+    dialect: &str,
+    memory_limit: Option<usize>,
+    legacy_vocabulary: bool,
+) -> Result<Inspection> {
+    let file_bytes = parser.file_bytes;
     if parser.read_u32()? != 0x4655_4747 {
         return Err(gguf_error("invalid magic."));
     }

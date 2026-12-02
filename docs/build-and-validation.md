@@ -216,6 +216,12 @@ Every selected check and generated receipt runs afresh.
 Choose `model_free: efficiency` in Source checks for the
 [exact efficiency controls](inference-efficiency.md); its default parity matrix
 does not substitute for them. Neither matrix loads the full model.
+See the [CI failure audit](ci-failure-audit.md) for recurring failures and their
+source controls. Before main promotion, the owner can dispatch Foundation and
+Source checks in parity mode on a staging branch at the reviewed commit.
+Require both aggregate jobs and confirm their recorded head SHA matches the
+candidate. Release admission uses the required exact main-push runs.
+
 See [runtime conformance](prism-upstream-tests.md) for complete reference coverage
 and [server acceptance](../server/README.md) for the private-service protocol.
 

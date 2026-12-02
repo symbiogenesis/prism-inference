@@ -137,6 +137,11 @@ impl PipelineId {
     pub const fn index(self) -> usize {
         self.0
     }
+
+    #[cfg(test)]
+    pub(crate) const fn from_test_index(idx: usize) -> Self {
+        Self(idx)
+    }
 }
 
 /// One compute dispatch stage queued into [`AdrenoVulkanDevice::submit_compute_stages`].

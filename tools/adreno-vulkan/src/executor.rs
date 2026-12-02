@@ -22,9 +22,12 @@ use bonsai_ternary::Q8KBlock;
 
 use crate::{
     AdrenoAttentionPath, AttentionDescriptor, AttentionExecutionWitness, AttentionOutput,
-    AttentionStageOutputs, AttentionStrategy, Error, ProjectionKernelPath,
+    AttentionStageOutputs, AttentionStrategy, Error, ProjectionKernelPath, VulkanComputeLimits,
     VulkanDeviceCapabilities, attention_cache_key,
-    device::{AdrenoVulkanDevice, BufferId, BufferSpan, ComputeSpanStage, PipelineId, WeightArena},
+    device::{
+        AdrenoVulkanDevice, BufferId, BufferSpan, CommandBatchRecorder, ComputeSpanStage,
+        PipelineId, WeightArena,
+    },
     hash_bytes, hash_u32, select_attention_plan, spirv,
 };
 
@@ -211,12 +214,12 @@ impl ProjectionScratchSet {
 #[derive(Clone, Copy)]
 struct FfnChainScratchIds {
     f32_in: BufferId,
-    q8k_in: BufferId,
-    out_a: BufferId,
-    out_b: BufferId,
+    q_in: BufferId,
+    out_a: Option<BufferId>,
+    out_b: Option<BufferId>,
     mid: BufferId,
-    mid_rot: BufferId,
-    q8k_mid: BufferId,
+    mid_rot: Option<BufferId>,
+    q_mid: BufferId,
     out_c: BufferId,
 }
 
@@ -286,10 +289,31 @@ pub(crate) struct ProjectionPipelines {
     pub(crate) ptq1_q8k: PipelineId,
     pub(crate) quant_q8k_pinned: PipelineId,
     pub(crate) quant_q8k_unpinned: PipelineId,
+    pub(crate) quant_q8_0_source: PipelineId,
+    pub(crate) quant_q8_0_source_batched: PipelineId,
+    pub(crate) quant_q8_0_pinned_native: PipelineId,
+    pub(crate) quant_q8_0_pinned_native_batched: PipelineId,
+    pub(crate) fused_hadamard1024_q8k_pinned: PipelineId,
+    pub(crate) fused_hadamard1024_q8k_unpinned: PipelineId,
+    pub(crate) fused_hadamard1024_q8_0_source: PipelineId,
+    pub(crate) fused_hadamard1024_q8_0_pinned_native: PipelineId,
+    pub(crate) swiglu_hadamard1024_q8k_pinned: PipelineId,
+    pub(crate) swiglu_hadamard1024_q8k_unpinned: PipelineId,
+    pub(crate) swiglu_hadamard1024_q8_0_source: PipelineId,
+    pub(crate) swiglu_hadamard1024_q8_0_pinned_native: PipelineId,
+    pub(crate) pq2_q8k_gate_up_swiglu_gemv_unpinned: PipelineId,
+    pub(crate) pq2_q8k_gate_up_swiglu_gemv_pinned: PipelineId,
+    pub(crate) pq2_q8k_gate_up_swiglu_4tok_unpinned: PipelineId,
+    pub(crate) pq2_q8k_gate_up_swiglu_4tok_pinned: PipelineId,
+    pub(crate) ptq1_q8_0_gate_up_swiglu_gemv_source: PipelineId,
+    pub(crate) ptq1_q8_0_gate_up_swiglu_gemv_pinned: PipelineId,
+    pub(crate) ptq1_q8_0_gate_up_swiglu_4tok_source: PipelineId,
+    pub(crate) ptq1_q8_0_gate_up_swiglu_4tok_pinned: PipelineId,
     pub(crate) swiglu_pinned: PipelineId,
     pub(crate) swiglu_unpinned: PipelineId,
     pub(crate) hadamard: PipelineId,
     pub(crate) dot_scalar: PipelineId,
+    pub(crate) residual_add: PipelineId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,7 +326,7 @@ pub(crate) enum BatchTokenPath {
 
 impl BatchTokenPath {
     pub(crate) const fn for_tokens_limits(
-        limits: &crate::VulkanComputeLimits,
+        limits: &VulkanComputeLimits,
         tokens: usize,
     ) -> Self {
         if tokens >= 17 && supports_16tok_gemm_limits(limits) {
@@ -338,7 +362,7 @@ impl BatchTokenPath {
     }
 }
 
-pub(crate) const fn supports_16tok_gemm_limits(limits: &crate::VulkanComputeLimits) -> bool {
+pub(crate) const fn supports_16tok_gemm_limits(limits: &VulkanComputeLimits) -> bool {
     limits.max_compute_work_group_invocations >= 512
         && limits.max_compute_work_group_size[0] >= 64
         && limits.max_compute_work_group_size[1] >= 8
@@ -349,16 +373,19 @@ pub(crate) const fn supports_32tok_gemm(device: &AdrenoVulkanDevice) -> bool {
     supports_16tok_gemm_limits(&device.capabilities().compute_limits)
 }
 
-pub(crate) const fn supports_splitk_gemv(device: &AdrenoVulkanDevice) -> bool {
-    let limits = &device.capabilities().compute_limits;
+pub(crate) const fn supports_splitk_gemv_limits(limits: &VulkanComputeLimits) -> bool {
     limits.max_compute_work_group_invocations >= 256
         && limits.max_compute_work_group_size[0] >= 64
         && limits.max_compute_work_group_size[1] >= 4
         && limits.max_compute_shared_memory_size >= 1_024
 }
 
-pub(crate) const fn should_use_decode_splitk(
-    device: &AdrenoVulkanDevice,
+pub(crate) const fn supports_splitk_gemv(device: &AdrenoVulkanDevice) -> bool {
+    supports_splitk_gemv_limits(&device.capabilities().compute_limits)
+}
+
+pub(crate) const fn should_use_decode_splitk_limits(
+    limits: &VulkanComputeLimits,
     tokens: usize,
     cols: usize,
     rows: usize,
@@ -366,7 +393,7 @@ pub(crate) const fn should_use_decode_splitk(
 ) -> bool {
     tokens == 1
         && cols > 1024
-        && supports_splitk_gemv(device)
+        && supports_splitk_gemv_limits(limits)
         && ((rows <= 4096 && blocks_per_row >= 8) || (rows <= 12_288 && blocks_per_row >= 32))
 }
 
@@ -447,26 +474,25 @@ pub(crate) fn prepare_shader_specs_parallel<const N: usize>(
 
 pub(crate) struct PreparedProjectionShaders {
     pub(crate) digest_sha256: String,
-    modules: [PreparedShaderSpec; 47],
+    modules: [PreparedShaderSpec; 68],
 }
 
 impl ProjectionPipelines {
     #[expect(
         clippy::too_many_lines,
-        reason = "Emits and digests all 1-tok, Split-K, 4-tok, 16-tok, 32-tok shared-memory GEMM, quantization, and helper SPIR-V modules."
+        reason = "Emits and digests all 1-tok, Split-K, 4-tok, 16-tok, 32-tok shared-memory GEMM, quantization, fused FFN, and helper SPIR-V modules."
     )]
     pub(crate) fn prepare(
         use_sdot: bool,
         use_wave64_shuffle: bool,
     ) -> Result<PreparedProjectionShaders, Error> {
         let mut hasher = Hasher::new().map_err(|err| Error::InvalidInput(err.to_string()))?;
-        hash_bytes(&mut hasher, b"projection-pipelines-v7:")?;
+        hash_bytes(&mut hasher, b"projection-pipelines-v8:")?;
         hash_u32(&mut hasher, u32::from(use_sdot))?;
-        // Preserve the v7 digest field for the retired shader variant.
         hash_u32(&mut hasher, 0)?;
         hash_u32(&mut hasher, u32::from(use_wave64_shuffle))?;
 
-        let descriptors: [ShaderModuleDescriptor; 47] = [
+        let descriptors: [ShaderModuleDescriptor; 68] = [
             (
                 b"pq2_q8k_fused",
                 3,
@@ -726,6 +752,128 @@ impl ProjectionPipelines {
                 |_, wave64| spirv::quantize_f32_to_q8k_4plane_with_subgroup(false, wave64),
             ),
             (
+                b"quant_q8_0_source",
+                2,
+                1,
+                |_, _| spirv::quantize_f32_to_q8_0(false, false),
+            ),
+            (
+                b"quant_q8_0_source_batched",
+                2,
+                2,
+                |_, _| spirv::quantize_f32_to_q8_0_batched(false, false),
+            ),
+            (
+                b"quant_q8_0_pinned_native",
+                2,
+                1,
+                |_, _| spirv::quantize_f32_to_q8_0(true, true),
+            ),
+            (
+                b"quant_q8_0_pinned_native_batched",
+                2,
+                2,
+                |_, _| spirv::quantize_f32_to_q8_0_batched(true, true),
+            ),
+            (
+                b"fused_hadamard1024_q8k_pinned",
+                3,
+                7,
+                |_, wave64| spirv::fused_basis_hadamard1024_q8k_4plane_with_subgroup(true, wave64),
+            ),
+            (
+                b"fused_hadamard1024_q8k_unpinned",
+                3,
+                7,
+                |_, wave64| spirv::fused_basis_hadamard1024_q8k_4plane_with_subgroup(false, wave64),
+            ),
+            (
+                b"fused_hadamard1024_q8_0_source",
+                3,
+                7,
+                |_, wave64| {
+                    spirv::fused_basis_hadamard1024_q8_0_with_subgroup(false, false, wave64)
+                },
+            ),
+            (
+                b"fused_hadamard1024_q8_0_pinned_native",
+                3,
+                7,
+                |_, wave64| spirv::fused_basis_hadamard1024_q8_0_with_subgroup(true, true, wave64),
+            ),
+            (
+                b"swiglu_hadamard1024_q8k_pinned",
+                5,
+                4,
+                |_, wave64| spirv::swiglu_hadamard1024_q8k_4plane_with_subgroup(true, wave64),
+            ),
+            (
+                b"swiglu_hadamard1024_q8k_unpinned",
+                5,
+                4,
+                |_, wave64| spirv::swiglu_hadamard1024_q8k_4plane_with_subgroup(false, wave64),
+            ),
+            (
+                b"swiglu_hadamard1024_q8_0_source",
+                5,
+                4,
+                |_, wave64| spirv::swiglu_hadamard1024_q8_0_with_subgroup(false, false, wave64),
+            ),
+            (
+                b"swiglu_hadamard1024_q8_0_pinned_native",
+                5,
+                4,
+                |_, wave64| spirv::swiglu_hadamard1024_q8_0_with_subgroup(true, true, wave64),
+            ),
+            (
+                b"pq2_q8k_gate_up_swiglu_gemv_unpinned",
+                4,
+                4,
+                |sdot, _| spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(sdot, false, false),
+            ),
+            (
+                b"pq2_q8k_gate_up_swiglu_gemv_pinned",
+                4,
+                4,
+                |sdot, _| spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(sdot, true, true),
+            ),
+            (
+                b"pq2_q8k_gate_up_swiglu_4tok_unpinned",
+                4,
+                4,
+                |sdot, _| spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(sdot, false, false),
+            ),
+            (
+                b"pq2_q8k_gate_up_swiglu_4tok_pinned",
+                4,
+                4,
+                |sdot, _| spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(sdot, true, true),
+            ),
+            (
+                b"ptq1_q8_0_gate_up_swiglu_gemv_source",
+                4,
+                4,
+                |sdot, _| spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(sdot, false, false),
+            ),
+            (
+                b"ptq1_q8_0_gate_up_swiglu_gemv_pinned",
+                4,
+                4,
+                |sdot, _| spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(sdot, true, true),
+            ),
+            (
+                b"ptq1_q8_0_gate_up_swiglu_4tok_source",
+                4,
+                4,
+                |sdot, _| spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(sdot, false, false),
+            ),
+            (
+                b"ptq1_q8_0_gate_up_swiglu_4tok_pinned",
+                4,
+                4,
+                |sdot, _| spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(sdot, true, true),
+            ),
+            (
                 b"swiglu_pinned",
                 3,
                 1,
@@ -749,6 +897,12 @@ impl ProjectionPipelines {
                 1,
                 |_, _| spirv::dot_f32_scalar(),
             ),
+            (
+                b"residual_add",
+                2,
+                1,
+                |_, _| spirv::residual_add_f32(),
+            ),
         ];
 
         let modules =
@@ -765,7 +919,7 @@ impl ProjectionPipelines {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "Compiles all 47 prepared projection SPIR-V modules into Vulkan compute pipelines in one batch."
+        reason = "Compiles all 68 prepared projection SPIR-V modules into Vulkan compute pipelines in one batch."
     )]
     pub(crate) fn compile_prepared(
         device: &mut AdrenoVulkanDevice,
@@ -821,11 +975,32 @@ impl ProjectionPipelines {
             ptq1_q8k,
             quant_q8k_pinned,
             quant_q8k_unpinned,
+            quant_q8_0_source,
+            quant_q8_0_source_batched,
+            quant_q8_0_pinned_native,
+            quant_q8_0_pinned_native_batched,
+            fused_hadamard1024_q8k_pinned,
+            fused_hadamard1024_q8k_unpinned,
+            fused_hadamard1024_q8_0_source,
+            fused_hadamard1024_q8_0_pinned_native,
+            swiglu_hadamard1024_q8k_pinned,
+            swiglu_hadamard1024_q8k_unpinned,
+            swiglu_hadamard1024_q8_0_source,
+            swiglu_hadamard1024_q8_0_pinned_native,
+            pq2_q8k_gate_up_swiglu_gemv_unpinned,
+            pq2_q8k_gate_up_swiglu_gemv_pinned,
+            pq2_q8k_gate_up_swiglu_4tok_unpinned,
+            pq2_q8k_gate_up_swiglu_4tok_pinned,
+            ptq1_q8_0_gate_up_swiglu_gemv_source,
+            ptq1_q8_0_gate_up_swiglu_gemv_pinned,
+            ptq1_q8_0_gate_up_swiglu_4tok_source,
+            ptq1_q8_0_gate_up_swiglu_4tok_pinned,
             swiglu_pinned,
             swiglu_unpinned,
             hadamard,
             dot_scalar,
-        ]: [PipelineId; 47] = ids
+            residual_add,
+        ]: [PipelineId; 68] = ids
             .try_into()
             .map_err(|_| Error::InvalidInput("projection pipeline count mismatch".to_owned()))?;
 
@@ -873,10 +1048,31 @@ impl ProjectionPipelines {
             ptq1_q8k,
             quant_q8k_pinned,
             quant_q8k_unpinned,
+            quant_q8_0_source,
+            quant_q8_0_source_batched,
+            quant_q8_0_pinned_native,
+            quant_q8_0_pinned_native_batched,
+            fused_hadamard1024_q8k_pinned,
+            fused_hadamard1024_q8k_unpinned,
+            fused_hadamard1024_q8_0_source,
+            fused_hadamard1024_q8_0_pinned_native,
+            swiglu_hadamard1024_q8k_pinned,
+            swiglu_hadamard1024_q8k_unpinned,
+            swiglu_hadamard1024_q8_0_source,
+            swiglu_hadamard1024_q8_0_pinned_native,
+            pq2_q8k_gate_up_swiglu_gemv_unpinned,
+            pq2_q8k_gate_up_swiglu_gemv_pinned,
+            pq2_q8k_gate_up_swiglu_4tok_unpinned,
+            pq2_q8k_gate_up_swiglu_4tok_pinned,
+            ptq1_q8_0_gate_up_swiglu_gemv_source,
+            ptq1_q8_0_gate_up_swiglu_gemv_pinned,
+            ptq1_q8_0_gate_up_swiglu_4tok_source,
+            ptq1_q8_0_gate_up_swiglu_4tok_pinned,
             swiglu_pinned,
             swiglu_unpinned,
             hadamard,
             dot_scalar,
+            residual_add,
         })
     }
 
@@ -965,6 +1161,102 @@ impl ProjectionPipelines {
     pub(crate) const fn select_q8_0_q8_0_decode_splitk(&self) -> PipelineId {
         self.q8_0_q8_0_splitk
     }
+
+    pub(crate) const fn select_f32_quant(
+        &self,
+        kind: u32,
+        pinned: bool,
+        multi_token: bool,
+    ) -> PipelineId {
+        if kind == KIND_PTQ1 {
+            match (pinned, multi_token) {
+                (false, false) => self.quant_q8_0_source,
+                (false, true) => self.quant_q8_0_source_batched,
+                (true, false) => self.quant_q8_0_pinned_native,
+                (true, true) => self.quant_q8_0_pinned_native_batched,
+            }
+        } else if pinned {
+            self.quant_q8k_pinned
+        } else {
+            self.quant_q8k_unpinned
+        }
+    }
+
+    pub(crate) const fn select_fused_hadamard1024(&self, kind: u32, pinned: bool) -> PipelineId {
+        if kind == KIND_PTQ1 {
+            if pinned {
+                self.fused_hadamard1024_q8_0_pinned_native
+            } else {
+                self.fused_hadamard1024_q8_0_source
+            }
+        } else if pinned {
+            self.fused_hadamard1024_q8k_pinned
+        } else {
+            self.fused_hadamard1024_q8k_unpinned
+        }
+    }
+
+    pub(crate) const fn select_swiglu_hadamard1024(&self, kind: u32, pinned: bool) -> PipelineId {
+        if kind == KIND_PTQ1 {
+            if pinned {
+                self.swiglu_hadamard1024_q8_0_pinned_native
+            } else {
+                self.swiglu_hadamard1024_q8_0_source
+            }
+        } else if pinned {
+            self.swiglu_hadamard1024_q8k_pinned
+        } else {
+            self.swiglu_hadamard1024_q8k_unpinned
+        }
+    }
+
+    pub(crate) const fn select_gate_up_swiglu(
+        &self,
+        kind: u32,
+        pinned: bool,
+        tokens: usize,
+    ) -> Option<PipelineId> {
+        if tokens == 0 || tokens > 4 {
+            return None;
+        }
+        let single_token = tokens == 1;
+        if kind == KIND_PTQ1 {
+            Some(match (single_token, pinned) {
+                (true, false) => self.ptq1_q8_0_gate_up_swiglu_gemv_source,
+                (true, true) => self.ptq1_q8_0_gate_up_swiglu_gemv_pinned,
+                (false, false) => self.ptq1_q8_0_gate_up_swiglu_4tok_source,
+                (false, true) => self.ptq1_q8_0_gate_up_swiglu_4tok_pinned,
+            })
+        } else {
+            Some(match (single_token, pinned) {
+                (true, false) => self.pq2_q8k_gate_up_swiglu_gemv_unpinned,
+                (true, true) => self.pq2_q8k_gate_up_swiglu_gemv_pinned,
+                (false, false) => self.pq2_q8k_gate_up_swiglu_4tok_unpinned,
+                (false, true) => self.pq2_q8k_gate_up_swiglu_4tok_pinned,
+            })
+        }
+    }
+
+    pub(crate) const fn select_f32_gemm(
+        &self,
+        kind: u32,
+        pinned: bool,
+        path: BatchTokenPath,
+        splitk: bool,
+        has_residual: bool,
+    ) -> PipelineId {
+        if kind == KIND_PTQ1 {
+            if splitk {
+                self.select_ptq1_q8_0_decode_splitk(pinned)
+            } else {
+                self.select_ptq1_q8_0(pinned, path)
+            }
+        } else if splitk {
+            self.select_pq2_q8k_decode_splitk(pinned, has_residual)
+        } else {
+            self.select_pq2_q8k(pinned, path, has_residual)
+        }
+    }
 }
 
 /// Scoped GPU projection executor (`#39`) backed by coalesced native Adreno SPIR-V 1.6 shaders.
@@ -983,6 +1275,7 @@ pub struct VulkanPq2Executor {
     cached_bytes: usize,
     max_cached_weight_bytes: usize,
     scratch: ProjectionScratchSet,
+    batch_recorder: CommandBatchRecorder,
     act_pack_scratch: Vec<u32>,
     f32_pack_scratch: Vec<f32>,
 }
@@ -1062,6 +1355,7 @@ impl VulkanPq2Executor {
             cached_bytes: 0,
             max_cached_weight_bytes,
             scratch: ProjectionScratchSet::default(),
+            batch_recorder: CommandBatchRecorder::new(),
             act_pack_scratch: Vec::new(),
             f32_pack_scratch: Vec::new(),
         })
@@ -1265,7 +1559,8 @@ impl VulkanPq2Executor {
         let grid = checked_grid(&self.device, raw_grid)?;
 
         let act_buf = ensure_scratch(&mut self.device, &mut self.scratch.act_u32, act_bytes)?;
-        let out_buf = ensure_scratch(&mut self.device, &mut self.scratch.out_a, out_bytes)?;
+        let out_buf =
+            ensure_readback_scratch(&mut self.device, &mut self.scratch.out_a, out_bytes)?;
         self.device.write_buffer_u32(act_buf, act_words)?;
 
         let lease = self.acquire_weight_buffer(tensor, cols, rows, &[])?;
@@ -1540,24 +1835,16 @@ impl VulkanPq2Executor {
             flat_activations,
             "GPU F32 projection input contains non-finite value",
         )?;
-        let t_u32 = u32::try_from(tokens)
-            .map_err(|_| Error::ResourceLimit("token count exceeds u32".to_owned()))?;
-        let cols_u32 = u32::try_from(cols)
-            .map_err(|_| Error::ResourceLimit("column count exceeds u32".to_owned()))?;
-        let blocks_per_row = cols / 128;
-        let blocks_u32 = u32::try_from(blocks_per_row)
-            .map_err(|_| Error::ResourceLimit("block count exceeds u32".to_owned()))?;
-        let act_words_per_token = u32::try_from(blocks_per_row * Q8K_4PLANE_WORDS_PER_HALF)
-            .map_err(|_| Error::ResourceLimit("activation words exceed u32".to_owned()))?;
-
+        let kind = tensors[0].kind;
+        let act_words_per_token = f32_quant_act_words_per_token(kind, cols)?;
         let in_bytes = f32_slice_bytes(flat_activations.len())?;
-        let q8k_bytes = u32_slice_bytes(tokens * blocks_per_row * Q8K_4PLANE_WORDS_PER_HALF)?;
+        let q_act_bytes = u32_slice_bytes(tokens * act_words_per_token)?;
         let f32_in_buf = ensure_scratch(&mut self.device, &mut self.scratch.f32_in, in_bytes)?;
-        let q8k_buf = ensure_scratch(&mut self.device, &mut self.scratch.q8k_4p, q8k_bytes)?;
+        let q_act_buf = ensure_scratch(&mut self.device, &mut self.scratch.q8k_4p, q_act_bytes)?;
         self.device.write_buffer_f32(f32_in_buf, flat_activations)?;
 
         let mut rows_list = [0_usize; 3];
-        let mut out_bufs = [BufferSpan::whole(f32_in_buf); 3];
+        let mut out_ids = [f32_in_buf; 3];
         let out_slots = [
             f32_slice_bytes(tensors[0].dimensions[1] * tokens)?,
             tensors
@@ -1567,15 +1854,15 @@ impl VulkanPq2Executor {
                 .get(2)
                 .map_or(Ok(0), |t| f32_slice_bytes(t.dimensions[1] * tokens))?,
         ];
-        let b0 = ensure_scratch(&mut self.device, &mut self.scratch.out_a, out_slots[0])?;
-        out_bufs[0] = BufferSpan::whole(b0);
+        out_ids[0] =
+            ensure_readback_scratch(&mut self.device, &mut self.scratch.out_a, out_slots[0])?;
         if tensors.len() >= 2 {
-            let b1 = ensure_scratch(&mut self.device, &mut self.scratch.out_b, out_slots[1])?;
-            out_bufs[1] = BufferSpan::whole(b1);
+            out_ids[1] =
+                ensure_readback_scratch(&mut self.device, &mut self.scratch.out_b, out_slots[1])?;
         }
         if tensors.len() >= 3 {
-            let b2 = ensure_scratch(&mut self.device, &mut self.scratch.out_c, out_slots[2])?;
-            out_bufs[2] = BufferSpan::whole(b2);
+            out_ids[2] =
+                ensure_readback_scratch(&mut self.device, &mut self.scratch.out_c, out_slots[2])?;
         }
 
         let leases = self.acquire_three_weights(
@@ -1584,57 +1871,35 @@ impl VulkanPq2Executor {
             tensors.get(2).copied(),
         )?;
         let run_result = (|| -> Result<(), Error> {
-            let quant_pipe = if pinned {
-                self.pipes.quant_q8k_pinned
-            } else {
-                self.pipes.quant_q8k_unpinned
-            };
-            let quant_push = [cols_u32, t_u32];
-            let quant_grid = checked_grid(&self.device, [cols_u32 / 256, t_u32, 1])?;
-            let quant_spans = [BufferSpan::whole(f32_in_buf), BufferSpan::whole(q8k_buf)];
-
-            let mut gemm_bufs = [[BufferSpan::whole(q8k_buf); 3]; 3];
-            let mut gemm_pushes = [[0_u32; 4]; 3];
-            let mut gemm_grids = [[1_u32; 3]; 3];
-            let mut gemm_pipes = [quant_pipe; 3];
-            let path = BatchTokenPath::for_tokens(&self.device, tokens);
-            let gemm_pipe = self.pipes.select_pq2_q8k(pinned, path, false);
-
+            let mut weight_targets = [(BufferSpan::whole(f32_in_buf), 0_usize, f32_in_buf); 3];
             for (idx, &tensor) in tensors.iter().enumerate() {
                 let rows = tensor.dimensions[1];
                 rows_list[idx] = rows;
-                let rows_u32 = u32::try_from(rows)
-                    .map_err(|_| Error::ResourceLimit("row count exceeds u32".to_owned()))?;
                 let lease = leases[idx]
                     .ok_or_else(|| Error::InvalidInput("missing weight lease".to_owned()))?;
-                gemm_pipes[idx] = gemm_pipe;
-                gemm_bufs[idx] = [lease.span(), BufferSpan::whole(q8k_buf), out_bufs[idx]];
-                gemm_pushes[idx] = [rows_u32, blocks_u32, t_u32, act_words_per_token];
-                gemm_grids[idx] =
-                    checked_grid(&self.device, path.gemm_grid(rows_u32.div_ceil(64), t_u32))?;
+                weight_targets[idx] = (lease.span(), rows, out_ids[idx]);
             }
 
-            let mut stages = [ComputeSpanStage {
-                pipeline: quant_pipe,
-                buffers: &quant_spans,
-                push_u32s: &quant_push,
-                workgroups: quant_grid,
-            }; 4];
-            for idx in 0..tensors.len() {
-                stages[1 + idx] = ComputeSpanStage {
-                    pipeline: gemm_pipes[idx],
-                    buffers: &gemm_bufs[idx],
-                    push_u32s: &gemm_pushes[idx],
-                    workgroups: gemm_grids[idx],
-                };
-            }
-            self.device
-                .submit_compute_span_stages(&stages[..=tensors.len()])?;
+            let limits = self.device.capabilities().compute_limits;
+            self.batch_recorder.clear();
+            record_f32_group_batch(
+                &mut self.batch_recorder,
+                &self.pipes,
+                &limits,
+                kind,
+                pinned,
+                cols,
+                tokens,
+                f32_in_buf,
+                q_act_buf,
+                &weight_targets[..tensors.len()],
+            )?;
+            self.device.submit_compute_batch(&self.batch_recorder)?;
 
             for (idx, dst) in read_into.iter_mut().enumerate() {
                 let count = tokens * rows_list[idx];
                 dst.resize(count, 0.0_f32);
-                self.device.read_buffer_f32(out_bufs[idx].buffer, dst)?;
+                self.device.read_buffer_f32(out_ids[idx], dst)?;
                 ensure_finite_f32(dst, "GPU group projection produced non-finite output")?;
             }
             Ok(())
@@ -1646,10 +1911,6 @@ impl VulkanPq2Executor {
         run_result
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Executes complete FFN SwiGLU scratch setup and 4-stage Vulkan submission together."
-    )]
     fn execute_ffn_swiglu_batched(
         &mut self,
         gate: &Tensor,
@@ -1664,43 +1925,43 @@ impl VulkanPq2Executor {
             flat_activations,
             "GPU FFN SwiGLU input contains non-finite value",
         )?;
-        let (cols, inter_rows) = validate_matrix(gate, KIND_PQ2, 256)?;
-        let t_u32 = u32::try_from(tokens)
-            .map_err(|_| Error::ResourceLimit("token count exceeds u32".to_owned()))?;
-        let cols_u32 = u32::try_from(cols)
-            .map_err(|_| Error::ResourceLimit("column count exceeds u32".to_owned()))?;
-        let rows_u32 = u32::try_from(inter_rows)
-            .map_err(|_| Error::ResourceLimit("row count exceeds u32".to_owned()))?;
-        let blocks_per_row = cols / 128;
-        let blocks_u32 = u32::try_from(blocks_per_row)
-            .map_err(|_| Error::ResourceLimit("block count exceeds u32".to_owned()))?;
-        let act_words_per_token = u32::try_from(blocks_per_row * Q8K_4PLANE_WORDS_PER_HALF)
-            .map_err(|_| Error::ResourceLimit("activation words exceed u32".to_owned()))?;
+        let (kind, cols, inter_rows) = validate_f32_matrix(gate)?;
+        let (up_kind, up_cols, up_rows) = validate_f32_matrix(up)?;
+        if up_kind != kind || up_cols != cols || up_rows != inter_rows {
+            return Err(Error::InvalidInput(
+                "mismatched or mixed-kind FFN SwiGLU tensors".to_owned(),
+            ));
+        }
+        let act_words_per_token = f32_quant_act_words_per_token(kind, cols)?;
         let mid_elems = tokens * inter_rows;
-        let mid_elems_u32 = u32::try_from(mid_elems)
-            .map_err(|_| Error::ResourceLimit("SwiGLU count exceeds u32".to_owned()))?;
 
         let f32_in_buf = ensure_scratch(
             &mut self.device,
             &mut self.scratch.f32_in,
             f32_slice_bytes(flat_activations.len())?,
         )?;
-        let q8k_buf = ensure_scratch(
+        let q_act_buf = ensure_scratch(
             &mut self.device,
             &mut self.scratch.q8k_4p,
-            u32_slice_bytes(tokens * blocks_per_row * Q8K_4PLANE_WORDS_PER_HALF)?,
+            u32_slice_bytes(tokens * act_words_per_token)?,
         )?;
-        let out_a = ensure_scratch(
-            &mut self.device,
-            &mut self.scratch.out_a,
-            f32_slice_bytes(mid_elems)?,
-        )?;
-        let out_b = ensure_scratch(
-            &mut self.device,
-            &mut self.scratch.out_b,
-            f32_slice_bytes(mid_elems)?,
-        )?;
-        let mid_buf = ensure_scratch(
+        let (out_a, out_b) = if (1..=4).contains(&tokens) {
+            (None, None)
+        } else {
+            (
+                Some(ensure_readback_scratch(
+                    &mut self.device,
+                    &mut self.scratch.out_a,
+                    f32_slice_bytes(mid_elems)?,
+                )?),
+                Some(ensure_readback_scratch(
+                    &mut self.device,
+                    &mut self.scratch.out_b,
+                    f32_slice_bytes(mid_elems)?,
+                )?),
+            )
+        };
+        let mid_buf = ensure_readback_scratch(
             &mut self.device,
             &mut self.scratch.mid,
             f32_slice_bytes(mid_elems)?,
@@ -1712,66 +1973,26 @@ impl VulkanPq2Executor {
             leases[0].ok_or_else(|| Error::InvalidInput("missing gate lease".to_owned()))?;
         let w_up = leases[1].ok_or_else(|| Error::InvalidInput("missing up lease".to_owned()))?;
         let run_result = (|| -> Result<(), Error> {
-            let quant_pipe = if pinned {
-                self.pipes.quant_q8k_pinned
-            } else {
-                self.pipes.quant_q8k_unpinned
-            };
-            let swiglu_pipe = if pinned {
-                self.pipes.swiglu_pinned
-            } else {
-                self.pipes.swiglu_unpinned
-            };
-            let path = BatchTokenPath::for_tokens(&self.device, tokens);
-            let gemm_pipe = self.pipes.select_pq2_q8k(pinned, path, false);
-            let quant_spans = [BufferSpan::whole(f32_in_buf), BufferSpan::whole(q8k_buf)];
-            let gate_spans = [
+            let limits = self.device.capabilities().compute_limits;
+            self.batch_recorder.clear();
+            record_ffn_swiglu_batch(
+                &mut self.batch_recorder,
+                &self.pipes,
+                &limits,
+                kind,
+                pinned,
+                cols,
+                inter_rows,
+                tokens,
+                f32_in_buf,
+                q_act_buf,
                 w_gate.span(),
-                BufferSpan::whole(q8k_buf),
-                BufferSpan::whole(out_a),
-            ];
-            let up_spans = [
                 w_up.span(),
-                BufferSpan::whole(q8k_buf),
-                BufferSpan::whole(out_b),
-            ];
-            let swiglu_spans = [
-                BufferSpan::whole(out_a),
-                BufferSpan::whole(out_b),
-                BufferSpan::whole(mid_buf),
-            ];
-            let gemm_push = [rows_u32, blocks_u32, t_u32, act_words_per_token];
-            let gemm_grid =
-                checked_grid(&self.device, path.gemm_grid(rows_u32.div_ceil(64), t_u32))?;
-            let quant_push = [cols_u32, t_u32];
-            let swiglu_push = [mid_elems_u32];
-            let stages = [
-                ComputeSpanStage {
-                    pipeline: quant_pipe,
-                    buffers: &quant_spans,
-                    push_u32s: &quant_push,
-                    workgroups: checked_grid(&self.device, [cols_u32 / 256, t_u32, 1])?,
-                },
-                ComputeSpanStage {
-                    pipeline: gemm_pipe,
-                    buffers: &gate_spans,
-                    push_u32s: &gemm_push,
-                    workgroups: gemm_grid,
-                },
-                ComputeSpanStage {
-                    pipeline: gemm_pipe,
-                    buffers: &up_spans,
-                    push_u32s: &gemm_push,
-                    workgroups: gemm_grid,
-                },
-                ComputeSpanStage {
-                    pipeline: swiglu_pipe,
-                    buffers: &swiglu_spans,
-                    push_u32s: &swiglu_push,
-                    workgroups: checked_grid(&self.device, [mid_elems_u32.div_ceil(64), 1, 1])?,
-                },
-            ];
-            self.device.submit_compute_span_stages(&stages)?;
+                out_a,
+                out_b,
+                mid_buf,
+            )?;
+            self.device.submit_compute_batch(&self.batch_recorder)?;
             flat_output.resize(mid_elems, 0.0_f32);
             self.device.read_buffer_f32(mid_buf, flat_output)?;
             ensure_finite_f32(flat_output, "GPU FFN SwiGLU produced non-finite output")
@@ -1811,49 +2032,64 @@ impl VulkanPq2Executor {
             ensure_finite_f32(la, "GPU FFN chain LoRA A contains non-finite value")?;
         }
         let [gate, up, down] = tensors;
-        let (in_cols, inter_rows) = validate_matrix(gate, KIND_PQ2, 256)?;
+        let (kind, in_cols, inter_rows) = validate_ffn_chain_tensors(gate, up, down)?;
         let hadamard_blk = parse_hadamard_block(hadamard_block_size, inter_rows)?;
         let out_total = tokens * in_cols;
         let mid_total = tokens * inter_rows;
-        let in_blocks = in_cols / 128;
-        let mid_blocks = inter_rows / 128;
+        let in_act_words = f32_quant_act_words_per_token(kind, in_cols)?;
+        let mid_act_words = f32_quant_act_words_per_token(kind, inter_rows)?;
+        let need_gate_up_tmp = !(1..=4).contains(&tokens);
+        let need_mid_rot = hadamard_blk.is_some()
+            && !(hadamard_blk == Some(1024) && inter_rows.is_multiple_of(1024));
 
         let f32_in_buf = ensure_scratch(
             &mut self.device,
             &mut self.scratch.f32_in,
             f32_slice_bytes(flat_activations.len())?,
         )?;
-        let q8k_in_buf = ensure_scratch(
+        let q_in_buf = ensure_scratch(
             &mut self.device,
             &mut self.scratch.q8k_4p,
-            u32_slice_bytes(tokens * in_blocks * Q8K_4PLANE_WORDS_PER_HALF)?,
+            u32_slice_bytes(tokens * in_act_words)?,
         )?;
-        let out_a = ensure_scratch(
-            &mut self.device,
-            &mut self.scratch.out_a,
-            f32_slice_bytes(mid_total)?,
-        )?;
-        let out_b = ensure_scratch(
-            &mut self.device,
-            &mut self.scratch.out_b,
-            f32_slice_bytes(mid_total)?,
-        )?;
-        let mid_buf = ensure_scratch(
+        let out_a = if need_gate_up_tmp {
+            Some(ensure_readback_scratch(
+                &mut self.device,
+                &mut self.scratch.out_a,
+                f32_slice_bytes(mid_total)?,
+            )?)
+        } else {
+            None
+        };
+        let out_b = if need_gate_up_tmp {
+            Some(ensure_readback_scratch(
+                &mut self.device,
+                &mut self.scratch.out_b,
+                f32_slice_bytes(mid_total)?,
+            )?)
+        } else {
+            None
+        };
+        let mid_buf = ensure_readback_scratch(
             &mut self.device,
             &mut self.scratch.mid,
             f32_slice_bytes(mid_total)?,
         )?;
-        let mid_rot_buf = ensure_scratch(
-            &mut self.device,
-            &mut self.scratch.mid_rot,
-            f32_slice_bytes(mid_total)?,
-        )?;
-        let q8k_mid_buf = ensure_scratch(
+        let mid_rot_buf = if need_mid_rot {
+            Some(ensure_scratch(
+                &mut self.device,
+                &mut self.scratch.mid_rot,
+                f32_slice_bytes(mid_total)?,
+            )?)
+        } else {
+            None
+        };
+        let q_mid_buf = ensure_scratch(
             &mut self.device,
             &mut self.scratch.q8k_mid,
-            u32_slice_bytes(tokens * mid_blocks * Q8K_4PLANE_WORDS_PER_HALF)?,
+            u32_slice_bytes(tokens * mid_act_words)?,
         )?;
-        let out_c = ensure_scratch(
+        let out_c = ensure_readback_scratch(
             &mut self.device,
             &mut self.scratch.out_c,
             f32_slice_bytes(out_total)?,
@@ -1877,7 +2113,7 @@ impl VulkanPq2Executor {
                 &mut self.scratch.lora_a,
                 f32_slice_bytes(inter_rows)?,
             )?;
-            let s = ensure_scratch(&mut self.device, &mut self.scratch.lora_scalar, 4)?;
+            let s = ensure_readback_scratch(&mut self.device, &mut self.scratch.lora_scalar, 4)?;
             self.device.write_buffer_f32(b, la)?;
             Some((b, s))
         } else {
@@ -1893,12 +2129,12 @@ impl VulkanPq2Executor {
 
         let bufs = FfnChainScratchIds {
             f32_in: f32_in_buf,
-            q8k_in: q8k_in_buf,
+            q_in: q_in_buf,
             out_a,
             out_b,
             mid: mid_buf,
             mid_rot: mid_rot_buf,
-            q8k_mid: q8k_mid_buf,
+            q_mid: q_mid_buf,
             out_c,
         };
         let run_result = self.submit_ffn_chain_stages(
@@ -1906,6 +2142,7 @@ impl VulkanPq2Executor {
             w_gate,
             w_up,
             w_down,
+            kind,
             in_cols,
             inter_rows,
             tokens,
@@ -1921,8 +2158,7 @@ impl VulkanPq2Executor {
 
     #[allow(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "Encodes and submits the 6-8 stage FFN chain command buffer with a single fence wait."
+        reason = "Encodes and submits the barrier-aware FFN chain command buffer with a single fence wait."
     )]
     fn submit_ffn_chain_stages(
         &mut self,
@@ -1930,6 +2166,7 @@ impl VulkanPq2Executor {
         w_gate: WeightLease,
         w_up: WeightLease,
         w_down: WeightLease,
+        kind: u32,
         in_cols: usize,
         inter_rows: usize,
         tokens: usize,
@@ -1939,169 +2176,29 @@ impl VulkanPq2Executor {
         lora_bufs: Option<(BufferId, BufferId)>,
         flat_output: &mut Vec<f32>,
     ) -> Result<f32, Error> {
-        let t_u32 = u32::try_from(tokens)
-            .map_err(|_| Error::ResourceLimit("token count exceeds u32".to_owned()))?;
-        let in_cols_u32 = u32::try_from(in_cols)
-            .map_err(|_| Error::ResourceLimit("in_cols exceeds u32".to_owned()))?;
-        let inter_u32 = u32::try_from(inter_rows)
-            .map_err(|_| Error::ResourceLimit("inter_rows exceeds u32".to_owned()))?;
-        let in_blocks_u32 = u32::try_from(in_cols / 128)
-            .map_err(|_| Error::ResourceLimit("in_blocks exceeds u32".to_owned()))?;
-        let mid_blocks_u32 = u32::try_from(inter_rows / 128)
-            .map_err(|_| Error::ResourceLimit("mid_blocks exceeds u32".to_owned()))?;
-        let in_act_words = u32::try_from((in_cols / 128) * Q8K_4PLANE_WORDS_PER_HALF)
-            .map_err(|_| Error::ResourceLimit("in_act_words exceeds u32".to_owned()))?;
-        let mid_act_words = u32::try_from((inter_rows / 128) * Q8K_4PLANE_WORDS_PER_HALF)
-            .map_err(|_| Error::ResourceLimit("mid_act_words exceeds u32".to_owned()))?;
-        let mid_total = tokens * inter_rows;
-        let mid_total_u32 = u32::try_from(mid_total)
-            .map_err(|_| Error::ResourceLimit("mid_total exceeds u32".to_owned()))?;
-
-        let f32_in_span = BufferSpan::whole(bufs.f32_in);
-        let q8k_in_span = BufferSpan::whole(bufs.q8k_in);
-        let gate_out_span = BufferSpan::whole(bufs.out_a);
-        let up_out_span = BufferSpan::whole(bufs.out_b);
-        let mid_span = BufferSpan::whole(bufs.mid);
-        let mid_rot_span = BufferSpan::whole(bufs.mid_rot);
-        let q8k_mid_span = BufferSpan::whole(bufs.q8k_mid);
-        let out_c_buf = bufs.out_c;
-        let final_out_span = BufferSpan::whole(out_c_buf);
-
-        let quant_pipe = if pinned {
-            self.pipes.quant_q8k_pinned
-        } else {
-            self.pipes.quant_q8k_unpinned
-        };
-        let swiglu_pipe = if pinned {
-            self.pipes.swiglu_pinned
-        } else {
-            self.pipes.swiglu_unpinned
-        };
-        let path = BatchTokenPath::for_tokens(&self.device, tokens);
-        let up_pipe =
-            if should_use_decode_splitk(&self.device, tokens, in_cols, inter_rows, in_cols / 128) {
-                self.pipes.select_pq2_q8k_decode_splitk(pinned, false)
-            } else {
-                self.pipes.select_pq2_q8k(pinned, path, false)
-            };
-        let down_pipe = if should_use_decode_splitk(
-            &self.device,
-            tokens,
-            inter_rows,
+        let limits = self.device.capabilities().compute_limits;
+        self.batch_recorder.clear();
+        record_ffn_chain_batch(
+            &mut self.batch_recorder,
+            &self.pipes,
+            &limits,
+            bufs,
+            w_gate.span(),
+            w_up.span(),
+            w_down.span(),
+            kind,
             in_cols,
-            inter_rows / 128,
-        ) {
-            self.pipes
-                .select_pq2_q8k_decode_splitk(pinned, res_buf.is_some())
-        } else {
-            self.pipes.select_pq2_q8k(pinned, path, res_buf.is_some())
-        };
-
-        let quant_in_spans = [f32_in_span, q8k_in_span];
-        let quant_in_push = [in_cols_u32, t_u32];
-        let gate_spans = [w_gate.span(), q8k_in_span, gate_out_span];
-        let up_spans = [w_up.span(), q8k_in_span, up_out_span];
-        let up_push = [inter_u32, in_blocks_u32, t_u32, in_act_words];
-        let up_grid = checked_grid(&self.device, path.gemm_grid(inter_u32.div_ceil(64), t_u32))?;
-        let swiglu_spans = [gate_out_span, up_out_span, mid_span];
-        let swiglu_push = [mid_total_u32];
-
-        let mut lora_spans = [mid_span; 3];
-        let lora_push = [inter_u32];
-        if let Some((la, ls)) = lora_bufs {
-            lora_spans = [mid_span, BufferSpan::whole(la), BufferSpan::whole(ls)];
-        }
-
-        let hadamard_spans = [mid_span, mid_rot_span];
-        let hadamard_blk_u = hadamard_blk.unwrap_or(1);
-        let hadamard_push = [hadamard_blk_u, hadamard_norm_bits(hadamard_blk_u)];
-        let hadamard_grid = if hadamard_blk.is_some() {
-            let blk_us = usize::try_from(hadamard_blk_u).unwrap_or(1);
-            let count = u32::try_from(mid_total / blk_us)
-                .map_err(|_| Error::ResourceLimit("hadamard grid exceeds u32".to_owned()))?;
-            checked_grid(&self.device, [count, 1, 1])?
-        } else {
-            [1, 1, 1]
-        };
-
-        let mid_active_span = if hadamard_blk.is_some() {
-            mid_rot_span
-        } else {
-            mid_span
-        };
-        let quant_mid_spans = [mid_active_span, q8k_mid_span];
-        let quant_mid_push = [inter_u32, t_u32];
-
-        let down_spans_3 = [w_down.span(), q8k_mid_span, final_out_span];
-        let mut down_spans_4 = [w_down.span(), q8k_mid_span, final_out_span, final_out_span];
-        let down_spans: &[BufferSpan] = res_buf.map_or(&down_spans_3, |rb| {
-            down_spans_4[3] = BufferSpan::whole(rb);
-            &down_spans_4
-        });
-        let down_push = [in_cols_u32, mid_blocks_u32, t_u32, mid_act_words];
-        let down_grid = checked_grid(
-            &self.device,
-            path.gemm_grid(in_cols_u32.div_ceil(64), t_u32),
+            inter_rows,
+            tokens,
+            pinned,
+            hadamard_blk,
+            res_buf,
+            lora_bufs,
         )?;
-
-        let mut stages: Vec<ComputeSpanStage<'_>> = Vec::with_capacity(8);
-        stages.push(ComputeSpanStage {
-            pipeline: quant_pipe,
-            buffers: &quant_in_spans,
-            push_u32s: &quant_in_push,
-            workgroups: checked_grid(&self.device, [in_cols_u32 / 256, t_u32, 1])?,
-        });
-        stages.push(ComputeSpanStage {
-            pipeline: up_pipe,
-            buffers: &gate_spans,
-            push_u32s: &up_push,
-            workgroups: up_grid,
-        });
-        stages.push(ComputeSpanStage {
-            pipeline: up_pipe,
-            buffers: &up_spans,
-            push_u32s: &up_push,
-            workgroups: up_grid,
-        });
-        stages.push(ComputeSpanStage {
-            pipeline: swiglu_pipe,
-            buffers: &swiglu_spans,
-            push_u32s: &swiglu_push,
-            workgroups: checked_grid(&self.device, [mid_total_u32.div_ceil(64), 1, 1])?,
-        });
-        if lora_bufs.is_some() {
-            stages.push(ComputeSpanStage {
-                pipeline: self.pipes.dot_scalar,
-                buffers: &lora_spans,
-                push_u32s: &lora_push,
-                workgroups: [1, 1, 1],
-            });
-        }
-        if hadamard_blk.is_some() {
-            stages.push(ComputeSpanStage {
-                pipeline: self.pipes.hadamard,
-                buffers: &hadamard_spans,
-                push_u32s: &hadamard_push,
-                workgroups: hadamard_grid,
-            });
-        }
-        stages.push(ComputeSpanStage {
-            pipeline: quant_pipe,
-            buffers: &quant_mid_spans,
-            push_u32s: &quant_mid_push,
-            workgroups: checked_grid(&self.device, [inter_u32 / 256, t_u32, 1])?,
-        });
-        stages.push(ComputeSpanStage {
-            pipeline: down_pipe,
-            buffers: down_spans,
-            push_u32s: &down_push,
-            workgroups: down_grid,
-        });
-
-        self.device.submit_compute_span_stages(&stages)?;
+        self.device.submit_compute_batch(&self.batch_recorder)?;
 
         flat_output.resize(tokens * in_cols, 0.0_f32);
-        self.device.read_buffer_f32(out_c_buf, flat_output)?;
+        self.device.read_buffer_f32(bufs.out_c, flat_output)?;
         ensure_finite_f32(flat_output, "GPU FFN chain produced non-finite output")?;
 
         if let Some((_, ls)) = lora_bufs {
@@ -2130,11 +2227,15 @@ fn validate_ffn_chain_tensors(
     gate: &Tensor,
     up: &Tensor,
     down: &Tensor,
-    require_256: usize,
-) -> Result<(usize, usize), Error> {
-    let (gate_cols, gate_rows) = validate_matrix(gate, KIND_PQ2, require_256)?;
-    let (up_cols, up_rows) = validate_matrix(up, KIND_PQ2, require_256)?;
-    let (down_cols, down_rows) = validate_matrix(down, KIND_PQ2, require_256)?;
+) -> Result<(u32, usize, usize), Error> {
+    let (kind, gate_cols, gate_rows) = validate_f32_matrix(gate)?;
+    let (up_kind, up_cols, up_rows) = validate_f32_matrix(up)?;
+    let (down_kind, down_cols, down_rows) = validate_f32_matrix(down)?;
+    if kind != up_kind || kind != down_kind {
+        return Err(Error::InvalidInput(
+            "mixed quantization kinds in FFN chain are not supported".to_owned(),
+        ));
+    }
     if gate_cols != up_cols
         || gate_rows != up_rows
         || down_cols != gate_rows
@@ -2144,7 +2245,7 @@ fn validate_ffn_chain_tensors(
             "mismatched FFN chain tensor dimensions".to_owned(),
         ));
     }
-    Ok((gate_cols, gate_rows))
+    Ok((kind, gate_cols, gate_rows))
 }
 
 fn pack_flat_tokens(
@@ -2215,8 +2316,7 @@ impl Pq2ProjectionExecutor for VulkanPq2Executor {
         output: &mut Vec<f32>,
     ) -> bonsai_prism_runtime::Result<()> {
         output.clear();
-        let (cols, rows) =
-            validate_matrix(tensor, KIND_PQ2, 256).map_err(Error::into_runtime_error)?;
+        let (_, cols, rows) = validate_f32_matrix(tensor).map_err(Error::into_runtime_error)?;
         let blocks_per_row = cols / 128;
         let expected_q8k = cols / 256;
         if activation.len() != expected_q8k {
@@ -2322,7 +2422,7 @@ impl Pq2ProjectionExecutor for VulkanPq2Executor {
     }
 
     fn supports_f32(&self, tensor: &Tensor) -> bool {
-        self.supports(tensor)
+        !self.is_faulted() && validate_f32_matrix(tensor).is_ok()
     }
 
     fn project_f32(
@@ -2333,8 +2433,7 @@ impl Pq2ProjectionExecutor for VulkanPq2Executor {
         output: &mut Vec<f32>,
     ) -> bonsai_prism_runtime::Result<()> {
         output.clear();
-        let (cols, _) =
-            validate_matrix(tensor, KIND_PQ2, 256).map_err(Error::into_runtime_error)?;
+        let (_, cols, _) = validate_f32_matrix(tensor).map_err(Error::into_runtime_error)?;
         if activation.len() != cols {
             return Err(Error::InvalidInput(format!(
                 "F32 projection expected {cols} inputs, got {}",
@@ -2350,10 +2449,12 @@ impl Pq2ProjectionExecutor for VulkanPq2Executor {
         if self.is_faulted() || !(1..=3).contains(&tensors.len()) {
             return false;
         }
-        let first_cols = tensors[0].dimensions.first().copied();
-        tensors
-            .iter()
-            .all(|t| self.supports_f32(t) && t.dimensions.first().copied() == first_cols)
+        let Ok((first_kind, first_cols, _)) = validate_f32_matrix(tensors[0]) else {
+            return false;
+        };
+        tensors[1..].iter().all(|t| {
+            validate_f32_matrix(t).is_ok_and(|(k, cols, _)| k == first_kind && cols == first_cols)
+        })
     }
 
     fn project_f32_group(
@@ -2403,8 +2504,7 @@ impl Pq2ProjectionExecutor for VulkanPq2Executor {
         if activations.is_empty() {
             return Ok(());
         }
-        let (cols, rows) =
-            validate_matrix(tensor, KIND_PQ2, 256).map_err(Error::into_runtime_error)?;
+        let (_, cols, rows) = validate_f32_matrix(tensor).map_err(Error::into_runtime_error)?;
         let mut flat_in = std::mem::take(&mut self.f32_pack_scratch);
         let mut flat_out = Vec::new();
         let res = (|| {
@@ -2523,6 +2623,7 @@ impl Pq2ProjectionExecutor for VulkanPq2Executor {
         !self.is_faulted()
             && self.supports_f32(gate)
             && self.supports_f32(up)
+            && gate.kind == up.kind
             && gate.dimensions == up.dimensions
     }
 
@@ -2587,7 +2688,7 @@ impl Pq2ProjectionExecutor for VulkanPq2Executor {
     }
 
     fn supports_f32_ffn_chain(&self, [gate, up, down]: [&Tensor; 3]) -> bool {
-        !self.is_faulted() && validate_ffn_chain_tensors(gate, up, down, 256).is_ok()
+        !self.is_faulted() && validate_ffn_chain_tensors(gate, up, down).is_ok()
     }
 
     fn project_f32_ffn_chain(
@@ -2601,8 +2702,8 @@ impl Pq2ProjectionExecutor for VulkanPq2Executor {
     ) -> bonsai_prism_runtime::Result<()> {
         output.clear();
         let [gate, up, down] = tensors;
-        let (in_cols, _) =
-            validate_ffn_chain_tensors(gate, up, down, 256).map_err(Error::into_runtime_error)?;
+        let (_, in_cols, _) =
+            validate_ffn_chain_tensors(gate, up, down).map_err(Error::into_runtime_error)?;
         if activation.len() != in_cols || residual.is_some_and(|r| r.len() != in_cols) {
             return Err(
                 Error::InvalidInput("FFN chain input/residual length mismatch".to_owned())
@@ -2648,8 +2749,8 @@ impl Pq2ProjectionExecutor for VulkanPq2Executor {
             return Ok(());
         }
         let [gate, up, down] = tensors;
-        let (in_cols, _) =
-            validate_ffn_chain_tensors(gate, up, down, 256).map_err(Error::into_runtime_error)?;
+        let (_, in_cols, _) =
+            validate_ffn_chain_tensors(gate, up, down).map_err(Error::into_runtime_error)?;
         let mut flat_in = std::mem::take(&mut self.f32_pack_scratch);
         let mut flat_res = Vec::new();
         let mut flat_out = Vec::new();
@@ -2695,8 +2796,8 @@ impl Pq2ProjectionExecutor for VulkanPq2Executor {
     ) -> bonsai_prism_runtime::Result<f32> {
         output.clear();
         let [gate, up, down] = tensors;
-        let (in_cols, inter_rows) =
-            validate_ffn_chain_tensors(gate, up, down, 256).map_err(Error::into_runtime_error)?;
+        let (_, in_cols, inter_rows) =
+            validate_ffn_chain_tensors(gate, up, down).map_err(Error::into_runtime_error)?;
         if activation.len() != in_cols
             || residual.is_some_and(|r| r.len() != in_cols)
             || lora_a.len() != inter_rows
@@ -3115,10 +3216,11 @@ fn is_16tok_pipeline(pipes: &ProjectionPipelines, pipe: PipelineId) -> bool {
         || pipe == pipes.q8_0_q8_0_16tok
 }
 
-fn ensure_scratch(
+fn ensure_scratch_with_preference(
     device: &mut AdrenoVulkanDevice,
     slot: &mut ScratchBuf,
     needed_bytes: u64,
+    readback: bool,
 ) -> Result<BufferId, Error> {
     let req = needed_bytes.max(MIN_SCRATCH_BYTES);
     let max_range = u64::from(
@@ -3140,10 +3242,30 @@ fn ensure_scratch(
         slot.id = None;
         slot.cap_bytes = 0;
     }
-    let id = device.create_storage_buffer(req)?;
+    let id = if readback {
+        device.create_readback_storage_buffer(req)?
+    } else {
+        device.create_storage_buffer(req)?
+    };
     slot.id = Some(id);
     slot.cap_bytes = req;
     Ok(id)
+}
+
+fn ensure_scratch(
+    device: &mut AdrenoVulkanDevice,
+    slot: &mut ScratchBuf,
+    needed_bytes: u64,
+) -> Result<BufferId, Error> {
+    ensure_scratch_with_preference(device, slot, needed_bytes, false)
+}
+
+fn ensure_readback_scratch(
+    device: &mut AdrenoVulkanDevice,
+    slot: &mut ScratchBuf,
+    needed_bytes: u64,
+) -> Result<BufferId, Error> {
+    ensure_scratch_with_preference(device, slot, needed_bytes, true)
 }
 
 fn upload_f32_scratch(
@@ -3171,17 +3293,452 @@ fn checked_gemv_dims(
     Ok((rows_u32, blocks_u32, tokens_u32))
 }
 
-pub(crate) fn checked_grid(device: &AdrenoVulkanDevice, grid: [u32; 3]) -> Result<[u32; 3], Error> {
-    let max_wg = device
-        .capabilities()
-        .compute_limits
-        .max_compute_work_group_count;
+pub(crate) fn checked_grid_limits(
+    limits: &VulkanComputeLimits,
+    grid: [u32; 3],
+) -> Result<[u32; 3], Error> {
+    let max_wg = limits.max_compute_work_group_count;
     if grid.contains(&0) || grid[0] > max_wg[0] || grid[1] > max_wg[1] || grid[2] > max_wg[2] {
         return Err(Error::ResourceLimit(
             "projection workgroup count out of maxComputeWorkGroupCount bounds".to_owned(),
         ));
     }
     Ok(grid)
+}
+
+pub(crate) fn checked_grid(device: &AdrenoVulkanDevice, grid: [u32; 3]) -> Result<[u32; 3], Error> {
+    checked_grid_limits(&device.capabilities().compute_limits, grid)
+}
+
+fn f32_quant_act_words_per_token(kind: u32, cols: usize) -> Result<usize, Error> {
+    match kind {
+        KIND_PQ2 => Ok((cols / 128) * Q8K_4PLANE_WORDS_PER_HALF),
+        KIND_PTQ1 => Ok((cols / 32) * Q8_0_WORDS_PER_BLOCK),
+        other => Err(Error::InvalidInput(format!(
+            "unsupported F32 projection quantization kind {other}"
+        ))),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Encodes Q8_K or Q8_0 F32 quantization stage into CommandBatchRecorder."
+)]
+fn record_f32_quantize(
+    batch: &mut CommandBatchRecorder,
+    pipes: &ProjectionPipelines,
+    limits: &VulkanComputeLimits,
+    kind: u32,
+    pinned: bool,
+    cols: usize,
+    tokens: usize,
+    src_buf: BufferId,
+    dst_buf: BufferId,
+    barrier_before: bool,
+) -> Result<(), Error> {
+    let cols_u32 = u32::try_from(cols)
+        .map_err(|_| Error::ResourceLimit("column count exceeds u32".to_owned()))?;
+    let t_u32 = u32::try_from(tokens)
+        .map_err(|_| Error::ResourceLimit("token count exceeds u32".to_owned()))?;
+    let pipe = pipes.select_f32_quant(kind, pinned, tokens > 1);
+    let spans = [BufferSpan::whole(src_buf), BufferSpan::whole(dst_buf)];
+    if kind == KIND_PTQ1 {
+        let q8_blocks = cols_u32 / 32;
+        let grid = checked_grid_limits(limits, [q8_blocks.div_ceil(64), t_u32, 1])?;
+        if tokens > 1 {
+            batch.push(pipe, &spans, &[q8_blocks, t_u32], grid, barrier_before);
+        } else {
+            batch.push(pipe, &spans, &[q8_blocks], grid, barrier_before);
+        }
+    } else {
+        let grid = checked_grid_limits(limits, [cols_u32 / 256, t_u32, 1])?;
+        batch.push(pipe, &spans, &[cols_u32, t_u32], grid, barrier_before);
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Plans barrier-aware shared-input projection group stages into CommandBatchRecorder."
+)]
+fn record_f32_group_batch(
+    batch: &mut CommandBatchRecorder,
+    pipes: &ProjectionPipelines,
+    limits: &VulkanComputeLimits,
+    kind: u32,
+    pinned: bool,
+    cols: usize,
+    tokens: usize,
+    f32_in_buf: BufferId,
+    q_act_buf: BufferId,
+    weights: &[(BufferSpan, usize, BufferId)],
+) -> Result<(), Error> {
+    record_f32_quantize(
+        batch, pipes, limits, kind, pinned, cols, tokens, f32_in_buf, q_act_buf, false,
+    )?;
+    let t_u32 = u32::try_from(tokens)
+        .map_err(|_| Error::ResourceLimit("token count exceeds u32".to_owned()))?;
+    let blocks_per_row = cols / 128;
+    let blocks_u32 = u32::try_from(blocks_per_row)
+        .map_err(|_| Error::ResourceLimit("block count exceeds u32".to_owned()))?;
+    let act_words_per_token = u32::try_from(f32_quant_act_words_per_token(kind, cols)?)
+        .map_err(|_| Error::ResourceLimit("activation words exceed u32".to_owned()))?;
+    let path = BatchTokenPath::for_tokens_limits(limits, tokens);
+
+    for (idx, &(w_span, rows, out_buf)) in weights.iter().enumerate() {
+        let rows_u32 = u32::try_from(rows)
+            .map_err(|_| Error::ResourceLimit("row count exceeds u32".to_owned()))?;
+        let splitk = should_use_decode_splitk_limits(limits, tokens, cols, rows, blocks_per_row);
+        let pipe = pipes.select_f32_gemm(kind, pinned, path, splitk, false);
+        let grid = checked_grid_limits(limits, path.gemm_grid(rows_u32.div_ceil(64), t_u32))?;
+        batch.push(
+            pipe,
+            &[
+                w_span,
+                BufferSpan::whole(q_act_buf),
+                BufferSpan::whole(out_buf),
+            ],
+            &[rows_u32, blocks_u32, t_u32, act_words_per_token],
+            grid,
+            idx == 0,
+        );
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Plans fused (tokens in 1..=4) or concurrent unfused FFN SwiGLU stages into CommandBatchRecorder."
+)]
+fn record_ffn_swiglu_batch(
+    batch: &mut CommandBatchRecorder,
+    pipes: &ProjectionPipelines,
+    limits: &VulkanComputeLimits,
+    kind: u32,
+    pinned: bool,
+    cols: usize,
+    inter_rows: usize,
+    tokens: usize,
+    f32_in_buf: BufferId,
+    q_act_buf: BufferId,
+    w_gate: BufferSpan,
+    w_up: BufferSpan,
+    out_a: Option<BufferId>,
+    out_b: Option<BufferId>,
+    mid_buf: BufferId,
+) -> Result<(), Error> {
+    record_f32_quantize(
+        batch, pipes, limits, kind, pinned, cols, tokens, f32_in_buf, q_act_buf, false,
+    )?;
+    let t_u32 = u32::try_from(tokens)
+        .map_err(|_| Error::ResourceLimit("token count exceeds u32".to_owned()))?;
+    let rows_u32 = u32::try_from(inter_rows)
+        .map_err(|_| Error::ResourceLimit("row count exceeds u32".to_owned()))?;
+    let blocks_per_row = cols / 128;
+    let blocks_u32 = u32::try_from(blocks_per_row)
+        .map_err(|_| Error::ResourceLimit("block count exceeds u32".to_owned()))?;
+    let act_words_per_token = u32::try_from(f32_quant_act_words_per_token(kind, cols)?)
+        .map_err(|_| Error::ResourceLimit("activation words exceed u32".to_owned()))?;
+
+    if let Some(fused_pipe) = pipes.select_gate_up_swiglu(kind, pinned, tokens) {
+        let grid = checked_grid_limits(limits, [rows_u32.div_ceil(64), t_u32.div_ceil(4), 1])?;
+        batch.push_barrier(
+            fused_pipe,
+            &[
+                w_gate,
+                w_up,
+                BufferSpan::whole(q_act_buf),
+                BufferSpan::whole(mid_buf),
+            ],
+            &[rows_u32, blocks_u32, t_u32, act_words_per_token],
+            grid,
+        );
+        return Ok(());
+    }
+
+    let out_a =
+        out_a.ok_or_else(|| Error::InvalidInput("missing out_a buffer for SwiGLU".to_owned()))?;
+    let out_b =
+        out_b.ok_or_else(|| Error::InvalidInput("missing out_b buffer for SwiGLU".to_owned()))?;
+    let mid_elems_u32 = u32::try_from(tokens * inter_rows)
+        .map_err(|_| Error::ResourceLimit("SwiGLU count exceeds u32".to_owned()))?;
+    let path = BatchTokenPath::for_tokens_limits(limits, tokens);
+    let splitk = should_use_decode_splitk_limits(limits, tokens, cols, inter_rows, blocks_per_row);
+    let gemm_pipe = pipes.select_f32_gemm(kind, pinned, path, splitk, false);
+    let gemm_push = [rows_u32, blocks_u32, t_u32, act_words_per_token];
+    let gemm_grid = checked_grid_limits(limits, path.gemm_grid(rows_u32.div_ceil(64), t_u32))?;
+    let swiglu_pipe = if pinned {
+        pipes.swiglu_pinned
+    } else {
+        pipes.swiglu_unpinned
+    };
+
+    batch.push_barrier(
+        gemm_pipe,
+        &[
+            w_gate,
+            BufferSpan::whole(q_act_buf),
+            BufferSpan::whole(out_a),
+        ],
+        &gemm_push,
+        gemm_grid,
+    );
+    batch.push_concurrent(
+        gemm_pipe,
+        &[w_up, BufferSpan::whole(q_act_buf), BufferSpan::whole(out_b)],
+        &gemm_push,
+        gemm_grid,
+    );
+    batch.push_barrier(
+        swiglu_pipe,
+        &[
+            BufferSpan::whole(out_a),
+            BufferSpan::whole(out_b),
+            BufferSpan::whole(mid_buf),
+        ],
+        &[mid_elems_u32],
+        checked_grid_limits(limits, [mid_elems_u32.div_ceil(64), 1, 1])?,
+    );
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Plans fused gate_up_swiglu, fused/swiglu Hadamard1024, Split-K down, concurrent LoRA dot, and optional PTQ1 residual add."
+)]
+fn record_ffn_chain_batch(
+    batch: &mut CommandBatchRecorder,
+    pipes: &ProjectionPipelines,
+    limits: &VulkanComputeLimits,
+    bufs: FfnChainScratchIds,
+    w_gate: BufferSpan,
+    w_up: BufferSpan,
+    w_down: BufferSpan,
+    kind: u32,
+    in_cols: usize,
+    inter_rows: usize,
+    tokens: usize,
+    pinned: bool,
+    hadamard_blk: Option<u32>,
+    res_buf: Option<BufferId>,
+    lora_bufs: Option<(BufferId, BufferId)>,
+) -> Result<(), Error> {
+    let t_u32 = u32::try_from(tokens)
+        .map_err(|_| Error::ResourceLimit("token count exceeds u32".to_owned()))?;
+    let in_cols_u32 = u32::try_from(in_cols)
+        .map_err(|_| Error::ResourceLimit("in_cols exceeds u32".to_owned()))?;
+    let inter_u32 = u32::try_from(inter_rows)
+        .map_err(|_| Error::ResourceLimit("inter_rows exceeds u32".to_owned()))?;
+    let in_blocks = in_cols / 128;
+    let mid_blocks = inter_rows / 128;
+    let in_blocks_u32 = u32::try_from(in_blocks)
+        .map_err(|_| Error::ResourceLimit("in_blocks exceeds u32".to_owned()))?;
+    let mid_blocks_u32 = u32::try_from(mid_blocks)
+        .map_err(|_| Error::ResourceLimit("mid_blocks exceeds u32".to_owned()))?;
+    let in_act_words = u32::try_from(f32_quant_act_words_per_token(kind, in_cols)?)
+        .map_err(|_| Error::ResourceLimit("in_act_words exceeds u32".to_owned()))?;
+    let mid_act_words = u32::try_from(f32_quant_act_words_per_token(kind, inter_rows)?)
+        .map_err(|_| Error::ResourceLimit("mid_act_words exceeds u32".to_owned()))?;
+    let mid_total = tokens * inter_rows;
+    let mid_total_u32 = u32::try_from(mid_total)
+        .map_err(|_| Error::ResourceLimit("mid_total exceeds u32".to_owned()))?;
+    let out_total_u32 = u32::try_from(tokens * in_cols)
+        .map_err(|_| Error::ResourceLimit("out_total exceeds u32".to_owned()))?;
+
+    let f32_in_span = BufferSpan::whole(bufs.f32_in);
+    let q_in_span = BufferSpan::whole(bufs.q_in);
+    let mid_span = BufferSpan::whole(bufs.mid);
+    let q_mid_span = BufferSpan::whole(bufs.q_mid);
+    let out_c_span = BufferSpan::whole(bufs.out_c);
+
+    record_f32_quantize(
+        batch,
+        pipes,
+        limits,
+        kind,
+        pinned,
+        in_cols,
+        tokens,
+        bufs.f32_in,
+        bufs.q_in,
+        false,
+    )?;
+
+    let path = BatchTokenPath::for_tokens_limits(limits, tokens);
+    let used_fused_gate_up = if let Some(fused_pipe) =
+        pipes.select_gate_up_swiglu(kind, pinned, tokens)
+    {
+        let grid = checked_grid_limits(limits, [inter_u32.div_ceil(64), t_u32.div_ceil(4), 1])?;
+        batch.push_barrier(
+            fused_pipe,
+            &[w_gate, w_up, q_in_span, mid_span],
+            &[inter_u32, in_blocks_u32, t_u32, in_act_words],
+            grid,
+        );
+        true
+    } else {
+        let out_a = bufs
+            .out_a
+            .ok_or_else(|| Error::InvalidInput("missing out_a buffer for FFN chain".to_owned()))?;
+        let out_b = bufs
+            .out_b
+            .ok_or_else(|| Error::InvalidInput("missing out_b buffer for FFN chain".to_owned()))?;
+        let up_splitk =
+            should_use_decode_splitk_limits(limits, tokens, in_cols, inter_rows, in_blocks);
+        let up_pipe = pipes.select_f32_gemm(kind, pinned, path, up_splitk, false);
+        let up_push = [inter_u32, in_blocks_u32, t_u32, in_act_words];
+        let up_grid = checked_grid_limits(limits, path.gemm_grid(inter_u32.div_ceil(64), t_u32))?;
+        batch.push_barrier(
+            up_pipe,
+            &[w_gate, q_in_span, BufferSpan::whole(out_a)],
+            &up_push,
+            up_grid,
+        );
+        batch.push_concurrent(
+            up_pipe,
+            &[w_up, q_in_span, BufferSpan::whole(out_b)],
+            &up_push,
+            up_grid,
+        );
+        false
+    };
+
+    let use_h1024 = hadamard_blk == Some(1024) && inter_rows.is_multiple_of(1024);
+    if use_h1024 {
+        let blocks1024 = u32::try_from(inter_rows / 1024)
+            .map_err(|_| Error::ResourceLimit("Hadamard1024 grid exceeds u32".to_owned()))?;
+        let h1024_grid = checked_grid_limits(limits, [blocks1024, t_u32, 1])?;
+        if used_fused_gate_up {
+            batch.push_barrier(
+                pipes.select_fused_hadamard1024(kind, pinned),
+                &[mid_span, f32_in_span, q_mid_span],
+                &[inter_u32, hadamard_norm_bits(1024), 0, 0, 1, 1, 1],
+                h1024_grid,
+            );
+        } else {
+            let out_a = bufs.out_a.ok_or_else(|| {
+                Error::InvalidInput("missing out_a buffer for SwiGLU-H1024".to_owned())
+            })?;
+            let out_b = bufs.out_b.ok_or_else(|| {
+                Error::InvalidInput("missing out_b buffer for SwiGLU-H1024".to_owned())
+            })?;
+            batch.push_barrier(
+                pipes.select_swiglu_hadamard1024(kind, pinned),
+                &[
+                    BufferSpan::whole(out_a),
+                    BufferSpan::whole(out_b),
+                    f32_in_span,
+                    q_mid_span,
+                    mid_span,
+                ],
+                &[
+                    inter_u32,
+                    hadamard_norm_bits(1024),
+                    0,
+                    u32::from(lora_bufs.is_some()),
+                ],
+                h1024_grid,
+            );
+        }
+    } else {
+        if !used_fused_gate_up {
+            let out_a = bufs
+                .out_a
+                .ok_or_else(|| Error::InvalidInput("missing out_a buffer for SwiGLU".to_owned()))?;
+            let out_b = bufs
+                .out_b
+                .ok_or_else(|| Error::InvalidInput("missing out_b buffer for SwiGLU".to_owned()))?;
+            let swiglu_pipe = if pinned {
+                pipes.swiglu_pinned
+            } else {
+                pipes.swiglu_unpinned
+            };
+            batch.push_barrier(
+                swiglu_pipe,
+                &[
+                    BufferSpan::whole(out_a),
+                    BufferSpan::whole(out_b),
+                    mid_span,
+                ],
+                &[mid_total_u32],
+                checked_grid_limits(limits, [mid_total_u32.div_ceil(64), 1, 1])?,
+            );
+        }
+        let mid_active = if let Some(blk) = hadamard_blk {
+            let mid_rot_buf = bufs.mid_rot.ok_or_else(|| {
+                Error::InvalidInput("missing mid_rot buffer for Hadamard".to_owned())
+            })?;
+            let blk_us = usize::try_from(blk).unwrap_or(1);
+            let count = u32::try_from(mid_total / blk_us)
+                .map_err(|_| Error::ResourceLimit("hadamard grid exceeds u32".to_owned()))?;
+            batch.push_barrier(
+                pipes.hadamard,
+                &[mid_span, BufferSpan::whole(mid_rot_buf)],
+                &[blk, hadamard_norm_bits(blk)],
+                checked_grid_limits(limits, [count, 1, 1])?,
+            );
+            mid_rot_buf
+        } else {
+            bufs.mid
+        };
+        record_f32_quantize(
+            batch,
+            pipes,
+            limits,
+            kind,
+            pinned,
+            inter_rows,
+            tokens,
+            mid_active,
+            bufs.q_mid,
+            true,
+        )?;
+    }
+
+    let down_splitk =
+        should_use_decode_splitk_limits(limits, tokens, inter_rows, in_cols, mid_blocks);
+    let fused_down_res = kind != KIND_PTQ1 && res_buf.is_some();
+    let down_pipe = pipes.select_f32_gemm(kind, pinned, path, down_splitk, fused_down_res);
+    let down_grid = checked_grid_limits(limits, path.gemm_grid(in_cols_u32.div_ceil(64), t_u32))?;
+    let down_push = [in_cols_u32, mid_blocks_u32, t_u32, mid_act_words];
+    if fused_down_res && let Some(rb) = res_buf {
+        batch.push_barrier(
+            down_pipe,
+            &[w_down, q_mid_span, out_c_span, BufferSpan::whole(rb)],
+            &down_push,
+            down_grid,
+        );
+    } else {
+        batch.push_barrier(
+            down_pipe,
+            &[w_down, q_mid_span, out_c_span],
+            &down_push,
+            down_grid,
+        );
+    }
+
+    if let Some((la, ls)) = lora_bufs {
+        batch.push_concurrent(
+            pipes.dot_scalar,
+            &[mid_span, BufferSpan::whole(la), BufferSpan::whole(ls)],
+            &[inter_u32],
+            [1, 1, 1],
+        );
+    }
+
+    if kind == KIND_PTQ1
+        && let Some(rb) = res_buf
+    {
+        batch.push_barrier(
+            pipes.residual_add,
+            &[out_c_span, BufferSpan::whole(rb)],
+            &[out_total_u32],
+            checked_grid_limits(limits, [out_total_u32.div_ceil(64), 1, 1])?,
+        );
+    }
+
+    Ok(())
 }
 
 fn u32_slice_bytes_usize(word_count: usize) -> Result<usize, Error> {
@@ -3890,15 +4447,33 @@ type ThreeMatrixDims = (
     Option<(usize, usize)>,
 );
 
+fn validate_f32_matrix(tensor: &Tensor) -> Result<(u32, usize, usize), Error> {
+    match tensor.kind {
+        KIND_PQ2 => {
+            let (cols, rows) = validate_matrix(tensor, KIND_PQ2, 256)?;
+            Ok((KIND_PQ2, cols, rows))
+        }
+        KIND_PTQ1 => {
+            let (cols, rows) = validate_matrix(tensor, KIND_PTQ1, 128)?;
+            Ok((KIND_PTQ1, cols, rows))
+        }
+        other => Err(Error::InvalidInput(format!(
+            "tensor '{}' has unsupported F32 projection kind {other}",
+            tensor.name
+        ))),
+    }
+}
+
 fn validate_three_pq2_matrices(
     t0: &Tensor,
     t1: Option<&Tensor>,
     t2: Option<&Tensor>,
 ) -> Result<ThreeMatrixDims, Error> {
-    let dims0 = validate_matrix(t0, KIND_PQ2, 256)?;
-    let dims1 = t1.map(|t| validate_matrix(t, KIND_PQ2, 256)).transpose()?;
-    let dims2 = t2.map(|t| validate_matrix(t, KIND_PQ2, 256)).transpose()?;
-    Ok((dims0, dims1, dims2))
+    let (kind, cols0, rows0) = validate_f32_matrix(t0)?;
+    let align = if kind == KIND_PQ2 { 256 } else { 128 };
+    let dims1 = t1.map(|t| validate_matrix(t, kind, align)).transpose()?;
+    let dims2 = t2.map(|t| validate_matrix(t, kind, align)).transpose()?;
+    Ok(((cols0, rows0), dims1, dims2))
 }
 
 #[cfg(test)]
@@ -4612,20 +5187,35 @@ mod tests {
     -> Result<(), Error> {
         let p_port = ProjectionPipelines::prepare(false, false)?;
         let p_sdot = ProjectionPipelines::prepare(true, false)?;
+        let p_wave_port = ProjectionPipelines::prepare(false, true)?;
         let p_wave = ProjectionPipelines::prepare(true, true)?;
 
-        assert_eq!(p_port.modules.len(), 47);
-        assert_eq!(p_sdot.modules.len(), 47);
+        assert_eq!(p_port.modules.len(), 68);
+        assert_eq!(p_sdot.modules.len(), 68);
+        assert_eq!(p_wave_port.modules.len(), 68);
+        assert_eq!(p_wave.modules.len(), 68);
         assert_eq!(
             p_wave.digest_sha256,
             ProjectionPipelines::prepare(true, true)?.digest_sha256
         );
         assert_ne!(p_port.digest_sha256, p_sdot.digest_sha256);
         assert_ne!(p_sdot.digest_sha256, p_wave.digest_sha256);
+        assert_ne!(p_port.digest_sha256, p_wave_port.digest_sha256);
+
+        for (prepared, expected_sdot) in [
+            (&p_port, Some(false)),
+            (&p_sdot, None),
+            (&p_wave_port, Some(false)),
+            (&p_wave, None),
+        ] {
+            for spec in &prepared.modules {
+                spirv::validate_spirv_module(&spec.words, expected_sdot)?;
+            }
+        }
 
         let tags: BTreeMap<&[u8], &PreparedShaderSpec> =
             p_wave.modules.iter().map(|m| (m.tag, m)).collect();
-        assert_eq!(tags.len(), 47);
+        assert_eq!(tags.len(), 68);
         let pq2_16 = tags
             .get(b"pq2_q8_0_16tok".as_slice())
             .ok_or_else(|| Error::InvalidInput("missing pq2_q8_0_16tok spec".to_owned()))?;
@@ -4633,12 +5223,17 @@ mod tests {
         assert_eq!(pq2_16.push_u32s, 4);
         assert_eq!(pq2_16.digest.len(), 64);
         assert_eq!(spirv::extract_local_size(&pq2_16.words)?, [64, 8, 1]);
+        assert!(tags.contains_key(b"quant_q8_0_pinned_native_batched".as_slice()));
+        assert!(tags.contains_key(b"ptq1_q8_0_gate_up_swiglu_4tok_pinned".as_slice()));
+        assert!(tags.contains_key(b"fused_hadamard1024_q8_0_pinned_native".as_slice()));
+        assert!(tags.contains_key(b"swiglu_hadamard1024_q8_0_pinned_native".as_slice()));
+        assert!(tags.contains_key(b"residual_add".as_slice()));
         Ok(())
     }
 
     #[test]
     fn pq2_q8_0_16tok_routing_grid_and_limits_contracts() {
-        let base_limits = crate::VulkanComputeLimits {
+        let base_limits = VulkanComputeLimits {
             max_compute_shared_memory_size: 4_352,
             max_compute_work_group_count: [65_535, 65_535, 65_535],
             max_compute_work_group_invocations: 512,
@@ -4762,6 +5357,359 @@ mod tests {
                     Err(Error::InvalidInput(msg)) if msg == "quantized weight block has non-finite f16 scale"
                 ));
             }
+        }
+        Ok(())
+    }
+
+    fn test_ptq1_tensor(name: &str, cols: usize, rows: usize) -> Tensor {
+        let blocks_per_row = cols / 128;
+        let mut raw = vec![0_u8; rows * blocks_per_row * PTQ1_BLOCK_BYTES];
+        for blk in raw.as_chunks_mut::<PTQ1_BLOCK_BYTES>().0 {
+            blk[26] = 0x00;
+            blk[27] = 0x3C;
+        }
+        Tensor {
+            name: name.to_owned(),
+            dimensions: vec![cols, rows],
+            kind: KIND_PTQ1,
+            data: Arc::<[u8]>::from(raw).into(),
+        }
+    }
+
+    fn test_projection_pipelines() -> ProjectionPipelines {
+        let mut i = 0_usize;
+        let mut next = || {
+            let id = PipelineId::from_test_index(i);
+            i += 1;
+            id
+        };
+        ProjectionPipelines {
+            pq2_q8k_fused: next(),
+            pq2_q8k_unfused: next(),
+            pq2_q8k_fused_res: next(),
+            pq2_q8k_unfused_res: next(),
+            pq2_q8k_4tok_fused: next(),
+            pq2_q8k_4tok_unfused: next(),
+            pq2_q8k_4tok_fused_res: next(),
+            pq2_q8k_4tok_unfused_res: next(),
+            pq2_q8k_16tok_fused: next(),
+            pq2_q8k_16tok_unfused: next(),
+            pq2_q8k_16tok_fused_res: next(),
+            pq2_q8k_16tok_unfused_res: next(),
+            pq2_q8k_32tok_fused: next(),
+            pq2_q8k_32tok_unfused: next(),
+            pq2_q8k_32tok_fused_res: next(),
+            pq2_q8k_32tok_unfused_res: next(),
+            pq2_q8k_splitk_fused: next(),
+            pq2_q8k_splitk_unfused: next(),
+            pq2_q8k_splitk_fused_res: next(),
+            pq2_q8k_splitk_unfused_res: next(),
+            pq2_q8_0: next(),
+            pq2_q8_0_4tok: next(),
+            pq2_q8_0_16tok: next(),
+            pq2_q8_0_32tok: next(),
+            pq2_q8_0_splitk: next(),
+            ptq1_q8_0: next(),
+            ptq1_q8_0_pinned: next(),
+            ptq1_q8_0_4tok: next(),
+            ptq1_q8_0_4tok_pinned: next(),
+            ptq1_q8_0_16tok: next(),
+            ptq1_q8_0_16tok_pinned: next(),
+            ptq1_q8_0_32tok: next(),
+            ptq1_q8_0_32tok_pinned: next(),
+            ptq1_q8_0_splitk: next(),
+            ptq1_q8_0_splitk_pinned: next(),
+            q8_0_q8_0: next(),
+            q8_0_q8_0_4tok: next(),
+            q8_0_q8_0_16tok: next(),
+            q8_0_q8_0_32tok: next(),
+            q8_0_q8_0_splitk: next(),
+            ptq1_q8k: next(),
+            quant_q8k_pinned: next(),
+            quant_q8k_unpinned: next(),
+            quant_q8_0_source: next(),
+            quant_q8_0_source_batched: next(),
+            quant_q8_0_pinned_native: next(),
+            quant_q8_0_pinned_native_batched: next(),
+            fused_hadamard1024_q8k_pinned: next(),
+            fused_hadamard1024_q8k_unpinned: next(),
+            fused_hadamard1024_q8_0_source: next(),
+            fused_hadamard1024_q8_0_pinned_native: next(),
+            swiglu_hadamard1024_q8k_pinned: next(),
+            swiglu_hadamard1024_q8k_unpinned: next(),
+            swiglu_hadamard1024_q8_0_source: next(),
+            swiglu_hadamard1024_q8_0_pinned_native: next(),
+            pq2_q8k_gate_up_swiglu_gemv_unpinned: next(),
+            pq2_q8k_gate_up_swiglu_gemv_pinned: next(),
+            pq2_q8k_gate_up_swiglu_4tok_unpinned: next(),
+            pq2_q8k_gate_up_swiglu_4tok_pinned: next(),
+            ptq1_q8_0_gate_up_swiglu_gemv_source: next(),
+            ptq1_q8_0_gate_up_swiglu_gemv_pinned: next(),
+            ptq1_q8_0_gate_up_swiglu_4tok_source: next(),
+            ptq1_q8_0_gate_up_swiglu_4tok_pinned: next(),
+            swiglu_pinned: next(),
+            swiglu_unpinned: next(),
+            hadamard: next(),
+            dot_scalar: next(),
+            residual_add: next(),
+        }
+    }
+
+    #[test]
+    fn ptq1_homogeneous_validation_accepts_128_and_rejects_mixed_pq2_ptq1() -> Result<(), Error> {
+        let ptq1_128 = test_ptq1_tensor("ptq1_128", 128, 256);
+        let ptq1_256 = test_ptq1_tensor("ptq1_256", 256, 128);
+        let pq2_256 = test_pq2_tensor("pq2_256", 256, 256);
+        let pq2_128 = test_pq2_tensor("pq2_128", 128, 256);
+
+        assert_eq!(validate_f32_matrix(&ptq1_128)?, (KIND_PTQ1, 128, 256));
+        assert_eq!(validate_f32_matrix(&pq2_256)?, (KIND_PQ2, 256, 256));
+        assert!(validate_f32_matrix(&pq2_128).is_err());
+
+        assert_eq!(
+            validate_three_pq2_matrices(&ptq1_128, Some(&ptq1_128), Some(&ptq1_128))?,
+            ((128, 256), Some((128, 256)), Some((128, 256)))
+        );
+        assert!(validate_three_pq2_matrices(&pq2_256, Some(&ptq1_256), None).is_err());
+        assert!(validate_three_pq2_matrices(&ptq1_256, Some(&pq2_256), None).is_err());
+        assert!(
+            validate_three_pq2_matrices(&ptq1_256, Some(&ptq1_256), Some(&pq2_256)).is_err()
+        );
+
+        let ptq1_gate = test_ptq1_tensor("gate", 128, 256);
+        let ptq1_up = test_ptq1_tensor("up", 128, 256);
+        let ptq1_down = test_ptq1_tensor("down", 256, 128);
+        assert_eq!(
+            validate_ffn_chain_tensors(&ptq1_gate, &ptq1_up, &ptq1_down)?,
+            (KIND_PTQ1, 128, 256)
+        );
+
+        let pq2_gate = test_pq2_tensor("gate", 256, 512);
+        let pq2_up = test_pq2_tensor("up", 256, 512);
+        let pq2_down = test_pq2_tensor("down", 512, 256);
+        assert_eq!(
+            validate_ffn_chain_tensors(&pq2_gate, &pq2_up, &pq2_down)?,
+            (KIND_PQ2, 256, 512)
+        );
+
+        let ptq1_gate_256 = test_ptq1_tensor("gate", 256, 512);
+        let ptq1_down_256 = test_ptq1_tensor("down", 512, 256);
+        assert!(validate_ffn_chain_tensors(&ptq1_gate_256, &pq2_up, &ptq1_down_256).is_err());
+        assert!(validate_ffn_chain_tensors(&pq2_gate, &pq2_up, &ptq1_down_256).is_err());
+        Ok(())
+    }
+
+    fn test_compute_limits() -> VulkanComputeLimits {
+        VulkanComputeLimits {
+            max_compute_shared_memory_size: 8_192,
+            max_compute_work_group_count: [65_535, 65_535, 65_535],
+            max_compute_work_group_invocations: 512,
+            max_compute_work_group_size: [64, 8, 1],
+            max_storage_buffer_range: 1 << 30,
+            max_push_constants_size: 128,
+        }
+    }
+
+    #[test]
+    fn barrier_free_sibling_group_and_swiglu_stage_plans() -> Result<(), Error> {
+        let pipes = test_projection_pipelines();
+        let limits = test_compute_limits();
+        let mut batch = CommandBatchRecorder::new();
+
+        // Group of 3 projections at decode (`tokens = 1, cols = 2048`) uses Split-K and
+        // emits `barrier_before == false` on sibling dispatches `idx > 0`.
+        let weights = [
+            (BufferSpan::whole(BufferId(10)), 1024_usize, BufferId(20)),
+            (BufferSpan::whole(BufferId(11)), 512_usize, BufferId(21)),
+            (BufferSpan::whole(BufferId(12)), 512_usize, BufferId(22)),
+        ];
+        record_f32_group_batch(
+            &mut batch,
+            &pipes,
+            &limits,
+            KIND_PTQ1,
+            true,
+            2048,
+            1,
+            BufferId(1),
+            BufferId(2),
+            &weights,
+        )?;
+        let st = batch.stages();
+        assert_eq!(st.len(), 4);
+        assert_eq!(st[0].pipeline, pipes.quant_q8_0_pinned_native);
+        assert!(!st[0].barrier_before);
+        assert_eq!(st[1].pipeline, pipes.ptq1_q8_0_splitk_pinned);
+        assert!(st[1].barrier_before);
+        assert_eq!(st[2].pipeline, pipes.ptq1_q8_0_splitk_pinned);
+        assert!(!st[2].barrier_before);
+        assert_eq!(st[3].pipeline, pipes.ptq1_q8_0_splitk_pinned);
+        assert!(!st[3].barrier_before);
+
+        // SwiGLU uses fused `gate_up_swiglu` for `tokens in 1..=4`, and concurrent `gate`/`up` for `tokens > 4`.
+        batch.clear();
+        record_ffn_swiglu_batch(
+            &mut batch,
+            &pipes,
+            &limits,
+            KIND_PTQ1,
+            true,
+            2048,
+            1024,
+            4,
+            BufferId(1),
+            BufferId(2),
+            BufferSpan::whole(BufferId(10)),
+            BufferSpan::whole(BufferId(11)),
+            None,
+            None,
+            BufferId(3),
+        )?;
+        assert_eq!(batch.len(), 2);
+        assert_eq!(
+            batch.stages()[0].pipeline,
+            pipes.quant_q8_0_pinned_native_batched
+        );
+        assert_eq!(
+            batch.stages()[1].pipeline,
+            pipes.ptq1_q8_0_gate_up_swiglu_4tok_pinned
+        );
+        assert!(batch.stages()[1].barrier_before);
+
+        batch.clear();
+        record_ffn_swiglu_batch(
+            &mut batch,
+            &pipes,
+            &limits,
+            KIND_PQ2,
+            false,
+            2048,
+            1024,
+            8,
+            BufferId(1),
+            BufferId(2),
+            BufferSpan::whole(BufferId(10)),
+            BufferSpan::whole(BufferId(11)),
+            Some(BufferId(4)),
+            Some(BufferId(5)),
+            BufferId(3),
+        )?;
+        assert_eq!(batch.len(), 4);
+        assert!(batch.stages()[1].barrier_before);
+        assert!(!batch.stages()[2].barrier_before);
+        assert!(batch.stages()[3].barrier_before);
+        Ok(())
+    }
+
+    #[test]
+    fn ffn_chain_fused_hadamard_lora_and_fallback_stage_plans() -> Result<(), Error> {
+        let pipes = test_projection_pipelines();
+        let limits = test_compute_limits();
+        let mut batch = CommandBatchRecorder::new();
+        let bufs = FfnChainScratchIds {
+            f32_in: BufferId(1),
+            q_in: BufferId(2),
+            out_a: Some(BufferId(3)),
+            out_b: Some(BufferId(4)),
+            mid: BufferId(5),
+            mid_rot: Some(BufferId(6)),
+            q_mid: BufferId(7),
+            out_c: BufferId(8),
+        };
+
+        // `tokens = 1` + `H1024` + LoRA + PTQ1 residual uses `gate_up_swiglu`,
+        // `fused_hadamard1024`, Split-K `down`, concurrent `dot_scalar`, and `residual_add`.
+        record_ffn_chain_batch(
+            &mut batch,
+            &pipes,
+            &limits,
+            bufs,
+            BufferSpan::whole(BufferId(10)),
+            BufferSpan::whole(BufferId(11)),
+            BufferSpan::whole(BufferId(12)),
+            KIND_PTQ1,
+            2048,
+            2048,
+            1,
+            true,
+            Some(1024),
+            Some(BufferId(9)),
+            Some((BufferId(13), BufferId(14))),
+        )?;
+        let st = batch.stages();
+        assert_eq!(st.len(), 6);
+        assert_eq!(st[0].pipeline, pipes.quant_q8_0_pinned_native);
+        assert_eq!(st[1].pipeline, pipes.ptq1_q8_0_gate_up_swiglu_gemv_pinned);
+        assert!(st[1].barrier_before);
+        assert_eq!(st[2].pipeline, pipes.fused_hadamard1024_q8_0_pinned_native);
+        assert!(st[2].barrier_before);
+        assert_eq!(st[3].pipeline, pipes.ptq1_q8_0_splitk_pinned);
+        assert!(st[3].barrier_before);
+        assert_eq!(st[4].pipeline, pipes.dot_scalar);
+        assert!(!st[4].barrier_before);
+        assert_eq!(st[5].pipeline, pipes.residual_add);
+        assert!(st[5].barrier_before);
+
+        // `tokens = 8` + `H1024` + LoRA uses concurrent `up` and
+        // `swiglu_hadamard1024` with `write_mid == 1`, plus concurrent `dot_scalar`.
+        batch.clear();
+        record_ffn_chain_batch(
+            &mut batch,
+            &pipes,
+            &limits,
+            bufs,
+            BufferSpan::whole(BufferId(10)),
+            BufferSpan::whole(BufferId(11)),
+            BufferSpan::whole(BufferId(12)),
+            KIND_PQ2,
+            2048,
+            2048,
+            8,
+            true,
+            Some(1024),
+            None,
+            Some((BufferId(13), BufferId(14))),
+        )?;
+        let st = batch.stages();
+        assert_eq!(st.len(), 6);
+        assert_eq!(st[0].pipeline, pipes.quant_q8k_pinned);
+        assert_eq!(st[1].pipeline, pipes.pq2_q8k_16tok_fused);
+        assert!(st[1].barrier_before);
+        assert_eq!(st[2].pipeline, pipes.pq2_q8k_16tok_fused);
+        assert!(!st[2].barrier_before);
+        assert_eq!(st[3].pipeline, pipes.swiglu_hadamard1024_q8k_pinned);
+        assert!(st[3].barrier_before);
+        assert_eq!(st[3].push_u32s()[3], 1);
+        assert_eq!(st[4].pipeline, pipes.pq2_q8k_16tok_fused);
+        assert!(st[4].barrier_before);
+        assert_eq!(st[5].pipeline, pipes.dot_scalar);
+        assert!(!st[5].barrier_before);
+
+        // Non-1024 Hadamard (`512`) or `!inter_rows.is_multiple_of(1024)` (`1536`)
+        // retains `ffn_hadamard_f32` fallback.
+        for (inter_rows, blk) in [(2048_usize, Some(512_u32)), (1536_usize, Some(512_u32))] {
+            batch.clear();
+            record_ffn_chain_batch(
+                &mut batch,
+                &pipes,
+                &limits,
+                bufs,
+                BufferSpan::whole(BufferId(10)),
+                BufferSpan::whole(BufferId(11)),
+                BufferSpan::whole(BufferId(12)),
+                KIND_PTQ1,
+                2048,
+                inter_rows,
+                1,
+                false,
+                blk,
+                None,
+                None,
+            )?;
+            assert!(
+                batch.stages().iter().any(|s| s.pipeline == pipes.hadamard),
+                "expected ffn_hadamard_f32 fallback for inter_rows={inter_rows}, blk={blk:?}"
+            );
         }
         Ok(())
     }

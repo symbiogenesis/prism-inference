@@ -2429,4 +2429,234 @@ mod tests {
         verify_composite_five_family_case(false, (10, 0), (3, 7))?;
         verify_composite_five_family_case(true, (0, 10), (0, 10))
     }
+
+    struct Ptq1ParityGpuMock {
+        id: &'static str,
+        calls: usize,
+    }
+
+    impl Ptq1ParityGpuMock {
+        fn supports_matrix(tensor: &Tensor) -> bool {
+            let Some(&cols) = tensor.dimensions.first() else {
+                return false;
+            };
+            match tensor.kind {
+                142 => cols > 0 && cols.is_multiple_of(256),
+                143 => cols > 0 && cols.is_multiple_of(128),
+                _ => false,
+            }
+        }
+    }
+
+    impl Pq2ProjectionExecutor for Ptq1ParityGpuMock {
+        fn identity(&self) -> &str {
+            self.id
+        }
+
+        fn supports(&self, tensor: &Tensor) -> bool {
+            tensor.kind == 142 && Self::supports_matrix(tensor)
+        }
+
+        fn project(
+            &mut self,
+            _tensor: &Tensor,
+            _activation: &[Q8KBlock],
+            _fused: bool,
+            _output: &mut Vec<f32>,
+        ) -> Result<()> {
+            Err(invalid("unused Q8K path"))
+        }
+
+        fn supports_f32(&self, tensor: &Tensor) -> bool {
+            Self::supports_matrix(tensor)
+        }
+
+        fn supports_f32_group(&self, tensors: &[&Tensor]) -> bool {
+            let Some(first) = tensors.first() else {
+                return false;
+            };
+            let Some(&cols) = first.dimensions.first() else {
+                return false;
+            };
+            tensors.iter().all(|t| {
+                Self::supports_matrix(t)
+                    && t.kind == first.kind
+                    && t.dimensions.first().copied() == Some(cols)
+            })
+        }
+
+        fn project_f32(
+            &mut self,
+            tensor: &Tensor,
+            _activation: &[f32],
+            _pinned: bool,
+            output: &mut Vec<f32>,
+        ) -> Result<()> {
+            self.calls += 1;
+            output.resize(tensor.dimensions[1], 1.5);
+            Ok(())
+        }
+
+        fn project_f32_group(
+            &mut self,
+            tensors: &[&Tensor],
+            _activation: &[f32],
+            _pinned: bool,
+            outputs: &mut [&mut Vec<f32>],
+        ) -> Result<()> {
+            self.calls += tensors.len();
+            for (tensor, out) in tensors.iter().zip(outputs.iter_mut()) {
+                out.resize(tensor.dimensions[1], 2.5);
+            }
+            Ok(())
+        }
+
+        fn supports_f32_ffn_swiglu(&self, gate: &Tensor, up: &Tensor) -> bool {
+            Self::supports_matrix(gate)
+                && Self::supports_matrix(up)
+                && gate.kind == up.kind
+                && gate.dimensions == up.dimensions
+        }
+
+        fn project_f32_ffn_swiglu(
+            &mut self,
+            gate: &Tensor,
+            _up: &Tensor,
+            _activation: &[f32],
+            _pinned: bool,
+            output: &mut Vec<f32>,
+        ) -> Result<()> {
+            self.calls += 1;
+            output.resize(gate.dimensions[1], 3.5);
+            Ok(())
+        }
+
+        fn supports_f32_ffn_chain(&self, [gate, up, down]: [&Tensor; 3]) -> bool {
+            Self::supports_matrix(gate)
+                && Self::supports_matrix(up)
+                && Self::supports_matrix(down)
+                && gate.kind == up.kind
+                && gate.kind == down.kind
+                && gate.dimensions == up.dimensions
+                && down.dimensions == vec![gate.dimensions[1], gate.dimensions[0]]
+        }
+
+        fn project_f32_ffn_chain(
+            &mut self,
+            [gate, _, _]: [&Tensor; 3],
+            _activation: &[f32],
+            _residual: Option<&[f32]>,
+            _hadamard_block_size: Option<u32>,
+            _pinned: bool,
+            output: &mut Vec<f32>,
+        ) -> Result<()> {
+            self.calls += 1;
+            output.resize(gate.dimensions[0], 4.5);
+            Ok(())
+        }
+
+        fn supports_f32_ffn_chain_lora(&self, tensors: [&Tensor; 3]) -> bool {
+            self.supports_f32_ffn_chain(tensors)
+        }
+
+        fn project_f32_ffn_chain_lora(
+            &mut self,
+            [gate, _, _]: [&Tensor; 3],
+            _activation: &[f32],
+            _residual: Option<&[f32]>,
+            _hadamard_block_size: Option<u32>,
+            _lora_a: &[f32],
+            _pinned: bool,
+            output: &mut Vec<f32>,
+        ) -> Result<f32> {
+            self.calls += 1;
+            output.resize(gate.dimensions[0], 5.5);
+            Ok(0.75)
+        }
+    }
+
+    #[test]
+    fn composite_routes_ptq1_overflow_group_swiglu_and_ffn_chain_to_gpu_child() -> Result<()> {
+        let plan = crate::plan_three_processor_placement(
+            4,
+            2,
+            2,
+            4,
+            AcceleratorTarget::AdrenoGpuVulkan,
+        )?;
+        let mut npu = MockExecutor {
+            id: "npu-ptq1-prefix",
+            capacity: Some(64),
+            fail_on: None,
+            tile_tokens: false,
+            calls: 0,
+        };
+        let mut gpu = Ptq1ParityGpuMock {
+            id: "adreno-vulkan-ptq1-child",
+            calls: 0,
+        };
+        let mut composite = CompositeProjectionExecutor::new(&plan, &mut npu, &mut gpu)?;
+
+        let q = tensor_with_dims("blk.2.attn_q.weight", 143, 128, 64);
+        let k = tensor_with_dims("blk.2.attn_k.weight", 143, 128, 32);
+        let v = tensor_with_dims("blk.2.attn_v.weight", 143, 128, 32);
+        let pq2_256 = tensor_with_dims("blk.2.attn_q.weight", 142, 256, 64);
+        let ptq1_256 = tensor_with_dims("blk.2.attn_k.weight", 143, 256, 32);
+
+        assert!(composite.supports_f32(&q));
+        assert!(composite.supports_f32_group(&[&q, &k, &v]));
+        assert!(!composite.supports_f32_group(&[&pq2_256, &ptq1_256]));
+
+        let gate = tensor_with_dims("blk.3.ffn_gate.weight", 143, 128, 256);
+        let up = tensor_with_dims("blk.3.ffn_up.weight", 143, 128, 256);
+        let down = tensor_with_dims("blk.3.ffn_down.weight", 143, 256, 128);
+        let pq2_up = tensor_with_dims("blk.3.ffn_up.weight", 142, 256, 256);
+        let ptq1_gate_256 = tensor_with_dims("blk.3.ffn_gate.weight", 143, 256, 256);
+        assert!(composite.supports_f32_ffn_swiglu(&gate, &up));
+        assert!(!composite.supports_f32_ffn_swiglu(&ptq1_gate_256, &pq2_up));
+        assert!(composite.supports_f32_ffn_chain([&gate, &up, &down]));
+        assert!(composite.supports_f32_ffn_chain_lora([&gate, &up, &down]));
+        assert!(!composite.supports_f32_ffn_chain([&ptq1_gate_256, &pq2_up, &down]));
+
+        let (mut out_q, mut out_k, mut out_v) = (Vec::new(), Vec::new(), Vec::new());
+        composite.project_f32_group(
+            &[&q, &k, &v],
+            &vec![1.0_f32; 128],
+            true,
+            &mut [&mut out_q, &mut out_k, &mut out_v],
+        )?;
+        assert_eq!(out_q.len(), 64);
+        assert_eq!(out_k.len(), 32);
+        assert_eq!(out_v.len(), 32);
+
+        let mut swiglu_out = Vec::new();
+        composite.project_f32_ffn_swiglu(&gate, &up, &vec![1.0_f32; 128], true, &mut swiglu_out)?;
+        assert_eq!(swiglu_out, vec![3.5; 256]);
+
+        let mut chain_out = Vec::new();
+        composite.project_f32_ffn_chain(
+            [&gate, &up, &down],
+            &vec![1.0_f32; 128],
+            Some(&vec![0.5_f32; 128]),
+            Some(256),
+            true,
+            &mut chain_out,
+        )?;
+        assert_eq!(chain_out, vec![4.5; 128]);
+
+        let lora_scalar = composite.project_f32_ffn_chain_lora(
+            [&gate, &up, &down],
+            &vec![1.0_f32; 128],
+            None,
+            Some(256),
+            &vec![1.0_f32; 256],
+            true,
+            &mut chain_out,
+        )?;
+        assert!((lora_scalar - 0.75).abs() <= 1e-6);
+        assert_eq!(chain_out, vec![5.5; 128]);
+        assert_eq!(composite.telemetry().gpu_projections, 11);
+        assert_eq!(composite.telemetry().npu_projections, 0);
+        Ok(())
+    }
 }

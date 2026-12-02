@@ -38,8 +38,9 @@ use crate::{
     executor::{
         BatchTokenPath, KIND_PQ2, KIND_PTQ1, KIND_Q8_0, MIN_SCRATCH_BYTES,
         PreparedProjectionShaders, PreparedShaderSpec, ProjectionPipelines, Q8_0_WORDS_PER_BLOCK,
-        Q8K_4PLANE_WORDS_PER_HALF, attention_push_constants, checked_grid, ensure_finite_f32,
-        f32_slice_bytes, hadamard_norm_bits, repack_coalesced_into, supports_32tok_gemm,
+        Q8K_4PLANE_WORDS_PER_HALF, ShaderModuleDescriptor, attention_push_constants, checked_grid,
+        ensure_finite_f32, f32_slice_bytes, hadamard_norm_bits, prepare_shader_specs_parallel,
+        repack_coalesced_into_bytes, repack_coalesced_word_count, supports_32tok_gemm,
         supports_splitk_gemv, u32_slice_bytes, validate_matrix,
     },
     hash_bytes, hash_str, hash_u32, hash_u64, hash_usize, select_attention_plan, spirv,
@@ -465,7 +466,7 @@ impl VulkanLayerPipelines {
     /// yet opening a Vulkan device or invoking QGLC compilation.
     #[expect(
         clippy::too_many_lines,
-        reason = "Emits and digests all whole-layer, projection, LoRA, batched prefill, and F32/packed-FP16 attention SPIR-V modules sequentially."
+        reason = "Emits and digests all whole-layer, projection, LoRA, batched prefill, and F32/packed-FP16 attention SPIR-V modules in parallel."
     )]
     fn prepare(use_sdot: bool, use_wave64_shuffle: bool) -> Result<PreparedLayerShaders, Error> {
         let proj = ProjectionPipelines::prepare(use_sdot, use_wave64_shuffle)?;
@@ -478,710 +479,411 @@ impl VulkanLayerPipelines {
         hash_bytes(&mut hasher, b"proj_bundle:")?;
         hash_bytes(&mut hasher, proj.digest_sha256.as_bytes())?;
 
-        let mut make_spec = |tag: &'static [u8],
-                             words: Vec<u32>,
-                             num_buffers: usize,
-                             push_u32s: usize|
-         -> Result<PreparedShaderSpec, Error> {
-            let digest = spirv::shader_digest(&words)?;
-            hash_bytes(&mut hasher, tag)?;
-            hash_bytes(&mut hasher, digest.as_bytes())?;
-            Ok(PreparedShaderSpec {
-                tag,
-                words,
-                num_buffers,
-                push_u32s,
-                digest,
-            })
-        };
-
-        let modules = [
-            make_spec(b"attn_qk_scores", spirv::attn_qk_scores(), 3, 8)?,
-            make_spec(b"attn_qk_scores_f16kv", spirv::attn_qk_scores_f16kv(), 3, 8)?,
-            make_spec(
-                b"attn_softmax_f16",
-                spirv::attn_softmax_f16_with_subgroup(use_wave64_shuffle),
-                2,
-                8,
-            )?,
-            make_spec(b"attn_pv_accum", spirv::attn_pv_accum(), 3, 8)?,
-            make_spec(b"attn_pv_accum_f16kv", spirv::attn_pv_accum_f16kv(), 3, 8)?,
-            make_spec(
-                b"attn_fused_f16prob",
-                spirv::attn_fused_f16prob_with_subgroup(use_wave64_shuffle),
-                4,
-                8,
-            )?,
-            make_spec(
-                b"attn_fused_f16prob_f16kv",
-                spirv::attn_fused_f16prob_f16kv_with_subgroup(use_wave64_shuffle),
-                4,
-                8,
-            )?,
-            make_spec(
-                b"attn_fused_gqa_prefill_f16kv",
-                spirv::attn_fused_gqa_prefill_f16kv_with_subgroup(use_wave64_shuffle),
-                4,
-                8,
-            )?,
-            make_spec(
-                b"attn_flash_gqa6_prefill_f16kv",
-                spirv::attn_flash_gqa6_prefill_f16kv_with_subgroup(use_wave64_shuffle),
-                5,
-                9,
-            )?,
-            make_spec(
-                b"attn_flash_gqa6_prefill_bq4_f16kv",
-                spirv::attn_flash_gqa6_prefill_bq4_f16kv_with_subgroup(use_wave64_shuffle),
-                5,
-                9,
-            )?,
-            make_spec(
-                b"attn_flash_gqa6_decode_splitk_f16kv",
-                spirv::attn_flash_gqa6_decode_splitk_f16kv_with_subgroup(use_wave64_shuffle),
-                5,
-                10,
-            )?,
-            make_spec(
+        let descriptors: [ShaderModuleDescriptor; 117] = [
+            (b"attn_qk_scores", 3, 8, |_, _| spirv::attn_qk_scores()),
+            (b"attn_qk_scores_f16kv", 3, 8, |_, _| {
+                spirv::attn_qk_scores_f16kv()
+            }),
+            (b"attn_softmax_f16", 2, 8, |_, wave64| {
+                spirv::attn_softmax_f16_with_subgroup(wave64)
+            }),
+            (b"attn_pv_accum", 3, 8, |_, _| spirv::attn_pv_accum()),
+            (b"attn_pv_accum_f16kv", 3, 8, |_, _| {
+                spirv::attn_pv_accum_f16kv()
+            }),
+            (b"attn_fused_f16prob", 4, 8, |_, wave64| {
+                spirv::attn_fused_f16prob_with_subgroup(wave64)
+            }),
+            (b"attn_fused_f16prob_f16kv", 4, 8, |_, wave64| {
+                spirv::attn_fused_f16prob_f16kv_with_subgroup(wave64)
+            }),
+            (b"attn_fused_gqa_prefill_f16kv", 4, 8, |_, wave64| {
+                spirv::attn_fused_gqa_prefill_f16kv_with_subgroup(wave64)
+            }),
+            (b"attn_flash_gqa6_prefill_f16kv", 5, 9, |_, wave64| {
+                spirv::attn_flash_gqa6_prefill_f16kv_with_subgroup(wave64)
+            }),
+            (b"attn_flash_gqa6_prefill_bq4_f16kv", 5, 9, |_, wave64| {
+                spirv::attn_flash_gqa6_prefill_bq4_f16kv_with_subgroup(wave64)
+            }),
+            (b"attn_flash_gqa6_decode_splitk_f16kv", 5, 10, |_, wave64| {
+                spirv::attn_flash_gqa6_decode_splitk_f16kv_with_subgroup(wave64)
+            }),
+            (
                 b"attn_flash_gqa6_decode_splitk_uvec4_f16kv",
-                spirv::attn_flash_gqa6_decode_splitk_uvec4_f16kv_with_subgroup(use_wave64_shuffle),
                 5,
                 10,
-            )?,
-            make_spec(
-                b"attn_flash_gqa6_decode_uvec4_f16kv",
-                spirv::attn_flash_gqa6_decode_uvec4_f16kv_with_subgroup(use_wave64_shuffle),
-                5,
-                10,
-            )?,
-            make_spec(
-                b"attn_flash_decode_combine",
-                spirv::attn_flash_decode_combine_f32(),
-                2,
-                3,
-            )?,
-            make_spec(
-                b"rms_norm_f32",
-                spirv::rms_norm_f32_with_subgroup(use_wave64_shuffle),
-                3,
-                2,
-            )?,
-            make_spec(
-                b"rms_norm_vec4_f32",
-                spirv::rms_norm_vec4_f32_with_subgroup(use_wave64_shuffle),
-                3,
-                2,
-            )?,
-            make_spec(
-                b"add_rms_norm_f32",
-                spirv::add_rms_norm_f32_with_subgroup(use_wave64_shuffle),
-                4,
-                2,
-            )?,
-            make_spec(
-                b"add_rms_norm_vec4_f32",
-                spirv::add_rms_norm_vec4_f32_with_subgroup(use_wave64_shuffle),
-                4,
-                2,
-            )?,
-            make_spec(
-                b"gated_rms_norm_pinned_f32",
-                spirv::gated_rms_norm_f32_with_subgroup(true, use_wave64_shuffle),
-                4,
-                2,
-            )?,
-            make_spec(
-                b"gated_rms_norm_unpinned_f32",
-                spirv::gated_rms_norm_f32_with_subgroup(false, use_wave64_shuffle),
-                4,
-                2,
-            )?,
-            make_spec(b"rope_f32", spirv::rope_f32(), 2, 4)?,
-            make_spec(b"rope_batched_f32", spirv::rope_batched_f32(), 2, 5)?,
-            make_spec(b"mul_sigmoid_f32", spirv::mul_sigmoid_f32(), 2, 1)?,
-            make_spec(
-                b"conv1d_silu_tap_major_f32",
-                spirv::conv1d_silu_tap_major_f32(),
-                4,
-                2,
-            )?,
-            make_spec(
-                b"conv1d_silu_offset_tap_major_f32",
-                spirv::conv1d_silu_offset_tap_major_f32(),
-                4,
-                3,
-            )?,
-            make_spec(
+                |_, wave64| spirv::attn_flash_gqa6_decode_splitk_uvec4_f16kv_with_subgroup(wave64),
+            ),
+            (b"attn_flash_gqa6_decode_uvec4_f16kv", 5, 10, |_, wave64| {
+                spirv::attn_flash_gqa6_decode_uvec4_f16kv_with_subgroup(wave64)
+            }),
+            (b"attn_flash_decode_combine", 2, 3, |_, _| {
+                spirv::attn_flash_decode_combine_f32()
+            }),
+            (b"rms_norm_f32", 3, 2, |_, wave64| {
+                spirv::rms_norm_f32_with_subgroup(wave64)
+            }),
+            (b"rms_norm_vec4_f32", 3, 2, |_, wave64| {
+                spirv::rms_norm_vec4_f32_with_subgroup(wave64)
+            }),
+            (b"add_rms_norm_f32", 4, 2, |_, wave64| {
+                spirv::add_rms_norm_f32_with_subgroup(wave64)
+            }),
+            (b"add_rms_norm_vec4_f32", 4, 2, |_, wave64| {
+                spirv::add_rms_norm_vec4_f32_with_subgroup(wave64)
+            }),
+            (b"gated_rms_norm_pinned_f32", 4, 2, |_, wave64| {
+                spirv::gated_rms_norm_f32_with_subgroup(true, wave64)
+            }),
+            (b"gated_rms_norm_unpinned_f32", 4, 2, |_, wave64| {
+                spirv::gated_rms_norm_f32_with_subgroup(false, wave64)
+            }),
+            (b"rope_f32", 2, 4, |_, _| spirv::rope_f32()),
+            (b"rope_batched_f32", 2, 5, |_, _| spirv::rope_batched_f32()),
+            (b"mul_sigmoid_f32", 2, 1, |_, _| spirv::mul_sigmoid_f32()),
+            (b"conv1d_silu_tap_major_f32", 4, 2, |_, _| {
+                spirv::conv1d_silu_tap_major_f32()
+            }),
+            (b"conv1d_silu_offset_tap_major_f32", 4, 3, |_, _| {
+                spirv::conv1d_silu_offset_tap_major_f32()
+            }),
+            (
                 b"conv1d_silu_batched_inplace_tap_major_f32",
-                spirv::conv1d_silu_batched_inplace_tap_major_f32(),
                 3,
                 3,
-            )?,
-            make_spec(
+                |_, _| spirv::conv1d_silu_batched_inplace_tap_major_f32(),
+            ),
+            (
                 b"conv1d_silu_batched_inplace_tap_major_k4_f32",
-                spirv::conv1d_silu_batched_inplace_tap_major_k4_f32(),
                 3,
                 2,
-            )?,
-            make_spec(
+                |_, _| spirv::conv1d_silu_batched_inplace_tap_major_k4_f32(),
+            ),
+            (
                 b"conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32",
-                spirv::conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_with_subgroup(
-                    use_wave64_shuffle,
-                ),
                 3,
                 4,
-            )?,
-            make_spec(
-                b"l2_norm_f32",
-                spirv::l2_norm_f32_with_subgroup(use_wave64_shuffle),
-                1,
-                3,
-            )?,
-            make_spec(
-                b"l2_norm_batched_strided_f32",
-                spirv::l2_norm_batched_strided_f32_with_subgroup(use_wave64_shuffle),
-                1,
-                5,
-            )?,
-            make_spec(
-                b"gdn_step_f32",
-                spirv::gdn_step_f32_with_subgroup(use_wave64_shuffle),
-                7,
-                4,
-            )?,
-            make_spec(
-                b"gdn_step_batched_token_f32",
-                spirv::gdn_step_batched_token_f32_with_subgroup(use_wave64_shuffle),
-                5,
-                5,
-            )?,
-            make_spec(
-                b"gdn_scan_batched_f32",
-                spirv::gdn_scan_batched_f32_with_subgroup(use_wave64_shuffle),
-                5,
-                5,
-            )?,
-            make_spec(
-                b"gdn_step_2row_vec4_f32",
-                spirv::gdn_step_2row_vec4_f32_with_subgroup(use_wave64_shuffle),
-                5,
-                4,
-            )?,
-            make_spec(
-                b"gdn_scan_batched_2row_vec4_f32",
-                spirv::gdn_scan_batched_2row_vec4_f32_with_subgroup(use_wave64_shuffle),
-                5,
-                5,
-            )?,
-            make_spec(
-                b"gdn_step_4row_d128_vec4_f32",
-                spirv::gdn_step_4row_d128_vec4_f32_with_subgroup(use_wave64_shuffle),
-                5,
-                4,
-            )?,
-            make_spec(
-                b"gdn_scan_batched_4row_d128_vec4_f32",
-                spirv::gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(use_wave64_shuffle),
-                5,
-                5,
-            )?,
-            make_spec(b"gdn_gates_f32", spirv::gdn_gates_f32(), 4, 1)?,
-            make_spec(
-                b"gdn_gates_batched_f32",
-                spirv::gdn_gates_batched_f32(),
-                4,
-                2,
-            )?,
-            make_spec(
-                b"deinterleave_q_gate_f32",
-                spirv::deinterleave_q_gate_f32(),
-                3,
-                2,
-            )?,
-            make_spec(
-                b"deinterleave_q_gate_batched_f32",
-                spirv::deinterleave_q_gate_batched_f32(),
-                3,
-                3,
-            )?,
-            make_spec(
-                b"deinterleave_q_gate_rms_norm_rope",
-                spirv::deinterleave_q_gate_rms_norm_rope_with_subgroup(use_wave64_shuffle),
-                5,
-                6,
-            )?,
-            make_spec(b"round_f16_f32", spirv::round_f16_f32(), 1, 1)?,
-            make_spec(b"kv_append_f32", spirv::kv_append_f32(), 2, 2)?,
-            make_spec(
-                b"kv_append_batched_f32",
-                spirv::kv_append_batched_f32(),
-                2,
-                3,
-            )?,
-            make_spec(b"kv_append_f16", spirv::kv_append_f16(), 3, 3)?,
-            make_spec(
-                b"kv_append_batched_f16",
-                spirv::kv_append_batched_f16(),
-                2,
-                3,
-            )?,
-            make_spec(
-                b"rms_norm_rope_kv_append_f16",
-                spirv::rms_norm_rope_kv_append_f16_with_subgroup(use_wave64_shuffle),
-                5,
-                7,
-            )?,
-            make_spec(
-                b"quant_q8_0_source",
-                spirv::quantize_f32_to_q8_0(false, false),
-                2,
-                1,
-            )?,
-            make_spec(
-                b"quant_q8_0_source_batched",
-                spirv::quantize_f32_to_q8_0_batched(false, false),
-                2,
-                2,
-            )?,
-            make_spec(
-                b"quant_q8_0_pinned",
-                spirv::quantize_f32_to_q8_0(true, false),
-                2,
-                1,
-            )?,
-            make_spec(
-                b"quant_q8_0_pinned_batched",
-                spirv::quantize_f32_to_q8_0_batched(true, false),
-                2,
-                2,
-            )?,
-            make_spec(
-                b"quant_q8_0_pinned_native",
-                spirv::quantize_f32_to_q8_0(true, true),
-                2,
-                1,
-            )?,
-            make_spec(
-                b"quant_q8_0_pinned_native_batched",
-                spirv::quantize_f32_to_q8_0_batched(true, true),
-                2,
-                2,
-            )?,
-            make_spec(
-                b"fused_hadamard1024_q8k_pinned",
-                spirv::fused_basis_hadamard1024_q8k_4plane_with_subgroup(true, use_wave64_shuffle),
-                3,
-                7,
-            )?,
-            make_spec(
-                b"fused_hadamard1024_q8k_unpinned",
-                spirv::fused_basis_hadamard1024_q8k_4plane_with_subgroup(false, use_wave64_shuffle),
-                3,
-                7,
-            )?,
-            make_spec(
-                b"swiglu_hadamard1024_q8k_pinned",
-                spirv::swiglu_hadamard1024_q8k_4plane_with_subgroup(true, use_wave64_shuffle),
-                5,
-                4,
-            )?,
-            make_spec(
-                b"swiglu_hadamard1024_q8k_unpinned",
-                spirv::swiglu_hadamard1024_q8k_4plane_with_subgroup(false, use_wave64_shuffle),
-                5,
-                4,
-            )?,
-            make_spec(
-                b"swiglu_hadamard1024_q8_0_source",
-                spirv::swiglu_hadamard1024_q8_0_with_subgroup(false, false, use_wave64_shuffle),
-                5,
-                4,
-            )?,
-            make_spec(
-                b"swiglu_hadamard1024_q8_0_pinned",
-                spirv::swiglu_hadamard1024_q8_0_with_subgroup(true, false, use_wave64_shuffle),
-                5,
-                4,
-            )?,
-            make_spec(
+                |_, wave64| {
+                    spirv::conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_with_subgroup(
+                        wave64,
+                    )
+                },
+            ),
+            (b"l2_norm_f32", 1, 3, |_, wave64| {
+                spirv::l2_norm_f32_with_subgroup(wave64)
+            }),
+            (b"l2_norm_batched_strided_f32", 1, 5, |_, wave64| {
+                spirv::l2_norm_batched_strided_f32_with_subgroup(wave64)
+            }),
+            (b"gdn_step_f32", 7, 4, |_, wave64| {
+                spirv::gdn_step_f32_with_subgroup(wave64)
+            }),
+            (b"gdn_step_batched_token_f32", 5, 5, |_, wave64| {
+                spirv::gdn_step_batched_token_f32_with_subgroup(wave64)
+            }),
+            (b"gdn_scan_batched_f32", 5, 5, |_, wave64| {
+                spirv::gdn_scan_batched_f32_with_subgroup(wave64)
+            }),
+            (b"gdn_step_2row_vec4_f32", 5, 4, |_, wave64| {
+                spirv::gdn_step_2row_vec4_f32_with_subgroup(wave64)
+            }),
+            (b"gdn_scan_batched_2row_vec4_f32", 5, 5, |_, wave64| {
+                spirv::gdn_scan_batched_2row_vec4_f32_with_subgroup(wave64)
+            }),
+            (b"gdn_step_4row_d128_vec4_f32", 5, 4, |_, wave64| {
+                spirv::gdn_step_4row_d128_vec4_f32_with_subgroup(wave64)
+            }),
+            (b"gdn_scan_batched_4row_d128_vec4_f32", 5, 5, |_, wave64| {
+                spirv::gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(wave64)
+            }),
+            (b"gdn_gates_f32", 4, 1, |_, _| spirv::gdn_gates_f32()),
+            (b"gdn_gates_batched_f32", 4, 2, |_, _| {
+                spirv::gdn_gates_batched_f32()
+            }),
+            (b"deinterleave_q_gate_f32", 3, 2, |_, _| {
+                spirv::deinterleave_q_gate_f32()
+            }),
+            (b"deinterleave_q_gate_batched_f32", 3, 3, |_, _| {
+                spirv::deinterleave_q_gate_batched_f32()
+            }),
+            (b"deinterleave_q_gate_rms_norm_rope", 5, 6, |_, wave64| {
+                spirv::deinterleave_q_gate_rms_norm_rope_with_subgroup(wave64)
+            }),
+            (b"round_f16_f32", 1, 1, |_, _| spirv::round_f16_f32()),
+            (b"kv_append_f32", 2, 2, |_, _| spirv::kv_append_f32()),
+            (b"kv_append_batched_f32", 2, 3, |_, _| {
+                spirv::kv_append_batched_f32()
+            }),
+            (b"kv_append_f16", 3, 3, |_, _| spirv::kv_append_f16()),
+            (b"kv_append_batched_f16", 2, 3, |_, _| {
+                spirv::kv_append_batched_f16()
+            }),
+            (b"rms_norm_rope_kv_append_f16", 5, 7, |_, wave64| {
+                spirv::rms_norm_rope_kv_append_f16_with_subgroup(wave64)
+            }),
+            (b"quant_q8_0_source", 2, 1, |_, _| {
+                spirv::quantize_f32_to_q8_0(false, false)
+            }),
+            (b"quant_q8_0_source_batched", 2, 2, |_, _| {
+                spirv::quantize_f32_to_q8_0_batched(false, false)
+            }),
+            (b"quant_q8_0_pinned", 2, 1, |_, _| {
+                spirv::quantize_f32_to_q8_0(true, false)
+            }),
+            (b"quant_q8_0_pinned_batched", 2, 2, |_, _| {
+                spirv::quantize_f32_to_q8_0_batched(true, false)
+            }),
+            (b"quant_q8_0_pinned_native", 2, 1, |_, _| {
+                spirv::quantize_f32_to_q8_0(true, true)
+            }),
+            (b"quant_q8_0_pinned_native_batched", 2, 2, |_, _| {
+                spirv::quantize_f32_to_q8_0_batched(true, true)
+            }),
+            (b"fused_hadamard1024_q8k_pinned", 3, 7, |_, wave64| {
+                spirv::fused_basis_hadamard1024_q8k_4plane_with_subgroup(true, wave64)
+            }),
+            (b"fused_hadamard1024_q8k_unpinned", 3, 7, |_, wave64| {
+                spirv::fused_basis_hadamard1024_q8k_4plane_with_subgroup(false, wave64)
+            }),
+            (b"swiglu_hadamard1024_q8k_pinned", 5, 4, |_, wave64| {
+                spirv::swiglu_hadamard1024_q8k_4plane_with_subgroup(true, wave64)
+            }),
+            (b"swiglu_hadamard1024_q8k_unpinned", 5, 4, |_, wave64| {
+                spirv::swiglu_hadamard1024_q8k_4plane_with_subgroup(false, wave64)
+            }),
+            (b"swiglu_hadamard1024_q8_0_source", 5, 4, |_, wave64| {
+                spirv::swiglu_hadamard1024_q8_0_with_subgroup(false, false, wave64)
+            }),
+            (b"swiglu_hadamard1024_q8_0_pinned", 5, 4, |_, wave64| {
+                spirv::swiglu_hadamard1024_q8_0_with_subgroup(true, false, wave64)
+            }),
+            (
                 b"swiglu_hadamard1024_q8_0_pinned_native",
-                spirv::swiglu_hadamard1024_q8_0_with_subgroup(true, true, use_wave64_shuffle),
                 5,
                 4,
-            )?,
-            make_spec(
-                b"pq2_q8k_gate_up_swiglu_gemv_unpinned",
-                spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(use_sdot, false, false),
-                4,
-                4,
-            )?,
-            make_spec(
-                b"pq2_q8k_gate_up_swiglu_gemv_pinned",
-                spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(use_sdot, true, true),
-                4,
-                4,
-            )?,
-            make_spec(
-                b"pq2_q8k_gate_up_swiglu_4tok_unpinned",
-                spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(use_sdot, false, false),
-                4,
-                4,
-            )?,
-            make_spec(
-                b"pq2_q8k_gate_up_swiglu_4tok_pinned",
-                spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(use_sdot, true, true),
-                4,
-                4,
-            )?,
-            make_spec(
-                b"pq2_q8_0_gate_up_swiglu_gemv_source",
-                spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot, false),
-                4,
-                4,
-            )?,
-            make_spec(
-                b"pq2_q8_0_gate_up_swiglu_gemv_pinned",
-                spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot, true),
-                4,
-                4,
-            )?,
-            make_spec(
-                b"pq2_q8_0_gate_up_swiglu_4tok_source",
-                spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced(use_sdot, false),
-                4,
-                4,
-            )?,
-            make_spec(
-                b"pq2_q8_0_gate_up_swiglu_4tok_pinned",
-                spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced(use_sdot, true),
-                4,
-                4,
-            )?,
-            make_spec(
-                b"ptq1_q8_0_gate_up_swiglu_gemv_source",
-                spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot, false, false),
-                4,
-                4,
-            )?,
-            make_spec(
-                b"ptq1_q8_0_gate_up_swiglu_gemv_pinned",
-                spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot, true, true),
-                4,
-                4,
-            )?,
-            make_spec(
-                b"ptq1_q8_0_gate_up_swiglu_4tok_source",
-                spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(use_sdot, false, false),
-                4,
-                4,
-            )?,
-            make_spec(
-                b"ptq1_q8_0_gate_up_swiglu_4tok_pinned",
-                spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(use_sdot, true, true),
-                4,
-                4,
-            )?,
-            make_spec(
-                b"fused_hadamard1024_q8_0_source",
-                spirv::fused_basis_hadamard1024_q8_0_with_subgroup(
-                    false,
-                    false,
-                    use_wave64_shuffle,
-                ),
-                3,
-                7,
-            )?,
-            make_spec(
-                b"fused_hadamard1024_q8_0_pinned",
-                spirv::fused_basis_hadamard1024_q8_0_with_subgroup(true, false, use_wave64_shuffle),
-                3,
-                7,
-            )?,
-            make_spec(
-                b"fused_hadamard1024_q8_0_pinned_native",
-                spirv::fused_basis_hadamard1024_q8_0_with_subgroup(true, true, use_wave64_shuffle),
-                3,
-                7,
-            )?,
-            make_spec(
-                b"add_rms_norm_hadamard1024_q8k_pinned",
-                spirv::add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(true, use_wave64_shuffle),
-                6,
-                5,
-            )?,
-            make_spec(
+                |_, wave64| spirv::swiglu_hadamard1024_q8_0_with_subgroup(true, true, wave64),
+            ),
+            (b"pq2_q8k_gate_up_swiglu_gemv_unpinned", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(sdot, false, false)
+            }),
+            (b"pq2_q8k_gate_up_swiglu_gemv_pinned", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(sdot, true, true)
+            }),
+            (b"pq2_q8k_gate_up_swiglu_4tok_unpinned", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(sdot, false, false)
+            }),
+            (b"pq2_q8k_gate_up_swiglu_4tok_pinned", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(sdot, true, true)
+            }),
+            (b"pq2_q8_0_gate_up_swiglu_gemv_source", 4, 4, |sdot, _| {
+                spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced(sdot, false)
+            }),
+            (b"pq2_q8_0_gate_up_swiglu_gemv_pinned", 4, 4, |sdot, _| {
+                spirv::pq2_q8_0_gate_up_swiglu_gemv_coalesced(sdot, true)
+            }),
+            (b"pq2_q8_0_gate_up_swiglu_4tok_source", 4, 4, |sdot, _| {
+                spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced(sdot, false)
+            }),
+            (b"pq2_q8_0_gate_up_swiglu_4tok_pinned", 4, 4, |sdot, _| {
+                spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced(sdot, true)
+            }),
+            (b"ptq1_q8_0_gate_up_swiglu_gemv_source", 4, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(sdot, false, false)
+            }),
+            (b"ptq1_q8_0_gate_up_swiglu_gemv_pinned", 4, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(sdot, true, true)
+            }),
+            (b"ptq1_q8_0_gate_up_swiglu_4tok_source", 4, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(sdot, false, false)
+            }),
+            (b"ptq1_q8_0_gate_up_swiglu_4tok_pinned", 4, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(sdot, true, true)
+            }),
+            (b"fused_hadamard1024_q8_0_source", 3, 7, |_, wave64| {
+                spirv::fused_basis_hadamard1024_q8_0_with_subgroup(false, false, wave64)
+            }),
+            (b"fused_hadamard1024_q8_0_pinned", 3, 7, |_, wave64| {
+                spirv::fused_basis_hadamard1024_q8_0_with_subgroup(true, false, wave64)
+            }),
+            (b"fused_hadamard1024_q8_0_pinned_native", 3, 7, |_, wave64| {
+                spirv::fused_basis_hadamard1024_q8_0_with_subgroup(true, true, wave64)
+            }),
+            (b"add_rms_norm_hadamard1024_q8k_pinned", 6, 5, |_, wave64| {
+                spirv::add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(true, wave64)
+            }),
+            (
                 b"add_rms_norm_hadamard1024_q8k_unpinned",
-                spirv::add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(
-                    false,
-                    use_wave64_shuffle,
-                ),
                 6,
                 5,
-            )?,
-            make_spec(
-                b"add_rms_norm_hadamard1024_q8_0_source",
-                spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(
-                    false,
-                    false,
-                    use_wave64_shuffle,
-                ),
-                6,
-                5,
-            )?,
-            make_spec(
-                b"add_rms_norm_hadamard1024_q8_0_pinned",
-                spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(
-                    true,
-                    false,
-                    use_wave64_shuffle,
-                ),
-                6,
-                5,
-            )?,
-            make_spec(
+                |_, wave64| {
+                    spirv::add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(false, wave64)
+                },
+            ),
+            (b"add_rms_norm_hadamard1024_q8_0_source", 6, 5, |_, wave64| {
+                spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(false, false, wave64)
+            }),
+            (b"add_rms_norm_hadamard1024_q8_0_pinned", 6, 5, |_, wave64| {
+                spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(true, false, wave64)
+            }),
+            (
                 b"add_rms_norm_hadamard1024_q8_0_pinned_native",
-                spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(true, true, use_wave64_shuffle),
                 6,
                 5,
-            )?,
-            make_spec(
+                |_, wave64| spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(true, true, wave64),
+            ),
+            (
                 b"add_rms_norm_hadamard1024_512_q8k_pinned",
-                spirv::add_rms_norm_hadamard1024_q8k_4plane_512_with_subgroup(
-                    true,
-                    use_wave64_shuffle,
-                ),
                 6,
                 5,
-            )?,
-            make_spec(
+                |_, wave64| {
+                    spirv::add_rms_norm_hadamard1024_q8k_4plane_512_with_subgroup(true, wave64)
+                },
+            ),
+            (
                 b"add_rms_norm_hadamard1024_512_q8k_unpinned",
-                spirv::add_rms_norm_hadamard1024_q8k_4plane_512_with_subgroup(
-                    false,
-                    use_wave64_shuffle,
-                ),
                 6,
                 5,
-            )?,
-            make_spec(
+                |_, wave64| {
+                    spirv::add_rms_norm_hadamard1024_q8k_4plane_512_with_subgroup(false, wave64)
+                },
+            ),
+            (
                 b"add_rms_norm_hadamard1024_512_q8_0_source",
-                spirv::add_rms_norm_hadamard1024_q8_0_512_with_subgroup(
-                    false,
-                    false,
-                    use_wave64_shuffle,
-                ),
                 6,
                 5,
-            )?,
-            make_spec(
+                |_, wave64| {
+                    spirv::add_rms_norm_hadamard1024_q8_0_512_with_subgroup(false, false, wave64)
+                },
+            ),
+            (
                 b"add_rms_norm_hadamard1024_512_q8_0_pinned",
-                spirv::add_rms_norm_hadamard1024_q8_0_512_with_subgroup(
-                    true,
-                    false,
-                    use_wave64_shuffle,
-                ),
                 6,
                 5,
-            )?,
-            make_spec(
+                |_, wave64| {
+                    spirv::add_rms_norm_hadamard1024_q8_0_512_with_subgroup(true, false, wave64)
+                },
+            ),
+            (
                 b"add_rms_norm_hadamard1024_512_q8_0_pinned_native",
-                spirv::add_rms_norm_hadamard1024_q8_0_512_with_subgroup(
-                    true,
-                    true,
-                    use_wave64_shuffle,
-                ),
                 6,
                 5,
-            )?,
-            make_spec(
-                b"gated_rms_norm_hadamard1024_q8k_pinned",
-                spirv::gated_rms_norm_hadamard1024_q8k_4plane_with_subgroup(
-                    true,
-                    use_wave64_shuffle,
-                ),
-                5,
-                8,
-            )?,
-            make_spec(
+                |_, wave64| {
+                    spirv::add_rms_norm_hadamard1024_q8_0_512_with_subgroup(true, true, wave64)
+                },
+            ),
+            (b"gated_rms_norm_hadamard1024_q8k_pinned", 5, 8, |_, wave64| {
+                spirv::gated_rms_norm_hadamard1024_q8k_4plane_with_subgroup(true, wave64)
+            }),
+            (
                 b"gated_rms_norm_hadamard1024_q8k_unpinned",
-                spirv::gated_rms_norm_hadamard1024_q8k_4plane_with_subgroup(
-                    false,
-                    use_wave64_shuffle,
-                ),
                 5,
                 8,
-            )?,
-            make_spec(
+                |_, wave64| {
+                    spirv::gated_rms_norm_hadamard1024_q8k_4plane_with_subgroup(false, wave64)
+                },
+            ),
+            (
                 b"gated_rms_norm_hadamard1024_q8_0_source",
-                spirv::gated_rms_norm_hadamard1024_q8_0_with_subgroup(
-                    false,
-                    false,
-                    use_wave64_shuffle,
-                ),
                 5,
                 8,
-            )?,
-            make_spec(
+                |_, wave64| {
+                    spirv::gated_rms_norm_hadamard1024_q8_0_with_subgroup(false, false, wave64)
+                },
+            ),
+            (
                 b"gated_rms_norm_hadamard1024_q8_0_pinned",
-                spirv::gated_rms_norm_hadamard1024_q8_0_with_subgroup(
-                    true,
-                    false,
-                    use_wave64_shuffle,
-                ),
                 5,
                 8,
-            )?,
-            make_spec(
+                |_, wave64| {
+                    spirv::gated_rms_norm_hadamard1024_q8_0_with_subgroup(true, false, wave64)
+                },
+            ),
+            (
                 b"gated_rms_norm_hadamard1024_q8_0_pinned_native",
-                spirv::gated_rms_norm_hadamard1024_q8_0_with_subgroup(
-                    true,
-                    true,
-                    use_wave64_shuffle,
-                ),
                 5,
                 8,
-            )?,
-            make_spec(
-                b"mul_sigmoid_hadamard1024_q8k_pinned",
-                spirv::mul_sigmoid_hadamard1024_q8k_4plane_with_subgroup(true, use_wave64_shuffle),
-                5,
-                4,
-            )?,
-            make_spec(
-                b"mul_sigmoid_hadamard1024_q8k_unpinned",
-                spirv::mul_sigmoid_hadamard1024_q8k_4plane_with_subgroup(false, use_wave64_shuffle),
-                5,
-                4,
-            )?,
-            make_spec(
-                b"mul_sigmoid_hadamard1024_q8_0_source",
-                spirv::mul_sigmoid_hadamard1024_q8_0_with_subgroup(
-                    false,
-                    false,
-                    use_wave64_shuffle,
-                ),
-                5,
-                4,
-            )?,
-            make_spec(
-                b"mul_sigmoid_hadamard1024_q8_0_pinned",
-                spirv::mul_sigmoid_hadamard1024_q8_0_with_subgroup(true, false, use_wave64_shuffle),
-                5,
-                4,
-            )?,
-            make_spec(
+                |_, wave64| {
+                    spirv::gated_rms_norm_hadamard1024_q8_0_with_subgroup(true, true, wave64)
+                },
+            ),
+            (b"mul_sigmoid_hadamard1024_q8k_pinned", 5, 4, |_, wave64| {
+                spirv::mul_sigmoid_hadamard1024_q8k_4plane_with_subgroup(true, wave64)
+            }),
+            (b"mul_sigmoid_hadamard1024_q8k_unpinned", 5, 4, |_, wave64| {
+                spirv::mul_sigmoid_hadamard1024_q8k_4plane_with_subgroup(false, wave64)
+            }),
+            (b"mul_sigmoid_hadamard1024_q8_0_source", 5, 4, |_, wave64| {
+                spirv::mul_sigmoid_hadamard1024_q8_0_with_subgroup(false, false, wave64)
+            }),
+            (b"mul_sigmoid_hadamard1024_q8_0_pinned", 5, 4, |_, wave64| {
+                spirv::mul_sigmoid_hadamard1024_q8_0_with_subgroup(true, false, wave64)
+            }),
+            (
                 b"mul_sigmoid_hadamard1024_q8_0_pinned_native",
-                spirv::mul_sigmoid_hadamard1024_q8_0_with_subgroup(true, true, use_wave64_shuffle),
                 5,
                 4,
-            )?,
-            make_spec(
-                b"ffn_hadamard_batched_f32",
-                spirv::ffn_hadamard_batched_f32(),
-                2,
-                4,
-            )?,
-            make_spec(
-                b"f32_matvec",
-                spirv::f32_matvec_with_subgroup(use_wave64_shuffle),
-                3,
-                2,
-            )?,
-            make_spec(
-                b"f32_matvec_vec4",
-                spirv::f32_matvec_vec4_with_subgroup(use_wave64_shuffle),
-                3,
-                2,
-            )?,
-            make_spec(
-                b"f32_gemm_batched",
-                spirv::f32_gemm_batched_with_subgroup(use_wave64_shuffle),
-                3,
-                3,
-            )?,
-            make_spec(
-                b"f32_gemm_batched_vec4",
-                spirv::f32_gemm_batched_vec4_with_subgroup(use_wave64_shuffle),
-                3,
-                3,
-            )?,
-            make_spec(
-                b"f32_gemm_32tok_vec4",
-                spirv::f32_gemm_32tok_vec4_with_subgroup(use_wave64_shuffle),
-                3,
-                3,
-            )?,
-            make_spec(
-                b"f16_matvec",
-                spirv::f16_matvec_with_subgroup(use_wave64_shuffle),
-                3,
-                2,
-            )?,
-            make_spec(
-                b"f16_gemm_batched",
-                spirv::f16_gemm_batched_with_subgroup(use_wave64_shuffle),
-                3,
-                3,
-            )?,
-            make_spec(b"lora_b_accum_f32", spirv::lora_b_accum_f32(), 3, 3)?,
-            make_spec(
-                b"lora_b_accum_batched_f32",
-                spirv::lora_b_accum_batched_f32(),
-                3,
-                4,
-            )?,
-            make_spec(b"lora_b_accum_f16", spirv::lora_b_accum_f16(), 3, 3)?,
-            make_spec(
-                b"lora_b_accum_batched_f16",
-                spirv::lora_b_accum_batched_f16(),
-                3,
-                4,
-            )?,
-            make_spec(b"mul_f32_elemwise", spirv::mul_f32_elemwise(), 3, 1)?,
-            make_spec(
-                b"mul_f32_elemwise_batched",
-                spirv::mul_f32_elemwise_batched(),
-                3,
-                2,
-            )?,
-            make_spec(
-                b"permute_ssm_heads_f32",
-                spirv::permute_ssm_heads_f32(),
-                2,
-                3,
-            )?,
-            make_spec(
-                b"permute_ssm_heads_batched_f32",
-                spirv::permute_ssm_heads_batched_f32(),
-                2,
-                4,
-            )?,
-            make_spec(b"copy_slice_f32", spirv::copy_slice_f32(), 2, 2)?,
-            make_spec(
-                b"copy_slice_offset_f32",
-                spirv::copy_slice_offset_f32(),
-                2,
-                3,
-            )?,
-            make_spec(
-                b"vocab_argmax_stage1",
-                spirv::vocab_argmax_stage1_with_subgroup(use_wave64_shuffle),
-                2,
-                1,
-            )?,
-            make_spec(
-                b"vocab_argmax_stage2",
-                spirv::vocab_argmax_stage2_with_subgroup(use_wave64_shuffle),
-                2,
-                1,
-            )?,
-            make_spec(
-                b"residual_project_f32",
-                spirv::residual_project_f32_with_subgroup(use_wave64_shuffle),
-                2,
-                4,
-            )?,
+                |_, wave64| spirv::mul_sigmoid_hadamard1024_q8_0_with_subgroup(true, true, wave64),
+            ),
+            (b"ffn_hadamard_batched_f32", 2, 4, |_, _| {
+                spirv::ffn_hadamard_batched_f32()
+            }),
+            (b"f32_matvec", 3, 2, |_, wave64| {
+                spirv::f32_matvec_with_subgroup(wave64)
+            }),
+            (b"f32_matvec_vec4", 3, 2, |_, wave64| {
+                spirv::f32_matvec_vec4_with_subgroup(wave64)
+            }),
+            (b"f32_gemm_batched", 3, 3, |_, wave64| {
+                spirv::f32_gemm_batched_with_subgroup(wave64)
+            }),
+            (b"f32_gemm_batched_vec4", 3, 3, |_, wave64| {
+                spirv::f32_gemm_batched_vec4_with_subgroup(wave64)
+            }),
+            (b"f32_gemm_32tok_vec4", 3, 3, |_, wave64| {
+                spirv::f32_gemm_32tok_vec4_with_subgroup(wave64)
+            }),
+            (b"f16_matvec", 3, 2, |_, wave64| {
+                spirv::f16_matvec_with_subgroup(wave64)
+            }),
+            (b"f16_gemm_batched", 3, 3, |_, wave64| {
+                spirv::f16_gemm_batched_with_subgroup(wave64)
+            }),
+            (b"lora_b_accum_f32", 3, 3, |_, _| spirv::lora_b_accum_f32()),
+            (b"lora_b_accum_batched_f32", 3, 4, |_, _| {
+                spirv::lora_b_accum_batched_f32()
+            }),
+            (b"lora_b_accum_f16", 3, 3, |_, _| spirv::lora_b_accum_f16()),
+            (b"lora_b_accum_batched_f16", 3, 4, |_, _| {
+                spirv::lora_b_accum_batched_f16()
+            }),
+            (b"mul_f32_elemwise", 3, 1, |_, _| spirv::mul_f32_elemwise()),
+            (b"mul_f32_elemwise_batched", 3, 2, |_, _| {
+                spirv::mul_f32_elemwise_batched()
+            }),
+            (b"permute_ssm_heads_f32", 2, 3, |_, _| {
+                spirv::permute_ssm_heads_f32()
+            }),
+            (b"permute_ssm_heads_batched_f32", 2, 4, |_, _| {
+                spirv::permute_ssm_heads_batched_f32()
+            }),
+            (b"copy_slice_f32", 2, 2, |_, _| spirv::copy_slice_f32()),
+            (b"copy_slice_offset_f32", 2, 3, |_, _| {
+                spirv::copy_slice_offset_f32()
+            }),
+            (b"vocab_argmax_stage1", 2, 1, |_, wave64| {
+                spirv::vocab_argmax_stage1_with_subgroup(wave64)
+            }),
+            (b"vocab_argmax_stage2", 2, 1, |_, wave64| {
+                spirv::vocab_argmax_stage2_with_subgroup(wave64)
+            }),
+            (b"residual_project_f32", 2, 4, |_, wave64| {
+                spirv::residual_project_f32_with_subgroup(wave64)
+            }),
         ];
 
+        let modules =
+            prepare_shader_specs_parallel(&descriptors, use_sdot, use_wave64_shuffle, &mut hasher)?;
         let digest_bytes = hasher
             .finish()
             .map_err(|err| Error::InvalidInput(err.to_string()))?;
@@ -1198,26 +900,25 @@ impl VulkanLayerPipelines {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "Compiles all prepared projection, layer, LoRA, batched prefill, and attention SPIR-V pipelines sequentially."
+        reason = "Compiles all prepared projection, layer, LoRA, batched prefill, and attention SPIR-V pipelines in batched Vulkan calls."
     )]
     fn compile_prepared(
         device: &mut AdrenoVulkanDevice,
         prepared: PreparedLayerShaders,
     ) -> Result<Self, Error> {
-        let proj = ProjectionPipelines::compile_prepared(device, prepared.proj)?;
-        let mut ids = Vec::with_capacity(prepared.modules.len());
-        let mut digests = Vec::with_capacity(8);
-        for (idx, spec) in prepared.modules.into_iter().enumerate() {
-            let _ = spec.tag;
-            if idx < 8 {
-                digests.push(spec.digest);
-            }
-            ids.push(device.create_compute_pipeline(
-                &spec.words,
-                spec.num_buffers,
-                spec.push_u32s,
-            )?);
-        }
+        let proj = ProjectionPipelines::compile_prepared(device, &prepared.proj)?;
+        let digests: Vec<String> = prepared
+            .modules
+            .iter()
+            .take(8)
+            .map(|spec| spec.digest.clone())
+            .collect();
+        let batch_specs: Vec<(&[u32], usize, usize)> = prepared
+            .modules
+            .iter()
+            .map(|spec| (spec.words.as_slice(), spec.num_buffers, spec.push_u32s))
+            .collect();
+        let ids = device.create_compute_pipelines_batch(&batch_specs)?;
         let [
             attn_qk_digest,
             attn_qk_f16kv_digest,
@@ -8743,26 +8444,44 @@ fn upload_matrix_tensor(
     let (cols, rows) = (*cols, *rows);
     let (rotated, grouped_ssm) = transforms.basis(&tensor.name);
 
-    let (encoding, word_len) = match tensor.kind {
+    let (encoding, span) = match tensor.kind {
         KIND_PQ2 if cols.is_multiple_of(128) => {
             validate_matrix(tensor, KIND_PQ2, 128)?;
-            repack_coalesced_into(KIND_PQ2, &tensor.data, cols, rows, repack_scratch)?;
+            let word_len = repack_coalesced_word_count(KIND_PQ2, cols, rows)?;
+            let span =
+                guard
+                    .arena
+                    .alloc_u32_in_place(guard.device, word_len, |dst_bytes| {
+                        repack_coalesced_into_bytes(KIND_PQ2, &tensor.data, cols, rows, dst_bytes)
+                    })?;
             let enc = if cols.is_multiple_of(256) {
                 WeightEncoding::Pq2Q8k
             } else {
                 WeightEncoding::Pq2Q8_0
             };
-            (enc, repack_scratch.len())
+            (enc, span)
         }
         KIND_PTQ1 if cols.is_multiple_of(128) => {
             validate_matrix(tensor, KIND_PTQ1, 128)?;
-            repack_coalesced_into(KIND_PTQ1, &tensor.data, cols, rows, repack_scratch)?;
-            (WeightEncoding::Ptq1Q8_0, repack_scratch.len())
+            let word_len = repack_coalesced_word_count(KIND_PTQ1, cols, rows)?;
+            let span =
+                guard
+                    .arena
+                    .alloc_u32_in_place(guard.device, word_len, |dst_bytes| {
+                        repack_coalesced_into_bytes(KIND_PTQ1, &tensor.data, cols, rows, dst_bytes)
+                    })?;
+            (WeightEncoding::Ptq1Q8_0, span)
         }
         KIND_Q8_0 if cols.is_multiple_of(32) => {
             validate_matrix(tensor, KIND_Q8_0, 32)?;
-            repack_coalesced_into(KIND_Q8_0, &tensor.data, cols, rows, repack_scratch)?;
-            (WeightEncoding::Q8_0, repack_scratch.len())
+            let word_len = repack_coalesced_word_count(KIND_Q8_0, cols, rows)?;
+            let span =
+                guard
+                    .arena
+                    .alloc_u32_in_place(guard.device, word_len, |dst_bytes| {
+                        repack_coalesced_into_bytes(KIND_Q8_0, &tensor.data, cols, rows, dst_bytes)
+                    })?;
+            (WeightEncoding::Q8_0, span)
         }
         _ => {
             let total = cols
@@ -8779,15 +8498,14 @@ fn upload_matrix_tensor(
                 )?;
                 repack_scratch.extend(row_scratch.iter().copied().map(f32::to_bits));
             }
-            (WeightEncoding::F32, repack_scratch.len())
+            let bytes = u32_slice_bytes(repack_scratch.len())?;
+            let span = guard.arena.alloc(guard.device, bytes)?;
+            guard
+                .device
+                .write_buffer_u32_at(span.buffer, span.offset, repack_scratch)?;
+            (WeightEncoding::F32, span)
         }
     };
-
-    let bytes = u32_slice_bytes(word_len)?;
-    let span = guard.arena.alloc(guard.device, bytes)?;
-    guard
-        .device
-        .write_buffer_u32_at(span.buffer, span.offset, repack_scratch)?;
     let multi_rank = adapters
         .multi_rank_linear
         .get(&tensor.name)

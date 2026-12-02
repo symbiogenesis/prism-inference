@@ -497,16 +497,7 @@ impl WeightArena {
         }
     }
 
-    /// Sub-allocates `byte_len` (`>= 4`) bytes from resident arena chunks, creating a new chunk when full.
-    ///
-    /// # Errors
-    /// Returns [`Error::ResourceLimit`] if a single tensor exceeds `maxStorageBufferRange`, or
-    /// propagates Vulkan allocation failures from `device`.
-    pub fn alloc(
-        &mut self,
-        device: &mut AdrenoVulkanDevice,
-        byte_len: u64,
-    ) -> Result<BufferSpan, Error> {
+    fn checked_span_sizes(&self, byte_len: u64) -> Result<(u64, u64), Error> {
         let size = byte_len.max(4);
         let step = size
             .checked_add(self.align - 1)
@@ -518,6 +509,20 @@ impl WeightArena {
                 self.max_range
             )));
         }
+        Ok((size, step))
+    }
+
+    /// Sub-allocates `byte_len` (`>= 4`) bytes from resident arena chunks, creating a new chunk when full.
+    ///
+    /// # Errors
+    /// Returns [`Error::ResourceLimit`] if a single tensor exceeds `maxStorageBufferRange`, or
+    /// propagates Vulkan allocation failures from `device`.
+    pub fn alloc(
+        &mut self,
+        device: &mut AdrenoVulkanDevice,
+        byte_len: u64,
+    ) -> Result<BufferSpan, Error> {
+        let (size, step) = self.checked_span_sizes(byte_len)?;
         if let Some(last) = self.chunks.last_mut()
             && last.capacity.saturating_sub(last.used) >= step
         {
@@ -542,6 +547,78 @@ impl WeightArena {
             used: step,
         });
         Ok(span)
+    }
+
+    /// Sub-allocates `word_count` `u32` words from resident arena chunks and populates them in
+    /// place via `writer`, rolling back the reservation (and freeing any newly created chunk) if
+    /// `writer` or flushing fails.
+    ///
+    /// # Errors
+    /// Returns [`Error::ResourceLimit`] on size overflow or `maxStorageBufferRange` exceedance, or
+    /// propagates `writer` and Vulkan device errors after rolling back the arena reservation.
+    pub fn alloc_u32_in_place<F>(
+        &mut self,
+        device: &mut AdrenoVulkanDevice,
+        word_count: usize,
+        writer: F,
+    ) -> Result<BufferSpan, Error>
+    where
+        F: FnOnce(&mut [u8]) -> Result<(), Error>,
+    {
+        let byte_len = u64::try_from(word_count)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+            .ok_or_else(|| Error::ResourceLimit("weight arena byte count overflow".to_owned()))?;
+        let (size, step) = self.checked_span_sizes(byte_len)?;
+        let (span, created_new_chunk, prev_used) = if let Some(last) = self.chunks.last_mut()
+            && last.capacity.saturating_sub(last.used) >= step
+        {
+            let prev = last.used;
+            let span = BufferSpan {
+                buffer: last.buffer,
+                offset: prev,
+                range: size,
+            };
+            last.used += step;
+            (span, false, prev)
+        } else {
+            let chunk_capacity = ARENA_CHUNK_BYTES.max(step).min(self.max_range);
+            let buffer = device.create_storage_buffer(chunk_capacity)?;
+            let span = BufferSpan {
+                buffer,
+                offset: 0,
+                range: size,
+            };
+            self.chunks.push(ArenaChunk {
+                buffer,
+                capacity: chunk_capacity,
+                used: step,
+            });
+            (span, true, 0)
+        };
+
+        if let Err(err) =
+            device.write_buffer_u32_in_place(span.buffer, span.offset, word_count, writer)
+        {
+            self.rollback_reservation(created_new_chunk, prev_used, |id| device.free_buffer(id));
+            return Err(err);
+        }
+        Ok(span)
+    }
+
+    fn rollback_reservation(
+        &mut self,
+        created_new_chunk: bool,
+        prev_used: u64,
+        free_buf: impl FnOnce(BufferId),
+    ) {
+        if created_new_chunk {
+            if let Some(chunk) = self.chunks.pop() {
+                free_buf(chunk.buffer);
+            }
+        } else if let Some(last) = self.chunks.last_mut() {
+            last.used = prev_used;
+        }
     }
 
     /// Frees every backing GPU chunk owned by this arena back to `device`.
@@ -632,6 +709,7 @@ struct OwnedBuffer {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     size_bytes: u64,
+    allocation_size: u64,
     host_coherent: bool,
     mapped: MappedPtr,
 }
@@ -652,6 +730,12 @@ struct OwnedPipeline {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
 }
+
+type PendingBatchHandles = (
+    Vec<vk::ShaderModule>,
+    Vec<vk::DescriptorSetLayout>,
+    Vec<vk::PipelineLayout>,
+);
 
 #[derive(Clone, Copy)]
 enum BufferMemoryPreference {
@@ -714,6 +798,7 @@ enum StageSpans<'a> {
 pub struct AdrenoVulkanDevice {
     capabilities: VulkanDeviceCapabilities,
     min_storage_buffer_offset_alignment: u64,
+    non_coherent_atom_size: u64,
     sdot_enabled: bool,
     buffers: Vec<Option<OwnedBuffer>>,
     uncertain_buffers: Vec<OwnedBuffer>,
@@ -1138,8 +1223,15 @@ impl AdrenoVulkanDevice {
         };
 
         // SAFETY: Querying initial adapter selection handles.
-        let Some((phys, queue_family, caps, pipeline_cache_uuid, mem_properties, min_offset_align)) =
-            select_native_adreno(&entry, &instance, &physical_devices)
+        let Some((
+            phys,
+            queue_family,
+            caps,
+            pipeline_cache_uuid,
+            mem_properties,
+            min_offset_align,
+            non_coherent_atom_size,
+        )) = select_native_adreno(&entry, &instance, &physical_devices)
         else {
             // SAFETY: No suitable Adreno adapter found; clean up instance.
             unsafe { instance.destroy_instance(None) };
@@ -1177,6 +1269,7 @@ impl AdrenoVulkanDevice {
             sdot_enabled,
             &mem_properties,
             min_offset_align,
+            non_coherent_atom_size,
         )?;
         Ok((device, prepared))
     }
@@ -1198,6 +1291,7 @@ impl AdrenoVulkanDevice {
         sdot_enabled: bool,
         mem_properties: &vk::PhysicalDeviceMemoryProperties,
         min_storage_buffer_offset_alignment: u64,
+        non_coherent_atom_size: u64,
     ) -> Result<Self, Error> {
         // SAFETY: `queue_family` and queue index 0 were requested in `DeviceQueueCreateInfo`.
         let compute_queue = unsafe { device.get_device_queue(queue_family, 0) };
@@ -1273,6 +1367,7 @@ impl AdrenoVulkanDevice {
         Ok(Self {
             capabilities,
             min_storage_buffer_offset_alignment,
+            non_coherent_atom_size,
             sdot_enabled,
             buffers: Vec::new(),
             uncertain_buffers: Vec::new(),
@@ -1527,6 +1622,7 @@ impl AdrenoVulkanDevice {
             buffer,
             memory,
             size_bytes: size,
+            allocation_size: reqs.size,
             host_coherent,
             mapped,
         };
@@ -1551,10 +1647,19 @@ impl AdrenoVulkanDevice {
     }
 
     fn flush_whole_memory(&self, memory: vk::DeviceMemory) -> Result<(), Error> {
+        self.flush_memory_range(memory, 0, vk::WHOLE_SIZE)
+    }
+
+    fn flush_memory_range(
+        &self,
+        memory: vk::DeviceMemory,
+        offset: u64,
+        size: u64,
+    ) -> Result<(), Error> {
         let range = [vk::MappedMemoryRange::default()
             .memory(memory)
-            .offset(0)
-            .size(vk::WHOLE_SIZE)];
+            .offset(offset)
+            .size(size)];
         // SAFETY: Flushing persistently mapped non-coherent range after host write.
         unsafe { self.device.flush_mapped_memory_ranges(&range) }
             .map_err(|err| Error::Vulkan(format!("flush_mapped_memory_ranges: {err:?}")))
@@ -1629,6 +1734,70 @@ impl AdrenoVulkanDevice {
     /// Returns [`Error::InvalidInput`] if `data.len()` exceeds buffer size or [`Error::Vulkan`] if faulted.
     pub fn write_buffer_bytes(&self, id: BufferId, data: &[u8]) -> Result<(), Error> {
         self.write_buffer_bytes_at(id, 0, data)
+    }
+
+    /// Exposes a mutable byte slice for `word_count` `u32` words inside a persistently mapped
+    /// storage buffer starting at `byte_offset`, flushing only `[byte_offset..byte_offset+byte_len]`
+    /// aligned to `nonCoherentAtomSize` if `!host_coherent` and `writer` returns `Ok(())`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] on invalid handle, misaligned offset, overflow, or out-of-bounds
+    /// range, [`Error::DeviceFault`] if faulted, or propagates `writer` / Vulkan flush errors.
+    pub fn write_buffer_u32_in_place<F>(
+        &self,
+        id: BufferId,
+        byte_offset: u64,
+        word_count: usize,
+        writer: F,
+    ) -> Result<(), Error>
+    where
+        F: FnOnce(&mut [u8]) -> Result<(), Error>,
+    {
+        self.ensure_healthy()?;
+        let entry = self
+            .buffers
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| Error::InvalidInput("invalid buffer handle".to_owned()))?;
+        if !byte_offset.is_multiple_of(4) {
+            return Err(Error::InvalidInput(format!(
+                "in-place u32 write offset ({byte_offset}) must be 4-byte aligned"
+            )));
+        }
+        let byte_len = word_count
+            .checked_mul(4)
+            .ok_or_else(|| Error::InvalidInput("u32 byte count overflow".to_owned()))?;
+        let byte_len_u64 = u64::try_from(byte_len)
+            .map_err(|_| Error::InvalidInput("byte length overflow".to_owned()))?;
+        let end = byte_offset
+            .checked_add(byte_len_u64)
+            .ok_or_else(|| Error::InvalidInput("buffer byte range overflow".to_owned()))?;
+        if end > entry.size_bytes {
+            return Err(Error::InvalidInput(format!(
+                "transfer range ({byte_offset}..{end} B) exceeds buffer size ({} B)",
+                entry.size_bytes
+            )));
+        }
+        if byte_len == 0 {
+            return writer(&mut []);
+        }
+        let off_usize = usize::try_from(byte_offset)
+            .map_err(|_| Error::InvalidInput("buffer offset overflow".to_owned()))?;
+        let total_usize = usize::try_from(entry.size_bytes)
+            .map_err(|_| Error::InvalidInput("buffer size overflow".to_owned()))?;
+        // SAFETY: `entry.mapped` stays persistently valid for `total_usize` bytes while no GPU queue uses `self`.
+        let whole = unsafe { slice::from_raw_parts_mut(entry.mapped.0.as_ptr(), total_usize) };
+        writer(&mut whole[off_usize..off_usize + byte_len])?;
+        if !entry.host_coherent {
+            let (flush_offset, flush_size) = compute_non_coherent_flush_range(
+                byte_offset,
+                byte_len_u64,
+                entry.allocation_size,
+                self.non_coherent_atom_size,
+            );
+            self.flush_memory_range(entry.memory, flush_offset, flush_size)?;
+        }
+        Ok(())
     }
 
     /// Writes `words` into a persistently mapped storage buffer starting at `byte_offset`.
@@ -1957,48 +2126,12 @@ impl AdrenoVulkanDevice {
         }
     }
 
-    fn create_descriptor_layout(
+    fn validate_pipeline_spec(
         &self,
-        binding_count: usize,
-        shader_module: vk::ShaderModule,
-    ) -> Result<vk::DescriptorSetLayout, Error> {
-        let mut bindings = [vk::DescriptorSetLayoutBinding::default(); MAX_STAGE_BINDINGS];
-        for (idx, dst) in bindings.iter_mut().take(binding_count).enumerate() {
-            *dst = vk::DescriptorSetLayoutBinding {
-                binding: u32::try_from(idx).unwrap_or(0),
-                descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 1,
-                stage_flags: vk::ShaderStageFlags::COMPUTE,
-                p_immutable_samplers: null_mut(),
-                _marker: std::marker::PhantomData,
-            };
-        }
-        let set_layout_info =
-            vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings[..binding_count]);
-        // SAFETY: Creating descriptor set layout on live device.
-        unsafe {
-            self.device
-                .create_descriptor_set_layout(&set_layout_info, None)
-        }
-        .map_err(|err| {
-            // SAFETY: Clean up `shader_module` on error.
-            unsafe { self.device.destroy_shader_module(shader_module, None) };
-            Error::Vulkan(format!("create_descriptor_set_layout: {err:?}"))
-        })
-    }
-
-    /// Compiles one SPIR-V 1.6 compute shader module into a reusable pipeline handle.
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidInput`] on empty SPIR-V or invalid descriptor/push counts,
-    /// [`Error::DeviceFault`] if faulted, or [`Error::Vulkan`] if pipeline compilation fails.
-    pub fn create_compute_pipeline(
-        &mut self,
         spirv_words: &[u32],
         binding_count: usize,
         push_u32_count: usize,
-    ) -> Result<PipelineId, Error> {
-        self.ensure_healthy()?;
+    ) -> Result<(u32, bool), Error> {
         if spirv_words.len() < 5 {
             return Err(Error::InvalidInput("empty SPIR-V shader module".to_owned()));
         }
@@ -2021,10 +2154,132 @@ impl AdrenoVulkanDevice {
                 "push constants ({push_bytes} B) exceed limit ({max_push} B)"
             )));
         }
-
         let uses_subgroup_shuffle = spirv_uses_group_non_uniform_shuffle(spirv_words);
         if uses_subgroup_shuffle && !self.capabilities.wave64_subgroup_shuffle {
             return Err(Error::Unsupported);
+        }
+        Ok((push_bytes, uses_subgroup_shuffle))
+    }
+
+    fn destroy_pending_pipeline_batch(
+        &self,
+        shader_modules: Vec<vk::ShaderModule>,
+        layouts: Vec<vk::PipelineLayout>,
+        set_layouts: Vec<vk::DescriptorSetLayout>,
+    ) {
+        for layout in layouts.into_iter().rev() {
+            // SAFETY: Cleaning up unused `vk::PipelineLayout` after batch failure.
+            unsafe { self.device.destroy_pipeline_layout(layout, None) };
+        }
+        for set_layout in set_layouts.into_iter().rev() {
+            // SAFETY: Cleaning up unused `vk::DescriptorSetLayout` after batch failure.
+            unsafe { self.device.destroy_descriptor_set_layout(set_layout, None) };
+        }
+        for shader_module in shader_modules.into_iter().rev() {
+            // SAFETY: Cleaning up temporary `vk::ShaderModule` after batch failure.
+            unsafe { self.device.destroy_shader_module(shader_module, None) };
+        }
+    }
+
+    fn create_pending_pipeline_handles(
+        &self,
+        specs: &[(&[u32], usize, usize)],
+        meta: &[(usize, u32, bool)],
+    ) -> Result<PendingBatchHandles, Error> {
+        let mut shader_modules = Vec::with_capacity(specs.len());
+        let mut set_layouts = Vec::with_capacity(specs.len());
+        let mut layouts = Vec::with_capacity(specs.len());
+
+        for (&(spirv_words, binding_count, _), &(_, push_bytes, _)) in specs.iter().zip(meta) {
+            let shader_info = vk::ShaderModuleCreateInfo::default().code(spirv_words);
+            // SAFETY: `spirv_words` slice is valid for `shader_info` duration.
+            let shader_module = match unsafe { self.device.create_shader_module(&shader_info, None) }
+            {
+                Ok(sm) => sm,
+                Err(err) => {
+                    self.destroy_pending_pipeline_batch(shader_modules, layouts, set_layouts);
+                    return Err(Error::Vulkan(format!("create_shader_module: {err:?}")));
+                }
+            };
+            shader_modules.push(shader_module);
+
+            let mut bindings = [vk::DescriptorSetLayoutBinding::default(); MAX_STAGE_BINDINGS];
+            for (idx, dst) in bindings.iter_mut().take(binding_count).enumerate() {
+                *dst = vk::DescriptorSetLayoutBinding {
+                    binding: u32::try_from(idx).unwrap_or(0),
+                    descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 1,
+                    stage_flags: vk::ShaderStageFlags::COMPUTE,
+                    p_immutable_samplers: null_mut(),
+                    _marker: std::marker::PhantomData,
+                };
+            }
+            let set_layout_info =
+                vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings[..binding_count]);
+            // SAFETY: Creating descriptor set layout on live device.
+            let set_layout = match unsafe {
+                self.device
+                    .create_descriptor_set_layout(&set_layout_info, None)
+            } {
+                Ok(sl) => sl,
+                Err(err) => {
+                    self.destroy_pending_pipeline_batch(shader_modules, layouts, set_layouts);
+                    return Err(Error::Vulkan(format!(
+                        "create_descriptor_set_layout: {err:?}"
+                    )));
+                }
+            };
+            set_layouts.push(set_layout);
+
+            let push_range = [vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::COMPUTE,
+                offset: 0,
+                size: push_bytes,
+            }];
+            let push_slice = if push_bytes > 0 { &push_range[..] } else { &[] };
+            let sl_arr = [set_layout];
+            let layout_info = vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&sl_arr)
+                .push_constant_ranges(push_slice);
+            // SAFETY: Creating pipeline layout on live device.
+            let layout = match unsafe { self.device.create_pipeline_layout(&layout_info, None) } {
+                Ok(pl) => pl,
+                Err(err) => {
+                    self.destroy_pending_pipeline_batch(shader_modules, layouts, set_layouts);
+                    return Err(Error::Vulkan(format!("create_pipeline_layout: {err:?}")));
+                }
+            };
+            layouts.push(layout);
+        }
+
+        Ok((shader_modules, set_layouts, layouts))
+    }
+
+    /// Compiles a batch of SPIR-V 1.6 compute shader modules in a single `vkCreateComputePipelines`
+    /// call under `QGLC_PIPELINE_COMPILE_LOCK`, destroying all temporary `ShaderModule`s and
+    /// cleaning up layouts and partial pipelines on failure.
+    ///
+    /// Each entry in `specs` is `(spirv_words, binding_count, push_u32_count)`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] on empty SPIR-V or invalid descriptor/push counts,
+    /// [`Error::ResourceLimit`] if bindings or push bytes exceed device limits,
+    /// [`Error::Unsupported`] if subgroup shuffle is unsupported, [`Error::DeviceFault`] if faulted,
+    /// or [`Error::Vulkan`] if Vulkan module/layout/pipeline creation fails.
+    pub fn create_compute_pipelines_batch(
+        &mut self,
+        specs: &[(&[u32], usize, usize)],
+    ) -> Result<Vec<PipelineId>, Error> {
+        self.ensure_healthy()?;
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut meta = Vec::with_capacity(specs.len());
+        for &(spirv_words, binding_count, push_u32_count) in specs {
+            let (push_bytes, uses_subgroup_shuffle) =
+                self.validate_pipeline_spec(spirv_words, binding_count, push_u32_count)?;
+            meta.push((binding_count, push_bytes, uses_subgroup_shuffle));
         }
 
         // Adreno QGLC shader compiler uses shared in-process state during concurrent compiles.
@@ -2032,79 +2287,107 @@ impl AdrenoVulkanDevice {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
 
-        let shader_info = vk::ShaderModuleCreateInfo::default().code(spirv_words);
-        // SAFETY: `spirv_words` slice is valid for `shader_info` duration.
-        let shader_module = unsafe { self.device.create_shader_module(&shader_info, None) }
-            .map_err(|err| Error::Vulkan(format!("create_shader_module: {err:?}")))?;
-        let set_layout = self.create_descriptor_layout(binding_count, shader_module)?;
+        let (shader_modules, set_layouts, layouts) =
+            self.create_pending_pipeline_handles(specs, &meta)?;
 
-        let push_range = [vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::COMPUTE,
-            offset: 0,
-            size: push_bytes,
-        }];
-        let push_slice = if push_bytes > 0 { &push_range[..] } else { &[] };
-        let set_layouts = [set_layout];
-        let layout_info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&set_layouts)
-            .push_constant_ranges(push_slice);
-        // SAFETY: Creating pipeline layout on live device.
-        let layout = match unsafe { self.device.create_pipeline_layout(&layout_info, None) } {
-            Ok(pl) => pl,
-            Err(err) => {
-                // SAFETY: Clean up `set_layout`.
-                unsafe { self.device.destroy_descriptor_set_layout(set_layout, None) };
-                // SAFETY: Clean up `shader_module`.
-                unsafe { self.device.destroy_shader_module(shader_module, None) };
-                return Err(Error::Vulkan(format!("create_pipeline_layout: {err:?}")));
-            }
-        };
-
-        let mut req_subgroup_size =
+        let mut req_subgroup_sizes = vec![
             vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
                 .required_subgroup_size(64);
-        let mut stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(shader_module)
-            .name(c"main");
-        if uses_subgroup_shuffle && self.capabilities.wave64_subgroup_shuffle {
-            stage = stage.push_next(&mut req_subgroup_size);
+            specs.len()
+        ];
+        let mut cp_infos = Vec::with_capacity(specs.len());
+        for (((&shader_module, &layout), &(_, _, uses_subgroup_shuffle)), req_sub) in shader_modules
+            .iter()
+            .zip(&layouts)
+            .zip(&meta)
+            .zip(req_subgroup_sizes.iter_mut())
+        {
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(shader_module)
+                .name(c"main");
+            if uses_subgroup_shuffle && self.capabilities.wave64_subgroup_shuffle {
+                stage = stage.push_next(req_sub);
+            }
+            cp_infos.push(
+                vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(layout),
+            );
         }
-        let cp_info = [vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(layout)];
-        // SAFETY: Creating compute pipeline with persistent `pipeline_cache`; shader module destroyed afterwards.
+
+        // SAFETY: Creating compute pipeline batch with persistent `pipeline_cache` under `QGLC_PIPELINE_COMPILE_LOCK`.
         let pipelines = unsafe {
             self.device
-                .create_compute_pipelines(self.pipeline_cache, &cp_info, None)
+                .create_compute_pipelines(self.pipeline_cache, &cp_infos, None)
         };
-        // SAFETY: Shader module is no longer needed once pipeline creation returns.
-        unsafe { self.device.destroy_shader_module(shader_module, None) };
+        for shader_module in shader_modules {
+            // SAFETY: Shader module is no longer needed once `create_compute_pipelines` returns.
+            unsafe { self.device.destroy_shader_module(shader_module, None) };
+        }
 
-        let pipeline = match pipelines {
-            Ok(list) => list[0],
+        let compiled = match pipelines {
+            Ok(list) if list.len() == specs.len() => list,
+            Ok(list) => {
+                for p in list {
+                    if p != vk::Pipeline::null() {
+                        // SAFETY: Destroy returned pipelines on unexpected length mismatch.
+                        unsafe { self.device.destroy_pipeline(p, None) };
+                    }
+                }
+                self.destroy_pending_pipeline_batch(Vec::new(), layouts, set_layouts);
+                return Err(Error::Vulkan(
+                    "create_compute_pipelines returned mismatched pipeline count".to_owned(),
+                ));
+            }
             Err((partial, err)) => {
                 for p in partial {
-                    // SAFETY: Destroy any partial pipeline.
-                    unsafe { self.device.destroy_pipeline(p, None) };
+                    if p != vk::Pipeline::null() {
+                        // SAFETY: Destroy any partial pipeline.
+                        unsafe { self.device.destroy_pipeline(p, None) };
+                    }
                 }
-                // SAFETY: Clean up `layout`.
-                unsafe { self.device.destroy_pipeline_layout(layout, None) };
-                // SAFETY: Clean up `set_layout`.
-                unsafe { self.device.destroy_descriptor_set_layout(set_layout, None) };
+                self.destroy_pending_pipeline_batch(Vec::new(), layouts, set_layouts);
                 return Err(Error::Vulkan(format!("create_compute_pipelines: {err:?}")));
             }
         };
 
-        let id = PipelineId(self.pipelines.len());
-        self.pipelines.push(OwnedPipeline {
-            binding_count,
-            push_bytes,
-            set_layout,
-            layout,
-            pipeline,
-        });
-        Ok(id)
+        let mut ids = Vec::with_capacity(specs.len());
+        for ((((binding_count, push_bytes, _), set_layout), layout), pipeline) in meta
+            .into_iter()
+            .zip(set_layouts)
+            .zip(layouts)
+            .zip(compiled)
+        {
+            let id = PipelineId(self.pipelines.len());
+            self.pipelines.push(OwnedPipeline {
+                binding_count,
+                push_bytes,
+                set_layout,
+                layout,
+                pipeline,
+            });
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    /// Compiles one SPIR-V 1.6 compute shader module into a reusable pipeline handle.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] on empty SPIR-V or invalid descriptor/push counts,
+    /// [`Error::DeviceFault`] if faulted, or [`Error::Vulkan`] if pipeline compilation fails.
+    pub fn create_compute_pipeline(
+        &mut self,
+        spirv_words: &[u32],
+        binding_count: usize,
+        push_u32_count: usize,
+    ) -> Result<PipelineId, Error> {
+        let mut ids =
+            self.create_compute_pipelines_batch(&[(spirv_words, binding_count, push_u32_count)])?;
+        ids.pop().ok_or_else(|| {
+            Error::Vulkan("create_compute_pipelines_batch returned empty id list".to_owned())
+        })
     }
 
     /// Executes one compute pipeline dispatch synchronously with bounded fence wait (`5s`).
@@ -3312,6 +3595,27 @@ fn cstr_to_string_lossy(raw: &[std::ffi::c_char]) -> Result<String, Error> {
     Ok(text.to_owned())
 }
 
+const fn compute_non_coherent_flush_range(
+    byte_offset: u64,
+    byte_len: u64,
+    allocation_size: u64,
+    atom_size: u64,
+) -> (u64, u64) {
+    let atom = if atom_size > 1 { atom_size } else { 1 };
+    let aligned_start = (byte_offset / atom) * atom;
+    let raw_end = byte_offset.saturating_add(byte_len);
+    let aligned_end = match raw_end.checked_add(atom - 1) {
+        Some(v) => (v / atom) * atom,
+        None => allocation_size,
+    };
+    let flush_size = if aligned_end >= allocation_size {
+        vk::WHOLE_SIZE
+    } else {
+        aligned_end - aligned_start
+    };
+    (aligned_start, flush_size)
+}
+
 #[cfg(windows)]
 type SelectedAdapter = (
     vk::PhysicalDevice,
@@ -3319,6 +3623,7 @@ type SelectedAdapter = (
     VulkanDeviceCapabilities,
     [u8; vk::UUID_SIZE],
     vk::PhysicalDeviceMemoryProperties,
+    u64,
     u64,
 );
 
@@ -3469,6 +3774,7 @@ fn inspect_adreno_candidate(
         props.pipeline_cache_uuid,
         mem_properties,
         props.limits.min_storage_buffer_offset_alignment.max(1),
+        props.limits.non_coherent_atom_size.max(1),
     ))
 }
 
@@ -4119,5 +4425,53 @@ mod tests {
                 false
             ));
         }
+    }
+
+    #[test]
+    fn non_coherent_flush_range_aligns_to_atom_size_and_clamps_to_whole_size() {
+        assert_eq!(
+            compute_non_coherent_flush_range(0, 256, 4096, 64),
+            (0, 256)
+        );
+        assert_eq!(
+            compute_non_coherent_flush_range(100, 128, 4096, 64),
+            (64, 192)
+        );
+        assert_eq!(
+            compute_non_coherent_flush_range(3968, 100, 4096, 64),
+            (3968, vk::WHOLE_SIZE)
+        );
+        assert_eq!(
+            compute_non_coherent_flush_range(4000, 96, 4096, 64),
+            (3968, vk::WHOLE_SIZE)
+        );
+    }
+
+    #[test]
+    fn weight_arena_rollback_restores_last_used_and_frees_new_chunk() {
+        let mut arena = WeightArena {
+            align: 256,
+            max_range: 1024 * 1024,
+            chunks: vec![ArenaChunk {
+                buffer: BufferId(10),
+                capacity: 4096,
+                used: 512,
+            }],
+        };
+        let mut freed = Vec::new();
+        arena.rollback_reservation(false, 256, |id| freed.push(id));
+        assert_eq!(arena.chunks.len(), 1);
+        assert_eq!(arena.chunks[0].used, 256);
+        assert_eq!(freed, Vec::new());
+
+        arena.chunks.push(ArenaChunk {
+            buffer: BufferId(11),
+            capacity: 4096,
+            used: 1024,
+        });
+        arena.rollback_reservation(true, 0, |id| freed.push(id));
+        assert_eq!(arena.chunks.len(), 1);
+        assert_eq!(arena.chunks[0].used, 256);
+        assert_eq!(freed, vec![BufferId(11)]);
     }
 }

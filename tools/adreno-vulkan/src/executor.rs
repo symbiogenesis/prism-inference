@@ -6,7 +6,12 @@
 //! [`VulkanAttentionExecutor`] supporting single-dispatch fused and 3-stage decomposed attention.
 #![forbid(unsafe_code)]
 
-use std::{borrow::Borrow, cmp::Ordering, collections::BTreeMap};
+use std::{
+    borrow::Borrow,
+    cmp::Ordering,
+    collections::BTreeMap,
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
+};
 
 use bonsai_native_hash::Hasher;
 use bonsai_prism_runtime::{
@@ -373,6 +378,73 @@ pub(crate) struct PreparedShaderSpec {
     pub(crate) digest: String,
 }
 
+pub(crate) type ShaderModuleDescriptor = (&'static [u8], usize, usize, fn(bool, bool) -> Vec<u32>);
+
+pub(crate) fn prepare_shader_specs_parallel<const N: usize>(
+    descriptors: &[ShaderModuleDescriptor; N],
+    use_sdot: bool,
+    use_wave64_shuffle: bool,
+    hasher: &mut Hasher,
+) -> Result<[PreparedShaderSpec; N], Error> {
+    let workers = if N > 1 {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(8)
+            .min(N)
+    } else {
+        1
+    };
+    let mut slots: Vec<Option<Result<PreparedShaderSpec, Error>>> = (0..N).map(|_| None).collect();
+    if workers <= 1 {
+        for (&(tag, num_buffers, push_u32s, emit), slot) in descriptors.iter().zip(&mut slots) {
+            let words = emit(use_sdot, use_wave64_shuffle);
+            *slot = Some(spirv::shader_digest(&words).map(|digest| PreparedShaderSpec {
+                tag,
+                words,
+                num_buffers,
+                push_u32s,
+                digest,
+            }));
+        }
+    } else {
+        let chunk_len = N.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (desc_chunk, slot_chunk) in
+                descriptors.chunks(chunk_len).zip(slots.chunks_mut(chunk_len))
+            {
+                scope.spawn(move || {
+                    for (&(tag, num_buffers, push_u32s, emit), slot) in
+                        desc_chunk.iter().zip(slot_chunk.iter_mut())
+                    {
+                        let words = emit(use_sdot, use_wave64_shuffle);
+                        *slot =
+                            Some(spirv::shader_digest(&words).map(|digest| PreparedShaderSpec {
+                                tag,
+                                words,
+                                num_buffers,
+                                push_u32s,
+                                digest,
+                            }));
+                    }
+                });
+            }
+        });
+    }
+
+    let mut prepared = Vec::with_capacity(N);
+    for slot in slots {
+        let spec = slot.ok_or_else(|| {
+            Error::InvalidInput("parallel SPIR-V prepare missed a module slot".to_owned())
+        })??;
+        hash_bytes(hasher, spec.tag)?;
+        hash_bytes(hasher, spec.digest.as_bytes())?;
+        prepared.push(spec);
+    }
+    prepared
+        .try_into()
+        .map_err(|_| Error::InvalidInput("prepared shader spec count mismatch".to_owned()))
+}
+
 pub(crate) struct PreparedProjectionShaders {
     pub(crate) digest_sha256: String,
     modules: [PreparedShaderSpec; 47],
@@ -381,7 +453,7 @@ pub(crate) struct PreparedProjectionShaders {
 impl ProjectionPipelines {
     #[expect(
         clippy::too_many_lines,
-        reason = "Emits and digests all 1-tok, Split-K, 4-tok, 16-tok, 32-tok shared-memory GEMM, quantization, and helper SPIR-V modules sequentially."
+        reason = "Emits and digests all 1-tok, Split-K, 4-tok, 16-tok, 32-tok shared-memory GEMM, quantization, and helper SPIR-V modules."
     )]
     pub(crate) fn prepare(
         use_sdot: bool,
@@ -393,277 +465,294 @@ impl ProjectionPipelines {
         // Preserve the v7 digest field for the retired shader variant.
         hash_u32(&mut hasher, 0)?;
         hash_u32(&mut hasher, u32::from(use_wave64_shuffle))?;
-        let mut make_spec = |tag: &'static [u8],
-                             words: Vec<u32>,
-                             num_buffers: usize,
-                             push_u32s: usize|
-         -> Result<PreparedShaderSpec, Error> {
-            let digest = spirv::shader_digest(&words)?;
-            hash_bytes(&mut hasher, tag)?;
-            hash_bytes(&mut hasher, digest.as_bytes())?;
-            Ok(PreparedShaderSpec {
-                tag,
-                words,
-                num_buffers,
-                push_u32s,
-                digest,
-            })
-        };
 
-        let modules = [
-            make_spec(
+        let descriptors: [ShaderModuleDescriptor; 47] = [
+            (
                 b"pq2_q8k_fused",
-                spirv::pq2_q8k_gemv_coalesced(use_sdot, true, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemv_coalesced(sdot, true, false),
+            ),
+            (
                 b"pq2_q8k_unfused",
-                spirv::pq2_q8k_gemv_coalesced(use_sdot, false, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemv_coalesced(sdot, false, false),
+            ),
+            (
                 b"pq2_q8k_fused_res",
-                spirv::pq2_q8k_gemv_coalesced(use_sdot, true, true),
                 4,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemv_coalesced(sdot, true, true),
+            ),
+            (
                 b"pq2_q8k_unfused_res",
-                spirv::pq2_q8k_gemv_coalesced(use_sdot, false, true),
                 4,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemv_coalesced(sdot, false, true),
+            ),
+            (
                 b"pq2_q8k_4tok_fused",
-                spirv::pq2_q8k_gemm_4tok_coalesced(use_sdot, true, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemm_4tok_coalesced(sdot, true, false),
+            ),
+            (
                 b"pq2_q8k_4tok_unfused",
-                spirv::pq2_q8k_gemm_4tok_coalesced(use_sdot, false, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemm_4tok_coalesced(sdot, false, false),
+            ),
+            (
                 b"pq2_q8k_4tok_fused_res",
-                spirv::pq2_q8k_gemm_4tok_coalesced(use_sdot, true, true),
                 4,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemm_4tok_coalesced(sdot, true, true),
+            ),
+            (
                 b"pq2_q8k_4tok_unfused_res",
-                spirv::pq2_q8k_gemm_4tok_coalesced(use_sdot, false, true),
                 4,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemm_4tok_coalesced(sdot, false, true),
+            ),
+            (
                 b"pq2_q8k_16tok_fused",
-                spirv::pq2_q8k_gemm_16tok_coalesced(use_sdot, true, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemm_16tok_coalesced(sdot, true, false),
+            ),
+            (
                 b"pq2_q8k_16tok_unfused",
-                spirv::pq2_q8k_gemm_16tok_coalesced(use_sdot, false, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemm_16tok_coalesced(sdot, false, false),
+            ),
+            (
                 b"pq2_q8k_16tok_fused_res",
-                spirv::pq2_q8k_gemm_16tok_coalesced(use_sdot, true, true),
                 4,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemm_16tok_coalesced(sdot, true, true),
+            ),
+            (
                 b"pq2_q8k_16tok_unfused_res",
-                spirv::pq2_q8k_gemm_16tok_coalesced(use_sdot, false, true),
                 4,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemm_16tok_coalesced(sdot, false, true),
+            ),
+            (
                 b"pq2_q8k_32tok_fused",
-                spirv::pq2_q8k_gemm_32tok_coalesced(use_sdot, true, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemm_32tok_coalesced(sdot, true, false),
+            ),
+            (
                 b"pq2_q8k_32tok_unfused",
-                spirv::pq2_q8k_gemm_32tok_coalesced(use_sdot, false, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemm_32tok_coalesced(sdot, false, false),
+            ),
+            (
                 b"pq2_q8k_32tok_fused_res",
-                spirv::pq2_q8k_gemm_32tok_coalesced(use_sdot, true, true),
                 4,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemm_32tok_coalesced(sdot, true, true),
+            ),
+            (
                 b"pq2_q8k_32tok_unfused_res",
-                spirv::pq2_q8k_gemm_32tok_coalesced(use_sdot, false, true),
                 4,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemm_32tok_coalesced(sdot, false, true),
+            ),
+            (
                 b"pq2_q8k_splitk_fused",
-                spirv::pq2_q8k_gemv_splitk(use_sdot, true, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemv_splitk(sdot, true, false),
+            ),
+            (
                 b"pq2_q8k_splitk_unfused",
-                spirv::pq2_q8k_gemv_splitk(use_sdot, false, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemv_splitk(sdot, false, false),
+            ),
+            (
                 b"pq2_q8k_splitk_fused_res",
-                spirv::pq2_q8k_gemv_splitk(use_sdot, true, true),
                 4,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemv_splitk(sdot, true, true),
+            ),
+            (
                 b"pq2_q8k_splitk_unfused_res",
-                spirv::pq2_q8k_gemv_splitk(use_sdot, false, true),
                 4,
                 4,
-            )?,
-            make_spec(b"pq2_q8_0", spirv::pq2_q8_0_gemv_coalesced(use_sdot), 3, 4)?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8k_gemv_splitk(sdot, false, true),
+            ),
+            (
+                b"pq2_q8_0",
+                3,
+                4,
+                |sdot, _| spirv::pq2_q8_0_gemv_coalesced(sdot),
+            ),
+            (
                 b"pq2_q8_0_4tok",
-                spirv::pq2_q8_0_gemm_4tok_coalesced(use_sdot),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8_0_gemm_4tok_coalesced(sdot),
+            ),
+            (
                 b"pq2_q8_0_16tok",
-                spirv::pq2_q8_0_gemm_16tok_coalesced(use_sdot),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8_0_gemm_16tok_coalesced(sdot),
+            ),
+            (
                 b"pq2_q8_0_32tok",
-                spirv::pq2_q8_0_gemm_32tok_coalesced(use_sdot),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8_0_gemm_32tok_coalesced(sdot),
+            ),
+            (
                 b"pq2_q8_0_splitk",
-                spirv::pq2_q8_0_gemv_splitk(use_sdot),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::pq2_q8_0_gemv_splitk(sdot),
+            ),
+            (
                 b"ptq1_q8_0",
-                spirv::ptq1_q8_0_gemv_coalesced(use_sdot, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::ptq1_q8_0_gemv_coalesced(sdot, false),
+            ),
+            (
                 b"ptq1_q8_0_pinned",
-                spirv::ptq1_q8_0_gemv_coalesced(use_sdot, true),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::ptq1_q8_0_gemv_coalesced(sdot, true),
+            ),
+            (
                 b"ptq1_q8_0_4tok",
-                spirv::ptq1_q8_0_gemm_4tok_coalesced(use_sdot, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::ptq1_q8_0_gemm_4tok_coalesced(sdot, false),
+            ),
+            (
                 b"ptq1_q8_0_4tok_pinned",
-                spirv::ptq1_q8_0_gemm_4tok_coalesced(use_sdot, true),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::ptq1_q8_0_gemm_4tok_coalesced(sdot, true),
+            ),
+            (
                 b"ptq1_q8_0_16tok",
-                spirv::ptq1_q8_0_gemm_16tok_coalesced(use_sdot, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::ptq1_q8_0_gemm_16tok_coalesced(sdot, false),
+            ),
+            (
                 b"ptq1_q8_0_16tok_pinned",
-                spirv::ptq1_q8_0_gemm_16tok_coalesced(use_sdot, true),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::ptq1_q8_0_gemm_16tok_coalesced(sdot, true),
+            ),
+            (
                 b"ptq1_q8_0_32tok",
-                spirv::ptq1_q8_0_gemm_32tok_coalesced(use_sdot, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::ptq1_q8_0_gemm_32tok_coalesced(sdot, false),
+            ),
+            (
                 b"ptq1_q8_0_32tok_pinned",
-                spirv::ptq1_q8_0_gemm_32tok_coalesced(use_sdot, true),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::ptq1_q8_0_gemm_32tok_coalesced(sdot, true),
+            ),
+            (
                 b"ptq1_q8_0_splitk",
-                spirv::ptq1_q8_0_gemv_splitk(use_sdot, false),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::ptq1_q8_0_gemv_splitk(sdot, false),
+            ),
+            (
                 b"ptq1_q8_0_splitk_pinned",
-                spirv::ptq1_q8_0_gemv_splitk(use_sdot, true),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::ptq1_q8_0_gemv_splitk(sdot, true),
+            ),
+            (
                 b"q8_0_q8_0",
-                spirv::q8_0_q8_0_gemv_coalesced(use_sdot),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::q8_0_q8_0_gemv_coalesced(sdot),
+            ),
+            (
                 b"q8_0_q8_0_4tok",
-                spirv::q8_0_q8_0_gemm_4tok_coalesced(use_sdot),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::q8_0_q8_0_gemm_4tok_coalesced(sdot),
+            ),
+            (
                 b"q8_0_q8_0_16tok",
-                spirv::q8_0_q8_0_gemm_16tok_coalesced(use_sdot),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::q8_0_q8_0_gemm_16tok_coalesced(sdot),
+            ),
+            (
                 b"q8_0_q8_0_32tok",
-                spirv::q8_0_q8_0_gemm_32tok_coalesced(use_sdot),
                 3,
                 4,
-            )?,
-            make_spec(
+                |sdot, _| spirv::q8_0_q8_0_gemm_32tok_coalesced(sdot),
+            ),
+            (
                 b"q8_0_q8_0_splitk",
-                spirv::q8_0_q8_0_gemv_splitk(use_sdot),
                 3,
                 4,
-            )?,
-            make_spec(b"ptq1_q8k", spirv::ptq1_q8k_gemv_coalesced(use_sdot), 3, 4)?,
-            make_spec(
+                |sdot, _| spirv::q8_0_q8_0_gemv_splitk(sdot),
+            ),
+            (
+                b"ptq1_q8k",
+                3,
+                4,
+                |sdot, _| spirv::ptq1_q8k_gemv_coalesced(sdot),
+            ),
+            (
                 b"quant_q8k_pinned",
-                spirv::quantize_f32_to_q8k_4plane_with_subgroup(true, use_wave64_shuffle),
                 2,
                 2,
-            )?,
-            make_spec(
+                |_, wave64| spirv::quantize_f32_to_q8k_4plane_with_subgroup(true, wave64),
+            ),
+            (
                 b"quant_q8k_unpinned",
-                spirv::quantize_f32_to_q8k_4plane_with_subgroup(false, use_wave64_shuffle),
                 2,
                 2,
-            )?,
-            make_spec(b"swiglu_pinned", spirv::ffn_swiglu_f32(true), 3, 1)?,
-            make_spec(b"swiglu_unpinned", spirv::ffn_swiglu_f32(false), 3, 1)?,
-            make_spec(b"hadamard", spirv::ffn_hadamard_f32(), 2, 2)?,
-            make_spec(b"dot_scalar", spirv::dot_f32_scalar(), 3, 1)?,
+                |_, wave64| spirv::quantize_f32_to_q8k_4plane_with_subgroup(false, wave64),
+            ),
+            (
+                b"swiglu_pinned",
+                3,
+                1,
+                |_, _| spirv::ffn_swiglu_f32(true),
+            ),
+            (
+                b"swiglu_unpinned",
+                3,
+                1,
+                |_, _| spirv::ffn_swiglu_f32(false),
+            ),
+            (
+                b"hadamard",
+                2,
+                2,
+                |_, _| spirv::ffn_hadamard_f32(),
+            ),
+            (
+                b"dot_scalar",
+                3,
+                1,
+                |_, _| spirv::dot_f32_scalar(),
+            ),
         ];
+
+        let modules =
+            prepare_shader_specs_parallel(&descriptors, use_sdot, use_wave64_shuffle, &mut hasher)?;
         let digest_bytes = hasher
             .finish()
             .map_err(|err| Error::InvalidInput(err.to_string()))?;
@@ -676,22 +765,18 @@ impl ProjectionPipelines {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "Compiles all 47 prepared projection SPIR-V modules into Vulkan compute pipelines."
+        reason = "Compiles all 47 prepared projection SPIR-V modules into Vulkan compute pipelines in one batch."
     )]
     pub(crate) fn compile_prepared(
         device: &mut AdrenoVulkanDevice,
-        prepared: PreparedProjectionShaders,
+        prepared: &PreparedProjectionShaders,
     ) -> Result<Self, Error> {
-        let mut ids = Vec::with_capacity(prepared.modules.len());
-        for spec in prepared.modules {
-            let _ = spec.tag;
-            let _ = spec.digest;
-            ids.push(device.create_compute_pipeline(
-                &spec.words,
-                spec.num_buffers,
-                spec.push_u32s,
-            )?);
-        }
+        let batch_specs: Vec<(&[u32], usize, usize)> = prepared
+            .modules
+            .iter()
+            .map(|spec| (spec.words.as_slice(), spec.num_buffers, spec.push_u32s))
+            .collect();
+        let ids = device.create_compute_pipelines_batch(&batch_specs)?;
         let [
             pq2_q8k_fused,
             pq2_q8k_unfused,
@@ -900,7 +985,6 @@ pub struct VulkanPq2Executor {
     scratch: ProjectionScratchSet,
     act_pack_scratch: Vec<u32>,
     f32_pack_scratch: Vec<f32>,
-    repack_scratch: Vec<u32>,
 }
 
 impl VulkanPq2Executor {
@@ -948,7 +1032,7 @@ impl VulkanPq2Executor {
         let use_sdot = spirv::path_uses_sdot(kernel_path);
         let use_wave64 = device.capabilities().wave64_subgroup_shuffle;
         let prepared = ProjectionPipelines::prepare(use_sdot, use_wave64)?;
-        let pipes = ProjectionPipelines::compile_prepared(&mut device, prepared)?;
+        let pipes = ProjectionPipelines::compile_prepared(&mut device, &prepared)?;
         let weight_arena = WeightArena::new(&device);
         let caps = device.capabilities();
         let short_hash = &caps.identity_sha256[..16.min(caps.identity_sha256.len())];
@@ -980,7 +1064,6 @@ impl VulkanPq2Executor {
             scratch: ProjectionScratchSet::default(),
             act_pack_scratch: Vec::new(),
             f32_pack_scratch: Vec::new(),
-            repack_scratch: Vec::new(),
         })
     }
 
@@ -1269,14 +1352,8 @@ impl VulkanPq2Executor {
             }
         }
 
-        repack_coalesced_into(
-            tensor.kind,
-            &tensor.data,
-            cols,
-            rows,
-            &mut self.repack_scratch,
-        )?;
-        let upload_bytes = u32_slice_bytes_usize(self.repack_scratch.len())?;
+        let word_count = repack_coalesced_word_count(tensor.kind, cols, rows)?;
+        let upload_bytes = u32_slice_bytes_usize(word_count)?;
         let upload_u64 = u64::try_from(upload_bytes)
             .map_err(|_| Error::ResourceLimit("weight byte length overflow".to_owned()))?;
         let max_range = u64::from(
@@ -1296,15 +1373,26 @@ impl VulkanPq2Executor {
             || self.max_cached_weight_bytes == 0
             || upload_bytes > self.max_cached_weight_bytes
         {
-            return self.upload_standalone_transient(upload_u64);
+            let buf = self.alloc_and_write_standalone_in_place(
+                tensor,
+                cols,
+                rows,
+                upload_u64,
+                word_count,
+            )?;
+            return Ok(WeightLease::Transient(buf));
         }
 
         if self.max_cached_weight_bytes >= ARENA_BUDGET_THRESHOLD_BYTES
             && self.cached_bytes + upload_bytes <= self.max_cached_weight_bytes
         {
-            let span = self.weight_arena.alloc(&mut self.device, upload_u64)?;
-            self.device
-                .write_buffer_u32_at(span.buffer, span.offset, &self.repack_scratch)?;
+            let span = self.weight_arena.alloc_u32_in_place(
+                &mut self.device,
+                word_count,
+                |dst_bytes| {
+                    repack_coalesced_into_bytes(tensor.kind, &tensor.data, cols, rows, dst_bytes)
+                },
+            )?;
             self.record_cached(
                 lookup.to_owned_key(),
                 ResidentStorage::Arena(span),
@@ -1315,14 +1403,23 @@ impl VulkanPq2Executor {
         }
 
         if !self.evict_standalone_cache_for_budget(upload_bytes, protected) {
-            return self.upload_standalone_transient(upload_u64);
+            let buf = self.alloc_and_write_standalone_in_place(
+                tensor,
+                cols,
+                rows,
+                upload_u64,
+                word_count,
+            )?;
+            return Ok(WeightLease::Transient(buf));
         }
 
-        let buf = self.device.create_storage_buffer(upload_u64)?;
-        if let Err(err) = self.device.write_buffer_u32(buf, &self.repack_scratch) {
-            self.device.free_buffer(buf);
-            return Err(err);
-        }
+        let buf = self.alloc_and_write_standalone_in_place(
+            tensor,
+            cols,
+            rows,
+            upload_u64,
+            word_count,
+        )?;
         self.record_cached(
             lookup.to_owned_key(),
             ResidentStorage::Standalone(buf),
@@ -1347,13 +1444,25 @@ impl VulkanPq2Executor {
         )
     }
 
-    fn upload_standalone_transient(&mut self, upload_u64: u64) -> Result<WeightLease, Error> {
+    fn alloc_and_write_standalone_in_place(
+        &mut self,
+        tensor: &Tensor,
+        cols: usize,
+        rows: usize,
+        upload_u64: u64,
+        word_count: usize,
+    ) -> Result<BufferId, Error> {
         let buf = self.device.create_storage_buffer(upload_u64)?;
-        if let Err(err) = self.device.write_buffer_u32(buf, &self.repack_scratch) {
+        if let Err(err) =
+            self.device
+                .write_buffer_u32_in_place(buf, 0, word_count, |dst_bytes| {
+                    repack_coalesced_into_bytes(tensor.kind, &tensor.data, cols, rows, dst_bytes)
+                })
+        {
             self.device.free_buffer(buf);
             return Err(err);
         }
-        Ok(WeightLease::Transient(buf))
+        Ok(buf)
     }
 
     fn record_cached(
@@ -3220,7 +3329,244 @@ fn check_f16_scale(bits: u16) -> Result<(), Error> {
     Ok(())
 }
 
-// Validate scales while reading the packed blocks. Callers upload the result only on success.
+struct CoalescedLayout {
+    block_bytes: usize,
+    tile_words: usize,
+    row_bytes: usize,
+    row_groups: usize,
+    rg_words: usize,
+    total_words: usize,
+}
+
+fn coalesced_layout(kind: u32, cols: usize, rows: usize) -> Result<CoalescedLayout, Error> {
+    let (block_cols, block_bytes, tile_words) = match kind {
+        KIND_PQ2 => (128_usize, PQ2_BLOCK_BYTES, PQ2_COALESCED_TILE_WORDS),
+        KIND_PTQ1 => (128_usize, PTQ1_BLOCK_BYTES, PTQ1_COALESCED_TILE_WORDS),
+        KIND_Q8_0 => (32_usize, Q8_0_BLOCK_BYTES, Q8_0_COALESCED_TILE_WORDS),
+        other => {
+            return Err(Error::InvalidInput(format!(
+                "unsupported coalesced weight kind {other}"
+            )));
+        }
+    };
+    if cols == 0 || rows == 0 || !cols.is_multiple_of(block_cols) {
+        return Err(Error::InvalidInput(format!(
+            "invalid coalesced matrix dimensions [{cols}, {rows}] for block {block_cols}"
+        )));
+    }
+    let blocks_per_row = cols / block_cols;
+    let row_bytes = blocks_per_row
+        .checked_mul(block_bytes)
+        .ok_or_else(|| Error::ResourceLimit("coalesced row byte count overflow".to_owned()))?;
+    let row_groups = rows.div_ceil(64);
+    let rg_words = blocks_per_row
+        .checked_mul(tile_words)
+        .ok_or_else(|| Error::ResourceLimit("coalesced row-group word count overflow".to_owned()))?;
+    let total_words = row_groups
+        .checked_mul(rg_words)
+        .ok_or_else(|| Error::ResourceLimit("coalesced weight word count overflow".to_owned()))?;
+    Ok(CoalescedLayout {
+        block_bytes,
+        tile_words,
+        row_bytes,
+        row_groups,
+        rg_words,
+        total_words,
+    })
+}
+
+pub(crate) fn repack_coalesced_word_count(
+    kind: u32,
+    cols: usize,
+    rows: usize,
+) -> Result<usize, Error> {
+    Ok(coalesced_layout(kind, cols, rows)?.total_words)
+}
+
+fn repack_scale_and_32b_row_group_bytes(
+    raw: &[u8],
+    rows: usize,
+    layout: &CoalescedLayout,
+    rg: usize,
+    rg_bytes: &mut [u8],
+) -> Result<(), Error> {
+    let r_base = rg * 64;
+    let tile_bytes_len = layout.tile_words * 4;
+    for (blk, tile_bytes) in rg_bytes.chunks_exact_mut(tile_bytes_len).enumerate() {
+        let blk_off = blk * layout.block_bytes;
+        for pair in 0..32 {
+            let r_ev = r_base + pair * 2;
+            let r_od = r_ev + 1;
+            let s_ev = if r_ev < rows {
+                let b = &raw[r_ev * layout.row_bytes + blk_off..];
+                u16::from_le_bytes([b[0], b[1]])
+            } else {
+                0
+            };
+            let s_od = if r_od < rows {
+                let b = &raw[r_od * layout.row_bytes + blk_off..];
+                u16::from_le_bytes([b[0], b[1]])
+            } else {
+                0
+            };
+            check_f16_scale(s_ev)?;
+            check_f16_scale(s_od)?;
+            let word = u32::from(s_ev) | (u32::from(s_od) << 16);
+            let dst_off = pair * 4;
+            tile_bytes[dst_off..dst_off + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        for half_j in 0..2 {
+            let src_half_off = blk_off + 2 + half_j * 16;
+            for lane in 0..64 {
+                let r = r_base + lane;
+                let dst_off = 128 + (half_j * 64 + lane) * 16;
+                if r < rows {
+                    let src_off = r * layout.row_bytes + src_half_off;
+                    tile_bytes[dst_off..dst_off + 16]
+                        .copy_from_slice(&raw[src_off..src_off + 16]);
+                } else {
+                    tile_bytes[dst_off..dst_off + 16].copy_from_slice(&[0_u8; 16]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn repack_ptq1_row_group_bytes(
+    raw: &[u8],
+    rows: usize,
+    layout: &CoalescedLayout,
+    rg: usize,
+    rg_bytes: &mut [u8],
+) -> Result<(), Error> {
+    let r_base = rg * 64;
+    let tile_bytes_len = layout.tile_words * 4;
+    for (blk, tile_bytes) in rg_bytes.chunks_exact_mut(tile_bytes_len).enumerate() {
+        let blk_off = blk * PTQ1_BLOCK_BYTES;
+        for lane in 0..64 {
+            let r = r_base + lane;
+            if r >= rows {
+                break;
+            }
+            let off = r * layout.row_bytes + blk_off;
+            check_f16_scale(u16::from_le_bytes([raw[off + 26], raw[off + 27]]))?;
+        }
+        for w_idx in 0..7 {
+            let src_w_off = blk_off + w_idx * 4;
+            for lane in 0..64 {
+                let r = r_base + lane;
+                let dst_off = (w_idx * 64 + lane) * 4;
+                if r < rows {
+                    let src_off = r * layout.row_bytes + src_w_off;
+                    tile_bytes[dst_off..dst_off + 4].copy_from_slice(&raw[src_off..src_off + 4]);
+                } else {
+                    tile_bytes[dst_off..dst_off + 4].copy_from_slice(&[0_u8; 4]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Validate scales while reading the packed blocks; writes every byte sequentially forward without
+// pre-zeroing the destination or reading back from mapped GPU memory.
+pub(crate) fn repack_coalesced_into_bytes(
+    kind: u32,
+    raw: &[u8],
+    cols: usize,
+    rows: usize,
+    dst_bytes: &mut [u8],
+) -> Result<(), Error> {
+    let layout = coalesced_layout(kind, cols, rows)?;
+    let expected_raw_bytes = rows
+        .checked_mul(layout.row_bytes)
+        .ok_or_else(|| Error::ResourceLimit("coalesced raw byte count overflow".to_owned()))?;
+    if raw.len() != expected_raw_bytes {
+        return Err(Error::InvalidInput(format!(
+            "coalesced raw byte length {} != expected {expected_raw_bytes}",
+            raw.len()
+        )));
+    }
+    let expected_dst_bytes = u32_slice_bytes_usize(layout.total_words)?;
+    if dst_bytes.len() != expected_dst_bytes {
+        return Err(Error::InvalidInput(format!(
+            "coalesced destination byte length {} != expected {expected_dst_bytes}",
+            dst_bytes.len()
+        )));
+    }
+    let rg_byte_len = u32_slice_bytes_usize(layout.rg_words)?;
+    let is_ptq1 = kind == KIND_PTQ1;
+    let workers = if layout.row_groups >= 8 {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(8)
+            .min(layout.row_groups)
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        for (rg, rg_slice) in dst_bytes.chunks_exact_mut(rg_byte_len).enumerate() {
+            if is_ptq1 {
+                repack_ptq1_row_group_bytes(raw, rows, &layout, rg, rg_slice)?;
+            } else {
+                repack_scale_and_32b_row_group_bytes(raw, rows, &layout, rg, rg_slice)?;
+            }
+        }
+        return Ok(());
+    }
+
+    let rgs_per_worker = layout.row_groups.div_ceil(workers);
+    let worker_chunk_bytes = rgs_per_worker
+        .checked_mul(rg_byte_len)
+        .ok_or_else(|| Error::ResourceLimit("coalesced worker chunk overflow".to_owned()))?;
+    let abort = AtomicBool::new(false);
+    let mut worker_results: Vec<Result<(), Error>> = Vec::with_capacity(workers);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for (worker_idx, chunk) in dst_bytes.chunks_mut(worker_chunk_bytes).enumerate() {
+            let rg_base = worker_idx * rgs_per_worker;
+            let layout_ref = &layout;
+            let abort_ref = &abort;
+            handles.push(scope.spawn(move || -> Result<(), Error> {
+                for (local_rg, rg_slice) in chunk.chunks_exact_mut(rg_byte_len).enumerate() {
+                    if abort_ref.load(AtomicOrdering::Relaxed) {
+                        return Ok(());
+                    }
+                    let rg = rg_base + local_rg;
+                    let res = if is_ptq1 {
+                        repack_ptq1_row_group_bytes(raw, rows, layout_ref, rg, rg_slice)
+                    } else {
+                        repack_scale_and_32b_row_group_bytes(raw, rows, layout_ref, rg, rg_slice)
+                    };
+                    if let Err(err) = res {
+                        abort_ref.store(true, AtomicOrdering::Relaxed);
+                        return Err(err);
+                    }
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            let joined = handle.join().unwrap_or_else(|_| {
+                Err(Error::InvalidInput(
+                    "repack worker thread panicked".to_owned(),
+                ))
+            });
+            worker_results.push(joined);
+        }
+    });
+
+    for res in worker_results {
+        res?;
+    }
+    Ok(())
+}
+
+// Validate scales while reading the packed blocks. Scalar reference retained for unit tests.
+#[cfg(test)]
 pub(crate) fn repack_coalesced_into(
     kind: u32,
     raw: &[u8],
@@ -3247,6 +3593,7 @@ pub(crate) fn repack_coalesced_into(
     }
 }
 
+#[cfg(test)]
 fn repack_scale_and_32b_coalesced_64(
     raw: &[u8],
     cols: usize,
@@ -3332,6 +3679,7 @@ fn repack_scale_and_32b_coalesced_64(
     Ok(())
 }
 
+#[cfg(test)]
 fn repack_pq2_coalesced_64(
     raw: &[u8],
     cols: usize,
@@ -3341,6 +3689,7 @@ fn repack_pq2_coalesced_64(
     repack_scale_and_32b_coalesced_64(raw, cols, rows, 128, PQ2_COALESCED_TILE_WORDS, dst)
 }
 
+#[cfg(test)]
 fn repack_q8_0_coalesced_64(
     raw: &[u8],
     cols: usize,
@@ -3350,6 +3699,7 @@ fn repack_q8_0_coalesced_64(
     repack_scale_and_32b_coalesced_64(raw, cols, rows, 32, Q8_0_COALESCED_TILE_WORDS, dst)
 }
 
+#[cfg(test)]
 fn repack_ptq1_coalesced_64(
     raw: &[u8],
     cols: usize,
@@ -4357,5 +4707,62 @@ mod tests {
                 "block bounds must fit shader i32 accumulator and exact binary32 conversion"
             );
         }
+    }
+
+    #[test]
+    fn repack_coalesced_into_bytes_matches_scalar_reference_and_rejects_mid_nan() -> Result<(), Error>
+    {
+        for (kind, block_cols, block_bytes, scale_offset) in [
+            (KIND_PQ2, 128_usize, PQ2_BLOCK_BYTES, 0_usize),
+            (KIND_PTQ1, 128_usize, PTQ1_BLOCK_BYTES, 26_usize),
+            (KIND_Q8_0, 32_usize, Q8_0_BLOCK_BYTES, 0_usize),
+        ] {
+            let blocks_per_row = 2_usize;
+            let cols = block_cols * blocks_per_row;
+            // Test both aligned multi-worker (`row_groups == 8`) and partial tail (`row_groups == 9`).
+            for rows in [512_usize, 520_usize] {
+                let row_bytes = blocks_per_row * block_bytes;
+                let mut raw = vec![0_u8; rows * row_bytes];
+                for r in 0..rows {
+                    for blk in 0..blocks_per_row {
+                        let off = r * row_bytes + blk * block_bytes;
+                        for (idx, byte) in raw[off..off + block_bytes].iter_mut().enumerate() {
+                            *byte = u8::try_from((r * 13 + blk * 7 + idx * 3) % 251).unwrap_or(0);
+                        }
+                        // Force finite non-NaN F16 scale (`0x3C00..0x3FFF`).
+                        let scale_bits =
+                            u16::try_from(0x3C00 + ((r + blk) & 0x3FF)).unwrap_or(0x3C00);
+                        raw[off + scale_offset..off + scale_offset + 2]
+                            .copy_from_slice(&scale_bits.to_le_bytes());
+                    }
+                }
+
+                let mut scalar_words = Vec::new();
+                repack_coalesced_into(kind, &raw, cols, rows, &mut scalar_words)?;
+                let mut scalar_bytes = Vec::with_capacity(scalar_words.len() * 4);
+                for word in scalar_words {
+                    scalar_bytes.extend_from_slice(&word.to_le_bytes());
+                }
+
+                let word_count = repack_coalesced_word_count(kind, cols, rows)?;
+                let mut parallel_bytes = vec![0xAA_u8; word_count * 4];
+                repack_coalesced_into_bytes(kind, &raw, cols, rows, &mut parallel_bytes)?;
+                assert_eq!(
+                    parallel_bytes, scalar_bytes,
+                    "byte-for-byte mismatch for kind={kind} rows={rows}"
+                );
+
+                // Inject mid-tensor NaN F16 scale (`0x7E00`) in row-group 4 and ensure error abort.
+                let nan_row = 4 * 64 + 17;
+                let nan_off = nan_row * row_bytes + block_bytes + scale_offset;
+                raw[nan_off..nan_off + 2].copy_from_slice(&0x7E00_u16.to_le_bytes());
+                let mut err_bytes = vec![0_u8; word_count * 4];
+                assert!(matches!(
+                    repack_coalesced_into_bytes(kind, &raw, cols, rows, &mut err_bytes),
+                    Err(Error::InvalidInput(msg)) if msg == "quantized weight block has non-finite f16 scale"
+                ));
+            }
+        }
+        Ok(())
     }
 }

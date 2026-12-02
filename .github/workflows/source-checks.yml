@@ -97,7 +97,7 @@ jobs:
           "$RUNNER_TEMP/rumdl-bin/rumdl" fmt --check --no-cache .
   standards:
     needs: changes
-    if: github.ref == 'refs/heads/main' && needs.changes.outputs.standards == 'true'
+    if: needs.changes.outputs.standards == 'true'
     runs-on: windows-11-arm
     timeout-minutes: 15
     steps:
@@ -135,7 +135,7 @@ jobs:
   probe:
     name: Compiler acceptance probes
     needs: changes
-    if: github.ref == 'refs/heads/main' && needs.changes.outputs.probe == 'true'
+    if: needs.changes.outputs.probe == 'true'
     runs-on: windows-11-arm
     timeout-minutes: 10
     steps:
@@ -185,7 +185,7 @@ jobs:
           if-no-files-found: error
   compatibility:
     name: compatibility
-    if: always() && github.ref == 'refs/heads/main' && needs.changes.outputs.probe == 'true'
+    if: always() && needs.changes.outputs.probe == 'true'
     needs: [changes, probe]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5

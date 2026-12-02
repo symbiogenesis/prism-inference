@@ -609,12 +609,13 @@ fn source_plan(mut plan: Plan, event: &str, reference: &str) -> Plan {
         plan.full = true;
         plan.reason = "shared source-check workflow or helper input".into();
     }
-    let main = reference == "refs/heads/main" && event != "pull_request";
+    let owner_branch = (event == "push" && reference == "refs/heads/main")
+        || (event == "workflow_dispatch" && reference.starts_with("refs/heads/"));
     plan.groups = SOURCE_GROUPS
         .iter()
         .map(|&(name, patterns)| {
             let eligible = match name {
-                "standards" | "probe" => main,
+                "standards" | "probe" => owner_branch,
                 "parity" => matches!(event, "pull_request" | "workflow_dispatch"),
                 _ => true,
             };
@@ -855,6 +856,11 @@ mod tests {
         let push = plan("push", "refs/heads/main");
         assert!(push.groups["probe"]);
         assert!(!push.groups["parity"]);
+        let candidate = plan("workflow_dispatch", "refs/heads/ci/candidate");
+        assert!(candidate.groups.values().all(|&selected| selected));
+        let tag = plan("workflow_dispatch", "refs/tags/v1.0.0");
+        assert!(!tag.groups["standards"]);
+        assert!(!tag.groups["probe"]);
     }
 
     #[test]

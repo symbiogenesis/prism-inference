@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'push' }}
 jobs:
   changes:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     outputs:
@@ -53,7 +53,7 @@ jobs:
   windows:
     name: windows / ${{ matrix.target }} / ${{ matrix.lane }}
     needs: changes
-    if: github.ref == 'refs/heads/main' && needs.changes.outputs.windows == 'true'
+    if: needs.changes.outputs.windows == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
@@ -341,7 +341,7 @@ jobs:
           path: ${{ env.PRISM_CHECK_EVIDENCE }}
           if-no-files-found: error
   mutations:
-    if: github.ref == 'refs/heads/main' && needs.changes.outputs.mutations == 'true'
+    if: needs.changes.outputs.mutations == 'true'
     needs: changes
     runs-on: windows-11-arm
     timeout-minutes: 35
@@ -375,7 +375,7 @@ jobs:
           path: ${{ env.PRISM_MUTATION_EVIDENCE }}
           if-no-files-found: error
   rust-regression:
-    if: github.ref == 'refs/heads/main' && needs.changes.outputs.conformance == 'true'
+    if: needs.changes.outputs.conformance == 'true'
     needs: changes
     runs-on: windows-11-arm
     timeout-minutes: 10
@@ -414,6 +414,7 @@ jobs:
           $command = Join-Path $env:CARGO_TARGET_DIR "$env:CARGO_BUILD_TARGET/debug/prism-ci-command.exe"
           & $command --label 'Foundation Cargo build' -- cargo +nightly-2026-11-09-aarch64-pc-windows-msvc build --locked --release --package prism-inference --example upstream_prism
       - name: Require every selected runtime regression
+        id: runtime-control
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
@@ -421,7 +422,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           & (Join-Path $env:CARGO_TARGET_DIR "$env:CARGO_BUILD_TARGET/debug/prism-runtime-regression.exe") --harness (Join-Path $env:CARGO_TARGET_DIR 'aarch64-pc-windows-msvc/release/examples/upstream_prism.exe') --evidence (Join-Path $env:RUNNER_TEMP 'Prism-RuntimeRegression')
       - name: Retain compact regression results and failure logs
-        if: always()
+        if: always() && steps.runtime-control.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prism-runtime-regression-${{ github.sha }}-${{ github.run_id }}
@@ -429,7 +430,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   codec-native:
-    if: github.ref == 'refs/heads/main' && needs.changes.outputs.codec == 'true'
+    if: needs.changes.outputs.codec == 'true'
     needs: changes
     runs-on: windows-11-arm
     timeout-minutes: 15
@@ -500,7 +501,7 @@ jobs:
   source-package:
     name: package / ${{ matrix.target }}
     needs: changes
-    if: github.ref == 'refs/heads/main' && needs.changes.outputs.package == 'true'
+    if: needs.changes.outputs.package == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
@@ -577,7 +578,7 @@ jobs:
   cross-native-arm64:
     name: Native ARM64 cross-target lint / Linux host
     needs: changes
-    if: github.ref == 'refs/heads/main' && needs.changes.outputs.hexagon == 'true'
+    if: needs.changes.outputs.hexagon == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -625,7 +626,7 @@ jobs:
           cargo "+$toolchain" clippy --manifest-path $manifest --target-dir $target --locked --release -p bonsai-hexagon-native --all-targets -- -D warnings
 
   foundation:
-    if: always() && github.ref == 'refs/heads/main'
+    if: always() && needs.changes.result != 'skipped'
     needs: [changes, windows, mutations, rust-regression, codec-native, source-package, cross-native-arm64]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 2

@@ -59,6 +59,8 @@ function Assert-OmitsText {
 
 $foundation = Read-Workflow 'foundation'
 $bundle = Read-Workflow 'foundation-bundle'
+$changes = Get-WorkflowJob $foundation 'changes'
+Assert-ContainsText $changes @("if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')")
 $windows = Get-WorkflowJob $foundation 'windows'
 $mutations = Get-WorkflowJob $foundation 'mutations'
 $aggregate = Get-WorkflowJob $foundation 'foundation'
@@ -108,7 +110,7 @@ Assert-ContainsText (Get-WorkflowStep $windows 'Check the row-parallel feature a
     '--lib native_child::tests::', '--lib native_backend::tests::private_readiness_reports_engine_worker_budget_and_rejects_invalid_counts -- --exact'
 )
 Assert-ContainsText $mutations @(
-    "if: github.ref == 'refs/heads/main' && needs.changes.outputs.mutations == 'true'", 'needs: changes',
+    "if: needs.changes.outputs.mutations == 'true'", 'needs: changes',
     'runs-on: windows-11-arm', 'CARGO_BUILD_TARGET: aarch64-pc-windows-msvc', 'nightly-2026-11-09-aarch64-pc-windows-msvc'
 )
 Assert-ContainsText (Get-WorkflowStep $mutations 'Verify immutable reference fixtures and kill the bounded mutation catalog') @(

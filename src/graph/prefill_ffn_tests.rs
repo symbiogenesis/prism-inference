@@ -3099,6 +3099,41 @@ fn multi_rank_writer_basis_uses_unrotated_activations_across_all_five_npu_friend
     Ok(())
 }
 
+fn build_five_family_hadamard_four_layer_pq2_model() -> Model {
+    let mut model = build_five_family_unit_sign_four_layer_pq2_model();
+    let mixed_signs: Vec<i32> = (0..128_usize)
+        .map(|i| if (i * 5 + i / 4) % 3 == 0 { -1 } else { 1 })
+        .collect();
+    model.metadata.insert(
+        "prism.hadamard.sign_values".to_owned(),
+        MetadataValue::from(mixed_signs),
+    );
+    model.identity = "four-layer-five-family-hadamard-pq2".to_owned();
+    model
+}
+
+fn build_five_family_unit_sign_four_layer_pq2_model() -> Model {
+    let mut model = build_sparse_heterogeneous_four_layer_pq2_model();
+    model.metadata.insert(
+        "prism.hadamard.weight_names".to_owned(),
+        MetadataValue::from(vec![
+            "blk.0.ffn_down.weight",
+            "blk.1.ffn_down.weight",
+            "blk.2.ffn_down.weight",
+            "blk.3.ffn_down.weight",
+            "blk.0.ssm_out.weight",
+            "blk.1.ssm_out.weight",
+            "blk.2.ssm_out.weight",
+            "blk.3.attn_q.weight",
+            "blk.3.attn_k.weight",
+            "blk.3.attn_v.weight",
+            "blk.3.attn_output.weight",
+        ]),
+    );
+    model.identity = "four-layer-five-family-unit-sign-hadamard-pq2".to_owned();
+    model
+}
+
 fn build_five_family_full_graph_adapter(base: &Model) -> Result<MultiRankAdapter> {
     let f16_bytes = |vals: &[f32]| -> crate::model::TensorBytes {
         vals.iter()
@@ -3196,10 +3231,23 @@ fn five_family_hadamard_four_layer_graph_preserves_zero_state_identity_and_rollb
     use super::super::{KvCachePolicy, Qwen35};
     use crate::Decoder as _;
 
-    let base_model = build_sparse_heterogeneous_four_layer_pq2_model();
+    let base_model = build_five_family_hadamard_four_layer_pq2_model();
     let adapter = build_five_family_full_graph_adapter(&base_model)?;
     assert_eq!(adapter.max_rank(), 4);
     assert!(!adapter.has_target("blk.1.ffn_down.weight"));
+    let expected_bytes: usize = [
+        (128_usize, 128_usize, 2_usize),
+        (128, 128, 3),
+        (128, 128, 2),
+        (128, 256, 3),
+        (128, 128, 2),
+        (128, 128, 4),
+        (128, 128, 3),
+    ]
+    .into_iter()
+    .map(|(in_f, out_f, r)| (in_f * r + r * out_f) * 2)
+    .sum();
+    assert_eq!(adapter.storage_bytes(), expected_bytes);
 
     for backend in [
         MatvecBackend::Scalar,
@@ -3207,7 +3255,7 @@ fn five_family_hadamard_four_layer_graph_preserves_zero_state_identity_and_rollb
         MatvecBackend::ExperimentalNeon,
     ] {
         let absent = Qwen35::with_adapters_and_kv(
-            build_sparse_heterogeneous_four_layer_pq2_model(),
+            build_five_family_hadamard_four_layer_pq2_model(),
             32,
             64 * 1024 * 1024,
             backend,
@@ -3215,7 +3263,7 @@ fn five_family_hadamard_four_layer_graph_preserves_zero_state_identity_and_rollb
             KvCachePolicy::F16,
         )?;
         let zero = Qwen35::with_adapters_and_kv(
-            build_sparse_heterogeneous_four_layer_pq2_model(),
+            build_five_family_hadamard_four_layer_pq2_model(),
             32,
             64 * 1024 * 1024,
             backend,
@@ -3223,7 +3271,7 @@ fn five_family_hadamard_four_layer_graph_preserves_zero_state_identity_and_rollb
             KvCachePolicy::F16,
         )?;
         let active = Qwen35::with_adapters_and_kv(
-            build_sparse_heterogeneous_four_layer_pq2_model(),
+            build_five_family_hadamard_four_layer_pq2_model(),
             32,
             64 * 1024 * 1024,
             backend,
@@ -3270,7 +3318,7 @@ fn five_family_hadamard_four_layer_graph_preserves_zero_state_identity_and_rollb
         );
 
         let mut active_tiled = Qwen35::with_adapters_and_kv(
-            build_sparse_heterogeneous_four_layer_pq2_model(),
+            build_five_family_hadamard_four_layer_pq2_model(),
             32,
             64 * 1024 * 1024,
             backend,
@@ -3290,7 +3338,7 @@ fn five_family_hadamard_four_layer_graph_preserves_zero_state_identity_and_rollb
         assert_eq!(active_tiled_state, active_seq_state);
 
         let mut rollback_graph = Qwen35::with_adapters_and_kv(
-            build_sparse_heterogeneous_four_layer_pq2_model(),
+            build_five_family_hadamard_four_layer_pq2_model(),
             32,
             64 * 1024 * 1024,
             backend,
@@ -3305,7 +3353,7 @@ fn five_family_hadamard_four_layer_graph_preserves_zero_state_identity_and_rollb
         let restored_state = snapshot_graph_state_bits(&rollback_graph)?;
 
         let mut fresh_graph = Qwen35::with_adapters_and_kv(
-            build_sparse_heterogeneous_four_layer_pq2_model(),
+            build_five_family_hadamard_four_layer_pq2_model(),
             32,
             64 * 1024 * 1024,
             backend,
@@ -3325,4 +3373,138 @@ fn five_family_hadamard_four_layer_graph_preserves_zero_state_identity_and_rollb
     }
 
     Ok(())
+}
+
+type StateBits = Vec<(usize, super::super::StateComponent, Vec<u32>)>;
+
+fn eval_three_tokens_and_snapshot(
+    mut graph: super::super::Qwen35,
+    executor: Option<Box<dyn crate::kernels::Pq2ProjectionExecutor + Send>>,
+) -> Result<(Vec<f32>, StateBits, super::super::FusionStatistics)> {
+    use crate::Decoder as _;
+
+    if let Some(exec) = executor {
+        graph.set_projection_executor(Some(exec));
+    }
+    graph.ingest(0)?;
+    graph.ingest(1)?;
+    let logits = graph.evaluate(2)?;
+    let state = snapshot_graph_state_bits(&graph)?;
+    let fusions = graph.fusion_statistics();
+    Ok((logits, state, fusions))
+}
+
+fn verify_five_family_external_ffn_model(
+    build_model: fn() -> Model,
+    expected_zero: (u64, u64),
+    expected_active: (u64, u64),
+    label: &str,
+) -> Result<()> {
+    use super::super::{KvCachePolicy, Qwen35};
+    use crate::Decoder as _;
+
+    let base_model = build_model();
+    let adapter = build_five_family_full_graph_adapter(&base_model)?;
+    let geometry = Geometry {
+        embedding: 128,
+        feed_forward: 128,
+        heads: 1,
+        kv_heads: 1,
+        head: 128,
+        rope: 64,
+        rope_sections: [32, 0, 0, 0],
+        rope_base: 10_000.0,
+        epsilon: 1e-6,
+        ssm_head: 128,
+        ssm_keys: 1,
+        ssm_values: 1,
+        convolution: 4,
+    };
+    let make_exec = || -> Result<Box<dyn crate::kernels::Pq2ProjectionExecutor + Send>> {
+        Ok(Box::new(RecordingFfnExecutor {
+            arithmetic: Arithmetic::Source,
+            transforms: Transforms::read(&base_model, &geometry, 4, 4)?,
+            geometry: geometry.clone(),
+            allow_chain_lora: true,
+            chain_calls: 0,
+            swiglu_calls: 0,
+            project_calls: 0,
+        }))
+    };
+    let make_graph = |mr: Option<(MultiRankAdapter, f32)>| -> Result<Qwen35> {
+        Qwen35::with_adapters_and_kv(
+            build_model(),
+            32,
+            64 * 1024 * 1024,
+            MatvecBackend::Scalar,
+            mr,
+            KvCachePolicy::F16,
+        )
+    };
+
+    let (absent_cpu_logits, absent_cpu_state, _) =
+        eval_three_tokens_and_snapshot(make_graph(None)?, None)?;
+    let (zero_exec_logits, zero_exec_state, zero_fusions) =
+        eval_three_tokens_and_snapshot(make_graph(Some((adapter.clone(), 0.0)))?, Some(make_exec()?))?;
+    assert_eq!(zero_fusions.external_ffn_chain.completed, expected_zero.0);
+    assert_eq!(zero_fusions.external_ffn_swiglu.completed, expected_zero.1);
+    same_bits(
+        &zero_exec_logits,
+        &absent_cpu_logits,
+        &format!("{label} external FFN scale=0.0 vs absent CPU logits"),
+    );
+    assert_eq!(zero_exec_state, absent_cpu_state);
+
+    let (active_cpu_logits, active_cpu_state, _) =
+        eval_three_tokens_and_snapshot(make_graph(Some((adapter.clone(), 1.0)))?, None)?;
+    let (active_exec_logits, active_exec_state, active_fusions) =
+        eval_three_tokens_and_snapshot(make_graph(Some((adapter.clone(), 1.0)))?, Some(make_exec()?))?;
+    assert_eq!(active_fusions.external_ffn_chain.completed, expected_active.0);
+    assert_eq!(active_fusions.external_ffn_swiglu.completed, expected_active.1);
+    same_bits(
+        &active_exec_logits,
+        &active_cpu_logits,
+        &format!("{label} external FFN scale=1.0 vs active CPU logits"),
+    );
+    assert_eq!(active_exec_state, active_cpu_state);
+
+    let mut rollback_exec = make_graph(Some((adapter.clone(), 1.0)))?;
+    rollback_exec.set_projection_executor(Some(make_exec()?));
+    rollback_exec.ingest(0)?;
+    let checkpoint = rollback_exec.checkpoint()?;
+    let _provisional = rollback_exec.evaluate(1)?;
+    rollback_exec.restore(&checkpoint)?;
+    let restored_logits = rollback_exec.evaluate(2)?;
+    let restored_state = snapshot_graph_state_bits(&rollback_exec)?;
+
+    let mut fresh_exec = make_graph(Some((adapter, 1.0)))?;
+    fresh_exec.set_projection_executor(Some(make_exec()?));
+    fresh_exec.ingest(0)?;
+    let fresh_logits = fresh_exec.evaluate(2)?;
+    let fresh_state = snapshot_graph_state_bits(&fresh_exec)?;
+
+    same_bits(
+        &restored_logits,
+        &fresh_logits,
+        &format!("{label} external FFN rollback vs fresh logits"),
+    );
+    assert_eq!(restored_state, fresh_state);
+    Ok(())
+}
+
+#[test]
+fn five_family_hadamard_external_ffn_fusion_preserves_chain_swiglu_and_rollback() -> Result<()> {
+    // ingest(0) and ingest(1) run FFN on layers 0..2 (KV-only on layer 3); evaluate(2) runs all 4 layers (3 + 3 + 4 = 10).
+    verify_five_family_external_ffn_model(
+        build_five_family_hadamard_four_layer_pq2_model,
+        (0, 10),
+        (0, 10),
+        "5-family mixed-sign Hadamard",
+    )?;
+    verify_five_family_external_ffn_model(
+        build_five_family_unit_sign_four_layer_pq2_model,
+        (10, 0),
+        (3, 7),
+        "5-family unit-sign Hadamard",
+    )
 }

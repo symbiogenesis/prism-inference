@@ -3142,16 +3142,7 @@ mod tests {
             let mut ack = [0_u8; 8];
             c_to_p_r.read_exact(&mut ack)?;
             for (slot, byte_len, sha256) in frames {
-                let handle = 0x2000_u64 + u64::from(slot) * 4;
-                let mut frame = Vec::with_capacity(9 + 52);
-                frame.extend_from_slice(&0_u32.to_be_bytes());
-                frame.push(6_u8); // KIND_VERIFIED_SECTION
-                frame.extend_from_slice(&52_u32.to_be_bytes());
-                frame.extend_from_slice(&slot.to_le_bytes());
-                frame.extend_from_slice(&handle.to_le_bytes());
-                frame.extend_from_slice(&byte_len.to_le_bytes());
-                frame.extend_from_slice(&sha256);
-                p_to_c_w.write_all(&frame)?;
+                crate::broker_pipe::write_test_section(&mut p_to_c_w, slot, byte_len, sha256)?;
             }
             p_to_c_w.flush()?;
             Ok(())
@@ -3201,7 +3192,7 @@ mod tests {
         if !bonsai_windows_credentials::is_app_container()? {
             assert!(verify_broker_pipe_sections(&endpoint, &cfg, 3).is_err());
         }
-        let mut attested = verify_broker_pipe_sections_attested(&endpoint, &cfg, 3)?;
+        let attested = verify_broker_pipe_sections_attested(&endpoint, &cfg, 3)?;
         assert_eq!(attested.model.slot, 0);
         assert_eq!(attested.model.byte_len, expected[0].1);
         assert_eq!(
@@ -3218,13 +3209,7 @@ mod tests {
                 .map(|item| (item.slot, item.byte_len)),
             Some((2, expected[2].1))
         );
-        attested.model.handle = 0;
-        if let Some(ref mut d) = attested.daisyrose {
-            d.handle = 0;
-        }
-        if let Some(ref mut m) = attested.mmproj {
-            m.handle = 0;
-        }
+        drop(attested);
 
         // 2. Digest mismatch in slot 1 fails closed.
         let mut bad_digest = expected;

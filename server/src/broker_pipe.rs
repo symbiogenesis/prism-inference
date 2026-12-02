@@ -273,6 +273,8 @@ pub struct VerifiedSectionDescriptor {
 
 struct SectionState {
     sections: Vec<VerifiedSectionDescriptor>,
+    // Keep the identities after sealing or transferring their ownership.
+    accepted_handles: [u64; MAX_VERIFIED_SECTIONS],
     sealed: bool,
     ready: bool,
     reader_closed: bool,
@@ -288,6 +290,7 @@ impl SectionShared {
         Arc::new(Self {
             state: Mutex::new(SectionState {
                 sections: Vec::new(),
+                accepted_handles: [0; MAX_VERIFIED_SECTIONS],
                 sealed: false,
                 ready: false,
                 reader_closed: false,
@@ -889,6 +892,12 @@ fn handle_verified_section_frame<R: Read>(
     reader.read_exact(&mut payload)?;
     let descriptor = decode_verified_section(&payload)?;
     let mut section_state = lock_unpoisoned(&sections.state);
+    if section_state.accepted_handles.contains(&descriptor.handle) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "verified section handle already transferred",
+        ));
+    }
     if section_state.ready
         || section_state.sealed
         || section_state.sections.len() >= MAX_VERIFIED_SECTIONS
@@ -904,6 +913,8 @@ fn handle_verified_section_frame<R: Read>(
             "rejected verified section descriptor",
         ));
     }
+    let index = section_state.sections.len();
+    section_state.accepted_handles[index] = descriptor.handle;
     section_state.sections.push(descriptor);
     drop(section_state);
     sections.updated.notify_all();
@@ -1150,6 +1161,52 @@ fn run_writer<W: Write>(mut writer: W, outgoing: &Arc<OutgoingQueue>, pool: &Buf
             waker.wake();
         }
     }
+}
+
+// Framing tests may transfer a pipe handle. Mapping and access checks are
+// covered separately by the inherited-section tests in bonsai-native-hash.
+#[cfg(test)]
+pub(super) fn write_test_section(
+    writer: &mut impl Write,
+    slot: u32,
+    byte_len: u64,
+    sha256: [u8; 32],
+) -> io::Result<u64> {
+    #[cfg(windows)]
+    let handle = {
+        use std::os::windows::io::IntoRawHandle;
+        let (reader, _writer) = io::pipe()?;
+        u64::try_from(reader.into_raw_handle().addr()).map_err(io::Error::other)?
+    };
+    #[cfg(not(windows))]
+    let handle = {
+        use std::sync::atomic::AtomicU64;
+        static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+        NEXT_HANDLE.fetch_add(1, Ordering::Relaxed)
+    };
+    let mut frame = [0; FRAME_HEADER_BYTES + VERIFIED_SECTION_PAYLOAD_BYTES];
+    frame[..FRAME_HEADER_BYTES].copy_from_slice(&encode_header(
+        0,
+        KIND_VERIFIED_SECTION,
+        u32::try_from(VERIFIED_SECTION_PAYLOAD_BYTES).map_err(io::Error::other)?,
+    ));
+    frame[FRAME_HEADER_BYTES..]
+        .copy_from_slice(&encode_section_payload(slot, handle, byte_len, sha256));
+    let result = writer.write_all(&frame);
+    if result.is_err() {
+        close_unconsumed_section(handle);
+    }
+    result.map(|()| handle)
+}
+
+#[cfg(test)]
+fn encode_section_payload(slot: u32, handle: u64, byte_len: u64, sha256: [u8; 32]) -> [u8; 52] {
+    let mut out = [0_u8; 52];
+    out[..4].copy_from_slice(&slot.to_le_bytes());
+    out[4..12].copy_from_slice(&handle.to_le_bytes());
+    out[12..20].copy_from_slice(&byte_len.to_le_bytes());
+    out[20..52].copy_from_slice(&sha256);
+    out
 }
 
 #[cfg(test)]
@@ -1425,15 +1482,6 @@ mod tests {
         })
     }
 
-    fn encode_section_payload(slot: u32, handle: u64, byte_len: u64, sha256: [u8; 32]) -> [u8; 52] {
-        let mut out = [0_u8; 52];
-        out[..4].copy_from_slice(&slot.to_le_bytes());
-        out[4..12].copy_from_slice(&handle.to_le_bytes());
-        out[12..20].copy_from_slice(&byte_len.to_le_bytes());
-        out[20..52].copy_from_slice(&sha256);
-        out
-    }
-
     #[test]
     fn verified_section_frames_store_up_to_eight_before_ready_and_preserve_streams()
     -> io::Result<()> {
@@ -1454,11 +1502,9 @@ mod tests {
             let mut expected = Vec::new();
             for idx in 0..MAX_VERIFIED_SECTIONS {
                 let slot = u32::try_from(idx + 1).map_err(io::Error::other)?;
-                let handle = 0x1000_u64 + u64::from(slot) * 4;
                 let byte_len = 4096_u64 * u64::from(slot);
                 let digest = [u8::try_from(idx + 0x10).map_err(io::Error::other)?; 32];
-                let payload = encode_section_payload(slot, handle, byte_len, digest);
-                write_frame(&mut p_to_c_w, 0, KIND_VERIFIED_SECTION, &payload)?;
+                let handle = write_test_section(&mut p_to_c_w, slot, byte_len, digest)?;
                 expected.push(VerifiedSectionDescriptor {
                     slot,
                     handle,
@@ -1474,7 +1520,11 @@ mod tests {
                 (0, KIND_SERVER_READY, Vec::new())
             );
             assert_eq!(endpoint.verified_sections(), expected.as_slice());
-            assert_eq!(endpoint.take_verified_sections(), expected);
+            let taken = endpoint.take_verified_sections();
+            for section in &taken {
+                close_unconsumed_section(section.handle);
+            }
+            assert_eq!(taken, expected);
             assert_eq!(endpoint.verified_sections(), []);
             assert_eq!(endpoint.take_verified_sections(), []);
 
@@ -1546,9 +1596,8 @@ mod tests {
                 let (mut endpoint, _) = ServerEndpoint::from_io(p_to_c_r, c_to_p_w)?;
                 let mut ack = [0_u8; 8];
                 c_to_p_r.read_exact(&mut ack)?;
-                write_frame(&mut p_to_c_w, 0, KIND_VERIFIED_SECTION, &valid)?;
-                let duplicate = encode_section_payload(1, 0x208, 4096, [0xBB; 32]);
-                write_frame(&mut p_to_c_w, 0, KIND_VERIFIED_SECTION, &duplicate)?;
+                write_test_section(&mut p_to_c_w, 1, 8192, [0xAA; 32])?;
+                write_test_section(&mut p_to_c_w, 1, 4096, [0xBB; 32])?;
                 assert!(endpoint.accept().await.is_err());
                 drop(p_to_c_w);
             }
@@ -1564,9 +1613,7 @@ mod tests {
                 c_to_p_r.read_exact(&mut ack)?;
                 for idx in 0..=MAX_VERIFIED_SECTIONS {
                     let slot = u32::try_from(idx + 1).map_err(io::Error::other)?;
-                    let payload =
-                        encode_section_payload(slot, 0x100 + u64::from(slot), 4096, [0xCC; 32]);
-                    write_frame(&mut p_to_c_w, 0, KIND_VERIFIED_SECTION, &payload)?;
+                    write_test_section(&mut p_to_c_w, slot, 4096, [0xCC; 32])?;
                 }
                 assert!(endpoint.accept().await.is_err());
                 drop(p_to_c_w);
@@ -1586,7 +1633,7 @@ mod tests {
                     read_frame(&mut c_to_p_r)?,
                     (0, KIND_SERVER_READY, Vec::new())
                 );
-                write_frame(&mut p_to_c_w, 0, KIND_VERIFIED_SECTION, &valid)?;
+                write_test_section(&mut p_to_c_w, 1, 8192, [0xAA; 32])?;
                 assert!(endpoint.accept().await.is_err());
                 drop(p_to_c_w);
             }

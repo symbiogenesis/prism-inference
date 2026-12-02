@@ -9,13 +9,28 @@ runs:
   using: composite
   steps:
     - uses: ./.github/actions/rust-toolchain
+      id: rust
       with:
         toolchain: nightly-2026-11-09-aarch64-unknown-linux-gnu
         components: ''
+    - name: Reuse the policy compiler outputs and locked Cargo downloads
+      id: policy-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      continue-on-error: true
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ${{ runner.temp }}/Prism-CiPolicy/debug
+        key: prism-ci-policy-v1-${{ steps.rust.outputs.image-identity }}-${{ steps.rust.outputs.compiler-identity }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'rust-toolchain.toml', '.cargo/**', '.github/actions/ci-policy/action.yml', 'tools/source-sanity/**') }}
+        restore-keys: |
+          prism-ci-policy-v1-${{ steps.rust.outputs.image-identity }}-${{ steps.rust.outputs.compiler-identity }}-${{ hashFiles('Cargo.lock') }}-
     - name: Compile the policy helper outside the checkout
       shell: pwsh
       working-directory: ${{ github.workspace }}
       env:
+        CARGO_UNSTABLE_CHECKSUM_FRESHNESS: 'true'
+        CARGO_BUILD_FINGERPRINT: content
         RUN_POLICY_CONTROLS: ${{ inputs.controls }}
       run: |
         Set-StrictMode -Version Latest
@@ -27,3 +42,13 @@ runs:
           cargo +nightly-2026-11-09 test --target-dir $target --locked --offline -p prism-source-sanity --features ci-policy --bin prism-ci-policy --bin prism-foundation-shards
         }
         "PRISM_CI_POLICY=$(Join-Path $target 'debug/prism-ci-policy')" >> $env:GITHUB_ENV
+    - name: Save compiler outputs after running the policy controls
+      if: inputs.controls == 'true' && steps.policy-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      continue-on-error: true
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ${{ runner.temp }}/Prism-CiPolicy/debug
+        key: ${{ steps.policy-cache.outputs.cache-primary-key }}

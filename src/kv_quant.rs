@@ -1440,12 +1440,30 @@ impl Quantizer {
                 scalar::write_code(codes, bit_width, index, code);
             }
         }
-        let scale = match self.identity.version {
-            FITTED_SCALE_VERSION => {
-                fitted_scale::select(&row, codes, self.identity.bits, centroids, scale)
-            }
+        let scale = self.fit_scale_after_pack(&row, codes, centroids, scale);
+        record[..SCALE_BYTES].copy_from_slice(&scale.to_le_bytes());
+        out.copy_from_slice(&record[..self.encoded_len()]);
+        Ok(())
+    }
+
+    fn fit_scale_after_pack(
+        &self,
+        row: &[f32; HEAD_DIM],
+        codes: &mut [u8],
+        centroids: &[f32; 16],
+        scale: f32,
+    ) -> f32 {
+        match self.identity.version {
+            FITTED_SCALE_VERSION => fitted_scale::select_with_mode(
+                row,
+                codes,
+                self.identity.bits,
+                centroids,
+                scale,
+                self.scalar_only,
+            ),
             COOPTIMIZED_SCALE_VERSION => fitted_scale::cooptimize(
-                &row,
+                row,
                 codes,
                 self.identity.bits,
                 centroids,
@@ -1453,10 +1471,7 @@ impl Quantizer {
                 self.scalar_only,
             ),
             _ => scale,
-        };
-        record[..SCALE_BYTES].copy_from_slice(&scale.to_le_bytes());
-        out.copy_from_slice(&record[..self.encoded_len()]);
-        Ok(())
+        }
     }
 
     /// Dot a full-precision, already rotated query with one packed key row.
@@ -1916,12 +1931,19 @@ mod neon_encode_tests {
     #[test]
     fn neon_assisted_encode_matches_scalar_bit_for_bit_across_sweeps() {
         for bits in [Bits::Three, Bits::Four] {
-            for fitted in [false, true] {
+            for version in [1_u32, 2, 3] {
                 let mut native = Quantizer::new(bits, 0x5157_4946_544b_5631);
                 let mut scalar = Quantizer::scalar(bits, 0x5157_4946_544b_5631);
-                if fitted {
-                    native = native.with_fitted_scale();
-                    scalar = scalar.with_fitted_scale();
+                match version {
+                    2 => {
+                        native = native.with_fitted_scale();
+                        scalar = scalar.with_fitted_scale();
+                    }
+                    3 => {
+                        native = native.with_cooptimized_scale();
+                        scalar = scalar.with_cooptimized_scale();
+                    }
+                    _ => {}
                 }
                 let mut state = 0x1357_9bdf_2468_ace0_u64;
                 for case in 0..64 {
@@ -1948,7 +1970,7 @@ mod neon_encode_tests {
                     if res_native.is_ok() {
                         assert_eq!(
                             out_native, out_scalar,
-                            "bits={bits:?} fitted={fitted} case={case}"
+                            "bits={bits:?} version={version} case={case}"
                         );
                     }
                 }

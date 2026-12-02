@@ -99,6 +99,8 @@ pub(super) struct TiledPrefill {
     gdn_conv_outputs: Vec<f32>,
     gdn_head_outputs: Vec<f32>,
     gdn_key_dots: Vec<f32>,
+    packed_encoded_keys: Vec<u8>,
+    packed_encoded_values: Vec<u8>,
     packed_kv: super::quantized_kv::PackedTileScratch,
     six_head: super::attention_six::SixHeadTileScratch,
     chunkwise_gdn: bool,
@@ -230,6 +232,8 @@ impl TiledPrefill {
             gdn_conv_outputs: Vec::new(),
             gdn_head_outputs: Vec::new(),
             gdn_key_dots: Vec::new(),
+            packed_encoded_keys: Vec::new(),
+            packed_encoded_values: Vec::new(),
             packed_kv: super::quantized_kv::PackedTileScratch::default(),
             six_head: super::attention_six::SixHeadTileScratch::default(),
             chunkwise_gdn: false,
@@ -3803,6 +3807,28 @@ fn attend_generic_head_range(
     Ok(())
 }
 
+fn resize_u8_into(count: usize, output: &mut Vec<u8>) -> Result<()> {
+    if output.capacity() < count {
+        output.try_reserve_exact(count - output.len())?;
+    }
+    output.resize(count, 0);
+    Ok(())
+}
+
+struct FusedPackedPrep {
+    key_quantizer: crate::kv_quant::Quantizer,
+    value_quantizer: crate::kv_quant::Quantizer,
+    key_row_bytes: usize,
+    val_row_bytes: usize,
+    key_record_bytes: usize,
+    val_record_bytes: usize,
+    total_key_bytes: usize,
+    total_val_bytes: usize,
+    add_width: usize,
+    key_res: super::quantized_kv::PackedBatchReservation,
+    val_res: super::quantized_kv::PackedBatchReservation,
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -3955,47 +3981,188 @@ fn full_attention_tile(
     // chunks of the two original submissions, including partial final chunks.
     // Query failures must outrank every KV failure. Keep KV failures on the cold
     // path until all queries succeed; only provisional scratch changes here.
-    let key_value_failure = std::sync::Mutex::new(None);
-    tile.projector.row_parallelism().update_triple_chunks(
-        &mut tile.up[..count],
-        1,
-        &mut tile.recurrent_gate[..count],
-        1,
-        &mut tile.beta[..count],
-        1,
-        |base_tok, query_chunk, key_chunk, value_chunk| {
-            normalize_queries(base_tok, query_chunk)?;
-            if let Err(error) = normalize_key_values(base_tok, key_chunk, value_chunk) {
-                let mut failure = key_value_failure
-                    .lock()
-                    .map_err(|_| invalid("prefill attention preparation failure lock poisoned"))?;
-                if failure.as_ref().is_none_or(|&(base, _)| base_tok < base) {
-                    *failure = Some((base_tok, error));
-                }
-            }
-            Ok(())
-        },
-    )?;
-    if let Some((_, error)) = key_value_failure
-        .into_inner()
-        .map_err(|_| invalid("prefill attention preparation failure lock poisoned"))?
+    let fused_packed_meta = if keys.packed.is_some()
+        && values.packed.is_some()
+        && count <= MAX_PREFILL_BLOCK_TOKENS
+        && g.head == crate::kv_quant::HEAD_DIM
     {
-        return Err(error);
-    }
+        super::quantized_kv::begin_prepare_current(keys, values, g.kv_heads)?.map(|targets| {
+            (
+                targets.key_quantizer.clone(),
+                targets.value_quantizer.clone(),
+                targets.key_prepared.len(),
+                targets.value_prepared.len(),
+                targets.key_record_bytes,
+                targets.value_record_bytes,
+            )
+        })
+    } else {
+        None
+    };
+    let fused_packed = if let Some((
+        key_quantizer,
+        value_quantizer,
+        key_row_bytes,
+        val_row_bytes,
+        key_record_bytes,
+        val_record_bytes,
+    )) = fused_packed_meta
+    {
+        let add_width = checked_product(&[count, keys.width])?;
+        if super::checked_sum(keys.len, add_width)? > keys.maximum
+            || super::checked_sum(values.len, add_width)? > values.maximum
+        {
+            return Err(invalid("packed KV append exceeds context bound"));
+        }
+        let total_key_bytes = checked_product(&[count, key_row_bytes])?;
+        let total_val_bytes = checked_product(&[count, val_row_bytes])?;
+        resize_u8_into(total_key_bytes, &mut tile.packed_encoded_keys)?;
+        resize_u8_into(total_val_bytes, &mut tile.packed_encoded_values)?;
+        let key_res = keys
+            .packed
+            .as_mut()
+            .ok_or_else(|| invalid("missing packed tile keys"))?
+            .reserve_batch(count)?;
+        let val_res = values
+            .packed
+            .as_mut()
+            .ok_or_else(|| invalid("missing packed tile values"))?
+            .reserve_batch(count)?;
+        Some(FusedPackedPrep {
+            key_quantizer,
+            value_quantizer,
+            key_row_bytes,
+            val_row_bytes,
+            key_record_bytes,
+            val_record_bytes,
+            total_key_bytes,
+            total_val_bytes,
+            add_width,
+            key_res,
+            val_res,
+        })
+    } else {
+        None
+    };
+    let key_value_failure = std::sync::Mutex::new(None);
+    let fused_committed = if let Some(prep) = fused_packed {
+        tile.projector.row_parallelism().update_quintuple_chunks(
+            &mut tile.up[..count],
+            1,
+            &mut tile.recurrent_gate[..count],
+            1,
+            &mut tile.beta[..count],
+            1,
+            &mut tile.packed_encoded_keys[..prep.total_key_bytes],
+            prep.key_row_bytes,
+            &mut tile.packed_encoded_values[..prep.total_val_bytes],
+            prep.val_row_bytes,
+            |base_tok, query_chunk, key_chunk, value_chunk, key_out_chunk, value_out_chunk| {
+                normalize_queries(base_tok, query_chunk)?;
+                let kv_result = (|| -> Result<()> {
+                    normalize_key_values(base_tok, key_chunk, value_chunk)?;
+                    for (((key_tok, key_out_tok), value_tok), value_out_tok) in key_chunk
+                        .iter()
+                        .zip(key_out_chunk.chunks_exact_mut(prep.key_row_bytes))
+                        .zip(value_chunk.iter())
+                        .zip(value_out_chunk.chunks_exact_mut(prep.val_row_bytes))
+                    {
+                        for ((key_head, out_key), (value_head, out_value)) in key_tok
+                            .chunks_exact(g.head)
+                            .zip(key_out_tok.chunks_exact_mut(prep.key_record_bytes))
+                            .zip(
+                                value_tok
+                                    .chunks_exact(g.head)
+                                    .zip(value_out_tok.chunks_exact_mut(prep.val_record_bytes)),
+                            )
+                        {
+                            prep.key_quantizer.encode(key_head, out_key)?;
+                            prep.value_quantizer.encode(value_head, out_value)?;
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = kv_result {
+                    let mut failure = key_value_failure.lock().map_err(|_| {
+                        invalid("prefill attention preparation failure lock poisoned")
+                    })?;
+                    if failure.as_ref().is_none_or(|&(base, _)| base_tok < base) {
+                        *failure = Some((base_tok, error));
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if let Some((_, error)) = key_value_failure
+            .into_inner()
+            .map_err(|_| invalid("prefill attention preparation failure lock poisoned"))?
+        {
+            return Err(error);
+        }
+        check()?;
+        keys.packed
+            .as_mut()
+            .ok_or_else(|| invalid("missing packed tile keys"))?
+            .commit_batch(
+                &tile.packed_encoded_keys[..prep.total_key_bytes],
+                prep.key_res,
+            );
+        values
+            .packed
+            .as_mut()
+            .ok_or_else(|| invalid("missing packed tile values"))?
+            .commit_batch(
+                &tile.packed_encoded_values[..prep.total_val_bytes],
+                prep.val_res,
+            );
+        keys.len += prep.add_width;
+        values.len += prep.add_width;
+        true
+    } else {
+        tile.projector.row_parallelism().update_triple_chunks(
+            &mut tile.up[..count],
+            1,
+            &mut tile.recurrent_gate[..count],
+            1,
+            &mut tile.beta[..count],
+            1,
+            |base_tok, query_chunk, key_chunk, value_chunk| {
+                normalize_queries(base_tok, query_chunk)?;
+                if let Err(error) = normalize_key_values(base_tok, key_chunk, value_chunk) {
+                    let mut failure = key_value_failure.lock().map_err(|_| {
+                        invalid("prefill attention preparation failure lock poisoned")
+                    })?;
+                    if failure.as_ref().is_none_or(|&(base, _)| base_tok < base) {
+                        *failure = Some((base_tok, error));
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if let Some((_, error)) = key_value_failure
+            .into_inner()
+            .map_err(|_| invalid("prefill attention preparation failure lock poisoned"))?
+        {
+            return Err(error);
+        }
+        false
+    };
     if keys.packed.is_some() || values.packed.is_some() {
         // Encode rotated/quantized K/V rows in parallel and commit pages in
         // exact token order. Every append remains provisional to the
         // layer-major attempt and whole-request checkpoint/rollback contract.
         check()?;
-        super::quantized_kv::prepare_tile_append_parallel_with_scratch(
-            keys,
-            values,
-            &tile.recurrent_gate[..count],
-            &tile.beta[..count],
-            &mut tile.packed_kv,
-            tile.projector.row_parallelism(),
-        )?;
-        check()?;
+        if !fused_committed {
+            super::quantized_kv::prepare_tile_append_parallel_with_scratch(
+                keys,
+                values,
+                &tile.recurrent_gate[..count],
+                &tile.beta[..count],
+                &mut tile.packed_kv,
+                tile.projector.row_parallelism(),
+            )?;
+            check()?;
+        }
         let score_stride = base + count;
         resize_attention_scores(
             count,

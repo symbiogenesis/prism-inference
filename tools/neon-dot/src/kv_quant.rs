@@ -1506,6 +1506,131 @@ pub fn quantize_pack(
     portable_quantize_pack(values, bits, centroids, packed)
 }
 
+/// Unpacks 256 packed 3-bit or 4-bit codes (`96` or `128` bytes) into one byte per coordinate.
+///
+/// Returns `false` without modifying `out` when `bits` or `packed.len()` is invalid.
+#[must_use]
+pub fn unpack_codes(packed: &[u8], bits: u8, out: &mut [u8; DIMENSION]) -> bool {
+    if !matches!((bits, packed.len()), (3, 96) | (4, 128)) {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        return native::unpack_codes(packed, bits, out);
+    }
+    portable_unpack_codes(packed, bits, out);
+    true
+}
+
+/// Packs 256 per-coordinate codes into contiguous 3-bit or 4-bit bytes (`96` or `128` bytes).
+///
+/// Returns `false` without modifying `packed` when `bits`, `packed.len()`, or any code exceeds range.
+#[must_use]
+pub fn pack_codes(unpacked: &[u8; DIMENSION], bits: u8, packed: &mut [u8]) -> bool {
+    if !matches!((bits, packed.len()), (3, 96) | (4, 128)) {
+        return false;
+    }
+    let limit = 1_u8 << bits;
+    if unpacked.iter().any(|&code| code >= limit) {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        return native::pack_codes(unpacked, bits, packed);
+    }
+    portable_pack_codes(unpacked, bits, packed);
+    true
+}
+
+/// Computes exact binary64 scale-fitting targets `f64::from(row[i]) * f64::from(norm_scale)`.
+pub fn precompute_targets(row: &[f32; DIMENSION], norm_scale: f32, targets: &mut [f64; DIMENSION]) {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        native::precompute_targets(row, norm_scale, targets);
+        return;
+    }
+    let scale_f64 = f64::from(norm_scale);
+    for (dst, &value) in targets.iter_mut().zip(row) {
+        *dst = f64::from(value) * scale_f64;
+    }
+}
+
+/// Expands 256 unpacked codebook indices (`0..16`) into their binary32 centroids.
+///
+/// Returns `false` without modifying `out` if any code is `>= 16`.
+#[must_use]
+pub fn lookup_centroids_f32(
+    unpacked_codes: &[u8; DIMENSION],
+    centroids: &[f32; 16],
+    out: &mut [f32; DIMENSION],
+) -> bool {
+    if unpacked_codes.iter().any(|&code| usize::from(code) >= 16) {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        native::lookup_centroids_f32(unpacked_codes, centroids, out);
+        return true;
+    }
+    for (dst, &code) in out.iter_mut().zip(unpacked_codes) {
+        *dst = centroids[usize::from(code)];
+    }
+    true
+}
+
+/// Computes exact binary64 reconstruction deltas `targets[i] - f64::from(scale * centroids[code])`.
+///
+/// Returns `false` without modifying `deltas` if `scale` is nonpositive/nonfinite, `centroids`
+/// contain nonfinite values, any code is `>= 16`, or any `scale * centroid` overflows binary32.
+#[must_use]
+pub fn reconstruction_deltas(
+    targets: &[f64; DIMENSION],
+    unpacked_codes: &[u8; DIMENSION],
+    centroids: &[f32; 16],
+    scale: f32,
+    deltas: &mut [f64; DIMENSION],
+) -> bool {
+    if !scale.is_finite()
+        || scale <= 0.0
+        || !centroids.iter().all(|c| c.is_finite())
+        || unpacked_codes.iter().any(|&code| usize::from(code) >= 16)
+    {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        return native::reconstruction_deltas(targets, unpacked_codes, centroids, scale, deltas);
+    }
+    portable_reconstruction_deltas(targets, unpacked_codes, centroids, scale, deltas)
+}
+
+/// Rescales binary64 targets by `scale` (`vdivq_f64` + round to binary32) and quantizes to
+/// nearest centroids using lowest-code plateau tie-breaking.
+///
+/// Returns `false` without modifying `out_codes` on invalid inputs, binary32 rescaling overflow,
+/// or nonfinite reconstructed `scale * centroid`.
+#[must_use]
+pub fn rescale_and_quantize_ordered(
+    targets: &[f64; DIMENSION],
+    scale: f32,
+    bits: u8,
+    centroids: &[f32; 16],
+    out_codes: &mut [u8; DIMENSION],
+) -> bool {
+    if !matches!(bits, 3 | 4)
+        || !scale.is_finite()
+        || scale <= 0.0
+        || !centroids.iter().all(|c| c.is_finite())
+    {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        return native::rescale_and_quantize_ordered(targets, scale, bits, centroids, out_codes);
+    }
+    portable_rescale_and_quantize_ordered(targets, scale, bits, centroids, out_codes)
+}
+
 fn apply_signs(values: &mut [f32; DIMENSION], negative_signs: &[bool; DIMENSION]) {
     for (value, &negative) in values.iter_mut().zip(negative_signs) {
         *value = f32::from_bits(value.to_bits() ^ (u32::from(negative) << 31));
@@ -2301,6 +2426,148 @@ fn portable_quantize_pack(
     true
 }
 
+fn portable_unpack_codes(packed: &[u8], bits: u8, out: &mut [u8; DIMENSION]) {
+    let bits_usize = usize::from(bits);
+    let mask = (1_u16 << bits) - 1;
+    for (index, dst) in out.iter_mut().enumerate() {
+        let bit = index * bits_usize;
+        let byte = bit / 8;
+        let shift = bit % 8;
+        let low = u16::from(packed[byte]);
+        let high = if shift + bits_usize > 8 {
+            u16::from(packed[byte + 1]) << 8
+        } else {
+            0
+        };
+        let code = ((low | high) >> shift) & mask;
+        *dst = u8::try_from(code).unwrap_or(0);
+    }
+}
+
+fn portable_pack_codes(unpacked: &[u8; DIMENSION], bits: u8, packed: &mut [u8]) {
+    let bits_usize = usize::from(bits);
+    packed.fill(0);
+    for (index, &code) in unpacked.iter().enumerate() {
+        let offset = index * bits_usize;
+        let byte = offset / 8;
+        let shift = offset % 8;
+        packed[byte] |= code << shift;
+        if shift + bits_usize > 8 {
+            packed[byte + 1] |= code >> (8 - shift);
+        }
+    }
+}
+
+fn portable_reconstruction_deltas(
+    targets: &[f64; DIMENSION],
+    unpacked_codes: &[u8; DIMENSION],
+    centroids: &[f32; 16],
+    scale: f32,
+    deltas: &mut [f64; DIMENSION],
+) -> bool {
+    let mut staged = [0.0_f64; DIMENSION];
+    for ((dst, &target), &code) in staged
+        .iter_mut()
+        .zip(targets.iter())
+        .zip(unpacked_codes.iter())
+    {
+        let reconstructed = scale * centroids[usize::from(code)];
+        if !reconstructed.is_finite() {
+            return false;
+        }
+        *dst = target - f64::from(reconstructed);
+    }
+    *deltas = staged;
+    true
+}
+
+#[expect(
+    clippy::float_cmp,
+    reason = "Exact rounded-distance equality identifies the codec's first-code tie plateau."
+)]
+fn portable_nearest_ordered(value: f32, centroids: &[f32; 16], levels: u8) -> u8 {
+    let mut low = 0_u8;
+    let mut high = levels;
+    while low < high {
+        let middle = u8::midpoint(low, high);
+        if centroids[usize::from(middle)] < value {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    let upper = low;
+    let mut code = upper.saturating_sub(1);
+    let mut distance = (value - centroids[usize::from(code)]).abs();
+    if upper < levels {
+        let upper_distance = (value - centroids[usize::from(upper)]).abs();
+        if upper_distance < distance {
+            code = upper;
+            distance = upper_distance;
+        }
+    }
+    if code > 0 && (value - centroids[usize::from(code - 1)]).abs() == distance {
+        low = 0;
+        high = code;
+        while low < high {
+            let middle = u8::midpoint(low, high);
+            if (value - centroids[usize::from(middle)]).abs() > distance {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        code = low;
+    }
+    code
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::as_conversions,
+    reason = "Binary64 division is rounded once to binary32 and its finite range is checked immediately."
+)]
+fn portable_rescale_and_quantize_ordered(
+    targets: &[f64; DIMENSION],
+    scale: f32,
+    bits: u8,
+    centroids: &[f32; 16],
+    out_codes: &mut [u8; DIMENSION],
+) -> bool {
+    let levels = 1_u8 << bits;
+    let ascending = centroids[..usize::from(levels)]
+        .windows(2)
+        .all(|pair| pair[0] < pair[1]);
+    let scale_f64 = f64::from(scale);
+    let mut staged = [0_u8; DIMENSION];
+    for (dst, &target) in staged.iter_mut().zip(targets.iter()) {
+        let rescaled = (target / scale_f64) as f32;
+        if !rescaled.is_finite() {
+            return false;
+        }
+        let code = if ascending {
+            portable_nearest_ordered(rescaled, centroids, levels)
+        } else {
+            let mut best_code = 0_u8;
+            let mut best_dist = (rescaled - centroids[0]).abs();
+            for candidate in 1..levels {
+                let dist = (rescaled - centroids[usize::from(candidate)]).abs();
+                if dist < best_dist {
+                    best_code = candidate;
+                    best_dist = dist;
+                }
+            }
+            best_code
+        };
+        if !(scale * centroids[usize::from(code)]).is_finite() {
+            return false;
+        }
+        *dst = code;
+    }
+    *out_codes = staged;
+    true
+}
+
 fn butterfly(values: &mut [f32; DIMENSION], half: usize) {
     for block in values.chunks_exact_mut(half * 2) {
         let (left, right) = block.split_at_mut(half);
@@ -2333,15 +2600,17 @@ mod native {
     use core::arch::aarch64::{
         float32x4_t, float32x4x4_t, float64x2_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x4_t,
         uint32x4_t, vabdq_f32, vaddq_f32, vaddq_f64, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32,
-        vbslq_f32, vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcltq_f32, vcltq_u32, vcvt_f32_f64,
-        vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f64, vdupq_laneq_f32,
-        vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u32, vdupq_n_u64, vget_low_f32, vld1q_f32,
-        vld1q_s32, vld1q_u8, vld1q_u8_x2, vld1q_u8_x4, vld3q_u8, vld4q_f32, vmaxvq_u32, vminq_u32,
-        vminvq_u32, vmulq_f32, vmulq_f64, vmulq_u32, vorrq_u8, vorrq_u32, vqsubq_u32, vqtbl2q_u8,
-        vqtbl4q_u8, vreinterpretq_f32_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
-        vreinterpretq_u8_u64, vreinterpretq_u16_u8, vreinterpretq_u32_f32, vshlq_n_u8, vshlq_u32,
-        vshrq_n_u8, vsliq_n_u8, vst1q_f32, vst1q_f64, vst4q_f32, vsubq_f32, vzip1q_u8, vzip1q_u16,
-        vzip2q_u8, vzip2q_u16,
+        vbslq_f32, vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcltq_f32, vcltq_u32, vcombine_u16,
+        vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f64,
+        vdupq_laneq_f32, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u32, vdupq_n_u64,
+        vget_high_u16, vget_low_f32, vget_low_u16, vld1_u8, vld1q_f32, vld1q_f64, vld1q_s32,
+        vld1q_u8, vld1q_u8_x2, vld1q_u8_x4, vld3q_u8, vld4q_f32, vmaxvq_u32, vminq_u32, vminvq_u32,
+        vmovl_u8, vmovl_u16, vmulq_f32, vmulq_f64, vmulq_u32, vorrq_u8, vorrq_u32, vqmovn_u16,
+        vqmovn_u32, vqsubq_u32, vqtbl2q_u8, vqtbl4q_u8, vreinterpretq_f32_u8, vreinterpretq_u8_u16,
+        vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_u8, vreinterpretq_u32_f32,
+        vreinterpretq_u32_u8, vshlq_n_u8, vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32,
+        vst1q_f64, vst1q_u8, vst4q_f32, vsubq_f32, vsubq_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_u8,
+        vzip1q_u16, vzip1q_u32, vzip2q_u8, vzip2q_u16, vzip2q_u32,
     };
 
     use super::{
@@ -6478,6 +6747,346 @@ mod native {
         true
     }
 
+    pub(super) fn unpack_codes(packed: &[u8], bits: u8, out: &mut [u8; DIMENSION]) -> bool {
+        if bits == 4 {
+            // SAFETY: caller detects NEON and validates 128-byte 4-bit packed input.
+            unsafe { unpack_codes_4bit_neon(packed, out) }
+        } else {
+            // SAFETY: caller detects NEON and validates 96-byte 3-bit packed input.
+            unsafe { unpack_codes_3bit_neon(packed, out) }
+        }
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    fn unpack_codes_4bit_neon(packed: &[u8], out: &mut [u8; DIMENSION]) {
+        let mask_0f = vdupq_n_u8(0x0f);
+        for (chunk, dst) in packed
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<32>().0)
+        {
+            // SAFETY: `chunk` holds 16 initialized bytes.
+            let bytes = unsafe { vld1q_u8(chunk.as_ptr()) };
+            let lo = vandq_u8(bytes, mask_0f);
+            let hi = vshrq_n_u8::<4>(bytes);
+            let first = vzip1q_u8(lo, hi);
+            let second = vzip2q_u8(lo, hi);
+            // SAFETY: `dst` has 32 writable bytes; writing the first 16.
+            unsafe { vst1q_u8(dst.as_mut_ptr(), first) };
+            // SAFETY: `dst[16..]` has the remaining 16 writable bytes.
+            unsafe { vst1q_u8(dst[16..].as_mut_ptr(), second) };
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn unpack_codes_3bit_neon(packed: &[u8], out: &mut [u8; DIMENSION]) {
+        let mask_1c = vdupq_n_u8(0x1c);
+        for (chunk, dst) in packed
+            .as_chunks::<48>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<128>().0)
+        {
+            let pairs = unpack_3bit_128(chunk, mask_1c);
+            for (pair, sub_dst) in pairs.into_iter().zip(dst.as_chunks_mut::<32>().0) {
+                let p0 = vreinterpretq_u32_u8(pair[0]);
+                let p1 = vreinterpretq_u32_u8(pair[1]);
+                let first = vshrq_n_u8::<2>(vreinterpretq_u8_u32(vzip1q_u32(p0, p1)));
+                let second = vshrq_n_u8::<2>(vreinterpretq_u8_u32(vzip2q_u32(p0, p1)));
+                // SAFETY: `sub_dst` has 32 writable bytes; writing the first 16.
+                unsafe { vst1q_u8(sub_dst.as_mut_ptr(), first) };
+                // SAFETY: `sub_dst[16..]` has the remaining 16 writable bytes.
+                unsafe { vst1q_u8(sub_dst[16..].as_mut_ptr(), second) };
+            }
+        }
+    }
+
+    pub(super) fn pack_codes(unpacked: &[u8; DIMENSION], bits: u8, packed: &mut [u8]) -> bool {
+        if bits == 4 {
+            // SAFETY: caller detects NEON and validates 128-byte output and 4-bit range.
+            unsafe { pack_codes_4bit_neon(unpacked, packed) }
+        } else {
+            // SAFETY: caller detects NEON and validates 96-byte output and 3-bit range.
+            unsafe { pack_codes_3bit_neon(unpacked, packed) }
+        }
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    fn pack_codes_4bit_neon(unpacked: &[u8; DIMENSION], packed: &mut [u8]) {
+        for (src, dst) in unpacked
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .zip(packed.as_chunks_mut::<16>().0)
+        {
+            // SAFETY: `src` holds 32 initialized bytes; loading first 16.
+            let v0 = unsafe { vld1q_u8(src.as_ptr()) };
+            // SAFETY: `src[16..]` holds the remaining 16 bytes.
+            let v1 = unsafe { vld1q_u8(src[16..].as_ptr()) };
+            let even = vuzp1q_u8(v0, v1);
+            let odd = vuzp2q_u8(v0, v1);
+            let bytes = vorrq_u8(even, vshlq_n_u8::<4>(odd));
+            // SAFETY: `dst` has 16 writable bytes.
+            unsafe { vst1q_u8(dst.as_mut_ptr(), bytes) };
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn pack_codes_3bit_neon(unpacked: &[u8; DIMENSION], packed: &mut [u8]) {
+        // SAFETY: `THREE_BIT_PACK_SHIFTS_LO` is a static 4-element initialized array.
+        let sh_lo = unsafe { vld1q_s32(THREE_BIT_PACK_SHIFTS_LO.as_ptr()) };
+        // SAFETY: `THREE_BIT_PACK_SHIFTS_HI` is a static 4-element initialized array.
+        let sh_hi = unsafe { vld1q_s32(THREE_BIT_PACK_SHIFTS_HI.as_ptr()) };
+        for (src, dst) in unpacked
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(packed.as_chunks_mut::<3>().0)
+        {
+            // SAFETY: `src` holds 8 initialized code bytes.
+            let bytes8 = unsafe { vld1_u8(src.as_ptr()) };
+            let wide16 = vmovl_u8(bytes8);
+            let code0 = vmovl_u16(vget_low_u16(wide16));
+            let code1 = vmovl_u16(vget_high_u16(wide16));
+            let packed_word =
+                vaddvq_u32(vorrq_u32(vshlq_u32(code0, sh_lo), vshlq_u32(code1, sh_hi)));
+            dst.copy_from_slice(&packed_word.to_le_bytes()[..3]);
+        }
+    }
+
+    pub(super) fn precompute_targets(
+        row: &[f32; DIMENSION],
+        norm_scale: f32,
+        targets: &mut [f64; DIMENSION],
+    ) {
+        // SAFETY: caller detects NEON and supplies fixed 256-element arrays.
+        unsafe { precompute_targets_neon(row, norm_scale, targets) };
+    }
+
+    #[target_feature(enable = "neon")]
+    fn precompute_targets_neon(
+        row: &[f32; DIMENSION],
+        norm_scale: f32,
+        targets: &mut [f64; DIMENSION],
+    ) {
+        let scale_f64 = vdupq_n_f64(f64::from(norm_scale));
+        for (src, dst) in row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(targets.as_chunks_mut::<4>().0)
+        {
+            // SAFETY: `src` holds 4 initialized binary32 values.
+            let v = unsafe { vld1q_f32(src.as_ptr()) };
+            let lo = vmulq_f64(vcvt_f64_f32(vget_low_f32(v)), scale_f64);
+            let hi = vmulq_f64(vcvt_high_f64_f32(v), scale_f64);
+            // SAFETY: `dst` holds 4 writable binary64 elements; writing lower 2.
+            unsafe { vst1q_f64(dst.as_mut_ptr(), lo) };
+            // SAFETY: `dst[2..]` holds the upper 2 writable binary64 elements.
+            unsafe { vst1q_f64(dst[2..].as_mut_ptr(), hi) };
+        }
+    }
+
+    pub(super) fn lookup_centroids_f32(
+        unpacked_codes: &[u8; DIMENSION],
+        centroids: &[f32; 16],
+        out: &mut [f32; DIMENSION],
+    ) {
+        // SAFETY: caller detects NEON and validates all codes are < 16.
+        unsafe { lookup_centroids_f32_neon(unpacked_codes, centroids, out) };
+    }
+
+    #[target_feature(enable = "neon")]
+    fn lookup_centroids_f32_neon(
+        unpacked_codes: &[u8; DIMENSION],
+        centroids: &[f32; 16],
+        out: &mut [f32; DIMENSION],
+    ) {
+        let table = codebook_bytes(centroids);
+        let offsets = tile_offsets();
+        let mask_3c = vdupq_n_u8(0x3c);
+        for (src, dst) in unpacked_codes
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<16>().0)
+        {
+            // SAFETY: `src` holds 16 initialized code bytes.
+            let codes = unsafe { vld1q_u8(src.as_ptr()) };
+            let scaled = vandq_u8(vshlq_n_u8::<2>(codes), mask_3c);
+            let vecs = expand_4bit_16(scaled, table, offsets);
+            for (t, vec) in vecs.into_iter().enumerate() {
+                // SAFETY: `dst[t * 4..]` holds 4 writable binary32 elements.
+                unsafe { vst1q_f32(dst[t * 4..].as_mut_ptr(), vec) };
+            }
+        }
+    }
+
+    pub(super) fn reconstruction_deltas(
+        targets: &[f64; DIMENSION],
+        unpacked_codes: &[u8; DIMENSION],
+        centroids: &[f32; 16],
+        scale: f32,
+        deltas: &mut [f64; DIMENSION],
+    ) -> bool {
+        // SAFETY: caller detects NEON and validates scale, centroids, and codes < 16.
+        unsafe { reconstruction_deltas_neon(targets, unpacked_codes, centroids, scale, deltas) }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn reconstruction_deltas_neon(
+        targets: &[f64; DIMENSION],
+        unpacked_codes: &[u8; DIMENSION],
+        centroids: &[f32; 16],
+        scale: f32,
+        deltas: &mut [f64; DIMENSION],
+    ) -> bool {
+        let table = codebook_bytes(centroids);
+        let offsets = tile_offsets();
+        let mask_3c = vdupq_n_u8(0x3c);
+        let scale_vec = vdupq_n_f32(scale);
+        let magnitude = vdupq_n_u32(0x7fff_ffff);
+        let infinity = vdupq_n_u32(0x7f80_0000);
+        let mut finite = vdupq_n_u32(u32::MAX);
+        let mut staged = [0.0_f64; DIMENSION];
+
+        for ((src_codes, tgt_chunk), dst_chunk) in unpacked_codes
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(targets.as_chunks::<16>().0)
+            .zip(staged.as_chunks_mut::<16>().0)
+        {
+            // SAFETY: `src_codes` holds 16 initialized code bytes.
+            let codes = unsafe { vld1q_u8(src_codes.as_ptr()) };
+            let scaled = vandq_u8(vshlq_n_u8::<2>(codes), mask_3c);
+            let c_vecs = expand_4bit_16(scaled, table, offsets);
+            for (t, c_vec) in c_vecs.into_iter().enumerate() {
+                let rec = vmulq_f32(scale_vec, c_vec);
+                let abs = vandq_u32(vreinterpretq_u32_f32(rec), magnitude);
+                finite = vandq_u32(finite, vcltq_u32(abs, infinity));
+                let rec_lo = vcvt_f64_f32(vget_low_f32(rec));
+                let rec_hi = vcvt_high_f64_f32(rec);
+                // SAFETY: `tgt_chunk[t * 4..]` holds 4 initialized binary64 values; loading lower 2.
+                let tgt_lo = unsafe { vld1q_f64(tgt_chunk[t * 4..].as_ptr()) };
+                // SAFETY: `tgt_chunk[t * 4 + 2..]` holds the upper 2 binary64 values.
+                let tgt_hi = unsafe { vld1q_f64(tgt_chunk[t * 4 + 2..].as_ptr()) };
+                let d_lo = vsubq_f64(tgt_lo, rec_lo);
+                let d_hi = vsubq_f64(tgt_hi, rec_hi);
+                // SAFETY: `dst_chunk[t * 4..]` holds 4 writable binary64 elements; writing lower 2.
+                unsafe { vst1q_f64(dst_chunk[t * 4..].as_mut_ptr(), d_lo) };
+                // SAFETY: `dst_chunk[t * 4 + 2..]` holds the upper 2 writable binary64 elements.
+                unsafe { vst1q_f64(dst_chunk[t * 4 + 2..].as_mut_ptr(), d_hi) };
+            }
+        }
+        if vminvq_u32(finite) == 0 {
+            return false;
+        }
+        *deltas = staged;
+        true
+    }
+
+    pub(super) fn rescale_and_quantize_ordered(
+        targets: &[f64; DIMENSION],
+        scale: f32,
+        bits: u8,
+        centroids: &[f32; 16],
+        out_codes: &mut [u8; DIMENSION],
+    ) -> bool {
+        if bits == 4 {
+            // SAFETY: caller detects NEON and validates finite positive scale and codebook.
+            unsafe { rescale_and_quantize_ordered_neon::<4>(targets, scale, centroids, out_codes) }
+        } else {
+            // SAFETY: caller detects NEON and validates finite positive scale and 3-bit codebook.
+            unsafe { rescale_and_quantize_ordered_neon::<3>(targets, scale, centroids, out_codes) }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn rescale_and_quantize_ordered_neon<const BITS: u8>(
+        targets: &[f64; DIMENSION],
+        scale: f32,
+        centroids: &[f32; 16],
+        out_codes: &mut [u8; DIMENSION],
+    ) -> bool {
+        let levels = 1_usize << BITS;
+        let ascending = centroids[..levels].windows(2).all(|pair| pair[0] < pair[1]);
+        // SAFETY: `centroids[0..16]` holds sixteen initialized binary32 values.
+        let c0 = unsafe { vld1q_f32(centroids.as_ptr()) };
+        // SAFETY: `centroids[4..8]` holds initialized values within the 16-element array.
+        let c1 = unsafe { vld1q_f32(centroids[4..].as_ptr()) };
+        // SAFETY: `centroids[8..12]` holds initialized values within the 16-element array.
+        let c2 = unsafe { vld1q_f32(centroids[8..].as_ptr()) };
+        // SAFETY: `centroids[12..16]` holds initialized values within the 16-element array.
+        let c3 = unsafe { vld1q_f32(centroids[12..].as_ptr()) };
+        let table4 = codebook_bytes(centroids);
+        let table3 = codebook_bytes_3(centroids);
+        let offsets = tile_offsets();
+        let mul_04 = vdupq_n_u32(0x0404_0404);
+        let scale_f64 = vdupq_n_f64(f64::from(scale));
+        let scale_f32 = vdupq_n_f32(scale);
+        let magnitude = vdupq_n_u32(0x7fff_ffff);
+        let infinity = vdupq_n_u32(0x7f80_0000);
+        let mut finite = vdupq_n_u32(u32::MAX);
+        let mut staged = [0_u8; DIMENSION];
+
+        for (tgt_block, dst_block) in targets
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(staged.as_chunks_mut::<8>().0)
+        {
+            // SAFETY: `tgt_block` holds 8 binary64 elements; loading [0..2].
+            let t0 = unsafe { vld1q_f64(tgt_block.as_ptr()) };
+            // SAFETY: loading [2..4].
+            let t1 = unsafe { vld1q_f64(tgt_block[2..].as_ptr()) };
+            // SAFETY: loading [4..6].
+            let t2 = unsafe { vld1q_f64(tgt_block[4..].as_ptr()) };
+            // SAFETY: loading [6..8].
+            let t3 = unsafe { vld1q_f64(tgt_block[6..].as_ptr()) };
+            let q0 = vdivq_f64(t0, scale_f64);
+            let q1 = vdivq_f64(t1, scale_f64);
+            let q2 = vdivq_f64(t2, scale_f64);
+            let q3 = vdivq_f64(t3, scale_f64);
+            let vals0 = vcvt_high_f32_f64(vcvt_f32_f64(q0), q1);
+            let vals1 = vcvt_high_f32_f64(vcvt_f32_f64(q2), q3);
+            let abs0 = vandq_u32(vreinterpretq_u32_f32(vals0), magnitude);
+            let abs1 = vandq_u32(vreinterpretq_u32_f32(vals1), magnitude);
+            finite = vandq_u32(finite, vcltq_u32(abs0, infinity));
+            finite = vandq_u32(finite, vcltq_u32(abs1, infinity));
+
+            let (code0, code1) = if ascending {
+                binary_nearest_block::<BITS>(
+                    vals0, vals1, c0, c1, c2, c3, table4, table3, mul_04, offsets,
+                )
+            } else {
+                linear_nearest_block::<BITS>(vals0, vals1, c0, c1, c2, c3)
+            };
+
+            let cen0 = lookup_centroid::<BITS>(code0, table4, table3, mul_04, offsets);
+            let cen1 = lookup_centroid::<BITS>(code1, table4, table3, mul_04, offsets);
+            let rec0 = vmulq_f32(scale_f32, cen0);
+            let rec1 = vmulq_f32(scale_f32, cen1);
+            let rec_abs0 = vandq_u32(vreinterpretq_u32_f32(rec0), magnitude);
+            let rec_abs1 = vandq_u32(vreinterpretq_u32_f32(rec1), magnitude);
+            finite = vandq_u32(finite, vcltq_u32(rec_abs0, infinity));
+            finite = vandq_u32(finite, vcltq_u32(rec_abs1, infinity));
+
+            let u16_vec = vcombine_u16(vqmovn_u32(code0), vqmovn_u32(code1));
+            let u8_vec = vqmovn_u16(u16_vec);
+            // SAFETY: `dst_block` has 8 writable bytes.
+            unsafe { vst1_u8(dst_block.as_mut_ptr(), u8_vec) };
+        }
+        if vminvq_u32(finite) == 0 {
+            return false;
+        }
+        *out_codes = staged;
+        true
+    }
+
     #[cfg(test)]
     #[inline]
     #[target_feature(enable = "neon")]
@@ -8687,5 +9296,141 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn verify_fitted_scale_helpers_for_bits(
+        bits: u8,
+        centroids: &[f32; 16],
+        actual_targets: &[f64; DIMENSION],
+        expected_targets: &[f64; DIMENSION],
+    ) {
+        let mut unpacked_expected = codes(bits, 5);
+        let packed_buf = packed(&unpacked_expected, bits);
+        let mut unpacked_actual = [0xff_u8; DIMENSION];
+        assert!(super::unpack_codes(&packed_buf, bits, &mut unpacked_actual));
+        assert_eq!(unpacked_actual, unpacked_expected);
+
+        let mut repacked = vec![0xaa_u8; packed_buf.len()];
+        assert!(super::pack_codes(&unpacked_actual, bits, &mut repacked));
+        assert_eq!(repacked, packed_buf);
+
+        unpacked_expected[17] = 1_u8 << bits;
+        let sentinel_packed = vec![0x55_u8; packed_buf.len()];
+        let mut rejected_packed = sentinel_packed.clone();
+        assert!(!super::pack_codes(
+            &unpacked_expected,
+            bits,
+            &mut rejected_packed
+        ));
+        assert_eq!(rejected_packed, sentinel_packed);
+
+        let mut actual_lookup = [0.0_f32; DIMENSION];
+        assert!(super::lookup_centroids_f32(
+            &unpacked_actual,
+            centroids,
+            &mut actual_lookup
+        ));
+        let expected_lookup: [f32; DIMENSION] =
+            std::array::from_fn(|i| centroids[usize::from(unpacked_actual[i])]);
+        assert_eq!(
+            actual_lookup.map(f32::to_bits),
+            expected_lookup.map(f32::to_bits)
+        );
+
+        let mut actual_deltas = [0.0_f64; DIMENSION];
+        let mut expected_deltas = [0.0_f64; DIMENSION];
+        assert!(super::reconstruction_deltas(
+            actual_targets,
+            &unpacked_actual,
+            centroids,
+            0.8125,
+            &mut actual_deltas,
+        ));
+        assert!(super::portable_reconstruction_deltas(
+            expected_targets,
+            &unpacked_actual,
+            centroids,
+            0.8125,
+            &mut expected_deltas,
+        ));
+        assert_eq!(
+            actual_deltas.map(f64::to_bits),
+            expected_deltas.map(f64::to_bits)
+        );
+
+        let mut overflow_deltas = [9.0_f64; DIMENSION];
+        assert!(!super::reconstruction_deltas(
+            actual_targets,
+            &unpacked_actual,
+            &[f32::MAX; 16],
+            2.0,
+            &mut overflow_deltas,
+        ));
+        assert_eq!(
+            overflow_deltas.map(f64::to_bits),
+            [9.0_f64.to_bits(); DIMENSION]
+        );
+
+        let mut actual_codes = [0_u8; DIMENSION];
+        let mut expected_codes = [0_u8; DIMENSION];
+        assert!(super::rescale_and_quantize_ordered(
+            actual_targets,
+            0.625,
+            bits,
+            centroids,
+            &mut actual_codes,
+        ));
+        assert!(super::portable_rescale_and_quantize_ordered(
+            expected_targets,
+            0.625,
+            bits,
+            centroids,
+            &mut expected_codes,
+        ));
+        assert_eq!(actual_codes, expected_codes);
+
+        let mut bad_targets = *actual_targets;
+        bad_targets[13] = f64::MAX;
+        let sentinel_codes = [0x33_u8; DIMENSION];
+        let mut untouched_codes = sentinel_codes;
+        assert!(!super::rescale_and_quantize_ordered(
+            &bad_targets,
+            0.25,
+            bits,
+            centroids,
+            &mut untouched_codes,
+        ));
+        assert_eq!(untouched_codes, sentinel_codes);
+    }
+
+    #[test]
+    fn fitted_scale_neon_helpers_match_portable_0_ulp_and_reject_invalid() {
+        let centroids = codebook();
+        let row: [f32; DIMENSION] = std::array::from_fn(|i| {
+            let signed = i16::try_from((i * 19 + 7) % 256).unwrap_or(0) - 128;
+            if i == 0 {
+                -0.0
+            } else {
+                f32::from(signed) * 0.03125
+            }
+        });
+        let norm_scale = 0.75_f32;
+        let mut actual_targets = [0.0_f64; DIMENSION];
+        super::precompute_targets(&row, norm_scale, &mut actual_targets);
+        let expected_targets: [f64; DIMENSION] =
+            std::array::from_fn(|i| f64::from(row[i]) * f64::from(norm_scale));
+        assert_eq!(
+            actual_targets.map(f64::to_bits),
+            expected_targets.map(f64::to_bits)
+        );
+
+        for bits in [3_u8, 4_u8] {
+            verify_fitted_scale_helpers_for_bits(
+                bits,
+                &centroids,
+                &actual_targets,
+                &expected_targets,
+            );
+        }
     }
 }

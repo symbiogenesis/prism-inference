@@ -12,6 +12,7 @@ use crate::bpe::{Bpe, BpeScratch, MAX_BPE_INPUT_BYTES, MAX_BPE_INPUT_PIECES};
 use crate::pretokenizer::Qwen35PreTokenizer;
 use crate::special_input::{InputSegment, SpecialInput, SpecialInputPolicy};
 use crate::special_tokens::SpecialTokens;
+use crate::vocabulary::Vocabulary;
 use crate::{Result, invalid};
 
 pub mod gguf;
@@ -45,6 +46,27 @@ impl Tokenizer {
             pretokenizer: Qwen35PreTokenizer::from_metadata(metadata)?,
             specials: SpecialInput::from_vocabulary(&vocabulary)?,
         })
+    }
+
+    /// Validates vocabulary, ordered merges, special spellings, and constructs
+    /// both [`Tokenizer`] and [`Vocabulary`] from one shared vocabulary validation.
+    ///
+    /// # Errors
+    /// Rejects malformed or unsupported tokenizer metadata, inconsistent graph
+    /// vocabulary size, resource limits, and allocation failures.
+    pub fn from_metadata_and_vocabulary(
+        metadata: &Metadata,
+        vocab_size: usize,
+    ) -> Result<(Self, Vocabulary)> {
+        let (bpe, validated) = Bpe::from_metadata_with_vocabulary(metadata, vocab_size)?;
+        let vocabulary = Vocabulary::from_validated(&validated)?;
+        let tokenizer = Self {
+            vocab_size,
+            bpe,
+            pretokenizer: Qwen35PreTokenizer::from_metadata(metadata)?,
+            specials: SpecialInput::from_vocabulary(&validated)?,
+        };
+        Ok((tokenizer, vocabulary))
     }
 
     /// Encode complete UTF-8 text with an explicit special-token policy.
@@ -160,4 +182,47 @@ fn charge_pieces(total: &mut usize, count: usize) -> Result<()> {
         .filter(|&value| value <= MAX_BPE_INPUT_PIECES)
         .ok_or_else(|| invalid("tokenizer total piece count exceeds limit"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bonsai_gguf::{MetadataArray, MetadataValue};
+
+    #[test]
+    fn from_metadata_and_vocabulary_matches_separate_constructors() -> Result<()> {
+        let metadata = Metadata::from([
+            ("tokenizer.ggml.model".to_owned(), "gpt2".into()),
+            ("tokenizer.ggml.pre".to_owned(), "qwen35".into()),
+            (
+                "tokenizer.ggml.tokens".to_owned(),
+                vec!["a", "b", "ab", "<|eos|>", "<0x0A>"].into(),
+            ),
+            (
+                "tokenizer.ggml.token_type".to_owned(),
+                vec![1_i32, 1, 1, 3, 6].into(),
+            ),
+            (
+                "tokenizer.ggml.merges".to_owned(),
+                MetadataValue::Array(MetadataArray::String(vec!["a b".to_owned()])),
+            ),
+        ]);
+        let separate_tok = Tokenizer::from_metadata(&metadata, 5)?;
+        let separate_vocab = Vocabulary::from_metadata(&metadata, 5)?;
+        let (combined_tok, combined_vocab) = Tokenizer::from_metadata_and_vocabulary(&metadata, 5)?;
+
+        assert_eq!(
+            combined_tok.encode("ab<|eos|>", 16, SpecialInputPolicy::Parse)?,
+            separate_tok.encode("ab<|eos|>", 16, SpecialInputPolicy::Parse)?
+        );
+        assert_eq!(combined_vocab.vocab_size(), separate_vocab.vocab_size());
+        for id in 0..5 {
+            assert_eq!(combined_vocab.piece(id)?, separate_vocab.piece(id)?);
+            assert_eq!(
+                combined_vocab.is_control(id)?,
+                separate_vocab.is_control(id)?
+            );
+        }
+        Ok(())
+    }
 }

@@ -74,34 +74,42 @@ pub(crate) struct ValidatedVocabulary<'a> {
     decoded_bytes: usize,
 }
 
+fn validate_vocabulary_slices(
+    metadata: &Metadata,
+    vocab_size: usize,
+) -> Result<(&[String], &[i32])> {
+    for (key, expected) in [
+        ("tokenizer.ggml.model", "gpt2"),
+        ("tokenizer.ggml.pre", "qwen35"),
+    ] {
+        if metadata.get(key).and_then(|value| value.as_str()) != Some(expected) {
+            return Err(invalid(format!("vocabulary requires {key}={expected}")));
+        }
+    }
+    if vocab_size == 0 || vocab_size > MAX_VOCABULARY_TOKENS {
+        return Err(invalid("vocabulary size exceeds supported bounds"));
+    }
+    let Some(MetadataArray::String(tokens)) = metadata
+        .get("tokenizer.ggml.tokens")
+        .and_then(|value| value.as_array())
+    else {
+        return Err(invalid("vocabulary requires a STRING token array"));
+    };
+    let Some(MetadataArray::I32(types)) = metadata
+        .get("tokenizer.ggml.token_type")
+        .and_then(|value| value.as_array())
+    else {
+        return Err(invalid("vocabulary requires an INT32 token type array"));
+    };
+    if tokens.len() != vocab_size || types.len() != vocab_size {
+        return Err(invalid("vocabulary counts do not match graph output size"));
+    }
+    Ok((tokens, types))
+}
+
 impl<'a> ValidatedVocabulary<'a> {
     pub(crate) fn from_metadata(metadata: &'a Metadata, vocab_size: usize) -> Result<Self> {
-        for (key, expected) in [
-            ("tokenizer.ggml.model", "gpt2"),
-            ("tokenizer.ggml.pre", "qwen35"),
-        ] {
-            if metadata.get(key).and_then(|value| value.as_str()) != Some(expected) {
-                return Err(invalid(format!("vocabulary requires {key}={expected}")));
-            }
-        }
-        if vocab_size == 0 || vocab_size > MAX_VOCABULARY_TOKENS {
-            return Err(invalid("vocabulary size exceeds supported bounds"));
-        }
-        let Some(MetadataArray::String(tokens)) = metadata
-            .get("tokenizer.ggml.tokens")
-            .and_then(|value| value.as_array())
-        else {
-            return Err(invalid("vocabulary requires a STRING token array"));
-        };
-        let Some(MetadataArray::I32(types)) = metadata
-            .get("tokenizer.ggml.token_type")
-            .and_then(|value| value.as_array())
-        else {
-            return Err(invalid("vocabulary requires an INT32 token type array"));
-        };
-        if tokens.len() != vocab_size || types.len() != vocab_size {
-            return Err(invalid("vocabulary counts do not match graph output size"));
-        }
+        let (tokens, types) = validate_vocabulary_slices(metadata, vocab_size)?;
         let mut required = 0_usize;
         for (token, &kind) in tokens.iter().zip(types) {
             let length = piece_length(token, TokenType::from_i32(kind)?)?;
@@ -129,12 +137,75 @@ impl<'a> ValidatedVocabulary<'a> {
     }
 }
 
+fn decode_token_into(token: &str, kind: TokenType, bytes: &mut Vec<u8>) -> Result<()> {
+    match kind {
+        TokenType::Normal => {
+            if token.is_empty() {
+                return Err(invalid("vocabulary piece has invalid decoded length"));
+            }
+            // Every valid GPT-2 alphabet char is at most 2 UTF-8 bytes, so decoded bytes >= len/2.
+            let min_decoded = token.len().div_ceil(2);
+            if min_decoded > MAX_PIECE_BYTES {
+                return Err(invalid("vocabulary piece exceeds decoded byte limit"));
+            }
+            if bytes
+                .len()
+                .checked_add(min_decoded)
+                .is_none_or(|total| total > MAX_VOCABULARY_BYTES)
+            {
+                return Err(invalid("vocabulary exceeds decoded byte limit"));
+            }
+            bytes.try_reserve(min_decoded)?;
+            let start = bytes.len();
+            for character in token.chars() {
+                let decoded = decode_character(character)?;
+                if bytes.len() - start >= MAX_PIECE_BYTES {
+                    return Err(invalid("vocabulary piece exceeds decoded byte limit"));
+                }
+                if bytes.len() >= MAX_VOCABULARY_BYTES {
+                    return Err(invalid("vocabulary exceeds decoded byte limit"));
+                }
+                if bytes.len() == bytes.capacity() {
+                    bytes.try_reserve(1)?;
+                }
+                bytes.push(decoded);
+            }
+        }
+        TokenType::Control | TokenType::UserDefined => {
+            if token.is_empty() || token.len() > MAX_PIECE_BYTES {
+                return Err(invalid("vocabulary piece has invalid decoded length"));
+            }
+            if bytes
+                .len()
+                .checked_add(token.len())
+                .is_none_or(|total| total > MAX_VOCABULARY_BYTES)
+            {
+                return Err(invalid("vocabulary exceeds decoded byte limit"));
+            }
+            bytes.try_reserve(token.len())?;
+            bytes.extend_from_slice(token.as_bytes());
+        }
+        TokenType::Byte => {
+            let decoded = decode_byte(token)?;
+            if bytes.len() >= MAX_VOCABULARY_BYTES {
+                return Err(invalid("vocabulary exceeds decoded byte limit"));
+            }
+            if bytes.len() == bytes.capacity() {
+                bytes.try_reserve(1)?;
+            }
+            bytes.push(decoded);
+        }
+        TokenType::Unknown | TokenType::Unused => {}
+    }
+    Ok(())
+}
+
 impl Vocabulary {
     /// Validates the pinned `gpt2` / `qwen35` output vocabulary against the graph.
     ///
     /// Requires string tokens and GGUF `INT32` token types with exactly
-    /// `vocab_size` elements each. Construction validates every renderable piece
-    /// before reserving decoded storage. At most [`MAX_VOCABULARY_TOKENS`]
+    /// `vocab_size` elements each. Construction validates and decodes every
+    /// renderable piece in a single pass. At most [`MAX_VOCABULARY_TOKENS`]
     /// entries, [`MAX_VOCABULARY_BYTES`] decoded bytes, and [`MAX_PIECE_BYTES`]
     /// bytes per piece are admitted. The entry table additionally retains at
     /// most `MAX_VOCABULARY_TOKENS * size_of::<Entry>()` bytes.
@@ -144,25 +215,29 @@ impl Vocabulary {
     /// token types, malformed byte alphabet or byte notation, empty renderable
     /// pieces, resource limits, and allocation failures.
     pub fn from_metadata(metadata: &Metadata, vocab_size: usize) -> Result<Self> {
-        let vocabulary = ValidatedVocabulary::from_metadata(metadata, vocab_size)?;
+        let (tokens, types) = validate_vocabulary_slices(metadata, vocab_size)?;
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(vocab_size)?;
+        let mut bytes = Vec::new();
+        for (token, &kind) in tokens.iter().zip(types) {
+            let kind = TokenType::from_i32(kind)?;
+            decode_token_into(token, kind, &mut bytes)?;
+            entries.push(Entry {
+                end: u32::try_from(bytes.len())?,
+                kind,
+            });
+        }
+        Ok(Self { entries, bytes })
+    }
+
+    pub(crate) fn from_validated(vocabulary: &ValidatedVocabulary<'_>) -> Result<Self> {
         let mut entries = Vec::new();
         entries.try_reserve_exact(vocabulary.len())?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(vocabulary.decoded_bytes)?;
         for (token, kind) in vocabulary.entries() {
             let kind = TokenType::from_i32(kind)?;
-            match kind {
-                TokenType::Normal => {
-                    for character in token.chars() {
-                        bytes.push(decode_character(character)?);
-                    }
-                }
-                TokenType::Control | TokenType::UserDefined => {
-                    bytes.extend_from_slice(token.as_bytes());
-                }
-                TokenType::Byte => bytes.push(decode_byte(token)?),
-                TokenType::Unknown | TokenType::Unused => {}
-            }
+            decode_token_into(token, kind, &mut bytes)?;
             entries.push(Entry {
                 end: u32::try_from(bytes.len())?,
                 kind,
@@ -351,5 +426,31 @@ mod tests {
         let collected: Vec<(&str, i32)> = entries.collect();
         assert_eq!(collected, [("Ġhi", 1), ("<|eos|>", 3)]);
         Ok(())
+    }
+
+    #[test]
+    fn single_pass_vocabulary_rejects_empty_oversized_and_invalid_pieces() {
+        let base = |tokens: Vec<&str>, types: Vec<i32>| {
+            Metadata::from([
+                ("tokenizer.ggml.model".to_owned(), "gpt2".into()),
+                ("tokenizer.ggml.pre".to_owned(), "qwen35".into()),
+                ("tokenizer.ggml.tokens".to_owned(), tokens.into()),
+                ("tokenizer.ggml.token_type".to_owned(), types.into()),
+            ])
+        };
+        assert!(Vocabulary::from_metadata(&base(vec![""], vec![1]), 1).is_err());
+        assert!(Vocabulary::from_metadata(&base(vec![""], vec![3]), 1).is_err());
+        assert!(Vocabulary::from_metadata(&base(vec!["<0xZZ>"], vec![6]), 1).is_err());
+        let oversized_normal = "Ġ".repeat(MAX_PIECE_BYTES + 1);
+        let over_meta = Metadata::from([
+            ("tokenizer.ggml.model".to_owned(), "gpt2".into()),
+            ("tokenizer.ggml.pre".to_owned(), "qwen35".into()),
+            (
+                "tokenizer.ggml.tokens".to_owned(),
+                vec![oversized_normal].into(),
+            ),
+            ("tokenizer.ggml.token_type".to_owned(), vec![1_i32].into()),
+        ]);
+        assert!(Vocabulary::from_metadata(&over_meta, 1).is_err());
     }
 }

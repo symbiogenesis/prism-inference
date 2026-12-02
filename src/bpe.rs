@@ -6,7 +6,7 @@
 //! those boundaries. Only normal vocabulary IDs can be emitted.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 
 use bonsai_gguf::{Metadata, MetadataArray};
 
@@ -25,8 +25,114 @@ pub const MAX_BPE_INPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_BPE_INPUT_PIECES: usize = 64 * 1024;
 
 const EMPTY_RANK: u32 = u32::MAX;
+const EMPTY_PIECE_ID: u32 = u32::MAX;
 
 const _: () = assert!(MAX_BPE_MERGES < 0xFFFF_FFFF);
+const _: () = assert!(crate::vocabulary::MAX_VOCABULARY_TOKENS < 0xFFFF_FFFF);
+
+#[derive(Clone, Copy)]
+struct NormalSlot<'a> {
+    hash: u64,
+    token: &'a str,
+    id: u32,
+}
+
+struct NormalPieceTable<'a> {
+    slots: Vec<NormalSlot<'a>>,
+    mask: usize,
+}
+
+#[inline]
+fn hash_two_slices(left: &[u8], right: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in left {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &byte in right {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    mix_pair(hash)
+}
+
+#[inline]
+fn eq_two_slices(candidate: &str, left: &str, right: &str) -> bool {
+    let cand = candidate.as_bytes();
+    let l = left.as_bytes();
+    let r = right.as_bytes();
+    cand.len() == l.len() + r.len() && cand[..l.len()] == *l && cand[l.len()..] == *r
+}
+
+impl<'a> NormalPieceTable<'a> {
+    fn with_capacity(vocab_len: usize) -> Result<Self> {
+        let capacity = vocab_len
+            .checked_mul(2)
+            .ok_or_else(|| invalid("BPE normal piece table capacity overflow"))?
+            .max(16)
+            .next_power_of_two();
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(capacity)?;
+        slots.resize(
+            capacity,
+            NormalSlot {
+                hash: 0,
+                token: "",
+                id: EMPTY_PIECE_ID,
+            },
+        );
+        Ok(Self {
+            slots,
+            mask: capacity - 1,
+        })
+    }
+
+    fn insert(&mut self, token: &'a str, id: u32) -> bool {
+        let hash = hash_two_slices(token.as_bytes(), &[]);
+        let mut index = slot_index(hash, self.mask);
+        loop {
+            let slot = &mut self.slots[index];
+            if slot.id == EMPTY_PIECE_ID {
+                *slot = NormalSlot { hash, token, id };
+                return true;
+            }
+            if slot.hash == hash && slot.token == token {
+                return false;
+            }
+            index = (index + 1) & self.mask;
+        }
+    }
+
+    fn get(&self, token: &str) -> Option<u32> {
+        let hash = hash_two_slices(token.as_bytes(), &[]);
+        let mut index = slot_index(hash, self.mask);
+        loop {
+            let slot = self.slots[index];
+            if slot.id == EMPTY_PIECE_ID {
+                return None;
+            }
+            if slot.hash == hash && slot.token == token {
+                return Some(slot.id);
+            }
+            index = (index + 1) & self.mask;
+        }
+    }
+
+    fn get_pair(&self, left: &str, right: &str) -> Option<u32> {
+        let hash = hash_two_slices(left.as_bytes(), right.as_bytes());
+        let mut index = slot_index(hash, self.mask);
+        loop {
+            let slot = self.slots[index];
+            if slot.id == EMPTY_PIECE_ID {
+                return None;
+            }
+            if slot.hash == hash && eq_two_slices(slot.token, left, right) {
+                return Some(slot.id);
+            }
+            index = (index + 1) & self.mask;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Merge {
@@ -332,15 +438,14 @@ impl Bpe {
                 .ok_or_else(|| invalid("BPE merges exceed serialized byte limit"))?;
         }
         let vocabulary = ValidatedVocabulary::from_metadata(metadata, vocab_size)?;
-        let mut normal = HashMap::new();
-        normal.try_reserve(vocabulary.len())?;
+        let mut normal = NormalPieceTable::with_capacity(vocabulary.len())?;
         let mut bytes = [None; 256];
         for (index, (token, kind)) in vocabulary.entries().enumerate() {
             if kind != 1 {
                 continue;
             }
             let id = u32::try_from(index)?;
-            if normal.insert(token, id).is_some() {
+            if !normal.insert(token, id) {
                 return Err(invalid("BPE has duplicate normal vocabulary pieces"));
             }
             let mut characters = token.chars();
@@ -349,7 +454,6 @@ impl Bpe {
             }
         }
         let mut merges = MergeTable::with_capacity(rules.len())?;
-        let mut combined = String::new();
         for (rank, rule) in rules.iter().enumerate() {
             let Some((left, right)) = rule.split_once(' ') else {
                 return Err(invalid("BPE merge requires one ASCII space separator"));
@@ -357,18 +461,14 @@ impl Bpe {
             if left.is_empty() || right.is_empty() || right.contains(' ') {
                 return Err(invalid("BPE merge has empty operands or extra separators"));
             }
-            let left_id = *normal
+            let left_id = normal
                 .get(left)
                 .ok_or_else(|| invalid("BPE merge left operand is not a normal token"))?;
-            let right_id = *normal
+            let right_id = normal
                 .get(right)
                 .ok_or_else(|| invalid("BPE merge right operand is not a normal token"))?;
-            combined.clear();
-            combined.try_reserve(rule.len() - 1)?;
-            combined.push_str(left);
-            combined.push_str(right);
-            let token = *normal
-                .get(combined.as_str())
+            let token = normal
+                .get_pair(left, right)
                 .ok_or_else(|| invalid("BPE merge result is not a normal token"))?;
             let rank = u32::try_from(rank)?;
             if merges.insert(left_id, right_id, rank, token)?.is_some() {
@@ -770,6 +870,58 @@ mod tests {
             bpe.encode_pieces(&[b"abca", b"", b"aaa", long_piece], 20)?,
             [7, 5, 0, 7, 7, 7, 6, 5, 0]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn normal_piece_table_two_slice_lookup_matches_concatenation_and_rejects_missing_or_dup()
+    -> Result<()> {
+        let mut table = NormalPieceTable::with_capacity(4)?;
+        assert!(table.insert("Ġ", 0));
+        assert!(table.insert("hi", 1));
+        assert!(table.insert("Ġhi", 2));
+        assert!(!table.insert("Ġ", 3));
+        assert_eq!(table.get("Ġ"), Some(0));
+        assert_eq!(table.get("hi"), Some(1));
+        assert_eq!(table.get_pair("Ġ", "hi"), Some(2));
+        assert_eq!(table.get_pair("hi", "Ġ"), None);
+        assert_eq!(
+            hash_two_slices("Ġhi".as_bytes(), &[]),
+            hash_two_slices("Ġ".as_bytes(), b"hi")
+        );
+
+        let dup_meta = Metadata::from([
+            ("tokenizer.ggml.model".to_owned(), "gpt2".into()),
+            ("tokenizer.ggml.pre".to_owned(), "qwen35".into()),
+            (
+                "tokenizer.ggml.tokens".to_owned(),
+                vec!["a", "b", "a"].into(),
+            ),
+            (
+                "tokenizer.ggml.token_type".to_owned(),
+                vec![1_i32, 1, 1].into(),
+            ),
+            (
+                "tokenizer.ggml.merges".to_owned(),
+                MetadataValue::from(Vec::<String>::new()),
+            ),
+        ]);
+        assert!(Bpe::from_metadata(&dup_meta, 3).is_err());
+
+        let missing_result = Metadata::from([
+            ("tokenizer.ggml.model".to_owned(), "gpt2".into()),
+            ("tokenizer.ggml.pre".to_owned(), "qwen35".into()),
+            ("tokenizer.ggml.tokens".to_owned(), vec!["a", "b"].into()),
+            (
+                "tokenizer.ggml.token_type".to_owned(),
+                vec![1_i32, 1].into(),
+            ),
+            (
+                "tokenizer.ggml.merges".to_owned(),
+                MetadataValue::from(vec!["a b"]),
+            ),
+        ]);
+        assert!(Bpe::from_metadata(&missing_result, 2).is_err());
         Ok(())
     }
 }

@@ -9,11 +9,14 @@ each mutant must compile and fail its exact guard with an assertion diagnostic.
 Compilation errors, timeouts, missing tests and survivors fail the gate. Source
 is restored after every mutant. Logs and a JSON receipt are retained on failure.
 No dependency installation, complete existing suite or benchmark is performed.
+CheckCatalog validates the fault locations without copying, compiling or running
+the codec. Foundation runs it before starting the compiler matrix.
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Run')]
 [OutputType([string])]
 param(
-    [Parameter(Mandatory)][string]$EvidenceDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Run')][string]$EvidenceDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Catalog')][switch]$CheckCatalog,
     [ValidateSet('All', 'ZeroScale', 'NonfiniteScale', 'ReservedSymbol', 'FiveTritAlias', 'FourTritTail', 'PackRounding')]
     [string]$Case = 'All',
     [ValidateRange(5, 180)][int]$BaselineCompileTimeoutSeconds = 120,
@@ -23,13 +26,72 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+# Select the operation instead of its local variable spelling and layout.
+# A missing or ambiguous operation still requires an explicit catalog update.
+$catalog = @(
+    [pscustomobject]@{
+        Name = 'ZeroScale'; Test = 'guard_zero_scale_boundary'
+        Pattern = '(?<prefix>matches!\s*\(\s*\w+\s*,\s*)0\s*\|\s*0x8000(?=\s*\))'
+        Replacement = '${prefix}0x8000'
+    },
+    [pscustomobject]@{
+        Name = 'NonfiniteScale'; Test = 'guard_nonfinite_scale_boundary'
+        Pattern = '&\s*0x7c00(?=\s*==\s*0x7c00\b)'
+        Replacement = '& 0x7fff'
+    },
+    [pscustomobject]@{
+        Name = 'ReservedSymbol'; Test = 'guard_isolated_reserved_symbol'
+        Pattern = '&\s*0x55\s*!=\s*0\b'
+        Replacement = '& 0x55 == 0x55'
+    },
+    [pscustomobject]@{
+        Name = 'FiveTritAlias'; Test = 'guard_five_trit_canonical_alias'
+        # Byte 1 is an alias for canonical byte 0. Admit just that alias.
+        Pattern = '(?<check>\.\s*canonical_five\s*=\s*\(\s*\w+\s*\*\s*256\s*\)\s*\.\s*div_ceil\s*\(\s*243\s*\)\s*==\s*(?<wire>\w+))(?=\s*;)'
+        Replacement = '${check} || ${wire} == 1'
+    },
+    [pscustomobject]@{
+        Name = 'FourTritTail'; Test = 'guard_four_trit_implicit_zero'
+        Pattern = '(?<check>\bif\s*!\s*(?<decoded>\w+)\s*\.\s*canonical_four)\b(?=\s*\{)'
+        Replacement = '${check} && !${decoded}.canonical_five'
+    },
+    [pscustomobject]@{
+        Name = 'PackRounding'; Test = 'guard_pack_rounds_up'
+        Pattern = '(?<prefix>\bu8\s*::\s*try_from\s*\(\s*)\(\s*(?<word>\w+)\s*\*\s*256\s*\)\s*\.\s*div_ceil\s*\(\s*243\s*\)(?=\s*\))'
+        Replacement = '${prefix}(${word} * 256) / 243'
+    }
+)
+$selected = @($catalog | Where-Object { $Case -eq 'All' -or $_.Name -eq $Case })
+
+function Get-MutatedSource {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][pscustomobject]$Mutant
+    )
+    $edits = [regex]::Matches($Source, $Mutant.Pattern, [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    if ($edits.Count -ne 1) {
+        throw "Mutation '$($Mutant.Name)' must select exactly one source operation; found $($edits.Count)."
+    }
+    $edit = $edits[0]
+    return $Source.Substring(0, $edit.Index) + $edit.Result($Mutant.Replacement) + $Source.Substring($edit.Index + $edit.Length)
+}
+
+$runtimeSource = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$codecSource = Join-Path $runtimeSource 'tools/ternary/src/lib.rs'
+if ($CheckCatalog) {
+    $original = [IO.File]::ReadAllText($codecSource)
+    foreach ($mutant in $selected) { [void](Get-MutatedSource -Source $original -Mutant $mutant) }
+    "Validated $($selected.Count) mutation source locations."
+    return
+}
 Import-Module (Join-Path $PSScriptRoot '../scripts/Bonsai.Common.psm1')
 Import-Module (Join-Path $PSScriptRoot '../scripts/Bonsai.Native.psm1')
 
 if ($Case -eq 'All' -and ($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_REF -cne 'refs/heads/main')) {
     throw 'The complete mutation catalog runs only in GitHub Actions on main; select one named case locally.'
 }
-$runtimeSource = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $evidence = Resolve-ExternalPath -Path $EvidenceDirectory
 if (Test-Path -LiteralPath $evidence) { throw 'Use a new evidence directory for each mutation run.' }
 [void][IO.Directory]::CreateDirectory($evidence)
@@ -53,42 +115,9 @@ $policySections = [regex]::Matches($workspace, '(?ms)^\[(?<Name>[^\]\r\n]+)\]\r?
 $workspace = "[workspace]`nresolver = `"3`"`nmembers = [`"ternary`"]`n`n" + ($policySections -join "`n")
 [IO.File]::WriteAllText((Join-Path $work 'Cargo.toml'), $workspace)
 $sourcePath = Join-Path $sourceDirectory 'lib.rs'
-[IO.File]::Copy((Join-Path $runtimeSource 'tools/ternary/src/lib.rs'), $sourcePath)
-[IO.File]::Copy((Join-Path $runtimeSource 'tools/ternary/tests/mutation_guards.rs'), (Join-Path $testsDirectory 'mutation_guards.rs'))
+[IO.File]::Copy($codecSource, $sourcePath)
 $original = [IO.File]::ReadAllText($sourcePath)
-$catalog = @(
-    [pscustomobject]@{
-        Name = 'ZeroScale'; Test = 'guard_zero_scale_boundary'
-        Anchor = 'matches!(scale, 0 | 0x8000)'
-        Replacement = 'matches!(scale, 0x8000)'
-    },
-    [pscustomobject]@{
-        Name = 'NonfiniteScale'; Test = 'guard_nonfinite_scale_boundary'
-        Anchor = 'scale & 0x7c00 == 0x7c00'
-        Replacement = 'scale & 0x7fff == 0x7c00'
-    },
-    [pscustomobject]@{
-        Name = 'ReservedSymbol'; Test = 'guard_isolated_reserved_symbol'
-        Anchor = 'byte & (byte >> 1) & 0x55 != 0'
-        Replacement = 'byte & (byte >> 1) & 0x55 == 0x55'
-    },
-    [pscustomobject]@{
-        Name = 'FiveTritAlias'; Test = 'guard_five_trit_canonical_alias'
-        Anchor = 'if !digits.canonical_five {'
-        Replacement = 'if !digits.canonical_five && source[start + m] > 1 {'
-    },
-    [pscustomobject]@{
-        Name = 'FourTritTail'; Test = 'guard_four_trit_implicit_zero'
-        Anchor = 'if !digits.canonical_four {'
-        Replacement = 'if !digits.canonical_four && !digits.canonical_five {'
-    },
-    [pscustomobject]@{
-        Name = 'PackRounding'; Test = 'guard_pack_rounds_up'
-        Anchor = 'u8::try_from((q * 256).div_ceil(243)).map_err(|_| Error::SizeOverflow)?;'
-        Replacement = 'u8::try_from((q * 256) / 243).map_err(|_| Error::SizeOverflow)?;'
-    }
-)
-$selected = @($catalog | Where-Object { $Case -eq 'All' -or $_.Name -eq $Case })
+[IO.File]::Copy((Join-Path $runtimeSource 'tools/ternary/tests/mutation_guards.rs'), (Join-Path $testsDirectory 'mutation_guards.rs'))
 $checks = [Collections.Generic.List[object]]::new()
 $outcomes = [Collections.Generic.List[object]]::new()
 $receipt = [ordered]@{
@@ -164,11 +193,9 @@ try {
     $checks.Add([pscustomobject]@{ Name = 'lockfile'; ExitCode = $lockResult.ExitCode; Log = $lockLog })
     if ($lockResult.ExitCode -ne 0) { throw 'The isolated mutation workspace lock could not be generated offline.' }
     $receipt.LockSha256 = (Get-FileHash -LiteralPath (Join-Path $work 'Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $mutatedSources = @{}
     foreach ($mutant in $selected) {
-        $first = $original.IndexOf($mutant.Anchor, [StringComparison]::Ordinal)
-        if ($first -lt 0 -or $original.IndexOf($mutant.Anchor, $first + 1, [StringComparison]::Ordinal) -ge 0) {
-            throw "Mutation source anchor must occur exactly once: $($mutant.Name)"
-        }
+        $mutatedSources.Add($mutant.Name, (Get-MutatedSource -Source $original -Mutant $mutant))
     }
     $executable = Invoke-MutationCompile -Name 'baseline-compile' -TimeoutSeconds $BaselineCompileTimeoutSeconds
     $baseline = Invoke-MutationTest -Name 'baseline-tests' -Executable $executable -TestArguments @('--test-threads=1')
@@ -179,7 +206,7 @@ try {
         $outcome = [pscustomobject]@{ Name = $mutant.Name; Test = $mutant.Test; Compiled = $false; Killed = $false }
         $outcomes.Add($outcome)
         try {
-            [IO.File]::WriteAllText($sourcePath, $original.Replace($mutant.Anchor, $mutant.Replacement, [StringComparison]::Ordinal))
+            [IO.File]::WriteAllText($sourcePath, $mutatedSources[$mutant.Name])
             $executable = Invoke-MutationCompile -Name ($mutant.Name + '-compile') -TimeoutSeconds $CompileTimeoutSeconds
             $outcome.Compiled = $true
             $test = Invoke-MutationTest -Name ($mutant.Name + '-test') -Executable $executable -TestArguments @($mutant.Test, '--exact', '--test-threads=1')

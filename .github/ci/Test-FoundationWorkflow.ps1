@@ -101,6 +101,7 @@ Assert-ContainsText (Get-WorkflowStep $mutations 'Retain the mutation verdicts a
     'if: always()', 'path: ${{ env.PRISM_MUTATION_EVIDENCE }}', 'if-no-files-found: error'
 )
 Assert-OmitsText $windows @('tests/Test-Mutations.ps1')
+& (Join-Path $root 'tests/Test-Mutations.ps1') -CheckCatalog
 $impact = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'impact.json') -Raw | ConvertFrom-Json -AsHashtable
 if ($impact.workflows.foundation.mutations -cne 'mutations') {
     throw 'Foundation must require the independent mutation lane when mutation coverage is selected.'

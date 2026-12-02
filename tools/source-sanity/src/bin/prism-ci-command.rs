@@ -33,16 +33,15 @@ fn options(arguments: &[OsString]) -> Result<Options<'_>> {
         .ok_or("Missing command delimiter.")?;
     let (switches, command) = arguments.split_at(delimiter);
     let command = &command[1..];
-    let mut values = switches.chunks_exact(2);
-    if command.is_empty() || !values.remainder().is_empty() {
+    let (values, remainder) = switches.as_chunks::<2>();
+    if command.is_empty() || !remainder.is_empty() {
         return Err("A command and values for all options are required.".into());
     }
     let mut label = None;
     let mut workspace = None;
     let mut control = None;
-    for pair in &mut values {
-        let value = &pair[1];
-        match pair[0].to_str() {
+    for [option, value] in values {
+        match option.to_str() {
             Some("--label") if label.is_none() => {
                 let name = value
                     .to_str()

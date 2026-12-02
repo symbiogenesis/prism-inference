@@ -112,7 +112,7 @@ impl Layout {
         let mut section_data = [0; MAX_SECTIONS * 40];
         image.read(section_table, &mut section_data[..section_bytes])?;
         let mut sections = Vec::with_capacity(section_count);
-        for source in section_data[..section_bytes].chunks_exact(40) {
+        for source in section_data[..section_bytes].as_chunks::<40>().0 {
             let raw_size = u64::from(u32_at(source, 16)?);
             let section = Section {
                 rva: u64::from(u32_at(source, 12)?),

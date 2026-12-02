@@ -11,8 +11,8 @@
 
 mod scaled;
 pub use scaled::{
-    Pq2Activation, Pq2I8mmPairBlock, Ptq1Activation, Ptq1PinnedI8mmPairBlock, Q8ActivationBlock,
-    Q8ActivationView, Q8I8mmPairBlock,
+    Pq2Activation, Pq2I8mmPairBlock, Ptq1Activation, Ptq1CompactActivation,
+    Ptq1PinnedI8mmPairBlock, Q8ActivationBlock, Q8ActivationView, Q8I8mmPairBlock,
 };
 
 pub use bonsai_ternary::{
@@ -1239,6 +1239,45 @@ impl Ptq1PackedPrepared<'_> {
     }
 }
 
+/// A borrowed, finite-scale compact `PTQ1_0` activation scope for non-SVE execution.
+///
+/// Construction checks every activation scale once. The immutable borrow
+/// prevents changes or replacement while row workers share this scope.
+#[derive(Clone, Copy)]
+pub struct Ptq1CompactPrepared<'a> {
+    detected: Ptq1Dotprod,
+    activation: &'a [Ptq1CompactActivation],
+}
+
+impl Ptq1CompactPrepared<'_> {
+    /// Consumes `1`, `4`, `8`, or `16` complete 28-byte `PTQ1_0` rows using the compact scope.
+    ///
+    /// Row extents, packed weight scales and final results remain checked on every call.
+    /// Preserves exact `0 ULP` parity for both `PINNED = true` (4-lane FMA reduction)
+    /// and `PINNED = false` (`SOURCE` non-FMA group reduction).
+    /// Returns `None` for unsupported geometry or nonfinite weights/results.
+    #[inline]
+    #[must_use]
+    pub fn dot_scaled_rows<const ROWS: usize, const PINNED: bool>(
+        self,
+        rows: [&[u8]; ROWS],
+    ) -> Option<[f32; ROWS]> {
+        if !scaled::valid_ptq1_row_extents(rows, self.activation.len()) {
+            return None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = self.detected;
+            aarch64::ptq1_detected_dot_compact_rows::<ROWS, PINNED>(rows, self.activation)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = self.detected;
+            scaled::portable_ptq1_compact_rows_validated::<ROWS, PINNED>(rows, self.activation)
+        }
+    }
+}
+
 impl Ptq1Dotprod {
     /// Detects `PTQ1_0` `SDOT` and optional `I8MM` capability once.
     #[inline]
@@ -1369,6 +1408,22 @@ impl Ptq1Dotprod {
     pub fn prepare_packed(self, activation: &[Ptq1Activation]) -> Option<Ptq1PackedPrepared<'_>> {
         scaled::valid_ptq1_packed_activation(activation)?;
         Some(Ptq1PackedPrepared {
+            detected: self,
+            activation,
+        })
+    }
+
+    /// Validates compact [`Ptq1CompactActivation`] scales once for any number of `PTQ1_0` row groups.
+    ///
+    /// Returns `None` for empty inputs, overflowing extents, or nonfinite scales.
+    #[inline]
+    #[must_use]
+    pub fn prepare_compact(
+        self,
+        activation: &[Ptq1CompactActivation],
+    ) -> Option<Ptq1CompactPrepared<'_>> {
+        scaled::valid_ptq1_compact_activation(activation)?;
+        Some(Ptq1CompactPrepared {
             detected: self,
             activation,
         })

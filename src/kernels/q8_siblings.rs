@@ -3,6 +3,75 @@
 use super::super::{ActivationContract, PQ2, PTQ1, PreparedMatvec, dimensions};
 use crate::{Result, invalid, model::Tensor};
 
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+fn fill_ptq1_siblings_experimental_neon<const PINNED: bool>(
+    scratch: &mut super::super::MatvecScratch,
+    data: &[&[u8]],
+    row_bytes: usize,
+    outputs: &mut [&mut Vec<f32>],
+) -> Result<()> {
+    scratch.prepare_ptq1_consumption()?;
+    if let Some(prepared) = super::super::MatvecScratch::ptq1_compact_prepared(
+        &scratch.ptq1_compact_consumption,
+        row_bytes,
+    ) {
+        return scratch
+            .row_parallelism
+            .fill_siblings(data, row_bytes, outputs, |bytes, output| {
+                super::super::parallel_rows::fill_sixteen_batched_chunk(
+                    output,
+                    bytes,
+                    row_bytes,
+                    &|rows| {
+                        prepared
+                            .dot_scaled_rows::<16, PINNED>(rows)
+                            .ok_or_else(|| invalid("nonfinite tensor or activation value"))
+                    },
+                    &|rows| {
+                        prepared
+                            .dot_scaled_rows::<8, PINNED>(rows)
+                            .ok_or_else(|| invalid("nonfinite tensor or activation value"))
+                    },
+                    &|rows| {
+                        prepared
+                            .dot_scaled_rows::<4, PINNED>(rows)
+                            .ok_or_else(|| invalid("nonfinite tensor or activation value"))
+                    },
+                    &|bytes| {
+                        prepared
+                            .dot_scaled_rows::<1, PINNED>([bytes])
+                            .map(|[v]| v)
+                            .ok_or_else(|| invalid("nonfinite tensor or activation value"))
+                    },
+                )
+            });
+    }
+    let consumer = super::super::neon::Ptq1Consumer::<PINNED>::new(
+        &scratch.q8,
+        &scratch.ptq1_consumption,
+        row_bytes,
+    );
+    scratch
+        .row_parallelism
+        .fill_siblings(data, row_bytes, outputs, |bytes, output| {
+            super::super::parallel_rows::fill_sixteen_batched_chunk(
+                output,
+                bytes,
+                row_bytes,
+                &|rows| consumer.dot_sixteen_rows(rows),
+                &|rows| consumer.dot_eight_rows(rows),
+                &|rows| consumer.dot_four_rows(rows),
+                &|bytes| consumer.dot_row(bytes),
+            )
+        })
+}
+
 impl PreparedMatvec<'_> {
     /// Join same-format PTQ1 or odd-group PQ2 rows without changing arithmetic.
     pub(crate) fn matvec_q8_siblings_into(
@@ -92,51 +161,21 @@ impl PreparedMatvec<'_> {
                 super::super::MatvecBackend::ExperimentalNeon
             )
         {
-            scratch.prepare_ptq1_consumption()?;
-            if scratch.pinned_accumulation {
-                let consumer = super::super::neon::Ptq1Consumer::<true>::new(
-                    &scratch.q8,
-                    &scratch.ptq1_consumption,
-                    row_bytes,
-                );
-                return scratch.row_parallelism.fill_siblings(
+            return if scratch.pinned_accumulation {
+                fill_ptq1_siblings_experimental_neon::<true>(
+                    scratch,
                     &data[..tensors.len()],
                     row_bytes,
                     outputs,
-                    |bytes, output| {
-                        super::super::parallel_rows::fill_sixteen_batched_chunk(
-                            output,
-                            bytes,
-                            row_bytes,
-                            &|rows| consumer.dot_sixteen_rows(rows),
-                            &|rows| consumer.dot_eight_rows(rows),
-                            &|rows| consumer.dot_four_rows(rows),
-                            &|bytes| consumer.dot_row(bytes),
-                        )
-                    },
-                );
-            }
-            let consumer = super::super::neon::Ptq1Consumer::<false>::new(
-                &scratch.q8,
-                &scratch.ptq1_consumption,
-                row_bytes,
-            );
-            return scratch.row_parallelism.fill_siblings(
-                &data[..tensors.len()],
-                row_bytes,
-                outputs,
-                |bytes, output| {
-                    super::super::parallel_rows::fill_sixteen_batched_chunk(
-                        output,
-                        bytes,
-                        row_bytes,
-                        &|rows| consumer.dot_sixteen_rows(rows),
-                        &|rows| consumer.dot_eight_rows(rows),
-                        &|rows| consumer.dot_four_rows(rows),
-                        &|bytes| consumer.dot_row(bytes),
-                    )
-                },
-            );
+                )
+            } else {
+                fill_ptq1_siblings_experimental_neon::<false>(
+                    scratch,
+                    &data[..tensors.len()],
+                    row_bytes,
+                    outputs,
+                )
+            };
         }
         scratch.row_parallelism.fill_siblings(
             &data[..tensors.len()],

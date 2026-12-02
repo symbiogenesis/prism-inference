@@ -89,6 +89,24 @@ const _: () = assert!(size_of::<Ptq1Activation>() == 208);
 const _: () = assert!(core::mem::offset_of!(Ptq1Activation, values) == 16);
 const _: () = assert!(core::mem::offset_of!(Ptq1Activation, neg_lane_sums) == 144);
 
+/// Pre-packed 4-group (128-element) `PTQ1_0` activation block for non-SVE `SDOT`
+/// execution without the 64-byte SVE `neg_lane_sums` table.
+///
+/// Layout matches the first 144 bytes of [`Ptq1Activation`] (`scales` at offset 0,
+/// `values` at offset 16), saving 64 bytes per block in L1/L2 caches.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+pub struct Ptq1CompactActivation {
+    /// Original `f32` scales for groups `0..4`.
+    pub(crate) scales: [f32; 4],
+    /// Contiguous signed 8-bit activation codes for groups `0..4`.
+    pub(crate) values: [i8; 128],
+}
+
+const _: () = assert!(size_of::<Ptq1CompactActivation>() == 144);
+const _: () = assert!(core::mem::offset_of!(Ptq1CompactActivation, scales) == 0);
+const _: () = assert!(core::mem::offset_of!(Ptq1CompactActivation, values) == 16);
+
 /// Pre-packed two-token `I8MM` (`SMMLA`) activation panel for one 32-element `Q8_0` group
 /// under `PTQ1_0` pinned four-lane accumulation.
 ///
@@ -227,6 +245,49 @@ impl Ptq1Activation {
         chunks[2].copy_from_slice(groups[2]);
         chunks[3].copy_from_slice(groups[3]);
         values
+    }
+
+    /// Returns the original `f32` activation scales for groups `0..4`.
+    #[inline]
+    #[must_use]
+    pub const fn scales(&self) -> &[f32; 4] {
+        &self.scales
+    }
+
+    /// Returns the contiguous 128 signed 8-bit activation codes.
+    #[inline]
+    #[must_use]
+    pub const fn values(&self) -> &[i8; 128] {
+        &self.values
+    }
+}
+
+impl Ptq1CompactActivation {
+    /// Returns a zeroed [`Ptq1CompactActivation`] block.
+    #[inline]
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            scales: [0.0; 4],
+            values: [0; 128],
+        }
+    }
+
+    /// Constructs a [`Ptq1CompactActivation`] from contiguous group scales and codes.
+    #[inline]
+    #[must_use]
+    pub const fn new(scales: [f32; 4], values: [i8; 128]) -> Self {
+        Self { scales, values }
+    }
+
+    /// Constructs a [`Ptq1CompactActivation`] from four 32-element group slices.
+    #[inline]
+    #[must_use]
+    pub const fn from_groups(scales: [f32; 4], groups: [&[i8; 32]; 4]) -> Self {
+        Self {
+            scales,
+            values: Ptq1Activation::copy_groups(groups),
+        }
     }
 
     /// Returns the original `f32` activation scales for groups `0..4`.
@@ -486,6 +547,18 @@ pub(super) fn valid_ptq1_activation<A: Q8ActivationView>(activation: &[A]) -> Op
 }
 
 pub(super) fn valid_ptq1_packed_activation(activation: &[Ptq1Activation]) -> Option<usize> {
+    let block_count = activation.len();
+    if block_count == 0 {
+        return None;
+    }
+    block_count.checked_mul(28)?;
+    activation
+        .iter()
+        .all(|block| block.scales.iter().all(|scale| scale.is_finite()))
+        .then_some(block_count)
+}
+
+pub(super) fn valid_ptq1_compact_activation(activation: &[Ptq1CompactActivation]) -> Option<usize> {
     let block_count = activation.len();
     if block_count == 0 {
         return None;
@@ -824,6 +897,18 @@ pub(super) fn portable_ptq1_rows_validated<
 pub(super) fn portable_ptq1_packed_rows_validated<const ROWS: usize, const PINNED: bool>(
     rows: [&[u8]; ROWS],
     activation: &[Ptq1Activation],
+) -> Option<[f32; ROWS]> {
+    portable_ptq1_rows_with_groups::<ROWS, PINNED>(rows, |block_idx, group| {
+        let act = &activation[block_idx];
+        let groups = act.values.as_chunks::<32>().0;
+        (act.scales[group], &groups[group])
+    })
+}
+
+#[cfg(any(test, not(target_arch = "aarch64")))]
+pub(super) fn portable_ptq1_compact_rows_validated<const ROWS: usize, const PINNED: bool>(
+    rows: [&[u8]; ROWS],
+    activation: &[Ptq1CompactActivation],
 ) -> Option<[f32; ROWS]> {
     portable_ptq1_rows_with_groups::<ROWS, PINNED>(rows, |block_idx, group| {
         let act = &activation[block_idx];
@@ -2632,6 +2717,270 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies 16/8/4/1-row compact 144B PTQ1 paths across K_TILE=16 boundaries, all 243 trit bytes, signed zeros, and NaN/Inf/overflow edge cases."
+    )]
+    #[test]
+    fn x1_ptq1_compact_16rows_and_all_widths_zero_ulp_parity() {
+        use super::portable_ptq1_compact_rows_validated;
+
+        #[cfg(target_arch = "aarch64")]
+        let Some(detected) = crate::Ptq1Dotprod::detect() else {
+            return;
+        };
+        #[cfg(target_arch = "aarch64")]
+        let non_sve = crate::Ptq1Dotprod {
+            sve: false,
+            ..detected
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let (detected, non_sve) = (
+            crate::Ptq1Dotprod { _detected: () },
+            crate::Ptq1Dotprod { _detected: () },
+        );
+
+        let to_compact = |acts: &[super::Q8ActivationBlock]| -> Vec<super::Ptq1CompactActivation> {
+            acts.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|g| {
+                    super::Ptq1CompactActivation::from_groups(
+                        [g[0].scale, g[1].scale, g[2].scale, g[3].scale],
+                        [&g[0].values, &g[1].values, &g[2].values, &g[3].values],
+                    )
+                })
+                .collect()
+        };
+        let to_packed = |acts: &[super::Q8ActivationBlock]| -> Vec<super::Ptq1Activation> {
+            acts.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|g| {
+                    super::Ptq1Activation::from_groups(
+                        [g[0].scale, g[1].scale, g[2].scale, g[3].scale],
+                        [&g[0].values, &g[1].values, &g[2].values, &g[3].values],
+                    )
+                })
+                .collect()
+        };
+
+        let valid_bytes: Vec<u8> = (0..=242_u8)
+            .map(|idx| {
+                let v = u32::from(idx);
+                u8::try_from((v * 256).div_ceil(243)).unwrap_or(0)
+            })
+            .collect();
+
+        for (seed, block_count) in [1_usize, 2, 3, 4, 5, 15, 16, 17, 24, 31, 32, 33, 40, 136]
+            .into_iter()
+            .enumerate()
+        {
+            let (mut rows, mut acts) = sample_ptq1_fixture_blocks(block_count, seed + 101);
+            for (blk_idx, row) in rows.iter_mut().enumerate() {
+                for b in 0..block_count {
+                    let off = b * 28;
+                    for pos in 0..26 {
+                        row[off + pos] =
+                            valid_bytes[(blk_idx * 41 + b * 31 + pos * 13 + seed) % 243];
+                    }
+                    if (blk_idx + b) % 9 == 0 {
+                        let sign_zero: u16 = if (blk_idx + b).is_multiple_of(2) {
+                            0x0000
+                        } else {
+                            0x8000
+                        };
+                        row[off + 26..off + 28].copy_from_slice(&sign_zero.to_le_bytes());
+                    }
+                }
+            }
+            for (g_idx, blk) in acts[0].iter_mut().enumerate() {
+                if g_idx % 11 == 0 {
+                    blk.scale = if g_idx.is_multiple_of(2) { 0.0 } else { -0.0 };
+                }
+            }
+            let compact = to_compact(&acts[0]);
+            let packed = to_packed(&acts[0]);
+            let Some(compact_prep) = non_sve.prepare_compact(&compact) else {
+                assert!(non_sve.prepare_compact(&compact).is_some());
+                return;
+            };
+            let Some(packed_prep) = detected.prepare_packed(&packed) else {
+                assert!(detected.prepare_packed(&packed).is_some());
+                return;
+            };
+            let Some(packed_non_sve) = non_sve.prepare_packed(&packed) else {
+                assert!(non_sve.prepare_packed(&packed).is_some());
+                return;
+            };
+
+            let r1 = [rows[0].as_slice()];
+            let r4: [&[u8]; 4] = std::array::from_fn(|r| rows[r].as_slice());
+            let r8: [&[u8]; 8] = std::array::from_fn(|r| rows[r].as_slice());
+            let r16: [&[u8]; 16] = std::array::from_fn(|r| rows[r].as_slice());
+
+            assert_eq!(
+                compact_prep
+                    .dot_scaled_rows::<1, true>(r1)
+                    .map(|v| v.map(f32::to_bits)),
+                portable_ptq1_compact_rows_validated::<1, true>(r1, &compact)
+                    .map(|v| v.map(f32::to_bits))
+            );
+            assert_eq!(
+                compact_prep
+                    .dot_scaled_rows::<1, false>(r1)
+                    .map(|v| v.map(f32::to_bits)),
+                portable_ptq1_compact_rows_validated::<1, false>(r1, &compact)
+                    .map(|v| v.map(f32::to_bits))
+            );
+            assert_eq!(
+                compact_prep
+                    .dot_scaled_rows::<4, true>(r4)
+                    .map(|v| v.map(f32::to_bits)),
+                portable_ptq1_compact_rows_validated::<4, true>(r4, &compact)
+                    .map(|v| v.map(f32::to_bits))
+            );
+            assert_eq!(
+                compact_prep
+                    .dot_scaled_rows::<4, false>(r4)
+                    .map(|v| v.map(f32::to_bits)),
+                portable_ptq1_compact_rows_validated::<4, false>(r4, &compact)
+                    .map(|v| v.map(f32::to_bits))
+            );
+            assert_eq!(
+                compact_prep
+                    .dot_scaled_rows::<8, true>(r8)
+                    .map(|v| v.map(f32::to_bits)),
+                portable_ptq1_compact_rows_validated::<8, true>(r8, &compact)
+                    .map(|v| v.map(f32::to_bits))
+            );
+            assert_eq!(
+                compact_prep
+                    .dot_scaled_rows::<8, false>(r8)
+                    .map(|v| v.map(f32::to_bits)),
+                portable_ptq1_compact_rows_validated::<8, false>(r8, &compact)
+                    .map(|v| v.map(f32::to_bits))
+            );
+
+            let got16_pinned = compact_prep.dot_scaled_rows::<16, true>(r16);
+            let exp16_pinned = portable_ptq1_compact_rows_validated::<16, true>(r16, &compact);
+            let got16_source = compact_prep.dot_scaled_rows::<16, false>(r16);
+            let exp16_source = portable_ptq1_compact_rows_validated::<16, false>(r16, &compact);
+            assert_eq!(
+                got16_pinned.map(|v| v.map(f32::to_bits)),
+                exp16_pinned.map(|v| v.map(f32::to_bits))
+            );
+            assert_eq!(
+                got16_pinned.map(|v| v.map(f32::to_bits)),
+                packed_prep
+                    .dot_scaled_rows::<16, true>(r16)
+                    .map(|v| v.map(f32::to_bits))
+            );
+            assert_eq!(
+                got16_pinned.map(|v| v.map(f32::to_bits)),
+                packed_non_sve
+                    .dot_scaled_rows::<16, true>(r16)
+                    .map(|v| v.map(f32::to_bits))
+            );
+            assert_eq!(
+                got16_source.map(|v| v.map(f32::to_bits)),
+                exp16_source.map(|v| v.map(f32::to_bits))
+            );
+            assert_eq!(
+                got16_source.map(|v| v.map(f32::to_bits)),
+                packed_prep
+                    .dot_scaled_rows::<16, false>(r16)
+                    .map(|v| v.map(f32::to_bits))
+            );
+
+            if matches!(block_count, 1 | 15 | 16 | 17 | 33) {
+                for bad_f16 in [0x7e00_u16, 0x7c00, 0xfc00] {
+                    for bad_blk in [0_usize, block_count / 2, block_count - 1] {
+                        for bad_row in 0..16_usize {
+                            let mut bad_rows = rows.clone();
+                            let off = bad_blk * 28 + 26;
+                            bad_rows[bad_row][off..off + 2].copy_from_slice(&bad_f16.to_le_bytes());
+                            let bad16: [&[u8]; 16] =
+                                std::array::from_fn(|r| bad_rows[r].as_slice());
+                            assert!(
+                                compact_prep.dot_scaled_rows::<16, true>(bad16).is_none(),
+                                "expected None for 16-row pinned bad_f16={bad_f16:#x} blocks={block_count} blk={bad_blk} row={bad_row}"
+                            );
+                            assert!(
+                                compact_prep.dot_scaled_rows::<16, false>(bad16).is_none(),
+                                "expected None for 16-row source bad_f16={bad_f16:#x} blocks={block_count} blk={bad_blk} row={bad_row}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(non_sve.prepare_compact(&[]).is_none());
+        let (rows, acts) = sample_ptq1_fixture_blocks(2, 55);
+        let mut compact = to_compact(&acts[0]);
+        compact[1].scales[2] = f32::NAN;
+        assert!(non_sve.prepare_compact(&compact).is_none());
+        compact[1].scales[2] = f32::INFINITY;
+        assert!(non_sve.prepare_compact(&compact).is_none());
+
+        let valid_compact = to_compact(&acts[0]);
+        let Some(prep) = non_sve.prepare_compact(&valid_compact) else {
+            assert!(non_sve.prepare_compact(&valid_compact).is_some());
+            return;
+        };
+        let bad_extents = [&rows[0][..28]; 16];
+        assert!(prep.dot_scaled_rows::<16, true>(bad_extents).is_none());
+
+        let mut ovf_row = vec![0xff_u8; 28];
+        ovf_row[26..28].copy_from_slice(&0x7bff_u16.to_le_bytes());
+        let ovf_act = [super::Ptq1CompactActivation::new([f32::MAX; 4], [127; 128])];
+        let Some(ovf_prep) = non_sve.prepare_compact(&ovf_act) else {
+            assert!(non_sve.prepare_compact(&ovf_act).is_some());
+            return;
+        };
+        assert!(
+            ovf_prep
+                .dot_scaled_rows::<1, true>([ovf_row.as_slice()])
+                .is_none()
+        );
+        assert!(
+            ovf_prep
+                .dot_scaled_rows::<4, true>([ovf_row.as_slice(); 4])
+                .is_none()
+        );
+        assert!(
+            ovf_prep
+                .dot_scaled_rows::<8, true>([ovf_row.as_slice(); 8])
+                .is_none()
+        );
+        assert!(
+            ovf_prep
+                .dot_scaled_rows::<16, true>([ovf_row.as_slice(); 16])
+                .is_none()
+        );
+        assert!(
+            ovf_prep
+                .dot_scaled_rows::<1, false>([ovf_row.as_slice()])
+                .is_none()
+        );
+        assert!(
+            ovf_prep
+                .dot_scaled_rows::<4, false>([ovf_row.as_slice(); 4])
+                .is_none()
+        );
+        assert!(
+            ovf_prep
+                .dot_scaled_rows::<8, false>([ovf_row.as_slice(); 8])
+                .is_none()
+        );
+        assert!(
+            ovf_prep
+                .dot_scaled_rows::<16, false>([ovf_row.as_slice(); 16])
+                .is_none()
+        );
     }
 
     #[test]

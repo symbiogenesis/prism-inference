@@ -6238,14 +6238,16 @@ macro_rules! ptq1_8rows_unpack_scales_tails_asm {
 }
 
 macro_rules! ptq1_8rows_pinned_block_asm {
-    () => {
+    ($stride:literal) => {
         concat!(
             "ldr q16, [{act}]\n",
             "ldp q8, q9, [{act}, #16]\n",
             "ldp q10, q11, [{act}, #48]\n",
             "ldp q12, q13, [{act}, #80]\n",
             "ldp q14, q15, [{act}, #112]\n",
-            "add {act}, {act}, #208\n",
+            "add {act}, {act}, #",
+            $stride,
+            "\n",
             ptq1_8rows_unpack_scales_tails_asm!("p0", "p1", "p2", "p3"),
             ptq1_row_pinned_v2_asm!("p0", "v0", "0"),
             ptq1_row_pinned_v2_asm!("p1", "v1", "1"),
@@ -6260,17 +6262,102 @@ macro_rules! ptq1_8rows_pinned_block_asm {
     };
 }
 
+macro_rules! ptq1_8rows_pinned_asm_loop {
+    (
+        $p0:ident, $p1:ident, $p2:ident, $p3:ident,
+        $p4:ident, $p5:ident, $p6:ident, $p7:ident,
+        $act:ident, $cnt:ident, $ok:ident,
+        $l0:ident, $l1:ident, $l2:ident, $l3:ident,
+        $l4:ident, $l5:ident, $l6:ident, $l7:ident,
+        $pow_mid01:ident, $pow_mid23:ident, $pow_tail:ident,
+        $stride:literal, $pf:literal
+    ) => {
+        core::arch::asm!(
+            "movi v31.2d, #0",
+            "movi v19.16b, #86",
+            "movi v20.16b, #170",
+            "movi v21.16b, #3",
+            "tbz {cnt}, #0, 2f",
+            ptq1_8rows_pinned_block_asm!($stride),
+            "sub {cnt}, {cnt}, #1",
+            "cbz {cnt}, 4f",
+            "2:",
+            concat!("prfm pldl1keep, [{act}, #", $pf, "]"),
+            "prfm pldl1keep, [{p0}, #112]",
+            "prfm pldl1keep, [{p1}, #112]",
+            "prfm pldl1keep, [{p2}, #112]",
+            "prfm pldl1keep, [{p3}, #112]",
+            "prfm pldl1keep, [{p4}, #112]",
+            "prfm pldl1keep, [{p5}, #112]",
+            "prfm pldl1keep, [{p6}, #112]",
+            "prfm pldl1keep, [{p7}, #112]",
+            ptq1_8rows_pinned_block_asm!($stride),
+            concat!("prfm pldl1keep, [{act}, #", $pf, "]"),
+            ptq1_8rows_pinned_block_asm!($stride),
+            "subs {cnt}, {cnt}, #2",
+            "b.ne 2b",
+            "4:",
+            "umaxv h28, v31.4h",
+            "fmov {t0:w}, s28",
+            "lsr {t0:w}, {t0:w}, #10",
+            "cmp {t0:w}, #30",
+            "cset {ok}, ls",
+            p0 = inout(reg) $p0 => _,
+            p1 = inout(reg) $p1 => _,
+            p2 = inout(reg) $p2 => _,
+            p3 = inout(reg) $p3 => _,
+            p4 = inout(reg) $p4 => _,
+            p5 = inout(reg) $p5 => _,
+            p6 = inout(reg) $p6 => _,
+            p7 = inout(reg) $p7 => _,
+            act = inout(reg) $act => _,
+            cnt = inout(reg) $cnt => _,
+            t0 = out(reg) _,
+            ok = out(reg) $ok,
+            inout("v0") $l0,
+            inout("v1") $l1,
+            inout("v2") $l2,
+            inout("v3") $l3,
+            inout("v4") $l4,
+            inout("v5") $l5,
+            inout("v6") $l6,
+            inout("v7") $l7,
+            out("v8") _,
+            out("v9") _,
+            out("v10") _,
+            out("v11") _,
+            out("v12") _,
+            out("v13") _,
+            out("v14") _,
+            out("v15") _,
+            out("v16") _,
+            out("v17") _,
+            out("v18") _,
+            out("v19") _,
+            out("v20") _,
+            out("v21") _,
+            in("v22") $pow_mid01,
+            in("v23") $pow_mid23,
+            in("v24") $pow_tail,
+            out("v25") _,
+            out("v26") _,
+            out("v27") _,
+            out("v28") _,
+            out("v29") _,
+            out("v30") _,
+            out("v31") _,
+            options(nostack, readonly),
+        )
+    };
+}
+
 /// Caller must guarantee `block_count > 0`, every `row_ptrs[r]` covers
 /// `block_count * 28` readable bytes, and `act_ptr` covers `block_count`
-/// `Ptq1Activation` elements.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Register-resident 8-row PTQ1 pinned asm kernel with 2x unrolling avoids stack spills."
-)]
+/// `Ptq1CompactActivation` (`COMPACT = true`) or `Ptq1Activation` (`COMPACT = false`) elements.
 #[target_feature(enable = "neon,dotprod")]
-unsafe fn ptq1_packed_8rows_pinned_accum(
+unsafe fn ptq1_8rows_pinned_accum<const COMPACT: bool>(
     row_ptrs: [*const u8; 8],
-    act_ptr: *const super::Ptq1Activation,
+    act_ptr: *const u8,
     block_count: usize,
     lanes: &mut [[f32; 4]; 8],
 ) -> bool {
@@ -6300,85 +6387,24 @@ unsafe fn ptq1_packed_8rows_pinned_accum(
     let cnt = block_count;
     let ok: usize;
 
-    // SAFETY: Caller guarantees `row_ptrs[0..8]` and `act_ptr` remain valid for
-    // `block_count` blocks; all clobbered SIMD registers are listed in operands.
-    unsafe {
-        core::arch::asm!(
-            "movi v31.2d, #0",
-            "movi v19.16b, #86",
-            "movi v20.16b, #170",
-            "movi v21.16b, #3",
-            "tbz {cnt}, #0, 2f",
-            ptq1_8rows_pinned_block_asm!(),
-            "sub {cnt}, {cnt}, #1",
-            "cbz {cnt}, 4f",
-            "2:",
-            "prfm pldl1keep, [{act}, #416]",
-            "prfm pldl1keep, [{p0}, #112]",
-            "prfm pldl1keep, [{p1}, #112]",
-            "prfm pldl1keep, [{p2}, #112]",
-            "prfm pldl1keep, [{p3}, #112]",
-            "prfm pldl1keep, [{p4}, #112]",
-            "prfm pldl1keep, [{p5}, #112]",
-            "prfm pldl1keep, [{p6}, #112]",
-            "prfm pldl1keep, [{p7}, #112]",
-            ptq1_8rows_pinned_block_asm!(),
-            "prfm pldl1keep, [{act}, #416]",
-            ptq1_8rows_pinned_block_asm!(),
-            "subs {cnt}, {cnt}, #2",
-            "b.ne 2b",
-            "4:",
-            "umaxv h28, v31.4h",
-            "fmov {t0:w}, s28",
-            "lsr {t0:w}, {t0:w}, #10",
-            "cmp {t0:w}, #30",
-            "cset {ok}, ls",
-            p0 = inout(reg) p0 => _,
-            p1 = inout(reg) p1 => _,
-            p2 = inout(reg) p2 => _,
-            p3 = inout(reg) p3 => _,
-            p4 = inout(reg) p4 => _,
-            p5 = inout(reg) p5 => _,
-            p6 = inout(reg) p6 => _,
-            p7 = inout(reg) p7 => _,
-            act = inout(reg) act => _,
-            cnt = inout(reg) cnt => _,
-            t0 = out(reg) _,
-            ok = out(reg) ok,
-            inout("v0") l0,
-            inout("v1") l1,
-            inout("v2") l2,
-            inout("v3") l3,
-            inout("v4") l4,
-            inout("v5") l5,
-            inout("v6") l6,
-            inout("v7") l7,
-            out("v8") _,
-            out("v9") _,
-            out("v10") _,
-            out("v11") _,
-            out("v12") _,
-            out("v13") _,
-            out("v14") _,
-            out("v15") _,
-            out("v16") _,
-            out("v17") _,
-            out("v18") _,
-            out("v19") _,
-            out("v20") _,
-            out("v21") _,
-            in("v22") pow_mid01,
-            in("v23") pow_mid23,
-            in("v24") pow_tail,
-            out("v25") _,
-            out("v26") _,
-            out("v27") _,
-            out("v28") _,
-            out("v29") _,
-            out("v30") _,
-            out("v31") _,
-            options(nostack, readonly),
-        );
+    if COMPACT {
+        // SAFETY: Caller guarantees `row_ptrs[0..8]` and `act_ptr` remain valid for
+        // `block_count` 144-byte blocks; all clobbered SIMD registers are listed in operands.
+        unsafe {
+            ptq1_8rows_pinned_asm_loop!(
+                p0, p1, p2, p3, p4, p5, p6, p7, act, cnt, ok, l0, l1, l2, l3, l4, l5, l6, l7,
+                pow_mid01, pow_mid23, pow_tail, "144", "288"
+            );
+        }
+    } else {
+        // SAFETY: Caller guarantees `row_ptrs[0..8]` and `act_ptr` remain valid for
+        // `block_count` 208-byte blocks; all clobbered SIMD registers are listed in operands.
+        unsafe {
+            ptq1_8rows_pinned_asm_loop!(
+                p0, p1, p2, p3, p4, p5, p6, p7, act, cnt, ok, l0, l1, l2, l3, l4, l5, l6, l7,
+                pow_mid01, pow_mid23, pow_tail, "208", "416"
+            );
+        }
     }
     if ok == 0 {
         return false;
@@ -6394,93 +6420,8 @@ unsafe fn ptq1_packed_8rows_pinned_accum(
     true
 }
 
-macro_rules! ptq1_row_pinned_fast_asm {
-    ($p:literal, $lane:literal, $rs_lane:literal, $qh_lane:literal) => {
-        concat!(
-            "ldr q26, [{",
-            $p,
-            "}]\n",
-            "ldr d30, [{",
-            $p,
-            "}, #16]\n",
-            "fmul v25.4s, v16.4s, v17.s[",
-            $rs_lane,
-            "]\n",
-            "add {",
-            $p,
-            "}, {",
-            $p,
-            "}, #28\n",
-            "cmhi v28.16b, v19.16b, v26.16b\n",
-            "cmhi v29.16b, v26.16b, v20.16b\n",
-            "mul v27.16b, v26.16b, v21.16b\n",
-            "sub v28.16b, v28.16b, v29.16b\n",
-            "mul v29.16b, v26.16b, v4.16b\n",
-            "movi v31.2d, #0\n",
-            "sdot v31.4s, v28.16b, v8.16b\n",
-            "cmhi v28.16b, v19.16b, v27.16b\n",
-            "cmhi v27.16b, v27.16b, v20.16b\n",
-            "sub v28.16b, v28.16b, v27.16b\n",
-            "mul v27.16b, v26.16b, v5.16b\n",
-            "mul v26.16b, v26.16b, v6.16b\n",
-            "sdot v31.4s, v28.16b, v9.16b\n",
-            "scvtf v31.4s, v31.4s\n",
-            "fmla ",
-            $lane,
-            ".4s, v31.4s, v25.s[0]\n",
-            "cmhi v28.16b, v19.16b, v29.16b\n",
-            "cmhi v29.16b, v29.16b, v20.16b\n",
-            "movi v31.2d, #0\n",
-            "sub v28.16b, v28.16b, v29.16b\n",
-            "sdot v31.4s, v28.16b, v10.16b\n",
-            "cmhi v28.16b, v19.16b, v27.16b\n",
-            "cmhi v29.16b, v27.16b, v20.16b\n",
-            "sub v28.16b, v28.16b, v29.16b\n",
-            "dup v30.2d, v30.d[0]\n",
-            "sdot v31.4s, v28.16b, v11.16b\n",
-            "scvtf v31.4s, v31.4s\n",
-            "fmla ",
-            $lane,
-            ".4s, v31.4s, v25.s[1]\n",
-            "mul v27.16b, v30.16b, v22.16b\n",
-            "cmhi v28.16b, v19.16b, v26.16b\n",
-            "cmhi v29.16b, v26.16b, v20.16b\n",
-            "movi v31.2d, #0\n",
-            "sub v28.16b, v28.16b, v29.16b\n",
-            "mul v26.16b, v30.16b, v23.16b\n",
-            "sdot v31.4s, v28.16b, v12.16b\n",
-            "cmhi v28.16b, v19.16b, v27.16b\n",
-            "cmhi v29.16b, v27.16b, v20.16b\n",
-            "dup v27.4h, v18.h[",
-            $qh_lane,
-            "]\n",
-            "sub v28.16b, v28.16b, v29.16b\n",
-            "mov v30.d[1], v27.d[0]\n",
-            "sdot v31.4s, v28.16b, v13.16b\n",
-            "scvtf v31.4s, v31.4s\n",
-            "fmla ",
-            $lane,
-            ".4s, v31.4s, v25.s[2]\n",
-            "mul v30.16b, v30.16b, v24.16b\n",
-            "cmhi v28.16b, v19.16b, v26.16b\n",
-            "cmhi v29.16b, v26.16b, v20.16b\n",
-            "movi v31.2d, #0\n",
-            "sub v28.16b, v28.16b, v29.16b\n",
-            "sdot v31.4s, v28.16b, v14.16b\n",
-            "cmhi v28.16b, v19.16b, v30.16b\n",
-            "cmhi v29.16b, v30.16b, v20.16b\n",
-            "sub v28.16b, v28.16b, v29.16b\n",
-            "sdot v31.4s, v28.16b, v15.16b\n",
-            "scvtf v31.4s, v31.4s\n",
-            "fmla ",
-            $lane,
-            ".4s, v31.4s, v25.s[3]\n",
-        )
-    };
-}
-
-macro_rules! ptq1_4rows_pinned_block_asm {
-    () => {
+macro_rules! ptq1_4rows_unpack_scales_tails_gpr_asm {
+    ($stride:literal) => {
         concat!(
             "ldr s28, [{p0}, #24]\n",
             "ldr s29, [{p1}, #24]\n",
@@ -6490,31 +6431,292 @@ macro_rules! ptq1_4rows_pinned_block_asm {
             "trn1 v30.2s, v30.2s, v31.2s\n",
             "uzp1 v18.4h, v28.4h, v30.4h\n",
             "uzp2 v17.4h, v28.4h, v30.4h\n",
-            "fmov d28, d17\n",
-            "bic v28.4h, #0x80, lsl #8\n",
-            "umax v7.4h, v7.4h, v28.4h\n",
+            "fmov {t0}, d17\n",
+            "and {t0}, {t0}, {m7c}\n",
+            "add {t0}, {t0}, {m04}\n",
+            "orr {bad}, {bad}, {t0}\n",
             "fcvtl v17.4s, v17.4h\n",
             "ldr q16, [{act}]\n",
             "ldp q8, q9, [{act}, #16]\n",
             "ldp q10, q11, [{act}, #48]\n",
             "ldp q12, q13, [{act}, #80]\n",
             "ldp q14, q15, [{act}, #112]\n",
-            "add {act}, {act}, #208\n",
-            ptq1_row_pinned_fast_asm!("p0", "v0", "0", "0"),
-            ptq1_row_pinned_fast_asm!("p1", "v1", "1", "1"),
-            ptq1_row_pinned_fast_asm!("p2", "v2", "2", "2"),
-            ptq1_row_pinned_fast_asm!("p3", "v3", "3", "3"),
+            "add {act}, {act}, #",
+            $stride,
+            "\n",
+        )
+    };
+}
+
+macro_rules! ptq1_pair_pinned_interleaved_asm {
+    ($p_a:literal, $p_b:literal, $l_a:literal, $l_b:literal, $lane_a:literal, $lane_b:literal) => {
+        concat!(
+            "ldr q27, [{",
+            $p_a,
+            "}]\n",
+            "ldr q28, [{",
+            $p_b,
+            "}]\n",
+            "fmul v25.4s, v16.4s, v17.s[",
+            $lane_a,
+            "]\n",
+            "fmul v26.4s, v16.4s, v17.s[",
+            $lane_b,
+            "]\n",
+            // Group 0: trit 0 (A, B)
+            "cmhi v30.16b, v19.16b, v27.16b\n",
+            "cmhi v31.16b, v27.16b, v20.16b\n",
+            "movi v7.2d, #0\n",
+            "sub v30.16b, v30.16b, v31.16b\n",
+            "sdot v7.4s, v30.16b, v8.16b\n",
+            "cmhi v30.16b, v19.16b, v28.16b\n",
+            "cmhi v31.16b, v28.16b, v20.16b\n",
+            "movi v29.2d, #0\n",
+            "sub v30.16b, v30.16b, v31.16b\n",
+            "sdot v29.4s, v30.16b, v8.16b\n",
+            // Group 0: trit 1 (A, B)
+            "mul v30.16b, v27.16b, v21.16b\n",
+            "cmhi v31.16b, v30.16b, v20.16b\n",
+            "cmhi v30.16b, v19.16b, v30.16b\n",
+            "sub v30.16b, v30.16b, v31.16b\n",
+            "mul v31.16b, v28.16b, v21.16b\n",
+            "sdot v7.4s, v30.16b, v9.16b\n",
+            "scvtf v7.4s, v7.4s\n",
+            "cmhi v30.16b, v31.16b, v20.16b\n",
+            "fmla ",
+            $l_a,
+            ".4s, v7.4s, v25.s[0]\n",
+            "cmhi v31.16b, v19.16b, v31.16b\n",
+            "sub v31.16b, v31.16b, v30.16b\n",
+            "sdot v29.4s, v31.16b, v9.16b\n",
+            "scvtf v29.4s, v29.4s\n",
+            "fmla ",
+            $l_b,
+            ".4s, v29.4s, v26.s[0]\n",
+            // Group 1: trit 2 (A, B)
+            "mul v30.16b, v27.16b, v4.16b\n",
+            "movi v7.2d, #0\n",
+            "cmhi v31.16b, v30.16b, v20.16b\n",
+            "cmhi v30.16b, v19.16b, v30.16b\n",
+            "sub v30.16b, v30.16b, v31.16b\n",
+            "mul v31.16b, v28.16b, v4.16b\n",
+            "sdot v7.4s, v30.16b, v10.16b\n",
+            "movi v29.2d, #0\n",
+            "cmhi v30.16b, v31.16b, v20.16b\n",
+            "cmhi v31.16b, v19.16b, v31.16b\n",
+            "sub v31.16b, v31.16b, v30.16b\n",
+            "mul v30.16b, v27.16b, v5.16b\n",
+            "sdot v29.4s, v31.16b, v10.16b\n",
+            // Group 1: trit 3 (A, B)
+            "cmhi v31.16b, v30.16b, v20.16b\n",
+            "cmhi v30.16b, v19.16b, v30.16b\n",
+            "sub v30.16b, v30.16b, v31.16b\n",
+            "mul v31.16b, v28.16b, v5.16b\n",
+            "sdot v7.4s, v30.16b, v11.16b\n",
+            "scvtf v7.4s, v7.4s\n",
+            "cmhi v30.16b, v31.16b, v20.16b\n",
+            "fmla ",
+            $l_a,
+            ".4s, v7.4s, v25.s[1]\n",
+            "cmhi v31.16b, v19.16b, v31.16b\n",
+            "sub v31.16b, v31.16b, v30.16b\n",
+            "sdot v29.4s, v31.16b, v11.16b\n",
+            "scvtf v29.4s, v29.4s\n",
+            "fmla ",
+            $l_b,
+            ".4s, v29.4s, v26.s[1]\n",
+            // Group 2: trit 4 (A, B) + mid01
+            "mul v27.16b, v27.16b, v6.16b\n",
+            "mul v28.16b, v28.16b, v6.16b\n",
+            "movi v7.2d, #0\n",
+            "movi v29.2d, #0\n",
+            "cmhi v30.16b, v19.16b, v27.16b\n",
+            "cmhi v31.16b, v27.16b, v20.16b\n",
+            "ldr d27, [{",
+            $p_a,
+            "}, #16]\n",
+            "sub v30.16b, v30.16b, v31.16b\n",
+            "sdot v7.4s, v30.16b, v12.16b\n",
+            "cmhi v30.16b, v19.16b, v28.16b\n",
+            "cmhi v31.16b, v28.16b, v20.16b\n",
+            "ldr d28, [{",
+            $p_b,
+            "}, #16]\n",
+            "sub v30.16b, v30.16b, v31.16b\n",
+            "sdot v29.4s, v30.16b, v12.16b\n",
+            "dup v27.2d, v27.d[0]\n",
+            "dup v28.2d, v28.d[0]\n",
+            "mul v30.16b, v27.16b, v22.16b\n",
+            "cmhi v31.16b, v30.16b, v20.16b\n",
+            "cmhi v30.16b, v19.16b, v30.16b\n",
+            "sub v30.16b, v30.16b, v31.16b\n",
+            "mul v31.16b, v28.16b, v22.16b\n",
+            "sdot v7.4s, v30.16b, v13.16b\n",
+            "scvtf v7.4s, v7.4s\n",
+            "cmhi v30.16b, v31.16b, v20.16b\n",
+            "fmla ",
+            $l_a,
+            ".4s, v7.4s, v25.s[2]\n",
+            "cmhi v31.16b, v19.16b, v31.16b\n",
+            "sub v31.16b, v31.16b, v30.16b\n",
+            "sdot v29.4s, v31.16b, v13.16b\n",
+            "scvtf v29.4s, v29.4s\n",
+            "fmla ",
+            $l_b,
+            ".4s, v29.4s, v26.s[2]\n",
+            // Group 3: mid23 + tail (A, B)
+            "mul v30.16b, v27.16b, v23.16b\n",
+            "movi v7.2d, #0\n",
+            "cmhi v31.16b, v30.16b, v20.16b\n",
+            "cmhi v30.16b, v19.16b, v30.16b\n",
+            "sub v30.16b, v30.16b, v31.16b\n",
+            "mul v31.16b, v28.16b, v23.16b\n",
+            "sdot v7.4s, v30.16b, v14.16b\n",
+            "movi v29.2d, #0\n",
+            "cmhi v30.16b, v31.16b, v20.16b\n",
+            "cmhi v31.16b, v19.16b, v31.16b\n",
+            "sub v31.16b, v31.16b, v30.16b\n",
+            "sdot v29.4s, v31.16b, v14.16b\n",
+            "dup v30.4h, v18.h[",
+            $lane_a,
+            "]\n",
+            "dup v31.4h, v18.h[",
+            $lane_b,
+            "]\n",
+            "mov v27.d[1], v30.d[0]\n",
+            "mov v28.d[1], v31.d[0]\n",
+            "mul v27.16b, v27.16b, v24.16b\n",
+            "mul v28.16b, v28.16b, v24.16b\n",
+            "cmhi v30.16b, v19.16b, v27.16b\n",
+            "cmhi v31.16b, v27.16b, v20.16b\n",
+            "add {",
+            $p_a,
+            "}, {",
+            $p_a,
+            "}, #28\n",
+            "sub v30.16b, v30.16b, v31.16b\n",
+            "sdot v7.4s, v30.16b, v15.16b\n",
+            "scvtf v7.4s, v7.4s\n",
+            "cmhi v30.16b, v19.16b, v28.16b\n",
+            "cmhi v31.16b, v28.16b, v20.16b\n",
+            "add {",
+            $p_b,
+            "}, {",
+            $p_b,
+            "}, #28\n",
+            "fmla ",
+            $l_a,
+            ".4s, v7.4s, v25.s[3]\n",
+            "sub v30.16b, v30.16b, v31.16b\n",
+            "sdot v29.4s, v30.16b, v15.16b\n",
+            "scvtf v29.4s, v29.4s\n",
+            "fmla ",
+            $l_b,
+            ".4s, v29.4s, v26.s[3]\n",
+        )
+    };
+}
+
+macro_rules! ptq1_4rows_pinned_interleaved_block_asm {
+    ($stride:literal) => {
+        concat!(
+            ptq1_4rows_unpack_scales_tails_gpr_asm!($stride),
+            ptq1_pair_pinned_interleaved_asm!("p0", "p1", "v0", "v1", "0", "1"),
+            ptq1_pair_pinned_interleaved_asm!("p2", "p3", "v2", "v3", "2", "3"),
+        )
+    };
+}
+
+macro_rules! ptq1_4rows_pinned_interleaved_asm_loop {
+    (
+        $p0:ident, $p1:ident, $p2:ident, $p3:ident,
+        $act:ident, $cnt:ident, $ok:ident,
+        $l0:ident, $l1:ident, $l2:ident, $l3:ident,
+        $pow_mid01:ident, $pow_mid23:ident, $pow_tail:ident,
+        $stride:literal, $pf:literal
+    ) => {
+        core::arch::asm!(
+            "movi v4.16b, #9",
+            "movi v5.16b, #27",
+            "movi v6.16b, #81",
+            "movi v19.16b, #86",
+            "movi v20.16b, #170",
+            "movi v21.16b, #3",
+            "mov {bad}, xzr",
+            "tbz {cnt}, #0, 2f",
+            ptq1_4rows_pinned_interleaved_block_asm!($stride),
+            "sub {cnt}, {cnt}, #1",
+            "cbz {cnt}, 4f",
+            "2:",
+            concat!("prfm pldl1keep, [{act}, #", $pf, "]"),
+            "prfm pldl1keep, [{p0}, #112]",
+            "prfm pldl1keep, [{p1}, #112]",
+            "prfm pldl1keep, [{p2}, #112]",
+            "prfm pldl1keep, [{p3}, #112]",
+            ptq1_4rows_pinned_interleaved_block_asm!($stride),
+            concat!("prfm pldl1keep, [{act}, #", $pf, "]"),
+            ptq1_4rows_pinned_interleaved_block_asm!($stride),
+            "subs {cnt}, {cnt}, #2",
+            "b.ne 2b",
+            "4:",
+            "tst {bad}, {m80}",
+            "cset {ok}, eq",
+            p0 = inout(reg) $p0 => _,
+            p1 = inout(reg) $p1 => _,
+            p2 = inout(reg) $p2 => _,
+            p3 = inout(reg) $p3 => _,
+            act = inout(reg) $act => _,
+            cnt = inout(reg) $cnt => _,
+            m7c = in(reg) 0x7c00_7c00_7c00_7c00_u64,
+            m04 = in(reg) 0x0400_0400_0400_0400_u64,
+            m80 = in(reg) 0x8000_8000_8000_8000_u64,
+            bad = out(reg) _,
+            t0 = out(reg) _,
+            ok = out(reg) $ok,
+            inout("v0") $l0,
+            inout("v1") $l1,
+            inout("v2") $l2,
+            inout("v3") $l3,
+            out("v4") _,
+            out("v5") _,
+            out("v6") _,
+            out("v7") _,
+            out("v8") _,
+            out("v9") _,
+            out("v10") _,
+            out("v11") _,
+            out("v12") _,
+            out("v13") _,
+            out("v14") _,
+            out("v15") _,
+            out("v16") _,
+            out("v17") _,
+            out("v18") _,
+            out("v19") _,
+            out("v20") _,
+            out("v21") _,
+            in("v22") $pow_mid01,
+            in("v23") $pow_mid23,
+            in("v24") $pow_tail,
+            out("v25") _,
+            out("v26") _,
+            out("v27") _,
+            out("v28") _,
+            out("v29") _,
+            out("v30") _,
+            out("v31") _,
+            options(nostack, readonly),
         )
     };
 }
 
 /// Caller must guarantee `block_count > 0`, every `row_ptrs[r]` covers
 /// `block_count * 28` readable bytes, and `act_ptr` covers `block_count`
-/// `Ptq1Activation` elements.
+/// `Ptq1CompactActivation` (`COMPACT = true`) or `Ptq1Activation` (`COMPACT = false`) elements.
 #[target_feature(enable = "neon,dotprod")]
-unsafe fn ptq1_packed_4rows_pinned_accum(
+unsafe fn ptq1_4rows_pinned_interleaved_accum<const COMPACT: bool>(
     row_ptrs: [*const u8; 4],
-    act_ptr: *const super::Ptq1Activation,
+    act_ptr: *const u8,
     block_count: usize,
     lanes: &mut [[f32; 4]; 4],
 ) -> bool {
@@ -6536,80 +6738,24 @@ unsafe fn ptq1_packed_4rows_pinned_accum(
     let cnt = block_count;
     let ok: usize;
 
-    // SAFETY: Caller guarantees `row_ptrs[0..4]` and `act_ptr` remain valid for
-    // `block_count` blocks; all clobbered SIMD registers are listed in operands.
-    unsafe {
-        core::arch::asm!(
-            "movi v4.16b, #9",
-            "movi v5.16b, #27",
-            "movi v6.16b, #81",
-            "movi v7.2d, #0",
-            "movi v19.16b, #86",
-            "movi v20.16b, #170",
-            "movi v21.16b, #3",
-            "tbz {cnt}, #0, 2f",
-            ptq1_4rows_pinned_block_asm!(),
-            "sub {cnt}, {cnt}, #1",
-            "cbz {cnt}, 4f",
-            "2:",
-            "prfm pldl1keep, [{act}, #416]",
-            "prfm pldl1keep, [{p0}, #112]",
-            "prfm pldl1keep, [{p1}, #112]",
-            "prfm pldl1keep, [{p2}, #112]",
-            "prfm pldl1keep, [{p3}, #112]",
-            ptq1_4rows_pinned_block_asm!(),
-            "prfm pldl1keep, [{act}, #416]",
-            ptq1_4rows_pinned_block_asm!(),
-            "subs {cnt}, {cnt}, #2",
-            "b.ne 2b",
-            "4:",
-            "umaxv h28, v7.4h",
-            "fmov {t0:w}, s28",
-            "lsr {t0:w}, {t0:w}, #10",
-            "cmp {t0:w}, #30",
-            "cset {ok}, ls",
-            p0 = inout(reg) p0 => _,
-            p1 = inout(reg) p1 => _,
-            p2 = inout(reg) p2 => _,
-            p3 = inout(reg) p3 => _,
-            act = inout(reg) act => _,
-            cnt = inout(reg) cnt => _,
-            t0 = out(reg) _,
-            ok = out(reg) ok,
-            inout("v0") l0,
-            inout("v1") l1,
-            inout("v2") l2,
-            inout("v3") l3,
-            out("v4") _,
-            out("v5") _,
-            out("v6") _,
-            out("v7") _,
-            out("v8") _,
-            out("v9") _,
-            out("v10") _,
-            out("v11") _,
-            out("v12") _,
-            out("v13") _,
-            out("v14") _,
-            out("v15") _,
-            out("v16") _,
-            out("v17") _,
-            out("v18") _,
-            out("v19") _,
-            out("v20") _,
-            out("v21") _,
-            in("v22") pow_mid01,
-            in("v23") pow_mid23,
-            in("v24") pow_tail,
-            out("v25") _,
-            out("v26") _,
-            out("v27") _,
-            out("v28") _,
-            out("v29") _,
-            out("v30") _,
-            out("v31") _,
-            options(nostack, readonly),
-        );
+    if COMPACT {
+        // SAFETY: Caller guarantees `row_ptrs[0..4]` and `act_ptr` remain valid for
+        // `block_count` 144-byte blocks; all clobbered SIMD registers are listed in operands.
+        unsafe {
+            ptq1_4rows_pinned_interleaved_asm_loop!(
+                p0, p1, p2, p3, act, cnt, ok, l0, l1, l2, l3, pow_mid01, pow_mid23, pow_tail,
+                "144", "288"
+            );
+        }
+    } else {
+        // SAFETY: Caller guarantees `row_ptrs[0..4]` and `act_ptr` remain valid for
+        // `block_count` 208-byte blocks; all clobbered SIMD registers are listed in operands.
+        unsafe {
+            ptq1_4rows_pinned_interleaved_asm_loop!(
+                p0, p1, p2, p3, act, cnt, ok, l0, l1, l2, l3, pow_mid01, pow_mid23, pow_tail,
+                "208", "416"
+            );
+        }
     }
     if ok == 0 {
         return false;
@@ -6621,30 +6767,54 @@ unsafe fn ptq1_packed_4rows_pinned_accum(
     true
 }
 
-/// Caller must guarantee `block_count > 0`, `row_ptr` covers `block_count * 28`
-/// readable bytes, and `act_ptr` covers `block_count` `Ptq1Activation` elements.
+/// Caller must guarantee `block_count > 0`, every `row_ptrs[r]` covers
+/// `block_count * 28` readable bytes, and `act_ptr` covers `block_count`
+/// `Ptq1CompactActivation` (`COMPACT = true`) or `Ptq1Activation` (`COMPACT = false`) elements.
 #[target_feature(enable = "neon,dotprod")]
-unsafe fn ptq1_packed_1row_pinned_accum(
-    row_ptr: *const u8,
-    act_ptr: *const super::Ptq1Activation,
+unsafe fn ptq1_16rows_pinned_interleaved_accum<const COMPACT: bool>(
+    row_ptrs: [*const u8; 16],
+    act_ptr: *const u8,
     block_count: usize,
-    lanes: &mut [f32; 4],
+    lanes: &mut [[f32; 4]; 16],
 ) -> bool {
+    const K_TILE: usize = 16;
     if block_count == 0 {
         return true;
     }
-    let pow_mid01 = load_u8x16(&PTQ1_POW3_MID_01);
-    let pow_mid23 = load_u8x16(&PTQ1_POW3_MID_23);
-    let pow_tail = load_u8x16(&PTQ1_POW3_TAIL);
-    let mut l0 = load_f32x4_neon(lanes);
-    let p0 = row_ptr;
-    let act = act_ptr;
-    let cnt = block_count;
-    let ok: usize;
+    let act_stride = if COMPACT {
+        size_of::<super::Ptq1CompactActivation>()
+    } else {
+        size_of::<super::Ptq1Activation>()
+    };
+    for k_base in (0..block_count).step_by(K_TILE) {
+        let tile_len = (block_count - k_base).min(K_TILE);
+        // SAFETY: `k_base < block_count` and caller guarantees `act_ptr` covers `block_count` blocks.
+        let tile_act = unsafe { act_ptr.add(k_base * act_stride) };
+        let row_byte_off = k_base * 28;
+        for (group, lanes4) in lanes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let rbase = group * 4;
+            let ptrs4: [*const u8; 4] = std::array::from_fn(|r| {
+                // SAFETY: `row_byte_off < block_count * 28` and caller guarantees `row_ptrs[rbase + r]` covers `block_count * 28` bytes.
+                unsafe { row_ptrs[rbase + r].add(row_byte_off) }
+            });
+            // SAFETY: `ptrs4` and `tile_act` remain valid for `tile_len` blocks.
+            let ok = unsafe {
+                ptq1_4rows_pinned_interleaved_accum::<COMPACT>(ptrs4, tile_act, tile_len, lanes4)
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
 
-    // SAFETY: Caller guarantees `row_ptr` and `act_ptr` remain valid for
-    // `block_count` blocks; all clobbered SIMD registers are listed in operands.
-    unsafe {
+macro_rules! ptq1_1row_pinned_asm_loop {
+    (
+        $p0:ident, $act:ident, $cnt:ident, $ok:ident, $l0:ident,
+        $pow_mid01:ident, $pow_mid23:ident, $pow_tail:ident,
+        $stride:literal
+    ) => {
         core::arch::asm!(
             "movi v19.16b, #86",
             "movi v20.16b, #170",
@@ -6663,7 +6833,7 @@ unsafe fn ptq1_packed_1row_pinned_accum(
             "ldp q10, q11, [{act}, #48]",
             "ldp q12, q13, [{act}, #80]",
             "ldp q14, q15, [{act}, #112]",
-            "add {act}, {act}, #208",
+            concat!("add {act}, {act}, #", $stride),
             ptq1_row_pinned_asm!("p0", "v0", "v17", "0", "step4"),
             "subs {cnt}, {cnt}, #1",
             "b.ne 1b",
@@ -6672,13 +6842,13 @@ unsafe fn ptq1_packed_1row_pinned_accum(
             "2:",
             "mov {ok}, #0",
             "3:",
-            p0 = inout(reg) p0 => _,
-            act = inout(reg) act => _,
-            cnt = inout(reg) cnt => _,
+            p0 = inout(reg) $p0 => _,
+            act = inout(reg) $act => _,
+            cnt = inout(reg) $cnt => _,
             step4 = in(reg) 4_usize,
             t0 = out(reg) _,
-            ok = out(reg) ok,
-            inout("v0") l0,
+            ok = out(reg) $ok,
+            inout("v0") $l0,
             out("v8") _,
             out("v9") _,
             out("v10") _,
@@ -6692,9 +6862,9 @@ unsafe fn ptq1_packed_1row_pinned_accum(
             out("v19") _,
             out("v20") _,
             out("v21") _,
-            in("v22") pow_mid01,
-            in("v23") pow_mid23,
-            in("v24") pow_tail,
+            in("v22") $pow_mid01,
+            in("v23") $pow_mid23,
+            in("v24") $pow_tail,
             out("v25") _,
             out("v26") _,
             out("v27") _,
@@ -6703,7 +6873,44 @@ unsafe fn ptq1_packed_1row_pinned_accum(
             out("v30") _,
             out("v31") _,
             options(nostack, readonly),
-        );
+        )
+    };
+}
+
+/// Caller must guarantee `block_count > 0`, `row_ptr` covers `block_count * 28`
+/// readable bytes, and `act_ptr` covers `block_count` `Ptq1CompactActivation`
+/// (`COMPACT = true`) or `Ptq1Activation` (`COMPACT = false`) elements.
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn ptq1_1row_pinned_accum<const COMPACT: bool>(
+    row_ptr: *const u8,
+    act_ptr: *const u8,
+    block_count: usize,
+    lanes: &mut [f32; 4],
+) -> bool {
+    if block_count == 0 {
+        return true;
+    }
+    let pow_mid01 = load_u8x16(&PTQ1_POW3_MID_01);
+    let pow_mid23 = load_u8x16(&PTQ1_POW3_MID_23);
+    let pow_tail = load_u8x16(&PTQ1_POW3_TAIL);
+    let mut l0 = load_f32x4_neon(lanes);
+    let p0 = row_ptr;
+    let act = act_ptr;
+    let cnt = block_count;
+    let ok: usize;
+
+    if COMPACT {
+        // SAFETY: Caller guarantees `row_ptr` and `act_ptr` remain valid for
+        // `block_count` 144-byte blocks; all clobbered SIMD registers are listed in operands.
+        unsafe {
+            ptq1_1row_pinned_asm_loop!(p0, act, cnt, ok, l0, pow_mid01, pow_mid23, pow_tail, "144");
+        }
+    } else {
+        // SAFETY: Caller guarantees `row_ptr` and `act_ptr` remain valid for
+        // `block_count` 208-byte blocks; all clobbered SIMD registers are listed in operands.
+        unsafe {
+            ptq1_1row_pinned_asm_loop!(p0, act, cnt, ok, l0, pow_mid01, pow_mid23, pow_tail, "208");
+        }
     }
     if ok == 0 {
         return false;
@@ -6712,46 +6919,15 @@ unsafe fn ptq1_packed_1row_pinned_accum(
     true
 }
 
-/// Caller must guarantee `block_count > 0`, every `row_ptrs[r]` covers
-/// `block_count * 28` readable bytes, and `act_ptr` covers `block_count`
-/// `Ptq1Activation` elements.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Register-resident 8-row PTQ1 source asm kernel avoids stack spills."
-)]
-#[target_feature(enable = "neon,dotprod")]
-unsafe fn ptq1_packed_8rows_source_accum(
-    row_ptrs: [*const u8; 8],
-    act_ptr: *const super::Ptq1Activation,
-    block_count: usize,
-    sums: &mut [f32; 8],
-) -> bool {
-    if block_count == 0 {
-        return true;
-    }
-    let pow_mid01 = load_u8x16(&PTQ1_POW3_MID_01);
-    let pow_mid23 = load_u8x16(&PTQ1_POW3_MID_23);
-    let pow_tail = load_u8x16(&PTQ1_POW3_TAIL);
-    let [sum_lo_arr, sum_hi_arr] = sums.as_chunks::<4>().0 else {
-        return false;
-    };
-    let mut sum_lo = load_f32x4_neon(sum_lo_arr);
-    let mut sum_hi = load_f32x4_neon(sum_hi_arr);
-    let p0 = row_ptrs[0];
-    let p1 = row_ptrs[1];
-    let p2 = row_ptrs[2];
-    let p3 = row_ptrs[3];
-    let p4 = row_ptrs[4];
-    let p5 = row_ptrs[5];
-    let p6 = row_ptrs[6];
-    let p7 = row_ptrs[7];
-    let act = act_ptr;
-    let cnt = block_count;
-    let ok: usize;
-
-    // SAFETY: Caller guarantees `row_ptrs[0..8]` and `act_ptr` remain valid for
-    // `block_count` blocks; all clobbered SIMD registers are listed in operands.
-    unsafe {
+macro_rules! ptq1_8rows_source_asm_loop {
+    (
+        $p0:ident, $p1:ident, $p2:ident, $p3:ident,
+        $p4:ident, $p5:ident, $p6:ident, $p7:ident,
+        $act:ident, $cnt:ident, $ok:ident,
+        $sum_lo:ident, $sum_hi:ident,
+        $pow_mid01:ident, $pow_mid23:ident, $pow_tail:ident,
+        $stride:literal
+    ) => {
         core::arch::asm!(
             "movi v19.16b, #86",
             "movi v20.16b, #170",
@@ -6788,7 +6964,7 @@ unsafe fn ptq1_packed_8rows_source_accum(
             "ldp q10, q11, [{act}, #48]",
             "ldp q12, q13, [{act}, #80]",
             "ldp q14, q15, [{act}, #112]",
-            "add {act}, {act}, #208",
+            concat!("add {act}, {act}, #", $stride),
             ptq1_row_source_asm!("p0", "v6", "0", "step4"),
             ptq1_row_source_asm!("p1", "v6", "1", "step4"),
             ptq1_row_source_asm!("p2", "v6", "2", "step4"),
@@ -6808,22 +6984,22 @@ unsafe fn ptq1_packed_8rows_source_accum(
             "2:",
             "mov {ok}, #0",
             "3:",
-            p0 = inout(reg) p0 => _,
-            p1 = inout(reg) p1 => _,
-            p2 = inout(reg) p2 => _,
-            p3 = inout(reg) p3 => _,
-            p4 = inout(reg) p4 => _,
-            p5 = inout(reg) p5 => _,
-            p6 = inout(reg) p6 => _,
-            p7 = inout(reg) p7 => _,
-            act = inout(reg) act => _,
-            cnt = inout(reg) cnt => _,
+            p0 = inout(reg) $p0 => _,
+            p1 = inout(reg) $p1 => _,
+            p2 = inout(reg) $p2 => _,
+            p3 = inout(reg) $p3 => _,
+            p4 = inout(reg) $p4 => _,
+            p5 = inout(reg) $p5 => _,
+            p6 = inout(reg) $p6 => _,
+            p7 = inout(reg) $p7 => _,
+            act = inout(reg) $act => _,
+            cnt = inout(reg) $cnt => _,
             step4 = in(reg) 4_usize,
             t0 = out(reg) _,
             t1 = out(reg) _,
-            ok = out(reg) ok,
-            inout("v0") sum_lo,
-            inout("v1") sum_hi,
+            ok = out(reg) $ok,
+            inout("v0") $sum_lo,
+            inout("v1") $sum_hi,
             out("v2") _,
             out("v3") _,
             out("v4") _,
@@ -6843,9 +7019,9 @@ unsafe fn ptq1_packed_8rows_source_accum(
             out("v19") _,
             out("v20") _,
             out("v21") _,
-            in("v22") pow_mid01,
-            in("v23") pow_mid23,
-            in("v24") pow_tail,
+            in("v22") $pow_mid01,
+            in("v23") $pow_mid23,
+            in("v24") $pow_tail,
             out("v26") _,
             out("v27") _,
             out("v28") _,
@@ -6853,7 +7029,61 @@ unsafe fn ptq1_packed_8rows_source_accum(
             out("v30") _,
             out("v31") _,
             options(nostack, readonly),
-        );
+        )
+    };
+}
+
+/// Caller must guarantee `block_count > 0`, every `row_ptrs[r]` covers
+/// `block_count * 28` readable bytes, and `act_ptr` covers `block_count`
+/// `Ptq1CompactActivation` (`COMPACT = true`) or `Ptq1Activation` (`COMPACT = false`) elements.
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn ptq1_8rows_source_accum<const COMPACT: bool>(
+    row_ptrs: [*const u8; 8],
+    act_ptr: *const u8,
+    block_count: usize,
+    sums: &mut [f32; 8],
+) -> bool {
+    if block_count == 0 {
+        return true;
+    }
+    let pow_mid01 = load_u8x16(&PTQ1_POW3_MID_01);
+    let pow_mid23 = load_u8x16(&PTQ1_POW3_MID_23);
+    let pow_tail = load_u8x16(&PTQ1_POW3_TAIL);
+    let [sum_lo_arr, sum_hi_arr] = sums.as_chunks::<4>().0 else {
+        return false;
+    };
+    let mut sum_lo = load_f32x4_neon(sum_lo_arr);
+    let mut sum_hi = load_f32x4_neon(sum_hi_arr);
+    let p0 = row_ptrs[0];
+    let p1 = row_ptrs[1];
+    let p2 = row_ptrs[2];
+    let p3 = row_ptrs[3];
+    let p4 = row_ptrs[4];
+    let p5 = row_ptrs[5];
+    let p6 = row_ptrs[6];
+    let p7 = row_ptrs[7];
+    let act = act_ptr;
+    let cnt = block_count;
+    let ok: usize;
+
+    if COMPACT {
+        // SAFETY: Caller guarantees `row_ptrs[0..8]` and `act_ptr` remain valid for
+        // `block_count` 144-byte blocks; all clobbered SIMD registers are listed in operands.
+        unsafe {
+            ptq1_8rows_source_asm_loop!(
+                p0, p1, p2, p3, p4, p5, p6, p7, act, cnt, ok, sum_lo, sum_hi, pow_mid01, pow_mid23,
+                pow_tail, "144"
+            );
+        }
+    } else {
+        // SAFETY: Caller guarantees `row_ptrs[0..8]` and `act_ptr` remain valid for
+        // `block_count` 208-byte blocks; all clobbered SIMD registers are listed in operands.
+        unsafe {
+            ptq1_8rows_source_asm_loop!(
+                p0, p1, p2, p3, p4, p5, p6, p7, act, cnt, ok, sum_lo, sum_hi, pow_mid01, pow_mid23,
+                pow_tail, "208"
+            );
+        }
     }
     if ok == 0 {
         return false;
@@ -6864,38 +7094,13 @@ unsafe fn ptq1_packed_8rows_source_accum(
     true
 }
 
-/// Caller must guarantee `block_count > 0`, every `row_ptrs[r]` covers
-/// `block_count * 28` readable bytes, and `act_ptr` covers `block_count`
-/// `Ptq1Activation` elements.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Register-resident 4-row PTQ1 source asm kernel avoids stack spills."
-)]
-#[target_feature(enable = "neon,dotprod")]
-unsafe fn ptq1_packed_4rows_source_accum(
-    row_ptrs: [*const u8; 4],
-    act_ptr: *const super::Ptq1Activation,
-    block_count: usize,
-    sums: &mut [f32; 4],
-) -> bool {
-    if block_count == 0 {
-        return true;
-    }
-    let pow_mid01 = load_u8x16(&PTQ1_POW3_MID_01);
-    let pow_mid23 = load_u8x16(&PTQ1_POW3_MID_23);
-    let pow_tail = load_u8x16(&PTQ1_POW3_TAIL);
-    let mut sum_v = load_f32x4_neon(sums);
-    let p0 = row_ptrs[0];
-    let p1 = row_ptrs[1];
-    let p2 = row_ptrs[2];
-    let p3 = row_ptrs[3];
-    let act = act_ptr;
-    let cnt = block_count;
-    let ok: usize;
-
-    // SAFETY: Caller guarantees `row_ptrs[0..4]` and `act_ptr` remain valid for
-    // `block_count` blocks; all clobbered SIMD registers are listed in operands.
-    unsafe {
+macro_rules! ptq1_4rows_source_asm_loop {
+    (
+        $p0:ident, $p1:ident, $p2:ident, $p3:ident,
+        $act:ident, $cnt:ident, $ok:ident, $sum_v:ident,
+        $pow_mid01:ident, $pow_mid23:ident, $pow_tail:ident,
+        $stride:literal
+    ) => {
         core::arch::asm!(
             "movi v19.16b, #86",
             "movi v20.16b, #170",
@@ -6922,7 +7127,7 @@ unsafe fn ptq1_packed_4rows_source_accum(
             "ldp q10, q11, [{act}, #48]",
             "ldp q12, q13, [{act}, #80]",
             "ldp q14, q15, [{act}, #112]",
-            "add {act}, {act}, #208",
+            concat!("add {act}, {act}, #", $stride),
             ptq1_row_source_asm!("p0", "v6", "0", "step4"),
             ptq1_row_source_asm!("p1", "v6", "1", "step4"),
             ptq1_row_source_asm!("p2", "v6", "2", "step4"),
@@ -6936,17 +7141,17 @@ unsafe fn ptq1_packed_4rows_source_accum(
             "2:",
             "mov {ok}, #0",
             "3:",
-            p0 = inout(reg) p0 => _,
-            p1 = inout(reg) p1 => _,
-            p2 = inout(reg) p2 => _,
-            p3 = inout(reg) p3 => _,
-            act = inout(reg) act => _,
-            cnt = inout(reg) cnt => _,
+            p0 = inout(reg) $p0 => _,
+            p1 = inout(reg) $p1 => _,
+            p2 = inout(reg) $p2 => _,
+            p3 = inout(reg) $p3 => _,
+            act = inout(reg) $act => _,
+            cnt = inout(reg) $cnt => _,
             step4 = in(reg) 4_usize,
             t0 = out(reg) _,
             t1 = out(reg) _,
-            ok = out(reg) ok,
-            inout("v0") sum_v,
+            ok = out(reg) $ok,
+            inout("v0") $sum_v,
             out("v2") _,
             out("v3") _,
             out("v4") _,
@@ -6965,9 +7170,9 @@ unsafe fn ptq1_packed_4rows_source_accum(
             out("v19") _,
             out("v20") _,
             out("v21") _,
-            in("v22") pow_mid01,
-            in("v23") pow_mid23,
-            in("v24") pow_tail,
+            in("v22") $pow_mid01,
+            in("v23") $pow_mid23,
+            in("v24") $pow_tail,
             out("v26") _,
             out("v27") _,
             out("v28") _,
@@ -6975,7 +7180,51 @@ unsafe fn ptq1_packed_4rows_source_accum(
             out("v30") _,
             out("v31") _,
             options(nostack, readonly),
-        );
+        )
+    };
+}
+
+/// Caller must guarantee `block_count > 0`, every `row_ptrs[r]` covers
+/// `block_count * 28` readable bytes, and `act_ptr` covers `block_count`
+/// `Ptq1CompactActivation` (`COMPACT = true`) or `Ptq1Activation` (`COMPACT = false`) elements.
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn ptq1_4rows_source_accum<const COMPACT: bool>(
+    row_ptrs: [*const u8; 4],
+    act_ptr: *const u8,
+    block_count: usize,
+    sums: &mut [f32; 4],
+) -> bool {
+    if block_count == 0 {
+        return true;
+    }
+    let pow_mid01 = load_u8x16(&PTQ1_POW3_MID_01);
+    let pow_mid23 = load_u8x16(&PTQ1_POW3_MID_23);
+    let pow_tail = load_u8x16(&PTQ1_POW3_TAIL);
+    let mut sum_v = load_f32x4_neon(sums);
+    let p0 = row_ptrs[0];
+    let p1 = row_ptrs[1];
+    let p2 = row_ptrs[2];
+    let p3 = row_ptrs[3];
+    let act = act_ptr;
+    let cnt = block_count;
+    let ok: usize;
+
+    if COMPACT {
+        // SAFETY: Caller guarantees `row_ptrs[0..4]` and `act_ptr` remain valid for
+        // `block_count` 144-byte blocks; all clobbered SIMD registers are listed in operands.
+        unsafe {
+            ptq1_4rows_source_asm_loop!(
+                p0, p1, p2, p3, act, cnt, ok, sum_v, pow_mid01, pow_mid23, pow_tail, "144"
+            );
+        }
+    } else {
+        // SAFETY: Caller guarantees `row_ptrs[0..4]` and `act_ptr` remain valid for
+        // `block_count` 208-byte blocks; all clobbered SIMD registers are listed in operands.
+        unsafe {
+            ptq1_4rows_source_asm_loop!(
+                p0, p1, p2, p3, act, cnt, ok, sum_v, pow_mid01, pow_mid23, pow_tail, "208"
+            );
+        }
     }
     if ok == 0 {
         return false;
@@ -6984,31 +7233,12 @@ unsafe fn ptq1_packed_4rows_source_accum(
     true
 }
 
-/// Caller must guarantee `block_count > 0`, `row_ptr` covers `block_count * 28`
-/// readable bytes, and `act_ptr` covers `block_count` `Ptq1Activation` elements.
-#[target_feature(enable = "neon,dotprod")]
-unsafe fn ptq1_packed_1row_source_accum(
-    row_ptr: *const u8,
-    act_ptr: *const super::Ptq1Activation,
-    block_count: usize,
-    sum: &mut f32,
-) -> bool {
-    if block_count == 0 {
-        return true;
-    }
-    let pow_mid01 = load_u8x16(&PTQ1_POW3_MID_01);
-    let pow_mid23 = load_u8x16(&PTQ1_POW3_MID_23);
-    let pow_tail = load_u8x16(&PTQ1_POW3_TAIL);
-    let mut sum_buf = [*sum, 0.0, 0.0, 0.0];
-    let mut sum_v = load_f32x4_neon(&sum_buf);
-    let p0 = row_ptr;
-    let act = act_ptr;
-    let cnt = block_count;
-    let ok: usize;
-
-    // SAFETY: Caller guarantees `row_ptr` and `act_ptr` remain valid for
-    // `block_count` blocks; all clobbered SIMD registers are listed in operands.
-    unsafe {
+macro_rules! ptq1_1row_source_asm_loop {
+    (
+        $p0:ident, $act:ident, $cnt:ident, $ok:ident, $sum_v:ident,
+        $pow_mid01:ident, $pow_mid23:ident, $pow_tail:ident,
+        $stride:literal
+    ) => {
         core::arch::asm!(
             "movi v19.16b, #86",
             "movi v20.16b, #170",
@@ -7027,7 +7257,7 @@ unsafe fn ptq1_packed_1row_source_accum(
             "ldp q10, q11, [{act}, #48]",
             "ldp q12, q13, [{act}, #80]",
             "ldp q14, q15, [{act}, #112]",
-            "add {act}, {act}, #208",
+            concat!("add {act}, {act}, #", $stride),
             ptq1_row_source_asm!("p0", "v6", "0", "step4"),
             "fmul s6, s6, s17",
             "fadd s0, s0, s6",
@@ -7038,13 +7268,13 @@ unsafe fn ptq1_packed_1row_source_accum(
             "2:",
             "mov {ok}, #0",
             "3:",
-            p0 = inout(reg) p0 => _,
-            act = inout(reg) act => _,
-            cnt = inout(reg) cnt => _,
+            p0 = inout(reg) $p0 => _,
+            act = inout(reg) $act => _,
+            cnt = inout(reg) $cnt => _,
             step4 = in(reg) 4_usize,
             t0 = out(reg) _,
-            ok = out(reg) ok,
-            inout("v0") sum_v,
+            ok = out(reg) $ok,
+            inout("v0") $sum_v,
             out("v2") _,
             out("v3") _,
             out("v4") _,
@@ -7063,9 +7293,9 @@ unsafe fn ptq1_packed_1row_source_accum(
             out("v19") _,
             out("v20") _,
             out("v21") _,
-            in("v22") pow_mid01,
-            in("v23") pow_mid23,
-            in("v24") pow_tail,
+            in("v22") $pow_mid01,
+            in("v23") $pow_mid23,
+            in("v24") $pow_tail,
             out("v26") _,
             out("v27") _,
             out("v28") _,
@@ -7073,7 +7303,49 @@ unsafe fn ptq1_packed_1row_source_accum(
             out("v30") _,
             out("v31") _,
             options(nostack, readonly),
-        );
+        )
+    };
+}
+
+/// Caller must guarantee `block_count > 0`, `row_ptr` covers `block_count * 28`
+/// readable bytes, and `act_ptr` covers `block_count` `Ptq1CompactActivation`
+/// (`COMPACT = true`) or `Ptq1Activation` (`COMPACT = false`) elements.
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn ptq1_1row_source_accum<const COMPACT: bool>(
+    row_ptr: *const u8,
+    act_ptr: *const u8,
+    block_count: usize,
+    sum: &mut f32,
+) -> bool {
+    if block_count == 0 {
+        return true;
+    }
+    let pow_mid01 = load_u8x16(&PTQ1_POW3_MID_01);
+    let pow_mid23 = load_u8x16(&PTQ1_POW3_MID_23);
+    let pow_tail = load_u8x16(&PTQ1_POW3_TAIL);
+    let mut sum_buf = [*sum, 0.0, 0.0, 0.0];
+    let mut sum_v = load_f32x4_neon(&sum_buf);
+    let p0 = row_ptr;
+    let act = act_ptr;
+    let cnt = block_count;
+    let ok: usize;
+
+    if COMPACT {
+        // SAFETY: Caller guarantees `row_ptr` and `act_ptr` remain valid for
+        // `block_count` 144-byte blocks; all clobbered SIMD registers are listed in operands.
+        unsafe {
+            ptq1_1row_source_asm_loop!(
+                p0, act, cnt, ok, sum_v, pow_mid01, pow_mid23, pow_tail, "144"
+            );
+        }
+    } else {
+        // SAFETY: Caller guarantees `row_ptr` and `act_ptr` remain valid for
+        // `block_count` 208-byte blocks; all clobbered SIMD registers are listed in operands.
+        unsafe {
+            ptq1_1row_source_asm_loop!(
+                p0, act, cnt, ok, sum_v, pow_mid01, pow_mid23, pow_tail, "208"
+            );
+        }
     }
     if ok == 0 {
         return false;
@@ -7539,19 +7811,18 @@ unsafe fn ptq1_packed_4rows_pinned_sve(
 }
 
 #[target_feature(enable = "neon,dotprod")]
-fn ptq1_packed_rows_pinned_dotprod<const ROWS: usize>(
+fn ptq1_rows_pinned_dotprod<const ROWS: usize, const COMPACT: bool>(
     rows: [&[u8]; ROWS],
-    activation: &[super::Ptq1Activation],
-    sve: bool,
+    act_ptr: *const u8,
+    block_count: usize,
+    sve_act: Option<&[super::Ptq1Activation]>,
 ) -> Option<[f32; ROWS]> {
-    let block_count = activation.len();
-    let act_ptr = activation.as_ptr();
     let mut out = [0.0_f32; ROWS];
     if ROWS == 1 {
         let mut lanes = [0.0_f32; 4];
         // SAFETY: Safe parent checked `rows[0].len() == block_count * 28`.
         let ok = unsafe {
-            ptq1_packed_1row_pinned_accum(rows[0].as_ptr(), act_ptr, block_count, &mut lanes)
+            ptq1_1row_pinned_accum::<COMPACT>(rows[0].as_ptr(), act_ptr, block_count, &mut lanes)
         };
         if !ok {
             return None;
@@ -7568,12 +7839,36 @@ fn ptq1_packed_rows_pinned_dotprod<const ROWS: usize>(
             rows[2].as_ptr(),
             rows[3].as_ptr(),
         ];
-        let ok = if sve {
+        let ok = if let Some(sve_slice) = sve_act {
             // SAFETY: Safe parent checked `rows[0..4]` extents; `sve` was runtime-verified.
-            unsafe { ptq1_packed_4rows_pinned_sve(ptrs, act_ptr, block_count, &mut lanes) }
+            unsafe {
+                ptq1_packed_4rows_pinned_sve(ptrs, sve_slice.as_ptr(), block_count, &mut lanes)
+            }
         } else {
             // SAFETY: Safe parent checked `rows[0..4]` each have `block_count * 28` bytes.
-            unsafe { ptq1_packed_4rows_pinned_accum(ptrs, act_ptr, block_count, &mut lanes) }
+            unsafe {
+                ptq1_4rows_pinned_interleaved_accum::<COMPACT>(
+                    ptrs,
+                    act_ptr,
+                    block_count,
+                    &mut lanes,
+                )
+            }
+        };
+        if !ok {
+            return None;
+        }
+        for (dst, l) in out.iter_mut().zip(lanes) {
+            *dst = (l[0] + l[1]) + (l[2] + l[3]);
+        }
+        return out.iter().all(|v| v.is_finite()).then_some(out);
+    }
+    if ROWS == 16 && sve_act.is_none() {
+        let mut lanes = [[0.0_f32; 4]; 16];
+        let ptrs: [*const u8; 16] = std::array::from_fn(|r| rows[r].as_ptr());
+        // SAFETY: Safe parent checked all 16 rows have `block_count * 28` bytes.
+        let ok = unsafe {
+            ptq1_16rows_pinned_interleaved_accum::<COMPACT>(ptrs, act_ptr, block_count, &mut lanes)
         };
         if !ok {
             return None;
@@ -7591,12 +7886,14 @@ fn ptq1_packed_rows_pinned_dotprod<const ROWS: usize>(
     {
         let mut lanes = [[0.0_f32; 4]; 8];
         let ptrs: [*const u8; 8] = std::array::from_fn(|r| rows8[r].as_ptr());
-        let ok = if sve {
+        let ok = if let Some(sve_slice) = sve_act {
             // SAFETY: Safe parent checked every row in `rows8` extents; `sve` was runtime-verified.
-            unsafe { ptq1_packed_8rows_pinned_sve(ptrs, act_ptr, block_count, &mut lanes) }
+            unsafe {
+                ptq1_packed_8rows_pinned_sve(ptrs, sve_slice.as_ptr(), block_count, &mut lanes)
+            }
         } else {
             // SAFETY: Safe parent checked every row in `rows8` has `block_count * 28` bytes.
-            unsafe { ptq1_packed_8rows_pinned_accum(ptrs, act_ptr, block_count, &mut lanes) }
+            unsafe { ptq1_8rows_pinned_accum::<COMPACT>(ptrs, act_ptr, block_count, &mut lanes) }
         };
         if !ok {
             return None;
@@ -7609,18 +7906,17 @@ fn ptq1_packed_rows_pinned_dotprod<const ROWS: usize>(
 }
 
 #[target_feature(enable = "neon,dotprod")]
-fn ptq1_packed_rows_source_dotprod<const ROWS: usize>(
+fn ptq1_rows_source_dotprod<const ROWS: usize, const COMPACT: bool>(
     rows: [&[u8]; ROWS],
-    activation: &[super::Ptq1Activation],
+    act_ptr: *const u8,
+    block_count: usize,
 ) -> Option<[f32; ROWS]> {
-    let block_count = activation.len();
-    let act_ptr = activation.as_ptr();
     let mut out = [0.0_f32; ROWS];
     if ROWS == 1 {
         let mut sum = 0.0_f32;
         // SAFETY: Safe parent checked `rows[0].len() == block_count * 28`.
         let ok = unsafe {
-            ptq1_packed_1row_source_accum(rows[0].as_ptr(), act_ptr, block_count, &mut sum)
+            ptq1_1row_source_accum::<COMPACT>(rows[0].as_ptr(), act_ptr, block_count, &mut sum)
         };
         if !ok {
             return None;
@@ -7637,7 +7933,8 @@ fn ptq1_packed_rows_source_dotprod<const ROWS: usize>(
         ];
         let mut sums = [0.0_f32; 4];
         // SAFETY: Safe parent checked `rows[0..4]` each have `block_count * 28` bytes.
-        let ok = unsafe { ptq1_packed_4rows_source_accum(ptrs, act_ptr, block_count, &mut sums) };
+        let ok =
+            unsafe { ptq1_4rows_source_accum::<COMPACT>(ptrs, act_ptr, block_count, &mut sums) };
         if !ok {
             return None;
         }
@@ -7653,7 +7950,8 @@ fn ptq1_packed_rows_source_dotprod<const ROWS: usize>(
         let ptrs: [*const u8; 8] = std::array::from_fn(|r| rows8[r].as_ptr());
         let mut sums = [0.0_f32; 8];
         // SAFETY: Safe parent checked every row in `rows8` has `block_count * 28` bytes.
-        let ok = unsafe { ptq1_packed_8rows_source_accum(ptrs, act_ptr, block_count, &mut sums) };
+        let ok =
+            unsafe { ptq1_8rows_source_accum::<COMPACT>(ptrs, act_ptr, block_count, &mut sums) };
         if !ok {
             return None;
         }
@@ -7668,17 +7966,36 @@ fn ptq1_packed_rows_dotprod<const ROWS: usize, const PINNED: bool>(
     activation: &[super::Ptq1Activation],
     sve: bool,
 ) -> Option<[f32; ROWS]> {
+    let act_ptr = activation.as_ptr().cast::<u8>();
     if PINNED {
-        ptq1_packed_rows_pinned_dotprod(rows, activation, sve)
+        ptq1_rows_pinned_dotprod::<ROWS, false>(
+            rows,
+            act_ptr,
+            activation.len(),
+            sve.then_some(activation),
+        )
     } else {
-        ptq1_packed_rows_source_dotprod(rows, activation)
+        ptq1_rows_source_dotprod::<ROWS, false>(rows, act_ptr, activation.len())
     }
 }
 
-fn ptq1_pack_chunk_activations<A: super::Q8ActivationView>(
+#[target_feature(enable = "neon,dotprod")]
+fn ptq1_compact_rows_dotprod<const ROWS: usize, const PINNED: bool>(
+    rows: [&[u8]; ROWS],
+    activation: &[super::Ptq1CompactActivation],
+) -> Option<[f32; ROWS]> {
+    let act_ptr = activation.as_ptr().cast::<u8>();
+    if PINNED {
+        ptq1_rows_pinned_dotprod::<ROWS, true>(rows, act_ptr, activation.len(), None)
+    } else {
+        ptq1_rows_source_dotprod::<ROWS, true>(rows, act_ptr, activation.len())
+    }
+}
+
+fn ptq1_pack_chunk_compact_activations<A: super::Q8ActivationView>(
     activation: &[A],
     chunk_start: usize,
-    dst: &mut [super::Ptq1Activation],
+    dst: &mut [super::Ptq1CompactActivation],
 ) {
     for (k, slot) in dst.iter_mut().enumerate() {
         let g_base = (chunk_start + k) * 4;
@@ -7686,7 +8003,7 @@ fn ptq1_pack_chunk_activations<A: super::Q8ActivationView>(
         let g1 = &activation[g_base + 1];
         let g2 = &activation[g_base + 2];
         let g3 = &activation[g_base + 3];
-        *slot = super::Ptq1Activation::from_groups_without_lane_sums(
+        *slot = super::Ptq1CompactActivation::from_groups(
             [g0.scale(), g1.scale(), g2.scale(), g3.scale()],
             [g0.values(), g1.values(), g2.values(), g3.values()],
         );
@@ -7697,7 +8014,7 @@ fn ptq1_pack_chunk_activations<A: super::Q8ActivationView>(
 fn ptq1_scaled_pinned_chunk<const ROWS: usize>(
     rows: [&[u8]; ROWS],
     byte_off: usize,
-    act_ptr: *const super::Ptq1Activation,
+    act_ptr: *const u8,
     chunk_blocks: usize,
     lanes: &mut [[f32; 4]; ROWS],
 ) -> bool {
@@ -7705,7 +8022,7 @@ fn ptq1_scaled_pinned_chunk<const ROWS: usize>(
         let mut l1 = lanes[0];
         let p0 = rows[0][byte_off..].as_ptr();
         // SAFETY: `rows[0][byte_off..]` has at least `chunk_blocks * 28` readable bytes.
-        let ok = unsafe { ptq1_packed_1row_pinned_accum(p0, act_ptr, chunk_blocks, &mut l1) };
+        let ok = unsafe { ptq1_1row_pinned_accum::<true>(p0, act_ptr, chunk_blocks, &mut l1) };
         if !ok {
             return false;
         }
@@ -7716,11 +8033,26 @@ fn ptq1_scaled_pinned_chunk<const ROWS: usize>(
         let mut l4: [[f32; 4]; 4] = [lanes[0], lanes[1], lanes[2], lanes[3]];
         let ptrs: [*const u8; 4] = std::array::from_fn(|r| rows[r][byte_off..].as_ptr());
         // SAFETY: Each `rows[r][byte_off..]` has at least `chunk_blocks * 28` readable bytes.
-        let ok = unsafe { ptq1_packed_4rows_pinned_accum(ptrs, act_ptr, chunk_blocks, &mut l4) };
+        let ok = unsafe {
+            ptq1_4rows_pinned_interleaved_accum::<true>(ptrs, act_ptr, chunk_blocks, &mut l4)
+        };
         if !ok {
             return false;
         }
         lanes[..4].copy_from_slice(&l4);
+        return true;
+    }
+    if ROWS == 16 {
+        let mut l16: [[f32; 4]; 16] = std::array::from_fn(|r| lanes[r]);
+        let ptrs: [*const u8; 16] = std::array::from_fn(|r| rows[r][byte_off..].as_ptr());
+        // SAFETY: Each `rows[r][byte_off..]` has at least `chunk_blocks * 28` readable bytes.
+        let ok = unsafe {
+            ptq1_16rows_pinned_interleaved_accum::<true>(ptrs, act_ptr, chunk_blocks, &mut l16)
+        };
+        if !ok {
+            return false;
+        }
+        lanes.copy_from_slice(&l16);
         return true;
     }
     for (rows8, lanes8) in rows
@@ -7732,7 +8064,7 @@ fn ptq1_scaled_pinned_chunk<const ROWS: usize>(
         let mut l8 = *lanes8;
         let ptrs: [*const u8; 8] = std::array::from_fn(|r| rows8[r][byte_off..].as_ptr());
         // SAFETY: Each `rows8[r][byte_off..]` has at least `chunk_blocks * 28` readable bytes.
-        let ok = unsafe { ptq1_packed_8rows_pinned_accum(ptrs, act_ptr, chunk_blocks, &mut l8) };
+        let ok = unsafe { ptq1_8rows_pinned_accum::<true>(ptrs, act_ptr, chunk_blocks, &mut l8) };
         if !ok {
             return false;
         }
@@ -7745,7 +8077,7 @@ fn ptq1_scaled_pinned_chunk<const ROWS: usize>(
 fn ptq1_scaled_source_chunk<const ROWS: usize>(
     rows: [&[u8]; ROWS],
     byte_off: usize,
-    act_ptr: *const super::Ptq1Activation,
+    act_ptr: *const u8,
     chunk_blocks: usize,
     out: &mut [f32; ROWS],
 ) -> bool {
@@ -7753,7 +8085,7 @@ fn ptq1_scaled_source_chunk<const ROWS: usize>(
         let mut s1 = out[0];
         let p0 = rows[0][byte_off..].as_ptr();
         // SAFETY: `rows[0][byte_off..]` has at least `chunk_blocks * 28` readable bytes.
-        let ok = unsafe { ptq1_packed_1row_source_accum(p0, act_ptr, chunk_blocks, &mut s1) };
+        let ok = unsafe { ptq1_1row_source_accum::<true>(p0, act_ptr, chunk_blocks, &mut s1) };
         if !ok {
             return false;
         }
@@ -7764,7 +8096,7 @@ fn ptq1_scaled_source_chunk<const ROWS: usize>(
         let mut s4 = [out[0], out[1], out[2], out[3]];
         let ptrs: [*const u8; 4] = std::array::from_fn(|r| rows[r][byte_off..].as_ptr());
         // SAFETY: Each `rows[r][byte_off..]` has at least `chunk_blocks * 28` readable bytes.
-        let ok = unsafe { ptq1_packed_4rows_source_accum(ptrs, act_ptr, chunk_blocks, &mut s4) };
+        let ok = unsafe { ptq1_4rows_source_accum::<true>(ptrs, act_ptr, chunk_blocks, &mut s4) };
         if !ok {
             return false;
         }
@@ -7780,7 +8112,7 @@ fn ptq1_scaled_source_chunk<const ROWS: usize>(
         let mut s8 = *out8;
         let ptrs: [*const u8; 8] = std::array::from_fn(|r| rows8[r][byte_off..].as_ptr());
         // SAFETY: Each `rows8[r][byte_off..]` has at least `chunk_blocks * 28` readable bytes.
-        let ok = unsafe { ptq1_packed_8rows_source_accum(ptrs, act_ptr, chunk_blocks, &mut s8) };
+        let ok = unsafe { ptq1_8rows_source_accum::<true>(ptrs, act_ptr, chunk_blocks, &mut s8) };
         if !ok {
             return false;
         }
@@ -7799,15 +8131,15 @@ fn ptq1_scaled_rows_dotprod<const ROWS: usize, const PINNED: bool, A: super::Q8A
     if total_blocks == 0 {
         return None;
     }
-    let mut act_buf = [super::Ptq1Activation::zeroed(); CHUNK_BLOCKS];
+    let mut act_buf = [super::Ptq1CompactActivation::zeroed(); CHUNK_BLOCKS];
     let mut out = [0.0_f32; ROWS];
     let mut lanes = [[0.0_f32; 4]; ROWS];
 
     for chunk_start in (0..total_blocks).step_by(CHUNK_BLOCKS) {
         let chunk_blocks = (total_blocks - chunk_start).min(CHUNK_BLOCKS);
-        ptq1_pack_chunk_activations(activation, chunk_start, &mut act_buf[..chunk_blocks]);
+        ptq1_pack_chunk_compact_activations(activation, chunk_start, &mut act_buf[..chunk_blocks]);
         let byte_off = chunk_start * 28;
-        let act_ptr = act_buf.as_ptr();
+        let act_ptr = act_buf.as_ptr().cast::<u8>();
         let ok = if PINNED {
             ptq1_scaled_pinned_chunk(rows, byte_off, act_ptr, chunk_blocks, &mut lanes)
         } else {
@@ -8518,6 +8850,16 @@ pub(super) fn ptq1_detected_dot_packed_rows<const ROWS: usize, const PINNED: boo
     // SAFETY: constructing `Ptq1Dotprod` verified CPU/OS `dotprod` and baseline `neon`;
     // the safe parent checked row extents, block count, and finite activation scales.
     unsafe { ptq1_packed_rows_dotprod::<ROWS, PINNED>(rows, activation, detected.sve) }
+}
+
+#[inline]
+pub(super) fn ptq1_detected_dot_compact_rows<const ROWS: usize, const PINNED: bool>(
+    rows: [&[u8]; ROWS],
+    activation: &[super::Ptq1CompactActivation],
+) -> Option<[f32; ROWS]> {
+    // SAFETY: constructing `Ptq1Dotprod` verified CPU/OS `dotprod` and baseline `neon`;
+    // the safe parent checked row extents, block count, and finite activation scales.
+    unsafe { ptq1_compact_rows_dotprod::<ROWS, PINNED>(rows, activation) }
 }
 
 #[inline]

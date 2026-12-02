@@ -229,6 +229,10 @@ impl Layout {
     }
 }
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "The binary crate shares PE verification only with its parent."
+)]
 pub(super) fn verify(
     reader: &mut (impl Read + Seek),
     machine: u16,

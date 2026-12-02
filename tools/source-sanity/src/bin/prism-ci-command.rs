@@ -617,7 +617,7 @@ mod tests {
             Some("1970-01-01T00:00:00.123+00:00")
         );
         assert_eq!(
-            utc(Duration::from_secs(951_782_400)).as_deref(),
+            utc(Duration::from_hours(264_384)).as_deref(),
             Some("2000-02-29T00:00:00.000+00:00")
         );
     }

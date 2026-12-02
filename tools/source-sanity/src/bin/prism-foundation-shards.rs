@@ -411,14 +411,17 @@ fn commands(tests: &[Identity], packages: &[String]) -> Vec<Vec<String>> {
     if has_kind("lib") {
         ordinary.push("--lib".to_owned());
     }
-    for (kind, name) in tests
-        .iter()
-        .filter(|(_, kind, _)| !matches!(kind.as_str(), "doc" | "lib"))
-        .map(|(_, kind, name)| (kind, name))
-        .collect::<BTreeSet<_>>()
-    {
-        ordinary.extend([format!("--{kind}"), name.clone()]);
-    }
+    let named_targets = BTreeSet::from_iter(
+        tests
+            .iter()
+            .filter(|(_, kind, _)| !matches!(kind.as_str(), "doc" | "lib"))
+            .map(|(_, kind, name)| (kind, name)),
+    );
+    ordinary.extend(
+        named_targets
+            .into_iter()
+            .flat_map(|(kind, name)| [format!("--{kind}"), name.clone()]),
+    );
     if !ordinary.is_empty() {
         let mut command = selection.clone();
         command.extend(ordinary);
@@ -669,7 +672,8 @@ mod tests {
         let enabled = resolved_features(&packages, &graph, TARGET)?;
         assert!(enabled["engine"].contains("native"));
         let coverage = partition(&packages, &enabled, 4)?;
-        assert!(coverage.disabled.is_empty());
+        let empty: [(_, _, _, _); 0] = [];
+        assert_eq!(coverage.disabled, empty);
         assert_eq!(
             coverage
                 .shards

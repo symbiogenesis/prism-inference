@@ -2,6 +2,10 @@
 #![forbid(unsafe_code)]
 
 #[path = "prism_ci_policy/routing.rs"]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "The routing entry points are private to this binary."
+)]
 mod routing;
 
 use std::env;

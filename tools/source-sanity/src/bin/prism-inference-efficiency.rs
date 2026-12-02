@@ -1,6 +1,10 @@
 //! Run the fixed model-free CPU efficiency controls on an owning hosted runner.
 
 #[path = "inference_efficiency/controls.rs"]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "The control catalog is private to this binary."
+)]
 mod controls;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -321,19 +325,19 @@ fn qualify(
     }
 
     let command = compile_command(root);
-    let compiled = Command::new(&command[0]).args(&command[1..]).output()?;
-    let stdout = output_text(&compiled.stdout);
+    let build = Command::new(&command[0]).args(&command[1..]).output()?;
+    let stdout = output_text(&build.stdout);
     receipt["compile"] = json!({
         "arguments": command.iter().map(|argument| argument.to_string_lossy()).collect::<Vec<_>>(),
-        "exitCode": exit_code(compiled.status),
+        "exitCode": exit_code(build.status),
     });
-    let artifacts = if compiled.status.success() {
+    let artifacts = if build.status.success() {
         test_artifacts(&stdout)
     } else {
         Err("Efficiency control compilation failed".into())
     };
     if artifacts.is_err() {
-        let diagnostics = format!("{stdout}{}", output_text(&compiled.stderr));
+        let diagnostics = format!("{stdout}{}", output_text(&build.stderr));
         if !diagnostics.trim().is_empty() {
             fs::write(evidence.join("compile.log"), diagnostics)?;
         }

@@ -321,23 +321,26 @@ fn owning_package<'a>(
     config: &Config,
 ) -> Option<&'a str> {
     owners.iter().find_map(|(directory, name)| {
-        let owns_path = if let Some(patterns) = config.package_paths.get(*name) {
-            matches(path, patterns)
-        } else if directory.is_empty() {
-            matches(
-                path,
-                &[
-                    "src/**",
-                    "tests/**/*.rs",
-                    "examples/**",
-                    "benches/**",
-                    "build.rs",
-                ],
-            )
-        } else {
-            path.strip_prefix(directory.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-        };
+        let owns_path = config.package_paths.get(*name).map_or_else(
+            || {
+                if directory.is_empty() {
+                    matches(
+                        path,
+                        &[
+                            "src/**",
+                            "tests/**/*.rs",
+                            "examples/**",
+                            "benches/**",
+                            "build.rs",
+                        ],
+                    )
+                } else {
+                    path.strip_prefix(directory.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+                }
+            },
+            |patterns| matches(path, patterns),
+        );
         owns_path.then_some(*name)
     })
 }
@@ -424,7 +427,9 @@ fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
     }
     if plan.full {
         affected = packages;
-        selected.values_mut().for_each(|value| *value = true);
+        for value in selected.values_mut() {
+            *value = true;
+        }
     }
     plan.packages = Some(affected.into_iter().map(ToOwned::to_owned).collect());
     plan.groups = selected;

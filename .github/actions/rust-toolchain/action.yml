@@ -55,6 +55,10 @@ runs:
         $imageIdentity = "$env:ImageOS-$env:ImageVersion-$([Environment]::OSVersion.Version)"
         $componentKey = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($components -join ',')))).ToLowerInvariant()
         $imageKey = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($imageIdentity))).ToLowerInvariant()
+        # The cache archive is relative to the checkout drive. An off-drive
+        # restore can report a hit without restoring anything rustup can use.
+        $sameVolume = -not $IsWindows -or [IO.Path]::GetPathRoot($toolchainPath) -ieq [IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)
+        "same-volume=$($sameVolume.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
         "toolchain-path=$toolchainPath" >> $env:GITHUB_OUTPUT
         "image-identity=$imageIdentity" >> $env:GITHUB_OUTPUT
         "component-key=$componentKey" >> $env:GITHUB_OUTPUT
@@ -64,7 +68,7 @@ runs:
     - name: Reuse only the exact toolchain directory
       id: cache
       # Owner-managed runners retain their installation between jobs already.
-      if: runner.environment == 'github-hosted'
+      if: runner.environment == 'github-hosted' && steps.paths.outputs.same-volume == 'true'
       continue-on-error: true
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -98,7 +102,7 @@ runs:
         $digest = Install-VerifiedRustToolchain @options
         "compiler-identity=$digest" >> $env:GITHUB_OUTPUT
     - name: Save only the verified compiler without blocking source checks
-      if: runner.environment == 'github-hosted' && steps.cache.outputs.cache-hit != 'true'
+      if: runner.environment == 'github-hosted' && steps.paths.outputs.same-volume == 'true' && steps.cache.outputs.cache-hit != 'true'
       continue-on-error: true
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:

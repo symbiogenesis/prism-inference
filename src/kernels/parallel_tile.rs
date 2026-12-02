@@ -629,7 +629,8 @@ mod tests {
                         for (tok, out) in task.outputs[..tokens].iter_mut().enumerate() {
                             for (offset, slot) in out.iter_mut().enumerate() {
                                 let row_idx = start + offset;
-                                *slot = f32::from(u16::try_from((row_idx + tok) % 251).unwrap_or(0));
+                                *slot =
+                                    f32::from(u16::try_from((row_idx + tok) % 251).unwrap_or(0));
                             }
                         }
                         task.decoded_blocks += u64::try_from(len).unwrap_or(0);

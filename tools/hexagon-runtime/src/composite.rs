@@ -1990,15 +1990,29 @@ mod tests {
         for (suffix, tensor) in [
             (
                 "attn_qkv.weight",
-                composite_five_family_pq2_tensor(&format!("{p}.attn_qkv.weight"), 128, 384, seed + 4),
+                composite_five_family_pq2_tensor(
+                    &format!("{p}.attn_qkv.weight"),
+                    128,
+                    384,
+                    seed + 4,
+                ),
             ),
             (
                 "attn_gate.weight",
-                composite_five_family_pq2_tensor(&format!("{p}.attn_gate.weight"), 128, 128, seed + 5),
+                composite_five_family_pq2_tensor(
+                    &format!("{p}.attn_gate.weight"),
+                    128,
+                    128,
+                    seed + 5,
+                ),
             ),
             (
                 "ssm_conv1d.weight",
-                composite_five_family_f32_tensor(&format!("{p}.ssm_conv1d.weight"), &[4, 384], 0.125),
+                composite_five_family_f32_tensor(
+                    &format!("{p}.ssm_conv1d.weight"),
+                    &[4, 384],
+                    0.125,
+                ),
             ),
             (
                 "ssm_dt.bias",
@@ -2010,16 +2024,32 @@ mod tests {
             ),
             (
                 "ssm_beta.weight",
-                composite_five_family_f32_tensor(&format!("{p}.ssm_beta.weight"), &[128, 1], 0.0625),
+                composite_five_family_f32_tensor(
+                    &format!("{p}.ssm_beta.weight"),
+                    &[128, 1],
+                    0.0625,
+                ),
             ),
             (
                 "ssm_alpha.weight",
-                composite_five_family_f32_tensor(&format!("{p}.ssm_alpha.weight"), &[128, 1], -0.0625),
+                composite_five_family_f32_tensor(
+                    &format!("{p}.ssm_alpha.weight"),
+                    &[128, 1],
+                    -0.0625,
+                ),
             ),
-            ("ssm_norm.weight", ones(&format!("{p}.ssm_norm.weight"), 128)),
+            (
+                "ssm_norm.weight",
+                ones(&format!("{p}.ssm_norm.weight"), 128),
+            ),
             (
                 "ssm_out.weight",
-                composite_five_family_pq2_tensor(&format!("{p}.ssm_out.weight"), 128, 128, seed + 6),
+                composite_five_family_pq2_tensor(
+                    &format!("{p}.ssm_out.weight"),
+                    128,
+                    128,
+                    seed + 6,
+                ),
             ),
         ] {
             tensors.insert(format!("{p}.{suffix}"), tensor);
@@ -2034,7 +2064,10 @@ mod tests {
         let p = format!("blk.{layer}");
         let seed = u8::try_from(layer * 16).unwrap_or(0);
         for (suffix, tensor) in [
-            ("attn_norm.weight", ones(&format!("{p}.attn_norm.weight"), 128)),
+            (
+                "attn_norm.weight",
+                ones(&format!("{p}.attn_norm.weight"), 128),
+            ),
             (
                 "post_attention_norm.weight",
                 ones(&format!("{p}.post_attention_norm.weight"), 128),
@@ -2118,9 +2151,7 @@ mod tests {
         }
     }
 
-    fn build_composite_five_family_model(
-        mixed_signs: bool,
-    ) -> bonsai_prism_runtime::model::Model {
+    fn build_composite_five_family_model(mixed_signs: bool) -> bonsai_prism_runtime::model::Model {
         use std::collections::BTreeMap;
 
         let metadata = composite_five_family_metadata(mixed_signs);
@@ -2145,7 +2176,10 @@ mod tests {
                 "output.weight".to_owned(),
                 composite_five_family_f32_tensor("output.weight", &[128, 4], -0.25),
             ),
-            ("output_norm.weight".to_owned(), ones("output_norm.weight", 128)),
+            (
+                "output_norm.weight".to_owned(),
+                ones("output_norm.weight", 128),
+            ),
         ]);
         for layer in 0..4_usize {
             insert_composite_layer_tensors(&mut tensors, layer, &ones);
@@ -2357,7 +2391,11 @@ mod tests {
         assert!(zero.npu_count > 0 && zero.device_gpu_count > 0);
         assert_eq!(
             zero.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            absent.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            absent
+                .logits
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
         );
         assert_eq!(zero.state, absent.state);
 
@@ -2417,7 +2455,10 @@ mod tests {
         let fresh_logits = fresh.evaluate(2)?;
         let fresh_state = snapshot_composite_state_bits(&fresh)?;
         assert_eq!(
-            restored_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            restored_logits
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
             fresh_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
         assert_eq!(restored_state, fresh_state);
@@ -2577,13 +2618,8 @@ mod tests {
 
     #[test]
     fn composite_routes_ptq1_overflow_group_swiglu_and_ffn_chain_to_gpu_child() -> Result<()> {
-        let plan = crate::plan_three_processor_placement(
-            4,
-            2,
-            2,
-            4,
-            AcceleratorTarget::AdrenoGpuVulkan,
-        )?;
+        let plan =
+            crate::plan_three_processor_placement(4, 2, 2, 4, AcceleratorTarget::AdrenoGpuVulkan)?;
         let mut npu = MockExecutor {
             id: "npu-ptq1-prefix",
             capacity: Some(64),

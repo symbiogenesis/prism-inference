@@ -325,10 +325,7 @@ pub(crate) enum BatchTokenPath {
 }
 
 impl BatchTokenPath {
-    pub(crate) const fn for_tokens_limits(
-        limits: &VulkanComputeLimits,
-        tokens: usize,
-    ) -> Self {
+    pub(crate) const fn for_tokens_limits(limits: &VulkanComputeLimits, tokens: usize) -> Self {
         if tokens >= 17 && supports_16tok_gemm_limits(limits) {
             Self::ThirtyTwo
         } else if tokens >= 8 && supports_16tok_gemm_limits(limits) {
@@ -425,19 +422,22 @@ pub(crate) fn prepare_shader_specs_parallel<const N: usize>(
     if workers <= 1 {
         for (&(tag, num_buffers, push_u32s, emit), slot) in descriptors.iter().zip(&mut slots) {
             let words = emit(use_sdot, use_wave64_shuffle);
-            *slot = Some(spirv::shader_digest(&words).map(|digest| PreparedShaderSpec {
-                tag,
-                words,
-                num_buffers,
-                push_u32s,
-                digest,
-            }));
+            *slot = Some(
+                spirv::shader_digest(&words).map(|digest| PreparedShaderSpec {
+                    tag,
+                    words,
+                    num_buffers,
+                    push_u32s,
+                    digest,
+                }),
+            );
         }
     } else {
         let chunk_len = N.div_ceil(workers);
         std::thread::scope(|scope| {
-            for (desc_chunk, slot_chunk) in
-                descriptors.chunks(chunk_len).zip(slots.chunks_mut(chunk_len))
+            for (desc_chunk, slot_chunk) in descriptors
+                .chunks(chunk_len)
+                .zip(slots.chunks_mut(chunk_len))
             {
                 scope.spawn(move || {
                     for (&(tag, num_buffers, push_u32s, emit), slot) in
@@ -445,13 +445,15 @@ pub(crate) fn prepare_shader_specs_parallel<const N: usize>(
                     {
                         let words = emit(use_sdot, use_wave64_shuffle);
                         *slot =
-                            Some(spirv::shader_digest(&words).map(|digest| PreparedShaderSpec {
-                                tag,
-                                words,
-                                num_buffers,
-                                push_u32s,
-                                digest,
-                            }));
+                            Some(
+                                spirv::shader_digest(&words).map(|digest| PreparedShaderSpec {
+                                    tag,
+                                    words,
+                                    num_buffers,
+                                    push_u32s,
+                                    digest,
+                                }),
+                            );
                     }
                 });
             }
@@ -493,416 +495,208 @@ impl ProjectionPipelines {
         hash_u32(&mut hasher, u32::from(use_wave64_shuffle))?;
 
         let descriptors: [ShaderModuleDescriptor; 68] = [
-            (
-                b"pq2_q8k_fused",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemv_coalesced(sdot, true, false),
-            ),
-            (
-                b"pq2_q8k_unfused",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemv_coalesced(sdot, false, false),
-            ),
-            (
-                b"pq2_q8k_fused_res",
-                4,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemv_coalesced(sdot, true, true),
-            ),
-            (
-                b"pq2_q8k_unfused_res",
-                4,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemv_coalesced(sdot, false, true),
-            ),
-            (
-                b"pq2_q8k_4tok_fused",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemm_4tok_coalesced(sdot, true, false),
-            ),
-            (
-                b"pq2_q8k_4tok_unfused",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemm_4tok_coalesced(sdot, false, false),
-            ),
-            (
-                b"pq2_q8k_4tok_fused_res",
-                4,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemm_4tok_coalesced(sdot, true, true),
-            ),
-            (
-                b"pq2_q8k_4tok_unfused_res",
-                4,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemm_4tok_coalesced(sdot, false, true),
-            ),
-            (
-                b"pq2_q8k_16tok_fused",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemm_16tok_coalesced(sdot, true, false),
-            ),
-            (
-                b"pq2_q8k_16tok_unfused",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemm_16tok_coalesced(sdot, false, false),
-            ),
-            (
-                b"pq2_q8k_16tok_fused_res",
-                4,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemm_16tok_coalesced(sdot, true, true),
-            ),
-            (
-                b"pq2_q8k_16tok_unfused_res",
-                4,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemm_16tok_coalesced(sdot, false, true),
-            ),
-            (
-                b"pq2_q8k_32tok_fused",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemm_32tok_coalesced(sdot, true, false),
-            ),
-            (
-                b"pq2_q8k_32tok_unfused",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemm_32tok_coalesced(sdot, false, false),
-            ),
-            (
-                b"pq2_q8k_32tok_fused_res",
-                4,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemm_32tok_coalesced(sdot, true, true),
-            ),
-            (
-                b"pq2_q8k_32tok_unfused_res",
-                4,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemm_32tok_coalesced(sdot, false, true),
-            ),
-            (
-                b"pq2_q8k_splitk_fused",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemv_splitk(sdot, true, false),
-            ),
-            (
-                b"pq2_q8k_splitk_unfused",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemv_splitk(sdot, false, false),
-            ),
-            (
-                b"pq2_q8k_splitk_fused_res",
-                4,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemv_splitk(sdot, true, true),
-            ),
-            (
-                b"pq2_q8k_splitk_unfused_res",
-                4,
-                4,
-                |sdot, _| spirv::pq2_q8k_gemv_splitk(sdot, false, true),
-            ),
-            (
-                b"pq2_q8_0",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8_0_gemv_coalesced(sdot),
-            ),
-            (
-                b"pq2_q8_0_4tok",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8_0_gemm_4tok_coalesced(sdot),
-            ),
-            (
-                b"pq2_q8_0_16tok",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8_0_gemm_16tok_coalesced(sdot),
-            ),
-            (
-                b"pq2_q8_0_32tok",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8_0_gemm_32tok_coalesced(sdot),
-            ),
-            (
-                b"pq2_q8_0_splitk",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8_0_gemv_splitk(sdot),
-            ),
-            (
-                b"ptq1_q8_0",
-                3,
-                4,
-                |sdot, _| spirv::ptq1_q8_0_gemv_coalesced(sdot, false),
-            ),
-            (
-                b"ptq1_q8_0_pinned",
-                3,
-                4,
-                |sdot, _| spirv::ptq1_q8_0_gemv_coalesced(sdot, true),
-            ),
-            (
-                b"ptq1_q8_0_4tok",
-                3,
-                4,
-                |sdot, _| spirv::ptq1_q8_0_gemm_4tok_coalesced(sdot, false),
-            ),
-            (
-                b"ptq1_q8_0_4tok_pinned",
-                3,
-                4,
-                |sdot, _| spirv::ptq1_q8_0_gemm_4tok_coalesced(sdot, true),
-            ),
-            (
-                b"ptq1_q8_0_16tok",
-                3,
-                4,
-                |sdot, _| spirv::ptq1_q8_0_gemm_16tok_coalesced(sdot, false),
-            ),
-            (
-                b"ptq1_q8_0_16tok_pinned",
-                3,
-                4,
-                |sdot, _| spirv::ptq1_q8_0_gemm_16tok_coalesced(sdot, true),
-            ),
-            (
-                b"ptq1_q8_0_32tok",
-                3,
-                4,
-                |sdot, _| spirv::ptq1_q8_0_gemm_32tok_coalesced(sdot, false),
-            ),
-            (
-                b"ptq1_q8_0_32tok_pinned",
-                3,
-                4,
-                |sdot, _| spirv::ptq1_q8_0_gemm_32tok_coalesced(sdot, true),
-            ),
-            (
-                b"ptq1_q8_0_splitk",
-                3,
-                4,
-                |sdot, _| spirv::ptq1_q8_0_gemv_splitk(sdot, false),
-            ),
-            (
-                b"ptq1_q8_0_splitk_pinned",
-                3,
-                4,
-                |sdot, _| spirv::ptq1_q8_0_gemv_splitk(sdot, true),
-            ),
-            (
-                b"q8_0_q8_0",
-                3,
-                4,
-                |sdot, _| spirv::q8_0_q8_0_gemv_coalesced(sdot),
-            ),
-            (
-                b"q8_0_q8_0_4tok",
-                3,
-                4,
-                |sdot, _| spirv::q8_0_q8_0_gemm_4tok_coalesced(sdot),
-            ),
-            (
-                b"q8_0_q8_0_16tok",
-                3,
-                4,
-                |sdot, _| spirv::q8_0_q8_0_gemm_16tok_coalesced(sdot),
-            ),
-            (
-                b"q8_0_q8_0_32tok",
-                3,
-                4,
-                |sdot, _| spirv::q8_0_q8_0_gemm_32tok_coalesced(sdot),
-            ),
-            (
-                b"q8_0_q8_0_splitk",
-                3,
-                4,
-                |sdot, _| spirv::q8_0_q8_0_gemv_splitk(sdot),
-            ),
-            (
-                b"ptq1_q8k",
-                3,
-                4,
-                |sdot, _| spirv::ptq1_q8k_gemv_coalesced(sdot),
-            ),
-            (
-                b"quant_q8k_pinned",
-                2,
-                2,
-                |_, wave64| spirv::quantize_f32_to_q8k_4plane_with_subgroup(true, wave64),
-            ),
-            (
-                b"quant_q8k_unpinned",
-                2,
-                2,
-                |_, wave64| spirv::quantize_f32_to_q8k_4plane_with_subgroup(false, wave64),
-            ),
-            (
-                b"quant_q8_0_source",
-                2,
-                1,
-                |_, _| spirv::quantize_f32_to_q8_0(false, false),
-            ),
-            (
-                b"quant_q8_0_source_batched",
-                2,
-                2,
-                |_, _| spirv::quantize_f32_to_q8_0_batched(false, false),
-            ),
-            (
-                b"quant_q8_0_pinned_native",
-                2,
-                1,
-                |_, _| spirv::quantize_f32_to_q8_0(true, true),
-            ),
-            (
-                b"quant_q8_0_pinned_native_batched",
-                2,
-                2,
-                |_, _| spirv::quantize_f32_to_q8_0_batched(true, true),
-            ),
-            (
-                b"fused_hadamard1024_q8k_pinned",
-                3,
-                7,
-                |_, wave64| spirv::fused_basis_hadamard1024_q8k_4plane_with_subgroup(true, wave64),
-            ),
-            (
-                b"fused_hadamard1024_q8k_unpinned",
-                3,
-                7,
-                |_, wave64| spirv::fused_basis_hadamard1024_q8k_4plane_with_subgroup(false, wave64),
-            ),
-            (
-                b"fused_hadamard1024_q8_0_source",
-                3,
-                7,
-                |_, wave64| {
-                    spirv::fused_basis_hadamard1024_q8_0_with_subgroup(false, false, wave64)
-                },
-            ),
+            (b"pq2_q8k_fused", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_gemv_coalesced(sdot, true, false)
+            }),
+            (b"pq2_q8k_unfused", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_gemv_coalesced(sdot, false, false)
+            }),
+            (b"pq2_q8k_fused_res", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gemv_coalesced(sdot, true, true)
+            }),
+            (b"pq2_q8k_unfused_res", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gemv_coalesced(sdot, false, true)
+            }),
+            (b"pq2_q8k_4tok_fused", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_4tok_coalesced(sdot, true, false)
+            }),
+            (b"pq2_q8k_4tok_unfused", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_4tok_coalesced(sdot, false, false)
+            }),
+            (b"pq2_q8k_4tok_fused_res", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_4tok_coalesced(sdot, true, true)
+            }),
+            (b"pq2_q8k_4tok_unfused_res", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_4tok_coalesced(sdot, false, true)
+            }),
+            (b"pq2_q8k_16tok_fused", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_16tok_coalesced(sdot, true, false)
+            }),
+            (b"pq2_q8k_16tok_unfused", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_16tok_coalesced(sdot, false, false)
+            }),
+            (b"pq2_q8k_16tok_fused_res", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_16tok_coalesced(sdot, true, true)
+            }),
+            (b"pq2_q8k_16tok_unfused_res", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_16tok_coalesced(sdot, false, true)
+            }),
+            (b"pq2_q8k_32tok_fused", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_32tok_coalesced(sdot, true, false)
+            }),
+            (b"pq2_q8k_32tok_unfused", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_32tok_coalesced(sdot, false, false)
+            }),
+            (b"pq2_q8k_32tok_fused_res", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_32tok_coalesced(sdot, true, true)
+            }),
+            (b"pq2_q8k_32tok_unfused_res", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gemm_32tok_coalesced(sdot, false, true)
+            }),
+            (b"pq2_q8k_splitk_fused", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_gemv_splitk(sdot, true, false)
+            }),
+            (b"pq2_q8k_splitk_unfused", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_gemv_splitk(sdot, false, false)
+            }),
+            (b"pq2_q8k_splitk_fused_res", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gemv_splitk(sdot, true, true)
+            }),
+            (b"pq2_q8k_splitk_unfused_res", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gemv_splitk(sdot, false, true)
+            }),
+            (b"pq2_q8_0", 3, 4, |sdot, _| {
+                spirv::pq2_q8_0_gemv_coalesced(sdot)
+            }),
+            (b"pq2_q8_0_4tok", 3, 4, |sdot, _| {
+                spirv::pq2_q8_0_gemm_4tok_coalesced(sdot)
+            }),
+            (b"pq2_q8_0_16tok", 3, 4, |sdot, _| {
+                spirv::pq2_q8_0_gemm_16tok_coalesced(sdot)
+            }),
+            (b"pq2_q8_0_32tok", 3, 4, |sdot, _| {
+                spirv::pq2_q8_0_gemm_32tok_coalesced(sdot)
+            }),
+            (b"pq2_q8_0_splitk", 3, 4, |sdot, _| {
+                spirv::pq2_q8_0_gemv_splitk(sdot)
+            }),
+            (b"ptq1_q8_0", 3, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gemv_coalesced(sdot, false)
+            }),
+            (b"ptq1_q8_0_pinned", 3, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gemv_coalesced(sdot, true)
+            }),
+            (b"ptq1_q8_0_4tok", 3, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gemm_4tok_coalesced(sdot, false)
+            }),
+            (b"ptq1_q8_0_4tok_pinned", 3, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gemm_4tok_coalesced(sdot, true)
+            }),
+            (b"ptq1_q8_0_16tok", 3, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gemm_16tok_coalesced(sdot, false)
+            }),
+            (b"ptq1_q8_0_16tok_pinned", 3, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gemm_16tok_coalesced(sdot, true)
+            }),
+            (b"ptq1_q8_0_32tok", 3, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gemm_32tok_coalesced(sdot, false)
+            }),
+            (b"ptq1_q8_0_32tok_pinned", 3, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gemm_32tok_coalesced(sdot, true)
+            }),
+            (b"ptq1_q8_0_splitk", 3, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gemv_splitk(sdot, false)
+            }),
+            (b"ptq1_q8_0_splitk_pinned", 3, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gemv_splitk(sdot, true)
+            }),
+            (b"q8_0_q8_0", 3, 4, |sdot, _| {
+                spirv::q8_0_q8_0_gemv_coalesced(sdot)
+            }),
+            (b"q8_0_q8_0_4tok", 3, 4, |sdot, _| {
+                spirv::q8_0_q8_0_gemm_4tok_coalesced(sdot)
+            }),
+            (b"q8_0_q8_0_16tok", 3, 4, |sdot, _| {
+                spirv::q8_0_q8_0_gemm_16tok_coalesced(sdot)
+            }),
+            (b"q8_0_q8_0_32tok", 3, 4, |sdot, _| {
+                spirv::q8_0_q8_0_gemm_32tok_coalesced(sdot)
+            }),
+            (b"q8_0_q8_0_splitk", 3, 4, |sdot, _| {
+                spirv::q8_0_q8_0_gemv_splitk(sdot)
+            }),
+            (b"ptq1_q8k", 3, 4, |sdot, _| {
+                spirv::ptq1_q8k_gemv_coalesced(sdot)
+            }),
+            (b"quant_q8k_pinned", 2, 2, |_, wave64| {
+                spirv::quantize_f32_to_q8k_4plane_with_subgroup(true, wave64)
+            }),
+            (b"quant_q8k_unpinned", 2, 2, |_, wave64| {
+                spirv::quantize_f32_to_q8k_4plane_with_subgroup(false, wave64)
+            }),
+            (b"quant_q8_0_source", 2, 1, |_, _| {
+                spirv::quantize_f32_to_q8_0(false, false)
+            }),
+            (b"quant_q8_0_source_batched", 2, 2, |_, _| {
+                spirv::quantize_f32_to_q8_0_batched(false, false)
+            }),
+            (b"quant_q8_0_pinned_native", 2, 1, |_, _| {
+                spirv::quantize_f32_to_q8_0(true, true)
+            }),
+            (b"quant_q8_0_pinned_native_batched", 2, 2, |_, _| {
+                spirv::quantize_f32_to_q8_0_batched(true, true)
+            }),
+            (b"fused_hadamard1024_q8k_pinned", 3, 7, |_, wave64| {
+                spirv::fused_basis_hadamard1024_q8k_4plane_with_subgroup(true, wave64)
+            }),
+            (b"fused_hadamard1024_q8k_unpinned", 3, 7, |_, wave64| {
+                spirv::fused_basis_hadamard1024_q8k_4plane_with_subgroup(false, wave64)
+            }),
+            (b"fused_hadamard1024_q8_0_source", 3, 7, |_, wave64| {
+                spirv::fused_basis_hadamard1024_q8_0_with_subgroup(false, false, wave64)
+            }),
             (
                 b"fused_hadamard1024_q8_0_pinned_native",
                 3,
                 7,
                 |_, wave64| spirv::fused_basis_hadamard1024_q8_0_with_subgroup(true, true, wave64),
             ),
-            (
-                b"swiglu_hadamard1024_q8k_pinned",
-                5,
-                4,
-                |_, wave64| spirv::swiglu_hadamard1024_q8k_4plane_with_subgroup(true, wave64),
-            ),
-            (
-                b"swiglu_hadamard1024_q8k_unpinned",
-                5,
-                4,
-                |_, wave64| spirv::swiglu_hadamard1024_q8k_4plane_with_subgroup(false, wave64),
-            ),
-            (
-                b"swiglu_hadamard1024_q8_0_source",
-                5,
-                4,
-                |_, wave64| spirv::swiglu_hadamard1024_q8_0_with_subgroup(false, false, wave64),
-            ),
+            (b"swiglu_hadamard1024_q8k_pinned", 5, 4, |_, wave64| {
+                spirv::swiglu_hadamard1024_q8k_4plane_with_subgroup(true, wave64)
+            }),
+            (b"swiglu_hadamard1024_q8k_unpinned", 5, 4, |_, wave64| {
+                spirv::swiglu_hadamard1024_q8k_4plane_with_subgroup(false, wave64)
+            }),
+            (b"swiglu_hadamard1024_q8_0_source", 5, 4, |_, wave64| {
+                spirv::swiglu_hadamard1024_q8_0_with_subgroup(false, false, wave64)
+            }),
             (
                 b"swiglu_hadamard1024_q8_0_pinned_native",
                 5,
                 4,
                 |_, wave64| spirv::swiglu_hadamard1024_q8_0_with_subgroup(true, true, wave64),
             ),
-            (
-                b"pq2_q8k_gate_up_swiglu_gemv_unpinned",
-                4,
-                4,
-                |sdot, _| spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(sdot, false, false),
-            ),
-            (
-                b"pq2_q8k_gate_up_swiglu_gemv_pinned",
-                4,
-                4,
-                |sdot, _| spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(sdot, true, true),
-            ),
-            (
-                b"pq2_q8k_gate_up_swiglu_4tok_unpinned",
-                4,
-                4,
-                |sdot, _| spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(sdot, false, false),
-            ),
-            (
-                b"pq2_q8k_gate_up_swiglu_4tok_pinned",
-                4,
-                4,
-                |sdot, _| spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(sdot, true, true),
-            ),
-            (
-                b"ptq1_q8_0_gate_up_swiglu_gemv_source",
-                4,
-                4,
-                |sdot, _| spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(sdot, false, false),
-            ),
-            (
-                b"ptq1_q8_0_gate_up_swiglu_gemv_pinned",
-                4,
-                4,
-                |sdot, _| spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(sdot, true, true),
-            ),
-            (
-                b"ptq1_q8_0_gate_up_swiglu_4tok_source",
-                4,
-                4,
-                |sdot, _| spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(sdot, false, false),
-            ),
-            (
-                b"ptq1_q8_0_gate_up_swiglu_4tok_pinned",
-                4,
-                4,
-                |sdot, _| spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(sdot, true, true),
-            ),
-            (
-                b"swiglu_pinned",
-                3,
-                1,
-                |_, _| spirv::ffn_swiglu_f32(true),
-            ),
-            (
-                b"swiglu_unpinned",
-                3,
-                1,
-                |_, _| spirv::ffn_swiglu_f32(false),
-            ),
-            (
-                b"hadamard",
-                2,
-                2,
-                |_, _| spirv::ffn_hadamard_f32(),
-            ),
-            (
-                b"dot_scalar",
-                3,
-                1,
-                |_, _| spirv::dot_f32_scalar(),
-            ),
-            (
-                b"residual_add",
-                2,
-                1,
-                |_, _| spirv::residual_add_f32(),
-            ),
+            (b"pq2_q8k_gate_up_swiglu_gemv_unpinned", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(sdot, false, false)
+            }),
+            (b"pq2_q8k_gate_up_swiglu_gemv_pinned", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gate_up_swiglu_gemv_coalesced(sdot, true, true)
+            }),
+            (b"pq2_q8k_gate_up_swiglu_4tok_unpinned", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(sdot, false, false)
+            }),
+            (b"pq2_q8k_gate_up_swiglu_4tok_pinned", 4, 4, |sdot, _| {
+                spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(sdot, true, true)
+            }),
+            (b"ptq1_q8_0_gate_up_swiglu_gemv_source", 4, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(sdot, false, false)
+            }),
+            (b"ptq1_q8_0_gate_up_swiglu_gemv_pinned", 4, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gate_up_swiglu_gemv_coalesced(sdot, true, true)
+            }),
+            (b"ptq1_q8_0_gate_up_swiglu_4tok_source", 4, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(sdot, false, false)
+            }),
+            (b"ptq1_q8_0_gate_up_swiglu_4tok_pinned", 4, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(sdot, true, true)
+            }),
+            (b"swiglu_pinned", 3, 1, |_, _| spirv::ffn_swiglu_f32(true)),
+            (b"swiglu_unpinned", 3, 1, |_, _| {
+                spirv::ffn_swiglu_f32(false)
+            }),
+            (b"hadamard", 2, 2, |_, _| spirv::ffn_hadamard_f32()),
+            (b"dot_scalar", 3, 1, |_, _| spirv::dot_f32_scalar()),
+            (b"residual_add", 2, 1, |_, _| spirv::residual_add_f32()),
         ];
 
         let modules =
@@ -1668,13 +1462,8 @@ impl VulkanPq2Executor {
             || self.max_cached_weight_bytes == 0
             || upload_bytes > self.max_cached_weight_bytes
         {
-            let buf = self.alloc_and_write_standalone_in_place(
-                tensor,
-                cols,
-                rows,
-                upload_u64,
-                word_count,
-            )?;
+            let buf = self
+                .alloc_and_write_standalone_in_place(tensor, cols, rows, upload_u64, word_count)?;
             return Ok(WeightLease::Transient(buf));
         }
 
@@ -1698,23 +1487,13 @@ impl VulkanPq2Executor {
         }
 
         if !self.evict_standalone_cache_for_budget(upload_bytes, protected) {
-            let buf = self.alloc_and_write_standalone_in_place(
-                tensor,
-                cols,
-                rows,
-                upload_u64,
-                word_count,
-            )?;
+            let buf = self
+                .alloc_and_write_standalone_in_place(tensor, cols, rows, upload_u64, word_count)?;
             return Ok(WeightLease::Transient(buf));
         }
 
-        let buf = self.alloc_and_write_standalone_in_place(
-            tensor,
-            cols,
-            rows,
-            upload_u64,
-            word_count,
-        )?;
+        let buf =
+            self.alloc_and_write_standalone_in_place(tensor, cols, rows, upload_u64, word_count)?;
         self.record_cached(
             lookup.to_owned_key(),
             ResidentStorage::Standalone(buf),
@@ -1748,11 +1527,11 @@ impl VulkanPq2Executor {
         word_count: usize,
     ) -> Result<BufferId, Error> {
         let buf = self.device.create_storage_buffer(upload_u64)?;
-        if let Err(err) =
-            self.device
-                .write_buffer_u32_in_place(buf, 0, word_count, |dst_bytes| {
-                    repack_coalesced_into_bytes(tensor.kind, &tensor.data, cols, rows, dst_bytes)
-                })
+        if let Err(err) = self
+            .device
+            .write_buffer_u32_in_place(buf, 0, word_count, |dst_bytes| {
+                repack_coalesced_into_bytes(tensor.kind, &tensor.data, cols, rows, dst_bytes)
+            })
         {
             self.device.free_buffer(buf);
             return Err(err);
@@ -3656,11 +3435,7 @@ fn record_ffn_chain_batch(
             };
             batch.push_barrier(
                 swiglu_pipe,
-                &[
-                    BufferSpan::whole(out_a),
-                    BufferSpan::whole(out_b),
-                    mid_span,
-                ],
+                &[BufferSpan::whole(out_a), BufferSpan::whole(out_b), mid_span],
                 &[mid_total_u32],
                 checked_grid_limits(limits, [mid_total_u32.div_ceil(64), 1, 1])?,
             );
@@ -3683,16 +3458,7 @@ fn record_ffn_chain_batch(
             bufs.mid
         };
         record_f32_quantize(
-            batch,
-            pipes,
-            limits,
-            kind,
-            pinned,
-            inter_rows,
-            tokens,
-            mid_active,
-            bufs.q_mid,
-            true,
+            batch, pipes, limits, kind, pinned, inter_rows, tokens, mid_active, bufs.q_mid, true,
         )?;
     }
 
@@ -3916,9 +3682,9 @@ fn coalesced_layout(kind: u32, cols: usize, rows: usize) -> Result<CoalescedLayo
         .checked_mul(block_bytes)
         .ok_or_else(|| Error::ResourceLimit("coalesced row byte count overflow".to_owned()))?;
     let row_groups = rows.div_ceil(64);
-    let rg_words = blocks_per_row
-        .checked_mul(tile_words)
-        .ok_or_else(|| Error::ResourceLimit("coalesced row-group word count overflow".to_owned()))?;
+    let rg_words = blocks_per_row.checked_mul(tile_words).ok_or_else(|| {
+        Error::ResourceLimit("coalesced row-group word count overflow".to_owned())
+    })?;
     let total_words = row_groups
         .checked_mul(rg_words)
         .ok_or_else(|| Error::ResourceLimit("coalesced weight word count overflow".to_owned()))?;
@@ -3979,8 +3745,7 @@ fn repack_scale_and_32b_row_group_bytes(
                 let dst_off = 128 + (half_j * 64 + lane) * 16;
                 if r < rows {
                     let src_off = r * layout.row_bytes + src_half_off;
-                    tile_bytes[dst_off..dst_off + 16]
-                        .copy_from_slice(&raw[src_off..src_off + 16]);
+                    tile_bytes[dst_off..dst_off + 16].copy_from_slice(&raw[src_off..src_off + 16]);
                 } else {
                     tile_bytes[dst_off..dst_off + 16].copy_from_slice(&[0_u8; 16]);
                 }
@@ -5305,8 +5070,8 @@ mod tests {
     }
 
     #[test]
-    fn repack_coalesced_into_bytes_matches_scalar_reference_and_rejects_mid_nan() -> Result<(), Error>
-    {
+    fn repack_coalesced_into_bytes_matches_scalar_reference_and_rejects_mid_nan()
+    -> Result<(), Error> {
         for (kind, block_cols, block_bytes, scale_offset) in [
             (KIND_PQ2, 128_usize, PQ2_BLOCK_BYTES, 0_usize),
             (KIND_PTQ1, 128_usize, PTQ1_BLOCK_BYTES, 26_usize),
@@ -5472,9 +5237,7 @@ mod tests {
         );
         assert!(validate_three_pq2_matrices(&pq2_256, Some(&ptq1_256), None).is_err());
         assert!(validate_three_pq2_matrices(&ptq1_256, Some(&pq2_256), None).is_err());
-        assert!(
-            validate_three_pq2_matrices(&ptq1_256, Some(&ptq1_256), Some(&pq2_256)).is_err()
-        );
+        assert!(validate_three_pq2_matrices(&ptq1_256, Some(&ptq1_256), Some(&pq2_256)).is_err());
 
         let ptq1_gate = test_ptq1_tensor("gate", 128, 256);
         let ptq1_up = test_ptq1_tensor("up", 128, 256);

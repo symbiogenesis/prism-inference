@@ -982,8 +982,7 @@ fn dispatch_output_chunks(
     let rows = output.len();
     let task_rows = aligned_chunk_rows(rows, workers, DECODE_ROW_ALIGN);
     let mut slots: [(&mut [f32], Option<crate::Error>);
-        DECODE_CHUNK_WORK_FACTOR * MAX_ROW_WORKERS] =
-        std::array::from_fn(|_| (&mut [][..], None));
+        DECODE_CHUNK_WORK_FACTOR * MAX_ROW_WORKERS] = std::array::from_fn(|_| (&mut [][..], None));
     let mut count = 0;
     for (slot, chunk) in slots.iter_mut().zip(output.chunks_mut(task_rows)) {
         slot.0 = chunk;

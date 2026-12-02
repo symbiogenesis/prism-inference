@@ -3743,10 +3743,7 @@ fn pq2_8x_panel_8tok_i8mm<const FUSED: bool, const HI_PAIRS: usize, const HI_HAS
             acc[3][3] = smmla_s32(acc[3][3], w67_lo, a3_lo);
         }
         if HI_HAS_ODD && let Some(odd) = odd_act {
-            let odd_lo = vcombine_s8(
-                vget_low_s8(plane_s8x16(&odd.values, chunk)),
-                vdup_n_s8(0),
-            );
+            let odd_lo = vcombine_s8(vget_low_s8(plane_s8x16(&odd.values, chunk)), vdup_n_s8(0));
             let tp_odd = 2 + HI_PAIRS;
             acc[0][tp_odd] = smmla_s32(acc[0][tp_odd], w01_lo, odd_lo);
             acc[1][tp_odd] = smmla_s32(acc[1][tp_odd], w23_lo, odd_lo);
@@ -3778,10 +3775,7 @@ fn pq2_8x_panel_8tok_i8mm<const FUSED: bool, const HI_PAIRS: usize, const HI_HAS
             acc[3][3] = smmla_s32(acc[3][3], w67_hi, a3_hi);
         }
         if HI_HAS_ODD && let Some(odd) = odd_act {
-            let odd_hi = vcombine_s8(
-                vget_high_s8(plane_s8x16(&odd.values, chunk)),
-                vdup_n_s8(0),
-            );
+            let odd_hi = vcombine_s8(vget_high_s8(plane_s8x16(&odd.values, chunk)), vdup_n_s8(0));
             let tp_odd = 2 + HI_PAIRS;
             acc[0][tp_odd] = smmla_s32(acc[0][tp_odd], w01_hi, odd_hi);
             acc[1][tp_odd] = smmla_s32(acc[1][tp_odd], w23_hi, odd_hi);
@@ -4616,14 +4610,10 @@ fn pq2_8x_panel_4tok_i8mm<const FUSED: bool, const LO_PAIRS: usize, const LO_HAS
         }
         if LO_HAS_ODD && let Some(odd) = odd_act {
             let (a_lo, a_hi) = odd_s8_lo_hi(plane_s8x16(&odd.values, chunk));
-            acc[0][LO_PAIRS] =
-                smmla_s32(smmla_s32(acc[0][LO_PAIRS], w01_lo, a_lo), w01_hi, a_hi);
-            acc[1][LO_PAIRS] =
-                smmla_s32(smmla_s32(acc[1][LO_PAIRS], w23_lo, a_lo), w23_hi, a_hi);
-            acc[2][LO_PAIRS] =
-                smmla_s32(smmla_s32(acc[2][LO_PAIRS], w45_lo, a_lo), w45_hi, a_hi);
-            acc[3][LO_PAIRS] =
-                smmla_s32(smmla_s32(acc[3][LO_PAIRS], w67_lo, a_lo), w67_hi, a_hi);
+            acc[0][LO_PAIRS] = smmla_s32(smmla_s32(acc[0][LO_PAIRS], w01_lo, a_lo), w01_hi, a_hi);
+            acc[1][LO_PAIRS] = smmla_s32(smmla_s32(acc[1][LO_PAIRS], w23_lo, a_lo), w23_hi, a_hi);
+            acc[2][LO_PAIRS] = smmla_s32(smmla_s32(acc[2][LO_PAIRS], w45_lo, a_lo), w45_hi, a_hi);
+            acc[3][LO_PAIRS] = smmla_s32(smmla_s32(acc[3][LO_PAIRS], w67_lo, a_lo), w67_hi, a_hi);
         }
     }
     let mut sums = [0_i32; 4];
@@ -9112,7 +9102,8 @@ fn ptq1_scaled_8x8_chunks_pinned_panels_i8mm<const CHUNKS: usize, const K_TILE: 
                     {
                         let act_base = (k_base + k_off) * 4;
                         let rs_pair = [rs_quad[rp_base], rs_quad[rp_base + 1]];
-                        for (dp, pair_slice) in chunk_panels[p_base..p_base + 2].iter().enumerate() {
+                        for (dp, pair_slice) in chunk_panels[p_base..p_base + 2].iter().enumerate()
+                        {
                             for (group, w_pair) in w_groups.iter().enumerate() {
                                 if k_off + 1 < tile_len {
                                     prefetch_l1(

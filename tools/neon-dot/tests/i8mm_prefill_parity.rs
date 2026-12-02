@@ -78,10 +78,7 @@ fn scalar_ptq1_pinned_row(row: &[u8], activation: &[Q8ActivationBlock]) -> Optio
     val.is_finite().then_some(val)
 }
 
-fn make_pq2_fixture(
-    block_count: usize,
-    seed: usize,
-) -> ([Vec<u8>; 8], Vec<Vec<Pq2Activation>>) {
+fn make_pq2_fixture(block_count: usize, seed: usize) -> ([Vec<u8>; 8], Vec<Vec<Pq2Activation>>) {
     let f16_pool: [u16; 10] = [
         0x0000, 0x8000, 0x0001, 0x8001, 0x3c00, 0xbc00, 0x3555, 0xb787, 0x4001, 0xc203,
     ];
@@ -119,10 +116,9 @@ fn make_pq2_fixture(
                         [0_i8; 128]
                     } else {
                         std::array::from_fn(|j| {
-                            let byte = u8::try_from(
-                                (j * 71 + tok * 17 + blk * 29 + seed * 11) % 256,
-                            )
-                            .unwrap_or(0);
+                            let byte =
+                                u8::try_from((j * 71 + tok * 17 + blk * 29 + seed * 11) % 256)
+                                    .unwrap_or(0);
                             i8::from_ne_bytes([byte])
                         })
                     };
@@ -177,8 +173,8 @@ fn make_ptq1_fixture(
                         [0_i8; 32]
                     } else {
                         std::array::from_fn(|j| {
-                            let byte =
-                                u8::try_from((j * 67 + tok * 19 + g * 31 + seed) % 256).unwrap_or(0);
+                            let byte = u8::try_from((j * 67 + tok * 19 + g * 31 + seed) % 256)
+                                .unwrap_or(0);
                             i8::from_ne_bytes([byte])
                         })
                     };

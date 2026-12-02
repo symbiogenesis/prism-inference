@@ -2198,14 +2198,14 @@ impl AdrenoVulkanDevice {
         for (&(spirv_words, binding_count, _), &(_, push_bytes, _)) in specs.iter().zip(meta) {
             let shader_info = vk::ShaderModuleCreateInfo::default().code(spirv_words);
             // SAFETY: `spirv_words` slice is valid for `shader_info` duration.
-            let shader_module = match unsafe { self.device.create_shader_module(&shader_info, None) }
-            {
-                Ok(sm) => sm,
-                Err(err) => {
-                    self.destroy_pending_pipeline_batch(shader_modules, layouts, set_layouts);
-                    return Err(Error::Vulkan(format!("create_shader_module: {err:?}")));
-                }
-            };
+            let shader_module =
+                match unsafe { self.device.create_shader_module(&shader_info, None) } {
+                    Ok(sm) => sm,
+                    Err(err) => {
+                        self.destroy_pending_pipeline_batch(shader_modules, layouts, set_layouts);
+                        return Err(Error::Vulkan(format!("create_shader_module: {err:?}")));
+                    }
+                };
             shader_modules.push(shader_module);
 
             let mut bindings = [vk::DescriptorSetLayoutBinding::default(); MAX_STAGE_BINDINGS];
@@ -2358,11 +2358,8 @@ impl AdrenoVulkanDevice {
         };
 
         let mut ids = Vec::with_capacity(specs.len());
-        for ((((binding_count, push_bytes, _), set_layout), layout), pipeline) in meta
-            .into_iter()
-            .zip(set_layouts)
-            .zip(layouts)
-            .zip(compiled)
+        for ((((binding_count, push_bytes, _), set_layout), layout), pipeline) in
+            meta.into_iter().zip(set_layouts).zip(layouts).zip(compiled)
         {
             let id = PipelineId(self.pipelines.len());
             self.pipelines.push(OwnedPipeline {
@@ -4434,10 +4431,7 @@ mod tests {
 
     #[test]
     fn non_coherent_flush_range_aligns_to_atom_size_and_clamps_to_whole_size() {
-        assert_eq!(
-            compute_non_coherent_flush_range(0, 256, 4096, 64),
-            (0, 256)
-        );
+        assert_eq!(compute_non_coherent_flush_range(0, 256, 4096, 64), (0, 256));
         assert_eq!(
             compute_non_coherent_flush_range(100, 128, 4096, 64),
             (64, 192)

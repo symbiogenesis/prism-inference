@@ -1496,18 +1496,8 @@ fn dispatch_fused_conv_tasks(
                     key_dots,
                     ..
                 } => run_conv_head_major(
-                    *key_head,
-                    true,
-                    q_hist,
-                    q_conv,
-                    q_out,
-                    mixed_ref,
-                    layer,
-                    geometry,
-                    arithmetic,
-                    width,
-                    hist_width,
-                    head_coeff,
+                    *key_head, true, q_hist, q_conv, q_out, mixed_ref, layer, geometry, arithmetic,
+                    width, hist_width, head_coeff,
                 )
                 .and_then(|()| {
                     if cancelled.load(Ordering::Acquire) {
@@ -1558,18 +1548,8 @@ fn dispatch_fused_conv_tasks(
                     v_out,
                     ..
                 } => run_conv_head_major(
-                    *head,
-                    false,
-                    v_hist,
-                    v_conv,
-                    v_out,
-                    mixed_ref,
-                    layer,
-                    geometry,
-                    arithmetic,
-                    width,
-                    hist_width,
-                    head_coeff,
+                    *head, false, v_hist, v_conv, v_out, mixed_ref, layer, geometry, arithmetic,
+                    width, hist_width, head_coeff,
                 ),
             };
             if let Err(err) = result {
@@ -1661,25 +1641,20 @@ fn run_fused_conv_and_key_dots(
     };
 
     let (qk_slots, v_slots) = tasks.split_at_mut(ssm_keys);
-    for (
-        key_head,
-        (
-            slot,
-            ((((((q_hist, q_conv), q_out), k_hist), k_conv), k_out), key_dots),
-        ),
-    ) in qk_slots
-        .iter_mut()
-        .zip(
-            hist_q
-                .chunks_exact(head_hist)
-                .zip(conv_q.chunks_exact_mut(head_hist))
-                .zip(out_q.chunks_exact_mut(head_out_len))
-                .zip(hist_k.chunks_exact(head_hist))
-                .zip(conv_k.chunks_exact_mut(head_hist))
-                .zip(out_k.chunks_exact_mut(head_out_len))
-                .zip(gdn_key_dots.chunks_exact_mut(head_dot_stride)),
-        )
-        .enumerate()
+    for (key_head, (slot, ((((((q_hist, q_conv), q_out), k_hist), k_conv), k_out), key_dots))) in
+        qk_slots
+            .iter_mut()
+            .zip(
+                hist_q
+                    .chunks_exact(head_hist)
+                    .zip(conv_q.chunks_exact_mut(head_hist))
+                    .zip(out_q.chunks_exact_mut(head_out_len))
+                    .zip(hist_k.chunks_exact(head_hist))
+                    .zip(conv_k.chunks_exact_mut(head_hist))
+                    .zip(out_k.chunks_exact_mut(head_out_len))
+                    .zip(gdn_key_dots.chunks_exact_mut(head_dot_stride)),
+            )
+            .enumerate()
     {
         *slot = Some(FusedConvTask::QkAndDots {
             key_head,
@@ -3301,7 +3276,13 @@ mod tests {
         Ok(())
     }
 
-    fn make_pattern_rows(count: usize, width: usize, a: usize, b: usize, bias: f32) -> Vec<Vec<f32>> {
+    fn make_pattern_rows(
+        count: usize,
+        width: usize,
+        a: usize,
+        b: usize,
+        bias: f32,
+    ) -> Vec<Vec<f32>> {
         (0..count)
             .map(|t| {
                 (0..width)
@@ -3502,9 +3483,7 @@ mod tests {
     fn chunkwise_gdn_non_multiple_widths_match_source_zero_ulp() -> Result<()> {
         for width in [11_usize, 12, 19, 20, 24, 25, 28] {
             let mut previous: Vec<f32> = (0..width * width)
-                .map(|i| {
-                    (f32::from(i8::try_from((i * 7) % 19).unwrap_or(0)) - 9.0) * 0.015_625
-                })
+                .map(|i| (f32::from(i8::try_from((i * 7) % 19).unwrap_or(0)) - 9.0) * 0.015_625)
                 .collect();
             previous[0] = -0.0;
             previous[width * width - 1] = f32::from_bits(1);
@@ -3560,8 +3539,7 @@ mod tests {
     fn f32_tensor(name: &str, cols: usize, rows: usize, seed: usize) -> crate::model::Tensor {
         let mut bytes = Vec::with_capacity(cols * rows * 4);
         for i in 0..cols * rows {
-            let val =
-                (f32::from(i8::try_from((i * 7 + seed) % 13).unwrap_or(0)) - 6.0) * 0.03125;
+            let val = (f32::from(i8::try_from((i * 7 + seed) % 13).unwrap_or(0)) - 6.0) * 0.03125;
             bytes.extend_from_slice(&val.to_le_bytes());
         }
         crate::model::Tensor {
@@ -3665,9 +3643,10 @@ mod tests {
                         for (t, row) in tile.normalized[..count].iter_mut().enumerate() {
                             row.resize(geometry.embedding, 0.0);
                             for (c, slot) in row.iter_mut().enumerate() {
-                                *slot = (f32::from(i8::try_from((t * 5 + c * 3) % 15).unwrap_or(0))
-                                    - 7.0)
-                                    * 0.0625;
+                                *slot =
+                                    (f32::from(i8::try_from((t * 5 + c * 3) % 15).unwrap_or(0))
+                                        - 7.0)
+                                        * 0.0625;
                             }
                         }
                         let mut state = LayerState::Recurrent {
@@ -3724,8 +3703,10 @@ mod tests {
                                 ref_matrix.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                                 "matrix mismatch workers={workers} fused={allow_fused} count={count}"
                             );
-                            for (t, (act, exp)) in
-                                tile.attention[..count].iter().zip(&ref_attention).enumerate()
+                            for (t, (act, exp)) in tile.attention[..count]
+                                .iter()
+                                .zip(&ref_attention)
+                                .enumerate()
                             {
                                 assert_eq!(
                                     act.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -3779,8 +3760,7 @@ mod tests {
             for (t, row) in tile.normalized[..count].iter_mut().enumerate() {
                 row.resize(geometry.embedding, 0.0);
                 for (c, slot) in row.iter_mut().enumerate() {
-                    *slot = (f32::from(i8::try_from((t * 3 + c) % 11).unwrap_or(0)) - 5.0)
-                        * 0.0625;
+                    *slot = (f32::from(i8::try_from((t * 3 + c) % 11).unwrap_or(0)) - 5.0) * 0.0625;
                 }
             }
         };

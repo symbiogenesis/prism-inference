@@ -3444,8 +3444,10 @@ fn verify_five_family_external_ffn_model(
 
     let (absent_cpu_logits, absent_cpu_state, _) =
         eval_three_tokens_and_snapshot(make_graph(None)?, None)?;
-    let (zero_exec_logits, zero_exec_state, zero_fusions) =
-        eval_three_tokens_and_snapshot(make_graph(Some((adapter.clone(), 0.0)))?, Some(make_exec()?))?;
+    let (zero_exec_logits, zero_exec_state, zero_fusions) = eval_three_tokens_and_snapshot(
+        make_graph(Some((adapter.clone(), 0.0)))?,
+        Some(make_exec()?),
+    )?;
     assert_eq!(zero_fusions.external_ffn_chain.completed, expected_zero.0);
     assert_eq!(zero_fusions.external_ffn_swiglu.completed, expected_zero.1);
     same_bits(
@@ -3457,10 +3459,18 @@ fn verify_five_family_external_ffn_model(
 
     let (active_cpu_logits, active_cpu_state, _) =
         eval_three_tokens_and_snapshot(make_graph(Some((adapter.clone(), 1.0)))?, None)?;
-    let (active_exec_logits, active_exec_state, active_fusions) =
-        eval_three_tokens_and_snapshot(make_graph(Some((adapter.clone(), 1.0)))?, Some(make_exec()?))?;
-    assert_eq!(active_fusions.external_ffn_chain.completed, expected_active.0);
-    assert_eq!(active_fusions.external_ffn_swiglu.completed, expected_active.1);
+    let (active_exec_logits, active_exec_state, active_fusions) = eval_three_tokens_and_snapshot(
+        make_graph(Some((adapter.clone(), 1.0)))?,
+        Some(make_exec()?),
+    )?;
+    assert_eq!(
+        active_fusions.external_ffn_chain.completed,
+        expected_active.0
+    );
+    assert_eq!(
+        active_fusions.external_ffn_swiglu.completed,
+        expected_active.1
+    );
     same_bits(
         &active_exec_logits,
         &active_cpu_logits,

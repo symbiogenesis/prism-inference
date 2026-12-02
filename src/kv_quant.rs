@@ -2326,7 +2326,10 @@ mod neon_encode_tests {
             }
             let last_off = (tail_rows - 1) * layout.row_stride + layout.head_offset;
             tail_page[last_off..last_off + 4].copy_from_slice(&scale.to_le_bytes());
-            let spans = [(head_page, head_rows, true), (tail_page.as_slice(), tail_rows, true)];
+            let spans = [
+                (head_page, head_rows, true),
+                (tail_page.as_slice(), tail_rows, true),
+            ];
             let ok_weights = vec![0.25_f32; total_rows];
             let mut bad_weights = ok_weights.clone();
             bad_weights[total_rows - 1] = bad_weight;
@@ -2336,7 +2339,12 @@ mod neon_encode_tests {
             let mut acc_g = native.value_group_accumulator::<G>()?;
             assert!(
                 acc_g
-                    .accumulate_strided_spans(&spans, layout.row_stride, layout.head_offset, score_rows)
+                    .accumulate_strided_spans(
+                        &spans,
+                        layout.row_stride,
+                        layout.head_offset,
+                        score_rows
+                    )
                     .is_err()
             );
             assert!(acc_g.finish().is_err());

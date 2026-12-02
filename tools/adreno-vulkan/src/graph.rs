@@ -506,9 +506,12 @@ impl VulkanLayerPipelines {
             (b"attn_flash_gqa6_prefill_bq4_f16kv", 5, 9, |_, wave64| {
                 spirv::attn_flash_gqa6_prefill_bq4_f16kv_with_subgroup(wave64)
             }),
-            (b"attn_flash_gqa6_decode_splitk_f16kv", 5, 10, |_, wave64| {
-                spirv::attn_flash_gqa6_decode_splitk_f16kv_with_subgroup(wave64)
-            }),
+            (
+                b"attn_flash_gqa6_decode_splitk_f16kv",
+                5,
+                10,
+                |_, wave64| spirv::attn_flash_gqa6_decode_splitk_f16kv_with_subgroup(wave64),
+            ),
             (
                 b"attn_flash_gqa6_decode_splitk_uvec4_f16kv",
                 5,
@@ -706,12 +709,18 @@ impl VulkanLayerPipelines {
             (b"fused_hadamard1024_q8_0_pinned", 3, 7, |_, wave64| {
                 spirv::fused_basis_hadamard1024_q8_0_with_subgroup(true, false, wave64)
             }),
-            (b"fused_hadamard1024_q8_0_pinned_native", 3, 7, |_, wave64| {
-                spirv::fused_basis_hadamard1024_q8_0_with_subgroup(true, true, wave64)
-            }),
-            (b"add_rms_norm_hadamard1024_q8k_pinned", 6, 5, |_, wave64| {
-                spirv::add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(true, wave64)
-            }),
+            (
+                b"fused_hadamard1024_q8_0_pinned_native",
+                3,
+                7,
+                |_, wave64| spirv::fused_basis_hadamard1024_q8_0_with_subgroup(true, true, wave64),
+            ),
+            (
+                b"add_rms_norm_hadamard1024_q8k_pinned",
+                6,
+                5,
+                |_, wave64| spirv::add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(true, wave64),
+            ),
             (
                 b"add_rms_norm_hadamard1024_q8k_unpinned",
                 6,
@@ -720,12 +729,22 @@ impl VulkanLayerPipelines {
                     spirv::add_rms_norm_hadamard1024_q8k_4plane_with_subgroup(false, wave64)
                 },
             ),
-            (b"add_rms_norm_hadamard1024_q8_0_source", 6, 5, |_, wave64| {
-                spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(false, false, wave64)
-            }),
-            (b"add_rms_norm_hadamard1024_q8_0_pinned", 6, 5, |_, wave64| {
-                spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(true, false, wave64)
-            }),
+            (
+                b"add_rms_norm_hadamard1024_q8_0_source",
+                6,
+                5,
+                |_, wave64| {
+                    spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(false, false, wave64)
+                },
+            ),
+            (
+                b"add_rms_norm_hadamard1024_q8_0_pinned",
+                6,
+                5,
+                |_, wave64| {
+                    spirv::add_rms_norm_hadamard1024_q8_0_with_subgroup(true, false, wave64)
+                },
+            ),
             (
                 b"add_rms_norm_hadamard1024_q8_0_pinned_native",
                 6,
@@ -772,9 +791,14 @@ impl VulkanLayerPipelines {
                     spirv::add_rms_norm_hadamard1024_q8_0_512_with_subgroup(true, true, wave64)
                 },
             ),
-            (b"gated_rms_norm_hadamard1024_q8k_pinned", 5, 8, |_, wave64| {
-                spirv::gated_rms_norm_hadamard1024_q8k_4plane_with_subgroup(true, wave64)
-            }),
+            (
+                b"gated_rms_norm_hadamard1024_q8k_pinned",
+                5,
+                8,
+                |_, wave64| {
+                    spirv::gated_rms_norm_hadamard1024_q8k_4plane_with_subgroup(true, wave64)
+                },
+            ),
             (
                 b"gated_rms_norm_hadamard1024_q8k_unpinned",
                 5,
@@ -810,15 +834,26 @@ impl VulkanLayerPipelines {
             (b"mul_sigmoid_hadamard1024_q8k_pinned", 5, 4, |_, wave64| {
                 spirv::mul_sigmoid_hadamard1024_q8k_4plane_with_subgroup(true, wave64)
             }),
-            (b"mul_sigmoid_hadamard1024_q8k_unpinned", 5, 4, |_, wave64| {
-                spirv::mul_sigmoid_hadamard1024_q8k_4plane_with_subgroup(false, wave64)
-            }),
-            (b"mul_sigmoid_hadamard1024_q8_0_source", 5, 4, |_, wave64| {
-                spirv::mul_sigmoid_hadamard1024_q8_0_with_subgroup(false, false, wave64)
-            }),
-            (b"mul_sigmoid_hadamard1024_q8_0_pinned", 5, 4, |_, wave64| {
-                spirv::mul_sigmoid_hadamard1024_q8_0_with_subgroup(true, false, wave64)
-            }),
+            (
+                b"mul_sigmoid_hadamard1024_q8k_unpinned",
+                5,
+                4,
+                |_, wave64| spirv::mul_sigmoid_hadamard1024_q8k_4plane_with_subgroup(false, wave64),
+            ),
+            (
+                b"mul_sigmoid_hadamard1024_q8_0_source",
+                5,
+                4,
+                |_, wave64| {
+                    spirv::mul_sigmoid_hadamard1024_q8_0_with_subgroup(false, false, wave64)
+                },
+            ),
+            (
+                b"mul_sigmoid_hadamard1024_q8_0_pinned",
+                5,
+                4,
+                |_, wave64| spirv::mul_sigmoid_hadamard1024_q8_0_with_subgroup(true, false, wave64),
+            ),
             (
                 b"mul_sigmoid_hadamard1024_q8_0_pinned_native",
                 5,
@@ -8448,12 +8483,11 @@ fn upload_matrix_tensor(
         KIND_PQ2 if cols.is_multiple_of(128) => {
             validate_matrix(tensor, KIND_PQ2, 128)?;
             let word_len = repack_coalesced_word_count(KIND_PQ2, cols, rows)?;
-            let span =
-                guard
-                    .arena
-                    .alloc_u32_in_place(guard.device, word_len, |dst_bytes| {
-                        repack_coalesced_into_bytes(KIND_PQ2, &tensor.data, cols, rows, dst_bytes)
-                    })?;
+            let span = guard
+                .arena
+                .alloc_u32_in_place(guard.device, word_len, |dst_bytes| {
+                    repack_coalesced_into_bytes(KIND_PQ2, &tensor.data, cols, rows, dst_bytes)
+                })?;
             let enc = if cols.is_multiple_of(256) {
                 WeightEncoding::Pq2Q8k
             } else {
@@ -8464,23 +8498,21 @@ fn upload_matrix_tensor(
         KIND_PTQ1 if cols.is_multiple_of(128) => {
             validate_matrix(tensor, KIND_PTQ1, 128)?;
             let word_len = repack_coalesced_word_count(KIND_PTQ1, cols, rows)?;
-            let span =
-                guard
-                    .arena
-                    .alloc_u32_in_place(guard.device, word_len, |dst_bytes| {
-                        repack_coalesced_into_bytes(KIND_PTQ1, &tensor.data, cols, rows, dst_bytes)
-                    })?;
+            let span = guard
+                .arena
+                .alloc_u32_in_place(guard.device, word_len, |dst_bytes| {
+                    repack_coalesced_into_bytes(KIND_PTQ1, &tensor.data, cols, rows, dst_bytes)
+                })?;
             (WeightEncoding::Ptq1Q8_0, span)
         }
         KIND_Q8_0 if cols.is_multiple_of(32) => {
             validate_matrix(tensor, KIND_Q8_0, 32)?;
             let word_len = repack_coalesced_word_count(KIND_Q8_0, cols, rows)?;
-            let span =
-                guard
-                    .arena
-                    .alloc_u32_in_place(guard.device, word_len, |dst_bytes| {
-                        repack_coalesced_into_bytes(KIND_Q8_0, &tensor.data, cols, rows, dst_bytes)
-                    })?;
+            let span = guard
+                .arena
+                .alloc_u32_in_place(guard.device, word_len, |dst_bytes| {
+                    repack_coalesced_into_bytes(KIND_Q8_0, &tensor.data, cols, rows, dst_bytes)
+                })?;
             (WeightEncoding::Q8_0, span)
         }
         _ => {
@@ -10094,13 +10126,26 @@ mod tests {
 
         let mut base_model = test_heterogeneous_base_model(geometry);
         for (name, in_f, out_f) in [
-            ("blk.0.ffn_gate.weight", geometry.embedding, geometry.feed_forward),
-            ("blk.0.ffn_up.weight", geometry.embedding, geometry.feed_forward),
-            ("blk.0.ssm_out.weight", geometry.ssm_head * geometry.ssm_values, geometry.embedding),
+            (
+                "blk.0.ffn_gate.weight",
+                geometry.embedding,
+                geometry.feed_forward,
+            ),
+            (
+                "blk.0.ffn_up.weight",
+                geometry.embedding,
+                geometry.feed_forward,
+            ),
+            (
+                "blk.0.ssm_out.weight",
+                geometry.ssm_head * geometry.ssm_values,
+                geometry.embedding,
+            ),
         ] {
-            base_model
-                .tensors
-                .insert(name.to_owned(), test_heterogeneous_f32_tensor(name, &[in_f, out_f], 0.125));
+            base_model.tensors.insert(
+                name.to_owned(),
+                test_heterogeneous_f32_tensor(name, &[in_f, out_f], 0.125),
+            );
         }
         let mut sign_values: Vec<i32> = (0..16).map(|i| if i % 3 == 0 { -1 } else { 1 }).collect();
         sign_values.extend((0..32).map(|i| if i % 5 == 0 { -1 } else { 1 }));
@@ -10111,10 +10156,19 @@ mod tests {
                 "prism.hadamard.transform",
                 MetadataValue::from("normalized-sylvester-walsh-hadamard"),
             ),
-            ("prism.hadamard.axis", MetadataValue::from("input-last-dimension")),
+            (
+                "prism.hadamard.axis",
+                MetadataValue::from("input-last-dimension"),
+            ),
             ("prism.hadamard.sign_mode", MetadataValue::from("explicit")),
-            ("prism.hadamard.sign_widths", MetadataValue::from(vec![16_u32, 32_u32])),
-            ("prism.hadamard.sign_values", MetadataValue::from(sign_values)),
+            (
+                "prism.hadamard.sign_widths",
+                MetadataValue::from(vec![16_u32, 32_u32]),
+            ),
+            (
+                "prism.hadamard.sign_values",
+                MetadataValue::from(sign_values),
+            ),
             (
                 "prism.hadamard.weight_names",
                 MetadataValue::from(vec![
@@ -10150,11 +10204,20 @@ mod tests {
         }
         Model {
             metadata: BTreeMap::from([
-                ("general.architecture".to_owned(), MetadataValue::from("qwen35")),
+                (
+                    "general.architecture".to_owned(),
+                    MetadataValue::from("qwen35"),
+                ),
                 ("general.type".to_owned(), MetadataValue::from("adapter")),
                 ("adapter.type".to_owned(), MetadataValue::from("lora")),
-                ("adapter.lora.alpha".to_owned(), MetadataValue::from(6.0_f32)),
-                ("adapter.lora_alpha".to_owned(), MetadataValue::from(6.0_f32)),
+                (
+                    "adapter.lora.alpha".to_owned(),
+                    MetadataValue::from(6.0_f32),
+                ),
+                (
+                    "adapter.lora_alpha".to_owned(),
+                    MetadataValue::from(6.0_f32),
+                ),
             ]),
             tensors,
             identity: "vk-5fam-hadamard-mr".to_owned(),
@@ -10209,12 +10272,20 @@ mod tests {
         )?;
         assert_eq!(prepared.max_rank, 6);
         assert_eq!(prepared.multi_rank_linear.len(), 7);
-        assert!(!prepared.multi_rank_linear.contains_key("blk.1.ffn_down.weight"));
+        assert!(
+            !prepared
+                .multi_rank_linear
+                .contains_key("blk.1.ffn_down.weight")
+        );
 
         let mut total_words = 0_usize;
         for &(target, in_f, out_f, rank) in &specs {
             let factor = &prepared.multi_rank_linear[target];
-            let exp_scaling = 6.0_f32 / f32::from(u16::try_from(rank).map_err(|_| Error::InvalidInput("rank overflow".to_owned()))?);
+            let exp_scaling = 6.0_f32
+                / f32::from(
+                    u16::try_from(rank)
+                        .map_err(|_| Error::InvalidInput("rank overflow".to_owned()))?,
+                );
             assert_eq!(factor.rank, rank);
             assert_eq!(factor.scaling.to_bits(), exp_scaling.to_bits());
             assert_eq!(factor.a_words.len(), in_f * rank);

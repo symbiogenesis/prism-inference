@@ -5250,7 +5250,11 @@ mod native {
     }
 
     #[target_feature(enable = "neon")]
-    fn accumulate_strided_preweighted_group<const BITS: u8, const G: usize, S: WindowScaleReader>(
+    fn accumulate_strided_preweighted_group<
+        const BITS: u8,
+        const G: usize,
+        S: WindowScaleReader,
+    >(
         spans: &[StridedRecordSpan<'_>],
         scale_reader: S,
         score_rows: [&[f32]; G],
@@ -5369,9 +5373,7 @@ mod native {
                 unsafe { vld1q_f32(outputs[1][head_start + h][chan_base + t * 4..].as_ptr()) }
             })
         });
-        for (tiles, (w0_opt, w1_opt)) in unpacked
-            .iter()
-            .zip(weighted0.iter().zip(weighted1.iter()))
+        for (tiles, (w0_opt, w1_opt)) in unpacked.iter().zip(weighted0.iter().zip(weighted1.iter()))
         {
             let (Some(w0), Some(w1)) = (w0_opt, w1_opt) else {
                 return false;
@@ -5540,7 +5542,11 @@ mod native {
                     } else {
                         let p0 = w0.map(|weight| weight * scale);
                         let p1 = w1.map(|weight| weight * scale);
-                        if p0.iter().chain(p1.iter()).any(|product| !product.is_finite()) {
+                        if p0
+                            .iter()
+                            .chain(p1.iter())
+                            .any(|product| !product.is_finite())
+                        {
                             return false;
                         }
                         let Ok(row_idx) = u8::try_from(r) else {
@@ -7690,7 +7696,9 @@ mod tests {
             score_rows[G - 1] = &bad_weights;
             let mut acc =
                 ValueGroupAccumulator::<G>::new(bits, &centroids).ok_or("finite codebook")?;
-            assert!(!acc.accumulate_strided_record_spans(&[zero_span, span, zero_span], score_rows));
+            assert!(
+                !acc.accumulate_strided_record_spans(&[zero_span, span, zero_span], score_rows)
+            );
             assert!(!acc.accumulate_strided_record_spans(&[], [&[]; G]));
             assert!(acc.finish().iter().all(Option::is_none));
 

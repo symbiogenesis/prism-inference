@@ -291,18 +291,25 @@ jobs:
             if ($parallelPackages.Count) {
               $parallelFeatureList = $parallelFeatures -join ','
               & $env:PRISM_CI_COMMAND --label 'Foundation Cargo clippy' -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --all-targets -- -D warnings
+              $libraryFilters = @()
               if ('prism-inference' -cin $packages) {
-                & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib kernels::packed_pq2::
+                $libraryFilters += @('kernels::packed_pq2::', 'kernels::parallel_rows::tests::')
                 if ($env:CARGO_BUILD_TARGET -ceq 'aarch64-pc-windows-msvc') {
-                  & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib kernels::neon::tests::simd_neon_packed_consumption_
+                  $libraryFilters += 'kernels::neon::tests::simd_neon_packed_consumption_'
                 }
-                & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib kernels::parallel_rows::tests::
+              }
+              if ('prism-inference-server' -cin $packages) {
+                $libraryFilters += 'native_child::tests::'
+              }
+              # libtest treats the filters after `--` as a union. One Cargo
+              # invocation can run these library controls with the same features.
+              & $env:PRISM_CI_COMMAND --label 'Foundation row-parallel library tests' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib --no-fail-fast -- @libraryFilters
+              if ('prism-inference' -cin $packages) {
                 & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --example swift_model_check tests::row_worker_prefix_is_bounded_and_composes_with_exact_profile_selection -- --exact
                 & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --test backend parallel_rows::
                 & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --test graph graph_parallel_rows_preserve_logits_checkpoints_and_recovery -- --exact
               }
               if ('prism-inference-server' -cin $packages) {
-                & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib native_child::tests::
                 & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib native_backend::tests::private_readiness_reports_engine_worker_budget_and_rejects_invalid_counts -- --exact
               }
             }

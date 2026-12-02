@@ -104,10 +104,11 @@ Assert-ContainsText (Get-WorkflowStep $windows 'Check feature variants and scala
 )
 Assert-ContainsText (Get-WorkflowStep $windows 'Check the row-parallel feature and native kernels') @(
     "if: matrix.lane == 'parallel-rows'", 'prism-inference/parallel-rows', 'prism-inference-server/parallel-rows',
-    '--lib kernels::packed_pq2::', '--lib kernels::neon::tests::simd_neon_packed_consumption_',
-    '--lib kernels::parallel_rows::tests::', '--example swift_model_check tests::row_worker_prefix_is_bounded_and_composes_with_exact_profile_selection -- --exact',
+    "'kernels::packed_pq2::'", "'kernels::neon::tests::simd_neon_packed_consumption_'", "'kernels::parallel_rows::tests::'",
+    "'native_child::tests::'", '--lib --no-fail-fast -- @libraryFilters',
+    '--example swift_model_check tests::row_worker_prefix_is_bounded_and_composes_with_exact_profile_selection -- --exact',
     '--test backend parallel_rows::', '--test graph graph_parallel_rows_preserve_logits_checkpoints_and_recovery -- --exact',
-    '--lib native_child::tests::', '--lib native_backend::tests::private_readiness_reports_engine_worker_budget_and_rejects_invalid_counts -- --exact'
+    '--lib native_backend::tests::private_readiness_reports_engine_worker_budget_and_rejects_invalid_counts -- --exact'
 )
 Assert-ContainsText $mutations @(
     "if: needs.changes.outputs.mutations == 'true'", 'needs: changes',

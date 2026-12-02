@@ -45,8 +45,9 @@ if ($Mode -eq 'Compatibility') {
         throw 'Compatibility requires the pinned production nightly; stable is an isolated probe control.'
     }
 }
-if ($FullTests -and ($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_REF -cne 'refs/heads/main')) {
-    throw 'Complete suites run only in GitHub Actions on main.'
+$candidateProbe = $Mode -eq 'Probe' -and $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch' -and $env:GITHUB_REF -clike 'refs/heads/*'
+if ($FullTests -and ($env:GITHUB_ACTIONS -cne 'true' -or ($env:GITHUB_REF -cne 'refs/heads/main' -and -not $candidateProbe))) {
+    throw 'Complete suites require GitHub Actions on main. Compiler probes also run on manually dispatched branches.'
 }
 if ($Mode -eq 'Probe' -and ($PackageGroup -ne 'All' -or $Package.Count)) {
     throw 'PackageGroup and Package apply only to Compatibility.'

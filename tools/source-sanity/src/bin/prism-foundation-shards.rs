@@ -1,6 +1,9 @@
 //! Assign default Cargo tests and doctests to disjoint Foundation CI shards.
 #![forbid(unsafe_code)]
 
+#[path = "../hosted_source.rs"]
+mod hosted_source;
+
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write as _};
@@ -485,10 +488,8 @@ fn outside_workspace(path: &Path, workspace: &Path) -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    if env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
-        || env::var("GITHUB_REF").as_deref() != Ok("refs/heads/main")
-    {
-        return Err("Complete correctness shards run only in GitHub Actions on main".into());
+    if !hosted_source::admitted() {
+        return Err("Complete correctness shards require GitHub Actions on main or a manually dispatched branch".into());
     }
     let options = options()?;
     let selected_names: Vec<String> =

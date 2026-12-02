@@ -89,8 +89,9 @@ if ($CheckCatalog) {
 Import-Module (Join-Path $PSScriptRoot '../scripts/Bonsai.Common.psm1')
 Import-Module (Join-Path $PSScriptRoot '../scripts/Bonsai.Native.psm1')
 
-if ($Case -eq 'All' -and ($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_REF -cne 'refs/heads/main')) {
-    throw 'The complete mutation catalog runs only in GitHub Actions on main; select one named case locally.'
+$candidateDispatch = $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch' -and $env:GITHUB_REF -clike 'refs/heads/*'
+if ($Case -eq 'All' -and ($env:GITHUB_ACTIONS -cne 'true' -or ($env:GITHUB_REF -cne 'refs/heads/main' -and -not $candidateDispatch))) {
+    throw 'The complete mutation catalog requires GitHub Actions on main or a manually dispatched branch. Select one named case locally.'
 }
 $evidence = Resolve-ExternalPath -Path $EvidenceDirectory
 if (Test-Path -LiteralPath $evidence) { throw 'Use a new evidence directory for each mutation run.' }

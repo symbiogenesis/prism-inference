@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../hosted_source.rs"]
+mod hosted_source;
+
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
@@ -325,10 +328,11 @@ fn executable_path(path: &Path) -> Result<PathBuf> {
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (harness, evidence) = arguments(&args)?;
-    if env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
-        || env::var("GITHUB_REF").as_deref() != Ok("refs/heads/main")
-    {
-        return Err("The regression corpus runs only in main hosted CI".into());
+    if !hosted_source::admitted() {
+        return Err(
+            "The regression corpus requires hosted CI on main or a manually dispatched branch"
+                .into(),
+        );
     }
     let revision = env::var("GITHUB_SHA")?;
     if !git_oid(&revision) {

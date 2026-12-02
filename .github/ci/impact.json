@@ -4,6 +4,7 @@
     ".github/ci/**", ".github/actions/rust-toolchain/**", ".github/actions/ci-policy/**",
     "tools/source-sanity/src/bin/prism-ci-policy.rs", "tools/source-sanity/src/bin/prism_ci_policy/**",
     "tools/source-sanity/src/bin/prism-ci-command.rs", "tools/source-sanity/src/bin/prism-foundation-shards.rs",
+    "tools/source-sanity/src/hosted_source.rs",
     ".github/workflows/foundation.yml", ".github/workflows/runtime-conformance.yml",
     ".github/workflows/source-checks.yml",
     "scripts/Bonsai.Rust.psm1", "scripts/Bonsai.Common.psm1", "scripts/Bonsai.Native.psm1",

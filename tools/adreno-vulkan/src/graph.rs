@@ -10371,6 +10371,186 @@ mod tests {
         Ok(())
     }
 
+    fn build_five_family_vk_base_model(geometry: &GraphGeometry) -> Model {
+        use bonsai_gguf::MetadataValue;
+
+        let mut base_model = test_heterogeneous_base_model(geometry);
+        for (name, in_f, out_f) in [
+            ("blk.0.ffn_gate.weight", geometry.embedding, geometry.feed_forward),
+            ("blk.0.ffn_up.weight", geometry.embedding, geometry.feed_forward),
+            ("blk.0.ssm_out.weight", geometry.ssm_head * geometry.ssm_values, geometry.embedding),
+        ] {
+            base_model
+                .tensors
+                .insert(name.to_owned(), test_heterogeneous_f32_tensor(name, &[in_f, out_f], 0.125));
+        }
+        let mut sign_values: Vec<i32> = (0..16).map(|i| if i % 3 == 0 { -1 } else { 1 }).collect();
+        sign_values.extend((0..32).map(|i| if i % 5 == 0 { -1 } else { 1 }));
+        for (key, value) in [
+            ("prism.hadamard.version", MetadataValue::from(1_u32)),
+            ("prism.hadamard.block_size", MetadataValue::from(16_u32)),
+            (
+                "prism.hadamard.transform",
+                MetadataValue::from("normalized-sylvester-walsh-hadamard"),
+            ),
+            ("prism.hadamard.axis", MetadataValue::from("input-last-dimension")),
+            ("prism.hadamard.sign_mode", MetadataValue::from("explicit")),
+            ("prism.hadamard.sign_widths", MetadataValue::from(vec![16_u32, 32_u32])),
+            ("prism.hadamard.sign_values", MetadataValue::from(sign_values)),
+            (
+                "prism.hadamard.weight_names",
+                MetadataValue::from(vec![
+                    "blk.0.ffn_down.weight",
+                    "blk.1.ffn_down.weight",
+                    "blk.2.ffn_down.weight",
+                    "blk.3.ffn_down.weight",
+                    "blk.3.attn_q.weight",
+                    "blk.3.attn_k.weight",
+                    "blk.3.attn_v.weight",
+                    "blk.3.attn_output.weight",
+                ]),
+            ),
+        ] {
+            base_model.metadata.insert(key.to_owned(), value);
+        }
+        base_model
+    }
+
+    fn build_five_family_vk_adapter(specs: &[(&str, usize, usize, usize)]) -> Model {
+        use bonsai_gguf::MetadataValue;
+
+        let mut tensors = BTreeMap::new();
+        for &(target, in_f, out_f, rank) in specs {
+            tensors.insert(
+                format!("{target}.lora_a"),
+                test_heterogeneous_f16_tensor(&format!("{target}.lora_a"), &[in_f, rank]),
+            );
+            tensors.insert(
+                format!("{target}.lora_b"),
+                test_heterogeneous_f16_tensor(&format!("{target}.lora_b"), &[rank, out_f]),
+            );
+        }
+        Model {
+            metadata: BTreeMap::from([
+                ("general.architecture".to_owned(), MetadataValue::from("qwen35")),
+                ("general.type".to_owned(), MetadataValue::from("adapter")),
+                ("adapter.type".to_owned(), MetadataValue::from("lora")),
+                ("adapter.lora.alpha".to_owned(), MetadataValue::from(6.0_f32)),
+                ("adapter.lora_alpha".to_owned(), MetadataValue::from(6.0_f32)),
+            ]),
+            tensors,
+            identity: "vk-5fam-hadamard-mr".to_owned(),
+        }
+    }
+
+    #[test]
+    fn five_family_hadamard_npu_friendly_adapter_prepares_bytes_scratch_and_identities()
+    -> Result<(), Error> {
+        let geometry = GraphGeometry {
+            embedding: 16,
+            feed_forward: 32,
+            vocabulary: 8,
+            heads: 2,
+            kv_heads: 1,
+            head: 16,
+            rope: 8,
+            rope_sections: [4, 0, 0, 0],
+            rope_base: 10_000.0,
+            epsilon: 1e-6,
+            ssm_head: 8,
+            ssm_keys: 1,
+            ssm_values: 2,
+            convolution: 2,
+            context_limit: 32,
+        };
+        let base_model = build_five_family_vk_base_model(&geometry);
+        let specs = [
+            ("blk.0.ffn_down.weight", 32_usize, 16_usize, 2_usize),
+            ("blk.2.ffn_down.weight", 32, 16, 3),
+            ("blk.3.ffn_down.weight", 32, 16, 5),
+            ("blk.3.attn_q.weight", 16, 64, 4),
+            ("blk.3.attn_k.weight", 16, 16, 2),
+            ("blk.3.attn_v.weight", 16, 16, 6),
+            ("blk.3.attn_output.weight", 32, 16, 3),
+        ];
+        let mr_model = build_five_family_vk_adapter(&specs);
+        let recurrent_flags = [true, true, true, false];
+        let prepared = prepare_adapters_upload(
+            &base_model,
+            &geometry,
+            &recurrent_flags,
+            true,
+            VulkanBatchedAdapters {
+                multi_rank: Some(VulkanMultiRankAdapterSpec {
+                    adapter: &mr_model,
+                    policy: MultiRankPolicy::NpuFriendly,
+                    scale: 1.0,
+                }),
+                residual_projection: None,
+            },
+        )?;
+        assert_eq!(prepared.max_rank, 6);
+        assert_eq!(prepared.multi_rank_linear.len(), 7);
+        assert!(!prepared.multi_rank_linear.contains_key("blk.1.ffn_down.weight"));
+
+        let mut total_words = 0_usize;
+        for &(target, in_f, out_f, rank) in &specs {
+            let factor = &prepared.multi_rank_linear[target];
+            let exp_scaling = 6.0_f32 / f32::from(u16::try_from(rank).map_err(|_| Error::InvalidInput("rank overflow".to_owned()))?);
+            assert_eq!(factor.rank, rank);
+            assert_eq!(factor.scaling.to_bits(), exp_scaling.to_bits());
+            assert_eq!(factor.a_words.len(), in_f * rank);
+            assert_eq!(factor.b_words.len(), rank * out_f);
+            total_words += factor.a_words.len() + factor.b_words.len();
+        }
+        assert_eq!(total_words, 1_200);
+        assert_eq!(total_words * 4, 4_800);
+
+        let scratch_plan = plan_tile_scratch(
+            &geometry,
+            prepared.max_rank,
+            256,
+            64 * 1024 * 1024,
+            u32::MAX,
+            [65_535, 65_535, 65_535],
+            false,
+        )?;
+        assert_eq!(scratch_plan.sizes[16], 256 * 6 * 4);
+
+        let id_none = compute_executor_identity(&prepared.content_sha256, None, None)?;
+        let id_zero = compute_executor_identity(&prepared.content_sha256, Some(0.0), None)?;
+        let id_active = compute_executor_identity(&prepared.content_sha256, Some(1.0), None)?;
+        assert_ne!(id_none, id_zero);
+        assert_ne!(id_zero, id_active);
+        assert_ne!(id_none, id_active);
+
+        for forbidden in [
+            ("blk.0.ffn_gate.weight", 16_usize, 32_usize, 2_usize),
+            ("blk.0.ffn_up.weight", 16, 32, 2),
+            ("blk.0.ssm_out.weight", 16, 16, 2),
+        ] {
+            let bad = build_five_family_vk_adapter(&[forbidden]);
+            assert!(
+                prepare_adapters_upload(
+                    &base_model,
+                    &geometry,
+                    &recurrent_flags,
+                    true,
+                    VulkanBatchedAdapters {
+                        multi_rank: Some(VulkanMultiRankAdapterSpec {
+                            adapter: &bad,
+                            policy: MultiRankPolicy::NpuFriendly,
+                            scale: 1.0,
+                        }),
+                        residual_projection: None,
+                    },
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn default_prefill_tile32_and_double_buffered_staging_plan() -> Result<(), Error> {
         let cfg = VulkanBatchedConfig::default();

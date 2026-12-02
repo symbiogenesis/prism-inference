@@ -694,8 +694,16 @@ fn chunkwise_head_into(
         let (m4, m5) = m45.split_at_mut(width);
         let (m6, m7) = m67.split_at_mut(width);
         if matches!(arithmetic, Arithmetic::PinnedSwift) {
+            let wy_states = if zero_state_dots
+                && last_cumulative.is_finite()
+                && last_cumulative.is_sign_positive()
+            {
+                None
+            } else {
+                Some(states)
+            };
             if let Some(finite) = crate::kernels::pinned_gdn::gdn_wy_update_eight_rows_token_major(
-                states,
+                wy_states,
                 last_cumulative,
                 inputs,
                 &scaled_deltas,

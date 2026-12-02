@@ -214,95 +214,79 @@ fn dot_pair_two_rows(
     results
 }
 
-#[inline]
-fn dot_two_rows_four_tokens_half<const HALF: usize>(
-    neon: Neon,
-    st0_chunks: &[[f32; 16]],
-    st1_chunks: &[[f32; 16]],
-    vec_chunks: [&[[f32; 16]]; 4],
-) -> [[[f32x4<Neon>; 2]; 4]; 2] {
-    let zero = f32x4::splat(neon, 0.0);
-    let mut acc = [[[zero; 2]; 4]; 2];
-    let off0 = HALF * 8;
-    let off1 = off0 + 4;
-    let [vc0, vc1, vc2, vc3] = vec_chunks;
-    for (((((st0_block, st1_block), b0), b1), b2), b3) in st0_chunks
-        .iter()
-        .zip(st1_chunks)
-        .zip(vc0)
-        .zip(vc1)
-        .zip(vc2)
-        .zip(vc3)
-    {
-        let v0_0 = f32x4::from_slice(neon, &st0_block[off0..off1]);
-        let v0_1 = f32x4::from_slice(neon, &st0_block[off1..off1 + 4]);
-        let v1_0 = f32x4::from_slice(neon, &st1_block[off0..off1]);
-        let v1_1 = f32x4::from_slice(neon, &st1_block[off1..off1 + 4]);
-        for (t, vb) in [b0, b1, b2, b3].into_iter().enumerate() {
-            let x0 = f32x4::from_slice(neon, &vb[off0..off1]);
-            let x1 = f32x4::from_slice(neon, &vb[off1..off1 + 4]);
-            acc[0][t][0] = v0_0.mul_add_precise(x0, acc[0][t][0]);
-            acc[0][t][1] = v0_1.mul_add_precise(x1, acc[0][t][1]);
-            acc[1][t][0] = v1_0.mul_add_precise(x0, acc[1][t][0]);
-            acc[1][t][1] = v1_1.mul_add_precise(x1, acc[1][t][1]);
-        }
-    }
-    acc
-}
-
+/// Computes `dot(st[r], vecs[t])` across two state rows and two input vectors in one
+/// contiguous 16-float pass (`16` accumulators + `4` state + `4` vector = `24` NEON
+/// registers, zero spill), preserving exact `0 ULP` FMA and reduction order.
 #[inline]
 #[expect(
     clippy::suboptimal_flops,
     reason = "Pinned scalar remainder retains separate multiply/add rounding."
 )]
-fn dot_pair_two_rows_four_tokens(
+fn dot_two_rows_two_tokens(
     neon: Neon,
     st0: &[f32],
     st1: &[f32],
-    keys: [&[f32]; 4],
-    queries: [&[f32]; 4],
-) -> ([[f32; 4]; 2], [[f32; 4]; 2]) {
-    let len = keys[0].len();
+    vecs: [&[f32]; 2],
+) -> [[f32; 2]; 2] {
+    let len = st0
+        .len()
+        .min(st1.len())
+        .min(vecs[0].len())
+        .min(vecs[1].len());
     let vectorized = len / 16 * 16;
     let st0_chunks = st0[..vectorized].as_chunks::<16>().0;
     let st1_chunks = st1[..vectorized].as_chunks::<16>().0;
-    let k_chunks = keys.map(|row| row[..vectorized].as_chunks::<16>().0);
-    let q_chunks = queries.map(|row| row[..vectorized].as_chunks::<16>().0);
+    let v0_chunks = vecs[0][..vectorized].as_chunks::<16>().0;
+    let v1_chunks = vecs[1][..vectorized].as_chunks::<16>().0;
+    let mut acc = [[[f32x4::splat(neon, 0.0); 4]; 2]; 2];
 
-    let fk01 = dot_two_rows_four_tokens_half::<0>(neon, st0_chunks, st1_chunks, k_chunks);
-    let fk23 = dot_two_rows_four_tokens_half::<1>(neon, st0_chunks, st1_chunks, k_chunks);
-    let mut out_k: [[f32; 4]; 2] = std::array::from_fn(|r| {
-        std::array::from_fn(|t| {
-            ((fk01[r][t][0] + fk23[r][t][0]) + (fk01[r][t][1] + fk23[r][t][1])).reduce_sum()
-        })
-    });
-
-    let sq01 = dot_two_rows_four_tokens_half::<0>(neon, st0_chunks, st1_chunks, q_chunks);
-    let sq23 = dot_two_rows_four_tokens_half::<1>(neon, st0_chunks, st1_chunks, q_chunks);
-    let mut out_q: [[f32; 4]; 2] = std::array::from_fn(|r| {
-        std::array::from_fn(|t| {
-            ((sq01[r][t][0] + sq23[r][t][0]) + (sq01[r][t][1] + sq23[r][t][1])).reduce_sum()
-        })
-    });
-
-    for idx in vectorized..len {
-        let a = st0[idx];
-        let b = st1[idx];
-        for t in 0..4 {
-            let k = keys[t][idx];
-            let q = queries[t][idx];
-            out_k[0][t] += a * k;
-            out_q[0][t] += a * q;
-            out_k[1][t] += b * k;
-            out_q[1][t] += b * q;
+    for (((st0_block, st1_block), v0_block), v1_block) in st0_chunks
+        .iter()
+        .zip(st1_chunks)
+        .zip(v0_chunks)
+        .zip(v1_chunks)
+    {
+        for (r, st_block) in [st0_block, st1_block].into_iter().enumerate() {
+            let s0 = f32x4::from_slice(neon, &st_block[0..4]);
+            let s1 = f32x4::from_slice(neon, &st_block[4..8]);
+            let s2 = f32x4::from_slice(neon, &st_block[8..12]);
+            let s3 = f32x4::from_slice(neon, &st_block[12..16]);
+            for (t, vb) in [v0_block, v1_block].into_iter().enumerate() {
+                let x0 = f32x4::from_slice(neon, &vb[0..4]);
+                let x1 = f32x4::from_slice(neon, &vb[4..8]);
+                let x2 = f32x4::from_slice(neon, &vb[8..12]);
+                let x3 = f32x4::from_slice(neon, &vb[12..16]);
+                acc[r][t][0] = s0.mul_add_precise(x0, acc[r][t][0]);
+                acc[r][t][1] = s1.mul_add_precise(x1, acc[r][t][1]);
+                acc[r][t][2] = s2.mul_add_precise(x2, acc[r][t][2]);
+                acc[r][t][3] = s3.mul_add_precise(x3, acc[r][t][3]);
+            }
         }
     }
-    (out_k, out_q)
+
+    let mut out: [[f32; 2]; 2] = std::array::from_fn(|r| {
+        std::array::from_fn(|t| {
+            ((acc[r][t][0] + acc[r][t][2]) + (acc[r][t][1] + acc[r][t][3])).reduce_sum()
+        })
+    });
+
+    for (((&a, &b), &x0), &x1) in st0[vectorized..len]
+        .iter()
+        .zip(&st1[vectorized..len])
+        .zip(&vecs[0][vectorized..len])
+        .zip(&vecs[1][vectorized..len])
+    {
+        out[0][0] += a * x0;
+        out[0][1] += a * x1;
+        out[1][0] += b * x0;
+        out[1][1] += b * x1;
+    }
+    out
 }
 
 /// Computes `(dot(states[r], key_t), dot(states[r], query_t))` across eight state rows for up
-/// to 32 tokens, batching two state rows by four tokens and writing `[token][row]` slices.
-/// Results are bit-exact with `dot_pair_eight_rows`.
+/// to 32 tokens, batching two state rows by two tokens over contiguous 16-float blocks and
+/// writing `[token][row]` slices. Results are bit-exact with `dot_pair_eight_rows`.
 #[inline]
 pub(super) fn dot_pair_eight_rows_token_major(
     states: [&[f32]; 8],
@@ -313,16 +297,16 @@ pub(super) fn dot_pair_eight_rows_token_major(
     let Some(neon) = fearless_simd::Level::baseline().as_neon() else {
         return false;
     };
-    let (chunks4, remainder) = tokens.as_chunks::<4>();
-    for (chunk_idx, chunk) in chunks4.iter().enumerate() {
-        let base_t = chunk_idx * 4;
-        let keys = [chunk[0].0, chunk[1].0, chunk[2].0, chunk[3].0];
-        let queries = [chunk[0].1, chunk[1].1, chunk[2].1, chunk[3].1];
+    let (chunks2, remainder) = tokens.as_chunks::<2>();
+    for (chunk_idx, chunk) in chunks2.iter().enumerate() {
+        let base_t = chunk_idx * 2;
+        let keys = [chunk[0].0, chunk[1].0];
+        let queries = [chunk[0].1, chunk[1].1];
         for pair in 0..4 {
             let r0 = pair * 2;
-            let (out_k, out_q) =
-                dot_pair_two_rows_four_tokens(neon, states[r0], states[r0 + 1], keys, queries);
-            for t in 0..4 {
+            let out_k = dot_two_rows_two_tokens(neon, states[r0], states[r0 + 1], keys);
+            let out_q = dot_two_rows_two_tokens(neon, states[r0], states[r0 + 1], queries);
+            for t in 0..2 {
                 let token = base_t + t;
                 key_dots[token][r0] = out_k[0][t];
                 query_dots[token][r0] = out_q[0][t];
@@ -331,7 +315,7 @@ pub(super) fn dot_pair_eight_rows_token_major(
             }
         }
     }
-    let rem_base = chunks4.len() * 4;
+    let rem_base = chunks2.len() * 2;
     for (offset, &(first, second)) in remainder.iter().enumerate() {
         let token = rem_base + offset;
         let Some(pairs) = dot_pair_eight_rows(states, first, second) else {
@@ -2258,9 +2242,11 @@ pub(super) fn step_four_rows_state_only_tokens_from(
     true
 }
 
-/// Token-major 16-column WY state update across eight rows, preserving the exact
+/// Token-major 8-column WY state update across eight rows, preserving the exact
 /// separate binary32 multiply and add rounding order (`0 ULP` with scalar
-/// `scale_slice_into` + `add_scaled_slice_in_place`). Aggregates finiteness
+/// `scale_slice_into` + `add_scaled_slice_in_place`). Skips all state reads
+/// when `states` is `None` (valid only when initial state is `+0.0` and
+/// `last_cumulative` is finite and sign-positive). Aggregates finiteness
 /// from the final values before storing them to provisional state.
 #[inline]
 #[expect(
@@ -2268,7 +2254,7 @@ pub(super) fn step_four_rows_state_only_tokens_from(
     reason = "Preserve separate binary32 multiply and add roundings matching scale_slice_into and add_scaled_slice_in_place."
 )]
 pub(super) fn gdn_wy_update_eight_rows_token_major(
-    states: [&[f32]; 8],
+    states: Option<[&[f32]; 8]>,
     last_cumulative: f32,
     inputs: &[super::ChunkTokenInput<'_>],
     scaled_deltas: &[[f32; 8]; 32],
@@ -2277,59 +2263,53 @@ pub(super) fn gdn_wy_update_eight_rows_token_major(
     let neon = fearless_simd::Level::baseline().as_neon()?;
     let width = matrix_rows[0].len();
     let count = inputs.len();
+    let zero = f32x4::splat(neon, 0.0);
     let scale_vec = f32x4::splat(neon, last_cumulative);
-    let mut finite_mask = f32x4::splat(neon, 0.0).is_finite();
-    let vec16_blocks = width / 16;
+    let mut finite_mask = zero.is_finite();
+    let vec8_blocks = width / 8;
     let [m0, m1, m2, m3, m4, m5, m6, m7] = matrix_rows;
     let mut rows = [m0, m1, m2, m3, m4, m5, m6, m7];
-    for b in 0..vec16_blocks {
-        let offset = b * 16;
-        for half in 0..2 {
-            let base_r = half * 4;
-            let mut acc = [[f32x4::splat(neon, 0.0); 4]; 4];
-            for r in 0..4 {
-                let s = &states[base_r + r][offset..offset + 16];
-                acc[r] = [
+    for b in 0..vec8_blocks {
+        let offset = b * 8;
+        let mut acc: [[f32x4<Neon>; 2]; 8] = if let Some(states) = states {
+            std::array::from_fn(|r| {
+                let s = &states[r][offset..offset + 8];
+                [
                     scale_vec * f32x4::from_slice(neon, &s[0..4]),
                     scale_vec * f32x4::from_slice(neon, &s[4..8]),
-                    scale_vec * f32x4::from_slice(neon, &s[8..12]),
-                    scale_vec * f32x4::from_slice(neon, &s[12..16]),
-                ];
+                ]
+            })
+        } else {
+            [[zero; 2]; 8]
+        };
+        for (prior, input) in inputs[..count].iter().enumerate() {
+            let kb = &input.key[offset..offset + 8];
+            let k0 = f32x4::from_slice(neon, &kb[0..4]);
+            let k1 = f32x4::from_slice(neon, &kb[4..8]);
+            let sd_row = &scaled_deltas[prior];
+            for r in 0..8 {
+                let sd = f32x4::splat(neon, sd_row[r]);
+                acc[r][0] += sd * k0;
+                acc[r][1] += sd * k1;
             }
-            for (prior, input) in inputs[..count].iter().enumerate() {
-                let kb = &input.key[offset..offset + 16];
-                let k0 = f32x4::from_slice(neon, &kb[0..4]);
-                let k1 = f32x4::from_slice(neon, &kb[4..8]);
-                let k2 = f32x4::from_slice(neon, &kb[8..12]);
-                let k3 = f32x4::from_slice(neon, &kb[12..16]);
-                let sd_row = &scaled_deltas[prior];
-                for r in 0..4 {
-                    let sd = f32x4::splat(neon, sd_row[base_r + r]);
-                    acc[r][0] += sd * k0;
-                    acc[r][1] += sd * k1;
-                    acc[r][2] += sd * k2;
-                    acc[r][3] += sd * k3;
-                }
-            }
-            for (out_row, row_acc) in rows[base_r..base_r + 4].iter_mut().zip(acc.iter()) {
-                let out_block = &mut out_row[offset..offset + 16];
-                finite_mask &= row_acc[0].is_finite()
-                    & row_acc[1].is_finite()
-                    & row_acc[2].is_finite()
-                    & row_acc[3].is_finite();
-                row_acc[0].store_slice(&mut out_block[0..4]);
-                row_acc[1].store_slice(&mut out_block[4..8]);
-                row_acc[2].store_slice(&mut out_block[8..12]);
-                row_acc[3].store_slice(&mut out_block[12..16]);
-            }
+        }
+        for (out_row, row_acc) in rows.iter_mut().zip(acc.iter()) {
+            let out_block = &mut out_row[offset..offset + 8];
+            finite_mask &= row_acc[0].is_finite() & row_acc[1].is_finite();
+            row_acc[0].store_slice(&mut out_block[0..4]);
+            row_acc[1].store_slice(&mut out_block[4..8]);
         }
     }
     let vec4_blocks = width / 4;
-    for b in (vec16_blocks * 4)..vec4_blocks {
+    for b in (vec8_blocks * 2)..vec4_blocks {
         let offset = b * 4;
-        let mut a: [f32x4<Neon>; 8] = std::array::from_fn(|r| {
-            scale_vec * f32x4::from_slice(neon, &states[r][offset..offset + 4])
-        });
+        let mut a: [f32x4<Neon>; 8] = if let Some(states) = states {
+            std::array::from_fn(|r| {
+                scale_vec * f32x4::from_slice(neon, &states[r][offset..offset + 4])
+            })
+        } else {
+            [zero; 8]
+        };
         for (prior, input) in inputs[..count].iter().enumerate() {
             let k = f32x4::from_slice(neon, &input.key[offset..offset + 4]);
             let sd_row = &scaled_deltas[prior];
@@ -2347,7 +2327,10 @@ pub(super) fn gdn_wy_update_eight_rows_token_major(
     if rem_start < width {
         for (r, out_row) in rows.iter_mut().enumerate() {
             for (idx, out_elem) in out_row.iter_mut().enumerate().take(width).skip(rem_start) {
-                let mut acc = last_cumulative * states[r][idx];
+                let mut acc = match states {
+                    Some(states) => last_cumulative * states[r][idx],
+                    None => 0.0,
+                };
                 for (prior, input) in inputs[..count].iter().enumerate() {
                     acc += scaled_deltas[prior][r] * input.key[idx];
                 }

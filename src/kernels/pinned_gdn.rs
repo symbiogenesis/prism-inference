@@ -279,8 +279,10 @@ pub(crate) fn dot_pair_eight_rows_token_major(
 /// Token-major eight-row WY state update, preserving exact non-FMA rounding order.
 /// Returns the final-state finiteness when the native kernel checked its writes.
 /// The portable path writes the same state and leaves the check to the caller.
+/// Passing `None` for `states` treats the initial state as `+0.0` (only valid
+/// when `last_cumulative` is finite and sign-positive).
 pub(crate) fn gdn_wy_update_eight_rows_token_major(
-    states: [&[f32]; 8],
+    states: Option<[&[f32]; 8]>,
     last_cumulative: f32,
     inputs: &[ChunkTokenInput<'_>],
     scaled_deltas: &[[f32; 8]; 32],
@@ -305,7 +307,11 @@ pub(crate) fn gdn_wy_update_eight_rows_token_major(
     }
     let rows = [m0, m1, m2, m3, m4, m5, m6, m7];
     for (r, matrix_row) in rows.into_iter().enumerate() {
-        super::scale_slice_into(states[r], last_cumulative, matrix_row);
+        if let Some(states) = states {
+            super::scale_slice_into(states[r], last_cumulative, matrix_row);
+        } else {
+            matrix_row.fill(0.0);
+        }
         for (prior, input) in inputs.iter().enumerate() {
             super::add_scaled_slice_in_place(matrix_row, input.key, scaled_deltas[prior][r]);
         }
@@ -1875,7 +1881,7 @@ mod tests {
                 let (m6, m7) = m67.split_at_mut(width);
                 assert_ne!(
                     super::gdn_wy_update_eight_rows_token_major(
-                        states,
+                        Some(states),
                         last_cum,
                         &inputs[..count],
                         &scaled_deltas,

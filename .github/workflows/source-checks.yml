@@ -209,7 +209,7 @@ jobs:
             exit 1
           fi
   model-free:
-    name: model-free / ${{ github.event_name == 'workflow_dispatch' && inputs.model_free || 'parity' }} / ${{ matrix.target }}
+    name: model-free / ${{ matrix.target }} / ${{ matrix.lane }}
     needs: changes
     if: needs.changes.outputs.parity == 'true'
     runs-on: ${{ matrix.runner }}
@@ -217,6 +217,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        runner: [windows-11-arm, windows-2025, ubuntu-24.04-arm]
+        lane: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.model_free == 'efficiency' && '["efficiency"]' || '["checks","service","graph-and-worker"]') }}
         include:
           - runner: windows-11-arm
             target: aarch64-pc-windows-msvc
@@ -229,6 +231,7 @@ jobs:
       CARGO_BUILD_FINGERPRINT: content
       CARGO_BUILD_TARGET: ${{ matrix.target }}
       EFFICIENCY_TARGET: ${{ matrix.target }}
+      PRISM_MODEL_FREE_LANE: ${{ matrix.lane }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -257,11 +260,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
-          key: prism-model-free-v2-${{ matrix.target }}-${{ steps.rust.outputs.image-identity }}-${{ steps.rust.outputs.compiler-identity }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'src/**', 'server/**', 'tests/**', 'tools/**', 'rust-toolchain.toml', 'clippy.toml', 'rustfmt.toml') }}-content-v1
+          key: prism-model-free-v3-${{ matrix.target }}-${{ matrix.lane }}-${{ steps.rust.outputs.image-identity }}-${{ steps.rust.outputs.compiler-identity }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/**', 'src/**', 'server/**', 'tests/**', 'tools/**', 'rust-toolchain.toml', 'clippy.toml', 'rustfmt.toml') }}-content-v1
           restore-keys: |
-            prism-model-free-v2-${{ matrix.target }}-${{ steps.rust.outputs.image-identity }}-${{ steps.rust.outputs.compiler-identity }}-
-      - name: Check native and fallback lints, transactional serving and worker protocol
-        if: github.event_name != 'workflow_dispatch' || inputs.model_free != 'efficiency'
+            prism-model-free-v3-${{ matrix.target }}-${{ matrix.lane }}-${{ steps.rust.outputs.image-identity }}-${{ steps.rust.outputs.compiler-identity }}-
+      - name: Check native and fallback analyzers or run the assigned parity tests
+        if: matrix.lane != 'efficiency'
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
@@ -273,16 +276,25 @@ jobs:
           Start-Transcript -LiteralPath (Join-Path $evidence 'checks.log') | Out-Null
           try {
             $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
-            cargo +nightly-2026-11-09 fmt --manifest-path $manifest --all -- --check
-            # Explicit packages also lint helper test targets and the non-ARM
-            # NEON stubs that dependency-only ARM64 checks cannot reach.
-            cargo +nightly-2026-11-09 clippy --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p bonsai-neon-dot -p bonsai-hexagon-native -p bonsai-hexagon-runtime -p prism-inference -p prism-inference-server --all-targets --features prism-inference/parallel-rows,prism-inference-server/parallel-rows -- -D warnings
-            cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p prism-inference-server --features prism-inference-server/parallel-rows
-            cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p bonsai-neon-dot -p bonsai-hexagon-native -p bonsai-hexagon-runtime -p prism-inference -p prism-inference-server --features prism-inference/parallel-rows,prism-inference-server/parallel-rows --test graph --test swift
-            cargo +nightly-2026-11-09 doc --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p prism-inference -p prism-inference-server --features prism-inference/parallel-rows,prism-inference-server/parallel-rows --no-deps
+            switch -CaseSensitive ($env:PRISM_MODEL_FREE_LANE) {
+              'checks' {
+                cargo +nightly-2026-11-09 fmt --manifest-path $manifest --all -- --check
+                # Explicit packages also lint helper test targets and the non-ARM
+                # NEON stubs that dependency-only ARM64 checks cannot reach.
+                cargo +nightly-2026-11-09 clippy --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p bonsai-neon-dot -p bonsai-hexagon-native -p bonsai-hexagon-runtime -p prism-inference -p prism-inference-server --all-targets --features prism-inference/parallel-rows,prism-inference-server/parallel-rows -- -D warnings
+                cargo +nightly-2026-11-09 doc --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p prism-inference -p prism-inference-server --features prism-inference/parallel-rows,prism-inference-server/parallel-rows --no-deps
+              }
+              'service' {
+                cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p prism-inference-server --features prism-inference-server/parallel-rows
+              }
+              'graph-and-worker' {
+                cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p bonsai-neon-dot -p bonsai-hexagon-native -p bonsai-hexagon-runtime -p prism-inference -p prism-inference-server --features prism-inference/parallel-rows,prism-inference-server/parallel-rows --test graph --test swift
+              }
+              default { throw "Unknown model-free parity lane: $env:PRISM_MODEL_FREE_LANE" }
+            }
           } finally { Stop-Transcript | Out-Null }
       - name: Require exact efficiency controls, analyzers and production linking
-        if: github.event_name == 'workflow_dispatch' && inputs.model_free == 'efficiency'
+        if: matrix.lane == 'efficiency'
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
@@ -297,13 +309,13 @@ jobs:
           cargo +nightly-2026-11-09 clippy --manifest-path $manifest --locked --release -p prism-inference -p prism-inference-server -p bonsai-hexagon-native -p bonsai-hexagon-runtime --all-targets --features prism-inference/parallel-rows,prism-inference-server/parallel-rows -- -D warnings
           cargo +nightly-2026-11-09 build --manifest-path $manifest --locked --release -p prism-inference -p prism-inference-server -p bonsai-hexagon-native -p bonsai-hexagon-runtime --lib --bins --features prism-inference/parallel-rows,prism-inference-server/parallel-rows
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && env.SWIFT_PARITY_EVIDENCE != '' && (github.event_name != 'workflow_dispatch' || inputs.model_free != 'efficiency')
+        if: always() && env.SWIFT_PARITY_EVIDENCE != '' && matrix.lane != 'efficiency'
         with:
-          name: swift-parity-${{ matrix.target }}-${{ github.sha }}-${{ github.run_attempt }}
+          name: swift-parity-${{ matrix.target }}-${{ matrix.lane }}-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ env.SWIFT_PARITY_EVIDENCE }}
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && env.EFFICIENCY_EVIDENCE != '' && github.event_name == 'workflow_dispatch' && inputs.model_free == 'efficiency'
+        if: always() && env.EFFICIENCY_EVIDENCE != '' && matrix.lane == 'efficiency'
         with:
           name: inference-efficiency-${{ matrix.target }}-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ env.EFFICIENCY_EVIDENCE }}

@@ -896,22 +896,39 @@ impl RowParallelism {
 }
 
 #[cfg(feature = "parallel-rows")]
-const CHUNK_WORK_FACTOR: usize = 1;
+const DECODE_CHUNK_WORK_FACTOR: usize = 1;
+
+#[cfg(feature = "parallel-rows")]
+pub(super) const CHUNK_WORK_FACTOR: usize = DECODE_CHUNK_WORK_FACTOR;
+
+#[cfg(feature = "parallel-rows")]
+pub(super) const PREFILL_CHUNK_WORK_FACTOR: usize = 4;
 
 #[cfg(feature = "parallel-rows")]
 const DECODE_ROW_ALIGN: usize = 16;
 
 #[cfg(feature = "parallel-rows")]
-pub(super) const fn aligned_chunk_rows(rows: usize, workers: usize, align: usize) -> usize {
+pub(super) const fn aligned_chunk_rows_with_factor(
+    rows: usize,
+    workers: usize,
+    align: usize,
+    work_factor: usize,
+) -> usize {
     if workers <= 1 || rows <= 1 {
         return if rows == 0 { 1 } else { rows };
     }
     if align > 1 && rows >= workers * align {
-        let target_chunks = workers * CHUNK_WORK_FACTOR;
+        let factor = if work_factor == 0 { 1 } else { work_factor };
+        let target_chunks = workers * factor;
         rows.div_ceil(target_chunks).div_ceil(align) * align
     } else {
         rows.div_ceil(workers)
     }
+}
+
+#[cfg(feature = "parallel-rows")]
+pub(super) const fn aligned_chunk_rows(rows: usize, workers: usize, align: usize) -> usize {
+    aligned_chunk_rows_with_factor(rows, workers, align, DECODE_CHUNK_WORK_FACTOR)
 }
 
 #[cfg(feature = "parallel-rows")]
@@ -925,7 +942,8 @@ fn dispatch_output_chunks(
 ) -> Result<()> {
     let rows = output.len();
     let task_rows = aligned_chunk_rows(rows, workers, DECODE_ROW_ALIGN);
-    let mut slots: [(&mut [f32], Option<crate::Error>); CHUNK_WORK_FACTOR * MAX_ROW_WORKERS] =
+    let mut slots: [(&mut [f32], Option<crate::Error>);
+        DECODE_CHUNK_WORK_FACTOR * MAX_ROW_WORKERS] =
         std::array::from_fn(|_| (&mut [][..], None));
     let mut count = 0;
     for (slot, chunk) in slots.iter_mut().zip(output.chunks_mut(task_rows)) {

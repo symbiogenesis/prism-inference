@@ -4,7 +4,10 @@ use super::RowParallelism;
 use crate::{Result, invalid};
 
 #[cfg(feature = "parallel-rows")]
-use super::{CHUNK_WORK_FACTOR, MAX_ROW_WORKERS, aligned_chunk_rows};
+use super::{
+    DECODE_CHUNK_WORK_FACTOR, MAX_ROW_WORKERS, PREFILL_CHUNK_WORK_FACTOR,
+    aligned_chunk_rows_with_factor,
+};
 
 #[cfg(feature = "parallel-rows")]
 const PREFILL_ROW_ALIGN: usize = 8;
@@ -33,13 +36,18 @@ fn dispatch_tile_chunks<const TOKENS: usize>(
 ) -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let task_rows = aligned_chunk_rows(rows, workers, PREFILL_ROW_ALIGN);
+    let work_factor = if outputs.len() >= 8 {
+        PREFILL_CHUNK_WORK_FACTOR
+    } else {
+        DECODE_CHUNK_WORK_FACTOR
+    };
+    let task_rows = aligned_chunk_rows_with_factor(rows, workers, PREFILL_ROW_ALIGN, work_factor);
     let task_count = rows.div_ceil(task_rows);
     // At most 72 * 64 mutable slice descriptors and one error/count per chunk,
     // all stack-scoped for dynamic work-stealing across Prime/Performance cores.
     // Existing output capacities were reserved fallibly by the caller; no second
     // matrix or result transpose exists.
-    let mut tasks: [Task<'_, TOKENS>; CHUNK_WORK_FACTOR * MAX_ROW_WORKERS] =
+    let mut tasks: [Task<'_, TOKENS>; PREFILL_CHUNK_WORK_FACTOR * MAX_ROW_WORKERS] =
         std::array::from_fn(|_| Task {
             outputs: std::array::from_fn(|_| -> &mut [f32] { &mut [] }),
             error: None,
@@ -582,6 +590,172 @@ mod tests {
             })
         }));
         assert!(failure.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_tiles_use_four_x_work_stealing_while_small_tiles_stay_static() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        use super::{PREFILL_CHUNK_WORK_FACTOR, PREFILL_ROW_ALIGN, dispatch_tile_chunks};
+
+        for workers in [2_usize, 4, MAX_ROW_WORKERS] {
+            let policy = RowParallelism::new(workers)?;
+            let pool = policy
+                .pool
+                .as_deref()
+                .ok_or_else(|| invalid("expected worker pool"))?;
+            let rows = workers * PREFILL_ROW_ALIGN * 4;
+            for tokens in [1_usize, 4, 8, 16, 64] {
+                let mut outputs: Vec<Vec<f32>> =
+                    (0..tokens).map(|_| Vec::with_capacity(rows)).collect();
+                let mut blocks = 0;
+                let chunks = AtomicUsize::new(0);
+                let unaligned_non_final = AtomicUsize::new(0);
+                dispatch_tile_chunks::<64>(
+                    pool,
+                    workers,
+                    rows,
+                    1,
+                    &mut outputs,
+                    &mut blocks,
+                    &|| Ok(()),
+                    |start, task, _| {
+                        chunks.fetch_add(1, Ordering::Relaxed);
+                        let len = task.outputs[0].len();
+                        if start + len < rows && !len.is_multiple_of(PREFILL_ROW_ALIGN) {
+                            unaligned_non_final.fetch_add(1, Ordering::Relaxed);
+                        }
+                        for (tok, out) in task.outputs[..tokens].iter_mut().enumerate() {
+                            for (offset, slot) in out.iter_mut().enumerate() {
+                                let row_idx = start + offset;
+                                *slot = f32::from(u16::try_from((row_idx + tok) % 251).unwrap_or(0));
+                            }
+                        }
+                        task.decoded_blocks += u64::try_from(len).unwrap_or(0);
+                    },
+                )?;
+                let observed_chunks = chunks.load(Ordering::Acquire);
+                assert_eq!(unaligned_non_final.load(Ordering::Acquire), 0);
+                assert_eq!(blocks, u64::try_from(rows)?);
+                if tokens >= 8 {
+                    assert!(
+                        observed_chunks > workers
+                            && observed_chunks <= PREFILL_CHUNK_WORK_FACTOR * workers,
+                        "workers={workers} tokens={tokens} chunks={observed_chunks}"
+                    );
+                } else {
+                    assert!(
+                        observed_chunks <= workers,
+                        "workers={workers} tokens={tokens} chunks={observed_chunks}"
+                    );
+                }
+            }
+        }
+
+        let serial = RowParallelism::default();
+        let parallel = RowParallelism::new(4)?;
+        let rows = 132_usize;
+        let data: Vec<u8> = (0..rows)
+            .map(|r| u8::try_from((r * 7 + 3) % 251).unwrap_or(0))
+            .collect();
+        for tokens in [1_usize, 4, 8, 16] {
+            let mut serial_out: Vec<Vec<f32>> =
+                (0..tokens).map(|_| Vec::with_capacity(rows)).collect();
+            let mut parallel_out: Vec<Vec<f32>> =
+                (0..tokens).map(|_| Vec::with_capacity(rows)).collect();
+            let mut serial_blocks = 0;
+            let mut parallel_blocks = 0;
+            let dot8 = |rows8: [&[u8]; 8], blocks: &mut u64| -> Result<[[f32; 16]; 8]> {
+                *blocks += 8;
+                Ok(std::array::from_fn(|r| {
+                    let base = f32::from(rows8[r][0]);
+                    std::array::from_fn(|t| base * f32::from(u8::try_from(t + 1).unwrap_or(1)))
+                }))
+            };
+            let dot4 = |rows4: [&[u8]; 4], blocks: &mut u64| -> Result<[[f32; 16]; 4]> {
+                *blocks += 4;
+                Ok(std::array::from_fn(|r| {
+                    let base = f32::from(rows4[r][0]);
+                    std::array::from_fn(|t| base * f32::from(u8::try_from(t + 1).unwrap_or(1)))
+                }))
+            };
+            let dot1 = |row: &[u8], blocks: &mut u64| -> Result<[f32; 16]> {
+                *blocks += 1;
+                let base = f32::from(row[0]);
+                Ok(std::array::from_fn(|t| {
+                    base * f32::from(u8::try_from(t + 1).unwrap_or(1))
+                }))
+            };
+            serial.fill_tile_four_rows::<16>(
+                &data,
+                1,
+                &mut serial_out,
+                &mut serial_blocks,
+                &|| Ok(()),
+                dot8,
+                dot4,
+                dot1,
+            )?;
+            parallel.fill_tile_four_rows::<16>(
+                &data,
+                1,
+                &mut parallel_out,
+                &mut parallel_blocks,
+                &|| Ok(()),
+                dot8,
+                dot4,
+                dot1,
+            )?;
+            assert_eq!(serial_blocks, parallel_blocks);
+            for (s, p) in serial_out.iter().zip(&parallel_out) {
+                assert_eq!(
+                    s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    p.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+            }
+
+            let mut serial_err_out: Vec<Vec<f32>> =
+                (0..tokens).map(|_| Vec::with_capacity(rows)).collect();
+            let mut parallel_err_out: Vec<Vec<f32>> =
+                (0..tokens).map(|_| Vec::with_capacity(rows)).collect();
+            let mut sb = 0;
+            let mut pb = 0;
+            let err_dot8 = |_: [&[u8]; 8], _: &mut u64| Err(invalid("replay8"));
+            let err_dot4 = |_: [&[u8]; 4], _: &mut u64| Err(invalid("replay4"));
+            let err_dot1 = |row: &[u8], _: &mut u64| -> Result<[f32; 16]> {
+                if row[0] == data[27] || row[0] == data[99] {
+                    Err(invalid(format!("bad row {}", row[0])))
+                } else {
+                    Ok([f32::from(row[0]); 16])
+                }
+            };
+            let s_err = serial
+                .fill_tile_four_rows::<16>(
+                    &data,
+                    1,
+                    &mut serial_err_out,
+                    &mut sb,
+                    &|| Ok(()),
+                    err_dot8,
+                    err_dot4,
+                    err_dot1,
+                )
+                .map_err(|e| e.to_string());
+            let p_err = parallel
+                .fill_tile_four_rows::<16>(
+                    &data,
+                    1,
+                    &mut parallel_err_out,
+                    &mut pb,
+                    &|| Ok(()),
+                    err_dot8,
+                    err_dot4,
+                    err_dot1,
+                )
+                .map_err(|e| e.to_string());
+            assert_eq!(s_err, p_err);
+        }
         Ok(())
     }
 }

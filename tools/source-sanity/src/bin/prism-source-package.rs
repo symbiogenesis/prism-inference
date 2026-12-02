@@ -57,8 +57,8 @@ fn cargo(directory: &Path) -> Command {
     command
 }
 
-fn workspace_packages(root: &Path) -> Result<BTreeMap<String, String>> {
-    let output = cargo(root)
+fn workspace_packages(checkout: &Path, root: &Path) -> Result<BTreeMap<String, String>> {
+    let output = cargo(checkout)
         .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
         .output()?;
     if !output.status.success() {
@@ -122,24 +122,22 @@ fn external(path: &Path, root: &Path) -> Result<PathBuf> {
 }
 
 struct Work {
-    root: PathBuf,
     evidence: PathBuf,
     target: PathBuf,
-    commands: Vec<Vec<String>>,
+    commands: Vec<Value>,
 }
 
 impl Work {
-    fn run_cargo(&mut self, args: &[OsString]) -> Result<()> {
+    fn run_cargo(&mut self, directory: &Path, args: &[OsString]) -> Result<()> {
         let identity = [OsStr::new("cargo"), OsStr::new(TOOLCHAIN)]
             .into_iter()
             .chain(args.iter().map(OsString::as_os_str));
-        self.commands.push(
-            identity
-                .map(|value| value.to_string_lossy().into_owned())
-                .collect(),
-        );
+        self.commands.push(json!({
+            "working_directory": directory.to_string_lossy(),
+            "argv": identity.map(OsStr::to_string_lossy).collect::<Vec<_>>(),
+        }));
         self.write_report("commands.json", &json!(self.commands))?;
-        let status = cargo(&self.evidence).args(args).status()?;
+        let status = cargo(directory).args(args).status()?;
         if !status.success() {
             return Err(format!("Cargo {args:?} failed with {status}.").into());
         }
@@ -153,22 +151,22 @@ impl Work {
         Ok(())
     }
 
-    fn package_archives(&mut self, versions: &BTreeMap<String, String>) -> Result<Vec<Value>> {
-        let manifest = self.root.join("Cargo.toml");
-        let mut args: Vec<OsString> = ["package", "--manifest-path"]
+    fn package_archives(
+        &mut self,
+        checkout: &Path,
+        versions: &BTreeMap<String, String>,
+    ) -> Result<Vec<Value>> {
+        let mut args: Vec<OsString> = ["package", "--registry", "crates-io", "--locked"]
             .into_iter()
-            .map(Into::into)
+            .map(OsString::from)
             .collect();
-        args.push(manifest.into_os_string());
-        args.extend(
-            ["--registry", "crates-io", "--locked"]
-                .into_iter()
-                .map(OsString::from),
-        );
         for name in PACKAGES {
             args.extend([OsString::from("-p"), OsString::from(name)]);
         }
-        self.run_cargo(&args)?;
+        // Resolve the manifest from the checkout, as the publisher does.
+        // Cargo on Windows can drop tracked targets when its manifest argument
+        // uses the verbatim path returned by canonicalize().
+        self.run_cargo(checkout, &args)?;
         let extracted = self.evidence.join("archives");
         fs::create_dir(&extracted)?;
         let mut inventory = Vec::new();
@@ -193,15 +191,9 @@ impl Work {
     fn run_consumer(&mut self, versions: &BTreeMap<String, String>) -> Result<()> {
         let consumer = self.evidence.join("consumer");
         fs::create_dir_all(consumer.join("src"))?;
-        let manifest = consumer.join("Cargo.toml");
-        fs::write(&manifest, consumer_manifest(versions)?)?;
+        fs::write(consumer.join("Cargo.toml"), consumer_manifest(versions)?)?;
         fs::write(consumer.join("src/main.rs"), CONSUMER)?;
-        let manifest = manifest.into_os_string();
-        self.run_cargo(&[
-            OsString::from("generate-lockfile"),
-            OsString::from("--manifest-path"),
-            manifest.clone(),
-        ])?;
+        self.run_cargo(&consumer, &[OsString::from("generate-lockfile")])?;
         for features in [
             &["--no-default-features"][..],
             &[],
@@ -209,13 +201,11 @@ impl Work {
         ] {
             let mut args = vec![
                 OsString::from("run"),
-                OsString::from("--manifest-path"),
-                manifest.clone(),
                 OsString::from("--locked"),
                 OsString::from("--release"),
             ];
             args.extend(features.iter().copied().map(OsString::from));
-            self.run_cargo(&args)?;
+            self.run_cargo(&consumer, &args)?;
         }
         Ok(())
     }
@@ -425,12 +415,11 @@ fn run() -> Result<()> {
         return Err("Source-package consumers run only in hosted CI.".into());
     }
     let mut arguments = env::args_os().skip(1);
-    let root = PathBuf::from(
+    let checkout = std::path::absolute(
         arguments
             .next()
             .ok_or("Usage: prism-source-package WORKSPACE")?,
-    )
-    .canonicalize()?;
+    )?;
     if arguments.next().is_some() {
         return Err("Usage: prism-source-package WORKSPACE".into());
     }
@@ -439,17 +428,17 @@ fn run() -> Result<()> {
             .map(PathBuf::from)
             .ok_or_else(|| format!("Missing {key}."))
     };
+    let root = checkout.canonicalize()?;
     let evidence = external(&path("PRISM_PACKAGE_EVIDENCE")?, &root)?;
     let target = external(&path("CARGO_TARGET_DIR")?, &root)?;
-    let versions = workspace_packages(&root)?;
+    let versions = workspace_packages(&checkout, &root)?;
     fs::create_dir(&evidence)?;
     let mut work = Work {
-        root,
         evidence,
         target,
         commands: Vec::new(),
     };
-    let inventory = work.package_archives(&versions)?;
+    let inventory = work.package_archives(&checkout, &versions)?;
     work.run_consumer(&versions)?;
     work.write_report(
         "receipt.json",

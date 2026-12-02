@@ -2042,6 +2042,37 @@ impl RowScaleReader for InlineScaleReader {
     }
 }
 
+const STRIDED_SCORE_BATCH_ROWS: usize = 4;
+
+fn stage_strided_scores<const G: usize>(
+    dots: [f64; G],
+    row_scale: f32,
+    attn_scale: f32,
+    staged: &mut [f32; G],
+) -> bool {
+    for (output, dot) in staged.iter_mut().zip(dots) {
+        let Some(unscaled) = finite_binary32(dot) else {
+            return false;
+        };
+        let scaled = unscaled * row_scale;
+        if !scaled.is_finite() {
+            return false;
+        }
+        *output = scaled * attn_scale;
+    }
+    true
+}
+
+fn publish_strided_scores<const G: usize>(
+    out: &mut [&mut [f32]; G],
+    row: usize,
+    scores: &[f32; G],
+) {
+    for (head, score) in out.iter_mut().zip(scores) {
+        head[row] = *score;
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Shared portable reference mirrors the native strided scoring kernel."
@@ -2058,26 +2089,28 @@ fn portable_score_strided_group_with_scales<const G: usize, S: RowScaleReader>(
     out: &mut [&mut [f32]; G],
 ) -> bool {
     let code_bytes = DIMENSION * usize::from(bits) / 8;
-    for (row_idx, row) in packed_rows.chunks_exact(row_stride).enumerate() {
-        let row_scale = scale_reader.row_scale(row, row_idx);
-        if row_scale == 0.0 {
-            let zero_scaled = 0.0_f32 * attn_scale;
-            for head_out in out.iter_mut() {
-                head_out[row_idx] = zero_scaled;
+    let batch_rows = if G == 6 { STRIDED_SCORE_BATCH_ROWS } else { 1 };
+    for (batch, block) in packed_rows
+        .chunks(row_stride.saturating_mul(batch_rows))
+        .enumerate()
+    {
+        let start = batch * batch_rows;
+        let len = block.len() / row_stride;
+        let mut staged = [[0.0; G]; STRIDED_SCORE_BATCH_ROWS];
+        for (index, row) in block.chunks_exact(row_stride).enumerate() {
+            let row_scale = scale_reader.row_scale(row, start + index);
+            if row_scale == 0.0 {
+                staged[index].fill(0.0 * attn_scale);
+                continue;
             }
-            continue;
+            let codes = &row[code_offset..code_offset + code_bytes];
+            let dots = portable_dot_group(codes, bits, centroids, queries);
+            if !stage_strided_scores(dots, row_scale, attn_scale, &mut staged[index]) {
+                return false;
+            }
         }
-        let codes = &row[code_offset..code_offset + code_bytes];
-        let dots = portable_dot_group(codes, bits, centroids, queries);
-        for (head_out, dot_f64) in out.iter_mut().zip(dots) {
-            let Some(unscaled) = finite_binary32(dot_f64) else {
-                return false;
-            };
-            let scaled = unscaled * row_scale;
-            if !scaled.is_finite() {
-                return false;
-            }
-            head_out[row_idx] = scaled * attn_scale;
+        for (offset, scores) in staged[..len].iter().enumerate() {
+            publish_strided_scores(out, start + offset, scores);
         }
     }
     true
@@ -2149,41 +2182,33 @@ fn portable_score_strided_pair_with_scales<const G: usize, S: RowScaleReader>(
     out1: &mut [&mut [f32]; G],
 ) -> bool {
     let code_bytes = DIMENSION * usize::from(bits) / 8;
-    for (row_idx, row) in packed_rows.chunks_exact(row_stride).enumerate() {
-        let row_scale = scale_reader.row_scale(row, row_idx);
-        if row_scale == 0.0 {
-            let z0 = 0.0_f32 * attn_scales[0];
-            let z1 = 0.0_f32 * attn_scales[1];
-            for head_out in out0.iter_mut() {
-                head_out[row_idx] = z0;
+    let batch_rows = if G == 6 { STRIDED_SCORE_BATCH_ROWS } else { 1 };
+    for (batch, block) in packed_rows
+        .chunks(row_stride.saturating_mul(batch_rows))
+        .enumerate()
+    {
+        let start = batch * batch_rows;
+        let len = block.len() / row_stride;
+        let mut staged = [[[0.0; G]; 2]; STRIDED_SCORE_BATCH_ROWS];
+        for (index, row) in block.chunks_exact(row_stride).enumerate() {
+            let row_scale = scale_reader.row_scale(row, start + index);
+            if row_scale == 0.0 {
+                staged[index][0].fill(0.0 * attn_scales[0]);
+                staged[index][1].fill(0.0 * attn_scales[1]);
+                continue;
             }
-            for head_out in out1.iter_mut() {
-                head_out[row_idx] = z1;
+            let codes = &row[code_offset..code_offset + code_bytes];
+            let (dots0, dots1) =
+                portable_dot_group_pair(codes, bits, centroids, &queries[0], &queries[1]);
+            if !stage_strided_scores(dots0, row_scale, attn_scales[0], &mut staged[index][0])
+                || !stage_strided_scores(dots1, row_scale, attn_scales[1], &mut staged[index][1])
+            {
+                return false;
             }
-            continue;
         }
-        let codes = &row[code_offset..code_offset + code_bytes];
-        let (dots0, dots1) =
-            portable_dot_group_pair(codes, bits, centroids, &queries[0], &queries[1]);
-        for (head_out, dot_f64) in out0.iter_mut().zip(dots0) {
-            let Some(unscaled) = finite_binary32(dot_f64) else {
-                return false;
-            };
-            let scaled = unscaled * row_scale;
-            if !scaled.is_finite() {
-                return false;
-            }
-            head_out[row_idx] = scaled * attn_scales[0];
-        }
-        for (head_out, dot_f64) in out1.iter_mut().zip(dots1) {
-            let Some(unscaled) = finite_binary32(dot_f64) else {
-                return false;
-            };
-            let scaled = unscaled * row_scale;
-            if !scaled.is_finite() {
-                return false;
-            }
-            head_out[row_idx] = scaled * attn_scales[1];
+        for (offset, scores) in staged[..len].iter().enumerate() {
+            publish_strided_scores(out0, start + offset, &scores[0]);
+            publish_strided_scores(out1, start + offset, &scores[1]);
         }
     }
     true
@@ -2614,7 +2639,8 @@ mod native {
     };
 
     use super::{
-        DIMENSION, InlineScaleReader, RowScaleReader, SliceScaleReader, StridedRecordSpan,
+        DIMENSION, InlineScaleReader, RowScaleReader, STRIDED_SCORE_BATCH_ROWS, SliceScaleReader,
+        StridedRecordSpan, publish_strided_scores,
     };
 
     const TILE_OFFSETS: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
@@ -4092,6 +4118,53 @@ mod native {
         true
     }
 
+    struct StridedScoreBatch<'a> {
+        codes: [&'a [u8]; STRIDED_SCORE_BATCH_ROWS],
+        indices: [usize; STRIDED_SCORE_BATCH_ROWS],
+        scales: [f32; STRIDED_SCORE_BATCH_ROWS],
+        count: usize,
+        zero_mask: u8,
+    }
+
+    #[inline]
+    fn collect_strided_score_batch<S: RowScaleReader>(
+        packed_rows: &[u8],
+        row_stride: usize,
+        code_offset: usize,
+        rows: usize,
+        first: usize,
+        code_bytes: usize,
+        scale_reader: S,
+    ) -> Option<StridedScoreBatch<'_>> {
+        let mut batch = StridedScoreBatch {
+            codes: [&[]; STRIDED_SCORE_BATCH_ROWS],
+            indices: [0; STRIDED_SCORE_BATCH_ROWS],
+            scales: [0.0; STRIDED_SCORE_BATCH_ROWS],
+            count: 0,
+            zero_mask: 0,
+        };
+        for row_idx in first..(first + STRIDED_SCORE_BATCH_ROWS).min(rows) {
+            if row_idx + 2 < rows {
+                let pf_off = (row_idx + 2) * row_stride + code_offset;
+                prefetch_l1(packed_rows[pf_off..].as_ptr());
+                prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
+            }
+            let row = &packed_rows[row_idx * row_stride..(row_idx + 1) * row_stride];
+            let row_scale = scale_reader.row_scale(row, row_idx);
+            if row_scale == 0.0 {
+                batch.zero_mask |= 1 << (row_idx - first);
+            } else if row_scale.is_finite() {
+                batch.codes[batch.count] = &row[code_offset..code_offset + code_bytes];
+                batch.indices[batch.count] = row_idx;
+                batch.scales[batch.count] = row_scale;
+                batch.count += 1;
+            } else {
+                return None;
+            }
+        }
+        Some(batch)
+    }
+
     #[target_feature(enable = "neon")]
     #[expect(
         clippy::too_many_arguments,
@@ -4108,74 +4181,68 @@ mod native {
         out: &mut [&mut [f32]; G],
     ) -> bool {
         let code_bytes = if BITS == 4 { 128 } else { 96 };
-        let mut batch_rows: [&[u8]; 4] = [&[][..]; 4];
-        let mut batch_indices = [0_usize; 4];
-        let mut batch_scales = [0.0_f32; 4];
-        let mut count = 0_usize;
-        for row_idx in 0..rows {
-            if row_idx + 2 < rows {
-                let pf_off = (row_idx + 2) * row_stride + code_offset;
-                prefetch_l1(packed_rows[pf_off..].as_ptr());
-                prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
-            }
-            let row = &packed_rows[row_idx * row_stride..(row_idx + 1) * row_stride];
-            let row_scale = scale_reader.row_scale(row, row_idx);
-            if row_scale == 0.0 {
-                let zero_scaled = 0.0_f32 * attn_scale;
-                for head_out in out.iter_mut() {
-                    head_out[row_idx] = zero_scaled;
-                }
-                continue;
-            }
-            if !row_scale.is_finite() {
+        for first in (0..rows).step_by(STRIDED_SCORE_BATCH_ROWS) {
+            let Some(batch) = collect_strided_score_batch(
+                packed_rows,
+                row_stride,
+                code_offset,
+                rows,
+                first,
+                code_bytes,
+                scale_reader,
+            ) else {
                 return false;
-            }
-            batch_rows[count] = &row[code_offset..code_offset + code_bytes];
-            batch_indices[count] = row_idx;
-            batch_scales[count] = row_scale;
-            count += 1;
-            if count == 4 {
-                if !score_strip_batch_group::<BITS, G, 4>(
-                    batch_rows,
-                    batch_indices,
-                    batch_scales,
+            };
+            let StridedScoreBatch {
+                codes,
+                indices,
+                scales,
+                count,
+                zero_mask,
+            } = batch;
+            let published = match count {
+                0 => true,
+                1 => score_strip_batch_group::<BITS, G, 1>(
+                    [codes[0]],
+                    [indices[0]],
+                    [scales[0]],
                     attn_scale,
                     cache,
                     out,
-                ) {
-                    return false;
+                ),
+                2 => score_strip_batch_group::<BITS, G, 2>(
+                    [codes[0], codes[1]],
+                    [indices[0], indices[1]],
+                    [scales[0], scales[1]],
+                    attn_scale,
+                    cache,
+                    out,
+                ),
+                3 => score_strip_batch_group::<BITS, G, 3>(
+                    [codes[0], codes[1], codes[2]],
+                    [indices[0], indices[1], indices[2]],
+                    [scales[0], scales[1], scales[2]],
+                    attn_scale,
+                    cache,
+                    out,
+                ),
+                4 => score_strip_batch_group::<BITS, G, 4>(
+                    codes, indices, scales, attn_scale, cache, out,
+                ),
+                _ => unreachable!("strided score batch exceeds its capacity"),
+            };
+            if !published {
+                return false;
+            }
+            if zero_mask != 0 {
+                for offset in 0..STRIDED_SCORE_BATCH_ROWS {
+                    if zero_mask & (1 << offset) != 0 {
+                        publish_strided_scores(out, first + offset, &[0.0 * attn_scale; G]);
+                    }
                 }
-                count = 0;
             }
         }
-        match count {
-            0 => true,
-            1 => score_strip_batch_group::<BITS, G, 1>(
-                [batch_rows[0]],
-                [batch_indices[0]],
-                [batch_scales[0]],
-                attn_scale,
-                cache,
-                out,
-            ),
-            2 => score_strip_batch_group::<BITS, G, 2>(
-                [batch_rows[0], batch_rows[1]],
-                [batch_indices[0], batch_indices[1]],
-                [batch_scales[0], batch_scales[1]],
-                attn_scale,
-                cache,
-                out,
-            ),
-            3 => score_strip_batch_group::<BITS, G, 3>(
-                [batch_rows[0], batch_rows[1], batch_rows[2]],
-                [batch_indices[0], batch_indices[1], batch_indices[2]],
-                [batch_scales[0], batch_scales[1], batch_scales[2]],
-                attn_scale,
-                cache,
-                out,
-            ),
-            _ => false,
-        }
+        true
     }
 
     #[target_feature(enable = "neon")]
@@ -4526,82 +4593,78 @@ mod native {
         out1: &mut [&mut [f32]; G],
     ) -> bool {
         let code_bytes = if BITS == 4 { 128 } else { 96 };
-        let mut batch_rows: [&[u8]; 4] = [&[][..]; 4];
-        let mut batch_indices = [0_usize; 4];
-        let mut batch_scales = [0.0_f32; 4];
-        let mut count = 0_usize;
-        for row_idx in 0..rows {
-            if row_idx + 2 < rows {
-                let pf_off = (row_idx + 2) * row_stride + code_offset;
-                prefetch_l1(packed_rows[pf_off..].as_ptr());
-                prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
-            }
-            let row = &packed_rows[row_idx * row_stride..(row_idx + 1) * row_stride];
-            let row_scale = scale_reader.row_scale(row, row_idx);
-            if row_scale == 0.0 {
-                let z0 = 0.0_f32 * attn_scales[0];
-                let z1 = 0.0_f32 * attn_scales[1];
-                for head_out in out0.iter_mut() {
-                    head_out[row_idx] = z0;
-                }
-                for head_out in out1.iter_mut() {
-                    head_out[row_idx] = z1;
-                }
-                continue;
-            }
-            if !row_scale.is_finite() {
+        for first in (0..rows).step_by(STRIDED_SCORE_BATCH_ROWS) {
+            let Some(batch) = collect_strided_score_batch(
+                packed_rows,
+                row_stride,
+                code_offset,
+                rows,
+                first,
+                code_bytes,
+                scale_reader,
+            ) else {
                 return false;
-            }
-            batch_rows[count] = &row[code_offset..code_offset + code_bytes];
-            batch_indices[count] = row_idx;
-            batch_scales[count] = row_scale;
-            count += 1;
-            if count == 4 {
-                if !score_strip_batch_pair::<BITS, G, 4>(
-                    batch_rows,
-                    batch_indices,
-                    batch_scales,
+            };
+            let StridedScoreBatch {
+                codes,
+                indices,
+                scales,
+                count,
+                zero_mask,
+            } = batch;
+            let published = match count {
+                0 => true,
+                1 => score_strip_batch_pair::<BITS, G, 1>(
+                    [codes[0]],
+                    [indices[0]],
+                    [scales[0]],
                     attn_scales,
                     cache,
                     out0,
                     out1,
-                ) {
-                    return false;
+                ),
+                2 => score_strip_batch_pair::<BITS, G, 2>(
+                    [codes[0], codes[1]],
+                    [indices[0], indices[1]],
+                    [scales[0], scales[1]],
+                    attn_scales,
+                    cache,
+                    out0,
+                    out1,
+                ),
+                3 => score_strip_batch_pair::<BITS, G, 3>(
+                    [codes[0], codes[1], codes[2]],
+                    [indices[0], indices[1], indices[2]],
+                    [scales[0], scales[1], scales[2]],
+                    attn_scales,
+                    cache,
+                    out0,
+                    out1,
+                ),
+                4 => score_strip_batch_pair::<BITS, G, 4>(
+                    codes,
+                    indices,
+                    scales,
+                    attn_scales,
+                    cache,
+                    out0,
+                    out1,
+                ),
+                _ => unreachable!("strided score batch exceeds its capacity"),
+            };
+            if !published {
+                return false;
+            }
+            if zero_mask != 0 {
+                for offset in 0..STRIDED_SCORE_BATCH_ROWS {
+                    if zero_mask & (1 << offset) != 0 {
+                        publish_strided_scores(out0, first + offset, &[0.0 * attn_scales[0]; G]);
+                        publish_strided_scores(out1, first + offset, &[0.0 * attn_scales[1]; G]);
+                    }
                 }
-                count = 0;
             }
         }
-        match count {
-            0 => true,
-            1 => score_strip_batch_pair::<BITS, G, 1>(
-                [batch_rows[0]],
-                [batch_indices[0]],
-                [batch_scales[0]],
-                attn_scales,
-                cache,
-                out0,
-                out1,
-            ),
-            2 => score_strip_batch_pair::<BITS, G, 2>(
-                [batch_rows[0], batch_rows[1]],
-                [batch_indices[0], batch_indices[1]],
-                [batch_scales[0], batch_scales[1]],
-                attn_scales,
-                cache,
-                out0,
-                out1,
-            ),
-            3 => score_strip_batch_pair::<BITS, G, 3>(
-                [batch_rows[0], batch_rows[1], batch_rows[2]],
-                [batch_indices[0], batch_indices[1], batch_indices[2]],
-                [batch_scales[0], batch_scales[1], batch_scales[2]],
-                attn_scales,
-                cache,
-                out0,
-                out1,
-            ),
-            _ => false,
-        }
+        true
     }
 
     #[target_feature(enable = "neon")]
@@ -9168,7 +9231,7 @@ mod tests {
 
         let small_q = [0.25_f32; DIMENSION];
         let huge_q = [f32::MAX; DIMENSION];
-        let huge_book = [f32::MAX; 16];
+        let huge_book = [2.0; 16];
         let mut q_late_overflow: [&[f32; DIMENSION]; 6] = [&small_q; 6];
         q_late_overflow[5] = &huge_q;
         let q_all_small: [&[f32; DIMENSION]; 6] = [&small_q; 6];
@@ -9238,10 +9301,14 @@ mod tests {
         let sentinel = 42.5_f32;
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut bad_scales = vec![1.0_f32; rows];
+            if rows > 1 {
+                bad_scales[rows - 2] = -0.0;
+            }
             bad_scales[rows - 1] = bad;
             let mut bad_buf = buf.clone();
-            let last = (rows - 1) * row_stride;
-            bad_buf[last..last + 4].copy_from_slice(&bad.to_le_bytes());
+            for (row, scale) in bad_buf.chunks_exact_mut(row_stride).zip(&bad_scales) {
+                row[..4].copy_from_slice(&scale.to_le_bytes());
+            }
             let bad_span = StridedRecordSpan {
                 packed_rows: &bad_buf,
                 row_stride,

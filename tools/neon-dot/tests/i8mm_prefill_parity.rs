@@ -1,0 +1,531 @@
+//! Bit-exact (`0 ULP`) parity tests for PQ2 and PTQ1 pinned `I8MM` prefill panel kernels.
+
+use bonsai_neon_dot::{
+    Pq2Activation, Pq2Dotprod, Pq2I8mmPairBlock, Ptq1Dotprod, Ptq1PinnedI8mmPairBlock,
+    Q8ActivationBlock, decode_ptq1_trits_i8, half_to_float,
+};
+
+const BLOCK_COUNTS: [usize; 9] = [1, 2, 3, 4, 7, 8, 9, 16, 40];
+const CHUNK_COUNTS: [usize; 4] = [1, 2, 4, 8];
+
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "Nonfused mode intentionally tests separate multiply and add rounding."
+)]
+fn scalar_pq2_row<const FUSED: bool>(row: &[u8], activation: &[Pq2Activation]) -> Option<f32> {
+    let mut output = 0.0_f32;
+    for (bytes, act) in row.as_chunks::<34>().0.iter().zip(activation) {
+        let row_scale = half_to_float(u16::from_le_bytes([bytes[0], bytes[1]]));
+        if !row_scale.is_finite() || !act.scale.is_finite() {
+            return None;
+        }
+        let mut dot = 0_i32;
+        for (half, half_bytes) in bytes[2..].as_chunks::<16>().0.iter().enumerate() {
+            for (index, &byte) in half_bytes.iter().enumerate() {
+                for digit in 0..4 {
+                    dot += i32::from((byte >> (digit * 2)) & 3)
+                        * i32::from(act.values[half * 64 + digit * 16 + index]);
+                }
+            }
+        }
+        let dot = dot.wrapping_sub(act.sum);
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::as_conversions,
+            reason = "Exact 128-element PQ2 dot fits binary32; tests match kernel i32-to-f32 conversion."
+        )]
+        let dot_f = dot as f32;
+        let combined = row_scale * act.scale;
+        output = if FUSED {
+            combined.mul_add(dot_f, output)
+        } else {
+            output + combined * dot_f
+        };
+    }
+    output.is_finite().then_some(output)
+}
+
+fn scalar_ptq1_pinned_row(row: &[u8], activation: &[Q8ActivationBlock]) -> Option<f32> {
+    let mut lanes = [0.0_f32; 4];
+    for (block_idx, block) in row.as_chunks::<28>().0.iter().enumerate() {
+        let weight_scale = half_to_float(u16::from_le_bytes([block[26], block[27]]));
+        if !weight_scale.is_finite() {
+            return None;
+        }
+        let trits = decode_ptq1_trits_i8(block);
+        for group in 0..4 {
+            let act = &activation[block_idx * 4 + group];
+            if !act.scale.is_finite() {
+                return None;
+            }
+            let w0 = &trits[group * 2];
+            let w1 = &trits[group * 2 + 1];
+            let d = weight_scale * act.scale;
+            for (lane, lane_acc) in lanes.iter_mut().enumerate() {
+                let base = lane * 4;
+                let integer: i32 = (0..4)
+                    .map(|k| {
+                        i32::from(w0[base + k]) * i32::from(act.values[base + k])
+                            + i32::from(w1[base + k]) * i32::from(act.values[16 + base + k])
+                    })
+                    .sum();
+                let f = f32::from(i16::try_from(integer).ok()?);
+                *lane_acc = f.mul_add(d, *lane_acc);
+            }
+        }
+    }
+    let val = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    val.is_finite().then_some(val)
+}
+
+fn make_pq2_fixture(
+    block_count: usize,
+    seed: usize,
+) -> ([Vec<u8>; 8], Vec<Vec<Pq2Activation>>) {
+    let f16_pool: [u16; 10] = [
+        0x0000, 0x8000, 0x0001, 0x8001, 0x3c00, 0xbc00, 0x3555, 0xb787, 0x4001, 0xc203,
+    ];
+    let act_scales: [f32; 10] = [
+        0.0_f32,
+        -0.0_f32,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        0.25_f32,
+        -0.125_f32,
+        0.375_f32,
+        -0.0625_f32,
+        0.5_f32,
+        -0.75_f32,
+    ];
+    let rows = std::array::from_fn(|r| {
+        let mut row = vec![0_u8; block_count * 34];
+        for blk in 0..block_count {
+            let s = f16_pool[(r * 3 + blk * 5 + seed) % f16_pool.len()].to_le_bytes();
+            let off = blk * 34;
+            row[off] = s[0];
+            row[off + 1] = s[1];
+            for i in 0..32 {
+                row[off + 2 + i] =
+                    u8::try_from((r * 43 + blk * 59 + i * 19 + seed * 7) % 256).unwrap_or(0);
+            }
+        }
+        row
+    });
+    let acts = (0..16_usize)
+        .map(|tok| {
+            (0..block_count)
+                .map(|blk| {
+                    let values: [i8; 128] = if (tok + blk + seed).is_multiple_of(5) {
+                        [0_i8; 128]
+                    } else {
+                        std::array::from_fn(|j| {
+                            let byte = u8::try_from(
+                                (j * 71 + tok * 17 + blk * 29 + seed * 11) % 256,
+                            )
+                            .unwrap_or(0);
+                            i8::from_ne_bytes([byte])
+                        })
+                    };
+                    let sum = values.iter().map(|&v| i32::from(v)).sum();
+                    let scale = act_scales[(tok * 3 + blk + seed) % act_scales.len()];
+                    Pq2Activation { scale, values, sum }
+                })
+                .collect()
+        })
+        .collect();
+    (rows, acts)
+}
+
+fn make_ptq1_fixture(
+    block_count: usize,
+    seed: usize,
+) -> ([Vec<u8>; 8], Vec<Vec<Q8ActivationBlock>>) {
+    let f16_pool: [u16; 10] = [
+        0x0000, 0x8000, 0x0001, 0x8001, 0x3c00, 0xbc00, 0x3555, 0xb787, 0x4100, 0xc100,
+    ];
+    let act_scales: [f32; 10] = [
+        0.0_f32,
+        -0.0_f32,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        0.125_f32,
+        -0.25_f32,
+        0.5_f32,
+        -0.375_f32,
+        0.75_f32,
+        -0.0625_f32,
+    ];
+    let q8_len = block_count * 4;
+    let rows = std::array::from_fn(|r| {
+        let mut row = vec![0_u8; block_count * 28];
+        for blk in 0..block_count {
+            let off = blk * 28;
+            for i in 0..26 {
+                row[off + i] = u8::try_from((r * 37 + blk * 53 + i * 23 + seed) % 256).unwrap_or(0);
+            }
+            let s = f16_pool[(r * 5 + blk * 3 + seed) % f16_pool.len()].to_le_bytes();
+            row[off + 26] = s[0];
+            row[off + 27] = s[1];
+        }
+        row
+    });
+    let acts = (0..16_usize)
+        .map(|tok| {
+            (0..q8_len)
+                .map(|g| {
+                    let values: [i8; 32] = if (tok + g + seed).is_multiple_of(6) {
+                        [0_i8; 32]
+                    } else {
+                        std::array::from_fn(|j| {
+                            let byte =
+                                u8::try_from((j * 67 + tok * 19 + g * 31 + seed) % 256).unwrap_or(0);
+                            i8::from_ne_bytes([byte])
+                        })
+                    };
+                    let scale = act_scales[(tok + g * 3 + seed) % act_scales.len()];
+                    Q8ActivationBlock { scale, values }
+                })
+                .collect()
+        })
+        .collect();
+    (rows, acts)
+}
+
+fn check_pq2_chunks_for_count<const FUSED: bool>(
+    cap: Pq2Dotprod,
+    row_refs: [&[u8]; 8],
+    chunk_slices: &[[&[Pq2Activation]; 8]],
+    block_count: usize,
+) -> Result<(), &'static str> {
+    let mut panel_storage = Vec::new();
+    for chunk in chunk_slices {
+        for p in 0..4 {
+            cap.append_i8mm_pair_blocks(chunk[2 * p], chunk[2 * p + 1], &mut panel_storage)
+                .ok_or("append_i8mm_pair_blocks must succeed")?;
+        }
+    }
+    let panel_chunks: Vec<[&[Pq2I8mmPairBlock]; 4]> = (0..chunk_slices.len())
+        .map(|c| {
+            std::array::from_fn(|p| {
+                let start = (c * 4 + p) * block_count;
+                &panel_storage[start..start + block_count]
+            })
+        })
+        .collect();
+
+    let prepared = cap
+        .prepare_scaled_chunks(chunk_slices)
+        .ok_or("prepare_scaled_chunks must succeed")?;
+    let mut actual = vec![[[f32::NAN; 8]; 8]; chunk_slices.len()];
+    prepared
+        .dot_scaled_8x8_chunks_with_panels::<FUSED>(row_refs, &panel_chunks, &mut actual)
+        .ok_or("dot_scaled_8x8_chunks_with_panels must succeed")?;
+
+    for (c, (chunk, got_chunk)) in chunk_slices.iter().zip(&actual).enumerate() {
+        for (t, act) in chunk.iter().enumerate() {
+            for r in 0..8 {
+                let expected =
+                    scalar_pq2_row::<FUSED>(row_refs[r], act).ok_or("scalar must be finite")?;
+                assert_eq!(
+                    got_chunk[r][t].to_bits(),
+                    expected.to_bits(),
+                    "PQ2 chunk mismatch (FUSED={FUSED}, blocks={block_count}, chunk={c}, row={r}, tok={t})"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pq2_i8mm_chunks_and_tokens_zero_ulp_parity() -> Result<(), &'static str> {
+    let Some(cap) = Pq2Dotprod::detect() else {
+        return Ok(());
+    };
+
+    for (seed, &block_count) in BLOCK_COUNTS.iter().enumerate() {
+        let (rows, acts) = make_pq2_fixture(block_count, seed + 1);
+        let row_refs: [&[u8]; 8] = std::array::from_fn(|r| rows[r].as_slice());
+        let chunk_slices: [[&[Pq2Activation]; 8]; 8] = std::array::from_fn(|c| {
+            std::array::from_fn(|t| acts[(c * 5 + t) % acts.len()].as_slice())
+        });
+
+        for &chunks_len in &CHUNK_COUNTS {
+            let active = &chunk_slices[..chunks_len];
+            check_pq2_chunks_for_count::<false>(cap, row_refs, active, block_count)?;
+            check_pq2_chunks_for_count::<true>(cap, row_refs, active, block_count)?;
+        }
+
+        let tok_slices: [&[Pq2Activation]; 8] =
+            std::array::from_fn(|t| acts[(t * 3 + 1) % acts.len()].as_slice());
+        for tok_count in 1..=8_usize {
+            let active_toks = &tok_slices[..tok_count];
+            let pair_count = tok_count / 2;
+            let mut panel_storage = Vec::new();
+            for p in 0..pair_count {
+                cap.append_i8mm_pair_blocks(
+                    active_toks[2 * p],
+                    active_toks[2 * p + 1],
+                    &mut panel_storage,
+                )
+                .ok_or("token panel pack must succeed")?;
+            }
+            let panel_refs: Vec<&[Pq2I8mmPairBlock]> = (0..pair_count)
+                .map(|p| &panel_storage[p * block_count..(p + 1) * block_count])
+                .collect();
+
+            for fused in [false, true] {
+                let mut got = [[f32::NAN; 8]; 8];
+                let ok = if fused {
+                    cap.dot_scaled_8x_tokens_with_panels::<true>(
+                        row_refs,
+                        active_toks,
+                        &panel_refs,
+                        &mut got,
+                    )
+                } else {
+                    cap.dot_scaled_8x_tokens_with_panels::<false>(
+                        row_refs,
+                        active_toks,
+                        &panel_refs,
+                        &mut got,
+                    )
+                };
+                ok.ok_or("dot_scaled_8x_tokens_with_panels must succeed")?;
+
+                for (r, got_row) in got.iter().enumerate() {
+                    for (t, act) in active_toks.iter().enumerate() {
+                        let expected = if fused {
+                            scalar_pq2_row::<true>(row_refs[r], act)
+                        } else {
+                            scalar_pq2_row::<false>(row_refs[r], act)
+                        }
+                        .ok_or("scalar token must be finite")?;
+                        assert_eq!(
+                            got_row[t].to_bits(),
+                            expected.to_bits(),
+                            "PQ2 token mismatch (fused={fused}, blocks={block_count}, toks={tok_count}, row={r}, tok={t})"
+                        );
+                    }
+                    for &unused in &got_row[tok_count..] {
+                        assert_eq!(unused.to_bits(), 0);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ptq1_pinned_i8mm_chunks_zero_ulp_parity() -> Result<(), &'static str> {
+    let Some(cap) = Ptq1Dotprod::detect() else {
+        return Ok(());
+    };
+
+    for (seed, &block_count) in BLOCK_COUNTS.iter().enumerate() {
+        let q8_len = block_count * 4;
+        let (rows, acts) = make_ptq1_fixture(block_count, seed + 7);
+        let row_refs: [&[u8]; 8] = std::array::from_fn(|r| rows[r].as_slice());
+        let chunk_slices: [[&[Q8ActivationBlock]; 8]; 8] = std::array::from_fn(|c| {
+            std::array::from_fn(|t| acts[(c * 5 + t) % acts.len()].as_slice())
+        });
+
+        for &chunks_len in &CHUNK_COUNTS {
+            let active = &chunk_slices[..chunks_len];
+            let mut packed = Vec::new();
+            for chunk in active {
+                for p in 0..4 {
+                    cap.append_pinned_i8mm_pair_blocks(chunk[2 * p], chunk[2 * p + 1], &mut packed)
+                        .ok_or("append_pinned_i8mm_pair_blocks must succeed")?;
+                }
+            }
+            let panel_chunks: Vec<[&[Ptq1PinnedI8mmPairBlock]; 4]> = (0..chunks_len)
+                .map(|c| {
+                    std::array::from_fn(|p| {
+                        let start = (c * 4 + p) * q8_len;
+                        &packed[start..start + q8_len]
+                    })
+                })
+                .collect();
+
+            let mut actual = vec![[[f32::NAN; 8]; 8]; chunks_len];
+            cap.dot_scaled_8x8_chunks_with_pinned_panels(
+                row_refs,
+                active,
+                &panel_chunks,
+                &mut actual,
+            )
+            .ok_or("dot_scaled_8x8_chunks_with_pinned_panels must succeed")?;
+
+            for (c, (chunk, got_chunk)) in active.iter().zip(&actual).enumerate() {
+                for (t, act) in chunk.iter().enumerate() {
+                    for r in 0..8 {
+                        let expected = scalar_ptq1_pinned_row(row_refs[r], act)
+                            .ok_or("scalar ptq1 must be finite")?;
+                        assert_eq!(
+                            got_chunk[r][t].to_bits(),
+                            expected.to_bits(),
+                            "PTQ1 pinned mismatch (blocks={block_count}, chunks={chunks_len}, c={c}, row={r}, tok={t})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pq2_i8mm_signed_zeros_and_nonfinite_scales() -> Result<(), &'static str> {
+    let Some(pq2) = Pq2Dotprod::detect() else {
+        return Ok(());
+    };
+    let block_count = 9_usize;
+    let (mut rows, mut acts) = make_pq2_fixture(block_count, 31);
+    for row in &mut rows {
+        for blk in 0..block_count {
+            let off = blk * 34;
+            row[off..off + 2].copy_from_slice(&0x8000_u16.to_le_bytes());
+        }
+    }
+    for act_vec in &mut acts {
+        for act in act_vec {
+            act.scale = -0.0_f32;
+            act.values = [0_i8; 128];
+            act.sum = 0;
+        }
+    }
+    let row_refs: [&[u8]; 8] = std::array::from_fn(|r| rows[r].as_slice());
+    let chunk_slices: [[&[Pq2Activation]; 8]; 2] =
+        std::array::from_fn(|c| std::array::from_fn(|t| acts[c * 8 + t].as_slice()));
+    check_pq2_chunks_for_count::<false>(pq2, row_refs, &chunk_slices, block_count)?;
+    check_pq2_chunks_for_count::<true>(pq2, row_refs, &chunk_slices, block_count)?;
+
+    let mut panel_storage = Vec::new();
+    for chunk in &chunk_slices {
+        for p in 0..4 {
+            pq2.append_i8mm_pair_blocks(chunk[2 * p], chunk[2 * p + 1], &mut panel_storage)
+                .ok_or("pack must succeed")?;
+        }
+    }
+    let panel_chunks: [[&[Pq2I8mmPairBlock]; 4]; 2] = std::array::from_fn(|c| {
+        std::array::from_fn(|p| {
+            let start = (c * 4 + p) * block_count;
+            &panel_storage[start..start + block_count]
+        })
+    });
+    let prepared = pq2
+        .prepare_scaled_chunks(&chunk_slices)
+        .ok_or("prepare must succeed")?;
+
+    for bad_f16 in [0x7e00_u16, 0x7c00, 0xfc00] {
+        for (bad_row, bad_blk) in [(0, 0), (3, 4), (5, 7), (7, 8)] {
+            let mut bad_rows = rows.clone();
+            bad_rows[bad_row][bad_blk * 34..bad_blk * 34 + 2]
+                .copy_from_slice(&bad_f16.to_le_bytes());
+            let bad_refs: [&[u8]; 8] = std::array::from_fn(|r| bad_rows[r].as_slice());
+            let mut out = [[[0.0_f32; 8]; 8]; 2];
+            assert!(
+                prepared
+                    .dot_scaled_8x8_chunks_with_panels::<true>(bad_refs, &panel_chunks, &mut out)
+                    .is_none()
+            );
+            assert!(
+                prepared
+                    .dot_scaled_8x8_chunks_with_panels::<false>(bad_refs, &panel_chunks, &mut out)
+                    .is_none()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ptq1_pinned_i8mm_signed_zeros_and_nonfinite_scales() -> Result<(), &'static str> {
+    let Some(ptq1) = Ptq1Dotprod::detect() else {
+        return Ok(());
+    };
+    let block_count = 9_usize;
+    let q8_len = block_count * 4;
+    let (rows, mut acts) = make_ptq1_fixture(block_count, 43);
+    for act_vec in &mut acts {
+        for act in act_vec {
+            act.scale = -0.0_f32;
+            act.values = [0_i8; 32];
+        }
+    }
+    let chunk_slices: [[&[Q8ActivationBlock]; 8]; 2] =
+        std::array::from_fn(|c| std::array::from_fn(|t| acts[c * 8 + t].as_slice()));
+    let mut packed = Vec::new();
+    for chunk in &chunk_slices {
+        for p in 0..4 {
+            ptq1.append_pinned_i8mm_pair_blocks(chunk[2 * p], chunk[2 * p + 1], &mut packed)
+                .ok_or("ptq1 pack must succeed")?;
+        }
+    }
+    let panel_chunks: [[&[Ptq1PinnedI8mmPairBlock]; 4]; 2] = std::array::from_fn(|c| {
+        std::array::from_fn(|p| {
+            let start = (c * 4 + p) * q8_len;
+            &packed[start..start + q8_len]
+        })
+    });
+
+    let mut zero_rows = rows.clone();
+    for row in &mut zero_rows {
+        for blk in 0..block_count {
+            row[blk * 28 + 26..blk * 28 + 28].copy_from_slice(&0x8000_u16.to_le_bytes());
+        }
+    }
+    let zero_refs: [&[u8]; 8] = std::array::from_fn(|r| zero_rows[r].as_slice());
+    let mut out = [[[f32::NAN; 8]; 8]; 2];
+    ptq1.dot_scaled_8x8_chunks_with_pinned_panels(
+        zero_refs,
+        &chunk_slices,
+        &panel_chunks,
+        &mut out,
+    )
+    .ok_or("ptq1 signed zero run must succeed")?;
+    for (c, (chunk, got_chunk)) in chunk_slices.iter().zip(&out).enumerate() {
+        for (t, act) in chunk.iter().enumerate() {
+            for r in 0..8 {
+                let expected = scalar_ptq1_pinned_row(zero_refs[r], act).ok_or("scalar finite")?;
+                assert_eq!(
+                    got_chunk[r][t].to_bits(),
+                    expected.to_bits(),
+                    "PTQ1 signed-zero mismatch (c={c}, r={r}, t={t})"
+                );
+            }
+        }
+    }
+
+    for bad_f16 in [0x7e00_u16, 0x7c00, 0xfc00] {
+        for (bad_row, bad_blk) in [(0, 0), (3, 4), (5, 7), (7, 8)] {
+            let mut bad_rows = rows.clone();
+            let off = bad_blk * 28 + 26;
+            bad_rows[bad_row][off..off + 2].copy_from_slice(&bad_f16.to_le_bytes());
+            let bad_refs: [&[u8]; 8] = std::array::from_fn(|r| bad_rows[r].as_slice());
+            let mut bad_out1 = [[[0.0_f32; 8]; 8]; 1];
+            assert!(
+                ptq1.dot_scaled_8x8_chunks_with_pinned_panels(
+                    bad_refs,
+                    &chunk_slices[..1],
+                    &panel_chunks[..1],
+                    &mut bad_out1,
+                )
+                .is_none()
+            );
+            let mut bad_out2 = [[[0.0_f32; 8]; 8]; 2];
+            assert!(
+                ptq1.dot_scaled_8x8_chunks_with_pinned_panels(
+                    bad_refs,
+                    &chunk_slices,
+                    &panel_chunks,
+                    &mut bad_out2,
+                )
+                .is_none()
+            );
+        }
+    }
+    Ok(())
+}

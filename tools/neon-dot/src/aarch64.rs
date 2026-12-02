@@ -8949,85 +8949,77 @@ fn ptq1_pinned_reduce_pair_acc(
     Some(())
 }
 
+#[inline]
+#[target_feature(enable = "neon,i8mm")]
+fn ptq1_pinned_smmla_planes_dual(
+    w_pair: &[[int8x16_t; 4]; 2],
+    panel: &super::Ptq1PinnedI8mmPairBlock,
+    rs_pair: [core::arch::aarch64::float32x4_t; 2],
+    zero_s32: int32x4_t,
+    acc0: &mut [core::arch::aarch64::float32x4_t; 4],
+    acc1: &mut [core::arch::aarch64::float32x4_t; 4],
+) {
+    let planes = [
+        load_s8x16(&panel.planes[0]),
+        load_s8x16(&panel.planes[1]),
+        load_s8x16(&panel.planes[2]),
+        load_s8x16(&panel.planes[3]),
+    ];
+    let as_vec = load_f32x2_dup_neon(&panel.scales);
+    ptq1_pinned_smmla_planes(w_pair[0], planes, as_vec, rs_pair[0], zero_s32, acc0);
+    ptq1_pinned_smmla_planes(w_pair[1], planes, as_vec, rs_pair[1], zero_s32, acc1);
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn load_ptq1_lanes_half_pair(
+    chunk_lanes: &[[[f32; 4]; 8]; 8],
+    r0: usize,
+    p_base: usize,
+) -> [[core::arch::aarch64::float32x4_t; 4]; 2] {
+    std::array::from_fn(|dp| {
+        let p = p_base + dp;
+        [
+            load_f32x4_neon(&chunk_lanes[r0][2 * p]),
+            load_f32x4_neon(&chunk_lanes[r0][2 * p + 1]),
+            load_f32x4_neon(&chunk_lanes[r0 + 1][2 * p]),
+            load_f32x4_neon(&chunk_lanes[r0 + 1][2 * p + 1]),
+        ]
+    })
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn store_ptq1_lanes_half_pair(
+    acc: &[[core::arch::aarch64::float32x4_t; 4]; 2],
+    chunk_lanes: &mut [[[f32; 4]; 8]; 8],
+    r0: usize,
+    p_base: usize,
+) {
+    for (dp, pair_acc) in acc.iter().enumerate() {
+        let p = p_base + dp;
+        store_f32x4_neon(pair_acc[0], &mut chunk_lanes[r0][2 * p]);
+        store_f32x4_neon(pair_acc[1], &mut chunk_lanes[r0][2 * p + 1]);
+        store_f32x4_neon(pair_acc[2], &mut chunk_lanes[r0 + 1][2 * p]);
+        store_f32x4_neon(pair_acc[3], &mut chunk_lanes[r0 + 1][2 * p + 1]);
+    }
+}
+
 #[target_feature(enable = "neon,i8mm")]
 fn ptq1_scaled_8x8_chunk1_pinned_panels_i8mm(
     rows: [&[u8]; 8],
     chunk_panels: &[&[super::Ptq1PinnedI8mmPairBlock]; 4],
     output: &mut [[f32; 8]; 8],
 ) -> Option<()> {
-    use core::arch::aarch64::{
-        vand_u16, vcvt_f32_f16, vdup_n_u16, vdupq_n_f32, vld1_u16, vmax_u16, vmaxv_u16,
-        vreinterpret_f16_u16,
-    };
-
-    let row_chunks = rows.map(|row| row.as_chunks::<28>().0);
-    let block_count = row_chunks[0].len();
-    let mut out_buf = [[0.0_f32; 8]; 8];
-    let zero_s32 = vdupq_n_s32(0);
-    let c86 = vdupq_n_u8(86);
-    let c171 = vdupq_n_u8(171);
-    let mask_7fff = vdup_n_u16(0x7fff);
-    let mut umax_scales = vdup_n_u16(0);
-
-    for p_half in 0..2 {
-        let p_base = p_half * 2;
-        let pair_slices = [chunk_panels[p_base], chunk_panels[p_base + 1]];
-        for (rp, row_pair) in row_chunks.as_chunks::<2>().0.iter().enumerate() {
-            let r0 = rp * 2;
-            let mut acc = [[vdupq_n_f32(0.0); 4]; 2];
-            for block_idx in 0..block_count {
-                prefetch_row_blocks(row_pair, block_idx, block_count);
-                let b0 = &row_pair[0][block_idx];
-                let b1 = &row_pair[1][block_idx];
-                let s0 = ptq1_scale_u16(b0);
-                let s1 = ptq1_scale_u16(b1);
-                let s_arr = [s0, s0, s1, s1];
-                // SAFETY: `s_arr` is an initialized four-element `u16` array.
-                let raw = unsafe { vld1_u16(s_arr.as_ptr()) };
-                if p_half == 0 {
-                    umax_scales = vmax_u16(umax_scales, vand_u16(raw, mask_7fff));
-                }
-                let rs = vcvt_f32_f16(vreinterpret_f16_u16(raw));
-                let act_base = block_idx * 4;
-                for group in 0..4 {
-                    let (t0_a, t0_b) = unpack_ptq1_group_consts(b0, group, c86, c171);
-                    let (t1_a, t1_b) = unpack_ptq1_group_consts(b1, group, c86, c171);
-                    let w = pack_pinned_lane_pair(t0_a, t0_b, t1_a, t1_b);
-                    for (dp, pair_slice) in pair_slices.iter().enumerate() {
-                        if block_idx + 1 < block_count {
-                            prefetch_l1(
-                                pair_slice[act_base + 4 + group]
-                                    .planes
-                                    .as_ptr()
-                                    .cast::<u8>(),
-                            );
-                        }
-                        ptq1_pinned_smmla_step(
-                            w,
-                            &pair_slice[act_base + group],
-                            rs,
-                            zero_s32,
-                            &mut acc[dp],
-                        );
-                    }
-                }
-            }
-            for (dp, pair_acc) in acc.iter().enumerate() {
-                ptq1_pinned_reduce_pair_acc(pair_acc, r0, p_base + dp, &mut out_buf)?;
-            }
-        }
-        if p_half == 0 && vmaxv_u16(umax_scales) >= 0x7c00 {
-            return None;
-        }
-    }
-
-    *output = out_buf;
+    let mut out_buf = [[[0.0_f32; 8]; 8]; 1];
+    ptq1_scaled_8x8_chunks_pinned_panels_i8mm::<1, 8>(rows, &[*chunk_panels], &mut out_buf)?;
+    *output = out_buf[0];
     Some(())
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "K-tiled PTQ1 pinned I8MM kernel splits token pairs into 2-pair halves (8 FP32 accumulators) and bounds active panel working set inside L1D."
+    reason = "K-tiled 4x4 register-blocked PTQ1 pinned I8MM kernel keeps 16 FP32 accumulators (31/32 regs) and unpacks 4 rows once per K_TILE."
 )]
 #[target_feature(enable = "neon,i8mm")]
 fn ptq1_scaled_8x8_chunks_pinned_panels_i8mm<const CHUNKS: usize, const K_TILE: usize>(
@@ -9043,7 +9035,13 @@ fn ptq1_scaled_8x8_chunks_pinned_panels_i8mm<const CHUNKS: usize, const K_TILE: 
 
     let row_chunks = rows.map(|row| row.as_chunks::<28>().0);
     let block_count = row_chunks[0].len();
-    let mut lanes = [[[[0.0_f32; 4]; 8]; 8]; CHUNKS];
+    let mut lanes_buf;
+    let lanes: &mut [[[[f32; 4]; 8]; 8]] = if block_count > K_TILE {
+        lanes_buf = [[[[0.0_f32; 4]; 8]; 8]; CHUNKS];
+        &mut lanes_buf[..]
+    } else {
+        &mut []
+    };
     let zero_s32 = vdupq_n_s32(0);
     let mask_7fff = vdupq_n_u16(0x7fff);
     let mut umax_scales = vdupq_n_u16(0);
@@ -9075,48 +9073,47 @@ fn ptq1_scaled_8x8_chunks_pinned_panels_i8mm<const CHUNKS: usize, const K_TILE: 
             return None;
         }
 
-        for (rp, row_pair) in row_chunks.as_chunks::<2>().0.iter().enumerate() {
-            let r0 = rp * 2;
-            let mut tile_w = [[[vdupq_n_s8(0); 4]; 4]; K_TILE];
-            for (k_off, w_block) in tile_w.iter_mut().enumerate().take(tile_len) {
+        for row_half in 0..2 {
+            let rp_base = row_half * 2;
+            let r0 = row_half * 4;
+            let mut tile_w = [[[[vdupq_n_s8(0); 4]; 2]; 4]; K_TILE];
+            for (k_off, w_groups) in tile_w.iter_mut().enumerate().take(tile_len) {
                 let block_idx = k_base + k_off;
-                let t_r0 = unpack_ptq1_vectors(&row_pair[0][block_idx]);
-                let t_r1 = unpack_ptq1_vectors(&row_pair[1][block_idx]);
-                for (group, group_w) in w_block.iter_mut().enumerate() {
-                    *group_w = pack_pinned_lane_pair(
-                        t_r0[group * 2],
-                        t_r0[group * 2 + 1],
-                        t_r1[group * 2],
-                        t_r1[group * 2 + 1],
-                    );
+                for rp_local in 0..2 {
+                    let r = r0 + rp_local * 2;
+                    let t_r0 = unpack_ptq1_vectors(&row_chunks[r][block_idx]);
+                    let t_r1 = unpack_ptq1_vectors(&row_chunks[r + 1][block_idx]);
+                    for (group, group_pair) in w_groups.iter_mut().enumerate() {
+                        group_pair[rp_local] = pack_pinned_lane_pair(
+                            t_r0[group * 2],
+                            t_r0[group * 2 + 1],
+                            t_r1[group * 2],
+                            t_r1[group * 2 + 1],
+                        );
+                    }
                 }
             }
 
             for (c, chunk_panels) in panels.iter().take(CHUNKS).enumerate() {
                 for p_half in 0..2 {
                     let p_base = p_half * 2;
-                    let mut acc: [[core::arch::aarch64::float32x4_t; 4]; 2] = if is_first {
-                        [[vdupq_n_f32(0.0); 4]; 2]
+                    let (mut acc0, mut acc1) = if !is_first && let Some(chunk_lanes) = lanes.get(c)
+                    {
+                        (
+                            load_ptq1_lanes_half_pair(chunk_lanes, r0, p_base),
+                            load_ptq1_lanes_half_pair(chunk_lanes, r0 + 2, p_base),
+                        )
                     } else {
-                        std::array::from_fn(|dp| {
-                            let p = p_base + dp;
-                            [
-                                load_f32x4_neon(&lanes[c][r0][2 * p]),
-                                load_f32x4_neon(&lanes[c][r0][2 * p + 1]),
-                                load_f32x4_neon(&lanes[c][r0 + 1][2 * p]),
-                                load_f32x4_neon(&lanes[c][r0 + 1][2 * p + 1]),
-                            ]
-                        })
+                        ([[vdupq_n_f32(0.0); 4]; 2], [[vdupq_n_f32(0.0); 4]; 2])
                     };
-                    for (k_off, (rs_quad, w_block)) in
+
+                    for (k_off, (rs_quad, w_groups)) in
                         tile_rs.iter().zip(tile_w.iter()).enumerate().take(tile_len)
                     {
                         let act_base = (k_base + k_off) * 4;
-                        let rs = rs_quad[rp];
-                        for (group, &w) in w_block.iter().enumerate() {
-                            for (dp, pair_slice) in
-                                chunk_panels[p_base..p_base + 2].iter().enumerate()
-                            {
+                        let rs_pair = [rs_quad[rp_base], rs_quad[rp_base + 1]];
+                        for (dp, pair_slice) in chunk_panels[p_base..p_base + 2].iter().enumerate() {
+                            for (group, w_pair) in w_groups.iter().enumerate() {
                                 if k_off + 1 < tile_len {
                                     prefetch_l1(
                                         pair_slice[act_base + 4 + group]
@@ -9125,33 +9122,36 @@ fn ptq1_scaled_8x8_chunks_pinned_panels_i8mm<const CHUNKS: usize, const K_TILE: 
                                             .cast::<u8>(),
                                     );
                                 }
-                                ptq1_pinned_smmla_step(
-                                    w,
+                                ptq1_pinned_smmla_planes_dual(
+                                    w_pair,
                                     &pair_slice[act_base + group],
-                                    rs,
+                                    rs_pair,
                                     zero_s32,
-                                    &mut acc[dp],
+                                    &mut acc0[dp],
+                                    &mut acc1[dp],
                                 );
                             }
                         }
                     }
+
                     if is_last {
-                        for (dp, pair_acc) in acc.iter().enumerate() {
+                        for dp in 0..2 {
                             ptq1_pinned_reduce_pair_acc(
-                                pair_acc,
+                                &acc0[dp],
                                 r0,
                                 p_base + dp,
                                 &mut outputs[c],
                             )?;
+                            ptq1_pinned_reduce_pair_acc(
+                                &acc1[dp],
+                                r0 + 2,
+                                p_base + dp,
+                                &mut outputs[c],
+                            )?;
                         }
-                    } else {
-                        for (dp, pair_acc) in acc.iter().enumerate() {
-                            let p = p_base + dp;
-                            store_f32x4_neon(pair_acc[0], &mut lanes[c][r0][2 * p]);
-                            store_f32x4_neon(pair_acc[1], &mut lanes[c][r0][2 * p + 1]);
-                            store_f32x4_neon(pair_acc[2], &mut lanes[c][r0 + 1][2 * p]);
-                            store_f32x4_neon(pair_acc[3], &mut lanes[c][r0 + 1][2 * p + 1]);
-                        }
+                    } else if let Some(chunk_lanes) = lanes.get_mut(c) {
+                        store_ptq1_lanes_half_pair(&acc0, chunk_lanes, r0, p_base);
+                        store_ptq1_lanes_half_pair(&acc1, chunk_lanes, r0 + 2, p_base);
                     }
                 }
             }
@@ -9182,15 +9182,15 @@ pub(super) fn ptq1_detected_dot_scaled_8x8_chunks_with_pinned_panels(
         // SAFETY: see arm `1` above.
         3 => unsafe { ptq1_scaled_8x8_chunks_pinned_panels_i8mm::<3, 8>(rows, panels, outputs) },
         // SAFETY: see arm `1` above.
-        4 => unsafe { ptq1_scaled_8x8_chunks_pinned_panels_i8mm::<4, 6>(rows, panels, outputs) },
+        4 => unsafe { ptq1_scaled_8x8_chunks_pinned_panels_i8mm::<4, 8>(rows, panels, outputs) },
         // SAFETY: see arm `1` above.
-        5 => unsafe { ptq1_scaled_8x8_chunks_pinned_panels_i8mm::<5, 5>(rows, panels, outputs) },
+        5 => unsafe { ptq1_scaled_8x8_chunks_pinned_panels_i8mm::<5, 8>(rows, panels, outputs) },
         // SAFETY: see arm `1` above.
-        6 => unsafe { ptq1_scaled_8x8_chunks_pinned_panels_i8mm::<6, 4>(rows, panels, outputs) },
+        6 => unsafe { ptq1_scaled_8x8_chunks_pinned_panels_i8mm::<6, 8>(rows, panels, outputs) },
         // SAFETY: see arm `1` above.
-        7 => unsafe { ptq1_scaled_8x8_chunks_pinned_panels_i8mm::<7, 3>(rows, panels, outputs) },
+        7 => unsafe { ptq1_scaled_8x8_chunks_pinned_panels_i8mm::<7, 8>(rows, panels, outputs) },
         // SAFETY: see arm `1` above.
-        8 => unsafe { ptq1_scaled_8x8_chunks_pinned_panels_i8mm::<8, 3>(rows, panels, outputs) },
+        8 => unsafe { ptq1_scaled_8x8_chunks_pinned_panels_i8mm::<8, 8>(rows, panels, outputs) },
         _ => None,
     }
 }

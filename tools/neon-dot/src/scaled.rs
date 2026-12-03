@@ -760,6 +760,68 @@ pub(super) fn valid_q8_0_rows<const ROWS: usize, A: Q8ActivationView>(
         && activation.iter().all(|block| block.scale().is_finite())
 }
 
+/// Packed sign/2-bit codecs sharing 32-element [`Q8ActivationView`] groups.
+#[derive(Clone, Copy)]
+pub(super) enum SignQuantKind {
+    Q1_0,
+    Q2_0,
+    Pq2Odd,
+}
+
+impl SignQuantKind {
+    #[inline]
+    pub(super) const fn layout(self) -> (usize, usize) {
+        match self {
+            Self::Q1_0 => (18, 4),
+            Self::Q2_0 => (18, 2),
+            Self::Pq2Odd => (34, 4),
+        }
+    }
+}
+
+pub(super) fn valid_sign_quant_rows_count<const ROWS: usize>(
+    kind: SignQuantKind,
+    rows: [&[u8]; ROWS],
+    q8_block_count: usize,
+) -> bool {
+    let (block_bytes, groups) = kind.layout();
+    matches!(ROWS, 1 | 4 | 8)
+        && q8_block_count != 0
+        && q8_block_count.is_multiple_of(groups)
+        && (q8_block_count / groups)
+            .checked_mul(block_bytes)
+            .is_some_and(|bytes| rows.iter().all(|row| row.len() == bytes))
+}
+
+pub(super) fn valid_sign_quant_rows<const ROWS: usize, A: Q8ActivationView>(
+    kind: SignQuantKind,
+    rows: [&[u8]; ROWS],
+    activation: &[A],
+) -> bool {
+    valid_sign_quant_rows_count(kind, rows, activation.len())
+        && activation.iter().all(|block| block.scale().is_finite())
+}
+
+pub(super) fn valid_sign_quant_8x_tokens<A: Q8ActivationView>(
+    kind: SignQuantKind,
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+) -> bool {
+    if tokens.is_empty() || tokens.len() > 8 {
+        return false;
+    }
+    let (block_bytes, groups) = kind.layout();
+    let q8_block_count = tokens[0].len();
+    q8_block_count != 0
+        && q8_block_count.is_multiple_of(groups)
+        && (q8_block_count / groups)
+            .checked_mul(block_bytes)
+            .is_some_and(|bytes| rows.iter().all(|row| row.len() == bytes))
+        && tokens.iter().all(|tok| {
+            tok.len() == q8_block_count && tok.iter().all(|block| block.scale().is_finite())
+        })
+}
+
 pub(super) fn valid_q8_0_8x_tokens<A: Q8ActivationView>(rows: [&[u8]; 8], tokens: &[&[A]]) -> bool {
     if tokens.is_empty() || tokens.len() > 8 {
         return false;
@@ -1041,6 +1103,121 @@ pub(super) fn portable_q8_0_8x8_chunks_validated<A: Q8ActivationView>(
     for (dst, src) in outputs.iter_mut().zip(out_buf.iter()) {
         *dst = *src;
     }
+    Some(())
+}
+
+#[inline]
+fn portable_sign_quant_dot32(
+    kind: SignQuantKind,
+    payload: &[u8],
+    group: usize,
+    act_vals: &[i8; 32],
+) -> i32 {
+    match kind {
+        SignQuantKind::Q1_0 => {
+            let grp = &payload[group * 4..group * 4 + 4];
+            let mut sum = 0_i32;
+            for (index, &act) in act_vals.iter().enumerate() {
+                let w = i32::from((grp[index / 8] >> (index % 8)) & 1) * 2 - 1;
+                sum += w * i32::from(act);
+            }
+            sum
+        }
+        SignQuantKind::Q2_0 | SignQuantKind::Pq2Odd => {
+            let grp = &payload[group * 8..group * 8 + 8];
+            let mut sum = 0_i32;
+            for (index, &act) in act_vals.iter().enumerate() {
+                let w = i32::from((grp[index / 4] >> (2 * (index % 4))) & 3) - 1;
+                sum += w * i32::from(act);
+            }
+            sum
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::as_conversions,
+    clippy::suboptimal_flops,
+    reason = "128-element sign/2-bit dot fits in f32 mantissa and non-FMA multiply-then-add matches scalar rounding."
+)]
+pub(super) fn portable_sign_quant_rows_validated<const ROWS: usize, A: Q8ActivationView>(
+    kind: SignQuantKind,
+    rows: [&[u8]; ROWS],
+    activation: &[A],
+) -> Option<[f32; ROWS]> {
+    let (block_bytes, groups) = kind.layout();
+    let mut output = [0.0_f32; ROWS];
+    for (row, dst) in rows.into_iter().zip(&mut output) {
+        let mut sum = 0.0_f32;
+        for (block, act_slice) in row.chunks_exact(block_bytes).zip(activation.chunks_exact(groups))
+        {
+            let row_scale = bonsai_ternary::half_to_float(u16::from_le_bytes([block[0], block[1]]));
+            if !row_scale.is_finite() {
+                return None;
+            }
+            let mut local = 0.0_f32;
+            for (g, act) in act_slice.iter().enumerate() {
+                let int_dot = portable_sign_quant_dot32(kind, &block[2..], g, act.values());
+                local += act.scale() * (int_dot as f32);
+            }
+            sum += row_scale * local;
+        }
+        if !sum.is_finite() {
+            return None;
+        }
+        *dst = sum;
+    }
+    Some(output)
+}
+
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::as_conversions,
+    clippy::suboptimal_flops,
+    reason = "128-element sign/2-bit dot fits in f32 mantissa and non-FMA multiply-then-add matches scalar rounding."
+)]
+pub(super) fn portable_sign_quant_8x_tokens_validated<A: Q8ActivationView>(
+    kind: SignQuantKind,
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    let (block_bytes, groups) = kind.layout();
+    let weight_blocks = tokens[0].len() / groups;
+    let mut acc = [[0.0_f32; 8]; 8];
+    for blk_idx in 0..weight_blocks {
+        let mut row_scales = [0.0_f32; 8];
+        for r in 0..8 {
+            let off = blk_idx * block_bytes;
+            let s = bonsai_ternary::half_to_float(u16::from_le_bytes([
+                rows[r][off],
+                rows[r][off + 1],
+            ]));
+            if !s.is_finite() {
+                return None;
+            }
+            row_scales[r] = s;
+        }
+        for (t, token) in tokens.iter().enumerate() {
+            let act_slice = &token[blk_idx * groups..(blk_idx + 1) * groups];
+            for r in 0..8 {
+                let off = blk_idx * block_bytes;
+                let payload = &rows[r][off + 2..off + block_bytes];
+                let mut local = 0.0_f32;
+                for (g, act) in act_slice.iter().enumerate() {
+                    let int_dot = portable_sign_quant_dot32(kind, payload, g, act.values());
+                    local += act.scale() * (int_dot as f32);
+                }
+                acc[r][t] += row_scales[r] * local;
+            }
+        }
+    }
+    if acc.iter().flatten().any(|v| !v.is_finite()) {
+        return None;
+    }
+    *out = acc;
     Some(())
 }
 
@@ -4548,6 +4725,320 @@ mod tests {
         );
         for r in 0..8 {
             assert_eq!(out[r].map(f32::to_bits), sentinel[r].map(f32::to_bits));
+        }
+    }
+
+    fn sample_sign_quant_fixture(
+        block_bytes: usize,
+        groups: usize,
+        weight_blocks: usize,
+        seed: usize,
+    ) -> (Vec<Vec<u8>>, Vec<Vec<super::Q8ActivationBlock>>) {
+        let f16_pool: [u16; 8] = [
+            0x3c00, // 1.0
+            0x8000, // -0.0
+            0xb800, // -0.5
+            0x3555, // ~0.333
+            0xbc00, // -1.0
+            0x3e00, // 1.5
+            0x0000, // +0.0
+            0x3200, // ~0.1875
+        ];
+        let rows: Vec<Vec<u8>> = (0..8)
+            .map(|r| {
+                let mut row = vec![0_u8; weight_blocks * block_bytes];
+                for blk in 0..weight_blocks {
+                    let off = blk * block_bytes;
+                    let sb = f16_pool[(r + blk * 3 + seed) % f16_pool.len()].to_le_bytes();
+                    row[off] = sb[0];
+                    row[off + 1] = sb[1];
+                    for b in 2..block_bytes {
+                        row[off + b] = match (r + blk + b + seed) % 7 {
+                            0 => 0x00,
+                            1 => 0xff,
+                            2 => 0xaa,
+                            3 => 0x55,
+                            _ => u8::try_from((r * 41 + blk * 29 + b * 17 + seed) & 0xff)
+                                .unwrap_or(0),
+                        };
+                    }
+                }
+                row
+            })
+            .collect();
+        let q8_blocks = weight_blocks * groups;
+        let tokens: Vec<Vec<super::Q8ActivationBlock>> = (0..8)
+            .map(|t| {
+                (0..q8_blocks)
+                    .map(|g| {
+                        let scale = if (t + g + seed).is_multiple_of(11) {
+                            -0.0_f32
+                        } else {
+                            let s = f32::from(u8::try_from(((t + g + seed) % 13) + 1).unwrap_or(1));
+                            if (t + g).is_multiple_of(2) {
+                                0.03125 * s
+                            } else {
+                                -0.0625 * s
+                            }
+                        };
+                        let values = std::array::from_fn(|i| {
+                            let v = i16::try_from((t * 37 + g * 23 + i * 19 + seed) % 255)
+                                .unwrap_or(0)
+                                - 127;
+                            i8::try_from(v).unwrap_or(0)
+                        });
+                        super::Q8ActivationBlock { scale, values }
+                    })
+                    .collect()
+            })
+            .collect();
+        (rows, tokens)
+    }
+
+    fn assert_sign_quant_decode_parity(
+        caps: &[crate::Q8Dotprod],
+        kind: super::SignQuantKind,
+        rows: &[Vec<u8>],
+        acts: &[super::Q8ActivationBlock],
+    ) {
+        let r1 = [rows[0].as_slice()];
+        let r4: [&[u8]; 4] = std::array::from_fn(|r| rows[r].as_slice());
+        let r8: [&[u8]; 8] = std::array::from_fn(|r| rows[r].as_slice());
+
+        let exp1 = super::portable_sign_quant_rows_validated(kind, r1, acts)
+            .map(|v| v.map(f32::to_bits));
+        let exp4 = super::portable_sign_quant_rows_validated(kind, r4, acts)
+            .map(|v| v.map(f32::to_bits));
+        let exp8 = super::portable_sign_quant_rows_validated(kind, r8, acts)
+            .map(|v| v.map(f32::to_bits));
+        assert!(exp8.is_some());
+
+        for &cap in caps {
+            let got1 = match kind {
+                super::SignQuantKind::Q1_0 => cap.dot_q1_0_rows_view(r1, acts),
+                super::SignQuantKind::Q2_0 => cap.dot_q2_0_rows_view(r1, acts),
+                super::SignQuantKind::Pq2Odd => cap.dot_pq2_odd_rows_view(r1, acts),
+            };
+            let got4 = match kind {
+                super::SignQuantKind::Q1_0 => cap.dot_q1_0_rows_view(r4, acts),
+                super::SignQuantKind::Q2_0 => cap.dot_q2_0_rows_view(r4, acts),
+                super::SignQuantKind::Pq2Odd => cap.dot_pq2_odd_rows_view(r4, acts),
+            };
+            let got8 = match kind {
+                super::SignQuantKind::Q1_0 => cap.dot_q1_0_rows_view(r8, acts),
+                super::SignQuantKind::Q2_0 => cap.dot_q2_0_rows_view(r8, acts),
+                super::SignQuantKind::Pq2Odd => cap.dot_pq2_odd_rows_view(r8, acts),
+            };
+            assert_eq!(got1.map(|v| v.map(f32::to_bits)), exp1);
+            assert_eq!(got4.map(|v| v.map(f32::to_bits)), exp4);
+            assert_eq!(got8.map(|v| v.map(f32::to_bits)), exp8);
+
+            if let Some(prep) = cap.prepare_scaled(acts) {
+                let p8 = match kind {
+                    super::SignQuantKind::Q1_0 => prep.dot_q1_0_rows(r8),
+                    super::SignQuantKind::Q2_0 => prep.dot_q2_0_rows(r8),
+                    super::SignQuantKind::Pq2Odd => prep.dot_pq2_odd_rows(r8),
+                };
+                assert_eq!(p8.map(|v| v.map(f32::to_bits)), exp8);
+            }
+        }
+    }
+
+    fn assert_sign_quant_tokens_parity(
+        caps: &[crate::Q8Dotprod],
+        kind: super::SignQuantKind,
+        r8: [&[u8]; 8],
+        tokens: &[Vec<super::Q8ActivationBlock>],
+        packed: &[super::Q8I8mmPairBlock],
+        q8_blocks: usize,
+    ) {
+        for tok_count in 1..=8_usize {
+            let tok_refs: Vec<&[super::Q8ActivationBlock]> =
+                tokens[..tok_count].iter().map(Vec::as_slice).collect();
+            let panel_refs: Vec<&[super::Q8I8mmPairBlock]> = (0..tok_count / 2)
+                .map(|p| &packed[p * q8_blocks..(p + 1) * q8_blocks])
+                .collect();
+            let mut exp = [[0.0_f32; 8]; 8];
+            assert!(
+                super::portable_sign_quant_8x_tokens_validated(kind, r8, &tok_refs, &mut exp)
+                    .is_some()
+            );
+            for &cap in caps {
+                let mut out = [[99.0_f32; 8]; 8];
+                let ok = match kind {
+                    super::SignQuantKind::Q1_0 => {
+                        cap.dot_q1_0_8x_tokens_view(r8, &tok_refs, &mut out)
+                    }
+                    super::SignQuantKind::Q2_0 => {
+                        cap.dot_q2_0_8x_tokens_view(r8, &tok_refs, &mut out)
+                    }
+                    super::SignQuantKind::Pq2Odd => {
+                        cap.dot_pq2_odd_8x_tokens_view(r8, &tok_refs, &mut out)
+                    }
+                };
+                assert!(ok.is_some());
+                for r in 0..8 {
+                    assert_eq!(out[r].map(f32::to_bits), exp[r].map(f32::to_bits));
+                }
+
+                let mut out_panels = [[99.0_f32; 8]; 8];
+                let ok_p = match kind {
+                    super::SignQuantKind::Q1_0 => cap.dot_q1_0_8x_tokens_with_panels(
+                        r8,
+                        &tok_refs,
+                        &panel_refs,
+                        &mut out_panels,
+                    ),
+                    super::SignQuantKind::Q2_0 => cap.dot_q2_0_8x_tokens_with_panels(
+                        r8,
+                        &tok_refs,
+                        &panel_refs,
+                        &mut out_panels,
+                    ),
+                    super::SignQuantKind::Pq2Odd => cap.dot_pq2_odd_8x_tokens_with_panels(
+                        r8,
+                        &tok_refs,
+                        &panel_refs,
+                        &mut out_panels,
+                    ),
+                };
+                assert!(ok_p.is_some());
+                for r in 0..8 {
+                    assert_eq!(out_panels[r].map(f32::to_bits), exp[r].map(f32::to_bits));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn x1_sign_quant_q1_q2_and_pq2_odd_match_portable_zero_ulp() {
+        use super::SignQuantKind;
+        let Some(detected) = crate::Q8Dotprod::detect() else {
+            return;
+        };
+        #[cfg(target_arch = "aarch64")]
+        let caps = [
+            detected,
+            crate::Q8Dotprod {
+                i8mm: false,
+                ..detected
+            },
+            crate::Q8Dotprod {
+                dotprod: false,
+                ..detected
+            },
+        ];
+        #[cfg(not(target_arch = "aarch64"))]
+        let caps = [detected];
+
+        for kind in [
+            SignQuantKind::Q1_0,
+            SignQuantKind::Q2_0,
+            SignQuantKind::Pq2Odd,
+        ] {
+            let (block_bytes, groups) = kind.layout();
+            for (seed, weight_blocks) in [1_usize, 2, 3, 5].into_iter().enumerate() {
+                let (rows, tokens) =
+                    sample_sign_quant_fixture(block_bytes, groups, weight_blocks, seed + 17);
+                assert_sign_quant_decode_parity(&caps, kind, &rows, &tokens[0]);
+
+                let q8_blocks = weight_blocks * groups;
+                let mut packed = vec![super::Q8I8mmPairBlock::zeroed(); 4 * q8_blocks];
+                for p in 0..4 {
+                    assert!(
+                        caps[0]
+                            .pack_i8mm_pair_blocks_into(
+                                &tokens[2 * p],
+                                &tokens[2 * p + 1],
+                                &mut packed[p * q8_blocks..(p + 1) * q8_blocks],
+                            )
+                            .is_some()
+                    );
+                }
+                let r8: [&[u8]; 8] = std::array::from_fn(|r| rows[r].as_slice());
+                assert_sign_quant_tokens_parity(&caps, kind, r8, &tokens, &packed, q8_blocks);
+            }
+        }
+    }
+
+    #[test]
+    fn x1_sign_quant_rejects_bad_scales_extents_and_panels() {
+        let Some(detected) = crate::Q8Dotprod::detect() else {
+            return;
+        };
+        for (kind, block_bytes, groups) in [
+            (super::SignQuantKind::Q1_0, 18_usize, 4_usize),
+            (super::SignQuantKind::Q2_0, 18, 2),
+            (super::SignQuantKind::Pq2Odd, 34, 4),
+        ] {
+            let (rows, mut tokens) = sample_sign_quant_fixture(block_bytes, groups, 2, 91);
+            let r8: [&[u8]; 8] = std::array::from_fn(|r| rows[r].as_slice());
+            let mut corrupted = rows.clone();
+            corrupted[3][block_bytes..block_bytes + 2].copy_from_slice(&0x7e00_u16.to_le_bytes());
+            let corrupted8: [&[u8]; 8] = std::array::from_fn(|r| corrupted[r].as_slice());
+            let sentinel = [[17.5_f32; 8]; 8];
+            let tok_refs: [&[super::Q8ActivationBlock]; 2] = [&tokens[0], &tokens[1]];
+            let mut out = sentinel;
+            match kind {
+                super::SignQuantKind::Q1_0 => {
+                    assert!(
+                        detected
+                            .dot_q1_0_rows_view([corrupted8[3]], &tokens[0])
+                            .is_none()
+                    );
+                    assert!(
+                        detected
+                            .dot_q1_0_8x_tokens_view(corrupted8, &tok_refs, &mut out)
+                            .is_none()
+                    );
+                    assert!(
+                        detected
+                            .dot_q1_0_rows_view([&r8[0][..block_bytes - 1]], &tokens[0])
+                            .is_none()
+                    );
+                }
+                super::SignQuantKind::Q2_0 => {
+                    assert!(
+                        detected
+                            .dot_q2_0_rows_view([corrupted8[3]], &tokens[0])
+                            .is_none()
+                    );
+                    assert!(
+                        detected
+                            .dot_q2_0_8x_tokens_view(corrupted8, &tok_refs, &mut out)
+                            .is_none()
+                    );
+                    assert!(
+                        detected
+                            .dot_q2_0_rows_view([&r8[0][..block_bytes - 1]], &tokens[0])
+                            .is_none()
+                    );
+                }
+                super::SignQuantKind::Pq2Odd => {
+                    assert!(
+                        detected
+                            .dot_pq2_odd_rows_view([corrupted8[3]], &tokens[0])
+                            .is_none()
+                    );
+                    assert!(
+                        detected
+                            .dot_pq2_odd_8x_tokens_view(corrupted8, &tok_refs, &mut out)
+                            .is_none()
+                    );
+                    assert!(
+                        detected
+                            .dot_pq2_odd_rows_view([&r8[0][..block_bytes - 1]], &tokens[0])
+                            .is_none()
+                    );
+                }
+            }
+            for r in 0..8 {
+                assert_eq!(out[r].map(f32::to_bits), sentinel[r].map(f32::to_bits));
+            }
+            tokens[0][0].scale = f32::INFINITY;
+            assert!(detected.dot_q1_0_rows_view([r8[0]], &tokens[0]).is_none());
+            assert!(detected.dot_q2_0_rows_view([r8[0]], &tokens[0]).is_none());
+            assert!(detected.dot_pq2_odd_rows_view([r8[0]], &tokens[0]).is_none());
         }
     }
 }

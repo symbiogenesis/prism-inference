@@ -1731,6 +1731,64 @@ impl<A: Q8ActivationView> Q8Prepared<'_, A> {
             scaled::portable_q8_0_rows_validated::<ROWS, A>(rows, self.activation)
         }
     }
+
+    #[inline]
+    fn dot_sign_quant_rows_count<const ROWS: usize>(
+        self,
+        kind: scaled::SignQuantKind,
+        rows: [&[u8]; ROWS],
+    ) -> Option<[f32; ROWS]> {
+        if !scaled::valid_sign_quant_rows_count(kind, rows, self.activation.len()) {
+            return None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            aarch64::sign_quant_detected_dot_scaled_rows::<ROWS, A>(
+                self.detected,
+                kind,
+                rows,
+                self.activation,
+            )
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = self.detected;
+            scaled::portable_sign_quant_rows_validated::<ROWS, A>(kind, rows, self.activation)
+        }
+    }
+
+    /// Consumes `1`, `4`, or `8` complete 18-byte `Q1_0` rows (`128` weights per block)
+    /// using the validated activation scope (`4` groups per block).
+    ///
+    /// Preserves exact `0 ULP` parity with scalar/NEON `local += act_scale * int_dot;
+    /// sum += row_scale * local` association.
+    #[inline]
+    #[must_use]
+    pub fn dot_q1_0_rows<const ROWS: usize>(self, rows: [&[u8]; ROWS]) -> Option<[f32; ROWS]> {
+        self.dot_sign_quant_rows_count(scaled::SignQuantKind::Q1_0, rows)
+    }
+
+    /// Consumes `1`, `4`, or `8` complete 18-byte `Q2_0` rows (`64` weights per block)
+    /// using the validated activation scope (`2` groups per block).
+    ///
+    /// Preserves exact `0 ULP` parity with scalar/NEON `local += act_scale * int_dot;
+    /// sum += row_scale * local` association.
+    #[inline]
+    #[must_use]
+    pub fn dot_q2_0_rows<const ROWS: usize>(self, rows: [&[u8]; ROWS]) -> Option<[f32; ROWS]> {
+        self.dot_sign_quant_rows_count(scaled::SignQuantKind::Q2_0, rows)
+    }
+
+    /// Consumes `1`, `4`, or `8` complete 34-byte odd-128 `PQ2_0` rows (`128` weights per
+    /// block) using the validated activation scope (`4` groups per block).
+    ///
+    /// Preserves exact `0 ULP` parity with scalar/NEON `local += act_scale * int_dot;
+    /// sum += row_scale * local` association.
+    #[inline]
+    #[must_use]
+    pub fn dot_pq2_odd_rows<const ROWS: usize>(self, rows: [&[u8]; ROWS]) -> Option<[f32; ROWS]> {
+        self.dot_sign_quant_rows_count(scaled::SignQuantKind::Pq2Odd, rows)
+    }
 }
 
 impl Q8Dotprod {
@@ -2085,6 +2143,217 @@ impl Q8Dotprod {
             }
             Some(())
         }
+    }
+
+    #[inline]
+    fn dot_sign_quant_rows_view<const ROWS: usize, A: Q8ActivationView>(
+        self,
+        kind: scaled::SignQuantKind,
+        rows: [&[u8]; ROWS],
+        activation: &[A],
+    ) -> Option<[f32; ROWS]> {
+        if !scaled::valid_sign_quant_rows(kind, rows, activation) {
+            return None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            aarch64::sign_quant_detected_dot_scaled_rows::<ROWS, A>(self, kind, rows, activation)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = self;
+            scaled::portable_sign_quant_rows_validated::<ROWS, A>(kind, rows, activation)
+        }
+    }
+
+    #[inline]
+    fn dot_sign_quant_8x_tokens_view<A: Q8ActivationView>(
+        self,
+        kind: scaled::SignQuantKind,
+        rows: [&[u8]; 8],
+        tokens: &[&[A]],
+        out: &mut [[f32; 8]; 8],
+    ) -> Option<()> {
+        if !scaled::valid_sign_quant_8x_tokens(kind, rows, tokens) {
+            return None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            aarch64::sign_quant_detected_dot_scaled_8x_tokens(self, kind, rows, tokens, out)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = self;
+            scaled::portable_sign_quant_8x_tokens_validated(kind, rows, tokens, out)
+        }
+    }
+
+    #[inline]
+    fn dot_sign_quant_8x_tokens_with_panels<A: Q8ActivationView>(
+        self,
+        kind: scaled::SignQuantKind,
+        rows: [&[u8]; 8],
+        tokens: &[&[A]],
+        panels: &[&[Q8I8mmPairBlock]],
+        out: &mut [[f32; 8]; 8],
+    ) -> Option<()> {
+        if !scaled::valid_sign_quant_8x_tokens(kind, rows, tokens) {
+            return None;
+        }
+        let q8_block_count = tokens[0].len();
+        if panels.len() != tokens.len() / 2
+            || !panels
+                .iter()
+                .all(|pair_blocks| pair_blocks.len() == q8_block_count)
+        {
+            return None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            aarch64::sign_quant_detected_dot_scaled_8x_tokens_with_panels(
+                self, kind, rows, tokens, panels, out,
+            )
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = self;
+            scaled::portable_sign_quant_8x_tokens_validated(kind, rows, tokens, out)
+        }
+    }
+
+    /// Consumes `1`, `4`, or `8` complete 18-byte `Q1_0` rows (`128` weights per block)
+    /// over any [`Q8ActivationView`] slice (`0 ULP` parity).
+    #[inline]
+    #[must_use]
+    pub fn dot_q1_0_rows_view<const ROWS: usize, A: Q8ActivationView>(
+        self,
+        rows: [&[u8]; ROWS],
+        activation: &[A],
+    ) -> Option<[f32; ROWS]> {
+        self.dot_sign_quant_rows_view(scaled::SignQuantKind::Q1_0, rows, activation)
+    }
+
+    /// Consumes `1`, `4`, or `8` complete 18-byte `Q2_0` rows (`64` weights per block)
+    /// over any [`Q8ActivationView`] slice (`0 ULP` parity).
+    #[inline]
+    #[must_use]
+    pub fn dot_q2_0_rows_view<const ROWS: usize, A: Q8ActivationView>(
+        self,
+        rows: [&[u8]; ROWS],
+        activation: &[A],
+    ) -> Option<[f32; ROWS]> {
+        self.dot_sign_quant_rows_view(scaled::SignQuantKind::Q2_0, rows, activation)
+    }
+
+    /// Consumes `1`, `4`, or `8` complete 34-byte odd-128 `PQ2_0` rows (`128` weights per block)
+    /// over any [`Q8ActivationView`] slice (`0 ULP` parity).
+    #[inline]
+    #[must_use]
+    pub fn dot_pq2_odd_rows_view<const ROWS: usize, A: Q8ActivationView>(
+        self,
+        rows: [&[u8]; ROWS],
+        activation: &[A],
+    ) -> Option<[f32; ROWS]> {
+        self.dot_sign_quant_rows_view(scaled::SignQuantKind::Pq2Odd, rows, activation)
+    }
+
+    /// Consumes `8` complete 18-byte `Q1_0` rows across `1..=8` tokens over any
+    /// [`Q8ActivationView`] slice (`0 ULP` parity; columns `tokens.len()..8` are zeroed).
+    #[inline]
+    #[must_use]
+    pub fn dot_q1_0_8x_tokens_view<A: Q8ActivationView>(
+        &self,
+        rows: [&[u8]; 8],
+        tokens: &[&[A]],
+        out: &mut [[f32; 8]; 8],
+    ) -> Option<()> {
+        self.dot_sign_quant_8x_tokens_view(scaled::SignQuantKind::Q1_0, rows, tokens, out)
+    }
+
+    /// Consumes `8` complete 18-byte `Q2_0` rows across `1..=8` tokens over any
+    /// [`Q8ActivationView`] slice (`0 ULP` parity; columns `tokens.len()..8` are zeroed).
+    #[inline]
+    #[must_use]
+    pub fn dot_q2_0_8x_tokens_view<A: Q8ActivationView>(
+        &self,
+        rows: [&[u8]; 8],
+        tokens: &[&[A]],
+        out: &mut [[f32; 8]; 8],
+    ) -> Option<()> {
+        self.dot_sign_quant_8x_tokens_view(scaled::SignQuantKind::Q2_0, rows, tokens, out)
+    }
+
+    /// Consumes `8` complete 34-byte odd-128 `PQ2_0` rows across `1..=8` tokens over any
+    /// [`Q8ActivationView`] slice (`0 ULP` parity; columns `tokens.len()..8` are zeroed).
+    #[inline]
+    #[must_use]
+    pub fn dot_pq2_odd_8x_tokens_view<A: Q8ActivationView>(
+        &self,
+        rows: [&[u8]; 8],
+        tokens: &[&[A]],
+        out: &mut [[f32; 8]; 8],
+    ) -> Option<()> {
+        self.dot_sign_quant_8x_tokens_view(scaled::SignQuantKind::Pq2Odd, rows, tokens, out)
+    }
+
+    /// Consumes `8` complete 18-byte `Q1_0` rows across `1..=8` tokens using pre-packed
+    /// `I8MM` token-pair panels ([`Q8I8mmPairBlock`]) when `I8MM` is active (`0 ULP` parity).
+    #[inline]
+    #[must_use]
+    pub fn dot_q1_0_8x_tokens_with_panels<A: Q8ActivationView>(
+        &self,
+        rows: [&[u8]; 8],
+        tokens: &[&[A]],
+        panels: &[&[Q8I8mmPairBlock]],
+        out: &mut [[f32; 8]; 8],
+    ) -> Option<()> {
+        self.dot_sign_quant_8x_tokens_with_panels(
+            scaled::SignQuantKind::Q1_0,
+            rows,
+            tokens,
+            panels,
+            out,
+        )
+    }
+
+    /// Consumes `8` complete 18-byte `Q2_0` rows across `1..=8` tokens using pre-packed
+    /// `I8MM` token-pair panels ([`Q8I8mmPairBlock`]) when `I8MM` is active (`0 ULP` parity).
+    #[inline]
+    #[must_use]
+    pub fn dot_q2_0_8x_tokens_with_panels<A: Q8ActivationView>(
+        &self,
+        rows: [&[u8]; 8],
+        tokens: &[&[A]],
+        panels: &[&[Q8I8mmPairBlock]],
+        out: &mut [[f32; 8]; 8],
+    ) -> Option<()> {
+        self.dot_sign_quant_8x_tokens_with_panels(
+            scaled::SignQuantKind::Q2_0,
+            rows,
+            tokens,
+            panels,
+            out,
+        )
+    }
+
+    /// Consumes `8` complete 34-byte odd-128 `PQ2_0` rows across `1..=8` tokens using
+    /// pre-packed `I8MM` token-pair panels ([`Q8I8mmPairBlock`]) when `I8MM` is active (`0 ULP` parity).
+    #[inline]
+    #[must_use]
+    pub fn dot_pq2_odd_8x_tokens_with_panels<A: Q8ActivationView>(
+        &self,
+        rows: [&[u8]; 8],
+        tokens: &[&[A]],
+        panels: &[&[Q8I8mmPairBlock]],
+        out: &mut [[f32; 8]; 8],
+    ) -> Option<()> {
+        self.dot_sign_quant_8x_tokens_with_panels(
+            scaled::SignQuantKind::Pq2Odd,
+            rows,
+            tokens,
+            panels,
+            out,
+        )
     }
 }
 

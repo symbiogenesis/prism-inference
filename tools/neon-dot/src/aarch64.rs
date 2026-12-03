@@ -13386,3 +13386,627 @@ pub(super) fn gdn_step_eight_rows_provisional(
     }
     Some(outputs)
 }
+
+const fn build_q1_sign_table() -> [u64; 256] {
+    let mut table = [0_u64; 256];
+    let mut byte = 0_usize;
+    while byte < 256 {
+        let mut lanes = [0_u8; 8];
+        let mut bit = 0_usize;
+        while bit < 8 {
+            lanes[bit] = if ((byte >> bit) & 1) != 0 { 0x01 } else { 0xff };
+            bit += 1;
+        }
+        table[byte] = u64::from_le_bytes(lanes);
+        byte += 1;
+    }
+    table
+}
+
+/// 256-entry `Q1_0` lookup table expanding 1 byte (`8` weight bits) into `8` signed `±1` bytes.
+static TABLE_Q1_SIGNS: [u64; 256] = build_q1_sign_table();
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn q2_sign_lut() -> int8x16_t {
+    load_s8x16(&[-1_i8, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn unpack_q1_group(bytes4: [u8; 4]) -> [int8x16_t; 2] {
+    use core::arch::aarch64::{vld1q_u64, vreinterpretq_s8_u64};
+    let lo_pair = [
+        TABLE_Q1_SIGNS[usize::from(bytes4[0])],
+        TABLE_Q1_SIGNS[usize::from(bytes4[1])],
+    ];
+    let hi_pair = [
+        TABLE_Q1_SIGNS[usize::from(bytes4[2])],
+        TABLE_Q1_SIGNS[usize::from(bytes4[3])],
+    ];
+    // SAFETY: `lo_pair` is an initialized 16-byte `[u64; 2]` buffer.
+    let lo = vreinterpretq_s8_u64(unsafe { vld1q_u64(lo_pair.as_ptr()) });
+    // SAFETY: `hi_pair` is an initialized 16-byte `[u64; 2]` buffer.
+    let hi = vreinterpretq_s8_u64(unsafe { vld1q_u64(hi_pair.as_ptr()) });
+    [lo, hi]
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn unpack_q2_16bytes(chunk16: &[u8; 16], lut: int8x16_t) -> [[int8x16_t; 2]; 2] {
+    use core::arch::aarch64::{
+        vqtbl1q_s8, vreinterpretq_u16_u8, vreinterpretq_u8_u16, vzip1q_u16, vzip1q_u8, vzip2q_u16,
+        vzip2q_u8,
+    };
+    let raw = load_u8x16(chunk16);
+    let mask = vdupq_n_u8(0x03);
+    let d0 = vandq_u8(raw, mask);
+    let d1 = vandq_u8(vshrq_n_u8::<2>(raw), mask);
+    let d2 = vandq_u8(vshrq_n_u8::<4>(raw), mask);
+    let d3 = vshrq_n_u8::<6>(raw);
+
+    let z01_lo = vzip1q_u8(d0, d1);
+    let z23_lo = vzip1q_u8(d2, d3);
+    let idx_g0_lo = vreinterpretq_u8_u16(vzip1q_u16(
+        vreinterpretq_u16_u8(z01_lo),
+        vreinterpretq_u16_u8(z23_lo),
+    ));
+    let idx_g0_hi = vreinterpretq_u8_u16(vzip2q_u16(
+        vreinterpretq_u16_u8(z01_lo),
+        vreinterpretq_u16_u8(z23_lo),
+    ));
+
+    let z01_hi = vzip2q_u8(d0, d1);
+    let z23_hi = vzip2q_u8(d2, d3);
+    let idx_g1_lo = vreinterpretq_u8_u16(vzip1q_u16(
+        vreinterpretq_u16_u8(z01_hi),
+        vreinterpretq_u16_u8(z23_hi),
+    ));
+    let idx_g1_hi = vreinterpretq_u8_u16(vzip2q_u16(
+        vreinterpretq_u16_u8(z01_hi),
+        vreinterpretq_u16_u8(z23_hi),
+    ));
+
+    [
+        [vqtbl1q_s8(lut, idx_g0_lo), vqtbl1q_s8(lut, idx_g0_hi)],
+        [vqtbl1q_s8(lut, idx_g1_lo), vqtbl1q_s8(lut, idx_g1_hi)],
+    ]
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn unpack_sign_quant_block(
+    kind: super::scaled::SignQuantKind,
+    blk: &[u8],
+    lut: int8x16_t,
+) -> [[int8x16_t; 2]; 4] {
+    match kind {
+        super::scaled::SignQuantKind::Q1_0 => [
+            unpack_q1_group([blk[2], blk[3], blk[4], blk[5]]),
+            unpack_q1_group([blk[6], blk[7], blk[8], blk[9]]),
+            unpack_q1_group([blk[10], blk[11], blk[12], blk[13]]),
+            unpack_q1_group([blk[14], blk[15], blk[16], blk[17]]),
+        ],
+        super::scaled::SignQuantKind::Q2_0 => {
+            let mut arr = [0_u8; 16];
+            arr.copy_from_slice(&blk[2..18]);
+            let [g0, g1] = unpack_q2_16bytes(&arr, lut);
+            [g0, g1, g0, g1]
+        }
+        super::scaled::SignQuantKind::Pq2Odd => {
+            let mut a0 = [0_u8; 16];
+            let mut a1 = [0_u8; 16];
+            a0.copy_from_slice(&blk[2..18]);
+            a1.copy_from_slice(&blk[18..34]);
+            let [g0, g1] = unpack_q2_16bytes(&a0, lut);
+            let [g2, g3] = unpack_q2_16bytes(&a1, lut);
+            [g0, g1, g2, g3]
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn widen_sign_quant_scales_x4(blocks: [&[u8]; 4]) -> Option<core::arch::aarch64::float32x4_t> {
+    use core::arch::aarch64::{
+        vand_u16, vcvt_f32_f16, vdup_n_u16, vmaxv_u16, vreinterpret_f16_u16, vset_lane_u16,
+    };
+    let mut v = vdup_n_u16(u16::from_le_bytes([blocks[0][0], blocks[0][1]]));
+    v = vset_lane_u16::<1>(u16::from_le_bytes([blocks[1][0], blocks[1][1]]), v);
+    v = vset_lane_u16::<2>(u16::from_le_bytes([blocks[2][0], blocks[2][1]]), v);
+    v = vset_lane_u16::<3>(u16::from_le_bytes([blocks[3][0], blocks[3][1]]), v);
+    if vmaxv_u16(vand_u16(v, vdup_n_u16(0x7fff))) >= 0x7c00 {
+        return None;
+    }
+    Some(vcvt_f32_f16(vreinterpret_f16_u16(v)))
+}
+
+#[inline]
+#[target_feature(enable = "neon,dotprod")]
+fn sign_quant_quad_group_sdot<A: super::Q8ActivationView>(
+    w0: [int8x16_t; 2],
+    w1: [int8x16_t; 2],
+    w2: [int8x16_t; 2],
+    w3: [int8x16_t; 2],
+    act: &A,
+    local: core::arch::aarch64::float32x4_t,
+) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::{vcvtq_f32_s32, vdupq_n_f32};
+    let a = act.values().as_chunks::<16>().0;
+    let a0 = load_s8x16(&a[0]);
+    let a1 = load_s8x16(&a[1]);
+    let d0 = sdot32_vec(w0[0], w0[1], a0, a1);
+    let d1 = sdot32_vec(w1[0], w1[1], a0, a1);
+    let d2 = sdot32_vec(w2[0], w2[1], a0, a1);
+    let d3 = sdot32_vec(w3[0], w3[1], a0, a1);
+    let dots = vcvtq_f32_s32(reduce4_s32x4_addp(d0, d1, d2, d3));
+    f32x4_scale_step::<false>(local, vdupq_n_f32(act.scale()), dots)
+}
+
+#[inline]
+#[target_feature(enable = "neon,i8mm")]
+fn pack_sign_quant_row_pair(r0: [int8x16_t; 2], r1: [int8x16_t; 2]) -> [int8x16_t; 4] {
+    let (lo0, lo1) = pair_s8_lo_hi(r0[0], r1[0]);
+    let (hi0, hi1) = pair_s8_lo_hi(r0[1], r1[1]);
+    [lo0, lo1, hi0, hi1]
+}
+
+#[inline]
+#[target_feature(enable = "neon,i8mm")]
+fn sign_quant_pair_smmla_local_step(
+    w_packed: [int8x16_t; 4],
+    a_planes: [int8x16_t; 4],
+    as_vec: core::arch::aarch64::float32x4_t,
+    zero_s32: int32x4_t,
+    local: core::arch::aarch64::float32x4_t,
+) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::vcvtq_f32_s32;
+    let mut int_dot = smmla_s32(zero_s32, w_packed[0], a_planes[0]);
+    int_dot = smmla_s32(int_dot, w_packed[1], a_planes[1]);
+    int_dot = smmla_s32(int_dot, w_packed[2], a_planes[2]);
+    int_dot = smmla_s32(int_dot, w_packed[3], a_planes[3]);
+    f32x4_scale_step::<false>(local, as_vec, vcvtq_f32_s32(int_dot))
+}
+
+#[inline]
+#[target_feature(enable = "neon,dotprod")]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::as_conversions,
+    clippy::suboptimal_flops,
+    reason = "128-element sign/2-bit dot fits in f32 mantissa and non-FMA multiply-then-add matches scalar rounding."
+)]
+fn sign_quant_1row_sdot<A: super::Q8ActivationView>(
+    kind: super::scaled::SignQuantKind,
+    row: &[u8],
+    activation: &[A],
+) -> Option<[f32; 1]> {
+    let (block_bytes, groups) = kind.layout();
+    let lut = q2_sign_lut();
+    let mut sum = 0.0_f32;
+    for (blk, act_slice) in row.chunks_exact(block_bytes).zip(activation.chunks_exact(groups)) {
+        let row_scale = bonsai_ternary::half_to_float(u16::from_le_bytes([blk[0], blk[1]]));
+        if !row_scale.is_finite() {
+            return None;
+        }
+        let group_vecs = unpack_sign_quant_block(kind, blk, lut);
+        let mut local = 0.0_f32;
+        for (g, act) in act_slice.iter().enumerate() {
+            let ah = act.values().as_chunks::<16>().0;
+            let [w0, w1] = group_vecs[g];
+            let int_dot = vaddvq_s32(sdot32_vec(w0, w1, load_s8x16(&ah[0]), load_s8x16(&ah[1])));
+            local += act.scale() * (int_dot as f32);
+        }
+        sum += row_scale * local;
+    }
+    sum.is_finite().then_some([sum])
+}
+
+#[target_feature(enable = "neon,dotprod")]
+fn sign_quant_4rows_sdot<A: super::Q8ActivationView>(
+    kind: super::scaled::SignQuantKind,
+    rows: [&[u8]; 4],
+    activation: &[A],
+) -> Option<[f32; 4]> {
+    use core::arch::aarch64::vdupq_n_f32;
+    let (block_bytes, groups) = kind.layout();
+    let weight_blocks = activation.len() / groups;
+    let lut = q2_sign_lut();
+    let mut sum = vdupq_n_f32(0.0);
+    for blk_idx in 0..weight_blocks {
+        let off = blk_idx * block_bytes;
+        let blocks = [
+            &rows[0][off..off + block_bytes],
+            &rows[1][off..off + block_bytes],
+            &rows[2][off..off + block_bytes],
+            &rows[3][off..off + block_bytes],
+        ];
+        let row_scales = widen_sign_quant_scales_x4(blocks)?;
+        let act_slice = &activation[blk_idx * groups..(blk_idx + 1) * groups];
+        let u0 = unpack_sign_quant_block(kind, blocks[0], lut);
+        let u1 = unpack_sign_quant_block(kind, blocks[1], lut);
+        let u2 = unpack_sign_quant_block(kind, blocks[2], lut);
+        let u3 = unpack_sign_quant_block(kind, blocks[3], lut);
+        let mut local = vdupq_n_f32(0.0);
+        for (g, act) in act_slice.iter().enumerate() {
+            local = sign_quant_quad_group_sdot(u0[g], u1[g], u2[g], u3[g], act, local);
+        }
+        sum = f32x4_scale_step::<false>(sum, row_scales, local);
+    }
+    let mut out = [0.0_f32; 4];
+    store_f32x4_neon(sum, &mut out);
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+#[target_feature(enable = "neon,dotprod")]
+fn sign_quant_8rows_sdot<A: super::Q8ActivationView>(
+    kind: super::scaled::SignQuantKind,
+    rows: [&[u8]; 8],
+    activation: &[A],
+) -> Option<[f32; 8]> {
+    use core::arch::aarch64::vdupq_n_f32;
+    let (block_bytes, groups) = kind.layout();
+    let weight_blocks = activation.len() / groups;
+    let lut = q2_sign_lut();
+    let mut sum_lo = vdupq_n_f32(0.0);
+    let mut sum_hi = vdupq_n_f32(0.0);
+    for blk_idx in 0..weight_blocks {
+        let off = blk_idx * block_bytes;
+        let blocks_lo = [
+            &rows[0][off..off + block_bytes],
+            &rows[1][off..off + block_bytes],
+            &rows[2][off..off + block_bytes],
+            &rows[3][off..off + block_bytes],
+        ];
+        let blocks_hi = [
+            &rows[4][off..off + block_bytes],
+            &rows[5][off..off + block_bytes],
+            &rows[6][off..off + block_bytes],
+            &rows[7][off..off + block_bytes],
+        ];
+        let rs_lo = widen_sign_quant_scales_x4(blocks_lo)?;
+        let rs_hi = widen_sign_quant_scales_x4(blocks_hi)?;
+        let act_slice = &activation[blk_idx * groups..(blk_idx + 1) * groups];
+        let u0 = unpack_sign_quant_block(kind, blocks_lo[0], lut);
+        let u1 = unpack_sign_quant_block(kind, blocks_lo[1], lut);
+        let u2 = unpack_sign_quant_block(kind, blocks_lo[2], lut);
+        let u3 = unpack_sign_quant_block(kind, blocks_lo[3], lut);
+        let u4 = unpack_sign_quant_block(kind, blocks_hi[0], lut);
+        let u5 = unpack_sign_quant_block(kind, blocks_hi[1], lut);
+        let u6 = unpack_sign_quant_block(kind, blocks_hi[2], lut);
+        let u7 = unpack_sign_quant_block(kind, blocks_hi[3], lut);
+        let mut local_lo = vdupq_n_f32(0.0);
+        let mut local_hi = vdupq_n_f32(0.0);
+        for (g, act) in act_slice.iter().enumerate() {
+            local_lo = sign_quant_quad_group_sdot(u0[g], u1[g], u2[g], u3[g], act, local_lo);
+            local_hi = sign_quant_quad_group_sdot(u4[g], u5[g], u6[g], u7[g], act, local_hi);
+        }
+        sum_lo = f32x4_scale_step::<false>(sum_lo, rs_lo, local_lo);
+        sum_hi = f32x4_scale_step::<false>(sum_hi, rs_hi, local_hi);
+    }
+    let mut out = [0.0_f32; 8];
+    let (lo, hi) = out.split_at_mut(4);
+    store_f32x4_neon(sum_lo, lo.try_into().ok()?);
+    store_f32x4_neon(sum_hi, hi.try_into().ok()?);
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+#[target_feature(enable = "neon,dotprod")]
+fn sign_quant_scaled_8x_n_sdot<const TOKENS: usize, A: super::Q8ActivationView>(
+    kind: super::scaled::SignQuantKind,
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    use core::arch::aarch64::vdupq_n_f32;
+    let (block_bytes, groups) = kind.layout();
+    let weight_blocks = tokens[0].len() / groups;
+    let lut = q2_sign_lut();
+    let mut acc_lo = [vdupq_n_f32(0.0); TOKENS];
+    let mut acc_hi = [vdupq_n_f32(0.0); TOKENS];
+    for blk_idx in 0..weight_blocks {
+        let off = blk_idx * block_bytes;
+        let blocks_lo = [
+            &rows[0][off..off + block_bytes],
+            &rows[1][off..off + block_bytes],
+            &rows[2][off..off + block_bytes],
+            &rows[3][off..off + block_bytes],
+        ];
+        let blocks_hi = [
+            &rows[4][off..off + block_bytes],
+            &rows[5][off..off + block_bytes],
+            &rows[6][off..off + block_bytes],
+            &rows[7][off..off + block_bytes],
+        ];
+        let rs_lo = widen_sign_quant_scales_x4(blocks_lo)?;
+        let rs_hi = widen_sign_quant_scales_x4(blocks_hi)?;
+        let u0 = unpack_sign_quant_block(kind, blocks_lo[0], lut);
+        let u1 = unpack_sign_quant_block(kind, blocks_lo[1], lut);
+        let u2 = unpack_sign_quant_block(kind, blocks_lo[2], lut);
+        let u3 = unpack_sign_quant_block(kind, blocks_lo[3], lut);
+        let u4 = unpack_sign_quant_block(kind, blocks_hi[0], lut);
+        let u5 = unpack_sign_quant_block(kind, blocks_hi[1], lut);
+        let u6 = unpack_sign_quant_block(kind, blocks_hi[2], lut);
+        let u7 = unpack_sign_quant_block(kind, blocks_hi[3], lut);
+        for t in 0..TOKENS {
+            let act_slice = &tokens[t][blk_idx * groups..(blk_idx + 1) * groups];
+            let mut local_lo = vdupq_n_f32(0.0);
+            let mut local_hi = vdupq_n_f32(0.0);
+            for (g, act) in act_slice.iter().enumerate() {
+                local_lo = sign_quant_quad_group_sdot(u0[g], u1[g], u2[g], u3[g], act, local_lo);
+                local_hi = sign_quant_quad_group_sdot(u4[g], u5[g], u6[g], u7[g], act, local_hi);
+            }
+            acc_lo[t] = f32x4_scale_step::<false>(acc_lo[t], rs_lo, local_lo);
+            acc_hi[t] = f32x4_scale_step::<false>(acc_hi[t], rs_hi, local_hi);
+        }
+    }
+    let mut tmp = [[0.0_f32; 8]; 8];
+    for t in 0..TOKENS {
+        let mut lo = [0.0_f32; 4];
+        let mut hi = [0.0_f32; 4];
+        store_f32x4_neon(acc_lo[t], &mut lo);
+        store_f32x4_neon(acc_hi[t], &mut hi);
+        for r in 0..4 {
+            tmp[r][t] = lo[r];
+            tmp[4 + r][t] = hi[r];
+        }
+    }
+    if tmp.iter().flatten().any(|v| !v.is_finite()) {
+        return None;
+    }
+    *out = tmp;
+    Some(())
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn store_sign_quant_i8mm_outputs<const PAIRS: usize, const HAS_ODD: bool>(
+    acc: [[core::arch::aarch64::float32x4_t; 4]; PAIRS],
+    acc_odd: [core::arch::aarch64::float32x4_t; 4],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    let mut tmp = [[0.0_f32; 8]; 8];
+    for rp in 0..4 {
+        let row_base = rp * 2;
+        for (p, acc_pair) in acc.iter().enumerate() {
+            let mut vals = [0.0_f32; 4];
+            store_f32x4_neon(acc_pair[rp], &mut vals);
+            tmp[row_base][2 * p] = vals[0];
+            tmp[row_base][2 * p + 1] = vals[1];
+            tmp[row_base + 1][2 * p] = vals[2];
+            tmp[row_base + 1][2 * p + 1] = vals[3];
+        }
+        if HAS_ODD {
+            let odd_col = PAIRS * 2;
+            let mut vals = [0.0_f32; 4];
+            store_f32x4_neon(acc_odd[rp], &mut vals);
+            tmp[row_base][odd_col] = vals[0];
+            tmp[row_base + 1][odd_col] = vals[2];
+        }
+    }
+    if tmp.iter().flatten().any(|v| !v.is_finite()) {
+        return None;
+    }
+    *out = tmp;
+    Some(())
+}
+
+#[target_feature(enable = "neon,i8mm")]
+fn sign_quant_scaled_8x_n_i8mm<
+    const PAIRS: usize,
+    const HAS_ODD: bool,
+    A: super::Q8ActivationView,
+>(
+    kind: super::scaled::SignQuantKind,
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    panels: Option<&[&[super::Q8I8mmPairBlock]]>,
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    use core::arch::aarch64::{vdupq_n_f32, vdupq_n_s8, vzip1q_f32, vzip2q_f32};
+    let (block_bytes, groups) = kind.layout();
+    let weight_blocks = tokens[0].len() / groups;
+    let lut = q2_sign_lut();
+    let zero_s32 = vdupq_n_s32(0);
+    let zero_s8 = vdupq_n_s8(0);
+    let mut acc = [[vdupq_n_f32(0.0); 4]; PAIRS];
+    let mut acc_odd = [vdupq_n_f32(0.0); 4];
+
+    for blk_idx in 0..weight_blocks {
+        let off = blk_idx * block_bytes;
+        let blocks_lo = std::array::from_fn(|r| &rows[r][off..off + block_bytes]);
+        let blocks_hi = std::array::from_fn(|r| &rows[4 + r][off..off + block_bytes]);
+        let rs_lo = widen_sign_quant_scales_x4(blocks_lo)?;
+        let rs_hi = widen_sign_quant_scales_x4(blocks_hi)?;
+        let rs_pairs = [
+            vzip1q_f32(rs_lo, rs_lo),
+            vzip2q_f32(rs_lo, rs_lo),
+            vzip1q_f32(rs_hi, rs_hi),
+            vzip2q_f32(rs_hi, rs_hi),
+        ];
+        let unpacked: [[[int8x16_t; 2]; 4]; 8] = std::array::from_fn(|r| {
+            let blk = &rows[r][off..off + block_bytes];
+            unpack_sign_quant_block(kind, blk, lut)
+        });
+        let mut local = [[vdupq_n_f32(0.0); 4]; PAIRS];
+        let mut local_odd = [vdupq_n_f32(0.0); 4];
+
+        for g in 0..groups {
+            let q8_idx = blk_idx * groups + g;
+            let wp = [
+                pack_sign_quant_row_pair(unpacked[0][g], unpacked[1][g]),
+                pack_sign_quant_row_pair(unpacked[2][g], unpacked[3][g]),
+                pack_sign_quant_row_pair(unpacked[4][g], unpacked[5][g]),
+                pack_sign_quant_row_pair(unpacked[6][g], unpacked[7][g]),
+            ];
+            for p in 0..PAIRS {
+                let (a_planes, as_vec) = panels.map_or_else(
+                    || {
+                        q8_0_pair_load_token_planes(
+                            &tokens[2 * p][q8_idx],
+                            &tokens[2 * p + 1][q8_idx],
+                        )
+                    },
+                    |panel_slices| q8_0_pair_load_panel_planes(&panel_slices[p][q8_idx]),
+                );
+                for rp in 0..4 {
+                    local[p][rp] = sign_quant_pair_smmla_local_step(
+                        wp[rp],
+                        a_planes,
+                        as_vec,
+                        zero_s32,
+                        local[p][rp],
+                    );
+                }
+            }
+            if HAS_ODD {
+                let odd_act = &tokens[tokens.len() - 1][q8_idx];
+                let ah = odd_act.values().as_chunks::<16>().0;
+                let (a0, a1) = pair_s8_lo_hi(load_s8x16(&ah[0]), zero_s8);
+                let (a2, a3) = pair_s8_lo_hi(load_s8x16(&ah[1]), zero_s8);
+                let odd_planes = [a0, a1, a2, a3];
+                let scale_odd = load_f32x2_dup_neon(&[odd_act.scale(), 0.0]);
+                for rp in 0..4 {
+                    local_odd[rp] = sign_quant_pair_smmla_local_step(
+                        wp[rp],
+                        odd_planes,
+                        scale_odd,
+                        zero_s32,
+                        local_odd[rp],
+                    );
+                }
+            }
+        }
+
+        for p in 0..PAIRS {
+            for rp in 0..4 {
+                acc[p][rp] = f32x4_scale_step::<false>(acc[p][rp], rs_pairs[rp], local[p][rp]);
+            }
+        }
+        if HAS_ODD {
+            for rp in 0..4 {
+                acc_odd[rp] = f32x4_scale_step::<false>(acc_odd[rp], rs_pairs[rp], local_odd[rp]);
+            }
+        }
+    }
+
+    store_sign_quant_i8mm_outputs::<PAIRS, HAS_ODD>(acc, acc_odd, out)
+}
+
+#[target_feature(enable = "neon,dotprod")]
+fn sign_quant_scaled_8x_tokens_dotprod<A: super::Q8ActivationView>(
+    kind: super::scaled::SignQuantKind,
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    match tokens.len() {
+        1 => sign_quant_scaled_8x_n_sdot::<1, A>(kind, rows, tokens, out),
+        2 => sign_quant_scaled_8x_n_sdot::<2, A>(kind, rows, tokens, out),
+        3 => sign_quant_scaled_8x_n_sdot::<3, A>(kind, rows, tokens, out),
+        4 => sign_quant_scaled_8x_n_sdot::<4, A>(kind, rows, tokens, out),
+        5 => sign_quant_scaled_8x_n_sdot::<5, A>(kind, rows, tokens, out),
+        6 => sign_quant_scaled_8x_n_sdot::<6, A>(kind, rows, tokens, out),
+        7 => sign_quant_scaled_8x_n_sdot::<7, A>(kind, rows, tokens, out),
+        8 => sign_quant_scaled_8x_n_sdot::<8, A>(kind, rows, tokens, out),
+        _ => None,
+    }
+}
+
+#[target_feature(enable = "neon,i8mm")]
+fn sign_quant_scaled_8x_tokens_i8mm<A: super::Q8ActivationView>(
+    kind: super::scaled::SignQuantKind,
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    panels: Option<&[&[super::Q8I8mmPairBlock]]>,
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    match tokens.len() {
+        1 => sign_quant_scaled_8x_n_i8mm::<0, true, A>(kind, rows, tokens, panels, out),
+        2 => sign_quant_scaled_8x_n_i8mm::<1, false, A>(kind, rows, tokens, panels, out),
+        3 => sign_quant_scaled_8x_n_i8mm::<1, true, A>(kind, rows, tokens, panels, out),
+        4 => sign_quant_scaled_8x_n_i8mm::<2, false, A>(kind, rows, tokens, panels, out),
+        5 => sign_quant_scaled_8x_n_i8mm::<2, true, A>(kind, rows, tokens, panels, out),
+        6 => sign_quant_scaled_8x_n_i8mm::<3, false, A>(kind, rows, tokens, panels, out),
+        7 => sign_quant_scaled_8x_n_i8mm::<3, true, A>(kind, rows, tokens, panels, out),
+        8 => sign_quant_scaled_8x_n_i8mm::<4, false, A>(kind, rows, tokens, panels, out),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(super) fn sign_quant_detected_dot_scaled_rows<const ROWS: usize, A: super::Q8ActivationView>(
+    detected: super::Q8Dotprod,
+    kind: super::scaled::SignQuantKind,
+    rows: [&[u8]; ROWS],
+    activation: &[A],
+) -> Option<[f32; ROWS]> {
+    if !detected.dotprod {
+        return super::scaled::portable_sign_quant_rows_validated::<ROWS, A>(
+            kind, rows, activation,
+        );
+    }
+    match ROWS {
+        1 => {
+            let r1: [&[u8]; 1] = rows.as_slice().try_into().ok()?;
+            // SAFETY: `detected.dotprod` was established by `has_dotprod()` and baseline `neon`
+            // on AArch64; the safe caller validated row/activation extents and finite scales.
+            let res = unsafe { sign_quant_1row_sdot::<A>(kind, r1[0], activation)? };
+            res.as_slice().try_into().ok()
+        }
+        4 => {
+            let r4: [&[u8]; 4] = rows.as_slice().try_into().ok()?;
+            // SAFETY: `detected.dotprod` was established by `has_dotprod()` and baseline `neon`
+            // on AArch64; the safe caller validated row/activation extents and finite scales.
+            let res = unsafe { sign_quant_4rows_sdot::<A>(kind, r4, activation)? };
+            res.as_slice().try_into().ok()
+        }
+        8 => {
+            let r8: [&[u8]; 8] = rows.as_slice().try_into().ok()?;
+            // SAFETY: `detected.dotprod` was established by `has_dotprod()` and baseline `neon`
+            // on AArch64; the safe caller validated row/activation extents and finite scales.
+            let res = unsafe { sign_quant_8rows_sdot::<A>(kind, r8, activation)? };
+            res.as_slice().try_into().ok()
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+pub(super) fn sign_quant_detected_dot_scaled_8x_tokens<A: super::Q8ActivationView>(
+    detected: super::Q8Dotprod,
+    kind: super::scaled::SignQuantKind,
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    if detected.i8mm && (tokens.len() >= 2 || !detected.dotprod) {
+        // SAFETY: `detected.i8mm` was established by `has_i8mm()` and baseline `neon` on AArch64;
+        // the safe caller validated row/token extents, token count `1..=8`, and finite scales.
+        unsafe { sign_quant_scaled_8x_tokens_i8mm::<A>(kind, rows, tokens, None, out) }
+    } else if detected.dotprod {
+        // SAFETY: `detected.dotprod` was established by `has_dotprod()` and baseline `neon` on
+        // AArch64; the safe caller validated row/token extents, token count `1..=8`, and finite scales.
+        unsafe { sign_quant_scaled_8x_tokens_dotprod::<A>(kind, rows, tokens, out) }
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(super) fn sign_quant_detected_dot_scaled_8x_tokens_with_panels<A: super::Q8ActivationView>(
+    detected: super::Q8Dotprod,
+    kind: super::scaled::SignQuantKind,
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    panels: &[&[super::Q8I8mmPairBlock]],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    if detected.i8mm && tokens.len() >= 2 {
+        // SAFETY: `detected.i8mm` was established by `has_i8mm()` and baseline `neon` on AArch64;
+        // the safe caller validated row/token/panel extents and finite scales.
+        unsafe { sign_quant_scaled_8x_tokens_i8mm::<A>(kind, rows, tokens, Some(panels), out) }
+    } else {
+        sign_quant_detected_dot_scaled_8x_tokens(detected, kind, rows, tokens, out)
+    }
+}

@@ -510,6 +510,10 @@ fn assert_logits_bit_eq(left: &[f32], right: &[f32], ctx: &str) {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the sequence of exact folded state transitions together for every configuration."
+)]
 fn folded_verification_matches_sequential_zero_ulp_across_arithmetics_workers_and_kv() -> Result<()>
 {
     #[allow(

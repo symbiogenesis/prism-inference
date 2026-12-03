@@ -83,15 +83,14 @@ pub struct Generation {
     pub stop_tokens: Vec<u32>,
 }
 
-/// Bounded scheduling for intermediate, uncached prompt tokens.
+/// Bounded scheduling for uncached prompt tokens.
 ///
-/// Blocks execute causally through [`Decoder::ingest_block`]; the reference
-/// fallback retains exact sequential arithmetic. The final prompt token always
-/// computes logits separately. This does not select optimized graph kernels or
-/// change decode scheduling. Existing generation methods use one-token blocks.
+/// Blocks execute causally. Intermediate blocks ingest state only, while the
+/// final block can also produce logits for its last token. The decoder chooses
+/// its implementation. The default uses one-token blocks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Prefill {
-    /// Maximum state-only tokens per block, from one through
+    /// Maximum prompt tokens per block, from one through
     /// [`MAX_PREFILL_BLOCK_TOKENS`]. Invalid sizes reject the request before any
     /// decoder operation or checkpoint eviction.
     pub block_tokens: usize,
@@ -3100,12 +3099,16 @@ impl<D: Decoder> Runtime<D> {
             }
             eval_start = stop;
         }
-        if let Some((&last, prefix)) = prompt[eval_start..].split_last() {
-            for block in prefix.chunks(prefill.block_tokens) {
-                self.ingest_block(block, check)?;
-            }
-            self.evaluate(last, check)?;
-        }
+        self.prefill_slice(
+            prompt,
+            eval_start,
+            prompt.len(),
+            true,
+            &[],
+            prefill,
+            &mut None,
+            check,
+        )?;
         let prompt_end_reserved = prompt_end
             .reserved
             .saturating_add(boundary_capture.pending_bytes());
@@ -5659,6 +5662,70 @@ mod fused_prefill_eval_tests {
             |_| Ok(()),
         )?;
         assert_eq!(regen.reused_tokens, prompt.len());
+        Ok(())
+    }
+
+    #[test]
+    fn suffix_generation_uses_fused_final_prompt_block() -> Result<()> {
+        let limits = Limits {
+            context_tokens: 64,
+            checkpoints: 1,
+            checkpoint_bytes: 64 * 1_024,
+        };
+        let options = Generation {
+            max_tokens: 2,
+            stop_tokens: Vec::new(),
+        };
+        let cancel = Cancellation::default();
+        let prompt = [1, 2, 3, 4, 5, 6];
+        let mut ordinary = Runtime::new(FusedTrackingDecoder::new(), limits)?;
+        let mut expected = Vec::new();
+        let expected_completion = ordinary.generate_with_prefill(
+            &prompt,
+            &options,
+            Prefill { block_tokens: 1 },
+            &cancel,
+            |token| {
+                expected.push(token);
+                Ok(())
+            },
+        )?;
+
+        let prefill = Prefill { block_tokens: 4 };
+        let suffix = SuffixDraftConfig::new(1, 4, 2)?;
+        for sampled in [false, true] {
+            let mut speculative = Runtime::new(FusedTrackingDecoder::new(), limits)?;
+            speculative.set_retain_prompt_end(true);
+            let mut actual = Vec::new();
+            let emit = |token| {
+                actual.push(token);
+                Ok(())
+            };
+            let (completion, _) = if sampled {
+                speculative.generate_sampled_speculative_until(
+                    &prompt,
+                    &options,
+                    prefill,
+                    suffix,
+                    &cancel,
+                    None,
+                    &mut Greedy,
+                    emit,
+                )?
+            } else {
+                speculative
+                    .generate_speculative(&prompt, &options, prefill, suffix, &cancel, emit)?
+            };
+
+            assert_eq!(completion, expected_completion);
+            assert_eq!(actual, expected);
+            assert_eq!(speculative.tokens(), ordinary.tokens());
+            assert_eq!(speculative.logits, ordinary.logits);
+            assert_eq!(speculative.decoder().tokens, ordinary.decoder().tokens);
+            assert_eq!(speculative.decoder().ingest_blocks, vec![vec![1, 2, 3, 4]]);
+            assert_eq!(speculative.decoder().fused_blocks, vec![vec![5, 6]]);
+            assert!(speculative.has_prompt_end_checkpoint());
+        }
         Ok(())
     }
 }

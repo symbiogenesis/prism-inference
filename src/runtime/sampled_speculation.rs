@@ -276,12 +276,16 @@ impl<D: Decoder> Runtime<D> {
         self.decoder
             .admit_work(remaining.saturating_sub(1), evaluations)?;
         check()?;
-        if let Some((&last, prefix)) = prompt[reused..].split_last() {
-            for block in prefix.chunks(prefill.block_tokens) {
-                self.ingest_block(block, check)?;
-            }
-            self.evaluate(last, check)?;
-        }
+        self.prefill_slice(
+            prompt,
+            reused,
+            prompt.len(),
+            true,
+            &[],
+            prefill,
+            &mut None,
+            check,
+        )?;
         self.maybe_capture_prompt_end(prompt, prompt_end, check)?;
         let reserved = prompt_end
             .reserved

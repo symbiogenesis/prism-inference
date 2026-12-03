@@ -877,37 +877,51 @@ impl Runtime {
         self.tick()?;
         value.mark();
         let other = args.first().cloned().unwrap_or_else(Val::undefined);
-        let borrowed = value.0.borrow();
+        if matches!(
+            name,
+            "defined"
+                | "undefined"
+                | "none"
+                | "boolean"
+                | "true"
+                | "false"
+                | "integer"
+                | "float"
+                | "number"
+                | "string"
+                | "mapping"
+                | "sequence"
+                | "iterable"
+                | "callable"
+        ) {
+            let borrowed = value.0.borrow();
+            return Ok(match name {
+                "defined" => !matches!(borrowed.kind, Kind::Undefined),
+                "undefined" => matches!(borrowed.kind, Kind::Undefined),
+                "none" => matches!(borrowed.kind, Kind::None),
+                "boolean" => matches!(borrowed.kind, Kind::Bool(_)),
+                "true" => matches!(borrowed.kind, Kind::Bool(true)),
+                "false" => matches!(borrowed.kind, Kind::Bool(false)),
+                "integer" => matches!(borrowed.kind, Kind::Int(_)),
+                "float" => matches!(borrowed.kind, Kind::Float(_)),
+                "number" => matches!(borrowed.kind, Kind::Int(_) | Kind::Float(_)),
+                "string" => matches!(borrowed.kind, Kind::String(_)),
+                "mapping" => matches!(borrowed.kind, Kind::Object(_)),
+                "sequence" | "iterable" => matches!(
+                    borrowed.kind,
+                    Kind::Undefined | Kind::Array(_) | Kind::Tuple(_) | Kind::String(_)
+                ),
+                "callable" => matches!(
+                    borrowed.kind,
+                    Kind::Function(_) | Kind::Method(..) | Kind::Macro(..) | Kind::Caller(..)
+                ),
+                _ => false,
+            });
+        }
         Ok(match name {
-            "defined" => !matches!(borrowed.kind, Kind::Undefined),
-            "undefined" => matches!(borrowed.kind, Kind::Undefined),
-            "none" => matches!(borrowed.kind, Kind::None),
-            "boolean" => matches!(borrowed.kind, Kind::Bool(_)),
-            "true" => matches!(borrowed.kind, Kind::Bool(true)),
-            "false" => matches!(borrowed.kind, Kind::Bool(false)),
-            "integer" => matches!(borrowed.kind, Kind::Int(_)),
-            "float" => matches!(borrowed.kind, Kind::Float(_)),
-            "number" => matches!(borrowed.kind, Kind::Int(_) | Kind::Float(_)),
-            "string" => matches!(borrowed.kind, Kind::String(_)),
-            "mapping" => matches!(borrowed.kind, Kind::Object(_)),
-            "sequence" | "iterable" => matches!(
-                borrowed.kind,
-                Kind::Undefined | Kind::Array(_) | Kind::Tuple(_) | Kind::String(_)
-            ),
-            "callable" => matches!(
-                borrowed.kind,
-                Kind::Function(_) | Kind::Method(..) | Kind::Macro(..) | Kind::Caller(..)
-            ),
-            "odd" => {
-                drop(borrowed);
-                value.integer()? % 2 != 0
-            }
-            "even" => {
-                drop(borrowed);
-                value.integer()? % 2 == 0
-            }
+            "odd" => value.integer()? % 2 != 0,
+            "even" => value.integer()? % 2 == 0,
             "divisibleby" => {
-                drop(borrowed);
                 let divisor = other.integer()?;
                 if divisor == 0 {
                     return Err(invalid("Jinja divisibleby zero"));
@@ -1060,82 +1074,102 @@ fn json_string(bytes: &[u8], ascii: bool) -> Result<Vec<u8>> {
     Ok(output)
 }
 fn json_bytes(value: &Val, options: &JsonOptions, depth: usize) -> Result<Vec<u8>> {
+    enum JsonAction {
+        None,
+        Bool(bool),
+        Number,
+        String,
+        Container,
+    }
+    enum JsonKeyAction {
+        Text,
+        Static(&'static [u8]),
+    }
     if depth > 64 {
         return Err(invalid("Jinja JSON nesting bound exceeded"));
     }
     value.mark();
-    let mut output = Vec::new();
-    match &value.0.borrow().kind {
+    let action = match &value.0.borrow().kind {
         Kind::Undefined => return Err(invalid("Jinja undefined is not JSON serializable")),
-        Kind::None => output.extend(b"null"),
-        Kind::Bool(value) => output.extend(if *value { &b"true"[..] } else { b"false" }),
-        Kind::Int(_) | Kind::Float(_) => output.extend(value.text()),
-        Kind::String(_) => output.extend(json_string(&value.text(), options.ascii)?),
-        Kind::Array(values) | Kind::Tuple(values) => {
-            output.push(b'[');
-            for (index, value) in values.iter().enumerate() {
-                if index != 0 {
-                    output.extend(&options.item);
-                }
-                if let Some(indent) = options.indent {
-                    output.push(b'\n');
-                    output.resize(output.len() + indent * (depth + 1), b' ');
-                }
-                output.extend(json_bytes(value, options, depth + 1)?);
-            }
-            if !values.is_empty()
-                && let Some(indent) = options.indent
-            {
-                output.push(b'\n');
-                output.resize(output.len() + indent * depth, b' ');
-            }
-            output.push(b']');
-        }
-        Kind::Object(values) => {
-            let sorted;
-            let entries: &[(Val, Val)] = if options.sort {
-                let mut cloned = values.clone();
-                cloned.sort_by_key(|(a, _)| a.text());
-                sorted = cloned;
-                &sorted
-            } else {
-                values
-            };
-            output.push(b'{');
-            for (index, (key, value)) in entries.iter().enumerate() {
-                if index != 0 {
-                    output.extend(&options.item);
-                }
-                if let Some(indent) = options.indent {
-                    output.push(b'\n');
-                    output.resize(output.len() + indent * (depth + 1), b' ');
-                }
-                let key = match &key.0.borrow().kind {
-                    Kind::String(_) | Kind::Int(_) | Kind::Float(_) => key.text(),
-                    Kind::None => b"null".to_vec(),
-                    Kind::Bool(value) => {
-                        if *value {
-                            b"true".to_vec()
-                        } else {
-                            b"false".to_vec()
-                        }
-                    }
-
-                    _ => return Err(invalid("Jinja invalid JSON object key")),
-                };
-                output.extend(json_string(&key, options.ascii)?);
-                output.extend(&options.colon);
-                output.extend(json_bytes(value, options, depth + 1)?);
-            }
-            if !entries.is_empty()
-                && let Some(indent) = options.indent
-            {
-                output.push(b'\n');
-                output.resize(output.len() + indent * depth, b' ');
-            }
-            output.push(b'}');
-        }
+        Kind::None => JsonAction::None,
+        Kind::Bool(flag) => JsonAction::Bool(*flag),
+        Kind::Int(_) | Kind::Float(_) => JsonAction::Number,
+        Kind::String(_) => JsonAction::String,
+        Kind::Array(_) | Kind::Tuple(_) | Kind::Object(_) => JsonAction::Container,
         _ => return Err(invalid("Jinja callable is not JSON serializable")),
+    };
+    let mut output = Vec::new();
+    match action {
+        JsonAction::None => output.extend(b"null"),
+        JsonAction::Bool(flag) => output.extend(if flag { &b"true"[..] } else { b"false" }),
+        JsonAction::Number => output.extend(value.text()),
+        JsonAction::String => output.extend(json_string(&value.text(), options.ascii)?),
+        JsonAction::Container => match &value.0.borrow().kind {
+            Kind::Array(values) | Kind::Tuple(values) => {
+                output.push(b'[');
+                for (index, item) in values.iter().enumerate() {
+                    if index != 0 {
+                        output.extend(&options.item);
+                    }
+                    if let Some(indent) = options.indent {
+                        output.push(b'\n');
+                        output.resize(output.len() + indent * (depth + 1), b' ');
+                    }
+                    output.extend(json_bytes(item, options, depth + 1)?);
+                }
+                if !values.is_empty()
+                    && let Some(indent) = options.indent
+                {
+                    output.push(b'\n');
+                    output.resize(output.len() + indent * depth, b' ');
+                }
+                output.push(b']');
+            }
+            Kind::Object(values) => {
+                let sorted;
+                let entries: &[(Val, Val)] = if options.sort {
+                    let mut cloned = values.clone();
+                    cloned.sort_by_key(|(a, _)| a.text());
+                    sorted = cloned;
+                    &sorted
+                } else {
+                    values
+                };
+                output.push(b'{');
+                for (index, (key, item)) in entries.iter().enumerate() {
+                    if index != 0 {
+                        output.extend(&options.item);
+                    }
+                    if let Some(indent) = options.indent {
+                        output.push(b'\n');
+                        output.resize(output.len() + indent * (depth + 1), b' ');
+                    }
+                    let key_action = match &key.0.borrow().kind {
+                        Kind::String(_) | Kind::Int(_) | Kind::Float(_) => JsonKeyAction::Text,
+                        Kind::None => JsonKeyAction::Static(b"null"),
+                        Kind::Bool(flag) => {
+                            JsonKeyAction::Static(if *flag { b"true" } else { b"false" })
+                        }
+                        _ => return Err(invalid("Jinja invalid JSON object key")),
+                    };
+                    let encoded_key = match key_action {
+                        JsonKeyAction::Text => json_string(&key.text(), options.ascii)?,
+                        JsonKeyAction::Static(bytes) => json_string(bytes, options.ascii)?,
+                    };
+                    output.extend(encoded_key);
+                    output.extend(&options.colon);
+                    output.extend(json_bytes(item, options, depth + 1)?);
+                }
+                if !entries.is_empty()
+                    && let Some(indent) = options.indent
+                {
+                    output.push(b'\n');
+                    output.resize(output.len() + indent * depth, b' ');
+                }
+                output.push(b'}');
+            }
+            _ => {}
+        },
     }
     if output.len() > 4 * 1024 * 1024 {
         return Err(invalid("Jinja JSON output bound exceeded"));

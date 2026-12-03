@@ -681,3 +681,34 @@ fn placed_native_q2_executor_routes_ptq1_via_f32() -> Result<()> {
     assert_eq!(native.statistics().projections_completed, 1);
     Ok(())
 }
+
+#[test]
+fn warmup_ubatch_fallback_halves_down_to_floor_and_respects_explicit_override() -> Result<()> {
+    let mut seen = Vec::new();
+    let cfg = WarmupUbatchFallback::new(64, 8, false)?;
+    let (val, report) = run_with_ubatch_fallback(cfg, |u| {
+        seen.push(u);
+        if u > 16 {
+            Err(invalid("htp buffer map failed"))
+        } else {
+            Ok(u * 10)
+        }
+    })?;
+    assert_eq!(val, 160);
+    assert_eq!(seen, vec![64, 32, 16]);
+    assert_eq!(report.attempted_ubatches, vec![64, 32, 16]);
+    assert_eq!(report.effective_ubatch, 16);
+    assert_eq!(report.retries, 2);
+
+    let explicit = WarmupUbatchFallback::new(64, 8, true)?;
+    let mut explicit_seen = Vec::new();
+    assert!(
+        run_with_ubatch_fallback(explicit, |u| {
+            explicit_seen.push(u);
+            Err::<usize, _>(invalid("pinned failure"))
+        })
+        .is_err()
+    );
+    assert_eq!(explicit_seen, vec![64]);
+    Ok(())
+}

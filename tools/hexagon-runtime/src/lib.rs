@@ -23,8 +23,9 @@ mod placement;
 pub use placement::{
     AcceleratorTarget, AdrenoQ2KernelKind, HeterogeneousLayerAssignment,
     HeterogeneousPlacementPlan, HybridPrefillSchedule, HybridPrefillStep, PlacedProjectionExecutor,
-    X1_V73_MAX_NPU_LAYERS, plan_hybrid_prefill_pipeline, plan_three_processor_placement,
-    plan_x1_v73_three_processor_placement,
+    WarmupFallbackReport, WarmupUbatchFallback, X1_V73_MAX_NPU_LAYERS,
+    plan_hybrid_prefill_pipeline, plan_three_processor_placement,
+    plan_x1_v73_three_processor_placement, run_with_ubatch_fallback,
 };
 mod composite;
 pub use composite::{

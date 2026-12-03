@@ -50,6 +50,8 @@ use zeroize::Zeroizing;
 pub(crate) struct WorkerOptions {
     /// Opt-in directory holding verified `"SB2HQ2C1"` Hexagon native Q2 arena caches.
     pub(crate) hexagon_arena_cache: Option<PathBuf>,
+    /// Optional Hexagon `FastRPC` completion poll budget in milliseconds (`0..=500`, default `50`).
+    pub(crate) hexagon_poll_ms: Option<u32>,
 }
 
 /// Immutable projection placement requested by the trusted private child owner.

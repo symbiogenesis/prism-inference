@@ -21,10 +21,10 @@ use bonsai_prism_runtime::{
 };
 use bonsai_ternary::Q8KBlock;
 use hexagon_native_rpc::{
-    HMX_Q2_VTCM_REQUEST_BYTES, HtpArchProfile, NATIVE_Q2_MAX_ARENA_WEIGHT_BYTES,
-    NATIVE_Q2_MAX_COLUMNS, NATIVE_Q2_MAX_ROWS, NATIVE_Q2_MAX_WEIGHT_ARENAS,
-    NATIVE_Q2_VTCM_REQUEST_BYTES, NativeQ2ProjectionLimits, NativeQ2Submitter,
-    NativeQ2WeightHandle, is_supported_htp_architecture,
+    CompletionPollPolicy, HMX_Q2_VTCM_REQUEST_BYTES, HtpAbiVersion, HtpArchProfile,
+    MmapRetryPolicy, NATIVE_Q2_MAX_ARENA_WEIGHT_BYTES, NATIVE_Q2_MAX_COLUMNS, NATIVE_Q2_MAX_ROWS,
+    NATIVE_Q2_MAX_WEIGHT_ARENAS, NATIVE_Q2_VTCM_REQUEST_BYTES, NativeQ2ProjectionLimits,
+    NativeQ2Submitter, NativeQ2WeightHandle, is_supported_htp_architecture,
 };
 
 use crate::guarded::{finite, scale, try_filled_vec};
@@ -500,6 +500,9 @@ pub struct NativeQ2Executor<S = &'static mut dyn NativeQ2Submitter> {
     maximum_rows: usize,
     maximum_operations: u32,
     maximum_owned_payload_bytes: usize,
+    abi_version: HtpAbiVersion,
+    poll_policy: CompletionPollPolicy,
+    mmap_retry_policy: MmapRetryPolicy,
     failed: bool,
     statistics: ProjectionStatistics,
     queue_writes_attempted: u64,
@@ -525,6 +528,9 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             maximum_rows: limits.maximum_rows(),
             maximum_operations: limits.maximum_operations(),
             maximum_owned_payload_bytes,
+            abi_version: limits.abi_version(),
+            poll_policy: limits.completion_poll_policy(),
+            mmap_retry_policy: limits.mmap_retry_policy(),
             failed: false,
             statistics: ProjectionStatistics {
                 projections_completed: 0,
@@ -539,6 +545,36 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             allowed_addr_range: (0, 0),
             scratch_weights: Vec::new(),
         }
+    }
+
+    /// Select the HTP wire ABI generation (`V1GenieX010` or `V2Hexagon20`).
+    ///
+    /// # Errors
+    /// Rejects changes after any operation has been attempted or after failure.
+    pub fn with_abi_version(mut self, abi_version: HtpAbiVersion) -> Result<Self> {
+        if self.statistics.operations_attempted != 0 || self.failed {
+            return Err(invalid("cannot change HTP ABI version after execution"));
+        }
+        self.abi_version = abi_version;
+        Ok(self)
+    }
+
+    /// Configured HTP wire ABI generation.
+    #[must_use]
+    pub const fn abi_version(&self) -> HtpAbiVersion {
+        self.abi_version
+    }
+
+    /// Configured host completion polling policy.
+    #[must_use]
+    pub const fn completion_poll_policy(&self) -> CompletionPollPolicy {
+        self.poll_policy
+    }
+
+    /// Configured secondary-arena `fastrpc_mmap` retry policy.
+    #[must_use]
+    pub const fn mmap_retry_policy(&self) -> MmapRetryPolicy {
+        self.mmap_retry_policy
     }
 
     /// Configure row-parallel tile packing across an explicit private pool.

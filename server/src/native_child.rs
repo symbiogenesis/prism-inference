@@ -64,6 +64,7 @@ struct Config {
     cpu_speculation: Option<CpuSpeculation>,
     capacity: Option<(usize, u64)>,
     hexagon_arena_cache: Option<PathBuf>,
+    hexagon_poll_ms: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,6 +120,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let mut kv_cache = None;
     let mut placement = None;
     let mut hexagon_arena_cache = None;
+    let mut hexagon_poll_ms = None;
     let (mut prefill_tokens, mut prefill_scratch, mut prefill_gdn) = (None, None, None);
     let (mut speculation_mode, mut draft_max) = (None, None);
     let (mut speculative_tokens, mut verification_scratch, mut speculative_checkpoint) =
@@ -305,6 +307,17 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
             Some("--hexagon-arena-cache") if hexagon_arena_cache.is_none() => {
                 hexagon_arena_cache = Some(PathBuf::from(value));
             }
+            Some("--hexagon-poll-ms") if hexagon_poll_ms.is_none() => {
+                let parsed = value
+                    .to_str()
+                    .ok_or_else(invalid)?
+                    .parse::<u32>()
+                    .map_err(|_| invalid())?;
+                if parsed > 500 {
+                    return Err(invalid());
+                }
+                hexagon_poll_ms = Some(parsed);
+            }
             _ => return Err(invalid()),
         }
     }
@@ -383,6 +396,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
             resolved_policy,
         )?,
         hexagon_arena_cache,
+        hexagon_poll_ms,
     };
     if let Some(expected_sections) = config.verified_sections {
         let configured_sections = 1_usize
@@ -1259,6 +1273,7 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> io::Result<()> {
         .map_err(|error| startup::classify_at_stage(Stage::Runtime, &error))?;
     let options = WorkerOptions {
         hexagon_arena_cache: config.hexagon_arena_cache,
+        hexagon_poll_ms: config.hexagon_poll_ms,
     };
     let prefill_row_workers = Some(config.prefill_row_workers);
     match backend {
@@ -2723,9 +2738,28 @@ mod tests {
         with_file.extend(["--hexagon-arena-cache".into(), existing_file.into()]);
         assert!(parse(with_file).is_err());
 
-        let mut relative = base;
+        let mut relative = base.clone();
         relative.extend(["--hexagon-arena-cache".into(), "relative-cache".into()]);
         assert!(parse(relative).is_err());
+
+        assert_eq!(parse(base.clone())?.hexagon_poll_ms, None);
+        let mut with_poll_0 = base.clone();
+        with_poll_0.extend(["--hexagon-poll-ms".into(), "0".into()]);
+        assert_eq!(parse(with_poll_0)?.hexagon_poll_ms, Some(0));
+        let mut with_poll_500 = base.clone();
+        with_poll_500.extend(["--hexagon-poll-ms".into(), "500".into()]);
+        assert_eq!(parse(with_poll_500)?.hexagon_poll_ms, Some(500));
+        let mut with_poll_501 = base.clone();
+        with_poll_501.extend(["--hexagon-poll-ms".into(), "501".into()]);
+        assert!(parse(with_poll_501).is_err());
+        let mut dup_poll = base;
+        dup_poll.extend([
+            "--hexagon-poll-ms".into(),
+            "25".into(),
+            "--hexagon-poll-ms".into(),
+            "50".into(),
+        ]);
+        assert!(parse(dup_poll).is_err());
         Ok(())
     }
 

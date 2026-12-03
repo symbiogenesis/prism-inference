@@ -234,7 +234,7 @@ impl Engine for SwiftSession {
         })
     }
     fn initialize_worker_thread(&mut self) -> Result<ProjectionStartup, NativeBackendError> {
-        initialize_auto_executor(self, None)
+        initialize_auto_executor(self, None, None)
     }
     fn initialize_worker_thread_for_placement(
         &mut self,
@@ -248,11 +248,14 @@ impl Engine for SwiftSession {
         options: &WorkerOptions,
     ) -> Result<ProjectionStartup, NativeBackendError> {
         let arena_cache_dir = options.hexagon_arena_cache.as_deref();
+        let hexagon_poll_ms = options.hexagon_poll_ms;
         match placement {
             Placement::Cpu => Ok(ProjectionStartup::Cpu),
-            Placement::Auto => initialize_auto_executor(self, arena_cache_dir),
+            Placement::Auto => initialize_auto_executor(self, arena_cache_dir, hexagon_poll_ms),
             Placement::Vulkan => install_vulkan_executor(self),
-            Placement::Composite => install_composite_executor(self, arena_cache_dir),
+            Placement::Composite => {
+                install_composite_executor(self, arena_cache_dir, hexagon_poll_ms)
+            }
         }
     }
 }
@@ -267,9 +270,12 @@ impl Engine for SwiftSession {
 fn initialize_auto_executor(
     session: &mut SwiftSession,
     arena_cache_dir: Option<&Path>,
+    hexagon_poll_ms: Option<u32>,
 ) -> Result<ProjectionStartup, NativeBackendError> {
     #[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
-    if let Some(startup) = install_default_hexagon_executor(session, arena_cache_dir) {
+    if let Some(startup) =
+        install_default_hexagon_executor(session, arena_cache_dir, hexagon_poll_ms)
+    {
         return Ok(startup);
     }
     #[cfg(not(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")))]
@@ -1103,7 +1109,12 @@ fn collect_planned_tensors(
 fn build_native_q2_limits(
     arch: u32,
     resident_weight_bytes: usize,
+    hexagon_poll_ms: Option<u32>,
 ) -> Option<hexagon_native_rpc::NativeQ2ProjectionLimits> {
+    let poll_policy = match hexagon_poll_ms {
+        Some(ms) => hexagon_native_rpc::CompletionPollPolicy::from_millis(ms).ok()?,
+        None => hexagon_native_rpc::CompletionPollPolicy::default(),
+    };
     let limits = hexagon_native_rpc::NativeQ2ProjectionLimits::new(
         hexagon_native_rpc::NATIVE_Q2_MAX_COLUMNS,
         hexagon_native_rpc::NATIVE_Q2_MAX_ROWS,
@@ -1112,6 +1123,7 @@ fn build_native_q2_limits(
     )
     .and_then(|limits| limits.with_resident_weights(resident_weight_bytes))
     .map(hexagon_native_rpc::NativeQ2ProjectionLimits::with_persistent_session)
+    .map(|limits| limits.with_completion_poll_policy(poll_policy))
     .ok()?;
     Some(if arch == 73 {
         limits.with_partial_secondary_arenas()
@@ -1163,6 +1175,7 @@ fn open_native_q2_executor_once(
 fn open_hexagon_native_q2_executor(
     session: &SwiftSession,
     arena_cache_dir: Option<&Path>,
+    hexagon_poll_ms: Option<u32>,
 ) -> Option<(
     bonsai_hexagon_runtime::NativeQ2Executor<hexagon_native_rpc::NativeQ2Session>,
     Vec<bonsai_prism_runtime::model::Tensor>,
@@ -1186,7 +1199,7 @@ fn open_hexagon_native_q2_executor(
             .saturating_add(64 * 1024 * 1024)
             .min(bonsai_hexagon_runtime::DEFAULT_NATIVE_Q2_RESIDENT_WEIGHT_BYTES)
     };
-    let limits = build_native_q2_limits(arch, requested_bytes)?;
+    let limits = build_native_q2_limits(arch, requested_bytes, hexagon_poll_ms)?;
     let (mut executor, mut actual_capacity) =
         open_native_q2_executor_once(&package_dir, limits, session)?;
     let mut plan = if actual_capacity >= initial_plan.resident_bytes {
@@ -1293,9 +1306,10 @@ fn release_unused_executor_host_weights(session: &mut SwiftSession) {
 fn install_default_hexagon_executor(
     session: &mut SwiftSession,
     arena_cache_dir: Option<&Path>,
+    hexagon_poll_ms: Option<u32>,
 ) -> Option<ProjectionStartup> {
     let (executor, _tensors, residency, plan) =
-        open_hexagon_native_q2_executor(session, arena_cache_dir)?;
+        open_hexagon_native_q2_executor(session, arena_cache_dir, hexagon_poll_ms)?;
     let startup = if residency.tensors_prepared
         == u64::try_from(bonsai_hexagon_runtime::DEFAULT_NATIVE_Q2_PROJECTIONS.len()).ok()?
         && residency.weight_payload_bytes_prepared
@@ -1380,6 +1394,7 @@ fn install_vulkan_executor(
 fn install_composite_executor(
     session: &mut SwiftSession,
     arena_cache_dir: Option<&Path>,
+    hexagon_poll_ms: Option<u32>,
 ) -> Result<ProjectionStartup, NativeBackendError> {
     #[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
     {
@@ -1388,7 +1403,7 @@ fn install_composite_executor(
         use super::profile::CompositeComponentStartup;
 
         let (npu, npu_tensors, npu_residency, vtcm_plan) =
-            open_hexagon_native_q2_executor(session, arena_cache_dir)
+            open_hexagon_native_q2_executor(session, arena_cache_dir, hexagon_poll_ms)
                 .ok_or(NativeBackendError::Configuration)?;
         let total_layers = vtcm_plan.total_layers;
         let mut npu_layers = 0_usize;

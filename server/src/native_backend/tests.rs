@@ -3145,6 +3145,7 @@ fn worker_with_options_propagates_hexagon_arena_cache_path() -> TestResult {
     };
     let options = WorkerOptions {
         hexagon_arena_cache: Some(expected_dir.clone()),
+        ..WorkerOptions::default()
     };
     let worker = Worker::with_options(
         OptionCapturingEngine {

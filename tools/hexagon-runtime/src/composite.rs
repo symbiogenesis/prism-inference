@@ -765,6 +765,29 @@ impl HybridPrefillCoordinator {
         }
     }
 
+    /// Build a coordinator using `WarmupUbatchFallback` to halve the prefill micro-batch
+    /// if initial NPU warmup/mapping rejects larger micro-batches (`qualcomm/GenieX` PR `#1702`).
+    ///
+    /// # Errors
+    /// Propagates schedule errors or the final warmup error when `min_ubatch` also fails.
+    pub fn with_warmup_fallback<F>(
+        total_layers: usize,
+        npu_layers: usize,
+        prompt_tokens: usize,
+        fallback: crate::WarmupUbatchFallback,
+        mut try_warmup: F,
+    ) -> Result<(Self, crate::WarmupFallbackReport)>
+    where
+        F: FnMut(&HybridPrefillSchedule) -> Result<()>,
+    {
+        crate::run_with_ubatch_fallback(fallback, |ubatch| {
+            let schedule =
+                crate::plan_hybrid_prefill_pipeline(total_layers, npu_layers, prompt_tokens, ubatch)?;
+            try_warmup(&schedule)?;
+            Ok(Self::new(schedule))
+        })
+    }
+
     /// Number of schedule steps completed so far.
     #[must_use]
     pub const fn completed_steps(&self) -> usize {

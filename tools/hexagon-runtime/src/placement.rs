@@ -880,5 +880,93 @@ pub fn plan_x1_v73_three_processor_placement(
     )
 }
 
+/// Bounded micro-batch halving fallback when first-use Hexagon HTP buffer mapping
+/// fails during warmup alongside resident weights (`qualcomm/GenieX` PR `#1702`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WarmupUbatchFallback {
+    /// Initial micro-batch size (`1..=64` for hybrid prefill or `1..=8` for packet batch).
+    pub initial_ubatch: usize,
+    /// Minimum micro-batch floor before giving up (`1 <= min_ubatch <= initial_ubatch`).
+    pub min_ubatch: usize,
+    /// When `true`, the caller explicitly pinned `initial_ubatch` and fallback halving is disabled.
+    pub explicit_override: bool,
+}
+
+impl WarmupUbatchFallback {
+    /// Construct a validated fallback schedule.
+    ///
+    /// # Errors
+    /// Rejects zero bounds or `min_ubatch > initial_ubatch`.
+    pub fn new(
+        initial_ubatch: usize,
+        min_ubatch: usize,
+        explicit_override: bool,
+    ) -> Result<Self> {
+        if initial_ubatch == 0 || min_ubatch == 0 || min_ubatch > initial_ubatch {
+            return Err(invalid("invalid warmup ubatch fallback bounds"));
+        }
+        Ok(Self {
+            initial_ubatch,
+            min_ubatch,
+            explicit_override,
+        })
+    }
+}
+
+/// Receipt describing the attempted micro-batch sizes during warmup fallback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmupFallbackReport {
+    /// Ordered sequence of micro-batch sizes tried until one succeeded.
+    pub attempted_ubatches: Vec<usize>,
+    /// Effective micro-batch size that passed warmup.
+    pub effective_ubatch: usize,
+    /// Number of halving retries performed (`attempted_ubatches.len() - 1`).
+    pub retries: usize,
+}
+
+/// Run a warmup closure at `config.initial_ubatch`, halving down to `config.min_ubatch`
+/// on failure unless `config.explicit_override` is set (`qualcomm/GenieX` PR `#1702`).
+///
+/// # Errors
+/// Returns the last warmup error once `min_ubatch` fails or when `explicit_override` is set.
+pub fn run_with_ubatch_fallback<T, F>(
+    config: WarmupUbatchFallback,
+    mut try_warmup: F,
+) -> Result<(T, WarmupFallbackReport)>
+where
+    F: FnMut(usize) -> Result<T>,
+{
+    if config.initial_ubatch == 0
+        || config.min_ubatch == 0
+        || config.min_ubatch > config.initial_ubatch
+    {
+        return Err(invalid("invalid warmup ubatch fallback configuration"));
+    }
+    let mut ubatch = config.initial_ubatch;
+    let mut attempted_ubatches = Vec::new();
+    loop {
+        attempted_ubatches.push(ubatch);
+        match try_warmup(ubatch) {
+            Ok(value) => {
+                let retries = attempted_ubatches.len().saturating_sub(1);
+                return Ok((
+                    value,
+                    WarmupFallbackReport {
+                        attempted_ubatches,
+                        effective_ubatch: ubatch,
+                        retries,
+                    },
+                ));
+            }
+            Err(err) => {
+                if config.explicit_override || ubatch <= config.min_ubatch {
+                    return Err(err);
+                }
+                ubatch = (ubatch / 2).max(config.min_ubatch);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

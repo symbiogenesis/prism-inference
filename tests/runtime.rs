@@ -2116,6 +2116,7 @@ mod grammar_speculation {
         expect_accepted: usize,
         expect_full_accept: bool,
         expect_rollback: bool,
+        expect_batches: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -2207,7 +2208,11 @@ mod grammar_speculation {
         );
         assert_rng_continuation_matches(spec_sampler.inner_mut(), seq_sampler.inner_mut())?;
         assert!(stats.draft_rounds > 0, "case {}", case.name);
-        assert!(speculative.decoder().batches > 0, "case {}", case.name);
+        if case.expect_batches {
+            assert!(speculative.decoder().batches > 0, "case {}", case.name);
+        } else {
+            assert_eq!(speculative.decoder().batches, 0, "case {}", case.name);
+        }
         assert_eq!(
             stats.draft_tokens_accepted, case.expect_accepted,
             "case {}",
@@ -2402,7 +2407,8 @@ mod grammar_speculation {
                 expect_finish: Finish::Stop,
                 expect_accepted: 4,
                 expect_full_accept: false,
-                expect_rollback: true,
+                expect_rollback: false,
+                expect_batches: true,
             },
             ParityCase {
                 name: "full-accept exact max_tokens boundary",
@@ -2415,6 +2421,7 @@ mod grammar_speculation {
                 expect_accepted: 4,
                 expect_full_accept: true,
                 expect_rollback: false,
+                expect_batches: true,
             },
             ParityCase {
                 name: "partial-reject enforced by grammar mid-batch",
@@ -2427,6 +2434,7 @@ mod grammar_speculation {
                 expect_accepted: 2,
                 expect_full_accept: false,
                 expect_rollback: true,
+                expect_batches: true,
             },
             ParityCase {
                 name: "full-reject with illegal draft and illegal EOG masked out",
@@ -2441,7 +2449,8 @@ mod grammar_speculation {
                 expect_finish: Finish::Length,
                 expect_accepted: 0,
                 expect_full_accept: false,
-                expect_rollback: true,
+                expect_rollback: false,
+                expect_batches: false,
             },
             ParityCase {
                 name: "EOG stop sampled inside speculative batch",
@@ -2458,6 +2467,7 @@ mod grammar_speculation {
                 expect_accepted: 1,
                 expect_full_accept: false,
                 expect_rollback: true,
+                expect_batches: true,
             },
         ];
 

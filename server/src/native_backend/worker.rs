@@ -280,7 +280,7 @@ fn initialize_auto_executor(
         return Ok(startup);
     }
     #[cfg(not(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")))]
-    let _ = arena_cache_dir;
+    let _ = (arena_cache_dir, hexagon_poll_ms);
     let Some(identity) = session.projection_executor_identity() else {
         return Ok(ProjectionStartup::Cpu);
     };
@@ -1486,7 +1486,7 @@ fn install_composite_executor(
     }
     #[cfg(not(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")))]
     {
-        let _ = (session, arena_cache_dir);
+        let _ = (session, arena_cache_dir, hexagon_poll_ms);
         Err(NativeBackendError::Configuration)
     }
 }

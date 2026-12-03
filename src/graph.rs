@@ -3202,7 +3202,7 @@ impl Qwen35 {
         }
     }
 
-    #[cfg(any(test, feature = "cli"))]
+    #[cfg(feature = "cli")]
     pub(crate) const fn decode_turn_state(&self) -> (Option<usize>, Option<usize>) {
         (
             self.workspace.decode_step,
@@ -3215,13 +3215,13 @@ impl Qwen35 {
         self.workspace.decode_step = self.position.checked_sub(prompt_tokens);
     }
 
-    #[cfg(any(test, feature = "cli"))]
+    #[cfg(feature = "cli")]
     pub(crate) const fn finish_decode_turn(&mut self) {
         self.workspace.decode_step = self.active_decode_step();
         self.workspace.turn_prompt_tokens = None;
     }
 
-    #[cfg(any(test, feature = "cli"))]
+    #[cfg(feature = "cli")]
     pub(crate) const fn restore_decode_turn_state(
         &mut self,
         saved: (Option<usize>, Option<usize>),
@@ -8917,7 +8917,7 @@ fn rope(input: &mut [f32], geometry: &Geometry, frequencies: &[(f32, f32)]) -> R
     finite(input, "RoPE output")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli"))]
 pub(crate) fn test_four_layer_trellis_models(banded_embed: bool) -> Result<(Model, Model)> {
     tests::build_four_layer_trellis_test_models(banded_embed)
 }

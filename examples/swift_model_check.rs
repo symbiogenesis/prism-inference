@@ -93,6 +93,10 @@ fn main() -> ExitCode {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "ParsedCommand is a one-shot CLI parse value returned once at process startup."
+)]
 enum ParsedCommand {
     Help,
     Inspect {
@@ -517,6 +521,37 @@ fn split_residual_direction_spec(raw: &str) -> Result<ResidualDirectionSelection
     })
 }
 
+fn take_required_abs_path(
+    arguments: &mut Vec<String>,
+    missing_message: &str,
+    label: &str,
+) -> Result<PathBuf> {
+    if arguments.len() < 2 {
+        return Err(reject(missing_message));
+    }
+    let path = validate_expanded_abs_path(&arguments[1], label)?;
+    arguments.drain(..2);
+    Ok(path)
+}
+
+fn push_excluded_site(arguments: &mut Vec<String>, excluded_sites: &mut Vec<String>) -> Result<()> {
+    let raw = arguments
+        .get(1)
+        .ok_or_else(|| reject("--multi-rank-adapter-exclude-site requires a target tensor name"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return Err(reject(
+            "--multi-rank-adapter-exclude-site target must be non-empty without surrounding whitespace",
+        ));
+    }
+    if excluded_sites.iter().any(|existing| existing == trimmed) {
+        return Err(reject("duplicate --multi-rank-adapter-exclude-site target"));
+    }
+    excluded_sites.push(trimmed.to_owned());
+    arguments.drain(..2);
+    Ok(())
+}
+
 fn select_runtime_prefixes(
     arguments: &mut Vec<String>,
 ) -> Result<(
@@ -553,20 +588,7 @@ fn select_runtime_prefixes(
                 sparse_a = true;
             }
             Some("--multi-rank-adapter-exclude-site") => {
-                let raw = arguments.get(1).ok_or_else(|| {
-                    reject("--multi-rank-adapter-exclude-site requires a target tensor name")
-                })?;
-                let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed != raw {
-                    return Err(reject(
-                        "--multi-rank-adapter-exclude-site target must be non-empty without surrounding whitespace",
-                    ));
-                }
-                if excluded_sites.iter().any(|existing| existing == trimmed) {
-                    return Err(reject("duplicate --multi-rank-adapter-exclude-site target"));
-                }
-                excluded_sites.push(trimmed.to_owned());
-                arguments.drain(..2);
+                push_excluded_site(arguments, &mut excluded_sites)?;
             }
             Some("--residual-direction") => {
                 if residual.is_some() {
@@ -585,27 +607,21 @@ fn select_runtime_prefixes(
                 if compacted_plan.is_some() {
                     return Err(reject("duplicate --compacted-ffn-plan selection"));
                 }
-                if arguments.len() < 2 {
-                    return Err(reject(
-                        "--compacted-ffn-plan requires an absolute path to plan JSON",
-                    ));
-                }
-                let path = validate_expanded_abs_path(&arguments[1], "compacted FFN plan")?;
-                arguments.drain(..2);
-                compacted_plan = Some(path);
+                compacted_plan = Some(take_required_abs_path(
+                    arguments,
+                    "--compacted-ffn-plan requires an absolute path to plan JSON",
+                    "compacted FFN plan",
+                )?);
             }
             Some("--ffn-compensation") => {
                 if ffn_compensation.is_some() {
                     return Err(reject("duplicate --ffn-compensation selection"));
                 }
-                if arguments.len() < 2 {
-                    return Err(reject(
-                        "--ffn-compensation requires an absolute path to compensation JSON",
-                    ));
-                }
-                let path = validate_expanded_abs_path(&arguments[1], "FFN compensation")?;
-                arguments.drain(..2);
-                ffn_compensation = Some(path);
+                ffn_compensation = Some(take_required_abs_path(
+                    arguments,
+                    "--ffn-compensation requires an absolute path to compensation JSON",
+                    "FFN compensation",
+                )?);
             }
             _ => break,
         }
@@ -808,6 +824,122 @@ fn load_graph_with_adapters(
     )
 }
 
+fn apply_excluded_sites(
+    mut loaded: MultiRankAdapter,
+    excluded_sites: &[String],
+) -> Result<MultiRankAdapter> {
+    if !excluded_sites.is_empty() {
+        let refs: Vec<&str> = excluded_sites.iter().map(String::as_str).collect();
+        loaded = loaded.without_sites(&refs)?;
+    }
+    Ok(loaded)
+}
+
+fn load_compacted_graph(
+    path: &Path,
+    backend: MatvecBackend,
+    representation: Representation,
+    multi_rank: Option<&MultiRankAdapterSelection>,
+    selection: &CompactedFfnSelection,
+) -> Result<(
+    Qwen35,
+    Option<MultiRankMetadata>,
+    Option<CompactedFfnMetadata>,
+)> {
+    let plan = build_compacted_ffn_plan(selection, representation)?;
+    let compacted = Model::load_verified_compacted_ffn(
+        path,
+        representation.model_bytes(),
+        representation.model_sha256(),
+        model_budget_for(representation),
+        plan,
+    )?;
+    let selective_loading_identity = compacted.loading_identity().to_owned();
+    let saved_bytes = compacted.omitted_payload_bytes();
+    emit(&json!({
+        "event": "weights-loaded",
+        "weight_representation": representation.name(),
+        "model_sha256": representation.model_sha256(),
+        "model_bytes": representation.model_bytes(),
+        "retained_storage_bytes": compacted.retained_storage_bytes(),
+        "model_storage_budget_bytes": model_budget_for(representation),
+        "compacted_ffn_saved_bytes": saved_bytes,
+        "selective_loading_identity": selective_loading_identity,
+        "memory_claim": "retained storage accounting; process working set and peak commit are separate",
+    }))?;
+    let (multi_adapter, multi_metadata) = if let Some(mr_sel) = multi_rank {
+        let (bytes, sha256) = hash_adapter_file(&mr_sel.path)?;
+        let loaded = MultiRankAdapter::load_verified_for_compacted_ffn(
+            &compacted,
+            &mr_sel.path,
+            bytes,
+            &sha256,
+            512 * 1024 * 1024,
+            MultiRankPolicy::NpuFriendly,
+            mr_sel.execution_mode,
+        )?;
+        let loaded = apply_excluded_sites(loaded, &mr_sel.excluded_sites)?;
+        let metadata = emit_multi_rank_loaded(representation, &loaded, sha256, mr_sel.scale)?;
+        (Some((loaded, mr_sel.scale)), Some(metadata))
+    } else {
+        (None, None)
+    };
+    let graph = Qwen35::from_compacted_ffn(
+        compacted,
+        swift::CONTEXT_TOKENS,
+        1024 * 1024 * 1024,
+        backend,
+        multi_adapter,
+        KvCachePolicy::F16,
+    )?;
+    let compacted_metadata = CompactedFfnMetadata {
+        saved_bytes: graph.compacted_ffn_saved_bytes(),
+        selective_loading_identity,
+    };
+    Ok((graph, multi_metadata, Some(compacted_metadata)))
+}
+
+fn load_standard_graph(
+    path: &Path,
+    backend: MatvecBackend,
+    representation: Representation,
+    multi_rank: Option<&MultiRankAdapterSelection>,
+) -> Result<(
+    Qwen35,
+    Option<MultiRankMetadata>,
+    Option<CompactedFfnMetadata>,
+)> {
+    let (model, receipt) =
+        swift::load_representation(path, model_budget_for(representation), representation)?;
+    report("weights-loaded", receipt, representation)?;
+    let (multi_adapter, multi_metadata) = if let Some(selection) = multi_rank {
+        let (bytes, sha256) = hash_adapter_file(&selection.path)?;
+        let loaded = MultiRankAdapter::load_verified_with_mode(
+            &model,
+            &selection.path,
+            bytes,
+            &sha256,
+            512 * 1024 * 1024,
+            MultiRankPolicy::NpuFriendly,
+            selection.execution_mode,
+        )?;
+        let loaded = apply_excluded_sites(loaded, &selection.excluded_sites)?;
+        let metadata = emit_multi_rank_loaded(representation, &loaded, sha256, selection.scale)?;
+        (Some((loaded, selection.scale)), Some(metadata))
+    } else {
+        (None, None)
+    };
+    let graph = Qwen35::with_adapters_and_kv(
+        model,
+        swift::CONTEXT_TOKENS,
+        1024 * 1024 * 1024,
+        backend,
+        multi_adapter,
+        KvCachePolicy::F16,
+    )?;
+    Ok((graph, multi_metadata, None))
+}
+
 fn load_graph_with_all_adapters(
     path: &Path,
     backend: MatvecBackend,
@@ -824,98 +956,9 @@ fn load_graph_with_all_adapters(
     // Reject unavailable worker counts before model I/O.
     let parallelism = RowParallelism::new(row_workers)?;
     let (mut graph, multi_metadata, compacted_metadata) = if let Some(selection) = compacted_ffn {
-        let plan = build_compacted_ffn_plan(selection, representation)?;
-        let compacted = Model::load_verified_compacted_ffn(
-            path,
-            representation.model_bytes(),
-            representation.model_sha256(),
-            model_budget_for(representation),
-            plan,
-        )?;
-        let selective_loading_identity = compacted.loading_identity().to_owned();
-        let saved_bytes = compacted.omitted_payload_bytes();
-        emit(&json!({
-            "event": "weights-loaded",
-            "weight_representation": representation.name(),
-            "model_sha256": representation.model_sha256(),
-            "model_bytes": representation.model_bytes(),
-            "retained_storage_bytes": compacted.retained_storage_bytes(),
-            "model_storage_budget_bytes": model_budget_for(representation),
-            "compacted_ffn_saved_bytes": saved_bytes,
-            "selective_loading_identity": selective_loading_identity,
-            "memory_claim": "retained storage accounting; process working set and peak commit are separate",
-        }))?;
-        let (multi_adapter, multi_metadata) = if let Some(mr_sel) = multi_rank {
-            let (bytes, sha256) = hash_adapter_file(&mr_sel.path)?;
-            let mut loaded = MultiRankAdapter::load_verified_for_compacted_ffn(
-                &compacted,
-                &mr_sel.path,
-                bytes,
-                &sha256,
-                512 * 1024 * 1024,
-                MultiRankPolicy::NpuFriendly,
-                mr_sel.execution_mode,
-            )?;
-            if !mr_sel.excluded_sites.is_empty() {
-                let refs: Vec<&str> = mr_sel.excluded_sites.iter().map(String::as_str).collect();
-                loaded = loaded.without_sites(&refs)?;
-            }
-            let metadata = emit_multi_rank_loaded(representation, &loaded, sha256, mr_sel.scale)?;
-            (Some((loaded, mr_sel.scale)), Some(metadata))
-        } else {
-            (None, None)
-        };
-        let graph = Qwen35::from_compacted_ffn(
-            compacted,
-            swift::CONTEXT_TOKENS,
-            1024 * 1024 * 1024,
-            backend,
-            multi_adapter,
-            KvCachePolicy::F16,
-        )?;
-        let compacted_metadata = CompactedFfnMetadata {
-            saved_bytes: graph.compacted_ffn_saved_bytes(),
-            selective_loading_identity,
-        };
-        (graph, multi_metadata, Some(compacted_metadata))
+        load_compacted_graph(path, backend, representation, multi_rank, selection)?
     } else {
-        let (model, receipt) =
-            swift::load_representation(path, model_budget_for(representation), representation)?;
-        report("weights-loaded", receipt, representation)?;
-        let (multi_adapter, multi_metadata) = if let Some(selection) = multi_rank {
-            let (bytes, sha256) = hash_adapter_file(&selection.path)?;
-            let mut loaded = MultiRankAdapter::load_verified_with_mode(
-                &model,
-                &selection.path,
-                bytes,
-                &sha256,
-                512 * 1024 * 1024,
-                MultiRankPolicy::NpuFriendly,
-                selection.execution_mode,
-            )?;
-            if !selection.excluded_sites.is_empty() {
-                let refs: Vec<&str> = selection
-                    .excluded_sites
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
-                loaded = loaded.without_sites(&refs)?;
-            }
-            let metadata =
-                emit_multi_rank_loaded(representation, &loaded, sha256, selection.scale)?;
-            (Some((loaded, selection.scale)), Some(metadata))
-        } else {
-            (None, None)
-        };
-        let graph = Qwen35::with_adapters_and_kv(
-            model,
-            swift::CONTEXT_TOKENS,
-            1024 * 1024 * 1024,
-            backend,
-            multi_adapter,
-            KvCachePolicy::F16,
-        )?;
-        (graph, multi_metadata, None)
+        load_standard_graph(path, backend, representation, multi_rank)?
     };
     if let Some(selection) = residual_direction {
         let (bytes, sha256) = hash_adapter_file(&selection.path)?;

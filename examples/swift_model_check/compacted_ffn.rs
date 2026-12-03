@@ -35,12 +35,20 @@ const COMPENSATION_FORMULA: &str =
 const FIT_TARGET_ARITHMETIC: &str = "F64(teacherTarget F32) - F64(retainedBranch F32)";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Private submodule shares items with parent example crate root while satisfying unreachable_pub."
+)]
 pub(super) struct CompactedFfnSelection {
     pub(super) plan_path: PathBuf,
     pub(super) compensation_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Private submodule shares items with parent example crate root while satisfying unreachable_pub."
+)]
 pub(super) struct CompactedFfnMetadata {
     pub(super) saved_bytes: usize,
     pub(super) selective_loading_identity: String,
@@ -132,6 +140,10 @@ fn validate_plan_representation(root: &Value, representation: Representation) ->
     Ok(())
 }
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Private submodule shares items with parent example crate root while satisfying unreachable_pub."
+)]
 pub(super) fn parse_plan_json(
     bytes: &[u8],
     representation: Representation,
@@ -338,6 +350,10 @@ fn fixed_screen(screen: &Value) -> bool {
         && screen["changedPrefixDriftRecoveryQualified"] == false
 }
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Private submodule shares items with parent example crate root while satisfying unreachable_pub."
+)]
 pub(super) fn parse_compensation_json(
     bytes: &[u8],
     representation: Representation,
@@ -430,6 +446,10 @@ pub(super) fn parse_compensation_json(
     Ok((layer, omitted_groups, compensation))
 }
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Private submodule shares items with parent example crate root while satisfying unreachable_pub."
+)]
 pub(super) fn build_compacted_ffn_plan(
     selection: &CompactedFfnSelection,
     representation: Representation,

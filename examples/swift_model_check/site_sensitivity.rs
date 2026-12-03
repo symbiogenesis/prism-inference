@@ -1,4 +1,4 @@
-//! Leave-one-out per-site KL-gap and Softmax-Fisher sensitivity for DaisyRose rank reallocation.
+//! Leave-one-out per-site KL-gap and Softmax-Fisher sensitivity for `DaisyRose` rank reallocation.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -26,6 +26,10 @@ const MAX_SENSITIVITY_TOKENS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Private submodule shares items with parent example crate root while satisfying unreachable_pub."
+)]
 pub(super) struct SiteSensitivityEntry {
     pub(super) target: String,
     pub(super) reasoning_kl_gap: f64,
@@ -44,6 +48,10 @@ fn count_as_f64(count: usize) -> Result<f64> {
     Ok(f64::from(u32::try_from(count)?))
 }
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Private submodule shares items with parent example crate root while satisfying unreachable_pub."
+)]
 pub(super) fn log_softmax_f64(logits: &[f64]) -> Result<Vec<f64>> {
     if logits.is_empty() {
         return Err(reject("log_softmax requires at least one logit"));
@@ -68,6 +76,10 @@ pub(super) fn log_softmax_f64(logits: &[f64]) -> Result<Vec<f64>> {
         .collect())
 }
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Private submodule shares items with parent example crate root while satisfying unreachable_pub."
+)]
 pub(super) fn softmax_fisher_from_log_p(log_p: &[f64]) -> Result<f64> {
     if log_p.is_empty() {
         return Err(reject(
@@ -92,19 +104,25 @@ pub(super) fn softmax_fisher_from_log_p(log_p: &[f64]) -> Result<f64> {
         .filter(|&(idx, _)| idx != argmax)
         .map(|(_, &p)| p)
         .sum();
-    let fisher: f64 = probs[argmax] * rest_sum
-        + probs
+    let fisher: f64 = probs[argmax].mul_add(
+        rest_sum,
+        probs
             .iter()
             .enumerate()
             .filter(|&(idx, _)| idx != argmax)
             .map(|(_, &p)| p * (1.0 - p))
-            .sum::<f64>();
+            .sum::<f64>(),
+    );
     if !fisher.is_finite() {
         return Err(reject("softmax Fisher weight overflowed finite bounds"));
     }
     Ok(fisher.clamp(0.0, 1.0))
 }
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Private submodule shares items with parent example crate root while satisfying unreachable_pub."
+)]
 pub(super) fn kl_divergence_from_log_p_and_logits(
     teacher_log_p: &[f64],
     student_logits: &[f64],
@@ -117,7 +135,7 @@ pub(super) fn kl_divergence_from_log_p_and_logits(
     for (&lp, &lq) in teacher_log_p.iter().zip(&log_q) {
         let p = lp.exp();
         if p > 0.0 {
-            kl += p * (lp - lq);
+            kl = p.mul_add(lp - lq, kl);
         }
     }
     if !kl.is_finite() {
@@ -126,6 +144,10 @@ pub(super) fn kl_divergence_from_log_p_and_logits(
     Ok(kl.max(0.0))
 }
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Private submodule shares items with parent example crate root while satisfying unreachable_pub."
+)]
 pub(super) fn weighted_mean_kl_divergence(kl_values: &[f64], weights: &[f64]) -> Result<f64> {
     if kl_values.is_empty() || kl_values.len() != weights.len() {
         return Err(reject(
@@ -145,7 +167,7 @@ pub(super) fn weighted_mean_kl_divergence(kl_values: &[f64], weights: &[f64]) ->
             ));
         }
         weight_sum += w;
-        weighted_sum += w * kl;
+        weighted_sum = w.mul_add(kl, weighted_sum);
         raw_sum += kl;
     }
     if !weight_sum.is_finite() || !weighted_sum.is_finite() || !raw_sum.is_finite() {
@@ -294,16 +316,15 @@ fn build_graph_for_pass(
             KvCachePolicy::F16,
         )?
     } else {
-        let base = match cached_base_model {
-            Some(model) => clone_model(model),
-            None => {
-                let (model, _) = swift::load_representation(
-                    model_path,
-                    model_budget_for(representation),
-                    representation,
-                )?;
-                model
-            }
+        let base = if let Some(model) = cached_base_model {
+            clone_model(model)
+        } else {
+            let (model, _) = swift::load_representation(
+                model_path,
+                model_budget_for(representation),
+                representation,
+            )?;
+            model
         };
         Qwen35::with_adapters_and_kv(
             base,
@@ -365,6 +386,10 @@ fn evaluate_tokens_kl(
 #[expect(
     clippy::too_many_lines,
     reason = "Keep intake, baseline run, leave-one-out loop, and receipt publication auditable together."
+)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Private submodule shares items with parent example crate root while satisfying unreachable_pub."
 )]
 pub(super) fn run(
     path: &Path,

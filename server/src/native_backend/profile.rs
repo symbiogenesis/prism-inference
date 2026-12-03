@@ -242,6 +242,10 @@ impl ProjectionStartup {
 }
 
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "ModelProfile aggregates independent runtime capability flags for /v1/models readiness."
+)]
 pub(super) struct ModelProfile {
     pub placement: Placement,
     pub projection_startup: ProjectionStartup,

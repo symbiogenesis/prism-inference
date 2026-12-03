@@ -150,7 +150,7 @@ fn hash_regular_file(path: &Path, deadline: &Deadline) -> Result<(u64, String)> 
         return Err(reject("FFN probe adapter must be a non-empty regular file"));
     }
     let mut hash = Hasher::new()?;
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = [0_u8; 8 * 1024];
     let mut total_bytes = 0_u64;
     loop {
         deadline.check()?;
@@ -416,6 +416,60 @@ fn is_capture_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+fn validate_sequence_entry<'a>(
+    sequence: &'a Sequence,
+    capture_kind: CaptureKind,
+    samples: &mut BTreeSet<&'a String>,
+    groups: &mut std::collections::BTreeMap<&'a String, &'a String>,
+) -> Result<(usize, usize)> {
+    let indices = sequence
+        .capture_token_indices
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    if !is_capture_id(&sequence.sample_id)
+        || !is_capture_id(&sequence.group_id)
+        || !samples.insert(&sequence.sample_id)
+        || match capture_kind {
+            CaptureKind::HiddenPatch => {
+                !matches!(sequence.split.as_str(), "fit" | "holdout")
+                    || !matches!(sequence.label.as_deref(), Some("target" | "preserve"))
+            }
+            CaptureKind::FfnSurrogate | CaptureKind::FfnGroupOmission => {
+                !matches!(sequence.split.as_str(), "fit" | "development")
+            }
+            CaptureKind::RefitAFfn => {
+                !matches!(sequence.split.as_str(), "fit" | "development")
+                    || !matches!(
+                        sequence.label.as_deref(),
+                        None | Some("target" | "preserve")
+                    )
+            }
+        }
+        || sequence.token_ids.is_empty()
+        || sequence.capture_token_indices.is_empty()
+        || indices.len() != sequence.capture_token_indices.len()
+        || indices
+            .iter()
+            .any(|&index| index >= sequence.token_ids.len())
+        || sequence
+            .token_ids
+            .iter()
+            .any(|&token| usize::try_from(token).map_or(true, |token| token >= swift::VOCAB_SIZE))
+        || groups
+            .insert(&sequence.group_id, &sequence.split)
+            .is_some_and(|previous| previous != &sequence.split)
+    {
+        return Err(reject(
+            "invalid FFN probe sequence identity, split, label or token bounds",
+        ));
+    }
+    Ok((
+        sequence.token_ids.len(),
+        sequence.capture_token_indices.len(),
+    ))
+}
+
 fn validate(request: &Request) -> Result<Representation> {
     if request.schema_version != 1
         || !request.model_path.is_absolute()
@@ -461,57 +515,18 @@ fn validate(request: &Request) -> Result<Representation> {
     let mut fit_rows = 0;
     let mut development_rows = 0;
     for sequence in &request.sequences {
+        let (seq_tokens, seq_rows) =
+            validate_sequence_entry(sequence, request.capture_kind, &mut samples, &mut groups)?;
         tokens = tokens
-            .checked_add(sequence.token_ids.len())
+            .checked_add(seq_tokens)
             .ok_or_else(|| reject("token count overflow"))?;
         rows = rows
-            .checked_add(sequence.capture_token_indices.len())
+            .checked_add(seq_rows)
             .ok_or_else(|| reject("capture count overflow"))?;
-        let indices = sequence
-            .capture_token_indices
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        if !is_capture_id(&sequence.sample_id)
-            || !is_capture_id(&sequence.group_id)
-            || !samples.insert(&sequence.sample_id)
-            || match request.capture_kind {
-                CaptureKind::HiddenPatch => {
-                    !matches!(sequence.split.as_str(), "fit" | "holdout")
-                        || !matches!(sequence.label.as_deref(), Some("target" | "preserve"))
-                }
-                CaptureKind::FfnSurrogate | CaptureKind::FfnGroupOmission => {
-                    !matches!(sequence.split.as_str(), "fit" | "development")
-                }
-                CaptureKind::RefitAFfn => {
-                    !matches!(sequence.split.as_str(), "fit" | "development")
-                        || !matches!(
-                            sequence.label.as_deref(),
-                            None | Some("target" | "preserve")
-                        )
-                }
-            }
-            || sequence.token_ids.is_empty()
-            || sequence.capture_token_indices.is_empty()
-            || indices.len() != sequence.capture_token_indices.len()
-            || indices
-                .iter()
-                .any(|&index| index >= sequence.token_ids.len())
-            || sequence.token_ids.iter().any(|&token| {
-                usize::try_from(token).map_or(true, |token| token >= swift::VOCAB_SIZE)
-            })
-            || groups
-                .insert(&sequence.group_id, &sequence.split)
-                .is_some_and(|previous| previous != &sequence.split)
-        {
-            return Err(reject(
-                "invalid FFN probe sequence identity, split, label or token bounds",
-            ));
-        }
         if sequence.split == "fit" {
-            fit_rows += sequence.capture_token_indices.len();
+            fit_rows += seq_rows;
         } else if sequence.split == "development" {
-            development_rows += sequence.capture_token_indices.len();
+            development_rows += seq_rows;
         }
     }
     if tokens > MAX_TOKENS

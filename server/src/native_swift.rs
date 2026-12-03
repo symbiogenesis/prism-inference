@@ -120,6 +120,10 @@ pub(crate) fn parse_canonical_request(
     )
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Independent capability flags keep request-parsing call sites concise and explicit."
+)]
 pub(crate) fn parse_canonical_request_with_residual_defaults(
     value: &serde_json::Value,
     has_multi_rank: bool,

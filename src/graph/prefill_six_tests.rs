@@ -117,7 +117,11 @@ impl Harness {
         })
     }
 
-    fn run(&mut self, arithmetic: Arithmetic, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    fn run(
+        &mut self,
+        arithmetic: Arithmetic,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+    ) -> Result<()> {
         let mut frequencies_ready = false;
         full_attention_tile(
             &self.weights,

@@ -5108,7 +5108,7 @@ impl Qwen35 {
         grid_width: usize,
         grid_height: usize,
         mut logits: Option<&mut Vec<f32>>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         if let Some(buffer) = logits.as_deref_mut() {
             buffer.clear();
@@ -7332,14 +7332,18 @@ impl Decoder for Qwen35 {
     fn ingest(&mut self, token: u32) -> Result<()> {
         self.evaluate_token_into(token, None)
     }
-    fn ingest_block(&mut self, tokens: &[u32], check: &dyn Fn() -> Result<()>) -> Result<()> {
+    fn ingest_block(
+        &mut self,
+        tokens: &[u32],
+        check: &(impl Fn() -> Result<()> + ?Sized),
+    ) -> Result<()> {
         self.ingest_prefill_block(tokens, check)
     }
     fn ingest_block_and_evaluate_last_into(
         &mut self,
         tokens: &[u32],
         output: &mut Vec<f32>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         self.ingest_prefill_block_and_evaluate_last_into(tokens, output, check)
     }
@@ -7347,7 +7351,7 @@ impl Decoder for Qwen35 {
         &mut self,
         tokens: &[u32],
         output: &'a mut Vec<f32>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<crate::sampling::FiniteLogits<'a>> {
         self.ingest_block_and_evaluate_last_into(tokens, output, check)?;
         // ingest_prefill_block_and_evaluate_last_into validates complete finite
@@ -7361,7 +7365,7 @@ impl Decoder for Qwen35 {
         &mut self,
         tokens: &[u32],
         output: &mut Vec<Vec<f32>>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         self.evaluate_verification_block(tokens, output, check)
     }
@@ -7371,7 +7375,7 @@ impl Decoder for Qwen35 {
         grid_width: usize,
         grid_height: usize,
         logits: Option<&mut Vec<f32>>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         Self::evaluate_image_chunk(self, embeddings, grid_width, grid_height, logits, check)
     }
@@ -7386,7 +7390,7 @@ impl Decoder for Qwen35 {
         carried_tokens: &[u32],
         tokens: &[u32],
         output: &mut Vec<Vec<f32>>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         Self::evaluate_verification_block_folded(self, carried_tokens, tokens, output, check)
     }
@@ -7399,7 +7403,10 @@ impl Decoder for Qwen35 {
     fn supports_folded_correction(&self) -> bool {
         self.projection_executor.is_none() && Self::supports_folded_verification(self)
     }
-    fn flush_folded_verification(&mut self, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    fn flush_folded_verification(
+        &mut self,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+    ) -> Result<()> {
         Self::flush_folded_verification(self, check)
     }
     fn discard_folded_verification(&mut self) {

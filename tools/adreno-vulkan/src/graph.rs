@@ -7950,7 +7950,7 @@ impl Decoder for VulkanBatchedGraphExecutor {
     fn ingest_block(
         &mut self,
         tokens: &[u32],
-        check: &dyn Fn() -> RuntimeResult<()>,
+        check: &(impl Fn() -> RuntimeResult<()> + ?Sized),
     ) -> RuntimeResult<()> {
         if tokens.is_empty()
             || tokens.len() > MAX_PREFILL_BLOCK_TOKENS

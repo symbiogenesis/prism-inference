@@ -10,7 +10,7 @@ use crate::speculative::{
 };
 use std::time::Duration;
 
-struct SampledSuffixEffects<'a, S, E> {
+struct SampledSuffixEffects<'a, S: ?Sized, E> {
     sampler: &'a mut S,
     emit: E,
 }
@@ -125,7 +125,7 @@ impl<D: Decoder> Runtime<D> {
         prefill: Prefill,
         suffix_config: SuffixDraftConfig,
         gate_config: AdaptiveGateConfig,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         sampler: &mut S,
         emit: impl FnMut(u32) -> Result<()>,
     ) -> Result<(Completion, SpeculativeStats)> {
@@ -156,8 +156,12 @@ impl<D: Decoder> Runtime<D> {
         prefill: Prefill,
         suffix_config: SuffixDraftConfig,
         gate_config: AdaptiveGateConfig,
-        check: &impl Fn() -> Result<()>,
-        effects: &mut SampledSuffixEffects<'_, impl Sampler, impl FnMut(u32) -> Result<()>>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+        effects: &mut SampledSuffixEffects<
+            '_,
+            impl Sampler + ?Sized,
+            impl FnMut(u32) -> Result<()>,
+        >,
     ) -> Result<(Completion, SpeculativeStats)> {
         if self.faulted {
             return Err(invalid(
@@ -251,8 +255,12 @@ impl<D: Decoder> Runtime<D> {
         prefill: Prefill,
         suffix_config: SuffixDraftConfig,
         gate_config: AdaptiveGateConfig,
-        check: &impl Fn() -> Result<()>,
-        effects: &mut SampledSuffixEffects<'_, impl Sampler, impl FnMut(u32) -> Result<()>>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+        effects: &mut SampledSuffixEffects<
+            '_,
+            impl Sampler + ?Sized,
+            impl FnMut(u32) -> Result<()>,
+        >,
         prompt_end: &mut PromptEndCapture<'_, D::Checkpoint>,
     ) -> Result<(Completion, SpeculativeStats)> {
         check()?;
@@ -476,7 +484,7 @@ impl<D: Decoder> Runtime<D> {
     fn evaluate_committed_anchor(
         &mut self,
         token: u32,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         check()?;
         let mut rows = self.take_batch_rows(1)?;
@@ -517,7 +525,7 @@ impl<D: Decoder> Runtime<D> {
         &mut self,
         pending_anchor: &mut Option<u32>,
         carried_tokens: &mut Vec<u32>,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         stats: &mut SpeculativeStats,
         gate: &mut AdaptiveSpeculationGate,
     ) -> Result<()> {
@@ -572,7 +580,7 @@ impl<D: Decoder> Runtime<D> {
         &mut self,
         carried_tokens: &[u32],
         block: &[u32],
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<Vec<Vec<f32>>> {
         check()?;
         let mut rows = self.take_batch_rows(block.len())?;
@@ -611,8 +619,12 @@ impl<D: Decoder> Runtime<D> {
         block: &[u32],
         anchor_len: usize,
         options: &Generation,
-        check: &impl Fn() -> Result<()>,
-        effects: &mut SampledSuffixEffects<'_, impl Sampler, impl FnMut(u32) -> Result<()>>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+        effects: &mut SampledSuffixEffects<
+            '_,
+            impl Sampler + ?Sized,
+            impl FnMut(u32) -> Result<()>,
+        >,
         stats: &mut SpeculativeStats,
         gate: &mut AdaptiveSpeculationGate,
     ) -> Result<(SampledRound, usize)> {
@@ -769,8 +781,8 @@ impl<D: Decoder> Runtime<D> {
 
     fn sampled_suffix_token(
         &self,
-        check: &impl Fn() -> Result<()>,
-        sampler: &mut impl Sampler,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+        sampler: &mut (impl Sampler + ?Sized),
     ) -> Result<u32> {
         check()?;
         let token = sampler.sample_finite(FiniteLogits::from_validated(&self.logits)?)?;
@@ -785,8 +797,8 @@ impl<D: Decoder> Runtime<D> {
 
     fn sampled_suffix_emit(
         token: u32,
-        check: &impl Fn() -> Result<()>,
-        emit: &mut impl FnMut(u32) -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+        emit: &mut (impl FnMut(u32) -> Result<()> + ?Sized),
     ) -> Result<()> {
         check()?;
         emit(token)?;
@@ -796,8 +808,12 @@ impl<D: Decoder> Runtime<D> {
     fn sampled_suffix_single(
         &mut self,
         options: &Generation,
-        check: &impl Fn() -> Result<()>,
-        effects: &mut SampledSuffixEffects<'_, impl Sampler, impl FnMut(u32) -> Result<()>>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+        effects: &mut SampledSuffixEffects<
+            '_,
+            impl Sampler + ?Sized,
+            impl FnMut(u32) -> Result<()>,
+        >,
         stats: &mut SpeculativeStats,
     ) -> Result<bool> {
         let token = self.sampled_suffix_token(check, effects.sampler)?;
@@ -835,7 +851,7 @@ impl<D: Decoder> Runtime<D> {
     fn prepare_sampled_suffix_batch(
         &mut self,
         draft: &[u32],
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         reserved: usize,
     ) -> Result<PreparedSuffixBatch<D::Checkpoint>> {
         if draft.len() < 2 || draft.len() > self.decoder.batched_evaluation_capacity() {
@@ -864,8 +880,12 @@ impl<D: Decoder> Runtime<D> {
         &mut self,
         draft: &[u32],
         options: &Generation,
-        check: &impl Fn() -> Result<()>,
-        effects: &mut SampledSuffixEffects<'_, impl Sampler, impl FnMut(u32) -> Result<()>>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+        effects: &mut SampledSuffixEffects<
+            '_,
+            impl Sampler + ?Sized,
+            impl FnMut(u32) -> Result<()>,
+        >,
         stats: &mut SpeculativeStats,
         reserved: usize,
     ) -> Result<(SampledRound, usize)> {
@@ -972,7 +992,7 @@ impl<D: Decoder> Runtime<D> {
         &mut self,
         checkpoint: Snapshot<D::Checkpoint>,
         accepted: &[u32],
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         let Snapshot {
             state,
@@ -1076,7 +1096,7 @@ mod tests {
             &mut self,
             tokens: &[u32],
             rows: &mut Vec<Vec<f32>>,
-            check: &dyn Fn() -> Result<()>,
+            check: &(impl Fn() -> Result<()> + ?Sized),
         ) -> Result<()> {
             self.batches += 1;
             rows.clear();
@@ -1712,7 +1732,7 @@ mod tests {
             carried_tokens: &[u32],
             tokens: &[u32],
             output: &mut Vec<Vec<f32>>,
-            _check: &dyn Fn() -> Result<()>,
+            _check: &(impl Fn() -> Result<()> + ?Sized),
         ) -> Result<()> {
             if !self.pending.is_empty() {
                 return Err(invalid("folded block already pending commit"));
@@ -1765,7 +1785,10 @@ mod tests {
             Ok(())
         }
 
-        fn flush_folded_verification(&mut self, _check: &dyn Fn() -> Result<()>) -> Result<()> {
+        fn flush_folded_verification(
+            &mut self,
+            _check: &(impl Fn() -> Result<()> + ?Sized),
+        ) -> Result<()> {
             if !self.pending.is_empty() {
                 return Err(invalid("cannot flush uncommitted folded block"));
             }

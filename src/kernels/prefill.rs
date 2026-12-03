@@ -295,7 +295,7 @@ impl ProjectionTile {
         inputs: &[Vec<f32>],
         outputs: &mut [Vec<f32>],
         pinned: bool,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         self.project_with_previous(None, tensor, inputs, outputs, pinned, check)
     }
@@ -307,7 +307,7 @@ impl ProjectionTile {
         inputs: &[Vec<f32>],
         outputs: &mut [Vec<f32>],
         pinned: bool,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         self.project_group_internal(previous, &[tensor], inputs, &mut [outputs], pinned, check)
     }
@@ -342,7 +342,7 @@ impl ProjectionTile {
         inputs: &[Vec<f32>],
         outputs: &mut [&mut [Vec<f32>]],
         pinned: bool,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         if !Self::supports_siblings(tensors) || tensors.len() != outputs.len() {
             for group in outputs {
@@ -367,7 +367,7 @@ impl ProjectionTile {
         inputs: &[Vec<f32>],
         all_outputs: &mut [&mut [Vec<f32>]],
         pinned: bool,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         let tensor = tensors[0];
         for group in all_outputs.iter_mut() {

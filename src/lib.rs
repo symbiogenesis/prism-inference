@@ -226,7 +226,11 @@ pub trait Decoder {
     /// # Errors
     /// Rejects blocks beyond [`MAX_PREFILL_BLOCK_TOKENS`], invalid tokens,
     /// cancellation/deadline checks, and any underlying ingestion error.
-    fn ingest_block(&mut self, tokens: &[u32], check: &dyn Fn() -> Result<()>) -> Result<()> {
+    fn ingest_block(
+        &mut self,
+        tokens: &[u32],
+        check: &(impl Fn() -> Result<()> + ?Sized),
+    ) -> Result<()> {
         if tokens.is_empty()
             || tokens.len() > MAX_PREFILL_BLOCK_TOKENS
             || tokens
@@ -259,7 +263,7 @@ pub trait Decoder {
         &mut self,
         tokens: &[u32],
         output: &mut Vec<f32>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         if tokens.is_empty()
             || tokens.len() > MAX_PREFILL_BLOCK_TOKENS
@@ -309,7 +313,7 @@ pub trait Decoder {
         &mut self,
         tokens: &[u32],
         output: &'a mut Vec<f32>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<sampling::FiniteLogits<'a>> {
         if let Err(error) = self.ingest_block_and_evaluate_last_into(tokens, output, check) {
             output.clear();
@@ -351,7 +355,7 @@ pub trait Decoder {
         &mut self,
         _tokens: &[u32],
         output: &mut Vec<Vec<f32>>,
-        _check: &dyn Fn() -> Result<()>,
+        _check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         output.clear();
         Err(invalid("batched decoder evaluation is not selected"))
@@ -372,7 +376,7 @@ pub trait Decoder {
         _grid_width: usize,
         _grid_height: usize,
         logits: Option<&mut Vec<f32>>,
-        _check: &dyn Fn() -> Result<()>,
+        _check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         if let Some(buffer) = logits {
             buffer.clear();
@@ -422,7 +426,7 @@ pub trait Decoder {
         carried_tokens: &[u32],
         tokens: &[u32],
         output: &mut Vec<Vec<f32>>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         if !carried_tokens.is_empty() {
             self.evaluate_batch_into(carried_tokens, output, check)?;
@@ -463,7 +467,10 @@ pub trait Decoder {
     ///
     /// # Errors
     /// Rejects pending uncommitted verification state or replay execution failures.
-    fn flush_folded_verification(&mut self, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    fn flush_folded_verification(
+        &mut self,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+    ) -> Result<()> {
         let _ = check;
         Ok(())
     }

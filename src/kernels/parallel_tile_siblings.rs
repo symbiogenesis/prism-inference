@@ -27,7 +27,7 @@ impl RowParallelism {
         row_bytes: usize,
         outputs: &mut [&mut [Vec<f32>]],
         decoded_blocks: &mut u64,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         dot_eight: impl Fn([&[u8]; 8], &mut u64) -> Result<[[f32; TOKENS]; 8]> + Sync,
         dot_four: impl Fn([&[u8]; 4], &mut u64) -> Result<[[f32; TOKENS]; 4]> + Sync,
         dot: impl Fn(&[u8], &mut u64) -> Result<[f32; TOKENS]> + Sync,

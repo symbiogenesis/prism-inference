@@ -161,7 +161,7 @@ mod platform {
         fn ingest_block(
             &mut self,
             tokens: &[u32],
-            check: &dyn Fn() -> RuntimeResult<()>,
+            check: &(impl Fn() -> RuntimeResult<()> + ?Sized),
         ) -> RuntimeResult<()> {
             let mut inner = self
                 .shared
@@ -174,7 +174,7 @@ mod platform {
             &mut self,
             tokens: &[u32],
             output: &mut Vec<f32>,
-            check: &dyn Fn() -> RuntimeResult<()>,
+            check: &(impl Fn() -> RuntimeResult<()> + ?Sized),
         ) -> RuntimeResult<()> {
             Self::ingest_block_and_evaluate_last_into(self, tokens, output, check)
         }
@@ -189,7 +189,7 @@ mod platform {
             &mut self,
             tokens: &[u32],
             output: &mut Vec<Vec<f32>>,
-            check: &dyn Fn() -> RuntimeResult<()>,
+            check: &(impl Fn() -> RuntimeResult<()> + ?Sized),
         ) -> RuntimeResult<()> {
             let mut inner = self
                 .shared
@@ -228,7 +228,7 @@ mod platform {
             &self,
             tokens: &[u32],
             output: &mut Vec<f32>,
-            check: &dyn Fn() -> RuntimeResult<()>,
+            check: &(impl Fn() -> RuntimeResult<()> + ?Sized),
         ) -> RuntimeResult<()> {
             let mut inner = self
                 .shared

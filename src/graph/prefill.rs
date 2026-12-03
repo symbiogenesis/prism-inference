@@ -638,7 +638,7 @@ impl Qwen35 {
         &mut self,
         tokens: &[u32],
         output: &mut Vec<Vec<f32>>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         if self.has_pending_folded_verification() {
             output.clear();
@@ -807,7 +807,7 @@ impl Qwen35 {
         carried_tokens: &[u32],
         tokens: &[u32],
         output: &mut Vec<Vec<f32>>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         let has_carried_tape = self.validate_folded_block_inputs(carried_tokens, tokens, output)?;
         if !has_carried_tape && !carried_tokens.is_empty() {
@@ -1035,7 +1035,7 @@ impl Qwen35 {
 
     pub(super) fn flush_folded_verification(
         &mut self,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         if !self.state_consistent {
             return Err(invalid(
@@ -1144,7 +1144,7 @@ impl Qwen35 {
     pub(super) fn ingest_prefill_block(
         &mut self,
         tokens: &[u32],
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         let mut executor = self.projection_executor.take();
         let prefill_executor = if self.tiled_prefill.is_some() {
@@ -1194,7 +1194,7 @@ impl Qwen35 {
         &mut self,
         tokens: &[u32],
         output: &mut Vec<f32>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         let mut executor = self.projection_executor.take();
         let use_executor_on_tiles = executor
@@ -1215,7 +1215,7 @@ impl Qwen35 {
         &mut self,
         tokens: &[u32],
         output: &mut Vec<f32>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
         use_executor_on_tiles: bool,
     ) -> Result<()> {
@@ -1304,7 +1304,7 @@ impl Qwen35 {
     pub(super) fn ingest_prefill_block_with_executor(
         &mut self,
         tokens: &[u32],
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
     ) -> Result<()> {
         self.validate_prefill_block_bounds(tokens)?;
@@ -1344,7 +1344,7 @@ impl Qwen35 {
         &self,
         tokens: &[u32],
         tile: &mut TiledPrefill,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         let count = tokens.len();
         if count > 1 && tile.projector.row_parallelism().workers() > 1 {
@@ -1457,7 +1457,7 @@ impl Qwen35 {
         start: usize,
         end: usize,
         mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<bool> {
         let post_norm_reuse = add_normalize_for_tile_into(
             transforms,
@@ -1594,7 +1594,7 @@ impl Qwen35 {
         tile: &mut TiledPrefill,
         folded_tape: Option<&mut gdn::FoldedRecurrentLayerTape>,
         mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         let first_attn_target = match &layer.attention {
             Attention::Recurrent(weights) => &weights.qkv,
@@ -1756,7 +1756,7 @@ impl Qwen35 {
         tile: &mut TiledPrefill,
         folded_tape: Option<&mut gdn::FoldedRecurrentLayerTape>,
         mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         Self::run_full_tile_attention(
             geometry,
@@ -1825,7 +1825,7 @@ impl Qwen35 {
         end: usize,
         logits: &mut [Vec<f32>],
         executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         if let super::OutputHead::Plain(output_tensor) = output_head {
             let reuse = normalize_or_add_tile_into(
@@ -1955,7 +1955,7 @@ impl Qwen35 {
         tile: &mut TiledPrefill,
         mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
         use_executor_on_tiles: bool,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         let last_tok = count - 1;
         let first_attn_target = match &layer.attention {
@@ -2327,7 +2327,7 @@ impl Qwen35 {
         pending_residual: &mut bool,
         tile: &mut TiledPrefill,
         executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         let first_attn_target = match &layer.attention {
             Attention::Recurrent(weights) => &weights.qkv,
@@ -2410,7 +2410,7 @@ impl Qwen35 {
     fn ingest_cpu_tile_and_evaluate_last(
         &mut self,
         tokens: &[u32],
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         tile: &mut TiledPrefill,
         mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
         use_executor_on_tiles: bool,
@@ -2529,7 +2529,7 @@ impl Qwen35 {
     fn ingest_cpu_tile_with_folded(
         &mut self,
         tokens: &[u32],
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         tile: &mut TiledPrefill,
         mut folded: Option<&mut FoldedVerificationState>,
         mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
@@ -2846,7 +2846,7 @@ fn step_recurrent_state_only_conv(
     convolution: &mut [f32],
     tile: &mut TiledPrefill,
     count: usize,
-    check: &dyn Fn() -> Result<()>,
+    check: &(impl Fn() -> Result<()> + ?Sized),
 ) -> Result<bool> {
     let width = geometry.ssm_head;
     let hist_width = geometry.convolution - 1;
@@ -3091,7 +3091,7 @@ fn recurrent_state_only_tile<'a>(
     projection_scratch: &mut crate::kernels::MatvecScratch,
     previous_norm: TileReuse<'a>,
     count: usize,
-    check: &dyn Fn() -> Result<()>,
+    check: &(impl Fn() -> Result<()> + ?Sized),
     tile: &mut TiledPrefill,
     mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
 ) -> Result<()> {
@@ -3184,7 +3184,7 @@ fn full_attention_kv_only_tile(
     keys: &mut KvCache,
     values: &mut KvCache,
     tile: &mut TiledPrefill,
-    check: &dyn Fn() -> Result<()>,
+    check: &(impl Fn() -> Result<()> + ?Sized),
 ) -> Result<()> {
     check()?;
     if !*frequencies_ready {
@@ -3924,7 +3924,7 @@ fn full_attention_tile(
     adapter_scratch: &mut AdapterScratch,
     attention_scratch: &mut super::AttentionScratch,
     tile: &mut TiledPrefill,
-    check: &dyn Fn() -> Result<()>,
+    check: &(impl Fn() -> Result<()> + ?Sized),
 ) -> Result<()> {
     check()?;
     if !*frequencies_ready {
@@ -4817,7 +4817,7 @@ fn project_tile_pair<'a>(
     transformed: &mut [Vec<f32>],
     projector: &mut ProjectionTile,
     mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
-    check: &dyn Fn() -> Result<()>,
+    check: &(impl Fn() -> Result<()> + ?Sized),
 ) -> Result<TileReuse<'a>> {
     if let Some(exec) = executor.as_deref_mut()
         && matches!(tensors[0].kind, 142 | 143)
@@ -4959,7 +4959,7 @@ fn try_project_tile_ffn_chain(
     transformed: &mut [Vec<f32>],
     projector: &ProjectionTile,
     executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
-    check: &dyn Fn() -> Result<()>,
+    check: &(impl Fn() -> Result<()> + ?Sized),
 ) -> Result<bool> {
     let [gate, up, down] = tensors;
     let Some(hadamard_block) = transforms.ffn_chain_hadamard_block_for(down) else {
@@ -5035,7 +5035,7 @@ fn project_tile_ffn_swiglu<'a>(
     transformed: &mut [Vec<f32>],
     projector: &mut ProjectionTile,
     mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
-    check: &dyn Fn() -> Result<()>,
+    check: &(impl Fn() -> Result<()> + ?Sized),
 ) -> Result<TileReuse<'a>> {
     if !adapters.affects_any(&[gate, up])
         && !transforms.is_compacted_down(down)
@@ -5245,7 +5245,7 @@ fn project_tile_triple<'a>(
     transformed: &mut [Vec<f32>],
     projector: &mut ProjectionTile,
     mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
-    check: &dyn Fn() -> Result<()>,
+    check: &(impl Fn() -> Result<()> + ?Sized),
 ) -> Result<TileReuse<'a>> {
     if let Some(exec) = executor.as_deref_mut()
         && matches!(tensors[0].kind, 142 | 143)
@@ -5410,7 +5410,7 @@ fn project_tile<'a>(
     transformed: &mut [Vec<f32>],
     projector: &mut ProjectionTile,
     mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
-    check: &dyn Fn() -> Result<()>,
+    check: &(impl Fn() -> Result<()> + ?Sized),
 ) -> Result<TileReuse<'a>> {
     if let Some(tw) = transforms.trellis_weight(&tensor.name) {
         if let Some(exec) = executor.as_deref_mut()

@@ -31,7 +31,7 @@ impl<D: Decoder> Runtime<D> {
         draft: &[u32],
         limits: VerificationLimits<'_>,
         rollback: &Snapshot<D::Checkpoint>,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<(Vec<u32>, SpeculativeStats)> {
         let allow_bonus = draft.len() < limits.max_new_tokens;
         let max_advance = draft.len() + usize::from(allow_bonus);
@@ -192,7 +192,7 @@ mod tests {
             &mut self,
             tokens: &[u32],
             rows: &mut Vec<Vec<f32>>,
-            check: &dyn Fn() -> Result<()>,
+            check: &(impl Fn() -> Result<()> + ?Sized),
         ) -> Result<()> {
             rows.clear();
             for &token in tokens {

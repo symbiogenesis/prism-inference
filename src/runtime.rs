@@ -27,7 +27,7 @@ const MARCONI_UTILITY_SCALE: u128 = 1_000_000;
 const AUTO_PREFIX_BOUNDARY_MIN_TOKENS: usize = 32;
 const AUTO_PREFIX_BOUNDARY_TOLERANCE_TOKENS: usize = 16;
 
-struct GenerationEffects<'a, S, E> {
+struct GenerationEffects<'a, S: ?Sized, E> {
     sampler: &'a mut S,
     emit: E,
     timings: Option<&'a mut GenerationTimings>,
@@ -911,7 +911,7 @@ impl<D: Decoder> Runtime<D> {
         &mut self,
         prefix: &[u32],
         prefill: Prefill,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<usize> {
         if self.faulted {
             return Err(invalid(
@@ -1379,7 +1379,7 @@ impl<D: Decoder> Runtime<D> {
         prompt: &[u32],
         options: &Generation,
         prefill: Prefill,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         emit: impl FnMut(u32) -> Result<()>,
     ) -> Result<Completion> {
         self.generate_sampled_checked(prompt, options, prefill, check, &mut Greedy, emit)
@@ -1390,7 +1390,7 @@ impl<D: Decoder> Runtime<D> {
         prompt: &[u32],
         options: &Generation,
         prefill: Prefill,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         sampler: &mut S,
         emit: impl FnMut(u32) -> Result<()>,
     ) -> Result<Completion> {
@@ -1417,7 +1417,7 @@ impl<D: Decoder> Runtime<D> {
         chunks: &[MultimodalChunk<'_>],
         options: &Generation,
         prefill: Prefill,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         mut effects: GenerationEffects<
             '_,
             S,
@@ -1483,10 +1483,10 @@ impl<D: Decoder> Runtime<D> {
         chunks: &[MultimodalChunk<'_>],
         options: &Generation,
         prefill: Prefill,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         effects: &mut GenerationEffects<
             '_,
-            impl Sampler,
+            impl Sampler + ?Sized,
             impl FnMut(u32, Option<TokenConfidence>) -> Result<()>,
         >,
     ) -> Result<Completion> {
@@ -1658,7 +1658,7 @@ impl<D: Decoder> Runtime<D> {
     fn finish_capture(
         &mut self,
         bytes: usize,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<Snapshot<D::Checkpoint>> {
         let tokens = try_copy_slice(&self.tokens)?;
         let media_spans = try_copy_slice(&self.media_spans)?;
@@ -1697,7 +1697,7 @@ impl<D: Decoder> Runtime<D> {
     fn capture_transient(
         &mut self,
         reserved: usize,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<Snapshot<D::Checkpoint>> {
         let bytes = self.snapshot_bytes()?;
         let retained = self.retained_reusable_bytes()?;
@@ -1755,7 +1755,7 @@ impl<D: Decoder> Runtime<D> {
     fn capture_reusable(
         &mut self,
         reserved: usize,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<Snapshot<D::Checkpoint>> {
         let bytes = self.snapshot_bytes()?;
         let prompt_end_bytes = self
@@ -1788,7 +1788,7 @@ impl<D: Decoder> Runtime<D> {
     fn capture(
         &mut self,
         reserved: usize,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<Snapshot<D::Checkpoint>> {
         self.capture_reusable(reserved, check)
     }
@@ -1797,7 +1797,7 @@ impl<D: Decoder> Runtime<D> {
         &mut self,
         prompt: &[u32],
         capture: &mut PromptEndCapture<'_, D::Checkpoint>,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         self.maybe_capture_prompt_end_with_spans(prompt, &[], capture, &mut None, check)
     }
@@ -1808,7 +1808,7 @@ impl<D: Decoder> Runtime<D> {
         spans: &[MediaSpan],
         capture: &mut PromptEndCapture<'_, D::Checkpoint>,
         timings: &mut Option<&mut GenerationTimings>,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         if !self.retain_prompt_end
             || self
@@ -1937,7 +1937,7 @@ impl<D: Decoder> Runtime<D> {
     fn prepare_prompt_prefix(
         &mut self,
         prompt: &[u32],
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<usize> {
         let (reused, _) = self.prepare_prompt_prefix_with_media(prompt, &[], true, None, check)?;
         Ok(reused)
@@ -1969,7 +1969,7 @@ impl<D: Decoder> Runtime<D> {
         &mut self,
         snapshot_idx: Option<usize>,
         from_prompt_end: bool,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         let Some(snapshot) = (match snapshot_idx {
             Some(index) => self.checkpoints.get(index),
@@ -2095,7 +2095,7 @@ impl<D: Decoder> Runtime<D> {
         incoming_spans: &[MediaSpan],
         require_logits: bool,
         requested_boundary: Option<usize>,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<(usize, Option<usize>)> {
         let best_common = if self.limits.checkpoints >= 2 && requested_boundary.is_none() {
             self.longest_shared_prefix_with_media(prompt, incoming_spans)
@@ -2187,7 +2187,7 @@ impl<D: Decoder> Runtime<D> {
     fn write_logits_with<F>(
         &mut self,
         reserve_tokens: usize,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         eval: F,
     ) -> Result<()>
     where
@@ -2250,7 +2250,7 @@ impl<D: Decoder> Runtime<D> {
         Ok(())
     }
 
-    fn evaluate(&mut self, token: u32, check: &impl Fn() -> Result<()>) -> Result<()> {
+    fn evaluate(&mut self, token: u32, check: &(impl Fn() -> Result<()> + ?Sized)) -> Result<()> {
         self.write_logits_with(1, check, |decoder, output| {
             decoder.evaluate_finite_into(token, output)
         })?;
@@ -2261,7 +2261,7 @@ impl<D: Decoder> Runtime<D> {
     fn ingest_block_and_evaluate_last(
         &mut self,
         tokens: &[u32],
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         self.write_logits_with(tokens.len(), check, |decoder, output| {
             decoder.ingest_block_and_evaluate_last_finite_into(tokens, output, check)
@@ -2270,7 +2270,11 @@ impl<D: Decoder> Runtime<D> {
         Ok(())
     }
 
-    fn ingest_block(&mut self, tokens: &[u32], check: &impl Fn() -> Result<()>) -> Result<()> {
+    fn ingest_block(
+        &mut self,
+        tokens: &[u32],
+        check: &(impl Fn() -> Result<()> + ?Sized),
+    ) -> Result<()> {
         check()?;
         let tokens_cap_before = self.tokens.capacity();
         self.tokens.try_reserve(tokens.len())?;
@@ -2295,7 +2299,7 @@ impl<D: Decoder> Runtime<D> {
         prompt_slice: &[u32],
         chunk: &MultimodalChunk<'_>,
         want_logits: bool,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         check()?;
         let tokens_cap_before = self.tokens.capacity();
@@ -2389,7 +2393,7 @@ impl<D: Decoder> Runtime<D> {
         chunks: &[MultimodalChunk<'_>],
         prefill: Prefill,
         timings: &mut Option<&mut GenerationTimings>,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         let mut cursor = start;
         for chunk in chunks
@@ -2532,7 +2536,7 @@ impl<D: Decoder> Runtime<D> {
         prefill: Prefill,
         timings: &mut Option<&mut GenerationTimings>,
         boundary_capture: &mut BoundaryCapture<'_, D::Checkpoint>,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         let incoming_spans: Vec<MediaSpan> = if chunks.is_empty() {
             Vec::new()
@@ -2579,6 +2583,7 @@ impl<D: Decoder> Runtime<D> {
 
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "Text and multimodal execution share one guarded transaction sequence."
     )]
     fn generate_from_prompt(
@@ -2587,10 +2592,10 @@ impl<D: Decoder> Runtime<D> {
         chunks: &[MultimodalChunk<'_>],
         options: &Generation,
         prefill: Prefill,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         effects: &mut GenerationEffects<
             '_,
-            impl Sampler,
+            impl Sampler + ?Sized,
             impl FnMut(u32, Option<TokenConfidence>) -> Result<()>,
         >,
         prompt_end: &mut PromptEndCapture<'_, D::Checkpoint>,
@@ -2904,7 +2909,7 @@ impl<D: Decoder> Runtime<D> {
         limits: VerificationLimits<'_>,
         allow_bonus: bool,
         max_advance: usize,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<(Vec<u32>, SpeculativeStats)> {
         let mut stats = SpeculativeStats::default();
         let mut committed = Vec::new();
@@ -2974,7 +2979,7 @@ impl<D: Decoder> Runtime<D> {
         options: &Generation,
         prefill: Prefill,
         suffix_config: SuffixDraftConfig,
-        check: &impl Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
         mut emit: impl FnMut(u32) -> Result<()>,
     ) -> Result<(Completion, SpeculativeStats)> {
         if self.faulted {
@@ -3064,8 +3069,8 @@ impl<D: Decoder> Runtime<D> {
         options: &Generation,
         prefill: Prefill,
         suffix_config: SuffixDraftConfig,
-        check: &impl Fn() -> Result<()>,
-        emit: &mut impl FnMut(u32) -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+        emit: &mut (impl FnMut(u32) -> Result<()> + ?Sized),
         prompt_end: &mut PromptEndCapture<'_, D::Checkpoint>,
         boundary_capture: &mut BoundaryCapture<'_, D::Checkpoint>,
     ) -> Result<(Completion, SpeculativeStats)> {
@@ -3164,8 +3169,8 @@ impl<D: Decoder> Runtime<D> {
         &mut self,
         draft: &[u32],
         options: &Generation,
-        check: &impl Fn() -> Result<()>,
-        emit: &mut impl FnMut(u32) -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+        emit: &mut (impl FnMut(u32) -> Result<()> + ?Sized),
         completion: &mut Completion,
         stats: &mut SpeculativeStats,
     ) -> Result<bool> {
@@ -4235,7 +4240,7 @@ mod recycling_tests {
             &mut self,
             tokens: &[u32],
             output: &mut Vec<Vec<f32>>,
-            check: &dyn Fn() -> Result<()>,
+            check: &(impl Fn() -> Result<()> + ?Sized),
         ) -> Result<()> {
             output.truncate(tokens.len());
             while output.len() < tokens.len() {
@@ -4430,7 +4435,7 @@ mod boundary_and_checkpoint_tests {
             &mut self,
             tokens: &[u32],
             output: &mut Vec<Vec<f32>>,
-            check: &dyn Fn() -> Result<()>,
+            check: &(impl Fn() -> Result<()> + ?Sized),
         ) -> Result<()> {
             output.truncate(tokens.len());
             while output.len() < tokens.len() {
@@ -4713,7 +4718,7 @@ mod boundary_and_checkpoint_tests {
             &mut self,
             tokens: &[u32],
             output: &mut Vec<Vec<f32>>,
-            check: &dyn Fn() -> Result<()>,
+            check: &(impl Fn() -> Result<()> + ?Sized),
         ) -> Result<()> {
             output.truncate(tokens.len());
             while output.len() < tokens.len() {
@@ -4929,7 +4934,11 @@ mod multimodal_tests {
             Ok(())
         }
 
-        fn ingest_block(&mut self, tokens: &[u32], check: &dyn Fn() -> Result<()>) -> Result<()> {
+        fn ingest_block(
+            &mut self,
+            tokens: &[u32],
+            check: &(impl Fn() -> Result<()> + ?Sized),
+        ) -> Result<()> {
             check()?;
             self.tokens.extend_from_slice(tokens);
             self.ops.push(Op::TextIngest(tokens.to_vec()));
@@ -4950,7 +4959,7 @@ mod multimodal_tests {
             grid_width: usize,
             grid_height: usize,
             logits: Option<&mut Vec<f32>>,
-            check: &dyn Fn() -> Result<()>,
+            check: &(impl Fn() -> Result<()> + ?Sized),
         ) -> Result<()> {
             check()?;
             self.image_calls += 1;
@@ -5573,7 +5582,11 @@ mod fused_prefill_eval_tests {
             Ok(())
         }
 
-        fn ingest_block(&mut self, tokens: &[u32], check: &dyn Fn() -> Result<()>) -> Result<()> {
+        fn ingest_block(
+            &mut self,
+            tokens: &[u32],
+            check: &(impl Fn() -> Result<()> + ?Sized),
+        ) -> Result<()> {
             check()?;
             self.ingest_blocks.push(tokens.to_vec());
             self.tokens.extend_from_slice(tokens);
@@ -5584,7 +5597,7 @@ mod fused_prefill_eval_tests {
             &mut self,
             tokens: &[u32],
             output: &mut Vec<f32>,
-            check: &dyn Fn() -> Result<()>,
+            check: &(impl Fn() -> Result<()> + ?Sized),
         ) -> Result<()> {
             check()?;
             self.fused_blocks.push(tokens.to_vec());

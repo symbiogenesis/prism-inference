@@ -1490,7 +1490,11 @@ impl Decoder for Scheduled {
     fn ingest(&mut self, token: u32) -> Result<()> {
         self.inner.ingest(token)
     }
-    fn ingest_block(&mut self, tokens: &[u32], check: &dyn Fn() -> Result<()>) -> Result<()> {
+    fn ingest_block(
+        &mut self,
+        tokens: &[u32],
+        check: &(impl Fn() -> Result<()> + ?Sized),
+    ) -> Result<()> {
         self.blocks.push(tokens.to_vec());
         // Exercise the actual trait fallback, including checks within a block.
         self.inner.ingest_block(tokens, check)
@@ -2024,7 +2028,7 @@ mod grammar_speculation {
             &mut self,
             tokens: &[u32],
             rows: &mut Vec<Vec<f32>>,
-            check: &dyn Fn() -> Result<()>,
+            check: &(impl Fn() -> Result<()> + ?Sized),
         ) -> Result<()> {
             self.batches += 1;
             rows.clear();

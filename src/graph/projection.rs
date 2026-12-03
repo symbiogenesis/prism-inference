@@ -418,7 +418,11 @@ impl Decoder for ProjectedQwen35<'_> {
     fn ingest(&mut self, token: u32) -> Result<()> {
         self.evaluate_token(token, None)
     }
-    fn ingest_block(&mut self, tokens: &[u32], check: &dyn Fn() -> Result<()>) -> Result<()> {
+    fn ingest_block(
+        &mut self,
+        tokens: &[u32],
+        check: &(impl Fn() -> Result<()> + ?Sized),
+    ) -> Result<()> {
         self.available()?;
         self.admit_work(tokens.len(), 0)?;
         let result =
@@ -431,7 +435,7 @@ impl Decoder for ProjectedQwen35<'_> {
         &mut self,
         tokens: &[u32],
         output: &mut Vec<f32>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         if let Err(error) = self.available() {
             output.clear();
@@ -464,7 +468,7 @@ impl Decoder for ProjectedQwen35<'_> {
         &mut self,
         tokens: &[u32],
         output: &'a mut Vec<f32>,
-        check: &dyn Fn() -> Result<()>,
+        check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<crate::sampling::FiniteLogits<'a>> {
         self.ingest_block_and_evaluate_last_into(tokens, output, check)?;
         crate::sampling::FiniteLogits::from_validated(output)

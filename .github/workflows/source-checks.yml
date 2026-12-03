@@ -32,6 +32,7 @@ jobs:
       probe: ${{ steps.select.outputs.probe }}
       parity: ${{ steps.select.outputs.parity }}
       audit: ${{ steps.select.outputs.audit }}
+      cross_check: ${{ steps.select.outputs.cross_check }}
     steps:
       - name: Require main source for exact efficiency qualification
         if: github.event_name == 'workflow_dispatch' && inputs.model_free == 'efficiency' && github.ref != 'refs/heads/main'
@@ -360,9 +361,54 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $audit = Join-Path $env:RUNNER_TEMP 'prism-cargo-audit/bin/cargo-audit'
           & $audit audit --file (Join-Path $env:GITHUB_WORKSPACE 'Cargo.lock') --deny yanked
+  cross-check:
+    needs: changes
+    if: needs.changes.outputs.cross_check == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    env:
+      CARGO_UNSTABLE_CHECKSUM_FRESHNESS: 'true'
+      CARGO_BUILD_FINGERPRINT: content
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        id: rust
+        with:
+          toolchain: nightly-2026-11-09-aarch64-unknown-linux-gnu
+      - name: Select external cross-check target storage
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/Prism-CrossCheck-Target" >> "$GITHUB_ENV"
+      - name: Reuse locked Cargo downloads
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Reuse only matching cross-check compiler outputs
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/Prism-CrossCheck-Target
+          key: prism-cross-check-v1-${{ steps.rust.outputs.image-identity }}-${{ steps.rust.outputs.compiler-identity }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/**', 'src/**', 'server/**', 'tests/**', 'tools/**', 'examples/**', 'rust-toolchain.toml', 'clippy.toml', 'rustfmt.toml') }}-content-v1
+          restore-keys: |
+            prism-cross-check-v1-${{ steps.rust.outputs.image-identity }}-${{ steps.rust.outputs.compiler-identity }}-
+      - name: Check workspace across Linux ARM64, Windows x64, and scalar features
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          rustup target add --toolchain nightly-2026-11-09-aarch64-unknown-linux-gnu x86_64-pc-windows-msvc
+          cargo +nightly-2026-11-09 check --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" --workspace --all-targets --locked
+          cargo +nightly-2026-11-09 check --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" --workspace --all-targets --locked --target x86_64-pc-windows-msvc
+          cargo +nightly-2026-11-09 check --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" -p prism-inference --lib --tests --no-default-features --locked
   source-checks:
     if: always()
-    needs: [changes, markdown, standards, probe, compatibility, model-free, dependency-audit]
+    needs: [changes, markdown, standards, probe, compatibility, model-free, dependency-audit, cross-check]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:

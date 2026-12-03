@@ -601,6 +601,26 @@ const SOURCE_GROUPS: &[(&str, &[&str])] = &[
             "rust-toolchain.toml",
         ],
     ),
+    (
+        "cross_check",
+        &[
+            "Cargo.toml",
+            "**/Cargo.toml",
+            "Cargo.lock",
+            "src/**",
+            "server/**",
+            "tools/**/*.rs",
+            "tests/**/*.rs",
+            "tests/fixtures/**",
+            "tests/upstream_prism/**",
+            "examples/**",
+            "rust-toolchain.toml",
+            "clippy.toml",
+            "rustfmt.toml",
+            ".cargo/**",
+            ".github/actions/rust-toolchain/**",
+        ],
+    ),
 ];
 
 fn source_plan(mut plan: Plan, event: &str, reference: &str) -> Plan {
@@ -625,6 +645,7 @@ fn source_plan(mut plan: Plan, event: &str, reference: &str) -> Plan {
             let eligible = match name {
                 "standards" | "probe" => owner_branch,
                 "parity" => matches!(event, "pull_request" | "workflow_dispatch"),
+                "cross_check" => matches!(event, "push" | "pull_request" | "workflow_dispatch"),
                 _ => true,
             };
             let selected =
@@ -732,6 +753,7 @@ pub(super) fn gate(root: &Path, workflow: &str) -> Result<()> {
             ("compatibility", "probe"),
             ("model-free", "parity"),
             ("dependency-audit", "audit"),
+            ("cross-check", "cross_check"),
         ]
         .into_iter()
         .map(|(name, group)| (name.to_owned(), group.to_owned()))
@@ -860,15 +882,18 @@ mod tests {
         let pull = plan("pull_request", "refs/pull/7/merge");
         assert!(pull.groups["parity"]);
         assert!(pull.groups["audit"]);
+        assert!(pull.groups["cross_check"]);
         assert!(!pull.groups["standards"]);
         let push = plan("push", "refs/heads/main");
         assert!(push.groups["probe"]);
+        assert!(push.groups["cross_check"]);
         assert!(!push.groups["parity"]);
         let candidate = plan("workflow_dispatch", "refs/heads/ci/candidate");
         assert!(candidate.groups.values().all(|&selected| selected));
         let tag = plan("workflow_dispatch", "refs/tags/v1.0.0");
         assert!(!tag.groups["standards"]);
         assert!(!tag.groups["probe"]);
+        assert!(tag.groups["cross_check"]);
     }
 
     #[test]

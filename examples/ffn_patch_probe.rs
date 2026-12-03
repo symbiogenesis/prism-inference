@@ -637,12 +637,14 @@ fn run() -> Result<Value> {
         "runtimeSha256":executable_sha256,
         "adapterSha256":adapter_meta.as_ref().map(|meta| meta.sha256.as_str()),
         "adapterScaleBits":format!("{:08x}", scale.to_bits()),
-        "adapterTargetCount":adapter_meta.as_ref().map(|meta| meta.target_count),
         "weightRepresentation":representation.name(),
         "executionProfile":EXECUTION_PROFILE,
         "runtimeSourceCommit":request.runtime_source_commit,
         "graphIdentity":base_probe_identity,
     });
+    if let Some(meta) = &adapter_meta {
+        source["adapterTargetCount"] = json!(meta.target_count);
+    }
     let site = match request.capture_kind {
         CaptureKind::HiddenPatch | CaptureKind::RefitAFfn => json!({
             "tensor":format!("blk.{}.ffn_down.weight", request.layer),

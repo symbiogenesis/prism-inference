@@ -334,6 +334,7 @@ fn parse_residual_projection(
     }
     let norm_preserving = match obj.get("norm_preserving") {
         None => default_norm_preserving,
+        Some(flag) if flag.is_null() => default_norm_preserving,
         Some(flag) => flag.as_bool().ok_or(Rejection::ChatSchema)?,
     };
     let parse_layer = |key: &str| -> Result<Option<usize>, Rejection> {
@@ -710,6 +711,30 @@ mod tests {
             Ok(ref req) if req.residual_projection == Some(super::ResidualProjectionConfig {
                 alpha: 1.0,
                 norm_preserving: true,
+                ..super::ResidualProjectionConfig::default()
+            })
+        ));
+
+        let mut null_np_default_true = base.clone();
+        null_np_default_true["residual_projection"] =
+            json!({"scale": 1.0, "norm_preserving": null});
+        assert!(matches!(
+            super::parse_canonical_request_with_residual_defaults(&null_np_default_true, false, true, true, true),
+            Ok(ref req) if req.residual_projection == Some(super::ResidualProjectionConfig {
+                alpha: 1.0,
+                norm_preserving: true,
+                ..super::ResidualProjectionConfig::default()
+            })
+        ));
+
+        let mut null_np_default_false = base.clone();
+        null_np_default_false["residual_projection"] =
+            json!({"scale": 1.0, "norm_preserving": null});
+        assert!(matches!(
+            super::parse_canonical_request_with_residual_defaults(&null_np_default_false, false, true, false, true),
+            Ok(ref req) if req.residual_projection == Some(super::ResidualProjectionConfig {
+                alpha: 1.0,
+                norm_preserving: false,
                 ..super::ResidualProjectionConfig::default()
             })
         ));

@@ -227,9 +227,7 @@ pub(super) fn eval_sparse_a_single(
     ranks_out: &mut Vec<f32>,
 ) -> Result<()> {
     ranks_out.clear();
-    if ranks_out.capacity() < a_rows.len() {
-        ranks_out.try_reserve(a_rows.len() - ranks_out.capacity())?;
-    }
+    ranks_out.try_reserve(a_rows.len())?;
     for row in a_rows {
         match sparse_dot_f64_to_f32(&row.indices, &row.values, input) {
             Ok(dot) => ranks_out.push(dot),
@@ -253,9 +251,7 @@ pub(super) fn eval_sparse_a_tokens(
         .checked_mul(rank)
         .ok_or_else(|| invalid("multi-rank LoRA rank buffer overflow"))?;
     ranks_out.clear();
-    if ranks_out.capacity() < needed {
-        ranks_out.try_reserve(needed - ranks_out.capacity())?;
-    }
+    ranks_out.try_reserve(needed)?;
     for &input in inputs {
         for row in a_rows {
             match sparse_dot_f64_to_f32(&row.indices, &row.values, input) {

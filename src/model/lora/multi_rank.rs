@@ -144,6 +144,7 @@ pub struct MultiRankAdapter {
     identity: String,
     execution_identity: String,
     base_identity: String,
+    compacted_plan_identity: Option<String>,
     policy: MultiRankPolicy,
     execution_mode: MultiRankExecutionMode,
     alpha: f32,
@@ -316,13 +317,7 @@ impl MultiRankAdapter {
             execution_mode,
             Some(base.plan()),
         )?;
-        let layer_omissions: Vec<(usize, &[usize])> = base
-            .plan()
-            .layers()
-            .iter()
-            .map(|entry| (entry.layer, entry.omitted_groups.as_slice()))
-            .collect();
-        built.compact_ffn_down_layers(&layer_omissions)
+        built.compact_ffn_down_for_plan(base.plan())
     }
 
     fn from_model_impl(
@@ -362,13 +357,20 @@ impl MultiRankAdapter {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let (lookup_slots, lookup_mask) = build_target_index(&targets)?;
-        let execution_identity =
-            compute_execution_identity(&base.identity, policy, execution_mode, alpha, &targets)?;
+        let execution_identity = compute_execution_identity(
+            &base.identity,
+            policy,
+            execution_mode,
+            alpha,
+            &targets,
+            None,
+        )?;
 
         Ok(Self {
             identity: adapter.identity.clone(),
             execution_identity,
             base_identity: base.identity.clone(),
+            compacted_plan_identity: None,
             policy,
             execution_mode,
             alpha,
@@ -427,6 +429,26 @@ impl MultiRankAdapter {
     #[must_use]
     pub(crate) fn base_identity(&self) -> &str {
         &self.base_identity
+    }
+
+    /// Canonical compacted FFN plan layout identity when built or compacted for a plan.
+    #[must_use]
+    pub(crate) fn compacted_plan_identity(&self) -> Option<&str> {
+        self.compacted_plan_identity.as_deref()
+    }
+
+    pub(crate) fn compacted_plan_layout_identity(plan: &CompactedFfnPlan) -> Result<String> {
+        let mut hasher = bonsai_native_hash::Hasher::new()?;
+        hash_len_bytes(&mut hasher, b"prism-w8-compacted-ffn-layout-v1")?;
+        hasher.update(&u64::try_from(plan.layers().len())?.to_le_bytes())?;
+        for entry in plan.layers() {
+            hasher.update(&u64::try_from(entry.layer)?.to_le_bytes())?;
+            hasher.update(&u64::try_from(entry.omitted_groups.len())?.to_le_bytes())?;
+            for &group in &entry.omitted_groups {
+                hasher.update(&u64::try_from(group)?.to_le_bytes())?;
+            }
+        }
+        Ok(hex::encode(hasher.finish()?))
     }
 
     /// Configured global `adapter.lora.alpha` value.
@@ -577,6 +599,43 @@ impl MultiRankAdapter {
             compacted.execution_mode,
             compacted.alpha,
             &compacted.targets,
+            compacted.compacted_plan_identity.as_deref(),
+        )?;
+        Ok(compacted)
+    }
+
+    pub(crate) fn compact_ffn_down_for_plan(&self, plan: &CompactedFfnPlan) -> Result<Self> {
+        let plan_identity = Self::compacted_plan_layout_identity(plan)?;
+        let layer_omissions: Vec<(usize, &[usize])> = plan
+            .layers()
+            .iter()
+            .map(|entry| (entry.layer, entry.omitted_groups.as_slice()))
+            .collect();
+        self.compact_ffn_down_for_omissions(&layer_omissions, &plan_identity)
+    }
+
+    pub(crate) fn compact_ffn_down_for_omissions(
+        &self,
+        layers: &[(usize, &[usize])],
+        plan_identity: &str,
+    ) -> Result<Self> {
+        if let Some(existing) = self.compacted_plan_identity.as_deref() {
+            if existing == plan_identity {
+                return Ok(self.clone());
+            }
+            return Err(invalid(
+                "multi-rank adapter is already bound to a different compacted FFN plan",
+            ));
+        }
+        let mut compacted = self.compact_ffn_down_layers(layers)?;
+        compacted.compacted_plan_identity = Some(plan_identity.to_owned());
+        compacted.execution_identity = compute_execution_identity(
+            &compacted.base_identity,
+            compacted.policy,
+            compacted.execution_mode,
+            compacted.alpha,
+            &compacted.targets,
+            compacted.compacted_plan_identity.as_deref(),
         )?;
         Ok(compacted)
     }
@@ -638,11 +697,13 @@ impl MultiRankAdapter {
             self.execution_mode,
             self.alpha,
             &targets,
+            self.compacted_plan_identity.as_deref(),
         )?;
         Ok(Self {
             identity: self.identity.clone(),
             execution_identity,
             base_identity: self.base_identity.clone(),
+            compacted_plan_identity: self.compacted_plan_identity.clone(),
             policy: self.policy,
             execution_mode: self.execution_mode,
             alpha: self.alpha,
@@ -1228,6 +1289,7 @@ fn compute_execution_identity(
     execution_mode: MultiRankExecutionMode,
     alpha: f32,
     targets: &[(String, MultiRankTarget)],
+    compacted_plan_identity: Option<&str>,
 ) -> Result<String> {
     let mut hasher = bonsai_native_hash::Hasher::new()?;
     hash_len_bytes(&mut hasher, IDENTITY_DOMAIN)?;
@@ -1265,6 +1327,10 @@ fn compute_execution_identity(
                 b.hash_into(&mut hasher)?;
             }
         }
+    }
+    if let Some(plan_identity) = compacted_plan_identity {
+        hash_len_bytes(&mut hasher, b"compacted-ffn-plan-v1")?;
+        hash_len_bytes(&mut hasher, plan_identity.as_bytes())?;
     }
     Ok(hex::encode(hasher.finish()?))
 }
@@ -2221,6 +2287,89 @@ mod tests {
                 full.execution_identity()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_ffn_down_for_plan_sets_identity_preserved_by_without_sites() -> Result<()> {
+        use crate::graph::weight_patch::{CompactedFfnPlan, LayerFfnCompaction};
+
+        let hidden = 8_usize;
+        let ffn_width = 17_408_usize;
+        let rank = 2_usize;
+        let t_q = "blk.0.attn_q.weight";
+        let t_down = "blk.0.ffn_down.weight";
+        let base = base_model(&[(t_q, [hidden, hidden]), (t_down, [ffn_width, hidden])]);
+        let adapter_model = Model {
+            identity: "mr-plan-binding".into(),
+            metadata: adapter_metadata(2.0),
+            tensors: BTreeMap::from([
+                (
+                    format!("{t_q}.lora_a"),
+                    f32_tensor(
+                        &format!("{t_q}.lora_a"),
+                        &[hidden, rank],
+                        &vec![0.25; hidden * rank],
+                    ),
+                ),
+                (
+                    format!("{t_q}.lora_b"),
+                    f32_tensor(
+                        &format!("{t_q}.lora_b"),
+                        &[rank, hidden],
+                        &vec![0.125; rank * hidden],
+                    ),
+                ),
+                (
+                    format!("{t_down}.lora_a"),
+                    f32_tensor(
+                        &format!("{t_down}.lora_a"),
+                        &[ffn_width, rank],
+                        &vec![0.0625; ffn_width * rank],
+                    ),
+                ),
+                (
+                    format!("{t_down}.lora_b"),
+                    f32_tensor(
+                        &format!("{t_down}.lora_b"),
+                        &[rank, hidden],
+                        &vec![0.25; rank * hidden],
+                    ),
+                ),
+            ]),
+        };
+        let full =
+            MultiRankAdapter::from_model(&base, &adapter_model, MultiRankPolicy::NpuFriendly)?;
+        assert_eq!(full.compacted_plan_identity(), None);
+
+        let plan_a = CompactedFfnPlan::new(vec![LayerFfnCompaction {
+            layer: 0,
+            omitted_groups: vec![0, 2],
+            compensation: None,
+        }])?;
+        let plan_b = CompactedFfnPlan::new(vec![LayerFfnCompaction {
+            layer: 0,
+            omitted_groups: vec![1, 3],
+            compensation: None,
+        }])?;
+
+        let compacted_a = full.compact_ffn_down_for_plan(&plan_a)?;
+        let expected_id_a = MultiRankAdapter::compacted_plan_layout_identity(&plan_a)?;
+        assert_eq!(
+            compacted_a.compacted_plan_identity(),
+            Some(expected_id_a.as_str())
+        );
+        assert_ne!(
+            expected_id_a,
+            MultiRankAdapter::compacted_plan_layout_identity(&plan_b)?
+        );
+        assert!(compacted_a.compact_ffn_down_for_plan(&plan_b).is_err());
+
+        let pruned = compacted_a.without_sites(&[t_q])?;
+        assert_eq!(
+            pruned.compacted_plan_identity(),
+            Some(expected_id_a.as_str())
+        );
         Ok(())
     }
 }

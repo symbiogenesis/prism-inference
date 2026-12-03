@@ -1628,6 +1628,9 @@ struct Workspace {
     deltas: Vec<LayerDelta>,
     decode_step: Option<usize>,
     turn_prompt_tokens: Option<usize>,
+    base_model_identity: String,
+    compacted_plan_identity: Option<String>,
+    compacted_omitted_groups: BTreeMap<usize, Vec<usize>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3081,19 +3084,18 @@ impl Qwen35 {
             Some((&plan, omitted_payload_bytes)),
         )?;
         if let Some((adapter, scale)) = multi_rank_adapter {
-            graph.attach_multi_rank_adapter(adapter, scale, Some(&plan))?;
+            graph.attach_multi_rank_adapter(adapter, scale)?;
         }
         Ok(graph)
     }
 
-    fn attach_multi_rank_adapter(
-        &mut self,
+    fn prepare_multi_rank_adapter(
+        &self,
         mut adapter: MultiRankAdapter,
-        scale: f32,
-        compacted_plan: Option<&weight_patch::CompactedFfnPlan>,
-    ) -> Result<()> {
-        let normalized = MultiRankAdapter::normalize_scale(scale);
-        let mut to_compact: Vec<(usize, &[usize])> = Vec::new();
+    ) -> Result<MultiRankAdapter> {
+        if adapter.base_identity() != self.workspace.base_model_identity {
+            return Err(invalid("multi-rank adapter belongs to another base model"));
+        }
         for target in adapter.targets() {
             let in_graph = self.layers.iter().any(|layer| {
                 target == layer.down.name
@@ -3119,38 +3121,64 @@ impl Qwen35 {
                     "multi-rank adapter target is outside the supported live graph",
                 ));
             }
-            if let Some(plan) = compacted_plan
-                && let Some((layer_idx, role)) = weight_patch::parse_ffn_tensor_name(target)
-                && let Some(entry) = plan.layer_entry(layer_idx)
-            {
-                match role {
-                    weight_patch::FfnTensorRole::Gate | weight_patch::FfnTensorRole::Up => {
-                        return Err(invalid(
-                            "multi-rank gate/up adapters are unsupported on compacted FFN layers",
-                        ));
-                    }
-                    weight_patch::FfnTensorRole::Down => {
-                        let expected_compacted = (weight_patch::COMPACTED_FFN_GROUP_COUNT
-                            - entry.omitted_groups.len())
-                            * weight_patch::COMPACTED_FFN_GROUP_WIDTH;
-                        match adapter.target_in_features(target) {
-                            Some(weight_patch::COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH) => {
-                                to_compact.push((layer_idx, entry.omitted_groups.as_slice()));
-                            }
-                            Some(width) if width == expected_compacted => {}
-                            _ => {
+        }
+        match (
+            self.workspace.compacted_plan_identity.as_deref(),
+            adapter.compacted_plan_identity(),
+        ) {
+            (None, Some(_)) => {
+                return Err(invalid(
+                    "cannot attach a compacted multi-rank adapter to an uncompacted graph",
+                ));
+            }
+            (None, None) => {}
+            (Some(graph_plan_id), Some(adapter_plan_id)) => {
+                if adapter_plan_id != graph_plan_id {
+                    return Err(invalid(
+                        "multi-rank adapter compacted FFN plan does not match graph",
+                    ));
+                }
+                for target in adapter.targets() {
+                    if let Some((layer_idx, role)) = weight_patch::parse_ffn_tensor_name(target)
+                        && let Some(omitted) =
+                            self.workspace.compacted_omitted_groups.get(&layer_idx)
+                    {
+                        match role {
+                            weight_patch::FfnTensorRole::Gate | weight_patch::FfnTensorRole::Up => {
                                 return Err(invalid(
-                                    "multi-rank adapter ffn_down input width mismatch on compacted layer",
+                                    "multi-rank gate/up adapters are unsupported on compacted FFN layers",
                                 ));
+                            }
+                            weight_patch::FfnTensorRole::Down => {
+                                let expected_compacted = (weight_patch::COMPACTED_FFN_GROUP_COUNT
+                                    - omitted.len())
+                                    * weight_patch::COMPACTED_FFN_GROUP_WIDTH;
+                                if adapter.target_in_features(target) != Some(expected_compacted) {
+                                    return Err(invalid(
+                                        "multi-rank adapter ffn_down input width mismatch on compacted layer",
+                                    ));
+                                }
                             }
                         }
                     }
                 }
             }
+            (Some(graph_plan_id), None) => {
+                let omissions: Vec<(usize, &[usize])> = self
+                    .workspace
+                    .compacted_omitted_groups
+                    .iter()
+                    .map(|(&layer, groups)| (layer, groups.as_slice()))
+                    .collect();
+                adapter = adapter.compact_ffn_down_for_omissions(&omissions, graph_plan_id)?;
+            }
         }
-        if !to_compact.is_empty() {
-            adapter = adapter.compact_ffn_down_layers(&to_compact)?;
-        }
+        Ok(adapter)
+    }
+
+    fn attach_multi_rank_adapter(&mut self, adapter: MultiRankAdapter, scale: f32) -> Result<()> {
+        let normalized = MultiRankAdapter::normalize_scale(scale);
+        let adapter = self.prepare_multi_rank_adapter(adapter)?;
         let identity = self.build_extended_identity(
             Some((&adapter, normalized)),
             self.residual_projection
@@ -3188,7 +3216,7 @@ impl Qwen35 {
             swift_full_state,
         )?;
         if let Some((adapter, scale)) = multi_rank_adapter {
-            graph.attach_multi_rank_adapter(adapter, scale, None)?;
+            graph.attach_multi_rank_adapter(adapter, scale)?;
         }
         Ok(graph)
     }
@@ -3571,16 +3599,17 @@ impl Qwen35 {
             .get(&weight_patch::COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH)
             .ok_or_else(|| invalid("compacted FFN requires complete Swift 17,408 FFN signs"))?;
         let (staged, saved_bytes) = self.stage_compacted_ffn_layers(&plan, full_ffn_signs)?;
-        let layer_omissions: Vec<(usize, &[usize])> = plan
+        let compacted_plan_identity = MultiRankAdapter::compacted_plan_layout_identity(&plan)?;
+        let compacted_omitted_groups: BTreeMap<usize, Vec<usize>> = plan
             .layers()
             .iter()
-            .map(|entry| (entry.layer, entry.omitted_groups.as_slice()))
+            .map(|entry| (entry.layer, entry.omitted_groups.clone()))
             .collect();
 
         let compacted_mr = self
             .multi_rank_adapter
             .as_ref()
-            .map(|adapter| adapter.compact_ffn_down_layers(&layer_omissions))
+            .map(|adapter| adapter.compact_ffn_down_for_plan(&plan))
             .transpose()?;
         let plan_digest = weight_patch::plan_identity_sha256(&plan, &full_signs_sha256)?;
         let compacted_suffix = format!(":{}:{plan_digest}", weight_patch::COMPACTED_FFN_PROFILE);
@@ -3612,6 +3641,8 @@ impl Qwen35 {
         if let Some(adapter) = compacted_mr {
             self.multi_rank_adapter = Some(adapter);
         }
+        self.workspace.compacted_plan_identity = Some(compacted_plan_identity);
+        self.workspace.compacted_omitted_groups = compacted_omitted_groups;
         self.identity = new_identity;
         self.provenance = Arc::new(());
         Ok(self)
@@ -4277,10 +4308,13 @@ impl Qwen35 {
                 &format!("kv-{}-d256-rht3-v1", kv_cache_policy.name()),
             )
         };
+        let base_model_identity = model.identity.clone();
         let mut identity = model.identity + ":" + &contract;
         if has_trellis {
             identity.push_str(":trellis-v1");
         }
+        let mut compacted_plan_identity = None;
+        let mut compacted_omitted_groups = BTreeMap::new();
         if let Some((plan, omitted_payload_bytes)) = pre_compacted {
             let full_signs_sha256 = weight_patch::swift_omission_signs_sha256(&transforms)?;
             let plan_digest = weight_patch::plan_identity_sha256(plan, &full_signs_sha256)?;
@@ -4288,6 +4322,12 @@ impl Qwen35 {
                 ":{}:{plan_digest}",
                 weight_patch::SELECTIVE_COMPACTED_FFN_PROFILE
             );
+            compacted_plan_identity = Some(MultiRankAdapter::compacted_plan_layout_identity(plan)?);
+            compacted_omitted_groups = plan
+                .layers()
+                .iter()
+                .map(|entry| (entry.layer, entry.omitted_groups.clone()))
+                .collect();
             let compensations = plan
                 .layers()
                 .iter()
@@ -4325,6 +4365,9 @@ impl Qwen35 {
                     matvec: arithmetic.scratch(backend),
                     ..ProjectionScratch::default()
                 },
+                base_model_identity,
+                compacted_plan_identity,
+                compacted_omitted_groups,
                 ..Workspace::default()
             },
             context_limit,
@@ -8959,3 +9002,343 @@ pub(crate) fn test_four_layer_trellis_models(banded_embed: bool) -> Result<(Mode
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod compacted_plan_binding_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use bonsai_gguf::MetadataValue;
+
+    use super::weight_patch::{
+        COMPACTED_FFN_GROUP_WIDTH, COMPACTED_FFN_HIDDEN_WIDTH,
+        COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH, CompactedFfnPlan, LayerFfnCompaction,
+    };
+    use super::{KvCachePolicy, Qwen35};
+    use crate::Result;
+    use crate::kernels::{MatvecBackend, PQ2};
+    use crate::model::lora::{MultiRankAdapter, MultiRankPolicy};
+    use crate::model::{Model, Tensor};
+
+    fn f32_tensor(name: &str, dims: &[usize], values: &[f32]) -> Tensor {
+        Tensor {
+            name: name.to_owned(),
+            dimensions: dims.to_vec(),
+            kind: 0,
+            data: Arc::<[u8]>::from(
+                values
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .into(),
+        }
+    }
+
+    fn packed_pq2_tensor(name: &str, cols: usize, rows: usize, seed: usize) -> Result<Tensor> {
+        let blocks_per_row = cols / 128;
+        let row_bytes = blocks_per_row * 34;
+        let mut template = Vec::new();
+        template.try_reserve_exact(row_bytes)?;
+        for b in 0..blocks_per_row {
+            template.extend_from_slice(&0x3400_u16.to_le_bytes());
+            for byte_idx in 0..32_usize {
+                template.push(u8::try_from((b * 17 + byte_idx * 13 + seed * 7) % 256)?);
+            }
+        }
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(rows * row_bytes)?;
+        for _ in 0..rows {
+            raw.extend_from_slice(&template);
+        }
+        Ok(Tensor {
+            name: name.to_owned(),
+            dimensions: vec![cols, rows],
+            kind: PQ2,
+            data: Arc::<[u8]>::from(raw).into(),
+        })
+    }
+
+    fn swift_one_layer_model() -> Result<Model> {
+        let hidden = COMPACTED_FFN_HIDDEN_WIDTH;
+        let ffn = COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH;
+        let head = 64_usize;
+        let vocab = 4_usize;
+        let sign_values: Vec<i32> = [hidden, 6_144, ffn]
+            .into_iter()
+            .flat_map(|w| (0..w).map(|i| if i % 5 == 0 { -1 } else { 1 }))
+            .collect();
+        let metadata = BTreeMap::from([
+            ("general.architecture".into(), MetadataValue::from("qwen35")),
+            ("qwen35.block_count".into(), MetadataValue::from(1_u32)),
+            ("qwen35.context_length".into(), MetadataValue::from(16_u32)),
+            (
+                "qwen35.embedding_length".into(),
+                MetadataValue::from(u32::try_from(hidden)?),
+            ),
+            (
+                "qwen35.feed_forward_length".into(),
+                MetadataValue::from(u32::try_from(ffn)?),
+            ),
+            (
+                "qwen35.attention.head_count".into(),
+                MetadataValue::from(1_u32),
+            ),
+            (
+                "qwen35.attention.head_count_kv".into(),
+                MetadataValue::from(1_u32),
+            ),
+            (
+                "qwen35.attention.key_length".into(),
+                MetadataValue::from(u32::try_from(head)?),
+            ),
+            (
+                "qwen35.attention.value_length".into(),
+                MetadataValue::from(u32::try_from(head)?),
+            ),
+            (
+                "qwen35.rope.dimension_count".into(),
+                MetadataValue::from(32_u32),
+            ),
+            (
+                "qwen35.rope.freq_base".into(),
+                MetadataValue::from(10_000.0_f32),
+            ),
+            (
+                "qwen35.attention.layer_norm_rms_epsilon".into(),
+                MetadataValue::from(1e-6_f32),
+            ),
+            (
+                "qwen35.full_attention_interval".into(),
+                MetadataValue::from(1_u32),
+            ),
+            ("qwen35.ssm.state_size".into(), MetadataValue::from(64_u32)),
+            ("qwen35.ssm.group_count".into(), MetadataValue::from(1_u32)),
+            (
+                "qwen35.ssm.time_step_rank".into(),
+                MetadataValue::from(1_u32),
+            ),
+            ("qwen35.ssm.inner_size".into(), MetadataValue::from(64_u32)),
+            ("qwen35.ssm.conv_kernel".into(), MetadataValue::from(2_u32)),
+            (
+                "qwen35.rope.dimension_sections".into(),
+                MetadataValue::from(vec![16_u32, 0, 0, 0]),
+            ),
+            (
+                "qwen35.attention.recurrent_layers".into(),
+                MetadataValue::from(vec![false]),
+            ),
+            ("prism.hadamard.version".into(), MetadataValue::from(1_u32)),
+            (
+                "prism.hadamard.block_size".into(),
+                MetadataValue::from(u32::try_from(COMPACTED_FFN_GROUP_WIDTH)?),
+            ),
+            (
+                "prism.hadamard.transform".into(),
+                MetadataValue::from("normalized-sylvester-walsh-hadamard"),
+            ),
+            (
+                "prism.hadamard.axis".into(),
+                MetadataValue::from("input-last-dimension"),
+            ),
+            (
+                "prism.hadamard.sign_mode".into(),
+                MetadataValue::from("explicit"),
+            ),
+            (
+                "prism.hadamard.weight_names".into(),
+                MetadataValue::from(vec!["blk.0.ffn_down.weight".to_owned()]),
+            ),
+            (
+                "prism.hadamard.sign_widths".into(),
+                MetadataValue::from(vec![5_120_u32, 6_144_u32, 17_408_u32]),
+            ),
+            (
+                "prism.hadamard.sign_values".into(),
+                MetadataValue::from(sign_values),
+            ),
+        ]);
+        let ones_norm = vec![1.0_f32; hidden];
+        let ones_head = vec![1.0_f32; head];
+        let mut tensors = BTreeMap::from([
+            (
+                "token_embd.weight".into(),
+                f32_tensor(
+                    "token_embd.weight",
+                    &[hidden, vocab],
+                    &vec![0.125; hidden * vocab],
+                ),
+            ),
+            (
+                "output.weight".into(),
+                f32_tensor(
+                    "output.weight",
+                    &[hidden, vocab],
+                    &vec![0.125; hidden * vocab],
+                ),
+            ),
+            (
+                "output_norm.weight".into(),
+                f32_tensor("output_norm.weight", &[hidden], &ones_norm),
+            ),
+            (
+                "blk.0.attn_norm.weight".into(),
+                f32_tensor("blk.0.attn_norm.weight", &[hidden], &ones_norm),
+            ),
+            (
+                "blk.0.post_attention_norm.weight".into(),
+                f32_tensor("blk.0.post_attention_norm.weight", &[hidden], &ones_norm),
+            ),
+            (
+                "blk.0.attn_q.weight".into(),
+                f32_tensor(
+                    "blk.0.attn_q.weight",
+                    &[hidden, 2 * head],
+                    &vec![0.0625; hidden * 2 * head],
+                ),
+            ),
+            (
+                "blk.0.attn_k.weight".into(),
+                f32_tensor(
+                    "blk.0.attn_k.weight",
+                    &[hidden, head],
+                    &vec![0.0625; hidden * head],
+                ),
+            ),
+            (
+                "blk.0.attn_v.weight".into(),
+                f32_tensor(
+                    "blk.0.attn_v.weight",
+                    &[hidden, head],
+                    &vec![0.0625; hidden * head],
+                ),
+            ),
+            (
+                "blk.0.attn_output.weight".into(),
+                f32_tensor(
+                    "blk.0.attn_output.weight",
+                    &[head, hidden],
+                    &vec![0.0625; head * hidden],
+                ),
+            ),
+            (
+                "blk.0.attn_q_norm.weight".into(),
+                f32_tensor("blk.0.attn_q_norm.weight", &[head], &ones_head),
+            ),
+            (
+                "blk.0.attn_k_norm.weight".into(),
+                f32_tensor("blk.0.attn_k_norm.weight", &[head], &ones_head),
+            ),
+        ]);
+        tensors.insert(
+            "blk.0.ffn_up.weight".into(),
+            packed_pq2_tensor("blk.0.ffn_up.weight", hidden, ffn, 1)?,
+        );
+        tensors.insert(
+            "blk.0.ffn_gate.weight".into(),
+            packed_pq2_tensor("blk.0.ffn_gate.weight", hidden, ffn, 2)?,
+        );
+        tensors.insert(
+            "blk.0.ffn_down.weight".into(),
+            packed_pq2_tensor("blk.0.ffn_down.weight", ffn, hidden, 3)?,
+        );
+        Ok(Model {
+            metadata,
+            tensors,
+            identity: "swift-plan-binding-base".into(),
+        })
+    }
+
+    fn swift_down_adapter(base: &Model) -> Result<MultiRankAdapter> {
+        let target = "blk.0.ffn_down.weight";
+        let ffn = COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH;
+        let hidden = COMPACTED_FFN_HIDDEN_WIDTH;
+        let adapter_model = Model {
+            metadata: BTreeMap::from([
+                ("general.architecture".into(), MetadataValue::from("qwen35")),
+                ("general.type".into(), MetadataValue::from("adapter")),
+                ("adapter.type".into(), MetadataValue::from("lora")),
+                ("adapter.lora.alpha".into(), MetadataValue::from(2.0_f32)),
+            ]),
+            tensors: BTreeMap::from([
+                (
+                    format!("{target}.lora_a"),
+                    f32_tensor(&format!("{target}.lora_a"), &[ffn, 1], &vec![0.0625; ffn]),
+                ),
+                (
+                    format!("{target}.lora_b"),
+                    f32_tensor(
+                        &format!("{target}.lora_b"),
+                        &[1, hidden],
+                        &vec![0.125; hidden],
+                    ),
+                ),
+            ]),
+            identity: "swift-plan-binding-adapter".into(),
+        };
+        MultiRankAdapter::from_model(base, &adapter_model, MultiRankPolicy::NpuFriendly)
+    }
+
+    #[test]
+    fn attach_multi_rank_adapter_rejects_mismatched_equal_width_plan_and_uncompacted_graph()
+    -> Result<()> {
+        let base = swift_one_layer_model()?;
+        let uncompacted_adapter = swift_down_adapter(&base)?;
+        let plan_a = CompactedFfnPlan::new(vec![LayerFfnCompaction {
+            layer: 0,
+            omitted_groups: vec![0, 2],
+            compensation: None,
+        }])?;
+        let plan_b = CompactedFfnPlan::new(vec![LayerFfnCompaction {
+            layer: 0,
+            omitted_groups: vec![1, 3],
+            compensation: None,
+        }])?;
+
+        let adapter_a = uncompacted_adapter.compact_ffn_down_for_plan(&plan_a)?;
+
+        let mut uncompacted_graph = Qwen35::with_adapters_and_kv(
+            base,
+            8,
+            super::MAX_STATE_BYTES,
+            MatvecBackend::Scalar,
+            None,
+            KvCachePolicy::F16,
+        )?;
+        assert!(
+            uncompacted_graph
+                .attach_multi_rank_adapter(adapter_a.clone(), 1.0)
+                .is_err()
+        );
+        assert!(uncompacted_graph.multi_rank_adapter.is_none());
+
+        let mut graph_b = Qwen35::with_adapters_and_kv(
+            swift_one_layer_model()?,
+            8,
+            super::MAX_STATE_BYTES,
+            MatvecBackend::Scalar,
+            None,
+            KvCachePolicy::F16,
+        )?
+        .with_compacted_ffn(plan_b)?;
+        assert!(
+            graph_b
+                .attach_multi_rank_adapter(adapter_a.clone(), 1.0)
+                .is_err()
+        );
+        assert!(graph_b.multi_rank_adapter.is_none());
+
+        let mut graph_a = Qwen35::with_adapters_and_kv(
+            swift_one_layer_model()?,
+            8,
+            super::MAX_STATE_BYTES,
+            MatvecBackend::Scalar,
+            None,
+            KvCachePolicy::F16,
+        )?
+        .with_compacted_ffn(plan_a)?;
+        graph_a.attach_multi_rank_adapter(adapter_a, 1.0)?;
+        assert!(graph_a.multi_rank_adapter.is_some());
+        Ok(())
+    }
+}

@@ -114,10 +114,8 @@ fn parse_action(
         retained,
     ))
 }
-fn observe_trace(operation: &Value) -> Result<Value> {
-    use bonsai_prism_runtime::{chat::ChatMessage, peg::Arena};
-    let arena = Arena::from_graph(field(operation, "Graph")?)?;
-    let references = operation
+fn trace_references(operation: &Value) -> Result<Vec<String>> {
+    operation
         .get("ResolveRefs")
         .and_then(Value::as_array)
         .map_or_else(
@@ -131,9 +129,15 @@ fn observe_trace(operation: &Value) -> Result<Value> {
                             .map(str::to_owned)
                             .ok_or_else(|| invalid("chat schema reference must be JSON text"))
                     })
-                    .collect::<Result<Vec<_>>>()
+                    .collect()
             },
-        )?;
+        )
+}
+
+fn observe_trace(operation: &Value) -> Result<Value> {
+    use bonsai_prism_runtime::{chat::ChatMessage, peg::Arena};
+    let arena = Arena::from_graph(field(operation, "Graph")?)?;
+    let references = trace_references(operation)?;
     let mut messages: BTreeMap<usize, ChatMessage> = BTreeMap::new();
     let mut inputs: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
     let mut trace = Vec::new();

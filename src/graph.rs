@@ -14082,6 +14082,93 @@ mod tests {
     }
 
     #[test]
+    fn qwen35_residual_projection_v2_metadata_and_threshold_rejection() -> Result<()> {
+        use crate::model::lora::{
+            ResidualProjection, ResidualProjectionConfig, ResidualProjectionSites,
+            ResidualSteeringBundle, ResidualSteeringEntry,
+        };
+
+        let emb = 32_usize;
+        let mut d0 = vec![0.0_f32; emb];
+        d0[0] = 1.0;
+        let v1_bytes: Vec<u8> = d0.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let v1_proj = ResidualProjection::from_bytes(&v1_bytes, emb)?;
+
+        let entry = ResidualSteeringEntry::new(
+            0,
+            ResidualProjectionSites::ALL,
+            false,
+            vec![1.0],
+            vec![0.0],
+            vec![d0],
+            None,
+        )?;
+        let bundle = ResidualSteeringBundle::from_entries(emb, 4, true, 0, vec![entry])?;
+        let v2_proj = ResidualProjection::from_bytes_auto(&bundle.to_bytes()?, emb, 4)?;
+
+        let (m_base, _) = build_four_layer_trellis_test_models(false)?;
+        let (m_v1, _) = build_four_layer_trellis_test_models(false)?;
+        let (m_v2, _) = build_four_layer_trellis_test_models(false)?;
+        let (m_v2_bad, _) = build_four_layer_trellis_test_models(false)?;
+
+        let base_dec = super::Qwen35::with_adapters_and_kv(
+            m_base,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?;
+        assert!(!base_dec.residual_projection_is_v2());
+        assert!(!base_dec.residual_projection_default_norm_preserving());
+
+        let tau_cfg = ResidualProjectionConfig {
+            alpha: 1.0,
+            norm_preserving: false,
+            threshold: Some(0.25),
+            ..ResidualProjectionConfig::disabled()
+        };
+        let v1_dec = super::Qwen35::with_adapters_and_kv(
+            m_v1,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(v1_proj, tau_cfg)?;
+        assert!(!v1_dec.residual_projection_is_v2());
+        assert!(!v1_dec.residual_projection_default_norm_preserving());
+
+        // v2 rejects global threshold at attachment and reset_with_residual_projection.
+        assert!(
+            super::Qwen35::with_adapters_and_kv(
+                m_v2_bad,
+                32,
+                MAX_STATE_BYTES,
+                super::MatvecBackend::Auto,
+                None,
+                super::KvCachePolicy::Rotated4,
+            )?
+            .with_residual_projection(v2_proj.clone(), tau_cfg)
+            .is_err()
+        );
+        let mut v2_dec = super::Qwen35::with_adapters_and_kv(
+            m_v2,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(v2_proj, ResidualProjectionConfig::disabled())?;
+        assert!(v2_dec.residual_projection_is_v2());
+        assert!(v2_dec.residual_projection_default_norm_preserving());
+        assert!(v2_dec.reset_with_residual_projection(tau_cfg).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn qwen35_residual_projection_forward_capture_sb2cap01_roundtrip() -> Result<()> {
         let (model, _) = build_four_layer_trellis_test_models(false)?;
         let mut dec = super::Qwen35::with_adapters_and_kv(

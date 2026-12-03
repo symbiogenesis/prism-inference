@@ -931,7 +931,7 @@ struct PinnedLora {
 #[serde(deny_unknown_fields)]
 struct PinnedResidualProjection {
     scale: f64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     norm_preserving: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     layer_min: Option<usize>,
@@ -1008,6 +1008,11 @@ fn validate_canonical_residual_projection(
     {
         return Err(NativeBackendError::Schema);
     }
+    if entry.threshold.is_some()
+        && (profile.residual_projection_is_v2 || profile.placement == Placement::Vulkan)
+    {
+        return Err(NativeBackendError::Schema);
+    }
     if let Some(tau) = entry.threshold
         && (!tau.is_finite() || tau.is_sign_negative() || !(0.0..=1000.0).contains(&tau))
     {
@@ -1015,7 +1020,11 @@ fn validate_canonical_residual_projection(
     }
     Ok(Some(PinnedResidualProjection {
         scale: if entry.scale == 0.0 { 0.0 } else { entry.scale },
-        norm_preserving: Some(entry.norm_preserving.unwrap_or(false)),
+        norm_preserving: if profile.residual_projection_is_v2 {
+            entry.norm_preserving
+        } else {
+            Some(entry.norm_preserving.unwrap_or(false))
+        },
         layer_min: entry.layer_min,
         layer_max: entry.layer_max,
         threshold: entry.threshold,

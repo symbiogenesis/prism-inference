@@ -958,6 +958,7 @@ fn canonical_residual_projection_validates_and_reads_back_in_models() -> TestRes
     assert_eq!(selected["supports_residual_projection"], json!(true));
     assert_eq!(selected["residual_projection_scale_range"], json!([0, 2]));
     assert_eq!(selected["residual_projection_sha256"], json!(rp_sha));
+    assert_eq!(selected["residual_projection_is_v2"], json!(false));
 
     let base_bytes = pending(true, 128).map_err(|e| format!("{e:?}"))?.body;
     assert!(parse_canonical_chat_for_profile(&base_bytes, &profile).is_ok());
@@ -1023,6 +1024,83 @@ fn canonical_residual_projection_validates_and_reads_back_in_models() -> TestRes
             "norm_preserving": false
         })
     );
+
+    // v2 readiness emits residual_projection_is_v2: true, preserves omitted norm_preserving for
+    // downstream bundle.default_norm_preserving(), and rejects global threshold with HTTP 400.
+    let v2_profile = ModelProfile {
+        residual_projection_is_v2: true,
+        ..profile
+    };
+    let v2_reply = v2_profile.readiness(17);
+    assert_eq!(
+        v2_reply["data"][0]["residual_projection_is_v2"],
+        json!(true)
+    );
+
+    value["residual_projection"] = json!({"scale": 1.0});
+    let v2_omitted_np = parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &v2_profile)
+        .map_err(|e| format!("{e:?}"))?;
+    let v2_roundtrip: Value = serde_json::from_slice(&v2_omitted_np.body)?;
+    assert_eq!(v2_roundtrip["residual_projection"], json!({"scale": 1.0}));
+    assert!(
+        v2_roundtrip["residual_projection"]
+            .get("norm_preserving")
+            .is_none()
+    );
+
+    value["residual_projection"] = json!({"scale": 1.0, "norm_preserving": false});
+    let v2_explicit_np =
+        parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &v2_profile)
+            .map_err(|e| format!("{e:?}"))?;
+    let v2_explicit_roundtrip: Value = serde_json::from_slice(&v2_explicit_np.body)?;
+    assert_eq!(
+        v2_explicit_roundtrip["residual_projection"],
+        json!({"scale": 1.0, "norm_preserving": false})
+    );
+
+    let vulkan_profile = ModelProfile {
+        placement: Placement::Vulkan,
+        residual_projection: true,
+        residual_projection_is_v2: false,
+        residual_projection_sha256: Some(Arc::from(rp_sha.as_str())),
+        ..ModelProfile::default()
+    };
+    for tau in [0.0, 0.75] {
+        value["residual_projection"] = json!({"scale": 1.0, "threshold": tau});
+        let tau_bytes = serde_json::to_vec(&value)?;
+        assert_eq!(
+            parse_canonical_chat_for_profile(&tau_bytes, &v2_profile).err(),
+            Some(NativeBackendError::Schema)
+        );
+        assert_eq!(
+            parse_canonical_chat_for_profile(&tau_bytes, &vulkan_profile).err(),
+            Some(NativeBackendError::Schema)
+        );
+    }
+
+    run(async {
+        let observed = Observation::default();
+        let mut worker =
+            Worker::new(FakeEngine(observed.clone()), 42).map_err(|e| format!("{e:?}"))?;
+        for rejected_profile in [v2_profile, vulkan_profile] {
+            worker.profile = rejected_profile;
+            value["residual_projection"] = json!({"scale": 1.0, "threshold": 0.5});
+            let bad_body = serde_json::to_vec(&value)?;
+            let (res, reply) = perform(
+                &mut worker,
+                request("/v1/chat/completions", &bad_body, true),
+            )
+            .await?;
+            assert_eq!(res, Err(NativeBackendError::Schema));
+            assert!(
+                reply.starts_with(b"HTTP/1.1 400 "),
+                "expected HTTP 400 rejection, got: {}",
+                String::from_utf8_lossy(&reply)
+            );
+        }
+        assert_eq!(observed.executions.load(Ordering::Relaxed), 0);
+        Ok(())
+    })?;
     Ok(())
 }
 

@@ -670,6 +670,7 @@ mod platform {
                 daisyrose_adapter_sha256: self.secondary_adapter_identity.clone(),
                 daisyrose_adapter_max_rank: self.secondary_adapter_max_rank,
                 residual_projection: self.residual_projection_sha256.is_some(),
+                residual_projection_is_v2: false,
                 residual_projection_sha256: self.residual_projection_sha256.clone(),
                 vision: false,
                 image_max_tokens: None,

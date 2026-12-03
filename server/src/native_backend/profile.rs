@@ -250,6 +250,7 @@ pub(super) struct ModelProfile {
     pub daisyrose_adapter_sha256: Option<Arc<str>>,
     pub daisyrose_adapter_max_rank: Option<u16>,
     pub residual_projection: bool,
+    pub residual_projection_is_v2: bool,
     pub residual_projection_sha256: Option<Arc<str>>,
     pub vision: bool,
     pub image_max_tokens: Option<usize>,
@@ -273,6 +274,7 @@ impl Default for ModelProfile {
             daisyrose_adapter_sha256: None,
             daisyrose_adapter_max_rank: None,
             residual_projection: false,
+            residual_projection_is_v2: false,
             residual_projection_sha256: None,
             vision: false,
             image_max_tokens: None,
@@ -365,6 +367,7 @@ impl ModelProfile {
             model["supports_residual_projection"] = json!(true);
             model["residual_projection_scale_range"] = json!([0, 2]);
             model["residual_projection_sha256"] = json!(self.residual_projection_sha256.as_deref());
+            model["residual_projection_is_v2"] = json!(self.residual_projection_is_v2);
         }
         if self.vision {
             model["vision"] = json!(true);

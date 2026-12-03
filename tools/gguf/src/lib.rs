@@ -351,6 +351,62 @@ impl VerifiedModel {
         Ok(())
     }
 
+    /// Reads a validated byte sub-range of one tensor into `dst` without
+    /// materializing the complete tensor payload.
+    ///
+    /// # Errors
+    /// Rejects missing tensors, out-of-bounds sub-ranges, checked-offset
+    /// overflow, and truncated or unreadable payloads.
+    pub fn read_tensor_range_into(
+        &mut self,
+        index: usize,
+        relative_offset: u64,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        let tensor = self
+            .inspection
+            .tensors
+            .get(index)
+            .ok_or_else(|| invalid_data("GGUF: tensor index is out of bounds."))?;
+        let length_u64 = u64::try_from(dst.len())?;
+        let relative_end = relative_offset
+            .checked_add(length_u64)
+            .ok_or_else(|| invalid_data("GGUF: tensor sub-range offset overflow."))?;
+        if relative_end > tensor.bytes {
+            return Err(invalid_data(
+                "GGUF: tensor sub-range exceeds tensor payload.",
+            ));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let offset = self
+            .inspection
+            .data_offset
+            .checked_add(tensor.offset)
+            .and_then(|base| base.checked_add(relative_offset))
+            .ok_or_else(|| invalid_data("GGUF: tensor payload offset overflow."))?;
+        if let Some(mapped) = &self.mapped {
+            let start = usize::try_from(offset)?;
+            let end = start
+                .checked_add(dst.len())
+                .ok_or_else(|| invalid_data("GGUF: tensor payload offset overflow."))?;
+            let src = mapped
+                .as_bytes()
+                .get(start..end)
+                .ok_or_else(|| invalid_data("GGUF: tensor payload exceeds mapped bounds."))?;
+            dst.copy_from_slice(src);
+        } else if let Some(file) = &mut self.file {
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(dst)?;
+        } else {
+            return Err(invalid_data(
+                "GGUF: verified model has neither file handle nor mapping.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns a zero-copy mapped slice for `index` when backed by a read-only mapping.
     ///
     /// Returns `Ok(None)` when the model was opened without a file mapping.

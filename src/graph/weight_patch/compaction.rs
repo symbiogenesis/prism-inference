@@ -22,10 +22,13 @@ pub const COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH: usize =
 pub const COMPACTED_FFN_HIDDEN_WIDTH: usize = 5_120;
 /// Graph identity segment prefix for W8.2 physically compacted FFN layers.
 pub const COMPACTED_FFN_PROFILE: &str = "w8-compacted-ffn-v1";
+/// Graph identity segment prefix for W8.2 selectively loaded compacted FFN layers.
+pub const SELECTIVE_COMPACTED_FFN_PROFILE: &str = "w8-selective-compacted-ffn-v1";
 
 const F32_TENSOR_KIND: u32 = 0;
 
 /// Opt-in W8.2 FFN group compaction specification for a single decoder layer.
+#[derive(Clone, Debug)]
 pub struct LayerFfnCompaction {
     /// Zero-based decoder layer index.
     pub layer: usize,
@@ -36,6 +39,7 @@ pub struct LayerFfnCompaction {
 }
 
 /// Validated per-layer W8.2 FFN group compaction plan for a block-1024 Swift decoder.
+#[derive(Clone, Debug)]
 pub struct CompactedFfnPlan {
     layers: Vec<LayerFfnCompaction>,
 }
@@ -73,6 +77,212 @@ impl CompactedFfnPlan {
     pub(in crate::graph) fn into_layers(self) -> Vec<LayerFfnCompaction> {
         self.layers
     }
+
+    pub(crate) fn layer_entry(&self, layer: usize) -> Option<&LayerFfnCompaction> {
+        self.layers
+            .binary_search_by_key(&layer, |entry| entry.layer)
+            .ok()
+            .map(|idx| &self.layers[idx])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Re-exported pub(crate) via weight_patch for crate::model and crate::graph."
+)]
+pub(crate) enum FfnTensorRole {
+    Gate,
+    Up,
+    Down,
+}
+
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Re-exported pub(crate) via weight_patch for crate::model and crate::graph."
+)]
+pub(crate) fn parse_ffn_tensor_name(name: &str) -> Option<(usize, FfnTensorRole)> {
+    let rest = name.strip_prefix("blk.")?;
+    let (layer_str, suffix) = rest.split_once('.')?;
+    if layer_str.is_empty() || !layer_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let layer = layer_str.parse::<usize>().ok()?;
+    let role = match suffix {
+        "ffn_gate.weight" => FfnTensorRole::Gate,
+        "ffn_up.weight" => FfnTensorRole::Up,
+        "ffn_down.weight" => FfnTensorRole::Down,
+        _ => return None,
+    };
+    Some((layer, role))
+}
+
+#[derive(Debug)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Re-exported pub(crate) via weight_patch for crate::model and crate::graph."
+)]
+pub(crate) struct SelectiveFfnTensorPlan {
+    pub(crate) compacted_dimensions: Vec<usize>,
+    pub(crate) original_bytes: usize,
+    pub(crate) compacted_bytes: usize,
+    pub(crate) retained_runs: Vec<(usize, usize)>,
+    pub(crate) row_count: usize,
+    pub(crate) unit_bytes: usize,
+    pub(crate) row_stride_bytes: usize,
+}
+
+fn retained_group_runs(omitted_groups: &[usize]) -> Result<Vec<(usize, usize)>> {
+    validate_omitted_groups(omitted_groups)?;
+    let mut runs = Vec::new();
+    let mut current_start: Option<usize> = None;
+    for group in 0..COMPACTED_FFN_GROUP_COUNT {
+        if omitted_groups.contains(&group) {
+            if let Some(start) = current_start.take() {
+                runs.push((start, group - start));
+            }
+        } else if current_start.is_none() {
+            current_start = Some(group);
+        }
+    }
+    if let Some(start) = current_start {
+        runs.push((start, COMPACTED_FFN_GROUP_COUNT - start));
+    }
+    Ok(runs)
+}
+
+fn describe_selective_ffn_tensor(
+    descriptor: &bonsai_gguf::TensorDescriptor,
+    role: FfnTensorRole,
+    omitted_groups: &[usize],
+) -> Result<SelectiveFfnTensorPlan> {
+    let dims: Vec<usize> = descriptor
+        .dimensions
+        .iter()
+        .map(|value| usize::try_from(*value))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let [cols, rows] = dims.as_slice() else {
+        return Err(invalid("compacted FFN tensor must be 2D"));
+    };
+    let (group_elems, block_bytes) = ffn_tensor_block_layout(descriptor.type_id)?;
+    let retained_runs = retained_group_runs(omitted_groups)?;
+    let retained_groups = COMPACTED_FFN_GROUP_COUNT - omitted_groups.len();
+    let retained_width = retained_groups * COMPACTED_FFN_GROUP_WIDTH;
+    match role {
+        FfnTensorRole::Gate | FfnTensorRole::Up => {
+            if *cols == 0 || *rows != COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH {
+                return Err(invalid(
+                    "compacted gate/up tensor dimensions do not match Swift FFN",
+                ));
+            }
+            if !cols.is_multiple_of(group_elems) {
+                return Err(invalid(
+                    "compacted gate/up column count is not aligned to block size",
+                ));
+            }
+            let row_bytes = (*cols / group_elems)
+                .checked_mul(block_bytes)
+                .ok_or_else(|| invalid("compacted gate/up row byte overflow"))?;
+            let original_bytes = row_bytes
+                .checked_mul(*rows)
+                .ok_or_else(|| invalid("compacted gate/up byte extent overflow"))?;
+            if u64::try_from(original_bytes)? != descriptor.bytes {
+                return Err(invalid("compacted gate/up byte extent mismatch"));
+            }
+            let group_row_bytes = COMPACTED_FFN_GROUP_WIDTH
+                .checked_mul(row_bytes)
+                .ok_or_else(|| invalid("compacted gate/up group byte overflow"))?;
+            let compacted_bytes = retained_groups
+                .checked_mul(group_row_bytes)
+                .ok_or_else(|| invalid("compacted gate/up total byte overflow"))?;
+            Ok(SelectiveFfnTensorPlan {
+                compacted_dimensions: vec![*cols, retained_width],
+                original_bytes,
+                compacted_bytes,
+                retained_runs,
+                row_count: 1,
+                unit_bytes: group_row_bytes,
+                row_stride_bytes: 0,
+            })
+        }
+        FfnTensorRole::Down => {
+            if *cols != COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH || *rows == 0 {
+                return Err(invalid(
+                    "compacted down tensor dimensions do not match Swift FFN",
+                ));
+            }
+            let blocks_per_group = COMPACTED_FFN_GROUP_WIDTH / group_elems;
+            let group_bytes = blocks_per_group
+                .checked_mul(block_bytes)
+                .ok_or_else(|| invalid("compacted down group byte overflow"))?;
+            let old_row_bytes = COMPACTED_FFN_GROUP_COUNT
+                .checked_mul(group_bytes)
+                .ok_or_else(|| invalid("compacted down row byte overflow"))?;
+            let original_bytes = old_row_bytes
+                .checked_mul(*rows)
+                .ok_or_else(|| invalid("compacted down byte extent overflow"))?;
+            if u64::try_from(original_bytes)? != descriptor.bytes {
+                return Err(invalid("compacted down byte extent mismatch"));
+            }
+            let new_row_bytes = retained_groups
+                .checked_mul(group_bytes)
+                .ok_or_else(|| invalid("compacted down compacted row byte overflow"))?;
+            let compacted_bytes = new_row_bytes
+                .checked_mul(*rows)
+                .ok_or_else(|| invalid("compacted down total byte overflow"))?;
+            Ok(SelectiveFfnTensorPlan {
+                compacted_dimensions: vec![retained_width, *rows],
+                original_bytes,
+                compacted_bytes,
+                retained_runs,
+                row_count: *rows,
+                unit_bytes: group_bytes,
+                row_stride_bytes: old_row_bytes,
+            })
+        }
+    }
+}
+
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Re-exported pub(crate) via weight_patch for crate::model and crate::graph."
+)]
+pub(crate) fn plan_selective_ffn_tensors(
+    descriptors: &[bonsai_gguf::TensorDescriptor],
+    plan: &CompactedFfnPlan,
+) -> Result<BTreeMap<usize, SelectiveFfnTensorPlan>> {
+    let mut layer_seen: BTreeMap<usize, [bool; 3]> = plan
+        .layers()
+        .iter()
+        .map(|entry| (entry.layer, [false; 3]))
+        .collect();
+    let mut planned = BTreeMap::new();
+    for (index, descriptor) in descriptors.iter().enumerate() {
+        let Some((layer, role)) = parse_ffn_tensor_name(&descriptor.name) else {
+            continue;
+        };
+        let Some(entry) = plan.layer_entry(layer) else {
+            continue;
+        };
+        let role_slot = match role {
+            FfnTensorRole::Gate => 0,
+            FfnTensorRole::Up => 1,
+            FfnTensorRole::Down => 2,
+        };
+        if let Some(seen) = layer_seen.get_mut(&layer) {
+            seen[role_slot] = true;
+        }
+        let tensor_plan = describe_selective_ffn_tensor(descriptor, role, &entry.omitted_groups)?;
+        planned.insert(index, tensor_plan);
+    }
+    for (layer, seen) in layer_seen {
+        if seen != [true, true, true] {
+            return Err(invalid(format!(
+                "compacted FFN layer {layer} is missing gate/up/down tensors"
+            )));
+        }
+    }
+    Ok(planned)
 }
 
 #[derive(Default)]
@@ -108,7 +318,11 @@ fn ffn_tensor_block_layout(kind: u32) -> Result<(usize, usize)> {
     }
 }
 
-pub(in crate::graph) fn compact_gate_up_rows(
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Re-exported pub(crate) via weight_patch for crate::model and crate::graph."
+)]
+pub(crate) fn compact_gate_up_rows(
     tensor: &Tensor,
     omitted_groups: &[usize],
 ) -> Result<Tensor> {
@@ -156,7 +370,11 @@ pub(in crate::graph) fn compact_gate_up_rows(
     })
 }
 
-pub(in crate::graph) fn compact_down_cols(
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Re-exported pub(crate) via weight_patch for crate::model and crate::graph."
+)]
+pub(crate) fn compact_down_cols(
     tensor: &Tensor,
     omitted_groups: &[usize],
 ) -> Result<Tensor> {
@@ -227,14 +445,7 @@ pub(in crate::graph) fn compact_signs(
     Ok(compacted)
 }
 
-pub(in crate::graph) fn plan_identity_sha256(
-    plan: &CompactedFfnPlan,
-    signs_sha256: &str,
-) -> Result<String> {
-    let mut hash = Hasher::new()?;
-    hash.update(b"prism-w8-compacted-ffn-v1\0")?;
-    hash.update(&u64::try_from(signs_sha256.len())?.to_le_bytes())?;
-    hash.update(signs_sha256.as_bytes())?;
+fn hash_plan_layers(hash: &mut Hasher, plan: &CompactedFfnPlan) -> Result<()> {
     hash.update(&u64::try_from(plan.layers.len())?.to_le_bytes())?;
     for entry in &plan.layers {
         hash.update(&u64::try_from(entry.layer)?.to_le_bytes())?;
@@ -253,9 +464,41 @@ pub(in crate::graph) fn plan_identity_sha256(
             }
         }
     }
+    Ok(())
+}
+
+pub(in crate::graph) fn plan_identity_sha256(
+    plan: &CompactedFfnPlan,
+    signs_sha256: &str,
+) -> Result<String> {
+    let mut hash = Hasher::new()?;
+    hash.update(b"prism-w8-compacted-ffn-v1\0")?;
+    hash.update(&u64::try_from(signs_sha256.len())?.to_le_bytes())?;
+    hash.update(signs_sha256.as_bytes())?;
+    hash_plan_layers(&mut hash, plan)?;
     let mut digest = String::new();
     super::push_sha256_hex(hash, &mut digest)?;
     Ok(digest)
+}
+
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Re-exported pub(crate) via weight_patch for crate::model and crate::graph."
+)]
+pub(crate) fn selective_loading_identity(
+    base_identity: &str,
+    plan: &CompactedFfnPlan,
+) -> Result<String> {
+    let mut hash = Hasher::new()?;
+    hash.update(b"prism-w8-selective-compacted-ffn-load-v1\0")?;
+    hash.update(&u64::try_from(base_identity.len())?.to_le_bytes())?;
+    hash.update(base_identity.as_bytes())?;
+    hash_plan_layers(&mut hash, plan)?;
+    let mut digest = String::new();
+    super::push_sha256_hex(hash, &mut digest)?;
+    Ok(format!(
+        "{base_identity}:{SELECTIVE_COMPACTED_FFN_PROFILE}:{digest}"
+    ))
 }
 
 #[cfg(test)]
@@ -975,6 +1218,407 @@ mod tests {
         graph_a.reset_with_adapter_scales(Some(1.3))?;
         assert_eq!(graph_a.identity(), original_id);
         assert!(graph_a.restore(&ckpt_empty).is_err());
+        Ok(())
+    }
+
+    fn write_gguf_string(buf: &mut Vec<u8>, s: &str) -> Result<()> {
+        buf.extend_from_slice(&u64::try_from(s.len())?.to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+
+    fn write_gguf_metadata_value(buf: &mut Vec<u8>, value: &MetadataValue) -> Result<()> {
+        use bonsai_gguf::MetadataArray;
+        match value {
+            MetadataValue::U32(v) => {
+                buf.extend_from_slice(&4_u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            MetadataValue::F32(v) => {
+                buf.extend_from_slice(&6_u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            MetadataValue::String(s) => {
+                buf.extend_from_slice(&8_u32.to_le_bytes());
+                write_gguf_string(buf, s)?;
+            }
+            MetadataValue::Array(arr) => {
+                buf.extend_from_slice(&9_u32.to_le_bytes());
+                match arr {
+                    MetadataArray::U32(items) => {
+                        buf.extend_from_slice(&4_u32.to_le_bytes());
+                        buf.extend_from_slice(&u64::try_from(items.len())?.to_le_bytes());
+                        for &item in items {
+                            buf.extend_from_slice(&item.to_le_bytes());
+                        }
+                    }
+                    MetadataArray::I32(items) => {
+                        buf.extend_from_slice(&5_u32.to_le_bytes());
+                        buf.extend_from_slice(&u64::try_from(items.len())?.to_le_bytes());
+                        for &item in items {
+                            buf.extend_from_slice(&item.to_le_bytes());
+                        }
+                    }
+                    MetadataArray::Bool(items) => {
+                        buf.extend_from_slice(&7_u32.to_le_bytes());
+                        buf.extend_from_slice(&u64::try_from(items.len())?.to_le_bytes());
+                        for &item in items {
+                            buf.push(u8::from(item));
+                        }
+                    }
+                    MetadataArray::String(items) => {
+                        buf.extend_from_slice(&8_u32.to_le_bytes());
+                        buf.extend_from_slice(&u64::try_from(items.len())?.to_le_bytes());
+                        for item in items {
+                            write_gguf_string(buf, item)?;
+                        }
+                    }
+                    _ => return Err(crate::invalid("unsupported test metadata array kind")),
+                }
+            }
+            _ => return Err(crate::invalid("unsupported test metadata value kind")),
+        }
+        Ok(())
+    }
+
+    struct TempSwiftGguf {
+        root: std::path::PathBuf,
+        path: std::path::PathBuf,
+        bytes: u64,
+        sha256: String,
+    }
+
+    impl TempSwiftGguf {
+        fn from_model(model: &Model, label: &str) -> Result<Self> {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "Prism-W8-Selective-{label}-{}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&root)?;
+            let path = root.join("model.gguf");
+
+            let mut out = Vec::new();
+            out.extend_from_slice(b"GGUF");
+            out.extend_from_slice(&3_u32.to_le_bytes());
+            out.extend_from_slice(&u64::try_from(model.tensors.len())?.to_le_bytes());
+            out.extend_from_slice(&u64::try_from(model.metadata.len())?.to_le_bytes());
+            for (key, value) in &model.metadata {
+                write_gguf_string(&mut out, key)?;
+                write_gguf_metadata_value(&mut out, value)?;
+            }
+
+            let mut offsets = Vec::with_capacity(model.tensors.len());
+            let mut end = 0_usize;
+            for (name, tensor) in &model.tensors {
+                let offset = end.div_ceil(32) * 32;
+                offsets.push(offset);
+                end = offset + tensor.data.len();
+                write_gguf_string(&mut out, name)?;
+                out.extend_from_slice(&u32::try_from(tensor.dimensions.len())?.to_le_bytes());
+                for &dim in &tensor.dimensions {
+                    out.extend_from_slice(&u64::try_from(dim)?.to_le_bytes());
+                }
+                out.extend_from_slice(&tensor.kind.to_le_bytes());
+                out.extend_from_slice(&u64::try_from(offset)?.to_le_bytes());
+            }
+            let data_offset = out.len().div_ceil(32) * 32;
+            out.resize(data_offset + end, 0);
+            for ((_, tensor), offset) in model.tensors.iter().zip(offsets) {
+                out[data_offset + offset..data_offset + offset + tensor.data.len()]
+                    .copy_from_slice(&tensor.data);
+            }
+
+            let sha256 = hex::encode(bonsai_native_hash::hash_bytes(&out)?);
+            let bytes = u64::try_from(out.len())?;
+            std::fs::write(&path, &out)?;
+            Ok(Self {
+                root,
+                path,
+                bytes,
+                sha256,
+            })
+        }
+    }
+
+    impl Drop for TempSwiftGguf {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_dir(&self.root);
+        }
+    }
+
+    fn down_sparse_a_adapter_model(layer: usize) -> Model {
+        let target = format!("blk.{layer}.ffn_down.weight");
+        let mut a_vals = vec![0.0_f32; COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH * 2];
+        for g in 0..17_usize {
+            a_vals[g * 1024 + (g * 19 + 3) % 1024] = if g % 2 == 0 { 0.0625 } else { -0.03125 };
+            a_vals
+                [COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH + g * 1024 + (g * 29 + 7) % 1024] =
+                0.125;
+        }
+        let b_vals: Vec<f32> = (0..2 * COMPACTED_FFN_HIDDEN_WIDTH)
+            .map(|i| [0.03125_f32, -0.015_625, 0.0625, -0.03125][i % 4])
+            .collect();
+        Model {
+            metadata: BTreeMap::from([
+                ("general.architecture".into(), MetadataValue::from("qwen35")),
+                ("general.type".into(), MetadataValue::from("adapter")),
+                ("adapter.type".into(), MetadataValue::from("lora")),
+                ("adapter.lora.alpha".into(), MetadataValue::from(2.0_f32)),
+                ("adapter.lora_alpha".into(), MetadataValue::from(2.0_f32)),
+            ]),
+            tensors: BTreeMap::from([
+                (
+                    format!("{target}.lora_a"),
+                    f32_tensor(
+                        &format!("{target}.lora_a"),
+                        &[COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH, 2],
+                        &a_vals,
+                    ),
+                ),
+                (
+                    format!("{target}.lora_b"),
+                    f32_tensor(
+                        &format!("{target}.lora_b"),
+                        &[2, COMPACTED_FFN_HIDDEN_WIDTH],
+                        &b_vals,
+                    ),
+                ),
+            ]),
+            identity: "swift-compaction-sparse-mr-adapter".into(),
+        }
+    }
+
+    fn verify_selective_logits_and_isolation(
+        full_compacted: &mut Qwen35,
+        selective_graph: &mut Qwen35,
+    ) -> Result<()> {
+        let full_ckpt = full_compacted.checkpoint()?;
+        assert!(selective_graph.restore(&full_ckpt).is_err());
+
+        let mut full_l0 = Vec::new();
+        let mut sel_l0 = Vec::new();
+        full_compacted.evaluate_into(0, &mut full_l0)?;
+        selective_graph.evaluate_into(0, &mut sel_l0)?;
+        assert_bits_eq(&sel_l0, &full_l0, "selective token 0");
+
+        let sel_ckpt = selective_graph.checkpoint()?;
+        let mut full_l1 = Vec::new();
+        let mut sel_l1 = Vec::new();
+        full_compacted.evaluate_into(1, &mut full_l1)?;
+        selective_graph.evaluate_into(1, &mut sel_l1)?;
+        assert_bits_eq(&sel_l1, &full_l1, "selective token 1");
+
+        selective_graph.restore(&sel_ckpt)?;
+        let mut sel_replayed = Vec::new();
+        selective_graph.evaluate_into(1, &mut sel_replayed)?;
+        assert_bits_eq(&sel_replayed, &sel_l1, "selective restore token 1");
+
+        selective_graph.reset_with_adapter_scales(Some(0.5))?;
+        assert!(
+            selective_graph
+                .identity()
+                .contains(":w8-selective-compacted-ffn-v1:")
+        );
+        assert!(selective_graph.restore(&sel_ckpt).is_err());
+        Ok(())
+    }
+
+    fn assert_selective_compacted_case(
+        ffn_kind: u32,
+        omitted: Vec<usize>,
+        with_comp: bool,
+    ) -> Result<()> {
+        use crate::model::lora::MultiRankExecutionMode;
+
+        let fixture_model = swift_ffn_model_fixture(ffn_kind, 1)?;
+        let gguf = TempSwiftGguf::from_model(&fixture_model, "parity")?;
+        let comp_full = with_comp.then(ffn_compensation).transpose()?;
+        let comp_sel = with_comp.then(ffn_compensation).transpose()?;
+
+        let plan_full = CompactedFfnPlan::new(vec![LayerFfnCompaction {
+            layer: 0,
+            omitted_groups: omitted.clone(),
+            compensation: comp_full,
+        }])?;
+        let plan_sel = CompactedFfnPlan::new(vec![LayerFfnCompaction {
+            layer: 0,
+            omitted_groups: omitted,
+            compensation: comp_sel,
+        }])?;
+
+        let full_loaded = Model::load(&gguf.path, gguf.bytes, &gguf.sha256, 256 * 1024 * 1024)?;
+        let adapter_gguf = down_sparse_a_adapter_model(0);
+        let mr_full = MultiRankAdapter::from_model_with_mode(
+            &full_loaded,
+            &adapter_gguf,
+            MultiRankPolicy::NpuFriendly,
+            MultiRankExecutionMode::SparseA,
+        )?;
+        let mut full_compacted = Qwen35::with_adapters_and_kv(
+            full_loaded,
+            8,
+            crate::graph::MAX_STATE_BYTES,
+            MatvecBackend::Scalar,
+            Some((mr_full, 1.3)),
+            KvCachePolicy::F16,
+        )?
+        .with_compacted_ffn(plan_full)?;
+
+        let selective_probe = Model::load_verified_compacted_ffn(
+            &gguf.path,
+            gguf.bytes,
+            &gguf.sha256,
+            256 * 1024 * 1024,
+            plan_sel.clone(),
+        )?;
+        let selective_budget = selective_probe.retained_storage_bytes();
+        assert!(selective_probe.omitted_payload_bytes() > 0);
+        assert!(
+            selective_probe
+                .loading_identity()
+                .contains(super::SELECTIVE_COMPACTED_FFN_PROFILE)
+        );
+        drop(selective_probe);
+
+        assert!(Model::load(&gguf.path, gguf.bytes, &gguf.sha256, selective_budget).is_err());
+        assert!(
+            Model::load_verified_compacted_ffn(
+                &gguf.path,
+                gguf.bytes,
+                &gguf.sha256,
+                selective_budget - 1,
+                plan_sel.clone(),
+            )
+            .is_err()
+        );
+
+        let selective_loaded = Model::load_verified_compacted_ffn(
+            &gguf.path,
+            gguf.bytes,
+            &gguf.sha256,
+            selective_budget,
+            plan_sel,
+        )?;
+        let mr_selective = MultiRankAdapter::from_compacted_ffn_model_with_mode(
+            &selective_loaded,
+            &adapter_gguf,
+            MultiRankPolicy::NpuFriendly,
+            MultiRankExecutionMode::SparseA,
+        )?;
+        let saved_expected = selective_loaded.omitted_payload_bytes();
+        let mut selective_graph = Qwen35::from_compacted_ffn(
+            selective_loaded,
+            8,
+            crate::graph::MAX_STATE_BYTES,
+            MatvecBackend::Scalar,
+            Some((mr_selective, 1.3)),
+            KvCachePolicy::F16,
+        )?;
+
+        assert_eq!(selective_graph.compacted_ffn_saved_bytes(), saved_expected);
+        assert_eq!(
+            selective_graph.compacted_ffn_saved_bytes(),
+            full_compacted.compacted_ffn_saved_bytes()
+        );
+        assert!(
+            selective_graph
+                .identity()
+                .contains(":w8-selective-compacted-ffn-v1:")
+        );
+        assert_ne!(selective_graph.identity(), full_compacted.identity());
+        verify_selective_logits_and_isolation(&mut full_compacted, &mut selective_graph)
+    }
+
+    #[test]
+    fn selective_compacted_load_matches_full_compacted_at_zero_ulp_and_enforces_budget() -> Result<()>
+    {
+        assert_selective_compacted_case(PQ2, (0..12_usize).collect(), true)?;
+        assert_selective_compacted_case(
+            PTQ1,
+            vec![0, 1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 16],
+            false,
+        )
+    }
+
+    #[test]
+    fn selective_compacted_load_rejects_tampered_file_and_gate_up_adapters() -> Result<()> {
+        use crate::model::lora::MultiRankExecutionMode;
+
+        let fixture_model = swift_ffn_model_fixture(PQ2, 1)?;
+        let gguf = TempSwiftGguf::from_model(&fixture_model, "tamper")?;
+        let plan = CompactedFfnPlan::new(vec![LayerFfnCompaction {
+            layer: 0,
+            omitted_groups: vec![0, 2, 4],
+            compensation: None,
+        }])?;
+
+        // Tamper one byte in the GGUF file while keeping original SHA-256 -> must reject.
+        let mut raw = std::fs::read(&gguf.path)?;
+        let last_idx = raw.len() - 1;
+        raw[last_idx] ^= 0xff;
+        std::fs::write(&gguf.path, &raw)?;
+        assert!(
+            Model::load_verified_compacted_ffn(
+                &gguf.path,
+                gguf.bytes,
+                &gguf.sha256,
+                256 * 1024 * 1024,
+                plan.clone(),
+            )
+            .is_err()
+        );
+
+        // Restore valid GGUF and verify gate/up adapter on compacted layer rejects.
+        raw[last_idx] ^= 0xff;
+        std::fs::write(&gguf.path, &raw)?;
+        let selective_loaded = Model::load_verified_compacted_ffn(
+            &gguf.path,
+            gguf.bytes,
+            &gguf.sha256,
+            256 * 1024 * 1024,
+            plan,
+        )?;
+        let gate_target = "blk.0.ffn_gate.weight";
+        let gate_mr_model = Model {
+            metadata: BTreeMap::from([
+                ("general.architecture".into(), MetadataValue::from("qwen35")),
+                ("general.type".into(), MetadataValue::from("adapter")),
+                ("adapter.type".into(), MetadataValue::from("lora")),
+                ("adapter.lora_alpha".into(), MetadataValue::from(1.0_f32)),
+            ]),
+            tensors: BTreeMap::from([
+                (
+                    format!("{gate_target}.lora_a"),
+                    f32_tensor(
+                        &format!("{gate_target}.lora_a"),
+                        &[COMPACTED_FFN_HIDDEN_WIDTH, 2],
+                        &vec![0.0625_f32; COMPACTED_FFN_HIDDEN_WIDTH * 2],
+                    ),
+                ),
+                (
+                    format!("{gate_target}.lora_b"),
+                    f32_tensor(
+                        &format!("{gate_target}.lora_b"),
+                        &[2, COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH],
+                        &vec![0.03125_f32; 2 * COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH],
+                    ),
+                ),
+            ]),
+            identity: "swift-selective-mr-gate-reject".into(),
+        };
+        assert!(
+            MultiRankAdapter::from_compacted_ffn_model_with_mode(
+                &selective_loaded,
+                &gate_mr_model,
+                MultiRankPolicy::AnyLinear,
+                MultiRankExecutionMode::Dense,
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

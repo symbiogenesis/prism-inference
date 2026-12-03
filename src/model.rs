@@ -12,7 +12,14 @@ use bonsai_gguf::{
 };
 use bonsai_prism::{Layout, Pool};
 
-use crate::{Error, Result, invalid};
+use crate::{
+    Error, Result,
+    graph::weight_patch::{
+        CompactedFfnPlan, SelectiveFfnTensorPlan, plan_selective_ffn_tensors,
+        selective_loading_identity,
+    },
+    invalid,
+};
 
 /// Immutable shareable byte storage for loaded model tensors.
 ///
@@ -210,6 +217,63 @@ pub struct Model {
     pub identity: String,
 }
 
+/// A verified GGUF model loaded via selective W8.2 FFN group compaction.
+#[derive(Debug)]
+pub struct CompactedFfnModel {
+    model: Model,
+    plan: CompactedFfnPlan,
+    omitted_payload_bytes: usize,
+    retained_storage_bytes: usize,
+    loading_identity: String,
+}
+
+impl CompactedFfnModel {
+    /// Underlying verified [`Model`] containing selectively compacted FFN tensors.
+    #[must_use]
+    pub const fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// Normalized W8.2 FFN group compaction plan applied during loading.
+    #[must_use]
+    pub const fn plan(&self) -> &CompactedFfnPlan {
+        &self.plan
+    }
+
+    /// Exact packed FFN payload bytes omitted by selective loading.
+    #[must_use]
+    pub const fn omitted_payload_bytes(&self) -> usize {
+        self.omitted_payload_bytes
+    }
+
+    /// Conservative header charge plus retained serialized payload bytes.
+    #[must_use]
+    pub const fn retained_storage_bytes(&self) -> usize {
+        self.retained_storage_bytes
+    }
+
+    /// Content-addressed selective loading identity binding `w8-selective-compacted-ffn-v1`.
+    #[must_use]
+    pub fn loading_identity(&self) -> &str {
+        &self.loading_identity
+    }
+
+    /// Consumes this wrapper and returns the selectively compacted [`Model`].
+    #[must_use]
+    pub fn into_model(self) -> Model {
+        self.model
+    }
+
+    pub(crate) fn into_parts(self) -> (Model, CompactedFfnPlan, usize, String) {
+        (
+            self.model,
+            self.plan,
+            self.omitted_payload_bytes,
+            self.loading_identity,
+        )
+    }
+}
+
 /// Verified, bounded GGUF metadata for tokenization without executable weights.
 ///
 /// The embedding descriptor supplies the vocabulary size, but no tensor payload
@@ -394,6 +458,346 @@ impl Model {
         Self::load_verified(reader, expected_sha256, memory_limit, progress)
     }
 
+    /// Authenticates a complete GGUF file and selectively materializes only
+    /// retained 1,024-element FFN groups for layers in `plan`.
+    ///
+    /// `memory_limit` bounds the retained header charge plus the compacted tensor
+    /// payloads rather than the full uncompacted FFN tensors.
+    ///
+    /// # Errors
+    /// Rejects identity mismatches, malformed GGUF descriptors, missing or
+    /// incompatible compacted FFN tensors, unsupported encodings, nonfinite
+    /// retained payloads, insufficient compacted memory budgets, and I/O failures.
+    pub fn load_verified_compacted_ffn(
+        path: &Path,
+        expected_bytes: u64,
+        expected_sha256: &str,
+        memory_limit: usize,
+        plan: CompactedFfnPlan,
+    ) -> Result<CompactedFfnModel> {
+        Self::load_verified_compacted_ffn_with_progress(
+            path,
+            expected_bytes,
+            expected_sha256,
+            memory_limit,
+            plan,
+            &mut |_| Ok(true),
+        )
+    }
+
+    /// Authenticates and selectively loads a compacted FFN model with
+    /// cancellable byte-weighted progress callbacks.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::load_verified_compacted_ffn`], plus
+    /// callback failures or cancellation.
+    pub fn load_verified_compacted_ffn_with_progress(
+        path: &Path,
+        expected_bytes: u64,
+        expected_sha256: &str,
+        memory_limit: usize,
+        plan: CompactedFfnPlan,
+        progress: &mut impl FnMut(f32) -> Result<bool>,
+    ) -> Result<CompactedFfnModel> {
+        Self::load_verified_compacted_ffn_with_dialect_and_progress(
+            path,
+            PRISM_DIALECT,
+            expected_bytes,
+            expected_sha256,
+            memory_limit,
+            plan,
+            progress,
+        )
+    }
+
+    /// Authenticates and selectively loads a compacted FFN model under an
+    /// explicit tensor dialect with progress/cancellation callbacks.
+    ///
+    /// # Errors
+    /// Rejects unreadable or tampered models, dialect violations, invalid
+    /// compaction targets, nonfinite retained payloads, cancellation, or
+    /// compacted budget overflow.
+    pub fn load_verified_compacted_ffn_with_dialect_and_progress(
+        path: &Path,
+        dialect: &str,
+        expected_bytes: u64,
+        expected_sha256: &str,
+        memory_limit: usize,
+        plan: CompactedFfnPlan,
+        progress: &mut impl FnMut(f32) -> Result<bool>,
+    ) -> Result<CompactedFfnModel> {
+        let reader =
+            VerifiedModel::open(path, dialect, expected_bytes, expected_sha256, memory_limit)?;
+        Self::load_verified_compacted_from_reader(
+            reader,
+            expected_sha256,
+            memory_limit,
+            plan,
+            progress,
+        )
+    }
+
+    fn load_verified_compacted_from_reader(
+        mut reader: VerifiedModel,
+        expected_sha256: &str,
+        memory_limit: usize,
+        plan: CompactedFfnPlan,
+        progress: &mut impl FnMut(f32) -> Result<bool>,
+    ) -> Result<CompactedFfnModel> {
+        let header_charge = reader.retained_bytes();
+        let remaining = memory_limit
+            .checked_sub(header_charge)
+            .ok_or_else(|| invalid("model header exceeds memory budget"))?;
+        let mut selective = plan_selective_ffn_tensors(reader.tensors(), &plan)?;
+        let mut required = 0_usize;
+        let mut omitted_payload_bytes = 0_usize;
+        for (index, tensor) in reader.tensors().iter().enumerate() {
+            if !owned::supported_kind(tensor.type_id) {
+                return Err(invalid(format!(
+                    "unsupported executable tensor encoding {} for {}",
+                    tensor.type_id, tensor.name
+                )));
+            }
+            if let Some(sel) = selective.get(&index) {
+                required = required
+                    .checked_add(sel.compacted_bytes)
+                    .ok_or_else(|| invalid("model payload byte count overflow"))?;
+                let saved = sel
+                    .original_bytes
+                    .checked_sub(sel.compacted_bytes)
+                    .ok_or_else(|| invalid("compacted FFN saved byte underflow"))?;
+                omitted_payload_bytes = omitted_payload_bytes
+                    .checked_add(saved)
+                    .ok_or_else(|| invalid("compacted FFN omitted byte overflow"))?;
+            } else {
+                required = required
+                    .checked_add(usize::try_from(tensor.bytes)?)
+                    .ok_or_else(|| invalid("model payload byte count overflow"))?;
+            }
+        }
+        if required > remaining {
+            return Err(invalid(
+                "model tensor payloads exceed remaining memory budget",
+            ));
+        }
+
+        let tensors = if reader.is_mapped() {
+            Self::load_selective_mapped_tensors(
+                &mut reader,
+                &mut selective,
+                remaining,
+                required,
+                progress,
+            )?
+        } else {
+            Self::load_selective_buffered_tensors(
+                &mut reader,
+                &mut selective,
+                remaining,
+                required,
+                progress,
+            )?
+        };
+        let identity = expected_sha256.to_ascii_lowercase();
+        let loading_identity = selective_loading_identity(&identity, &plan)?;
+        let retained_storage_bytes = header_charge
+            .checked_add(required)
+            .ok_or_else(|| invalid("retained storage byte count overflow"))?;
+        let model = Self {
+            metadata: reader.into_metadata(),
+            tensors,
+            identity,
+        };
+        Ok(CompactedFfnModel {
+            model,
+            plan,
+            omitted_payload_bytes,
+            retained_storage_bytes,
+            loading_identity,
+        })
+    }
+
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        reason = "The pinned loader reports byte-weighted progress as binary32."
+    )]
+    fn load_selective_buffered_tensors(
+        reader: &mut VerifiedModel,
+        selective: &mut BTreeMap<usize, SelectiveFfnTensorPlan>,
+        mut remaining: usize,
+        required: usize,
+        progress: &mut impl FnMut(f32) -> Result<bool>,
+    ) -> Result<BTreeMap<String, Tensor>> {
+        let mut tensors = BTreeMap::new();
+        let mut completed = 0_usize;
+        let mut staging = Vec::new();
+        for index in 0..reader.tensors().len() {
+            let fraction = if required == 0 {
+                0.0
+            } else {
+                completed as f32 / required as f32
+            };
+            if !progress(fraction)? {
+                return Err(invalid("model loading cancelled"));
+            }
+            let descriptor = &reader.tensors()[index];
+            let name = descriptor.name.clone();
+            let kind = descriptor.type_id;
+            if let Some(sel) = selective.remove(&index) {
+                let compacted = materialize_selective_ffn_tensor(reader, index, &sel)?;
+                validate_payload(kind, &compacted)?;
+                let len = compacted.len();
+                remaining = remaining
+                    .checked_sub(len)
+                    .ok_or_else(|| invalid("compacted payload exceeds remaining memory budget"))?;
+                completed += len;
+                tensors.insert(
+                    name.clone(),
+                    Tensor {
+                        name,
+                        dimensions: sel.compacted_dimensions,
+                        kind,
+                        data: TensorBytes::from(compacted),
+                    },
+                );
+            } else {
+                let dimensions = descriptor
+                    .dimensions
+                    .iter()
+                    .map(|value| usize::try_from(*value))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                reader.read_tensor_into(index, &mut staging, remaining)?;
+                let len = staging.len();
+                validate_payload(kind, &staging[..len])?;
+                remaining -= len;
+                completed += len;
+                tensors.insert(
+                    name.clone(),
+                    Tensor {
+                        name,
+                        dimensions,
+                        kind,
+                        data: TensorBytes::from(&staging[..len]),
+                    },
+                );
+            }
+        }
+        drop(staging);
+        if !progress(1.0)? {
+            return Err(invalid("model loading cancelled"));
+        }
+        Ok(tensors)
+    }
+
+    fn load_selective_mapped_tensors(
+        reader: &mut VerifiedModel,
+        selective: &mut BTreeMap<usize, SelectiveFfnTensorPlan>,
+        mut remaining: usize,
+        required: usize,
+        progress: &mut impl FnMut(f32) -> Result<bool>,
+    ) -> Result<BTreeMap<String, Tensor>> {
+        enum SelectiveMappedEntry {
+            Mapped {
+                name: String,
+                dimensions: Vec<usize>,
+                kind: u32,
+                slice: MappedSlice,
+            },
+            Compacted {
+                name: String,
+                dimensions: Vec<usize>,
+                kind: u32,
+                data: Vec<u8>,
+            },
+        }
+        impl SelectiveMappedEntry {
+            fn kind_and_bytes(&self) -> (u32, &[u8]) {
+                match self {
+                    Self::Mapped { kind, slice, .. } => (*kind, slice.as_slice()),
+                    Self::Compacted { kind, data, .. } => (*kind, data.as_slice()),
+                }
+            }
+        }
+
+        let count = reader.tensors().len();
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(count)?;
+        for index in 0..count {
+            let descriptor = &reader.tensors()[index];
+            let name = descriptor.name.clone();
+            let kind = descriptor.type_id;
+            if let Some(sel) = selective.remove(&index) {
+                let data = materialize_selective_ffn_tensor(reader, index, &sel)?;
+                remaining = remaining
+                    .checked_sub(data.len())
+                    .ok_or_else(|| invalid("compacted payload exceeds remaining memory budget"))?;
+                entries.push(SelectiveMappedEntry::Compacted {
+                    name,
+                    dimensions: sel.compacted_dimensions,
+                    kind,
+                    data,
+                });
+            } else {
+                let dimensions = descriptor
+                    .dimensions
+                    .iter()
+                    .map(|value| usize::try_from(*value))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let Some(slice) = reader.mapped_tensor(index, remaining)? else {
+                    return Err(invalid("expected mapped tensor slice"));
+                };
+                remaining -= slice.len();
+                entries.push(SelectiveMappedEntry::Mapped {
+                    name,
+                    dimensions,
+                    kind,
+                    slice,
+                });
+            }
+        }
+
+        if !progress(0.0)? {
+            return Err(invalid("model loading cancelled"));
+        }
+        let kind_slices: Vec<(u32, &[u8])> = entries
+            .iter()
+            .map(SelectiveMappedEntry::kind_and_bytes)
+            .collect();
+        validate_mapped_entries(&kind_slices, required, progress)?;
+        if !progress(1.0)? {
+            return Err(invalid("model loading cancelled"));
+        }
+
+        let mut tensors = BTreeMap::new();
+        for entry in entries {
+            let (name, dimensions, kind, data) = match entry {
+                SelectiveMappedEntry::Mapped {
+                    name,
+                    dimensions,
+                    kind,
+                    slice,
+                } => (name, dimensions, kind, TensorBytes::Mapped(slice)),
+                SelectiveMappedEntry::Compacted {
+                    name,
+                    dimensions,
+                    kind,
+                    data,
+                } => (name, dimensions, kind, TensorBytes::from(data)),
+            };
+            tensors.insert(
+                name.clone(),
+                Tensor {
+                    name,
+                    dimensions,
+                    kind,
+                    data,
+                },
+            );
+        }
+        Ok(tensors)
+    }
+
     #[expect(
         clippy::as_conversions,
         clippy::cast_precision_loss,
@@ -476,11 +880,6 @@ impl Model {
         })
     }
 
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_precision_loss,
-        reason = "The pinned loader reports byte-weighted progress as binary32."
-    )]
     fn load_verified_mapped(
         reader: VerifiedModel,
         expected_sha256: &str,
@@ -488,11 +887,6 @@ impl Model {
         required: usize,
         progress: &mut impl FnMut(f32) -> Result<bool>,
     ) -> Result<Self> {
-        const VALIDATION_BATCH_BYTES: usize = 64 * 1024 * 1024;
-        const PARALLEL_THRESHOLD_BYTES: usize = 512 * 1024;
-        const LARGE_TENSOR_SPLIT_BYTES: usize = 16 * 1024 * 1024;
-        const LARGE_TENSOR_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-
         let count = reader.tensors().len();
         let mut entries = Vec::new();
         entries.try_reserve_exact(count)?;
@@ -516,59 +910,11 @@ impl Model {
             return Err(invalid("model loading cancelled"));
         }
 
-        let workers = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .max(1);
-
-        let mut chunks = Vec::new();
-        for (_, _, kind, slice) in &entries {
-            let bytes = slice.as_slice();
-            if workers > 1
-                && bytes.len() >= LARGE_TENSOR_SPLIT_BYTES
-                && let Ok(block_bytes) = payload_block_bytes(*kind)
-                && block_bytes > 0
-                && bytes.len().is_multiple_of(block_bytes)
-            {
-                let blocks_per_chunk = (LARGE_TENSOR_CHUNK_BYTES / block_bytes).max(1);
-                let chunk_bytes = blocks_per_chunk.saturating_mul(block_bytes);
-                let chunk_count = bytes.len().div_ceil(chunk_bytes);
-                chunks.try_reserve(chunk_count)?;
-                for part in bytes.chunks(chunk_bytes) {
-                    chunks.push((*kind, part));
-                }
-            } else {
-                chunks.try_reserve(1)?;
-                chunks.push((*kind, bytes));
-            }
-        }
-
-        if workers == 1 || chunks.len() <= 1 || required < PARALLEL_THRESHOLD_BYTES {
-            let mut completed = 0_usize;
-            let mut next_report = VALIDATION_BATCH_BYTES;
-            for &(kind, bytes) in &chunks {
-                validate_payload(kind, bytes)?;
-                completed = completed.saturating_add(bytes.len());
-                if completed >= next_report && completed < required {
-                    let fraction = if required == 0 {
-                        0.0
-                    } else {
-                        completed as f32 / required as f32
-                    };
-                    if !progress(fraction)? {
-                        return Err(invalid("model loading cancelled"));
-                    }
-                    next_report = completed.saturating_add(VALIDATION_BATCH_BYTES);
-                }
-            }
-        } else {
-            validate_mapped_chunks_parallel(
-                &chunks,
-                workers,
-                required,
-                VALIDATION_BATCH_BYTES,
-                progress,
-            )?;
-        }
+        let kind_slices: Vec<(u32, &[u8])> = entries
+            .iter()
+            .map(|(_, _, kind, slice)| (*kind, slice.as_slice()))
+            .collect();
+        validate_mapped_entries(&kind_slices, required, progress)?;
 
         if !progress(1.0)? {
             return Err(invalid("model loading cancelled"));
@@ -622,6 +968,101 @@ impl Model {
         }
         pool.shared_tensors()
     }
+}
+
+fn materialize_selective_ffn_tensor(
+    reader: &mut VerifiedModel,
+    index: usize,
+    plan: &SelectiveFfnTensorPlan,
+) -> Result<Vec<u8>> {
+    let mut compacted = Vec::new();
+    compacted.try_reserve_exact(plan.compacted_bytes)?;
+    compacted.resize(plan.compacted_bytes, 0);
+    let mut dst_offset = 0_usize;
+    for row in 0..plan.row_count {
+        let row_base = row * plan.row_stride_bytes;
+        for &(start_group, group_count) in &plan.retained_runs {
+            let rel_offset = u64::try_from(row_base + start_group * plan.unit_bytes)?;
+            let len = group_count * plan.unit_bytes;
+            reader.read_tensor_range_into(
+                index,
+                rel_offset,
+                &mut compacted[dst_offset..dst_offset + len],
+            )?;
+            dst_offset += len;
+        }
+    }
+    Ok(compacted)
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "The pinned loader reports byte-weighted progress as binary32."
+)]
+fn validate_mapped_entries(
+    entries: &[(u32, &[u8])],
+    required: usize,
+    progress: &mut impl FnMut(f32) -> Result<bool>,
+) -> Result<()> {
+    const VALIDATION_BATCH_BYTES: usize = 64 * 1024 * 1024;
+    const PARALLEL_THRESHOLD_BYTES: usize = 512 * 1024;
+    const LARGE_TENSOR_SPLIT_BYTES: usize = 16 * 1024 * 1024;
+    const LARGE_TENSOR_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .max(1);
+
+    let mut chunks = Vec::new();
+    for &(kind, bytes) in entries {
+        if workers > 1
+            && bytes.len() >= LARGE_TENSOR_SPLIT_BYTES
+            && let Ok(block_bytes) = payload_block_bytes(kind)
+            && block_bytes > 0
+            && bytes.len().is_multiple_of(block_bytes)
+        {
+            let blocks_per_chunk = (LARGE_TENSOR_CHUNK_BYTES / block_bytes).max(1);
+            let chunk_bytes = blocks_per_chunk.saturating_mul(block_bytes);
+            let chunk_count = bytes.len().div_ceil(chunk_bytes);
+            chunks.try_reserve(chunk_count)?;
+            for part in bytes.chunks(chunk_bytes) {
+                chunks.push((kind, part));
+            }
+        } else {
+            chunks.try_reserve(1)?;
+            chunks.push((kind, bytes));
+        }
+    }
+
+    if workers == 1 || chunks.len() <= 1 || required < PARALLEL_THRESHOLD_BYTES {
+        let mut completed = 0_usize;
+        let mut next_report = VALIDATION_BATCH_BYTES;
+        for &(kind, bytes) in &chunks {
+            validate_payload(kind, bytes)?;
+            completed = completed.saturating_add(bytes.len());
+            if completed >= next_report && completed < required {
+                let fraction = if required == 0 {
+                    0.0
+                } else {
+                    completed as f32 / required as f32
+                };
+                if !progress(fraction)? {
+                    return Err(invalid("model loading cancelled"));
+                }
+                next_report = completed.saturating_add(VALIDATION_BATCH_BYTES);
+            }
+        }
+    } else {
+        validate_mapped_chunks_parallel(
+            &chunks,
+            workers,
+            required,
+            VALIDATION_BATCH_BYTES,
+            progress,
+        )?;
+    }
+    Ok(())
 }
 
 fn lora_layout(tensor: &Tensor) -> Option<Layout> {
@@ -1205,6 +1646,169 @@ mod tests {
         }
         drop(file);
         let _ = fs::remove_file(&path);
+        Ok(())
+    }
+
+    fn build_buffered_compacted_fixture(ffn_width: usize) -> Result<(TempGguf, [u8; 4])> {
+        let mut gate_raw = vec![0_u8; ffn_width * 34];
+        for (idx, chunk) in gate_raw.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+            chunk[0..2].copy_from_slice(&0x3c00_u16.to_le_bytes());
+            for (b_i, byte) in chunk[2..].iter_mut().enumerate() {
+                *byte = u8::try_from((idx * 13 + b_i * 7) % 256)?;
+            }
+        }
+        let mut up_raw = vec![0_u8; ffn_width * 28];
+        for (idx, chunk) in up_raw.as_chunks_mut::<28>().0.iter_mut().enumerate() {
+            chunk[26..28].copy_from_slice(&0x3c00_u16.to_le_bytes());
+            for (b_i, byte) in chunk[..26].iter_mut().enumerate() {
+                *byte = u8::try_from((idx * 11 + b_i * 5) % 256)?;
+            }
+        }
+        let mut down_raw = vec![0_u8; ffn_width * 2 * 4];
+        for (idx, chunk) in down_raw.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let val = f32::from(u16::try_from((idx * 3 + 1) % 500)?) * 0.0625;
+            chunk.copy_from_slice(&val.to_le_bytes());
+        }
+        let extra = 2.5_f32.to_le_bytes();
+        let fixture = TempGguf::create(&[
+            (
+                "blk.0.ffn_gate.weight",
+                &[128, u64::try_from(ffn_width)?],
+                142,
+                &gate_raw,
+            ),
+            (
+                "blk.0.ffn_up.weight",
+                &[128, u64::try_from(ffn_width)?],
+                143,
+                &up_raw,
+            ),
+            (
+                "blk.0.ffn_down.weight",
+                &[u64::try_from(ffn_width)?, 2],
+                0,
+                &down_raw,
+            ),
+            ("other.f32", &[1], 0, &extra),
+        ])?;
+        Ok((fixture, extra))
+    }
+
+    fn assert_buffered_compacted_rejections(
+        fixture: &TempGguf,
+        sha: &str,
+        tight_budget: usize,
+        plan: CompactedFfnPlan,
+    ) -> Result<()> {
+        use crate::graph::weight_patch::LayerFfnCompaction;
+
+        let bytes = u64::try_from(fixture.bytes.len())?;
+        assert!(Model::load(&fixture.path, bytes, sha, tight_budget).is_err());
+        assert!(
+            Model::load_verified_compacted_ffn(&fixture.path, bytes, sha, tight_budget - 1, plan.clone())
+                .is_err()
+        );
+        let bad_sha = "0".repeat(64);
+        assert!(
+            Model::load_verified_compacted_ffn(&fixture.path, bytes, &bad_sha, tight_budget, plan)
+                .is_err()
+        );
+        let missing_layer_plan = CompactedFfnPlan::new(vec![LayerFfnCompaction {
+            layer: 1,
+            omitted_groups: vec![0],
+            compensation: None,
+        }])?;
+        assert!(
+            Model::load_verified_compacted_ffn(
+                &fixture.path,
+                bytes,
+                sha,
+                16 * 1024 * 1024,
+                missing_layer_plan,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn load_verified_compacted_ffn_buffered_matches_pq2_ptq1_f32_and_enforces_budget() -> Result<()>
+    {
+        use crate::graph::weight_patch::{
+            COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH, LayerFfnCompaction,
+            SELECTIVE_COMPACTED_FFN_PROFILE, compact_down_cols, compact_gate_up_rows,
+        };
+
+        let ffn_width = COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH;
+        let (fixture, extra) = build_buffered_compacted_fixture(ffn_width)?;
+        assert!(fixture.bytes.len() < 4 * 1024 * 1024);
+        let sha = fixture.sha256_hex()?;
+        let omitted = vec![0_usize, 3, 4, 10, 16];
+        let plan = CompactedFfnPlan::new(vec![LayerFfnCompaction {
+            layer: 0,
+            omitted_groups: omitted.clone(),
+            compensation: None,
+        }])?;
+
+        let full_model = Model::load(
+            &fixture.path,
+            u64::try_from(fixture.bytes.len())?,
+            &sha,
+            16 * 1024 * 1024,
+        )?;
+        let expected_gate =
+            compact_gate_up_rows(&full_model.tensors["blk.0.ffn_gate.weight"], &omitted)?;
+        let expected_up =
+            compact_gate_up_rows(&full_model.tensors["blk.0.ffn_up.weight"], &omitted)?;
+        let expected_down =
+            compact_down_cols(&full_model.tensors["blk.0.ffn_down.weight"], &omitted)?;
+        let expected_saved = (full_model.tensors["blk.0.ffn_gate.weight"].data.len()
+            - expected_gate.data.len())
+            + (full_model.tensors["blk.0.ffn_up.weight"].data.len() - expected_up.data.len())
+            + (full_model.tensors["blk.0.ffn_down.weight"].data.len() - expected_down.data.len());
+
+        let initial = Model::load_verified_compacted_ffn(
+            &fixture.path,
+            u64::try_from(fixture.bytes.len())?,
+            &sha,
+            16 * 1024 * 1024,
+            plan.clone(),
+        )?;
+        assert_eq!(initial.omitted_payload_bytes(), expected_saved);
+        assert!(
+            initial
+                .loading_identity()
+                .contains(SELECTIVE_COMPACTED_FFN_PROFILE)
+        );
+        let tight_budget = initial.retained_storage_bytes();
+        assert_buffered_compacted_rejections(&fixture, &sha, tight_budget, plan.clone())?;
+
+        let mut steps = Vec::new();
+        let tight = Model::load_verified_compacted_ffn_with_progress(
+            &fixture.path,
+            u64::try_from(fixture.bytes.len())?,
+            &sha,
+            tight_budget,
+            plan,
+            &mut |p| {
+                steps.push(p);
+                Ok(true)
+            },
+        )?;
+        assert_eq!(steps.last().copied(), Some(1.0));
+        assert_eq!(
+            &*tight.model().tensors["blk.0.ffn_gate.weight"].data,
+            &*expected_gate.data
+        );
+        assert_eq!(
+            &*tight.model().tensors["blk.0.ffn_up.weight"].data,
+            &*expected_up.data
+        );
+        assert_eq!(
+            &*tight.model().tensors["blk.0.ffn_down.weight"].data,
+            &*expected_down.data
+        );
+        assert_eq!(&*tight.model().tensors["other.f32"].data, &extra);
         Ok(())
     }
 }

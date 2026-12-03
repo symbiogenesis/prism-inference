@@ -16,11 +16,12 @@ mod compaction;
 pub use compaction::{
     COMPACTED_FFN_GROUP_COUNT, COMPACTED_FFN_GROUP_WIDTH, COMPACTED_FFN_HIDDEN_WIDTH,
     COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH, COMPACTED_FFN_PROFILE, CompactedFfnPlan,
-    LayerFfnCompaction,
+    LayerFfnCompaction, SELECTIVE_COMPACTED_FFN_PROFILE,
 };
-pub(super) use compaction::{
-    CompactedFfnRuntime, compact_down_cols, compact_gate_up_rows, compact_signs,
-    plan_identity_sha256,
+pub(super) use compaction::{CompactedFfnRuntime, compact_signs, plan_identity_sha256};
+pub(crate) use compaction::{
+    FfnTensorRole, SelectiveFfnTensorPlan, compact_down_cols, compact_gate_up_rows,
+    parse_ffn_tensor_name, plan_selective_ffn_tensors, selective_loading_identity,
 };
 mod compensation;
 pub use compensation::{

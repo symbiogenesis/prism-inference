@@ -1894,15 +1894,26 @@ impl Transforms {
     ) -> Option<&crate::kernels::trellis::TrellisWeight> {
         self.trellis.as_ref().and_then(|map| map.weights.get(name))
     }
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep validation and graph operation order auditable together."
-    )]
+    #[cfg(test)]
     fn read(
         model: &Model,
         geometry: &Geometry,
         layer_count: usize,
         block_count: usize,
+    ) -> Result<Self> {
+        Self::read_with_compacted_ffn(model, geometry, layer_count, block_count, None)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep validation and graph operation order auditable together."
+    )]
+    fn read_with_compacted_ffn(
+        model: &Model,
+        geometry: &Geometry,
+        layer_count: usize,
+        block_count: usize,
+        pre_compacted: Option<&weight_patch::CompactedFfnPlan>,
     ) -> Result<Self> {
         let metadata = &model.metadata;
         let Some(version) = metadata.get("prism.hadamard.version") else {
@@ -2024,6 +2035,7 @@ impl Transforms {
             }
             _ => return Err(invalid("unsupported Hadamard sign mode")),
         }
+        let mut tensor_signs = BTreeMap::new();
         for name in weights
             .iter()
             .map(String::as_str)
@@ -2038,6 +2050,32 @@ impl Transforms {
                 .first()
                 .copied()
                 .ok_or_else(|| invalid("Hadamard tensor has no dimensions"))?;
+            if let Some(plan) = pre_compacted
+                && let Some((layer, weight_patch::FfnTensorRole::Down)) =
+                    weight_patch::parse_ffn_tensor_name(name)
+                && let Some(entry) = plan.layer_entry(layer)
+            {
+                let expected_width = (weight_patch::COMPACTED_FFN_GROUP_COUNT
+                    - entry.omitted_groups.len())
+                    * weight_patch::COMPACTED_FFN_GROUP_WIDTH;
+                if width != expected_width || !width.is_multiple_of(block) {
+                    return Err(invalid(format!(
+                        "Hadamard width does not match compacted {name}"
+                    )));
+                }
+                if !signs.is_empty() {
+                    let full_ffn_signs = signs
+                        .get(&weight_patch::COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH)
+                        .ok_or_else(|| {
+                            invalid("compacted FFN requires complete Swift 17,408 FFN signs")
+                        })?;
+                    tensor_signs.insert(
+                        name.to_owned(),
+                        weight_patch::compact_signs(full_ffn_signs, &entry.omitted_groups)?,
+                    );
+                }
+                continue;
+            }
             if !width.is_multiple_of(block) || (!signs.is_empty() && !signs.contains_key(&width)) {
                 return Err(invalid(format!(
                     "Hadamard width or signs do not match {name}"
@@ -2056,7 +2094,7 @@ impl Transforms {
             inverse_embedding,
             grouped_values,
             signs,
-            tensor_signs: BTreeMap::new(),
+            tensor_signs,
             compacted_ffn: weight_patch::CompactedFfnRuntime::default(),
             trellis: None,
         })
@@ -2877,6 +2915,141 @@ impl Qwen35 {
         )
     }
 
+    /// Constructs a decoder from a selectively loaded [`CompactedFfnModel`](crate::model::CompactedFfnModel)
+    /// with an optional multi-rank adapter and explicit KV cache policy.
+    ///
+    /// # Errors
+    /// Rejects non-Swift FFN geometry/transforms, invalid scales, mismatched
+    /// adapter base identities, gate/up adapters on compacted layers, invalid
+    /// KV policies, and model/allocation errors.
+    pub fn from_compacted_ffn(
+        compacted: crate::model::CompactedFfnModel,
+        context_limit: usize,
+        state_budget_bytes: usize,
+        backend: MatvecBackend,
+        multi_rank_adapter: Option<(MultiRankAdapter, f32)>,
+        kv_cache_policy: KvCachePolicy,
+    ) -> Result<Self> {
+        Self::from_compacted_ffn_scope(
+            compacted,
+            context_limit,
+            state_budget_bytes,
+            backend,
+            multi_rank_adapter,
+            kv_cache_policy,
+            false,
+        )
+    }
+
+    fn from_compacted_ffn_scope(
+        compacted: crate::model::CompactedFfnModel,
+        context_limit: usize,
+        state_budget_bytes: usize,
+        backend: MatvecBackend,
+        multi_rank_adapter: Option<(MultiRankAdapter, f32)>,
+        kv_cache_policy: KvCachePolicy,
+        swift_full_state: bool,
+    ) -> Result<Self> {
+        let (model, plan, omitted_payload_bytes, _loading_identity) = compacted.into_parts();
+        if let Some((adapter, scale)) = &multi_rank_adapter {
+            MultiRankAdapter::validate_scale(*scale)?;
+            if adapter.base_identity() != model.identity {
+                return Err(invalid("multi-rank adapter belongs to another base model"));
+            }
+        }
+        let mut graph = Self::with_state_budget_and_kv_scope_inner(
+            model,
+            context_limit,
+            state_budget_bytes,
+            backend,
+            kv_cache_policy,
+            swift_full_state,
+            Some((&plan, omitted_payload_bytes)),
+        )?;
+        if let Some((adapter, scale)) = multi_rank_adapter {
+            graph.attach_multi_rank_adapter(adapter, scale, Some(&plan))?;
+        }
+        Ok(graph)
+    }
+
+    fn attach_multi_rank_adapter(
+        &mut self,
+        mut adapter: MultiRankAdapter,
+        scale: f32,
+        compacted_plan: Option<&weight_patch::CompactedFfnPlan>,
+    ) -> Result<()> {
+        let normalized = MultiRankAdapter::normalize_scale(scale);
+        let mut to_compact: Vec<(usize, &[usize])> = Vec::new();
+        for target in adapter.targets() {
+            let in_graph = self.layers.iter().any(|layer| {
+                target == layer.down.name
+                    || target == layer.gate.name
+                    || target == layer.up.name
+                    || match &layer.attention {
+                        Attention::Full(weights) => {
+                            target == weights.query.name
+                                || target == weights.key.name
+                                || target == weights.value.name
+                                || target == weights.output.name
+                        }
+                        Attention::Recurrent(weights) => {
+                            target == weights.qkv.name
+                                || target == weights.gate.name
+                                || target == weights.beta.name
+                                || target == weights.alpha.name
+                        }
+                    }
+            });
+            if !in_graph {
+                return Err(invalid(
+                    "multi-rank adapter target is outside the supported live graph",
+                ));
+            }
+            if let Some(plan) = compacted_plan
+                && let Some((layer_idx, role)) = weight_patch::parse_ffn_tensor_name(target)
+                && let Some(entry) = plan.layer_entry(layer_idx)
+            {
+                match role {
+                    weight_patch::FfnTensorRole::Gate | weight_patch::FfnTensorRole::Up => {
+                        return Err(invalid(
+                            "multi-rank gate/up adapters are unsupported on compacted FFN layers",
+                        ));
+                    }
+                    weight_patch::FfnTensorRole::Down => {
+                        let expected_compacted = (weight_patch::COMPACTED_FFN_GROUP_COUNT
+                            - entry.omitted_groups.len())
+                            * weight_patch::COMPACTED_FFN_GROUP_WIDTH;
+                        match adapter.target_in_features(target) {
+                            Some(weight_patch::COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH) => {
+                                to_compact.push((layer_idx, entry.omitted_groups.as_slice()));
+                            }
+                            Some(width) if width == expected_compacted => {}
+                            _ => {
+                                return Err(invalid(
+                                    "multi-rank adapter ffn_down input width mismatch on compacted layer",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !to_compact.is_empty() {
+            adapter = adapter.compact_ffn_down_layers(&to_compact)?;
+        }
+        let identity = self.build_extended_identity(
+            Some((&adapter, normalized)),
+            self.residual_projection
+                .as_ref()
+                .map(|proj| (proj, self.residual_projection_config)),
+            self.transforms.compacted_ffn.identity_suffix.as_deref(),
+        )?;
+        self.identity = identity;
+        self.multi_rank_adapter = Some(adapter);
+        self.multi_rank_adapter_scale = normalized;
+        Ok(())
+    }
+
     fn with_adapters_and_kv_scope(
         model: Model,
         context_limit: usize,
@@ -2901,41 +3074,7 @@ impl Qwen35 {
             swift_full_state,
         )?;
         if let Some((adapter, scale)) = multi_rank_adapter {
-            let normalized = MultiRankAdapter::normalize_scale(scale);
-            for target in adapter.targets() {
-                let in_graph = graph.layers.iter().any(|layer| {
-                    target == layer.down.name
-                        || target == layer.gate.name
-                        || target == layer.up.name
-                        || match &layer.attention {
-                            Attention::Full(weights) => {
-                                target == weights.query.name
-                                    || target == weights.key.name
-                                    || target == weights.value.name
-                                    || target == weights.output.name
-                            }
-                            Attention::Recurrent(weights) => {
-                                target == weights.qkv.name
-                                    || target == weights.gate.name
-                                    || target == weights.beta.name
-                                    || target == weights.alpha.name
-                            }
-                        }
-                });
-                if !in_graph {
-                    return Err(invalid(
-                        "multi-rank adapter target is outside the supported live graph",
-                    ));
-                }
-            }
-            write!(
-                graph.identity,
-                ":multi-rank-lora-v1:{}:{:08x}",
-                adapter.execution_identity(),
-                normalized.to_bits()
-            )?;
-            graph.multi_rank_adapter = Some(adapter);
-            graph.multi_rank_adapter_scale = normalized;
+            graph.attach_multi_rank_adapter(adapter, scale, None)?;
         }
         Ok(graph)
     }
@@ -3057,6 +3196,7 @@ impl Qwen35 {
             ":multi-rank-lora-v1:",
             ":residual-proj-v1:",
             ":w8-compacted-ffn-v1:",
+            ":w8-selective-compacted-ffn-v1:",
             ":cpu-tiled-ffn-v1:",
         ]
         .into_iter()
@@ -3450,10 +3590,6 @@ impl Qwen35 {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Validate all geometry and storage bounds before loading graph state."
-    )]
     fn with_state_budget_and_kv_scope(
         model: Model,
         context_limit: usize,
@@ -3461,6 +3597,30 @@ impl Qwen35 {
         backend: MatvecBackend,
         kv_cache_policy: KvCachePolicy,
         swift_full_state: bool,
+    ) -> Result<Self> {
+        Self::with_state_budget_and_kv_scope_inner(
+            model,
+            context_limit,
+            state_budget_bytes,
+            backend,
+            kv_cache_policy,
+            swift_full_state,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Validate all geometry and storage bounds before loading graph state."
+    )]
+    fn with_state_budget_and_kv_scope_inner(
+        model: Model,
+        context_limit: usize,
+        state_budget_bytes: usize,
+        backend: MatvecBackend,
+        kv_cache_policy: KvCachePolicy,
+        swift_full_state: bool,
+        pre_compacted: Option<(&weight_patch::CompactedFfnPlan, usize)>,
     ) -> Result<Self> {
         let ceiling = if swift_full_state && state_budget_bytes > MAX_STATE_BYTES {
             swift_state::ceiling(
@@ -3565,7 +3725,26 @@ impl Qwen35 {
                 &mut trellis_consumed,
             )?;
         let output_norm = vector(&model, "output_norm.weight", geometry.embedding)?;
-        let mut transforms = Transforms::read(&model, &geometry, layer_count, block_count)?;
+        let mut transforms = Transforms::read_with_compacted_ffn(
+            &model,
+            &geometry,
+            layer_count,
+            block_count,
+            pre_compacted.map(|(plan, _)| plan),
+        )?;
+        if let Some((plan, _)) = pre_compacted {
+            if geometry.embedding != weight_patch::COMPACTED_FFN_HIDDEN_WIDTH
+                || geometry.feed_forward != weight_patch::COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH
+                || transforms.block != weight_patch::COMPACTED_FFN_GROUP_WIDTH
+            {
+                return Err(invalid(
+                    "selective compacted FFN requires the pinned Swift block-1024 FFN architecture",
+                ));
+            }
+            if plan.layers().iter().any(|entry| entry.layer >= layer_count) {
+                return Err(invalid("compacted FFN layer is outside the graph"));
+            }
+        }
         if has_trellis {
             if transforms.inverse_embedding
                 || transforms.weights.contains("output.weight")
@@ -3759,6 +3938,45 @@ impl Qwen35 {
                     )?,
                 })
             };
+            let expected_ffn = if let Some((plan, _)) = pre_compacted
+                && let Some(entry) = plan.layer_entry(index)
+            {
+                (weight_patch::COMPACTED_FFN_GROUP_COUNT - entry.omitted_groups.len())
+                    * weight_patch::COMPACTED_FFN_GROUP_WIDTH
+            } else {
+                geometry.feed_forward
+            };
+            let up = tensor(
+                &model,
+                &format!("{prefix}ffn_up.weight"),
+                &[geometry.embedding, expected_ffn],
+            )?;
+            let gate = tensor(
+                &model,
+                &format!("{prefix}ffn_gate.weight"),
+                &[geometry.embedding, expected_ffn],
+            )?;
+            let down = tensor(
+                &model,
+                &format!("{prefix}ffn_down.weight"),
+                &[expected_ffn, geometry.embedding],
+            )?;
+            if let Some((plan, _)) = pre_compacted
+                && let Some(entry) = plan.layer_entry(index)
+            {
+                if transforms.basis(&down) != (true, false) {
+                    return Err(invalid(
+                        "compacted FFN layer weights do not match Swift block-1024 geometry",
+                    ));
+                }
+                if let Some(compensation) = &entry.compensation {
+                    weight_patch::validate_compensation_dimensions(
+                        compensation,
+                        up.dimensions[0],
+                        down.dimensions[1],
+                    )?;
+                }
+            }
             layers.push(Layer {
                 norm: vector(
                     &model,
@@ -3771,21 +3989,9 @@ impl Qwen35 {
                     geometry.embedding,
                 )?,
                 attention,
-                up: tensor(
-                    &model,
-                    &format!("{prefix}ffn_up.weight"),
-                    &[geometry.embedding, geometry.feed_forward],
-                )?,
-                gate: tensor(
-                    &model,
-                    &format!("{prefix}ffn_gate.weight"),
-                    &[geometry.embedding, geometry.feed_forward],
-                )?,
-                down: tensor(
-                    &model,
-                    &format!("{prefix}ffn_down.weight"),
-                    &[geometry.feed_forward, geometry.embedding],
-                )?,
+                up,
+                gate,
+                down,
             });
         }
         reject_unconsumed_tensors(&model, &layers, block_count, mtp, &trellis_consumed)?;
@@ -3843,6 +4049,25 @@ impl Qwen35 {
         let mut identity = model.identity + ":" + &contract;
         if has_trellis {
             identity.push_str(":trellis-v1");
+        }
+        if let Some((plan, omitted_payload_bytes)) = pre_compacted {
+            let full_signs_sha256 = weight_patch::swift_omission_signs_sha256(&transforms)?;
+            let plan_digest = weight_patch::plan_identity_sha256(plan, &full_signs_sha256)?;
+            let compacted_suffix = format!(
+                ":{}:{plan_digest}",
+                weight_patch::SELECTIVE_COMPACTED_FFN_PROFILE
+            );
+            let compensations = plan
+                .layers()
+                .iter()
+                .map(|entry| (entry.layer, entry.compensation.clone()))
+                .collect();
+            transforms.compacted_ffn = weight_patch::CompactedFfnRuntime {
+                saved_bytes: omitted_payload_bytes,
+                identity_suffix: Some(compacted_suffix.clone()),
+                compensations,
+            };
+            identity.push_str(&compacted_suffix);
         }
         Ok(Self {
             provenance: Arc::new(()),

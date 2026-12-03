@@ -15,6 +15,7 @@ pub const GROUP_COMPENSATION_PROFILE: &str =
 /// Each rank computes an ordered binary32 dot, then adds `dot * b[k][j]`
 /// directly to the retained branch in increasing rank order. The standard
 /// adapter is already in that branch and is never applied again.
+#[derive(Clone, Debug)]
 pub struct FfnCompensation {
     a: Vec<Vec<f32>>,
     b: Vec<Vec<f32>>,

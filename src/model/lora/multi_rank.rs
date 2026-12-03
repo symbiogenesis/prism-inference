@@ -8,13 +8,18 @@ use bonsai_ternary::half_to_float;
 use super::{Scratch, hash_len_bytes};
 use crate::{
     Result, invalid,
+    graph::weight_patch::{
+        COMPACTED_FFN_GROUP_COUNT, COMPACTED_FFN_GROUP_WIDTH,
+        COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH, CompactedFfnPlan, FfnTensorRole,
+        parse_ffn_tensor_name,
+    },
     kernels::{
         lora_multi_a_f16, lora_multi_a_f32, lora_multi_a_tokens_f16, lora_multi_a_tokens_f32,
         lora_multi_b_scale_and_finish_f16, lora_multi_b_scale_and_finish_f32,
         lora_multi_b_scale_and_finish_tokens_f16, lora_multi_b_scale_and_finish_tokens_f32,
         prefill::MAX_TILE_TOKENS,
     },
-    model::{Model, Tensor},
+    model::{CompactedFfnModel, Model, Tensor},
 };
 
 mod sparse;
@@ -259,6 +264,70 @@ impl MultiRankAdapter {
         policy: MultiRankPolicy,
         execution_mode: MultiRankExecutionMode,
     ) -> Result<Self> {
+        Self::from_model_impl(base, adapter, policy, execution_mode, None)
+    }
+
+    /// Loads and verifies a GGUF multi-rank adapter from disk against a
+    /// selectively compacted [`CompactedFfnModel`] and compacts surviving
+    /// `ffn_down` adapter rows to match the retained FFN width.
+    ///
+    /// # Errors
+    /// Rejects invalid paths/digests/bounds, gate/up targets on compacted FFN
+    /// layers, and the same validation failures as [`Self::load_verified_with_mode`].
+    pub fn load_verified_for_compacted_ffn(
+        base: &CompactedFfnModel,
+        path: &Path,
+        expected_bytes: u64,
+        expected_sha256: &str,
+        memory_limit: usize,
+        policy: MultiRankPolicy,
+        execution_mode: MultiRankExecutionMode,
+    ) -> Result<Self> {
+        if !path.is_absolute() || expected_bytes == 0 || memory_limit == 0 {
+            return Err(invalid(
+                "multi-rank adapter requires an absolute path, positive byte length, and memory limit",
+            ));
+        }
+        let model = Model::load(path, expected_bytes, expected_sha256, memory_limit)?;
+        Self::from_compacted_ffn_model_with_mode(base, &model, policy, execution_mode)
+    }
+
+    /// Validates and builds an immutable `MultiRankAdapter` against a
+    /// selectively compacted [`CompactedFfnModel`], compacting surviving
+    /// `ffn_down` adapter rows to match the retained FFN width.
+    ///
+    /// # Errors
+    /// Rejects gate/up targets on compacted FFN layers and the same validation
+    /// failures as [`Self::from_model_with_mode`].
+    pub fn from_compacted_ffn_model_with_mode(
+        base: &CompactedFfnModel,
+        adapter: &Model,
+        policy: MultiRankPolicy,
+        execution_mode: MultiRankExecutionMode,
+    ) -> Result<Self> {
+        let built = Self::from_model_impl(
+            base.model(),
+            adapter,
+            policy,
+            execution_mode,
+            Some(base.plan()),
+        )?;
+        let layer_omissions: Vec<(usize, &[usize])> = base
+            .plan()
+            .layers()
+            .iter()
+            .map(|entry| (entry.layer, entry.omitted_groups.as_slice()))
+            .collect();
+        built.compact_ffn_down_layers(&layer_omissions)
+    }
+
+    fn from_model_impl(
+        base: &Model,
+        adapter: &Model,
+        policy: MultiRankPolicy,
+        execution_mode: MultiRankExecutionMode,
+        compaction_plan: Option<&CompactedFfnPlan>,
+    ) -> Result<Self> {
         validate_metadata(base, adapter)?;
         let alpha = resolve_lora_alpha(adapter)?;
         let pairs = collect_lora_pairs(adapter)?;
@@ -268,8 +337,15 @@ impl MultiRankAdapter {
         let mut storage_bytes = 0_usize;
         for (target_name, (a_tensor, b_tensor)) in pairs {
             validate_target_name(target_name, policy)?;
-            let target =
-                parse_target_pair(base, target_name, a_tensor, b_tensor, alpha, execution_mode)?;
+            let target = parse_target_pair(
+                base,
+                target_name,
+                a_tensor,
+                b_tensor,
+                alpha,
+                execution_mode,
+                compaction_plan,
+            )?;
             max_rank = max_rank.max(target.rank);
             storage_bytes = storage_bytes
                 .checked_add(target.storage.retained_bytes())
@@ -433,6 +509,11 @@ impl MultiRankAdapter {
     #[must_use]
     pub(crate) fn affects_linear(&self, target: &str, scale: f32) -> bool {
         Self::validate_scale(scale).is_ok() && scale != 0.0 && self.lookup_target(target).is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn target_in_features(&self, target: &str) -> Option<usize> {
+        self.lookup_target(target).map(|entry| entry.in_features)
     }
 
     pub(crate) fn compact_ffn_down_layers(&self, layers: &[(usize, &[usize])]) -> Result<Self> {
@@ -766,14 +847,11 @@ fn collect_lora_pairs(adapter: &Model) -> Result<BTreeMap<&str, (&Tensor, &Tenso
     Ok(pairs)
 }
 
-fn parse_target_pair(
+fn resolve_base_target_dims(
     base: &Model,
     target_name: &str,
-    a_tensor: &Tensor,
-    b_tensor: &Tensor,
-    alpha: f32,
-    execution_mode: MultiRankExecutionMode,
-) -> Result<MultiRankTarget> {
+    compaction_plan: Option<&CompactedFfnPlan>,
+) -> Result<(usize, usize)> {
     let base_tensor = base.tensors.get(target_name).ok_or_else(|| {
         invalid(format!(
             "multi-rank adapter target {target_name} missing from base model"
@@ -784,13 +862,48 @@ fn parse_target_pair(
             "multi-rank adapter target {target_name} requires a 2D base matrix"
         )));
     }
-    let in_features = base_tensor.dimensions[0];
+    let mut in_features = base_tensor.dimensions[0];
+    if let Some(plan) = compaction_plan
+        && let Some((layer, role)) = parse_ffn_tensor_name(target_name)
+        && let Some(entry) = plan.layer_entry(layer)
+    {
+        match role {
+            FfnTensorRole::Gate | FfnTensorRole::Up => {
+                return Err(invalid(
+                    "multi-rank gate/up adapters are unsupported on compacted FFN layers",
+                ));
+            }
+            FfnTensorRole::Down => {
+                let expected_compacted = (COMPACTED_FFN_GROUP_COUNT - entry.omitted_groups.len())
+                    * COMPACTED_FFN_GROUP_WIDTH;
+                if in_features != expected_compacted {
+                    return Err(invalid(format!(
+                        "multi-rank adapter {target_name} compacted base width mismatch"
+                    )));
+                }
+                in_features = COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH;
+            }
+        }
+    }
     let out_features = base_tensor.dimensions[1];
     if in_features == 0 || out_features == 0 {
         return Err(invalid(format!(
             "multi-rank adapter target {target_name} has zero base extent"
         )));
     }
+    Ok((in_features, out_features))
+}
+
+fn parse_target_pair(
+    base: &Model,
+    target_name: &str,
+    a_tensor: &Tensor,
+    b_tensor: &Tensor,
+    alpha: f32,
+    execution_mode: MultiRankExecutionMode,
+    compaction_plan: Option<&CompactedFfnPlan>,
+) -> Result<MultiRankTarget> {
+    let (in_features, out_features) = resolve_base_target_dims(base, target_name, compaction_plan)?;
     if a_tensor.dimensions.len() != 2 || b_tensor.dimensions.len() != 2 {
         return Err(invalid(format!(
             "multi-rank adapter {target_name} factors must be 2D"

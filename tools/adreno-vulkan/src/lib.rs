@@ -24,7 +24,7 @@ pub use attention::{
     AttentionDescriptor, AttentionExecutionWitness, AttentionOutput, AttentionStageOutputs,
     AttentionTilePlan, attention_cache_key, cpu_attention_reference, select_attention_plan,
 };
-pub use device::{AdrenoVulkanDevice, CommandBatchRecorder, OwnedComputeStage};
+pub use device::{AdrenoVulkanDevice, CommandBatchRecorder, DeviceLutBuffer, OwnedComputeStage};
 pub use executor::{VulkanAttentionExecutor, VulkanPq2Executor};
 pub use graph::{
     TdrChunkPolicy, VulkanBatchedAdapters, VulkanBatchedCheckpoint, VulkanBatchedConfig,
@@ -219,6 +219,36 @@ impl VulkanDeviceCapabilities {
     #[must_use]
     pub const fn supports_integer_dot_4x8(&self) -> bool {
         self.shader_integer_dot_product && self.integer_dot_4x8_packed_signed_accelerated
+    }
+
+    /// Selects the preferred subgroup-scoped `f16` x `f16` `VK_KHR_cooperative_matrix` tile shape.
+    ///
+    /// Requires `a_type == "f16"`, `b_type == "f16"`, `c_type`/`result_type` in `{"f16", "f32"}`,
+    /// subgroup scope (`scope == 3`), and positive tile dimensions. Deterministically prefers
+    /// `f32` accumulation/result over `f16` when both exist, and larger `m_size * n_size * k_size`
+    /// products within the same precision tier.
+    #[must_use]
+    pub fn preferred_fp16_coopmat_shape(&self) -> Option<&CoopMatShape> {
+        self.cooperative_matrix_shapes
+            .iter()
+            .filter(|shape| {
+                shape.a_type == "f16"
+                    && shape.b_type == "f16"
+                    && (shape.c_type == "f16" || shape.c_type == "f32")
+                    && (shape.result_type == "f16" || shape.result_type == "f32")
+                    && shape.scope == 3
+                    && shape.m_size > 0
+                    && shape.n_size > 0
+                    && shape.k_size > 0
+            })
+            .max_by_key(|shape| {
+                let f32_acc = u8::from(shape.c_type == "f32" && shape.result_type == "f32");
+                let f32_either = u8::from(shape.c_type == "f32" || shape.result_type == "f32");
+                let volume = u64::from(shape.m_size)
+                    .saturating_mul(u64::from(shape.n_size))
+                    .saturating_mul(u64::from(shape.k_size));
+                (f32_acc, f32_either, volume)
+            })
     }
 
     /// Recomputes [`Self::identity_sha256`] canonically from all capability fields.

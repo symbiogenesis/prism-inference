@@ -30,7 +30,7 @@ use bonsai_ternary::half_to_float;
 
 use crate::{
     AdrenoAttentionPath, AttentionDescriptor, AttentionStrategy, Error, ProjectionKernelPath,
-    attention_cache_key,
+    VulkanDeviceCapabilities, attention_cache_key,
     device::{
         AdrenoVulkanDevice, BufferId, BufferSpan, CachedComputeChunk, CommandBatchRecorder,
         MAX_DESCRIPTOR_SETS_PER_SUBMIT, PipelineId, WeightArena,
@@ -291,6 +291,42 @@ impl Default for VulkanBatchedConfig {
     }
 }
 
+/// Selects adaptive lanes-per-row (`0 => 1`, `1 => 2`, `2 => 4`) for [`spirv::pq2_q8k_verify_mcr_gemv`].
+#[must_use]
+pub const fn select_verify_mcr_lpr_log2(rows: usize) -> u32 {
+    if rows <= 4_096 {
+        2
+    } else if rows <= 16_384 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Returns the preferred `VK_KHR_cooperative_matrix` FP16 tile shape when `PQ2` `CoopMat` prefill is eligible.
+#[must_use]
+pub fn can_use_coopmat_prefill(
+    caps: &VulkanDeviceCapabilities,
+    tokens: usize,
+    rows: usize,
+    cols: usize,
+) -> Option<&crate::CoopMatShape> {
+    if !caps.shader_float16 || tokens < 16 || rows < 64 || cols < 128 || !cols.is_multiple_of(128) {
+        return None;
+    }
+    caps.preferred_fp16_coopmat_shape()
+}
+
+/// Optional `VK_KHR_cooperative_matrix` pipeline pair compiled only on supported devices.
+#[derive(Clone, Copy, Debug)]
+struct CoopMatPipelines {
+    pack_b_f16: PipelineId,
+    pq2_q8k_gemm: PipelineId,
+    m_tile: u32,
+    n_tile: u32,
+    k_tile: u32,
+}
+
 /// Compiled SPIR-V 1.6 compute pipelines used by [`VulkanBatchedGraphExecutor`].
 ///
 /// Bundles `#39` projection pipelines, `#40` `F32` and direct packed-`FP16` attention pipelines,
@@ -313,6 +349,14 @@ pub struct VulkanLayerPipelines {
     attn_flash_gqa6_decode_splitk_uvec4_f16kv: PipelineId,
     attn_flash_gqa6_decode_uvec4_f16kv: PipelineId,
     attn_flash_decode_combine: PipelineId,
+    attn_flash_gqa6_verify_splitk_f16kv: PipelineId,
+    attn_flash_verify_combine: PipelineId,
+    gdn_scan_batched_4row_d128_vec4_replay: PipelineId,
+    soft_max_short_f32: PipelineId,
+    sum_rows_short_f32: PipelineId,
+    pq2_q8k_verify_mcr_gemv_pinned: [PipelineId; 3],
+    pq2_q8k_verify_mcr_gemv_unpinned: [PipelineId; 3],
+    coopmat: Option<CoopMatPipelines>,
     rms_norm: PipelineId,
     rms_norm_vec4: PipelineId,
     add_rms_norm: PipelineId,
@@ -438,7 +482,7 @@ struct PreparedLayerShaders {
     use_sdot: bool,
     use_wave64: bool,
     proj: PreparedProjectionShaders,
-    modules: [PreparedShaderSpec; 123],
+    modules: [PreparedShaderSpec; 134],
     shader_digests_sha256: String,
 }
 
@@ -486,7 +530,7 @@ impl VulkanLayerPipelines {
         hash_bytes(&mut hasher, b"proj_bundle:")?;
         hash_bytes(&mut hasher, proj.digest_sha256.as_bytes())?;
 
-        let descriptors: [ShaderModuleDescriptor; 123] = [
+        let descriptors: [ShaderModuleDescriptor; 134] = [
             (b"attn_qk_scores", 3, 8, |_, _| spirv::attn_qk_scores()),
             (b"attn_qk_scores_f16kv", 3, 8, |_, _| {
                 spirv::attn_qk_scores_f16kv()
@@ -949,6 +993,54 @@ impl VulkanLayerPipelines {
             (b"residual_project_f32", 2, 4, |_, wave64| {
                 spirv::residual_project_f32_with_subgroup(wave64)
             }),
+            (
+                b"attn_flash_gqa6_verify_splitk_f16kv",
+                4,
+                9,
+                |_, wave64| spirv::attn_flash_gqa6_verify_splitk_f16kv_with_subgroup(wave64),
+            ),
+            (b"attn_flash_verify_combine", 2, 3, |_, _| {
+                spirv::attn_flash_verify_combine_f32()
+            }),
+            (
+                b"gdn_scan_batched_4row_d128_vec4_replay_f32",
+                6,
+                7,
+                |_, wave64| spirv::gdn_scan_batched_4row_d128_vec4_replay_f32_with_subgroup(wave64),
+            ),
+            (b"soft_max_short_f32", 2, 3, |_, wave64| {
+                spirv::soft_max_short_f32(wave64)
+            }),
+            (b"sum_rows_short_f32", 2, 2, |_, wave64| {
+                spirv::sum_rows_short_f32(wave64)
+            }),
+            (b"pq2_q8k_verify_mcr_gemv_pinned_lpr0", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_verify_mcr_gemv(sdot, true, false, 0)
+            }),
+            (b"pq2_q8k_verify_mcr_gemv_pinned_lpr1", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_verify_mcr_gemv(sdot, true, false, 1)
+            }),
+            (b"pq2_q8k_verify_mcr_gemv_pinned_lpr2", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_verify_mcr_gemv(sdot, true, false, 2)
+            }),
+            (
+                b"pq2_q8k_verify_mcr_gemv_unpinned_lpr0",
+                3,
+                4,
+                |sdot, _| spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 0),
+            ),
+            (
+                b"pq2_q8k_verify_mcr_gemv_unpinned_lpr1",
+                3,
+                4,
+                |sdot, _| spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 1),
+            ),
+            (
+                b"pq2_q8k_verify_mcr_gemv_unpinned_lpr2",
+                3,
+                4,
+                |sdot, _| spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 2),
+            ),
         ];
 
         let modules =
@@ -1124,9 +1216,50 @@ impl VulkanLayerPipelines {
             vocab_argmax_stage1,
             vocab_argmax_stage2,
             residual_project,
-        ]: [PipelineId; 123] = ids
+            attn_flash_gqa6_verify_splitk_f16kv,
+            attn_flash_verify_combine,
+            gdn_scan_batched_4row_d128_vec4_replay,
+            soft_max_short_f32,
+            sum_rows_short_f32,
+            pin_mcr0,
+            pin_mcr1,
+            pin_mcr2,
+            unpin_mcr0,
+            unpin_mcr1,
+            unpin_mcr2,
+        ]: [PipelineId; 134] = ids
             .try_into()
             .map_err(|_| Error::InvalidInput("layer pipeline count mismatch".to_owned()))?;
+
+        let coopmat = if let Some(shape) = device.capabilities().preferred_fp16_coopmat_shape().cloned() {
+            if device.capabilities().shader_float16 {
+                let pack_words = spirv::pack_b_f16_coopmat();
+                let gemm_words = spirv::pq2_q8k_gemm_coopmat_f16(
+                    shape.m_size,
+                    shape.n_size,
+                    shape.k_size,
+                    shape.c_type == "f32",
+                );
+                let cm_ids = device.create_compute_pipelines_batch(&[
+                    (pack_words.as_slice(), 2, 4),
+                    (gemm_words.as_slice(), 3, 5),
+                ])?;
+                let [pack_b_f16, pq2_q8k_gemm]: [PipelineId; 2] = cm_ids.try_into().map_err(|_| {
+                    Error::InvalidInput("coopmat pipeline count mismatch".to_owned())
+                })?;
+                Some(CoopMatPipelines {
+                    pack_b_f16,
+                    pq2_q8k_gemm,
+                    m_tile: shape.m_size,
+                    n_tile: shape.n_size,
+                    k_tile: shape.k_size,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         Ok(Self {
             proj,
@@ -1144,6 +1277,14 @@ impl VulkanLayerPipelines {
             attn_flash_gqa6_decode_splitk_uvec4_f16kv,
             attn_flash_gqa6_decode_uvec4_f16kv,
             attn_flash_decode_combine,
+            attn_flash_gqa6_verify_splitk_f16kv,
+            attn_flash_verify_combine,
+            gdn_scan_batched_4row_d128_vec4_replay,
+            soft_max_short_f32,
+            sum_rows_short_f32,
+            pq2_q8k_verify_mcr_gemv_pinned: [pin_mcr0, pin_mcr1, pin_mcr2],
+            pq2_q8k_verify_mcr_gemv_unpinned: [unpin_mcr0, unpin_mcr1, unpin_mcr2],
+            coopmat,
             rms_norm,
             rms_norm_vec4,
             add_rms_norm,
@@ -5248,6 +5389,192 @@ impl VulkanBatchedGraphExecutor {
         )
     }
 
+    /// Returns whether optional `VK_KHR_cooperative_matrix` `PQ2` GEMM pipelines compiled for this device.
+    #[must_use]
+    pub const fn supports_coopmat_gemm(&self) -> bool {
+        self.pipelines.coopmat.is_some()
+    }
+
+    /// Records a single-subgroup short-row `f32` softmax dispatch (`1 <= cols <= 64`).
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] on invalid `cols`/`rows` or [`Error::ResourceLimit`] on grid limits.
+    pub fn record_softmax_short_f32(
+        &mut self,
+        src_buf: BufferId,
+        dst_buf: BufferId,
+        rows: u32,
+        cols: u32,
+        scale_bits: u32,
+    ) -> Result<(), Error> {
+        if rows == 0 || cols == 0 || cols > 64 {
+            return Err(Error::InvalidInput(format!(
+                "short softmax requires rows >= 1 and 1 <= cols <= 64, got rows={rows}, cols={cols}"
+            )));
+        }
+        self.batch_recorder.push_barrier(
+            self.pipelines.soft_max_short_f32,
+            &[BufferSpan::whole(src_buf), BufferSpan::whole(dst_buf)],
+            &[rows, cols, scale_bits],
+            checked_grid(&self.device, [rows, 1, 1])?,
+        );
+        Ok(())
+    }
+
+    /// Records a single-subgroup short-row `f32` sum reduction (`cols >= 1`).
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] on zero extents or [`Error::ResourceLimit`] on grid limits.
+    pub fn record_sum_rows_short_f32(
+        &mut self,
+        src_buf: BufferId,
+        dst_buf: BufferId,
+        rows: u32,
+        cols: u32,
+    ) -> Result<(), Error> {
+        if rows == 0 || cols == 0 {
+            return Err(Error::InvalidInput(format!(
+                "short sum_rows requires rows >= 1 and cols >= 1, got rows={rows}, cols={cols}"
+            )));
+        }
+        self.batch_recorder.push_barrier(
+            self.pipelines.sum_rows_short_f32,
+            &[BufferSpan::whole(src_buf), BufferSpan::whole(dst_buf)],
+            &[rows, cols],
+            checked_grid(&self.device, [rows, 1, 1])?,
+        );
+        Ok(())
+    }
+
+    /// Records a batched `d = 128` 4-row `vec4` GDN scan with checkpoint snapshot or replay.
+    ///
+    /// When `restore_from_replay` is `false`, initializes from `matrix_state` and snapshots state
+    /// after processing token `snapshot_step` into `replay_state_buf`. When `true`, restores
+    /// initial state from `replay_state_buf` before running `0..tokens`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] for non-128 `ssm_head` geometry or [`Error::ResourceLimit`] on overflow.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Encapsulates GDN replay buffer bindings and checkpoint step metadata explicitly."
+    )]
+    pub fn record_gdn_checkpoint_replay(
+        &mut self,
+        matrix_state: BufferId,
+        replay_state_buf: BufferId,
+        proj_qkv_buf: BufferId,
+        proj_alpha_buf: BufferId,
+        proj_beta_buf: BufferId,
+        batched_out_buf: BufferId,
+        tokens: usize,
+        snapshot_step: u32,
+        restore_from_replay: bool,
+    ) -> Result<(), Error> {
+        if self.geometry.ssm_head != 128 {
+            return Err(Error::InvalidInput(format!(
+                "gdn checkpoint replay requires ssm_head == 128, got {}",
+                self.geometry.ssm_head
+            )));
+        }
+        let v_heads_u32 = u32::try_from(self.geometry.ssm_values)
+            .map_err(|_| Error::ResourceLimit("ssm_values exceed u32".to_owned()))?;
+        let k_heads_u32 = u32::try_from(self.geometry.ssm_keys)
+            .map_err(|_| Error::ResourceLimit("ssm_keys exceed u32".to_owned()))?;
+        let ssm_head_u32 = u32::try_from(self.geometry.ssm_head)
+            .map_err(|_| Error::ResourceLimit("ssm_head exceeds u32".to_owned()))?;
+        let tokens_u32 = u32::try_from(tokens)
+            .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
+        let ssm_f32 = u16::try_from(self.geometry.ssm_head).map_or(1.0_f32, f32::from);
+        let gdn_scale_bits = (1.0_f32 / ssm_f32.sqrt()).to_bits();
+        let grid = checked_grid(&self.device, [ssm_head_u32 / 4, v_heads_u32, 1])?;
+        self.batch_recorder.push_barrier(
+            self.pipelines.gdn_scan_batched_4row_d128_vec4_replay,
+            &[
+                BufferSpan::whole(matrix_state),
+                BufferSpan::whole(proj_qkv_buf),
+                BufferSpan::whole(proj_alpha_buf),
+                BufferSpan::whole(proj_beta_buf),
+                BufferSpan::whole(batched_out_buf),
+                BufferSpan::whole(replay_state_buf),
+            ],
+            &[
+                v_heads_u32,
+                k_heads_u32,
+                ssm_head_u32,
+                gdn_scale_bits,
+                tokens_u32,
+                snapshot_step,
+                u32::from(restore_from_replay),
+            ],
+            grid,
+        );
+        Ok(())
+    }
+
+    /// Dispatches `VK_KHR_cooperative_matrix` `PQ2_0` × `f16` GEMM when compiled and eligible.
+    ///
+    /// Returns `Ok(true)` if `CoopMat` stages were enqueued, or `Ok(false)` when ineligible.
+    ///
+    /// # Errors
+    /// Returns [`Error::ResourceLimit`] if dimensions overflow `u32` or exceed grid limits.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "CoopMat dispatch needs explicit weight span/shape alongside three device buffers."
+    )]
+    pub fn record_pq2_coopmat_gemm(
+        &mut self,
+        weight_span: BufferSpan,
+        rows: usize,
+        cols: usize,
+        src_f32_buf: BufferId,
+        b_f16_scratch: BufferId,
+        out_buf: BufferId,
+        tokens: usize,
+    ) -> Result<bool, Error> {
+        let Some(cm) = self.pipelines.coopmat else {
+            return Ok(false);
+        };
+        if can_use_coopmat_prefill(self.device.capabilities(), tokens, rows, cols).is_none() {
+            return Ok(false);
+        }
+        let rows_u32 = u32::try_from(rows)
+            .map_err(|_| Error::ResourceLimit("coopmat rows exceed u32".to_owned()))?;
+        let cols_u32 = u32::try_from(cols)
+            .map_err(|_| Error::ResourceLimit("coopmat cols exceed u32".to_owned()))?;
+        let tokens_u32 = u32::try_from(tokens)
+            .map_err(|_| Error::ResourceLimit("coopmat tokens exceed u32".to_owned()))?;
+        let blocks_u32 = u32::try_from(cols / 128)
+            .map_err(|_| Error::ResourceLimit("coopmat blocks exceed u32".to_owned()))?;
+        let k_padded = cols_u32.div_ceil(cm.k_tile) * cm.k_tile;
+        let n_padded = tokens_u32.div_ceil(cm.n_tile) * cm.n_tile;
+        let pack_elems = k_padded
+            .checked_mul(n_padded)
+            .ok_or_else(|| Error::ResourceLimit("coopmat B pack elements overflow".to_owned()))?;
+        self.batch_recorder.push_barrier(
+            cm.pack_b_f16,
+            &[
+                BufferSpan::whole(src_f32_buf),
+                BufferSpan::whole(b_f16_scratch),
+            ],
+            &[tokens_u32, cols_u32, k_padded, n_padded],
+            checked_grid(&self.device, [pack_elems.div_ceil(64), 1, 1])?,
+        );
+        self.batch_recorder.push_barrier(
+            cm.pq2_q8k_gemm,
+            &[
+                weight_span,
+                BufferSpan::whole(b_f16_scratch),
+                BufferSpan::whole(out_buf),
+            ],
+            &[rows_u32, blocks_u32, tokens_u32, k_padded, n_padded],
+            checked_grid(
+                &self.device,
+                [rows_u32.div_ceil(cm.m_tile), tokens_u32.div_ceil(cm.n_tile), 1],
+            )?,
+        );
+        Ok(true)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -5353,6 +5680,45 @@ impl VulkanBatchedGraphExecutor {
                         use_dp,
                     ],
                     checked_grid(&self.device, [1, kv_heads_u32, 2])?,
+                );
+            } else if (2..=usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_VERIFY_TOKENS).unwrap_or(8))
+                .contains(&tokens)
+                && total_seq >= 64
+            {
+                let max_splits =
+                    usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_DECODE_SPLITS).unwrap_or(32);
+                let num_splits = total_seq.div_ceil(64).min(max_splits).max(2);
+                let num_splits_u32 = u32::try_from(num_splits)
+                    .map_err(|_| Error::ResourceLimit("num_splits exceeds u32".to_owned()))?;
+                self.batch_recorder.push_barrier(
+                    self.pipelines.attn_flash_gqa6_verify_splitk_f16kv,
+                    &[
+                        BufferSpan::whole(query_buf),
+                        BufferSpan::whole(k_cache),
+                        BufferSpan::whole(v_cache),
+                        BufferSpan::whole(self.scratch.flash_decode_partials),
+                    ],
+                    &[
+                        query_len_u32,
+                        total_seq_u32,
+                        past_len_u32,
+                        num_heads_u32,
+                        kv_heads_u32,
+                        head_dim_u32,
+                        scale_bits,
+                        1,
+                        num_splits_u32,
+                    ],
+                    checked_grid(&self.device, [num_splits_u32, kv_heads_u32, query_len_u32])?,
+                );
+                self.batch_recorder.push_barrier(
+                    self.pipelines.attn_flash_verify_combine,
+                    &[
+                        BufferSpan::whole(self.scratch.flash_decode_partials),
+                        BufferSpan::whole(attended_buf),
+                    ],
+                    &[num_heads_u32, head_dim_u32, num_splits_u32],
+                    checked_grid(&self.device, [num_heads_u32, query_len_u32, 1])?,
                 );
             } else {
                 let caps = self.device.capabilities();
@@ -7283,6 +7649,32 @@ impl VulkanBatchedGraphExecutor {
                         self.pipelines
                             .proj
                             .select_pq2_q8k_decode_splitk(self.resolved_pinned_arithmetic, false)
+                    } else if (2..=usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_VERIFY_TOKENS)
+                        .unwrap_or(8))
+                    .contains(&tokens)
+                        && cols >= 128
+                    {
+                        let lpr_log2 = select_verify_mcr_lpr_log2(weight.rows);
+                        let lpr_idx = usize::try_from(lpr_log2).unwrap_or(0).min(2);
+                        let pipe = if self.resolved_pinned_arithmetic {
+                            self.pipelines.pq2_q8k_verify_mcr_gemv_pinned[lpr_idx]
+                        } else {
+                            self.pipelines.pq2_q8k_verify_mcr_gemv_unpinned[lpr_idx]
+                        };
+                        let rows_per_wg = 64_u32 >> lpr_log2;
+                        let mcr_grid = [rows_u32.div_ceil(rows_per_wg), 1, 1];
+                        self.batch_recorder.push(
+                            pipe,
+                            &[
+                                weight.span,
+                                BufferSpan::whole(self.scratch.act_q8k),
+                                BufferSpan::whole(*out_buf),
+                            ],
+                            &[rows_u32, blocks_u32, tokens_u32, act_words],
+                            checked_grid(&self.device, mcr_grid)?,
+                            barrier_before,
+                        );
+                        continue;
                     } else {
                         self.pipelines.proj.select_pq2_q8k(
                             self.resolved_pinned_arithmetic,
@@ -9143,9 +9535,14 @@ fn allocate_scratch(
 
     let is_gqa6 = geometry.kv_heads > 0 && geometry.heads == geometry.kv_heads * 6;
     let flash_partial_bytes = if is_gqa6 {
-        let elems = usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_DECODE_SPLITS)
-            .map_err(|_| Error::ResourceLimit("flash split count exceeds usize".to_owned()))?
-            .checked_mul(geometry.heads)
+        let elems = usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_VERIFY_TOKENS)
+            .ok()
+            .and_then(|t| {
+                usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_DECODE_SPLITS)
+                    .ok()
+                    .and_then(|s| t.checked_mul(s))
+            })
+            .and_then(|ts| ts.checked_mul(geometry.heads))
             .and_then(|v| v.checked_mul(geometry.head + 2))
             .ok_or_else(|| {
                 Error::ResourceLimit("flash decode partial buffer overflow".to_owned())
@@ -11524,8 +11921,8 @@ mod tests {
         let p_wave = VulkanLayerPipelines::prepare(false, true)?;
         let p_both = VulkanLayerPipelines::prepare(true, true)?;
 
-        assert_eq!(p_base.modules.len(), 123);
-        assert_eq!(p_both.modules.len(), 123);
+        assert_eq!(p_base.modules.len(), 134);
+        assert_eq!(p_both.modules.len(), 134);
         assert_eq!(
             p_both.shader_digests_sha256,
             VulkanLayerPipelines::prepare(true, true)?.shader_digests_sha256
@@ -11597,6 +11994,17 @@ mod tests {
             b"vocab_argmax_stage1".as_slice(),
             b"vocab_argmax_stage2".as_slice(),
             b"residual_project_f32".as_slice(),
+            b"attn_flash_gqa6_verify_splitk_f16kv".as_slice(),
+            b"attn_flash_verify_combine".as_slice(),
+            b"gdn_scan_batched_4row_d128_vec4_replay_f32".as_slice(),
+            b"soft_max_short_f32".as_slice(),
+            b"sum_rows_short_f32".as_slice(),
+            b"pq2_q8k_verify_mcr_gemv_pinned_lpr0".as_slice(),
+            b"pq2_q8k_verify_mcr_gemv_pinned_lpr1".as_slice(),
+            b"pq2_q8k_verify_mcr_gemv_pinned_lpr2".as_slice(),
+            b"pq2_q8k_verify_mcr_gemv_unpinned_lpr0".as_slice(),
+            b"pq2_q8k_verify_mcr_gemv_unpinned_lpr1".as_slice(),
+            b"pq2_q8k_verify_mcr_gemv_unpinned_lpr2".as_slice(),
         ] {
             assert!(
                 tags.contains(&expected),
@@ -12676,5 +13084,54 @@ mod tests {
         assert!(policy.max_stages_per_submit <= MAX_DESCRIPTOR_SETS_PER_SUBMIT);
         assert!(policy.max_stages_per_submit * 6 <= crate::device::MAX_DESCRIPTORS_PER_SUBMIT);
         Ok(())
+    }
+
+    #[test]
+    fn snapdragon_gpu_mcr_and_coopmat_policy() {
+        assert_eq!(select_verify_mcr_lpr_log2(1_024), 2);
+        assert_eq!(select_verify_mcr_lpr_log2(4_096), 2);
+        assert_eq!(select_verify_mcr_lpr_log2(8_192), 1);
+        assert_eq!(select_verify_mcr_lpr_log2(16_384), 1);
+        assert_eq!(select_verify_mcr_lpr_log2(32_768), 0);
+
+        let limits = crate::VulkanComputeLimits {
+            max_compute_shared_memory_size: 8_224,
+            max_compute_work_group_count: [65_535, 65_535, 65_535],
+            max_compute_work_group_invocations: 512,
+            max_compute_work_group_size: [256, 2, 1],
+            max_storage_buffer_range: 1 << 30,
+            max_push_constants_size: 128,
+        };
+        let cm_caps = VulkanDeviceCapabilities {
+            device_name: "Qualcomm(R) Adreno(TM) X2-90 GPU".to_owned(),
+            family: crate::AdrenoFamily::X2,
+            vendor_id: 0x5143,
+            device_id: 1,
+            driver_version: 1,
+            api_version: ash::vk::API_VERSION_1_3,
+            subgroup_size: 64,
+            wave64_subgroup_shuffle: true,
+            shader_float16: true,
+            shader_integer_dot_product: true,
+            integer_dot_4x8_packed_signed_accelerated: true,
+            cooperative_matrix_shapes: vec![crate::CoopMatShape {
+                m_size: 16,
+                n_size: 16,
+                k_size: 16,
+                a_type: "f16".to_owned(),
+                b_type: "f16".to_owned(),
+                c_type: "f32".to_owned(),
+                result_type: "f32".to_owned(),
+                scope: 3,
+                saturating_accumulation: false,
+            }],
+            qcom_cooperative_matrix_conversion: false,
+            compute_limits: limits,
+            memory_heaps: Vec::new(),
+            identity_sha256: String::new(),
+        };
+        assert!(can_use_coopmat_prefill(&cm_caps, 16, 128, 256).is_some());
+        assert!(can_use_coopmat_prefill(&cm_caps, 8, 128, 256).is_none());
+        assert!(can_use_coopmat_prefill(&cm_caps, 16, 128, 192).is_none());
     }
 }

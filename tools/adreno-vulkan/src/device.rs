@@ -127,6 +127,44 @@ impl BufferSpan {
     }
 }
 
+/// Opaque handle to a persistent read-only lookup-table storage buffer owned by [`AdrenoVulkanDevice`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct DeviceLutBuffer {
+    buffer: BufferId,
+    byte_len: u64,
+    element_count: usize,
+}
+
+impl DeviceLutBuffer {
+    /// Returns the underlying storage [`BufferId`].
+    #[must_use]
+    pub const fn buffer_id(self) -> BufferId {
+        self.buffer
+    }
+
+    /// Returns a [`BufferSpan`] covering the populated LUT bytes starting at offset `0`.
+    #[must_use]
+    pub const fn span(self) -> BufferSpan {
+        BufferSpan {
+            buffer: self.buffer,
+            offset: 0,
+            range: self.byte_len,
+        }
+    }
+
+    /// Returns the populated LUT size in bytes.
+    #[must_use]
+    pub const fn byte_len(self) -> u64 {
+        self.byte_len
+    }
+
+    /// Returns the logical element count in the LUT (`byte_len` for raw byte LUTs, `len` for `f32` LUTs).
+    #[must_use]
+    pub const fn element_count(self) -> usize {
+        self.element_count
+    }
+}
+
 /// Opaque handle to a compiled compute pipeline owned by [`AdrenoVulkanDevice`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct PipelineId(usize);
@@ -1538,6 +1576,71 @@ impl AdrenoVulkanDevice {
         )
     }
 
+    /// Allocates and populates a persistent read-only lookup-table storage buffer from raw bytes.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] on empty input or [`Error::DeviceFault`] / [`Error::Vulkan`]
+    /// on allocation/upload failure (freeing the buffer on upload error).
+    pub fn create_lut_buffer_bytes(&mut self, bytes: &[u8]) -> Result<DeviceLutBuffer, Error> {
+        if bytes.is_empty() {
+            return Err(Error::InvalidInput(
+                "LUT buffer byte slice must not be empty".to_owned(),
+            ));
+        }
+        let byte_len = u64::try_from(bytes.len())
+            .map_err(|_| Error::InvalidInput("LUT byte length overflow".to_owned()))?;
+        let buffer = self.create_storage_buffer(byte_len)?;
+        if let Err(err) = self.write_buffer_bytes(buffer, bytes) {
+            self.free_buffer(buffer);
+            return Err(err);
+        }
+        Ok(DeviceLutBuffer {
+            buffer,
+            byte_len,
+            element_count: bytes.len(),
+        })
+    }
+
+    /// Allocates and populates a persistent read-only lookup-table storage buffer from `f32` values.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] on empty input or [`Error::DeviceFault`] / [`Error::Vulkan`]
+    /// on allocation/upload failure (freeing the buffer on upload error).
+    pub fn create_lut_buffer_f32(&mut self, values: &[f32]) -> Result<DeviceLutBuffer, Error> {
+        if values.is_empty() {
+            return Err(Error::InvalidInput(
+                "LUT buffer f32 slice must not be empty".to_owned(),
+            ));
+        }
+        let byte_len_usize = values
+            .len()
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| Error::InvalidInput("LUT f32 byte length overflow".to_owned()))?;
+        let byte_len = u64::try_from(byte_len_usize)
+            .map_err(|_| Error::InvalidInput("LUT f32 byte length overflow".to_owned()))?;
+        let buffer = self.create_storage_buffer(byte_len)?;
+        let write_result = self.with_mapped_slice_mut(buffer, 0, byte_len_usize, true, false, |dst| {
+            for (chunk, &val) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                chunk.copy_from_slice(&val.to_le_bytes());
+            }
+        });
+        if let Err(err) = write_result {
+            self.free_buffer(buffer);
+            return Err(err);
+        }
+        Ok(DeviceLutBuffer {
+            buffer,
+            byte_len,
+            element_count: values.len(),
+        })
+    }
+
+    /// Releases a [`DeviceLutBuffer`] allocated via [`Self::create_lut_buffer_bytes`] or
+    /// [`Self::create_lut_buffer_f32`].
+    pub fn destroy_lut_buffer(&mut self, lut: DeviceLutBuffer) {
+        self.free_buffer(lut.buffer);
+    }
+
     /// Allocates a storage buffer tuned for CPU readback, preferring `HOST_CACHED` memory
     /// (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` -> `HOST_VISIBLE | HOST_CACHED`
     /// with explicit invalidation -> `HOST_VISIBLE | HOST_COHERENT`).
@@ -2159,11 +2262,14 @@ impl AdrenoVulkanDevice {
                 "push constants ({push_bytes} B) exceed limit ({max_push} B)"
             )));
         }
-        let uses_subgroup_shuffle = spirv_uses_group_non_uniform_shuffle(spirv_words);
-        if uses_subgroup_shuffle && !self.capabilities.wave64_subgroup_shuffle {
+        let uses_subgroup_size_64 = spirv_requires_subgroup_size_64(spirv_words);
+        if uses_subgroup_size_64
+            && (!self.capabilities.wave64_subgroup_shuffle
+                && !spirv_only_coopmat_without_shuffle(spirv_words))
+        {
             return Err(Error::Unsupported);
         }
-        Ok((push_bytes, uses_subgroup_shuffle))
+        Ok((push_bytes, uses_subgroup_size_64))
     }
 
     fn destroy_pending_pipeline_batch(
@@ -2311,7 +2417,14 @@ impl AdrenoVulkanDevice {
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(shader_module)
                 .name(c"main");
-            if uses_subgroup_shuffle && self.capabilities.wave64_subgroup_shuffle {
+            if uses_subgroup_shuffle
+                && self
+                    .capabilities
+                    .compute_limits
+                    .max_compute_work_group_invocations
+                    >= 64
+                && self.capabilities.wave64_subgroup_shuffle
+            {
                 stage = stage.push_next(req_sub);
             }
             cp_infos.push(
@@ -3705,10 +3818,18 @@ fn inspect_adreno_candidate(
     let mut f16_feats = vk::PhysicalDeviceShaderFloat16Int8Features::default();
     let mut sdot_feats = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
     let mut subgroup_size_ctrl_feats = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+    let mut vmm_feats = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
+    let mut storage16_feats = vk::PhysicalDevice16BitStorageFeatures::default();
+    let mut coop_feats = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
     let mut feats2 = vk::PhysicalDeviceFeatures2::default()
         .push_next(&mut f16_feats)
         .push_next(&mut sdot_feats)
-        .push_next(&mut subgroup_size_ctrl_feats);
+        .push_next(&mut subgroup_size_ctrl_feats)
+        .push_next(&mut vmm_feats)
+        .push_next(&mut storage16_feats);
+    if ext_set.contains("VK_KHR_cooperative_matrix") {
+        feats2 = feats2.push_next(&mut coop_feats);
+    }
     // SAFETY: Querying physical device features2 chain.
     unsafe { instance.get_physical_device_features2(phys, &mut feats2) };
 
@@ -3725,7 +3846,12 @@ fn inspect_adreno_candidate(
         && subgroup_size_ctrl_props.min_subgroup_size <= 64
         && subgroup_size_ctrl_props.max_subgroup_size >= 64;
 
-    let coop_shapes = if ext_set.contains("VK_KHR_cooperative_matrix") {
+    let coop_shapes = if ext_set.contains("VK_KHR_cooperative_matrix")
+        && coop_feats.cooperative_matrix == vk::TRUE
+        && vmm_feats.vulkan_memory_model == vk::TRUE
+        && storage16_feats.storage_buffer16_bit_access == vk::TRUE
+        && f16_feats.shader_float16 == vk::TRUE
+    {
         query_coop_mat_shapes(entry, instance, phys)
     } else {
         Vec::new()
@@ -3881,10 +4007,22 @@ fn create_compute_device(
 
     let enable_sdot = caps.shader_integer_dot_product;
     let enable_subgroup_ctrl = caps.wave64_subgroup_shuffle;
+    let enable_coopmat = caps.preferred_fp16_coopmat_shape().is_some() && caps.shader_float16;
+    let coopmat_ext_name = ash::khr::cooperative_matrix::NAME.as_ptr();
+    let enabled_extensions = [coopmat_ext_name];
     let mut sdot_feats = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
         .shader_integer_dot_product(enable_sdot);
     let mut subgroup_ctrl_feats =
         vk::PhysicalDeviceSubgroupSizeControlFeatures::default().subgroup_size_control(true);
+    let mut coop_feats =
+        vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+    let mut vmm_feats =
+        vk::PhysicalDeviceVulkanMemoryModelFeatures::default().vulkan_memory_model(true);
+    let mut f16_feats =
+        vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
+    let mut storage16_feats =
+        vk::PhysicalDevice16BitStorageFeatures::default().storage_buffer16_bit_access(true);
+
     let mut create_info = vk::DeviceCreateInfo::default().queue_create_infos(&queue_info);
     if enable_sdot {
         create_info = create_info.push_next(&mut sdot_feats);
@@ -3892,33 +4030,51 @@ fn create_compute_device(
     if enable_subgroup_ctrl {
         create_info = create_info.push_next(&mut subgroup_ctrl_feats);
     }
+    if enable_coopmat {
+        create_info = create_info
+            .enabled_extension_names(&enabled_extensions)
+            .push_next(&mut coop_feats)
+            .push_next(&mut vmm_feats)
+            .push_next(&mut f16_feats)
+            .push_next(&mut storage16_feats);
+    }
 
-    // SAFETY: `create_info` and enabled feature structs remain live across `create_device`.
+    // SAFETY: `create_info`, extension name slices, and enabled feature structs remain live across `create_device`.
     let device = unsafe { instance.create_device(phys, &create_info, None) }
         .map_err(|err| Error::Vulkan(format!("vkCreateDevice failed: {err:?}")))?;
     Ok((device, enable_sdot))
 }
 
-fn spirv_uses_group_non_uniform_shuffle(words: &[u32]) -> bool {
+fn spirv_has_capability(words: &[u32], target_cap: u32) -> bool {
     const OP_CAPABILITY: u32 = 17;
-    const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
     let mut offset = 5_usize;
     while offset < words.len() {
         let header = words[offset];
         let wc = usize::try_from(header >> 16).unwrap_or(0);
         let op = header & 0xFFFF;
-        if wc == 0 || offset + wc > words.len() {
+        if wc == 0 || offset + wc > words.len() || op != OP_CAPABILITY {
             break;
         }
-        if op == OP_CAPABILITY && words.get(offset + 1) == Some(&CAP_GROUP_NON_UNIFORM_SHUFFLE) {
+        if words.get(offset + 1) == Some(&target_cap) {
             return true;
-        }
-        if op != OP_CAPABILITY {
-            break;
         }
         offset += wc;
     }
     false
+}
+
+fn spirv_requires_subgroup_size_64(words: &[u32]) -> bool {
+    const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+    const CAP_COOPERATIVE_MATRIX_KHR: u32 = 6022;
+    spirv_has_capability(words, CAP_GROUP_NON_UNIFORM_SHUFFLE)
+        || spirv_has_capability(words, CAP_COOPERATIVE_MATRIX_KHR)
+}
+
+fn spirv_only_coopmat_without_shuffle(words: &[u32]) -> bool {
+    const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+    const CAP_COOPERATIVE_MATRIX_KHR: u32 = 6022;
+    spirv_has_capability(words, CAP_COOPERATIVE_MATRIX_KHR)
+        && !spirv_has_capability(words, CAP_GROUP_NON_UNIFORM_SHUFFLE)
 }
 
 fn validate_buffer_span_limits(
@@ -4472,5 +4628,98 @@ mod tests {
         assert_eq!(arena.chunks.len(), 1);
         assert_eq!(arena.chunks[0].used, 256);
         assert_eq!(freed, vec![BufferId(11)]);
+    }
+
+    #[test]
+    fn spirv_requires_subgroup_size_64_detects_shuffle_and_coopmat_capabilities() {
+        const OP_CAPABILITY: u32 = 17;
+        const CAP_SHADER: u32 = 1;
+        const CAP_SHUFFLE: u32 = 65;
+        const CAP_COOPMAT: u32 = 6022;
+        let cap_word = |cap: u32| [(2_u32 << 16) | OP_CAPABILITY, cap];
+        let mut base = vec![0x0723_0203_u32, 0x0001_0600, 0, 1, 0];
+        base.extend_from_slice(&cap_word(CAP_SHADER));
+        assert!(!spirv_requires_subgroup_size_64(&base));
+
+        let mut with_shuffle = base.clone();
+        with_shuffle.extend_from_slice(&cap_word(CAP_SHUFFLE));
+        assert!(spirv_requires_subgroup_size_64(&with_shuffle));
+        assert!(!spirv_only_coopmat_without_shuffle(&with_shuffle));
+
+        let mut with_coopmat = base;
+        with_coopmat.extend_from_slice(&cap_word(CAP_COOPMAT));
+        assert!(spirv_requires_subgroup_size_64(&with_coopmat));
+        assert!(spirv_only_coopmat_without_shuffle(&with_coopmat));
+    }
+
+    #[test]
+    fn preferred_fp16_coopmat_shape_prefers_f32_acc_and_largest_volume() {
+        let mut caps = VulkanDeviceCapabilities {
+            device_name: "Qualcomm(R) Adreno(TM) X2-90 GPU".to_owned(),
+            family: AdrenoFamily::X2,
+            vendor_id: QUALCOMM_VENDOR_ID,
+            device_id: 1,
+            driver_version: 1,
+            api_version: vk::API_VERSION_1_3,
+            subgroup_size: 64,
+            wave64_subgroup_shuffle: true,
+            shader_float16: true,
+            shader_integer_dot_product: true,
+            integer_dot_4x8_packed_signed_accelerated: true,
+            cooperative_matrix_shapes: vec![
+                CoopMatShape {
+                    m_size: 16,
+                    n_size: 16,
+                    k_size: 16,
+                    a_type: "f16".to_owned(),
+                    b_type: "f16".to_owned(),
+                    c_type: "f16".to_owned(),
+                    result_type: "f16".to_owned(),
+                    scope: 3,
+                    saturating_accumulation: false,
+                },
+                CoopMatShape {
+                    m_size: 8,
+                    n_size: 8,
+                    k_size: 16,
+                    a_type: "f16".to_owned(),
+                    b_type: "f16".to_owned(),
+                    c_type: "f32".to_owned(),
+                    result_type: "f32".to_owned(),
+                    scope: 3,
+                    saturating_accumulation: false,
+                },
+                CoopMatShape {
+                    m_size: 16,
+                    n_size: 16,
+                    k_size: 16,
+                    a_type: "i8".to_owned(),
+                    b_type: "i8".to_owned(),
+                    c_type: "i32".to_owned(),
+                    result_type: "i32".to_owned(),
+                    scope: 3,
+                    saturating_accumulation: false,
+                },
+            ],
+            qcom_cooperative_matrix_conversion: false,
+            compute_limits: VulkanComputeLimits {
+                max_compute_shared_memory_size: 32768,
+                max_compute_work_group_count: [65535; 3],
+                max_compute_work_group_invocations: 1024,
+                max_compute_work_group_size: [1024, 1024, 64],
+                max_storage_buffer_range: u32::MAX,
+                max_push_constants_size: 128,
+            },
+            memory_heaps: Vec::new(),
+            identity_sha256: String::new(),
+        };
+        let picked = caps.preferred_fp16_coopmat_shape();
+        assert_eq!(picked.map(|s| (s.m_size, s.n_size, s.c_type.as_str())), Some((8, 8, "f32")));
+        caps.cooperative_matrix_shapes.remove(1);
+        let picked_f16 = caps.preferred_fp16_coopmat_shape();
+        assert_eq!(
+            picked_f16.map(|s| (s.m_size, s.n_size, s.c_type.as_str())),
+            Some((16, 16, "f16"))
+        );
     }
 }

@@ -53,6 +53,7 @@ const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
 const OP_CONVERT_U_TO_F: u16 = 112;
+const OP_F_CONVERT: u16 = 115;
 const OP_BITCAST: u16 = 124;
 const OP_I_ADD: u16 = 128;
 const OP_F_ADD: u16 = 129;
@@ -90,14 +91,23 @@ const OP_RETURN: u16 = 253;
 const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
 const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u16 = 346;
 const OP_S_DOT: u16 = 4450;
+const OP_TYPE_COOPERATIVE_MATRIX_KHR: u16 = 4456;
+const OP_COOPERATIVE_MATRIX_LOAD_KHR: u16 = 4457;
+const OP_COOPERATIVE_MATRIX_STORE_KHR: u16 = 4458;
+const OP_COOPERATIVE_MATRIX_MUL_ADD_KHR: u16 = 4459;
+const OP_COOPERATIVE_MATRIX_LENGTH_KHR: u16 = 4460;
 
 const CAPABILITY_SHADER: u32 = 1;
+const CAPABILITY_FLOAT16: u32 = 9;
 const CAPABILITY_FLOAT64: u32 = 10;
 const CAPABILITY_INT64: u32 = 11;
 const CAPABILITY_GROUP_NON_UNIFORM: u32 = 61;
 const CAPABILITY_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+const CAPABILITY_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
+const CAPABILITY_VULKAN_MEMORY_MODEL: u32 = 5345;
 const CAPABILITY_DOT_PRODUCT_INPUT_4X8_BIT_PACKED: u32 = 6018;
 const CAPABILITY_DOT_PRODUCT: u32 = 6019;
+const CAPABILITY_COOPERATIVE_MATRIX_KHR: u32 = 6022;
 
 const GLSL_FABS: u32 = 4;
 const GLSL_FLOOR: u32 = 8;
@@ -114,6 +124,11 @@ const EXEC_MODEL_GL_COMPUTE: u32 = 5;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 const ADDRESSING_LOGICAL: u32 = 0;
 const MEMORY_MODEL_GLSL450: u32 = 1;
+const MEMORY_MODEL_VULKAN: u32 = 3;
+const COOP_MATRIX_USE_A: u32 = 0;
+const COOP_MATRIX_USE_B: u32 = 1;
+const COOP_MATRIX_USE_ACCUMULATOR: u32 = 2;
+const COOP_MATRIX_LAYOUT_ROW_MAJOR: u32 = 0;
 
 const STORAGE_INPUT: u32 = 1;
 const STORAGE_WORKGROUP: u32 = 4;
@@ -142,6 +157,7 @@ const PACKED_FORMAT_4X8_BIT: u32 = 0;
 #[derive(Clone, Copy)]
 enum ElemType {
     U32,
+    F16,
     F32,
     Uvec4,
     Vec4,
@@ -157,6 +173,7 @@ struct ShaderBuilder {
     next_id: u32,
     use_subgroup_shuffle: bool,
     capabilities: Vec<u32>,
+    extensions: Vec<u32>,
     ext_inst_imports: Vec<u32>,
     memory_model: Vec<u32>,
     entry_points: Vec<u32>,
@@ -171,6 +188,7 @@ struct ShaderBuilder {
     bool_t: u32,
     u32_t: u32,
     i32_t: u32,
+    f16_t: Option<u32>,
     f32_t: u32,
     vec2f32_t: u32,
     vec3u32_t: u32,
@@ -186,20 +204,25 @@ struct ShaderBuilder {
     ptr_fn_vec4f32_t: Option<u32>,
     ptr_push_u32_t: Option<u32>,
     ptr_sb_u32_t: Option<u32>,
+    ptr_sb_f16_t: Option<u32>,
     ptr_sb_f32_t: Option<u32>,
     ptr_sb_uvec4_t: Option<u32>,
     ptr_sb_vec4f32_t: Option<u32>,
+    ptr_wg_f16_t: Option<u32>,
     ptr_wg_f32_t: Option<u32>,
     ptr_wg_u32_t: Option<u32>,
     ptr_wg_uvec4_t: Option<u32>,
     ptr_wg_vec4f32_t: Option<u32>,
 
     rt_u32_t: Option<u32>,
+    rt_f16_t: Option<u32>,
     rt_f32_t: Option<u32>,
     rt_uvec4_t: Option<u32>,
     rt_vec4f32_t: Option<u32>,
     ro_u32_buf_t: Option<u32>,
     rw_u32_buf_t: Option<u32>,
+    ro_f16_buf_t: Option<u32>,
+    rw_f16_buf_t: Option<u32>,
     ro_f32_buf_t: Option<u32>,
     rw_f32_buf_t: Option<u32>,
     ro_uvec4_buf_t: Option<u32>,
@@ -210,6 +233,7 @@ struct ShaderBuilder {
     u32_consts: BTreeMap<u32, u32>,
     i32_consts: BTreeMap<u32, u32>,
     f32_consts: BTreeMap<u32, u32>,
+    sdot_tmp_vars: Option<(u32, u32)>,
 
     main_fn_id: u32,
     current_label: u32,
@@ -255,6 +279,7 @@ impl ShaderBuilder {
             next_id: 1,
             use_subgroup_shuffle,
             capabilities: Vec::new(),
+            extensions: Vec::new(),
             ext_inst_imports: Vec::new(),
             memory_model: Vec::new(),
             entry_points: Vec::new(),
@@ -268,6 +293,7 @@ impl ShaderBuilder {
             bool_t: 0,
             u32_t: 0,
             i32_t: 0,
+            f16_t: None,
             f32_t: 0,
             vec2f32_t: 0,
             vec3u32_t: 0,
@@ -282,19 +308,24 @@ impl ShaderBuilder {
             ptr_fn_vec4f32_t: None,
             ptr_push_u32_t: None,
             ptr_sb_u32_t: None,
+            ptr_sb_f16_t: None,
             ptr_sb_f32_t: None,
             ptr_sb_uvec4_t: None,
             ptr_sb_vec4f32_t: None,
+            ptr_wg_f16_t: None,
             ptr_wg_f32_t: None,
             ptr_wg_u32_t: None,
             ptr_wg_uvec4_t: None,
             ptr_wg_vec4f32_t: None,
             rt_u32_t: None,
+            rt_f16_t: None,
             rt_f32_t: None,
             rt_uvec4_t: None,
             rt_vec4f32_t: None,
             ro_u32_buf_t: None,
             rw_u32_buf_t: None,
+            ro_f16_buf_t: None,
+            rw_f16_buf_t: None,
             ro_f32_buf_t: None,
             rw_f32_buf_t: None,
             ro_uvec4_buf_t: None,
@@ -304,6 +335,7 @@ impl ShaderBuilder {
             u32_consts: BTreeMap::new(),
             i32_consts: BTreeMap::new(),
             f32_consts: BTreeMap::new(),
+            sdot_tmp_vars: None,
             main_fn_id: 0,
             current_label: 0,
             entry_interface: Vec::new(),
@@ -517,6 +549,7 @@ impl ShaderBuilder {
 
         let mut words = Vec::with_capacity(
             5 + self.capabilities.len()
+                + self.extensions.len()
                 + self.ext_inst_imports.len()
                 + self.memory_model.len()
                 + self.entry_points.len()
@@ -532,6 +565,7 @@ impl ShaderBuilder {
         words.push(self.next_id);
         words.push(0);
         words.extend(self.capabilities);
+        words.extend(self.extensions);
         words.extend(self.ext_inst_imports);
         words.extend(self.memory_model);
         words.extend(self.entry_points);
@@ -680,6 +714,25 @@ impl ShaderBuilder {
                 self.rt_u32_t = Some(rt);
                 rt
             }
+            ElemType::F16 => {
+                if let Some(id) = self.rt_f16_t {
+                    return id;
+                }
+                let f16_t = self.f16_type();
+                let rt = self.alloc_id();
+                push_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_RUNTIME_ARRAY,
+                    &[rt, f16_t],
+                );
+                push_inst(
+                    &mut self.annotations,
+                    OP_DECORATE,
+                    &[rt, DECORATION_ARRAY_STRIDE, 2],
+                );
+                self.rt_f16_t = Some(rt);
+                rt
+            }
             ElemType::F32 => {
                 if let Some(id) = self.rt_f32_t {
                     return id;
@@ -741,6 +794,8 @@ impl ShaderBuilder {
         let rt_t = self.runtime_array_type(elem);
         let cache = match (elem, access) {
             (ElemType::U32, AccessMode::ReadOnly) => &mut self.ro_u32_buf_t,
+            (ElemType::F16, AccessMode::ReadOnly) => &mut self.ro_f16_buf_t,
+            (ElemType::F16, AccessMode::ReadWrite) => &mut self.rw_f16_buf_t,
             (ElemType::F32, AccessMode::ReadOnly) => &mut self.ro_f32_buf_t,
             (ElemType::F32, AccessMode::ReadWrite) => &mut self.rw_f32_buf_t,
             (ElemType::U32, AccessMode::ReadWrite) => &mut self.rw_u32_buf_t,
@@ -755,6 +810,8 @@ impl ShaderBuilder {
             let s = self.make_sb_struct(rt_t, matches!(access, AccessMode::ReadOnly));
             *match (elem, access) {
                 (ElemType::U32, AccessMode::ReadOnly) => &mut self.ro_u32_buf_t,
+                (ElemType::F16, AccessMode::ReadOnly) => &mut self.ro_f16_buf_t,
+                (ElemType::F16, AccessMode::ReadWrite) => &mut self.rw_f16_buf_t,
                 (ElemType::F32, AccessMode::ReadOnly) => &mut self.ro_f32_buf_t,
                 (ElemType::F32, AccessMode::ReadWrite) => &mut self.rw_f32_buf_t,
                 (ElemType::U32, AccessMode::ReadWrite) => &mut self.rw_u32_buf_t,
@@ -945,6 +1002,230 @@ impl ShaderBuilder {
         );
         self.record_entry_interface(var);
         var
+    }
+
+    fn add_capability(&mut self, cap: u32) {
+        push_inst(&mut self.capabilities, OP_CAPABILITY, &[cap]);
+    }
+
+    fn add_extension(&mut self, name: &str) {
+        push_inst(&mut self.extensions, OP_EXTENSION, &encode_string(name));
+    }
+
+    fn set_memory_model_vulkan(&mut self) {
+        self.add_capability(CAPABILITY_VULKAN_MEMORY_MODEL);
+        self.memory_model.clear();
+        push_inst(
+            &mut self.memory_model,
+            OP_MEMORY_MODEL,
+            &[ADDRESSING_LOGICAL, MEMORY_MODEL_VULKAN],
+        );
+    }
+
+    fn enable_fp16_storage_and_arith(&mut self) {
+        self.add_capability(CAPABILITY_FLOAT16);
+        self.add_capability(CAPABILITY_STORAGE_BUFFER_16BIT_ACCESS);
+        let _ = self.f16_type();
+    }
+
+    fn enable_coopmat_khr(&mut self) {
+        self.enable_fp16_storage_and_arith();
+        self.add_capability(CAPABILITY_COOPERATIVE_MATRIX_KHR);
+        self.add_extension("SPV_KHR_cooperative_matrix");
+        self.set_memory_model_vulkan();
+    }
+
+    fn f16_type(&mut self) -> u32 {
+        if let Some(id) = self.f16_t {
+            return id;
+        }
+        let id = self.alloc_id();
+        push_inst(&mut self.types_consts_globals, OP_TYPE_FLOAT, &[id, 16]);
+        self.f16_t = Some(id);
+        id
+    }
+
+    fn ptr_sb_f16(&mut self) -> u32 {
+        if let Some(id) = self.ptr_sb_f16_t {
+            return id;
+        }
+        let f16_t = self.f16_type();
+        let id = self.alloc_id();
+        push_inst(
+            &mut self.types_consts_globals,
+            OP_TYPE_POINTER,
+            &[id, STORAGE_STORAGE_BUFFER, f16_t],
+        );
+        self.ptr_sb_f16_t = Some(id);
+        id
+    }
+
+    fn ptr_wg_f16(&mut self) -> u32 {
+        if let Some(id) = self.ptr_wg_f16_t {
+            return id;
+        }
+        let f16_t = self.f16_type();
+        let id = self.alloc_id();
+        push_inst(
+            &mut self.types_consts_globals,
+            OP_TYPE_POINTER,
+            &[id, STORAGE_WORKGROUP, f16_t],
+        );
+        self.ptr_wg_f16_t = Some(id);
+        id
+    }
+
+    fn workgroup_f16_array(&mut self, len: u32) -> u32 {
+        let len_c = self.const_u32(len);
+        let f16_t = self.f16_type();
+        let arr_t = self.alloc_id();
+        push_inst(
+            &mut self.types_consts_globals,
+            OP_TYPE_ARRAY,
+            &[arr_t, f16_t, len_c],
+        );
+        let ptr_arr = self.alloc_id();
+        push_inst(
+            &mut self.types_consts_globals,
+            OP_TYPE_POINTER,
+            &[ptr_arr, STORAGE_WORKGROUP, arr_t],
+        );
+        let var = self.alloc_id();
+        push_inst(
+            &mut self.types_consts_globals,
+            OP_VARIABLE,
+            &[ptr_arr, var, STORAGE_WORKGROUP],
+        );
+        self.record_entry_interface(var);
+        var
+    }
+
+    fn store_wg_f16(&mut self, wg_var: u32, idx: u32, val: u32) {
+        let ptr_t = self.ptr_wg_f16();
+        let ptr = self.alloc_id();
+        push_inst(&mut self.fn_body, OP_ACCESS_CHAIN, &[ptr_t, ptr, wg_var, idx]);
+        push_inst(&mut self.fn_body, OP_STORE, &[ptr, val]);
+    }
+
+    fn load_wg_f16(&mut self, wg_var: u32, idx: u32) -> u32 {
+        let f16_t = self.f16_type();
+        let ptr_t = self.ptr_wg_f16();
+        let ptr = self.alloc_id();
+        push_inst(&mut self.fn_body, OP_ACCESS_CHAIN, &[ptr_t, ptr, wg_var, idx]);
+        let val = self.alloc_id();
+        push_inst(&mut self.fn_body, OP_LOAD, &[f16_t, val, ptr]);
+        val
+    }
+
+    fn store_sb_f16(&mut self, buf_var: u32, idx: u32, val: u32) {
+        let ptr_t = self.ptr_sb_f16();
+        let zero = self.const_u32(0);
+        let ptr = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_ACCESS_CHAIN,
+            &[ptr_t, ptr, buf_var, zero, idx],
+        );
+        push_inst(&mut self.fn_body, OP_STORE, &[ptr, val]);
+    }
+
+    fn sb_elem_ptr(&mut self, ptr_t: u32, buf_var: u32, idx: u32) -> u32 {
+        let zero = self.const_u32(0);
+        let ptr = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_ACCESS_CHAIN,
+            &[ptr_t, ptr, buf_var, zero, idx],
+        );
+        ptr
+    }
+
+    fn wg_elem_ptr(&mut self, ptr_t: u32, wg_var: u32, idx: u32) -> u32 {
+        let ptr = self.alloc_id();
+        push_inst(&mut self.fn_body, OP_ACCESS_CHAIN, &[ptr_t, ptr, wg_var, idx]);
+        ptr
+    }
+
+    fn f32_to_f16(&mut self, val_f32: u32) -> u32 {
+        let f16_t = self.f16_type();
+        let id = self.alloc_id();
+        push_inst(&mut self.fn_body, OP_F_CONVERT, &[f16_t, id, val_f32]);
+        id
+    }
+
+    fn f16_to_f32(&mut self, val_f16: u32) -> u32 {
+        let id = self.alloc_id();
+        push_inst(&mut self.fn_body, OP_F_CONVERT, &[self.f32_t, id, val_f16]);
+        id
+    }
+
+    fn type_coop_matrix(
+        &mut self,
+        elem_t: u32,
+        scope: u32,
+        rows: u32,
+        cols: u32,
+        use_kind: u32,
+    ) -> u32 {
+        let scope_c = self.const_u32(scope);
+        let rows_c = self.const_u32(rows);
+        let cols_c = self.const_u32(cols);
+        let use_c = self.const_u32(use_kind);
+        let id = self.alloc_id();
+        push_inst(
+            &mut self.types_consts_globals,
+            OP_TYPE_COOPERATIVE_MATRIX_KHR,
+            &[id, elem_t, scope_c, rows_c, cols_c, use_c],
+        );
+        id
+    }
+
+    fn coop_matrix_load(&mut self, mat_t: u32, ptr: u32, stride_elems: u32) -> u32 {
+        let layout_c = self.const_u32(COOP_MATRIX_LAYOUT_ROW_MAJOR);
+        let id = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_COOPERATIVE_MATRIX_LOAD_KHR,
+            &[mat_t, id, ptr, layout_c, stride_elems],
+        );
+        id
+    }
+
+    fn coop_matrix_store(&mut self, ptr: u32, mat_val: u32, stride_elems: u32) {
+        let layout_c = self.const_u32(COOP_MATRIX_LAYOUT_ROW_MAJOR);
+        push_inst(
+            &mut self.fn_body,
+            OP_COOPERATIVE_MATRIX_STORE_KHR,
+            &[ptr, mat_val, layout_c, stride_elems],
+        );
+    }
+
+    fn coop_matrix_mul_add(&mut self, acc_t: u32, mat_a: u32, mat_b: u32, mat_c: u32) -> u32 {
+        let id = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_COOPERATIVE_MATRIX_MUL_ADD_KHR,
+            &[acc_t, id, mat_a, mat_b, mat_c],
+        );
+        id
+    }
+
+    fn local_coop_matrix_var(&mut self, mat_t: u32) -> u32 {
+        let ptr_t = self.alloc_id();
+        push_inst(
+            &mut self.types_consts_globals,
+            OP_TYPE_POINTER,
+            &[ptr_t, STORAGE_FUNCTION, mat_t],
+        );
+        let var = self.alloc_id();
+        push_inst(&mut self.fn_header, OP_VARIABLE, &[ptr_t, var, STORAGE_FUNCTION]);
+        var
+    }
+
+    fn load_var(&mut self, res_t: u32, var: u32) -> u32 {
+        let id = self.alloc_id();
+        push_inst(&mut self.fn_body, OP_LOAD, &[res_t, id, var]);
+        id
     }
 
     fn workgroup_u32_array(&mut self, len: u32) -> u32 {
@@ -1716,8 +1997,21 @@ impl ShaderBuilder {
     }
 
     fn sdot_packed(&mut self, a_u32: u32, b_u32: u32) -> u32 {
-        let a_i = self.bitcast(self.i32_t, a_u32);
-        let b_i = self.bitcast(self.i32_t, b_u32);
+        // Adreno X2 erratum workaround: route OpSDot inputs through Function-scoped OpVariable
+        // register copies so LDS-loaded values are never consumed directly as OpSDot operands.
+        let (va, vb) = if let Some(vars) = self.sdot_tmp_vars {
+            vars
+        } else {
+            let vars = (self.local_u32_var(), self.local_u32_var());
+            self.sdot_tmp_vars = Some(vars);
+            vars
+        };
+        self.store_var(va, a_u32);
+        self.store_var(vb, b_u32);
+        let a_reg = self.load_var_u32(va);
+        let b_reg = self.load_var_u32(vb);
+        let a_i = self.bitcast(self.i32_t, a_reg);
+        let b_i = self.bitcast(self.i32_t, b_reg);
         let id = self.alloc_id();
         push_inst(
             &mut self.fn_body,
@@ -10458,6 +10752,9 @@ pub const fn attn_flash_gqa6_bq4_shared_memory_bytes(use_subgroup_shuffle: bool)
 /// Maximum Split-K partitions used by GQA-6 `FlashDecoding` for single-token decode.
 pub const ATTN_FLASH_GQA6_MAX_DECODE_SPLITS: u32 = 32;
 
+/// Maximum query token count handled by [`attn_flash_gqa6_verify_splitk_f16kv_with_subgroup`].
+pub const ATTN_FLASH_GQA6_MAX_VERIFY_TOKENS: u32 = 8;
+
 struct FlashGqa6Context {
     k_buf: u32,
     v_buf: u32,
@@ -11771,11 +12068,138 @@ fn emit_attn_flash_gqa6_decode_splitk(
 /// Push constants (`3 × u32`): `[num_heads, head_dim, num_splits]`.
 /// Dispatch: `(num_heads, 1, 1)`.
 #[must_use]
+pub fn attn_flash_decode_combine_f32() -> Vec<u32> {
+    emit_attn_flash_combine_f32(false)
+}
+
+/// Emits multi-token speculative-verify `FlashDecoding` partial combination (`F32` accumulators).
+///
+/// Bindings: `0` read-only `partials` (`f32`), `1` writable `out` (`f32`).
+/// Push constants (`3 × u32`): `[num_heads, head_dim, num_splits]`.
+/// Dispatch: `(num_heads, query_len, 1)`.
+#[must_use]
+pub fn attn_flash_verify_combine_f32() -> Vec<u32> {
+    emit_attn_flash_combine_f32(true)
+}
+
+/// Emits Split-K GQA-6 speculative-verify `FlashDecoding` partial kernel (`N = 1..=8`, packed FP16 KV).
+///
+/// Reuses [`build_flash_gqa6_context`] and [`emit_flash_gqa6_tile_range`] per speculative query token
+/// `qi = wid.z`, preserving `f32` precision for `Q·K`, probabilities `P`, and output accumulators
+/// `O`. Writes partial `[token, split, head, head_dim + 2]` slices for [`attn_flash_verify_combine_f32`].
+///
+/// Bindings: `0` `Q` (`f32`), `1` `K` (`u32`), `2` `V` (`u32`), `3` `partials` (`f32`).
+/// Push constants (`9 × u32`): `[query_len, total_seq, past_len, num_heads, num_kv_heads, head_dim, scale_bits, causal, num_splits]`.
+/// Dispatch: `(num_splits, num_kv_heads, query_len)`.
+#[must_use]
+pub fn attn_flash_gqa6_verify_splitk_f16kv_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 9);
+    let push_var = push_var.unwrap_or(0);
+    let q_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadOnly);
+    let k_buf = b.storage_buffer(1, ElemType::U32, AccessMode::ReadOnly);
+    let v_buf = b.storage_buffer(2, ElemType::U32, AccessMode::ReadOnly);
+    let partial_buf = b.storage_buffer(3, ElemType::F32, AccessMode::ReadWrite);
+
+    let smem_probs = b.workgroup_f32_array(ATTN_FUSED_GQA6_RATIO * WORKGROUP_X);
+    let wg_reduce =
+        (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(ATTN_FUSED_GQA6_RATIO * WORKGROUP_X));
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lid = b.load_input_component(lid_vec, 0);
+    let split_id = b.load_input_component(wid_vec, 0);
+    let kv_h = b.load_input_component(wid_vec, 1);
+    let qi = b.load_input_component(wid_vec, 2);
+
+    let query_len = b.load_push(push_var, 0);
+    let total_seq = b.load_push(push_var, 1);
+    let past_len = b.load_push(push_var, 2);
+    let num_heads = b.load_push(push_var, 3);
+    let num_kv_heads = b.load_push(push_var, 4);
+    let head_dim = b.load_push(push_var, 5);
+    let scale_bits = b.load_push(push_var, 6);
+    let causal = b.load_push(push_var, 7);
+    let num_splits = b.load_push(push_var, 8);
+    let scale = b.bitcast(b.f32_t, scale_bits);
+
+    let q_ok = b.u_lt(qi, query_len);
+    let kv_ok = b.u_lt(kv_h, num_kv_heads);
+    let sp_ok = b.u_lt(split_id, num_splits);
+    let q_kv_ok = b.logical_and(q_ok, kv_ok);
+    let in_bounds = b.logical_and(q_kv_ok, sp_ok);
+
+    b.emit_if(in_bounds, |b| {
+        let c0 = b.const_u32(0);
+        let c1 = b.const_u32(1);
+        let c2 = b.const_u32(2);
+        let c6 = b.const_u32(ATTN_FUSED_GQA6_RATIO);
+        let c64 = b.const_u32(WORKGROUP_X);
+
+        let valid_len = attn_valid_len(b, qi, past_len, total_seq, causal);
+        let splits_m1 = b.usub(num_splits, c1);
+        let num = b.uadd(valid_len, splits_m1);
+        let chunk = b.udiv(num, num_splits);
+        let split_start = b.umul(split_id, chunk);
+        let split_end_raw = b.uadd(split_start, chunk);
+        let end_lt = b.u_lt(split_end_raw, valid_len);
+        let split_end = b.select(b.u32_t, end_lt, split_end_raw, valid_len);
+        let has_work = b.u_lt(split_start, split_end);
+
+        let ctx = build_flash_gqa6_context(
+            b, q_buf, k_buf, v_buf, smem_probs, wg_reduce, lid, kv_h, qi, num_heads,
+            num_kv_heads, head_dim, scale,
+        );
+        b.emit_if(has_work, |b| {
+            emit_flash_gqa6_tile_range(b, &ctx, split_start, split_end);
+        });
+
+        let slot_stride = b.uadd(head_dim, c2);
+        let tok_splits = b.umul(qi, num_splits);
+        let tok_split_id = b.uadd(tok_splits, split_id);
+        let split_head_base = b.umul(tok_split_id, num_heads);
+        let h_group_start = b.umul(kv_h, c6);
+
+        for g in 0_usize..6 {
+            let g_c = b.const_u32(u32::try_from(g).unwrap_or(0));
+            let head = b.uadd(h_group_start, g_c);
+            let slot_idx = b.uadd(split_head_base, head);
+            let slot_base = b.umul(slot_idx, slot_stride);
+
+            for p in 0_u32..2 {
+                let word_off = if p == 0 { lid } else { b.uadd(lid, c64) };
+                let in_dim = b.u_lt(word_off, ctx.half_dim);
+                b.emit_if(in_dim, |b| {
+                    let d0 = b.ushl(word_off, c1);
+                    let d1 = b.uadd(d0, c1);
+                    let base_idx = usize::try_from(p * 2).unwrap_or(0);
+                    let v0 = b.load_var_f32(ctx.o_vars[g][base_idx]);
+                    let v1 = b.load_var_f32(ctx.o_vars[g][base_idx + 1]);
+                    let i0 = b.uadd(slot_base, d0);
+                    let i1 = b.uadd(slot_base, d1);
+                    b.store_sb_f32(partial_buf, i0, v0);
+                    b.store_sb_f32(partial_buf, i1, v1);
+                });
+            }
+            let is_t0 = b.u_eq(lid, c0);
+            b.emit_if(is_t0, |b| {
+                let m_idx = b.uadd(slot_base, head_dim);
+                let l_idx = b.uadd(m_idx, c1);
+                let m_val = b.load_var_f32(ctx.m_vars[g]);
+                let l_val = b.load_var_f32(ctx.l_vars[g]);
+                b.store_sb_f32(partial_buf, m_idx, m_val);
+                b.store_sb_f32(partial_buf, l_idx, l_val);
+            });
+        }
+    });
+
+    b.finish()
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Precomputes per-split softmax scales in LDS and combines partial outputs via vec4 or scalar paths."
 )]
-pub fn attn_flash_decode_combine_f32() -> Vec<u32> {
+fn emit_attn_flash_combine_f32(multi_token: bool) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(false, 3);
     let push_var = push_var.unwrap_or(0);
     let partial_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadOnly);
@@ -11787,6 +12211,7 @@ pub fn attn_flash_decode_combine_f32() -> Vec<u32> {
     let wid_vec = b.workgroup_id();
     let lid = b.load_input_component(lid_vec, 0);
     let head = b.load_input_component(wid_vec, 0);
+    let tok = multi_token.then(|| b.load_input_component(wid_vec, 1));
 
     let num_heads = b.load_push(push_var, 0);
     let head_dim = b.load_push(push_var, 1);
@@ -11807,12 +12232,17 @@ pub fn attn_flash_decode_combine_f32() -> Vec<u32> {
         let slot_stride = b.uadd(head_dim, c2);
         let head_slot_stride = b.umul(num_heads, slot_stride);
         let head_off = b.umul(head, slot_stride);
+        let tok_partial_off = tok.map_or(c0, |t| {
+            let split_head_stride = b.umul(num_splits, head_slot_stride);
+            b.umul(t, split_head_stride)
+        });
+        let tok_head_off = b.uadd(tok_partial_off, head_off);
 
         let m_global_var = b.local_f32_var();
         b.store_var(m_global_var, f_neg_inf);
         b.emit_for_range(c0, num_splits, c1, |b, s| {
             let s_off = b.umul(s, head_slot_stride);
-            let slot_base = b.uadd(s_off, head_off);
+            let slot_base = b.uadd(s_off, tok_head_off);
             let m_idx = b.uadd(slot_base, head_dim);
             let l_idx = b.uadd(m_idx, c1);
             let m_s = b.load_sb_f32(partial_buf, m_idx);
@@ -11830,7 +12260,7 @@ pub fn attn_flash_decode_combine_f32() -> Vec<u32> {
         let active_split = b.logical_and(s_lt_splits, s_lt_max);
         b.emit_if(active_split, |b| {
             let s_off = b.umul(lid, head_slot_stride);
-            let slot_base = b.uadd(s_off, head_off);
+            let slot_base = b.uadd(s_off, tok_head_off);
             let m_idx = b.uadd(slot_base, head_dim);
             let l_idx = b.uadd(m_idx, c1);
             let m_s = b.load_sb_f32(partial_buf, m_idx);
@@ -11863,7 +12293,11 @@ pub fn attn_flash_decode_combine_f32() -> Vec<u32> {
         let inv_raw = b.fdiv(f_one, l_global);
         let inv_l = b.select(b.f32_t, l_pos, inv_raw, f_zero);
 
-        let out_base = b.umul(head, head_dim);
+        let tok_out_head = tok.map_or(head, |t| {
+            let th = b.umul(t, num_heads);
+            b.uadd(th, head)
+        });
+        let out_base = b.umul(tok_out_head, head_dim);
         let dim_rem4 = b.uand(head_dim, c3);
         let is_vec4 = b.u_eq(dim_rem4, c0);
         b.emit_if_else(
@@ -11884,7 +12318,7 @@ pub fn attn_flash_decode_combine_f32() -> Vec<u32> {
                             &[scale_s, scale_s, scale_s, scale_s],
                         );
                         let s_off = b.umul(s, head_slot_stride);
-                        let slot_base = b.uadd(s_off, head_off);
+                        let slot_base = b.uadd(s_off, tok_head_off);
                         let elem_base = b.uadd(slot_base, d);
                         let o0 = b.load_sb_f32(partial_buf, elem_base);
                         let i1 = b.uadd(elem_base, c1);
@@ -11917,7 +12351,7 @@ pub fn attn_flash_decode_combine_f32() -> Vec<u32> {
                     b.emit_for_range(c0, split_count, c1, |b, s| {
                         let scale_s = b.load_wg_f32(smem_scale, s);
                         let s_off = b.umul(s, head_slot_stride);
-                        let slot_base = b.uadd(s_off, head_off);
+                        let slot_base = b.uadd(s_off, tok_head_off);
                         let o_idx = b.uadd(slot_base, d);
                         let o_s = b.load_sb_f32(partial_buf, o_idx);
                         let contrib = b.fmul_nc(o_s, scale_s);
@@ -15730,16 +16164,22 @@ pub fn gdn_step_4row_d128_vec4_f32_with_subgroup(use_subgroup_shuffle: bool) -> 
 #[must_use]
 #[expect(
     clippy::too_many_lines,
-    reason = "Specialized head_dim == 128 4-row/workgroup vec4 batched GDN scan with 4 KiB 4-token Q/K shared staging."
+    reason = "Parameterizes GDN batched 4-row d128 scan across plain and checkpoint/replay modes."
 )]
-pub fn gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
-    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 5);
+fn emit_gdn_scan_batched_4row_d128_vec4_impl(
+    use_subgroup_shuffle: bool,
+    with_replay: bool,
+) -> Vec<u32> {
+    let push_count = if with_replay { 7 } else { 5 };
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, push_count);
     let push_var = push_var.unwrap_or(0);
     let state_buf = b.storage_buffer(0, ElemType::Vec4, AccessMode::ReadWrite);
     let qkv_buf = b.storage_buffer(1, ElemType::Vec4, AccessMode::ReadOnly);
     let alpha_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadOnly);
     let beta_buf = b.storage_buffer(3, ElemType::F32, AccessMode::ReadOnly);
     let out_buf = b.storage_buffer(4, ElemType::F32, AccessMode::ReadWrite);
+    let replay_buf =
+        with_replay.then(|| b.storage_buffer(5, ElemType::Vec4, AccessMode::ReadWrite));
     let wg_reduce = (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(128));
     let smem_qk = b.workgroup_vec4_array(256);
 
@@ -15755,6 +16195,8 @@ pub fn gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(use_subgroup_shuffle: b
     let head_dim = b.load_push(push_var, 2);
     let scale_bits = b.load_push(push_var, 3);
     let tokens = b.load_push(push_var, 4);
+    let snapshot_step = with_replay.then(|| b.load_push(push_var, 5));
+    let replay_mode = with_replay.then(|| b.load_push(push_var, 6));
     let scale = b.bitcast(b.f32_t, scale_bits);
 
     let c0 = b.const_u32(0);
@@ -15809,7 +16251,14 @@ pub fn gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(use_subgroup_shuffle: b
         let q_dot_var = b.local_f32_var();
 
         let s_vidx_init = b.uadd(state_row_vec_base, sub_lane);
-        let state_v_init = b.load_sb_vec4(state_buf, s_vidx_init);
+        let state_v_init = if let (Some(rb), Some(mode)) = (replay_buf, replay_mode) {
+            let is_restore = b.u_ne(mode, c0);
+            let s_from_state = b.load_sb_vec4(state_buf, s_vidx_init);
+            let s_from_replay = b.load_sb_vec4(rb, s_vidx_init);
+            b.select(b.vec4f32_t, is_restore, s_from_replay, s_from_state)
+        } else {
+            b.load_sb_vec4(state_buf, s_vidx_init)
+        };
         for c in 0_u32..4 {
             let ci = usize::try_from(c).unwrap_or(0);
             let sv = b.composite_extract(b.f32_t, state_v_init, c);
@@ -15821,6 +16270,7 @@ pub fn gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(use_subgroup_shuffle: b
         let stage_smem_base = b.ushl(wy, c6);
         let q_stage_smem = b.uadd(stage_smem_base, sub_lane);
         let k_stage_smem = b.uadd(q_stage_smem, c32);
+        let do_snapshot = replay_mode.map(|mode| b.u_eq(mode, c0));
 
         b.emit_for_range(c0, tokens, c4, |b, tok_base| {
             let stage_tok = b.uadd(tok_base, wy);
@@ -15918,6 +16368,23 @@ pub fn gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(use_subgroup_shuffle: b
                     let out_val = b.fmul_nc(dot_q, scale);
                     b.store_sb_f32(out_buf, out_idx, out_val);
                 });
+
+                if let (Some(rb), Some(snap_step), Some(snap_flag)) =
+                    (replay_buf, snapshot_step, do_snapshot)
+                {
+                    let is_snap_tok = b.u_eq(tok, snap_step);
+                    let capture = b.logical_and(snap_flag, is_snap_tok);
+                    b.emit_if(capture, |b| {
+                        let snap_vals = [
+                            b.load_var_f32(s_vars[0]),
+                            b.load_var_f32(s_vars[1]),
+                            b.load_var_f32(s_vars[2]),
+                            b.load_var_f32(s_vars[3]),
+                        ];
+                        let snap_vec = b.composite_construct(b.vec4f32_t, &snap_vals);
+                        b.store_sb_vec4(rb, s_vidx_init, snap_vec);
+                    });
+                }
             });
             b.workgroup_barrier();
         });
@@ -15933,6 +16400,27 @@ pub fn gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(use_subgroup_shuffle: b
     });
 
     b.finish_with_local_size([32, 4, 1])
+}
+
+/// Emits specialized `head_dim == 128` 4-row/workgroup `vec4` register-resident batched F32 GDN scan.
+#[must_use]
+pub fn gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
+    emit_gdn_scan_batched_4row_d128_vec4_impl(use_subgroup_shuffle, false)
+}
+
+/// Emits batched 4-row `d=128` `vec4` GDN scan with checkpoint snapshot/replay support.
+///
+/// Bindings: `0..4` match [`gdn_scan_batched_4row_d128_vec4_f32_with_subgroup`], plus
+/// `5` read-write `replay_state` (`vec4`).
+/// Push constants (`7 × u32`): `[v_heads, k_heads, ssm_head, gdn_scale_bits, tokens, snapshot_step, mode]`
+/// where `mode == 0` snapshots live state after processing token `snapshot_step` and `mode != 0`
+/// initializes state from `replay_state` before running the scan.
+/// Dispatch: `(ssm_head / 4, v_heads, 1)`.
+#[must_use]
+pub fn gdn_scan_batched_4row_d128_vec4_replay_f32_with_subgroup(
+    use_subgroup_shuffle: bool,
+) -> Vec<u32> {
+    emit_gdn_scan_batched_4row_d128_vec4_impl(use_subgroup_shuffle, true)
 }
 
 fn emit_gdn_gates_body(
@@ -18145,6 +18633,599 @@ pub fn copy_slice_offset_f32() -> Vec<u32> {
     b.finish()
 }
 
+/// Emits Multi-Column-Register (`MCR`) coalesced `PQ2_0` × 4-plane `Q8_K` GEMV for small-`N`
+/// speculative verification batches (`tokens in 1..=8`, `lpr_log2 in 0..=2`).
+///
+/// Each thread accumulates up to `8` token columns in register accumulators while scanning
+/// strided blocks `lane_in_row, lane_in_row + lpr, ...` across `blocks_per_row`, adaptively
+/// using `lpr = 1 << lpr_log2` (`1, 2, or 4`) lanes per output row.
+///
+/// Bindings: `0` read-only coalesced `PQ2` weights (`uvec4`), `1` read-only 4-plane `Q8_K` (`uvec4`),
+/// `2` writable `output` (`f32`), `3` (optional `has_residual`) read-only `residual` (`f32`).
+/// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
+/// Dispatch: `(rows.div_ceil(64 >> lpr_log2.min(2)), 1, 1)`.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "8-token register-resident MCR GEMV with adaptive lpr_log2 intra-workgroup reduction."
+)]
+pub fn pq2_q8k_verify_mcr_gemv(
+    use_sdot: bool,
+    fused: bool,
+    has_residual: bool,
+    lpr_log2: u32,
+) -> Vec<u32> {
+    let lpr_log2 = lpr_log2.min(2);
+    let lpr = 1_u32 << lpr_log2;
+    let rows_per_wg = WORKGROUP_X >> lpr_log2;
+
+    let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
+    let push_var = push_var.unwrap_or(0);
+    let weights_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
+    let act_buf = b.storage_buffer(1, ElemType::Uvec4, AccessMode::ReadOnly);
+    let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
+    let res_buf = has_residual.then(|| b.storage_buffer(3, ElemType::F32, AccessMode::ReadOnly));
+    let smem_red = (lpr > 1).then(|| b.workgroup_f32_array(WORKGROUP_X * 8));
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lid = b.load_input_component(lid_vec, 0);
+    let wg_x = b.load_input_component(wid_vec, 0);
+
+    let rows = b.load_push(push_var, 0);
+    let blocks_per_row = b.load_push(push_var, 1);
+    let tokens = b.load_push(push_var, 2);
+    let act_words_per_token = b.load_push(push_var, 3);
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c6 = b.const_u32(6);
+    let c8 = b.const_u32(8);
+    let c9 = b.const_u32(9);
+    let c63 = b.const_u32(63);
+    let c136 = b.const_u32(136);
+    let lpr_log2_c = b.const_u32(lpr_log2);
+    let lpr_mask_c = b.const_u32(lpr - 1);
+    let rows_per_wg_c = b.const_u32(rows_per_wg);
+    let lpr_c = b.const_u32(lpr);
+
+    let row_in_wg = b.ushr(lid, lpr_log2_c);
+    let lane_in_row = b.uand(lid, lpr_mask_c);
+    let wg_row_base = b.umul(wg_x, rows_per_wg_c);
+    let row = b.uadd(wg_row_base, row_in_wg);
+    let row_ok = b.u_lt(row, rows);
+    let tok_pos = b.u_lt(c0, tokens);
+    let in_bounds = b.logical_and(row_ok, tok_pos);
+
+    let f_zero = b.const_f32(0.0);
+    let acc_vars: [u32; 8] = std::array::from_fn(|_| {
+        let v = b.local_f32_var();
+        b.store_var(v, f_zero);
+        v
+    });
+
+    b.emit_if(in_bounds, |b| {
+        let last_tok = b.binop(OP_I_SUB, b.u32_t, tokens, c1);
+        let act_vecs_per_token = b.ushr(act_words_per_token, c2);
+        let tok_act_vec_bases: [u32; 8] = std::array::from_fn(|t| {
+            let t_c = b.const_u32(u32::try_from(t).unwrap_or(0));
+            let is_valid = b.u_lt(t_c, tokens);
+            let clamped = b.select(b.u32_t, is_valid, t_c, last_tok);
+            b.umul(clamped, act_vecs_per_token)
+        });
+
+        let rg = b.ushr(row, c6);
+        let lane = b.uand(row, c63);
+        let coords = coalesced_544_lane_coords(b, lane);
+        let rg_tiles = b.umul(rg, blocks_per_row);
+        let rg_vec_base = b.umul(rg_tiles, c136);
+
+        b.emit_for_range(lane_in_row, blocks_per_row, lpr_c, |b, blk| {
+            let w = load_pq2_weight_block(b, weights_buf, rg_vec_base, &coords, blk);
+            let act_vec_off = b.umul(blk, c9);
+            let act_blk_bases = tok_act_vec_bases.map(|base| b.uadd(base, act_vec_off));
+            let mut int_sums = [b.const_i32(0); 8];
+
+            for word_j in 0_u32..8 {
+                let w_vec = if word_j < 4 { w.w_vec0 } else { w.w_vec1 };
+                let pq_word = b.composite_extract(b.u32_t, w_vec, word_j % 4);
+                let q = coalesced_pq2_unpack_4digits(b, pq_word);
+                let p_off = b.const_u32(1 + word_j);
+                for (t_idx, &a_base) in act_blk_bases.iter().enumerate() {
+                    let p_idx = b.uadd(a_base, p_off);
+                    let plane_vec = b.load_sb_uvec4(act_buf, p_idx);
+                    for (digit, &q_word) in q.iter().enumerate() {
+                        let comp = u32::try_from(digit).unwrap_or(0);
+                        let plane = b.composite_extract(b.u32_t, plane_vec, comp);
+                        let dot = if use_sdot {
+                            b.sdot_packed(q_word, plane)
+                        } else {
+                            portable_dot4_u8_packed4_s8(b, q_word, plane)
+                        };
+                        int_sums[t_idx] = b.iadd(int_sums[t_idx], dot);
+                    }
+                }
+            }
+
+            for ((&a_base, &int_sum), &av) in act_blk_bases.iter().zip(&int_sums).zip(&acc_vars) {
+                let hdr_vec = b.load_sb_uvec4(act_buf, a_base);
+                let act_scale_u32 = b.composite_extract(b.u32_t, hdr_vec, 0);
+                let act_scale = b.bitcast(b.f32_t, act_scale_u32);
+                let hsum_u32 = b.composite_extract(b.u32_t, hdr_vec, 1);
+                let half_sum = b.bitcast(b.i32_t, hsum_u32);
+                let corrected = b.isub(int_sum, half_sum);
+                let float_dot = b.i32_to_f32(corrected);
+                let d = b.fmul_nc(w.w_scale, act_scale);
+                let prev = b.load_var_f32(av);
+                let next = if fused {
+                    b.fma(d, float_dot, prev)
+                } else {
+                    let contrib = b.fmul_nc(d, float_dot);
+                    b.fadd_nc(prev, contrib)
+                };
+                b.store_var(av, next);
+            }
+        });
+    });
+
+    if let Some(smem) = smem_red {
+        let smem_base = b.umul(lid, c8);
+        for (t_idx, &av) in acc_vars.iter().enumerate() {
+            let t_c = b.const_u32(u32::try_from(t_idx).unwrap_or(0));
+            let s_idx = b.uadd(smem_base, t_c);
+            let val = b.load_var_f32(av);
+            b.store_wg_f32(smem, s_idx, val);
+        }
+        b.workgroup_barrier();
+
+        let is_owner = b.u_eq(lane_in_row, c0);
+        let write_ok = b.logical_and(in_bounds, is_owner);
+        b.emit_if(write_ok, |b| {
+            let tok_lt_8 = b.u_lt(tokens, c8);
+            let max_tok = b.select(b.u32_t, tok_lt_8, tokens, c8);
+            b.emit_for_range(c0, max_tok, c1, |b, tok_i| {
+                let sum_var = b.local_f32_var();
+                b.store_var(sum_var, f_zero);
+                b.emit_for_range(c0, lpr_c, c1, |b, lane_k| {
+                    let lane_off = b.umul(lane_k, c8);
+                    let src_base = b.uadd(smem_base, lane_off);
+                    let src_idx = b.uadd(src_base, tok_i);
+                    let part = b.load_wg_f32(smem, src_idx);
+                    let prev = b.load_var_f32(sum_var);
+                    let next = b.fadd_nc(prev, part);
+                    b.store_var(sum_var, next);
+                });
+                let total = b.load_var_f32(sum_var);
+                let tok_out = b.umul(tok_i, rows);
+                let out_idx = b.uadd(tok_out, row);
+                store_maybe_residual_f32(b, out_buf, res_buf, out_idx, total);
+            });
+        });
+    } else {
+        b.emit_if(in_bounds, |b| {
+            let tok_lt_8 = b.u_lt(tokens, c8);
+            let c8_cap = b.select(b.u32_t, tok_lt_8, tokens, c8);
+            for (t_idx, &av) in acc_vars.iter().enumerate() {
+                let t_c = b.const_u32(u32::try_from(t_idx).unwrap_or(0));
+                let t_active = b.u_lt(t_c, c8_cap);
+                b.emit_if(t_active, |b| {
+                    let tok_out = b.umul(t_c, rows);
+                    let out_idx = b.uadd(tok_out, row);
+                    let val = b.load_var_f32(av);
+                    store_maybe_residual_f32(b, out_buf, res_buf, out_idx, val);
+                });
+            }
+        });
+    }
+
+    b.finish()
+}
+
+/// Emits single-subgroup short-row `f32` softmax (`cols <= 64`, one row per `[64, 1, 1]` workgroup).
+///
+/// Uses wave64 subgroup shuffle reductions without workgroup barriers when `use_subgroup_shuffle` is true,
+/// or a shared-memory reduction tree otherwise.
+///
+/// Bindings: `0` read-only `src` (`f32`), `1` writable `dst` (`f32`).
+/// Push constants (`3 × u32`): `[rows, cols, scale_bits]`. Dispatch: `(rows, 1, 1)`.
+#[must_use]
+pub fn soft_max_short_f32(use_subgroup_shuffle: bool) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 3);
+    let push_var = push_var.unwrap_or(0);
+    let src_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadOnly);
+    let dst_buf = b.storage_buffer(1, ElemType::F32, AccessMode::ReadWrite);
+    let wg_reduce = (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(WORKGROUP_X));
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lid = b.load_input_component(lid_vec, 0);
+    let row = b.load_input_component(wid_vec, 0);
+
+    let rows = b.load_push(push_var, 0);
+    let cols = b.load_push(push_var, 1);
+    let scale_bits = b.load_push(push_var, 2);
+    let scale = b.bitcast(b.f32_t, scale_bits);
+
+    let c0 = b.const_u32(0);
+    let c64 = b.const_u32(WORKGROUP_X);
+    let f_zero = b.const_f32(0.0);
+    let f_one = b.const_f32(1.0);
+    let f_neg_inf = b.const_f32(-1e38_f32);
+
+    let row_ok = b.u_lt(row, rows);
+    let cols_pos = b.u_lt(c0, cols);
+    let cols_fit = b.u_ge(c64, cols);
+    let cols_ok = b.logical_and(cols_pos, cols_fit);
+    let in_bounds = b.logical_and(row_ok, cols_ok);
+
+    b.emit_if(in_bounds, |b| {
+        let row_base = b.umul(row, cols);
+        let lane_active = b.u_lt(lid, cols);
+        let lane_slot = b.local_f32_var();
+        b.store_var(lane_slot, f_neg_inf);
+        b.emit_if(lane_active, |b| {
+            let idx = b.uadd(row_base, lid);
+            let raw = b.load_sb_f32(src_buf, idx);
+            let scaled = b.fmul_nc(raw, scale);
+            b.store_var(lane_slot, scaled);
+        });
+        let lane_val = b.load_var_f32(lane_slot);
+        let row_max = emit_wg_reduce_64_val(b, wg_reduce, lid, lane_val, true);
+        if !b.uses_subgroup_shuffle() {
+            b.workgroup_barrier();
+        }
+        let shifted = b.fsub_nc(lane_val, row_max);
+        let exp_raw = b.glsl1(b.f32_t, GLSL_EXP, shifted);
+        let exp_val = b.select(b.f32_t, lane_active, exp_raw, f_zero);
+        let row_sum = emit_wg_reduce_64_val(b, wg_reduce, lid, exp_val, false);
+        let sum_pos = b.f_gt(row_sum, f_zero);
+        let inv_raw = b.fdiv(f_one, row_sum);
+        let inv_sum = b.select(b.f32_t, sum_pos, inv_raw, f_zero);
+
+        b.emit_if(lane_active, |b| {
+            let idx = b.uadd(row_base, lid);
+            let prob = b.fmul_nc(exp_val, inv_sum);
+            b.store_sb_f32(dst_buf, idx, prob);
+        });
+    });
+
+    b.finish()
+}
+
+/// Emits single-subgroup short-row `f32` sum reduction (`cols <= 64`, one row per `[64, 1, 1]` workgroup).
+///
+/// Bindings: `0` read-only `src` (`f32`), `1` writable `dst` (`f32`).
+/// Push constants (`2 × u32`): `[rows, cols]`. Dispatch: `(rows, 1, 1)`.
+#[must_use]
+pub fn sum_rows_short_f32(use_subgroup_shuffle: bool) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 2);
+    let push_var = push_var.unwrap_or(0);
+    let src_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadOnly);
+    let dst_buf = b.storage_buffer(1, ElemType::F32, AccessMode::ReadWrite);
+    let wg_reduce = (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(WORKGROUP_X));
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lid = b.load_input_component(lid_vec, 0);
+    let row = b.load_input_component(wid_vec, 0);
+
+    let rows = b.load_push(push_var, 0);
+    let cols = b.load_push(push_var, 1);
+
+    let c0 = b.const_u32(0);
+    let c64 = b.const_u32(WORKGROUP_X);
+    let f_zero = b.const_f32(0.0);
+
+    let row_ok = b.u_lt(row, rows);
+    b.emit_if(row_ok, |b| {
+        let row_base = b.umul(row, cols);
+        let acc_var = b.local_f32_var();
+        b.store_var(acc_var, f_zero);
+        b.emit_for_range(lid, cols, c64, |b, k| {
+            let idx = b.uadd(row_base, k);
+            let val = b.load_sb_f32(src_buf, idx);
+            let prev = b.load_var_f32(acc_var);
+            let next = b.fadd_nc(prev, val);
+            b.store_var(acc_var, next);
+        });
+        let local_sum = b.load_var_f32(acc_var);
+        let total = emit_wg_reduce_64_val(b, wg_reduce, lid, local_sum, false);
+        let is_t0 = b.u_eq(lid, c0);
+        b.emit_if(is_t0, |b| {
+            b.store_sb_f32(dst_buf, row, total);
+        });
+    });
+
+    b.finish()
+}
+
+/// Emits `f32 -> row-major f16` B-matrix packer for [`pq2_q8k_gemm_coopmat_f16`].
+///
+/// Transposes/packs `src_f32[tokens, cols]` into zero-padded `dst_f16[k_padded, n_padded]`.
+/// Bindings: `0` read-only `src_f32` (`f32`), `1` writable `dst_f16` (`f16`).
+/// Push constants (`4 × u32`): `[tokens, cols, k_padded, n_padded]`.
+/// Dispatch: `((k_padded * n_padded).div_ceil(64), 1, 1)`.
+#[must_use]
+pub fn pack_b_f16_coopmat() -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new(false, 4);
+    b.enable_fp16_storage_and_arith();
+    let push_var = push_var.unwrap_or(0);
+    let src_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadOnly);
+    let dst_buf = b.storage_buffer(1, ElemType::F16, AccessMode::ReadWrite);
+
+    let gid = b.global_invocation_id();
+    let idx = b.load_input_component(gid, 0);
+    let tokens = b.load_push(push_var, 0);
+    let cols = b.load_push(push_var, 1);
+    let k_padded = b.load_push(push_var, 2);
+    let n_padded = b.load_push(push_var, 3);
+
+    let total = b.umul(k_padded, n_padded);
+    let c0 = b.const_u32(0);
+    let np_pos = b.u_lt(c0, n_padded);
+    let idx_ok = b.u_lt(idx, total);
+    let in_bounds = b.logical_and(idx_ok, np_pos);
+    let f_zero = b.const_f32(0.0);
+
+    b.emit_if(in_bounds, |b| {
+        let k = b.udiv(idx, n_padded);
+        let qn = b.umul(k, n_padded);
+        let n = b.usub(idx, qn);
+        let k_ok = b.u_lt(k, cols);
+        let n_ok = b.u_lt(n, tokens);
+        let val_ok = b.logical_and(k_ok, n_ok);
+        let out_var = b.local_f32_var();
+        b.store_var(out_var, f_zero);
+        b.emit_if(val_ok, |b| {
+            let src_off = b.umul(n, cols);
+            let src_idx = b.uadd(src_off, k);
+            let v = b.load_sb_f32(src_buf, src_idx);
+            b.store_var(out_var, v);
+        });
+        let f32_v = b.load_var_f32(out_var);
+        let f16_v = b.f32_to_f16(f32_v);
+        b.store_sb_f16(dst_buf, idx, f16_v);
+    });
+
+    b.finish()
+}
+
+/// Emits `VK_KHR_cooperative_matrix` `PQ2_0` × `f16` GEMM SPIR-V 1.6 words (`SPV_KHR_cooperative_matrix`).
+///
+/// Dequantizes each `(m_tile × k_tile)` slice of coalesced `PQ2_0` weights into `Workgroup` `f16`
+/// storage, multiplies against `f16` `B[k_padded, n_padded]` tiles via `OpCooperativeMatrixLoadKHR`
+/// and `OpCooperativeMatrixMulAddKHR`, stores the `(m_tile × n_tile)` tile to `Workgroup` staging via
+/// `OpCooperativeMatrixStoreKHR`, and scatters in-bounds elements to `out[tokens, rows]` (`f32`).
+///
+/// Bindings: `0` read-only coalesced `PQ2` weights (`uvec4`), `1` read-only packed `B` (`f16`),
+/// `2` writable `out` (`f32`).
+/// Push constants (`5 × u32`): `[rows, blocks_per_row, tokens, k_padded, n_padded]`.
+/// Dispatch: `(rows.div_ceil(m_tile), tokens.div_ceil(n_tile), 1)`.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Dequantizes PQ2 weight tiles into f16 LDS and drives CooperativeMatrix load/mma/store."
+)]
+pub fn pq2_q8k_gemm_coopmat_f16(
+    m_tile: u32,
+    n_tile: u32,
+    k_tile: u32,
+    acc_f32: bool,
+) -> Vec<u32> {
+    let m_tile = m_tile.max(1);
+    let n_tile = n_tile.max(1);
+    let k_tile = k_tile.max(1);
+
+    let (mut b, push_var) = ShaderBuilder::new(false, 5);
+    b.enable_coopmat_khr();
+    let f16_t = b.f16_type();
+    let acc_elem_t = if acc_f32 { b.f32_t } else { f16_t };
+    let a_coop_t = b.type_coop_matrix(f16_t, SCOPE_SUBGROUP, m_tile, k_tile, COOP_MATRIX_USE_A);
+    let b_coop_t = b.type_coop_matrix(f16_t, SCOPE_SUBGROUP, k_tile, n_tile, COOP_MATRIX_USE_B);
+    let c_coop_t = b.type_coop_matrix(
+        acc_elem_t,
+        SCOPE_SUBGROUP,
+        m_tile,
+        n_tile,
+        COOP_MATRIX_USE_ACCUMULATOR,
+    );
+
+    let push_var = push_var.unwrap_or(0);
+    let weights_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
+    let b_buf = b.storage_buffer(1, ElemType::F16, AccessMode::ReadOnly);
+    let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
+
+    let smem_a = b.workgroup_f16_array(m_tile * k_tile);
+    let smem_c_f32 = acc_f32.then(|| b.workgroup_f32_array(m_tile * n_tile));
+    let smem_c_f16 = (!acc_f32).then(|| b.workgroup_f16_array(m_tile * n_tile));
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lid = b.load_input_component(lid_vec, 0);
+    let tile_m = b.load_input_component(wid_vec, 0);
+    let tile_n = b.load_input_component(wid_vec, 1);
+
+    let rows = b.load_push(push_var, 0);
+    let blocks_per_row = b.load_push(push_var, 1);
+    let tokens = b.load_push(push_var, 2);
+    let _k_padded = b.load_push(push_var, 3);
+    let n_padded = b.load_push(push_var, 4);
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c3 = b.const_u32(3);
+    let c4 = b.const_u32(4);
+    let c6 = b.const_u32(6);
+    let c8 = b.const_u32(8);
+    let c15 = b.const_u32(15);
+    let c63 = b.const_u32(63);
+    let c64 = b.const_u32(WORKGROUP_X);
+    let c128 = b.const_u32(128);
+    let c136 = b.const_u32(136);
+    let m_tile_c = b.const_u32(m_tile);
+    let n_tile_c = b.const_u32(n_tile);
+    let k_tile_c = b.const_u32(k_tile);
+    let tile_mk_count = b.const_u32(m_tile * k_tile);
+    let out_tile_area = b.const_u32(m_tile * n_tile);
+
+    let zero_scalar = if acc_f32 {
+        b.const_f32(0.0)
+    } else {
+        let z = b.alloc_id();
+        push_inst(&mut b.types_consts_globals, OP_CONSTANT, &[f16_t, z, 0]);
+        z
+    };
+    let acc_var = b.local_coop_matrix_var(c_coop_t);
+    let f_zero = b.const_f32(0.0);
+    let f_one = b.const_f32(1.0);
+    let f_neg_one = b.const_f32(-1.0);
+
+    let m_base = b.umul(tile_m, m_tile_c);
+    let n_base = b.umul(tile_n, n_tile_c);
+    let m_ok = b.u_lt(m_base, rows);
+    let n_ok = b.u_lt(n_base, tokens);
+    let in_bounds = b.logical_and(m_ok, n_ok);
+
+    b.emit_if(in_bounds, |b| {
+        let init_mat = b.composite_construct(c_coop_t, &[zero_scalar]);
+        b.store_var(acc_var, init_mat);
+        let ptr_wg_f16_t = b.ptr_wg_f16();
+        let ptr_sb_f16_t = b.ptr_sb_f16();
+        let ptr_wg_f32_t = b.ptr_wg_f32();
+        let ptr_a = b.wg_elem_ptr(ptr_wg_f16_t, smem_a, c0);
+
+        b.emit_for_range(c0, blocks_per_row, c1, |b, blk| {
+            let blk_k_base = b.umul(blk, c128);
+            b.emit_for_range(c0, c128, k_tile_c, |b, k_sub| {
+                let k_global = b.uadd(blk_k_base, k_sub);
+                b.emit_for_range(lid, tile_mk_count, c64, |b, mk_idx| {
+                    let m_rel = b.udiv(mk_idx, k_tile_c);
+                    let mk_off = b.umul(m_rel, k_tile_c);
+                    let k_rel = b.usub(mk_idx, mk_off);
+                    let m = b.uadd(m_base, m_rel);
+                    let k_in_blk = b.uadd(k_sub, k_rel);
+
+                    let elem_w_slot = b.local_f32_var();
+                    b.store_var(elem_w_slot, f_zero);
+                    let row_ok = b.u_lt(m, rows);
+                    let kb_ok = b.u_lt(k_in_blk, c128);
+                    let elem_ok = b.logical_and(row_ok, kb_ok);
+                    b.emit_if(elem_ok, |b| {
+                        let rg = b.ushr(m, c6);
+                        let lane = b.uand(m, c63);
+                        let coords = coalesced_544_lane_coords(b, lane);
+                        let rg_tiles = b.umul(rg, blocks_per_row);
+                        let rg_vec_base = b.umul(rg_tiles, c136);
+                        let w = load_pq2_weight_block(b, weights_buf, rg_vec_base, &coords, blk);
+
+                        let word_j = b.ushr(k_in_blk, c4);
+                        let w_is_lo = b.u_lt(word_j, c4);
+                        let w_vec = b.select(b.uvec4_t, w_is_lo, w.w_vec0, w.w_vec1);
+                        let word_comp = b.uand(word_j, c3);
+                        let c0_u = c0;
+                        let c1_u = c1;
+                        let c2_u = b.const_u32(2);
+                        let w0 = b.composite_extract(b.u32_t, w_vec, 0);
+                        let w1 = b.composite_extract(b.u32_t, w_vec, 1);
+                        let w2 = b.composite_extract(b.u32_t, w_vec, 2);
+                        let w3 = b.composite_extract(b.u32_t, w_vec, 3);
+                        let comp_eq_0 = b.u_eq(word_comp, c0_u);
+                        let pq01 = b.select(b.u32_t, comp_eq_0, w0, w1);
+                        let comp_eq_2 = b.u_eq(word_comp, c2_u);
+                        let pq23 = b.select(b.u32_t, comp_eq_2, w2, w3);
+                        let comp_lt_2 = b.u_lt(word_comp, c2_u);
+                        let pq_word = b.select(b.u32_t, comp_lt_2, pq01, pq23);
+
+                        let blk_sub_k = b.uand(k_in_blk, c15);
+                        let b_idx = b.ushr(blk_sub_k, c2_u);
+                        let digit = b.uand(blk_sub_k, c3);
+                        let byte_shift = b.umul(b_idx, c8);
+                        let dig_shift = b.umul(digit, c2_u);
+                        let bit_shift = b.uadd(byte_shift, dig_shift);
+                        let shifted = b.ushr(pq_word, bit_shift);
+                        let q2 = b.uand(shifted, c3);
+
+                        let is_pos = b.u_eq(q2, c2_u);
+                        let is_neg = b.u_eq(q2, c0_u);
+                        let s0 = b.select(b.f32_t, is_pos, f_one, f_zero);
+                        let trit = b.select(b.f32_t, is_neg, f_neg_one, s0);
+                        let dequant_weight = b.fmul_nc(trit, w.w_scale);
+                        b.store_var(elem_w_slot, dequant_weight);
+                        let _ = c1_u;
+                    });
+                    let w_f32 = b.load_var_f32(elem_w_slot);
+                    let w_f16 = b.f32_to_f16(w_f32);
+                    b.store_wg_f16(smem_a, mk_idx, w_f16);
+                });
+                b.workgroup_barrier();
+
+                let mat_a = b.coop_matrix_load(a_coop_t, ptr_a, k_tile_c);
+                let b_row_off = b.umul(k_global, n_padded);
+                let b_off = b.uadd(b_row_off, n_base);
+                let ptr_b = b.sb_elem_ptr(ptr_sb_f16_t, b_buf, b_off);
+                let mat_b = b.coop_matrix_load(b_coop_t, ptr_b, n_padded);
+                let cur_c = b.load_var(c_coop_t, acc_var);
+                let next_c = b.coop_matrix_mul_add(c_coop_t, mat_a, mat_b, cur_c);
+                b.store_var(acc_var, next_c);
+                b.workgroup_barrier();
+            });
+        });
+
+        let final_c = b.load_var(c_coop_t, acc_var);
+        if let Some(smem_c) = smem_c_f32 {
+            let ptr_c = b.wg_elem_ptr(ptr_wg_f32_t, smem_c, c0);
+            b.coop_matrix_store(ptr_c, final_c, n_tile_c);
+        } else if let Some(smem_c) = smem_c_f16 {
+            let ptr_c = b.wg_elem_ptr(ptr_wg_f16_t, smem_c, c0);
+            b.coop_matrix_store(ptr_c, final_c, n_tile_c);
+        }
+        b.workgroup_barrier();
+
+        b.emit_for_range(lid, out_tile_area, c64, |b, mn_idx| {
+            let m_rel = b.udiv(mn_idx, n_tile_c);
+            let mn_off = b.umul(m_rel, n_tile_c);
+            let n_rel = b.usub(mn_idx, mn_off);
+            let m = b.uadd(m_base, m_rel);
+            let n = b.uadd(n_base, n_rel);
+            let r_ok = b.u_lt(m, rows);
+            let t_ok = b.u_lt(n, tokens);
+            let write_ok = b.logical_and(r_ok, t_ok);
+            b.emit_if(write_ok, |b| {
+                let val_f32 = if let Some(smem_c) = smem_c_f32 {
+                    b.load_wg_f32(smem_c, mn_idx)
+                } else {
+                    let smem_c = smem_c_f16.unwrap_or(0);
+                    let val_f16 = b.load_wg_f16(smem_c, mn_idx);
+                    b.f16_to_f32(val_f16)
+                };
+                let tok_off = b.umul(n, rows);
+                let out_idx = b.uadd(tok_off, m);
+                b.store_sb_f32(out_buf, out_idx, val_f32);
+            });
+        });
+    });
+
+    b.finish()
+}
+
+fn decode_spirv_string(words: &[u32]) -> Result<String, Error> {
+    let mut bytes = Vec::new();
+    for &word in words {
+        for byte in word.to_le_bytes() {
+            if byte == 0 {
+                return String::from_utf8(bytes).map_err(|_| {
+                    Error::InvalidInput("SPIR-V literal string is not valid UTF-8".to_owned())
+                });
+            }
+            bytes.push(byte);
+        }
+    }
+    Err(Error::InvalidInput(
+        "unterminated SPIR-V literal string".to_owned(),
+    ))
+}
+
 /// Validates an emitted SPIR-V 1.6 compute module structurally.
 ///
 /// Checks section ordering, ID bounds, balanced labels/terminators, entry-point interface
@@ -18207,6 +19288,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
 
     let mut result_ids = BTreeSet::new();
     let mut capabilities = BTreeSet::new();
+    let mut extensions = BTreeSet::new();
     let mut entry_interface = Vec::new();
     let mut global_vars = Vec::new();
     let mut function_vars = Vec::new();
@@ -18214,10 +19296,12 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
     let mut func_branch_targets = Vec::new();
     let mut func_phi_preds = Vec::new();
     let mut has_memory_model = false;
+    let mut memory_model_kind = 0_u32;
     let mut has_entry_point = false;
     let mut has_exec_mode = false;
     let mut has_sdot = false;
     let mut has_group_shuffle = false;
+    let mut has_coopmat = false;
     let mut last_opcode = 0_u16;
 
     while offset < words.len() {
@@ -18234,17 +19318,13 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
 
         let section = match op {
             OP_CAPABILITY => 1,
-            OP_EXTENSION => {
-                return Err(Error::InvalidInput(
-                    "SPIR-V OpExtension is forbidden in core 1.6 modules".to_owned(),
-                ));
-            }
+            OP_EXTENSION => 2,
             OP_EXT_INST_IMPORT => 3,
             OP_MEMORY_MODEL => 4,
             OP_ENTRY_POINT => 5,
             OP_EXECUTION_MODE => 6,
             OP_DECORATE | OP_MEMBER_DECORATE => 7,
-            OP_TYPE_VOID..=OP_TYPE_FUNCTION | OP_CONSTANT => 8,
+            OP_TYPE_VOID..=OP_TYPE_FUNCTION | OP_TYPE_COOPERATIVE_MATRIX_KHR | OP_CONSTANT => 8,
             OP_VARIABLE if !in_function => 8,
             _ => 9,
         };
@@ -18341,6 +19421,15 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 }
                 capabilities.insert(cap);
             }
+            OP_EXTENSION => {
+                let name = decode_spirv_string(ops)?;
+                if name != "SPV_KHR_cooperative_matrix" {
+                    return Err(Error::InvalidInput(format!(
+                        "unsupported SPIR-V OpExtension `{name}`"
+                    )));
+                }
+                extensions.insert(name);
+            }
             OP_EXT_INST_IMPORT => {
                 let res = *ops.first().ok_or_else(|| {
                     Error::InvalidInput("OpExtInstImport missing result".to_owned())
@@ -18349,11 +19438,14 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
             }
             OP_MEMORY_MODEL => {
                 has_memory_model = true;
-                if ops != [ADDRESSING_LOGICAL, MEMORY_MODEL_GLSL450] {
+                if ops != [ADDRESSING_LOGICAL, MEMORY_MODEL_GLSL450]
+                    && ops != [ADDRESSING_LOGICAL, MEMORY_MODEL_VULKAN]
+                {
                     return Err(Error::InvalidInput(
                         "unexpected SPIR-V OpMemoryModel addressing/memory model".to_owned(),
                     ));
                 }
+                memory_model_kind = ops[1];
             }
             OP_ENTRY_POINT => {
                 has_entry_point = true;
@@ -18423,6 +19515,71 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 for &id in &ops[1..] {
                     check_id(id, "composite type operand")?;
                 }
+            }
+            OP_TYPE_COOPERATIVE_MATRIX_KHR => {
+                if ops.len() != 6 {
+                    return Err(Error::InvalidInput(
+                        "OpTypeCooperativeMatrixKHR arity invalid".to_owned(),
+                    ));
+                }
+                has_coopmat = true;
+                register_result(ops[0], "OpTypeCooperativeMatrixKHR")?;
+                for &id in &ops[1..6] {
+                    check_id(id, "OpTypeCooperativeMatrixKHR operand")?;
+                }
+            }
+            OP_COOPERATIVE_MATRIX_LOAD_KHR => {
+                if ops.len() < 4 || ops.len() > 6 {
+                    return Err(Error::InvalidInput(
+                        "OpCooperativeMatrixLoadKHR arity invalid".to_owned(),
+                    ));
+                }
+                has_coopmat = true;
+                check_id(ops[0], "OpCooperativeMatrixLoadKHR type")?;
+                register_result(ops[1], "OpCooperativeMatrixLoadKHR")?;
+                check_id(ops[2], "OpCooperativeMatrixLoadKHR ptr")?;
+                check_id(ops[3], "OpCooperativeMatrixLoadKHR layout")?;
+                if let Some(&stride_id) = ops.get(4) {
+                    check_id(stride_id, "OpCooperativeMatrixLoadKHR stride")?;
+                }
+            }
+            OP_COOPERATIVE_MATRIX_STORE_KHR => {
+                if ops.len() < 3 || ops.len() > 5 {
+                    return Err(Error::InvalidInput(
+                        "OpCooperativeMatrixStoreKHR arity invalid".to_owned(),
+                    ));
+                }
+                has_coopmat = true;
+                check_id(ops[0], "OpCooperativeMatrixStoreKHR ptr")?;
+                check_id(ops[1], "OpCooperativeMatrixStoreKHR obj")?;
+                check_id(ops[2], "OpCooperativeMatrixStoreKHR layout")?;
+                if let Some(&stride_id) = ops.get(3) {
+                    check_id(stride_id, "OpCooperativeMatrixStoreKHR stride")?;
+                }
+            }
+            OP_COOPERATIVE_MATRIX_MUL_ADD_KHR => {
+                if ops.len() < 5 || ops.len() > 6 {
+                    return Err(Error::InvalidInput(
+                        "OpCooperativeMatrixMulAddKHR arity invalid".to_owned(),
+                    ));
+                }
+                has_coopmat = true;
+                check_id(ops[0], "OpCooperativeMatrixMulAddKHR type")?;
+                register_result(ops[1], "OpCooperativeMatrixMulAddKHR")?;
+                check_id(ops[2], "OpCooperativeMatrixMulAddKHR a")?;
+                check_id(ops[3], "OpCooperativeMatrixMulAddKHR b")?;
+                check_id(ops[4], "OpCooperativeMatrixMulAddKHR c")?;
+            }
+            OP_COOPERATIVE_MATRIX_LENGTH_KHR => {
+                if ops.len() != 3 {
+                    return Err(Error::InvalidInput(
+                        "OpCooperativeMatrixLengthKHR arity invalid".to_owned(),
+                    ));
+                }
+                has_coopmat = true;
+                check_id(ops[0], "OpCooperativeMatrixLengthKHR type")?;
+                register_result(ops[1], "OpCooperativeMatrixLengthKHR")?;
+                check_id(ops[2], "OpCooperativeMatrixLengthKHR mat_t")?;
             }
             OP_TYPE_POINTER => {
                 if ops.len() < 3 {
@@ -18642,6 +19799,26 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
     if any_sdot_cap && !has_sdot_caps {
         return Err(Error::InvalidInput(
             "SPIR-V module declares incomplete DotProduct capabilities".to_owned(),
+        ));
+    }
+    if memory_model_kind == MEMORY_MODEL_VULKAN
+        && !capabilities.contains(&CAPABILITY_VULKAN_MEMORY_MODEL)
+    {
+        return Err(Error::InvalidInput(
+            "SPIR-V module selects Vulkan memory model without VulkanMemoryModel capability"
+                .to_owned(),
+        ));
+    }
+    if (has_coopmat || capabilities.contains(&CAPABILITY_COOPERATIVE_MATRIX_KHR))
+        && !(capabilities.contains(&CAPABILITY_COOPERATIVE_MATRIX_KHR)
+            && capabilities.contains(&CAPABILITY_VULKAN_MEMORY_MODEL)
+            && capabilities.contains(&CAPABILITY_FLOAT16)
+            && capabilities.contains(&CAPABILITY_STORAGE_BUFFER_16BIT_ACCESS)
+            && memory_model_kind == MEMORY_MODEL_VULKAN
+            && extensions.contains("SPV_KHR_cooperative_matrix"))
+    {
+        return Err(Error::InvalidInput(
+            "SPIR-V CooperativeMatrix module missing required capabilities, Vulkan memory model, or SPV_KHR_cooperative_matrix extension".to_owned(),
         ));
     }
     if has_group_shuffle
@@ -20086,6 +21263,73 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn snapdragon_gpu_ports_spirv_validation_and_coopmat_rules() -> Result<(), Error> {
+        for use_subgroup in [false, true] {
+            let v_splitk = attn_flash_gqa6_verify_splitk_f16kv_with_subgroup(use_subgroup);
+            assert_valid_spirv_structure(&v_splitk, Some(false));
+            assert_eq!(extract_local_size(&v_splitk)?, [64, 1, 1]);
+
+            let softmax_short = soft_max_short_f32(use_subgroup);
+            let sumrows_short = sum_rows_short_f32(use_subgroup);
+            assert_valid_spirv_structure(&softmax_short, Some(false));
+            assert_valid_spirv_structure(&sumrows_short, Some(false));
+            assert_eq!(extract_local_size(&softmax_short)?, [64, 1, 1]);
+            assert_eq!(extract_local_size(&sumrows_short)?, [64, 1, 1]);
+
+            let gdn_replay = gdn_scan_batched_4row_d128_vec4_replay_f32_with_subgroup(use_subgroup);
+            assert_valid_spirv_structure(&gdn_replay, Some(false));
+            assert_eq!(extract_local_size(&gdn_replay)?, [32, 4, 1]);
+        }
+
+        let v_combine = attn_flash_verify_combine_f32();
+        assert_valid_spirv_structure(&v_combine, Some(false));
+        assert_ne!(
+            shader_digest(&v_combine)?,
+            shader_digest(&attn_flash_decode_combine_f32())?
+        );
+
+        for use_sdot in [false, true] {
+            for &fused in &[false, true] {
+                for &has_residual in &[false, true] {
+                    for lpr_log2 in 0_u32..=2 {
+                        let mcr = pq2_q8k_verify_mcr_gemv(use_sdot, fused, has_residual, lpr_log2);
+                        assert_valid_spirv_structure(&mcr, Some(use_sdot));
+                        assert_eq!(extract_local_size(&mcr)?, [64, 1, 1]);
+                    }
+                }
+            }
+        }
+
+        let pack_b = pack_b_f16_coopmat();
+        assert_valid_spirv_structure(&pack_b, Some(false));
+        for &(m, n, k, acc_f32) in &[(16_u32, 16, 16, false), (8, 8, 16, true)] {
+            let cm = pq2_q8k_gemm_coopmat_f16(m, n, k, acc_f32);
+            assert_valid_spirv_structure(&cm, Some(false));
+            assert_eq!(extract_local_size(&cm)?, [64, 1, 1]);
+        }
+
+        // Negative validation: reject unknown OpExtension strings and Vulkan memory model
+        // without CAPABILITY_VULKAN_MEMORY_MODEL.
+        let mut bad_ext = pack_b_f16_coopmat();
+        let insert_at = 5 + 3 * 2;
+        let mut ext_words = vec![0_u32];
+        let bogus = encode_string("SPV_BOGUS_unknown");
+        ext_words[0] = (u32::try_from(bogus.len() + 1).unwrap_or(1) << 16) | u32::from(OP_EXTENSION);
+        ext_words.extend(bogus);
+        bad_ext.splice(insert_at..insert_at, ext_words);
+        assert!(validate_spirv_module(&bad_ext, None).is_err());
+
+        let mut bad_vmm = pq2_q8k_gemm_coopmat_f16(16, 16, 16, false);
+        for word in &mut bad_vmm {
+            if *word == CAPABILITY_VULKAN_MEMORY_MODEL {
+                *word = CAPABILITY_SHADER;
+            }
+        }
+        assert!(validate_spirv_module(&bad_vmm, None).is_err());
         Ok(())
     }
 }

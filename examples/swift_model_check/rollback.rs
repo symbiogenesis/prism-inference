@@ -1,8 +1,8 @@
 //! Source-graph cancellation evidence; never private HTTP service qualification.
 
 use super::{
-    MultiRankAdapterSelection, Representation, ResidualDirectionSelection, evidence_backend,
-    load_graph_with_all_adapters, reject, valid_tokens,
+    CompactedFfnSelection, MultiRankAdapterSelection, Representation, ResidualDirectionSelection,
+    evidence_backend, load_graph_with_all_adapters, reject, valid_tokens,
 };
 use bonsai_native_hash::Hasher;
 use bonsai_prism_runtime::{
@@ -228,6 +228,7 @@ pub(super) fn run(
     representation: Representation,
     multi_rank_adapter: Option<&MultiRankAdapterSelection>,
     residual_direction: Option<&ResidualDirectionSelection>,
+    compacted_ffn: Option<&CompactedFfnSelection>,
     row_workers: usize,
 ) -> Result<()> {
     if arguments.len() != 3 {
@@ -250,16 +251,19 @@ pub(super) fn run(
             "multiRankAdapterSha256": serde_json::Value::Null,
             "multiRankAdapterScaleBits": multi_rank_adapter.map(|selection| format!("{:08x}", selection.scale.to_bits())),
             "multiRankAdapterMaxRank": serde_json::Value::Null,
+            "compacted_ffn_saved_bytes": 0_usize,
+            "selective_loading_identity": serde_json::Value::Null,
             "rowWorkers":row_workers,"backendRequested":arguments[1],"promptTokens":prompt
         }),
     )?;
     let result = (|| {
-        let (graph, multi_meta) = load_graph_with_all_adapters(
+        let (graph, multi_meta, compacted_meta) = load_graph_with_all_adapters(
             path,
             backend,
             representation,
             multi_rank_adapter,
             residual_direction,
+            compacted_ffn,
             row_workers,
         )?;
         if let Some(meta) = multi_meta {
@@ -269,6 +273,14 @@ pub(super) fn run(
             receipt.value["multiRankAdapterMaxRank"] = json!(meta.max_rank);
             super::attach_multi_rank_json_fields(&mut receipt.value, Some(&meta));
         }
+        let saved_bytes = graph.compacted_ffn_saved_bytes();
+        let selective_id = compacted_meta
+            .as_ref()
+            .map(|meta| meta.selective_loading_identity.as_str());
+        receipt.value["compacted_ffn_saved_bytes"] = json!(saved_bytes);
+        receipt.value["selective_loading_identity"] = json!(selective_id);
+        receipt.value["identity"]["compacted_ffn_saved_bytes"] = json!(saved_bytes);
+        receipt.value["identity"]["selective_loading_identity"] = json!(selective_id);
         receipt.step("exact-model-and-profile-loaded")?;
         exercise(graph, &prompt, evidence, &mut receipt)
     })();

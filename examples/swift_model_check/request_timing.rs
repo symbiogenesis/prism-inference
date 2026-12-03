@@ -1,7 +1,8 @@
 //! One bounded production-session request, with value-free core attribution.
 
 use super::{
-    MultiRankAdapterSelection, Representation, evidence_backend, hash_adapter_file, reject,
+    CompactedFfnSelection, MultiRankAdapterSelection, Representation, evidence_backend,
+    hash_adapter_file, reject,
 };
 use bonsai_native_hash::{Hasher, hash_bytes};
 use bonsai_prism_runtime::{
@@ -30,6 +31,7 @@ struct Selection<'a> {
     backend: MatvecBackend,
     representation: Representation,
     multi_rank_adapter: Option<&'a MultiRankAdapterSelection>,
+    compacted_ffn: Option<&'a CompactedFfnSelection>,
     row_workers: usize,
     output_tokens: usize,
     source_commit: &'a str,
@@ -159,6 +161,11 @@ fn execute(selection: &Selection<'_>, observation: &mut Observation) -> Result<(
     observation.executable_sha256 = Some(executable_hash(selection.deadline)?);
     observation.stage = "session-loading";
     check_deadline(selection.deadline)?;
+    if selection.compacted_ffn.is_some() {
+        return Err(reject(
+            "request-timing does not support --compacted-ffn-plan",
+        ));
+    }
     let multi_rank_identity = if let Some(multi_rank) = selection.multi_rank_adapter {
         if multi_rank.execution_mode
             == bonsai_prism_runtime::model::lora::MultiRankExecutionMode::SparseA
@@ -266,6 +273,8 @@ fn identity_record(selection: &Selection<'_>, observation: &Observation) -> Valu
         "multiRankAdapterSha256":observation.multi_rank_adapter_sha256,
         "multiRankAdapterMaxRank":observation.multi_rank_adapter_max_rank,
         "multiRankAdapterScaleBits":selection.multi_rank_adapter.map(|value| format!("{:08x}", value.scale.to_bits())),
+        "compacted_ffn_saved_bytes":0_usize,
+        "selective_loading_identity":Value::Null,
         "configured_row_workers":selection.row_workers, "effective_row_workers":observation.effective_row_workers,
         "backend_requested":format!("{:?}", selection.backend), "seed":42, "thinking_enabled":false,
         "sampler":"production SwiftSampler and model-declared native stops", "prompt_reuse":"disabled",
@@ -331,6 +340,7 @@ pub(super) fn run(
     arguments: &[String],
     representation: Representation,
     multi_rank_adapter: Option<&MultiRankAdapterSelection>,
+    compacted_ffn: Option<&CompactedFfnSelection>,
     row_workers: usize,
 ) -> Result<()> {
     let started = Instant::now();
@@ -360,6 +370,7 @@ pub(super) fn run(
         backend,
         representation,
         multi_rank_adapter,
+        compacted_ffn,
         row_workers,
         output_tokens,
         source_commit,
@@ -422,6 +433,7 @@ mod tests {
             backend: MatvecBackend::Scalar,
             representation: Representation::Bonsai25Ptq1,
             multi_rank_adapter: None,
+            compacted_ffn: None,
             row_workers: 4,
             output_tokens: 1,
             source_commit: "0000000000000000000000000000000000000000",

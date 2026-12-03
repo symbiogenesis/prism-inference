@@ -1,8 +1,8 @@
 //! Bounded layer attribution on the unmodified full-token graph path.
 
 use super::{
-    MultiRankAdapterSelection, Representation, evidence_backend, load_graph_with_adapters, reject,
-    request_timing, valid_tokens,
+    CompactedFfnSelection, MultiRankAdapterSelection, Representation, evidence_backend,
+    load_graph_with_adapters, reject, request_timing, valid_tokens,
 };
 use bonsai_prism_runtime::{
     Decoder, Result,
@@ -41,6 +41,8 @@ struct Observation {
     multi_rank_adapter_storage_bytes: Option<usize>,
     multi_rank_adapter_execution_identity: Option<String>,
     graph_identity: Option<String>,
+    compacted_ffn_saved_bytes: usize,
+    selective_loading_identity: Option<String>,
     row_workers: Option<usize>,
     load_milliseconds: Option<f64>,
     requested_tokens: Option<usize>,
@@ -52,6 +54,7 @@ struct Selection<'a> {
     arguments: &'a [String],
     representation: Representation,
     multi_rank_adapter: Option<&'a MultiRankAdapterSelection>,
+    compacted_ffn: Option<&'a CompactedFfnSelection>,
     row_workers: usize,
     deadline_unix_milliseconds: u64,
     deadline: Instant,
@@ -77,6 +80,8 @@ fn build_receipt(
         "multiRankAdapterExecutionMode":observation.multi_rank_adapter_execution_mode,
         "multiRankAdapterStorageBytes":observation.multi_rank_adapter_storage_bytes,
         "multiRankAdapterExecutionIdentity":observation.multi_rank_adapter_execution_identity,
+        "compacted_ffn_saved_bytes":observation.compacted_ffn_saved_bytes,
+        "selective_loading_identity":observation.selective_loading_identity,
         "graphIdentity":observation.graph_identity,"backendRequested":selection.arguments[1],
         "requestedRowWorkers":selection.row_workers,"effectiveRowWorkers":observation.row_workers,
         "originalDeadlineUnixMilliseconds":selection.deadline_unix_milliseconds,
@@ -109,11 +114,12 @@ fn execute(selection: &Selection<'_>, observation: &mut Observation) -> Result<(
     request_timing::check_deadline(selection.deadline)?;
     let (_, backend) = evidence_backend(selection.arguments)?;
     let started = Instant::now();
-    let (mut graph, multi_meta) = load_graph_with_adapters(
+    let (mut graph, multi_meta, compacted_meta) = load_graph_with_adapters(
         selection.model,
         backend,
         selection.representation,
         selection.multi_rank_adapter,
+        selection.compacted_ffn,
         selection.row_workers,
     )?;
     if let Some(meta) = multi_meta {
@@ -124,6 +130,9 @@ fn execute(selection: &Selection<'_>, observation: &mut Observation) -> Result<(
         observation.multi_rank_adapter_storage_bytes = Some(meta.storage_bytes);
         observation.multi_rank_adapter_execution_identity = Some(meta.execution_identity);
     }
+    observation.compacted_ffn_saved_bytes = graph.compacted_ffn_saved_bytes();
+    observation.selective_loading_identity =
+        compacted_meta.map(|meta| meta.selective_loading_identity);
     observation.load_milliseconds = Some(started.elapsed().as_secs_f64() * 1000.0);
     observation.graph_identity = Some(graph.identity().to_owned());
     observation.row_workers = Some(graph.row_workers());
@@ -153,6 +162,7 @@ pub(super) fn run(
     arguments: &[String],
     representation: Representation,
     multi_rank_adapter: Option<&MultiRankAdapterSelection>,
+    compacted_ffn: Option<&CompactedFfnSelection>,
     row_workers: usize,
 ) -> Result<()> {
     let started = Instant::now();
@@ -176,6 +186,7 @@ pub(super) fn run(
         arguments,
         representation,
         multi_rank_adapter,
+        compacted_ffn,
         row_workers,
         deadline_unix_milliseconds,
         deadline,
@@ -240,6 +251,7 @@ mod tests {
             arguments: &arguments,
             representation: Representation::Bonsai25Pq2,
             multi_rank_adapter: None,
+            compacted_ffn: None,
             row_workers: 1,
             deadline_unix_milliseconds: 1,
             deadline: Instant::now(),
@@ -279,6 +291,7 @@ mod tests {
             arguments: &arguments,
             representation: Representation::NariQ3_0Bpw,
             multi_rank_adapter: Some(&multi_rank),
+            compacted_ffn: None,
             row_workers: 1,
             deadline_unix_milliseconds: 1,
             deadline: Instant::now(),

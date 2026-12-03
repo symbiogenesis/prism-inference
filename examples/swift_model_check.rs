@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Bounded, explicit actual-model load, forward and rollback correctness evidence.
 
+#[path = "swift_model_check/compacted_ffn.rs"]
+mod compacted_ffn;
 #[path = "swift_model_check/ffn_timing.rs"]
 mod ffn_timing;
 #[path = "swift_model_check/request_timing.rs"]
@@ -16,6 +18,7 @@ use std::time::Instant;
 use bonsai_native_hash::Hasher;
 use bonsai_prism_runtime::graph::{KvCachePolicy, Qwen35, StateComponent};
 use bonsai_prism_runtime::kernels::{MAX_ROW_WORKERS, MatvecBackend, RowParallelism};
+use bonsai_prism_runtime::model::Model;
 use bonsai_prism_runtime::model::lora::{
     MultiRankAdapter, MultiRankExecutionMode, MultiRankPolicy, ResidualProjection,
     ResidualProjectionConfig,
@@ -24,6 +27,7 @@ use bonsai_prism_runtime::model::swift::{self, Representation};
 use bonsai_prism_runtime::runtime::greedy;
 use bonsai_prism_runtime::token_input::read_tokens;
 use bonsai_prism_runtime::{Decoder, Result};
+use compacted_ffn::{CompactedFfnMetadata, CompactedFfnSelection, build_compacted_ffn_plan};
 use serde_json::{Value, json};
 
 const DEFAULT_MODEL_BUDGET: usize = 8 * 1024 * 1024 * 1024;
@@ -50,7 +54,7 @@ const USAGE: &str = concat!(
     "       swift_model_check ffn-timing <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <absolute-token-ids.json> <absolute-deadline-unix-ms> <source-commit>\n",
     "Prefix any mode with --bonsai-2-5 <pq2|ptq1> (Ternary Bonsai 2.5 27B; pq2 is default) or --nariq <2.5bpw|3.0bpw|2.0bpw> (opt-in NariQ trellis artifact; mutually exclusive prefixes).\n",
     "For load/forward/trajectory/rollback/request-timing/ffn-timing, --row-workers <1..18> follows any representation prefix and precedes any adapter prefix. Default: 1; larger counts require a parallel-rows build.\n",
-    "For load/forward/trajectory/rollback/residual-capture/request-timing/ffn-timing, optionally prefix --multi-rank-adapter <absolute-gguf>[:<scale-0..2>] (default scale 0.0; NpuFriendly policy), --multi-rank-adapter-sparse-a, and/or --residual-direction <absolute-bin>[:<alpha-0..2>[:np[:<min>-<max>][:tau=<0..1000>]]].\n",
+    "For load/forward/trajectory/rollback/residual-capture/request-timing/ffn-timing, optionally prefix --multi-rank-adapter <absolute-gguf>[:<scale-0..2>] (default scale 0.0; NpuFriendly policy), --multi-rank-adapter-sparse-a, --residual-direction <absolute-bin>[:<alpha-0..2>[:np[:<min>-<max>][:tau=<0..1000>]]], and/or --compacted-ffn-plan <absolute-plan-json> [--ffn-compensation <absolute-compensation-json>].\n",
     "forward permits 1..16 exact supplied token IDs and retains its per-token snapshots.\n",
     "trajectory reads a bounded JSON u32 array, reserving all 1..16 greedy steps in the 8192-token context.\n",
     "It snapshots the final prompt token and each fed-back greedy token, including special IDs; model stops do not end this fixed-step diagnostic.\n",
@@ -99,6 +103,7 @@ enum ParsedCommand {
         representation: Representation,
         multi_rank_adapter: Option<MultiRankAdapterSelection>,
         residual_direction: Option<ResidualDirectionSelection>,
+        compacted_ffn: Option<CompactedFfnSelection>,
         row_workers: usize,
     },
 }
@@ -106,7 +111,8 @@ enum ParsedCommand {
 fn parse_cli(mut arguments: Vec<String>) -> Result<ParsedCommand> {
     let representation = select_representation(&mut arguments)?;
     let row_workers = select_row_workers(&mut arguments)?;
-    let (multi_rank_adapter, residual_direction) = select_adapter_prefixes(&mut arguments)?;
+    let (multi_rank_adapter, residual_direction, compacted_ffn) =
+        select_runtime_prefixes(&mut arguments)?;
     if arguments.len() == 1 && arguments[0] == "--help" {
         return Ok(ParsedCommand::Help);
     }
@@ -137,6 +143,7 @@ fn parse_cli(mut arguments: Vec<String>) -> Result<ParsedCommand> {
         if arguments.len() != 2
             || multi_rank_adapter.is_some()
             || residual_direction.is_some()
+            || compacted_ffn.is_some()
             || row_workers.is_some()
         {
             return Err(reject("inspect takes only the model path"));
@@ -155,6 +162,7 @@ fn parse_cli(mut arguments: Vec<String>) -> Result<ParsedCommand> {
         representation,
         multi_rank_adapter,
         residual_direction,
+        compacted_ffn,
         row_workers: row_workers.unwrap_or(1),
     })
 }
@@ -208,6 +216,7 @@ fn run() -> Result<()> {
             representation,
             multi_rank_adapter,
             residual_direction,
+            compacted_ffn,
             row_workers,
         } => dispatch_mode(
             &mode,
@@ -216,11 +225,16 @@ fn run() -> Result<()> {
             representation,
             multi_rank_adapter.as_ref(),
             residual_direction.as_ref(),
+            compacted_ffn.as_ref(),
             row_workers,
         ),
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI mode dispatcher forwards validated prefix options to the selected subcommand."
+)]
 fn dispatch_mode(
     mode: &str,
     path: &Path,
@@ -228,22 +242,29 @@ fn dispatch_mode(
     representation: Representation,
     multi_rank_adapter: Option<&MultiRankAdapterSelection>,
     residual_direction: Option<&ResidualDirectionSelection>,
+    compacted_ffn: Option<&CompactedFfnSelection>,
     row_workers: usize,
 ) -> Result<()> {
     if mode == "load" {
         if !tail.is_empty() {
             return Err(reject("load takes only the model path"));
         }
-        let (graph, multi_metadata) = load_graph_with_all_adapters(
+        let (graph, multi_metadata, compacted_metadata) = load_graph_with_all_adapters(
             path,
             MatvecBackend::Auto,
             representation,
             multi_rank_adapter,
             residual_direction,
+            compacted_ffn,
             row_workers,
         )?;
         let mut ready = json!({"event":"graph-ready","identity":graph.identity(),"vocabulary":graph.vocab_size(),"initial_checkpoint_bytes":graph.checkpoint_bytes(),"maximum_live_state_payload_bytes":swift::STATE_PAYLOAD_BYTES,"full_attention_blocks":16,"recurrent_blocks":48,"row_workers":graph.row_workers(),"parallel_row_operations":graph.backend_statistics().parallel_row_operations});
         attach_multi_rank_json_fields(&mut ready, multi_metadata.as_ref());
+        attach_compacted_ffn_json_fields(
+            &mut ready,
+            graph.compacted_ffn_saved_bytes(),
+            compacted_metadata.as_ref(),
+        );
         return emit(&ready);
     }
     match mode {
@@ -253,6 +274,7 @@ fn dispatch_mode(
             representation,
             multi_rank_adapter,
             residual_direction,
+            compacted_ffn,
             row_workers,
         ),
         "trajectory" => trajectory(
@@ -261,6 +283,7 @@ fn dispatch_mode(
             representation,
             multi_rank_adapter,
             residual_direction,
+            compacted_ffn,
             row_workers,
         ),
         "rollback" => rollback::run(
@@ -269,25 +292,42 @@ fn dispatch_mode(
             representation,
             multi_rank_adapter,
             residual_direction,
+            compacted_ffn,
             row_workers,
         ),
-        "direction-probe" => {
-            direction_probe(path, tail, representation, multi_rank_adapter, row_workers)
-        }
+        "direction-probe" => direction_probe(
+            path,
+            tail,
+            representation,
+            multi_rank_adapter,
+            compacted_ffn,
+            row_workers,
+        ),
         "residual-capture" => residual_capture(
             path,
             tail,
             representation,
             multi_rank_adapter,
             residual_direction,
+            compacted_ffn,
             row_workers,
         ),
-        "request-timing" => {
-            request_timing::run(path, tail, representation, multi_rank_adapter, row_workers)
-        }
-        "ffn-timing" => {
-            ffn_timing::run(path, tail, representation, multi_rank_adapter, row_workers)
-        }
+        "request-timing" => request_timing::run(
+            path,
+            tail,
+            representation,
+            multi_rank_adapter,
+            compacted_ffn,
+            row_workers,
+        ),
+        "ffn-timing" => ffn_timing::run(
+            path,
+            tail,
+            representation,
+            multi_rank_adapter,
+            compacted_ffn,
+            row_workers,
+        ),
         _ => Err(reject("unsupported evaluation mode")),
     }
 }
@@ -348,6 +388,16 @@ fn attach_multi_rank_json_fields(record: &mut Value, multi_metadata: Option<&Mul
         record["multiRankAdapterStorageBytes"] = json!(meta.storage_bytes);
         record["multiRankAdapterExecutionIdentity"] = json!(meta.execution_identity);
     }
+}
+
+fn attach_compacted_ffn_json_fields(
+    record: &mut Value,
+    saved_bytes: usize,
+    compacted_metadata: Option<&CompactedFfnMetadata>,
+) {
+    record["compacted_ffn_saved_bytes"] = json!(saved_bytes);
+    record["selective_loading_identity"] =
+        json!(compacted_metadata.map(|meta| meta.selective_loading_identity.as_str()));
 }
 
 struct ResidualDirectionSelection {
@@ -450,15 +500,18 @@ fn split_residual_direction_spec(raw: &str) -> Result<ResidualDirectionSelection
     })
 }
 
-fn select_adapter_prefixes(
+fn select_runtime_prefixes(
     arguments: &mut Vec<String>,
 ) -> Result<(
     Option<MultiRankAdapterSelection>,
     Option<ResidualDirectionSelection>,
+    Option<CompactedFfnSelection>,
 )> {
     let mut multi_rank: Option<(PathBuf, f32)> = None;
     let mut sparse_a = false;
     let mut residual = None;
+    let mut compacted_plan: Option<PathBuf> = None;
+    let mut ffn_compensation: Option<PathBuf> = None;
     loop {
         match arguments.first().map(String::as_str) {
             Some("--multi-rank-adapter") => {
@@ -494,6 +547,32 @@ fn select_adapter_prefixes(
                 arguments.drain(..2);
                 residual = Some(selection);
             }
+            Some("--compacted-ffn-plan") => {
+                if compacted_plan.is_some() {
+                    return Err(reject("duplicate --compacted-ffn-plan selection"));
+                }
+                if arguments.len() < 2 {
+                    return Err(reject(
+                        "--compacted-ffn-plan requires an absolute path to plan JSON",
+                    ));
+                }
+                let path = validate_expanded_abs_path(&arguments[1], "compacted FFN plan")?;
+                arguments.drain(..2);
+                compacted_plan = Some(path);
+            }
+            Some("--ffn-compensation") => {
+                if ffn_compensation.is_some() {
+                    return Err(reject("duplicate --ffn-compensation selection"));
+                }
+                if arguments.len() < 2 {
+                    return Err(reject(
+                        "--ffn-compensation requires an absolute path to compensation JSON",
+                    ));
+                }
+                let path = validate_expanded_abs_path(&arguments[1], "FFN compensation")?;
+                arguments.drain(..2);
+                ffn_compensation = Some(path);
+            }
             _ => break,
         }
     }
@@ -501,6 +580,9 @@ fn select_adapter_prefixes(
         return Err(reject(
             "--multi-rank-adapter-sparse-a requires --multi-rank-adapter",
         ));
+    }
+    if ffn_compensation.is_some() && compacted_plan.is_none() {
+        return Err(reject("--ffn-compensation requires --compacted-ffn-plan"));
     }
     let execution_mode = if sparse_a {
         MultiRankExecutionMode::SparseA
@@ -512,17 +594,21 @@ fn select_adapter_prefixes(
         scale,
         execution_mode,
     });
-    Ok((multi_rank_selection, residual))
+    let compacted_selection = compacted_plan.map(|plan_path| CompactedFfnSelection {
+        plan_path,
+        compensation_path: ffn_compensation,
+    });
+    Ok((multi_rank_selection, residual, compacted_selection))
 }
 
 #[cfg(test)]
 fn select_multi_rank_adapter(
     arguments: &mut Vec<String>,
 ) -> Result<Option<MultiRankAdapterSelection>> {
-    let (multi_rank, residual) = select_adapter_prefixes(arguments)?;
-    if residual.is_some() {
+    let (multi_rank, residual, compacted) = select_runtime_prefixes(arguments)?;
+    if residual.is_some() || compacted.is_some() {
         return Err(reject(
-            "unexpected residual direction in multi-rank adapter helper",
+            "unexpected residual direction or compacted FFN flag in multi-rank adapter helper",
         ));
     }
     Ok(multi_rank)
@@ -629,14 +715,57 @@ fn valid_tokens(tokens: &[u32]) -> bool {
             .all(|&token| usize::try_from(token).is_ok_and(|id| id < swift::VOCAB_SIZE))
 }
 
+fn emit_multi_rank_loaded(
+    representation: Representation,
+    loaded: &MultiRankAdapter,
+    sha256: String,
+    scale: f32,
+) -> Result<MultiRankMetadata> {
+    let metadata = MultiRankMetadata {
+        sha256,
+        max_rank: loaded.max_rank(),
+        target_count: loaded.target_count(),
+        scale,
+        execution_mode: loaded.execution_mode(),
+        storage_bytes: loaded.storage_bytes(),
+        execution_identity: loaded.execution_identity().to_owned(),
+    };
+    let mut loaded_event = json!({
+        "event": "multi-rank-adapter-loaded",
+        "weight_representation": representation.name(),
+        "model_sha256": representation.model_sha256(),
+        "multi_rank_adapter_sha256": metadata.sha256,
+        "multi_rank_target_pairs": metadata.target_count,
+        "multi_rank_max_rank": metadata.max_rank,
+        "multi_rank_scale": metadata.scale,
+        "multi_rank_scale_bits": format!("{:08x}", metadata.scale.to_bits()),
+    });
+    attach_multi_rank_json_fields(&mut loaded_event, Some(&metadata));
+    emit(&loaded_event)?;
+    Ok(metadata)
+}
+
 fn load_graph_with_adapters(
     path: &Path,
     backend: MatvecBackend,
     representation: Representation,
     multi_rank: Option<&MultiRankAdapterSelection>,
+    compacted_ffn: Option<&CompactedFfnSelection>,
     row_workers: usize,
-) -> Result<(Qwen35, Option<MultiRankMetadata>)> {
-    load_graph_with_all_adapters(path, backend, representation, multi_rank, None, row_workers)
+) -> Result<(
+    Qwen35,
+    Option<MultiRankMetadata>,
+    Option<CompactedFfnMetadata>,
+)> {
+    load_graph_with_all_adapters(
+        path,
+        backend,
+        representation,
+        multi_rank,
+        None,
+        compacted_ffn,
+        row_workers,
+    )
 }
 
 fn load_graph_with_all_adapters(
@@ -645,57 +774,97 @@ fn load_graph_with_all_adapters(
     representation: Representation,
     multi_rank: Option<&MultiRankAdapterSelection>,
     residual_direction: Option<&ResidualDirectionSelection>,
+    compacted_ffn: Option<&CompactedFfnSelection>,
     row_workers: usize,
-) -> Result<(Qwen35, Option<MultiRankMetadata>)> {
+) -> Result<(
+    Qwen35,
+    Option<MultiRankMetadata>,
+    Option<CompactedFfnMetadata>,
+)> {
     // Reject unavailable worker counts before model I/O.
     let parallelism = RowParallelism::new(row_workers)?;
-    let (model, receipt) =
-        swift::load_representation(path, model_budget_for(representation), representation)?;
-    report("weights-loaded", receipt, representation)?;
-    let (multi_adapter, multi_metadata) = if let Some(selection) = multi_rank {
-        let (bytes, sha256) = hash_adapter_file(&selection.path)?;
-        let loaded = MultiRankAdapter::load_verified_with_mode(
-            &model,
-            &selection.path,
-            bytes,
-            &sha256,
-            512 * 1024 * 1024,
-            MultiRankPolicy::NpuFriendly,
-            selection.execution_mode,
+    let (mut graph, multi_metadata, compacted_metadata) = if let Some(selection) = compacted_ffn {
+        let plan = build_compacted_ffn_plan(selection, representation)?;
+        let compacted = Model::load_verified_compacted_ffn(
+            path,
+            representation.model_bytes(),
+            representation.model_sha256(),
+            model_budget_for(representation),
+            plan,
         )?;
-        let metadata = MultiRankMetadata {
-            sha256,
-            max_rank: loaded.max_rank(),
-            target_count: loaded.target_count(),
-            scale: selection.scale,
-            execution_mode: loaded.execution_mode(),
-            storage_bytes: loaded.storage_bytes(),
-            execution_identity: loaded.execution_identity().to_owned(),
-        };
-        let mut loaded_event = json!({
-            "event": "multi-rank-adapter-loaded",
+        let selective_loading_identity = compacted.loading_identity().to_owned();
+        let saved_bytes = compacted.omitted_payload_bytes();
+        emit(&json!({
+            "event": "weights-loaded",
             "weight_representation": representation.name(),
             "model_sha256": representation.model_sha256(),
-            "multi_rank_adapter_sha256": metadata.sha256,
-            "multi_rank_target_pairs": metadata.target_count,
-            "multi_rank_max_rank": metadata.max_rank,
-            "multi_rank_scale": metadata.scale,
-            "multi_rank_scale_bits": format!("{:08x}", metadata.scale.to_bits()),
-        });
-        attach_multi_rank_json_fields(&mut loaded_event, Some(&metadata));
-        emit(&loaded_event)?;
-        (Some((loaded, selection.scale)), Some(metadata))
+            "model_bytes": representation.model_bytes(),
+            "retained_storage_bytes": compacted.retained_storage_bytes(),
+            "model_storage_budget_bytes": model_budget_for(representation),
+            "compacted_ffn_saved_bytes": saved_bytes,
+            "selective_loading_identity": selective_loading_identity,
+            "memory_claim": "retained storage accounting; process working set and peak commit are separate",
+        }))?;
+        let (multi_adapter, multi_metadata) = if let Some(mr_sel) = multi_rank {
+            let (bytes, sha256) = hash_adapter_file(&mr_sel.path)?;
+            let loaded = MultiRankAdapter::load_verified_for_compacted_ffn(
+                &compacted,
+                &mr_sel.path,
+                bytes,
+                &sha256,
+                512 * 1024 * 1024,
+                MultiRankPolicy::NpuFriendly,
+                mr_sel.execution_mode,
+            )?;
+            let metadata = emit_multi_rank_loaded(representation, &loaded, sha256, mr_sel.scale)?;
+            (Some((loaded, mr_sel.scale)), Some(metadata))
+        } else {
+            (None, None)
+        };
+        let graph = Qwen35::from_compacted_ffn(
+            compacted,
+            swift::CONTEXT_TOKENS,
+            1024 * 1024 * 1024,
+            backend,
+            multi_adapter,
+            KvCachePolicy::F16,
+        )?;
+        let compacted_metadata = CompactedFfnMetadata {
+            saved_bytes: graph.compacted_ffn_saved_bytes(),
+            selective_loading_identity,
+        };
+        (graph, multi_metadata, Some(compacted_metadata))
     } else {
-        (None, None)
+        let (model, receipt) =
+            swift::load_representation(path, model_budget_for(representation), representation)?;
+        report("weights-loaded", receipt, representation)?;
+        let (multi_adapter, multi_metadata) = if let Some(selection) = multi_rank {
+            let (bytes, sha256) = hash_adapter_file(&selection.path)?;
+            let loaded = MultiRankAdapter::load_verified_with_mode(
+                &model,
+                &selection.path,
+                bytes,
+                &sha256,
+                512 * 1024 * 1024,
+                MultiRankPolicy::NpuFriendly,
+                selection.execution_mode,
+            )?;
+            let metadata =
+                emit_multi_rank_loaded(representation, &loaded, sha256, selection.scale)?;
+            (Some((loaded, selection.scale)), Some(metadata))
+        } else {
+            (None, None)
+        };
+        let graph = Qwen35::with_adapters_and_kv(
+            model,
+            swift::CONTEXT_TOKENS,
+            1024 * 1024 * 1024,
+            backend,
+            multi_adapter,
+            KvCachePolicy::F16,
+        )?;
+        (graph, multi_metadata, None)
     };
-    let mut graph = Qwen35::with_adapters_and_kv(
-        model,
-        swift::CONTEXT_TOKENS,
-        1024 * 1024 * 1024,
-        backend,
-        multi_adapter,
-        KvCachePolicy::F16,
-    )?;
     if let Some(selection) = residual_direction {
         let (bytes, sha256) = hash_adapter_file(&selection.path)?;
         let loaded = ResidualProjection::from_file_verified_auto(
@@ -722,7 +891,7 @@ fn load_graph_with_all_adapters(
         }))?;
     }
     graph.set_row_parallelism(parallelism);
-    Ok((graph, multi_metadata))
+    Ok((graph, multi_metadata, compacted_metadata))
 }
 
 fn forward(
@@ -731,6 +900,7 @@ fn forward(
     representation: Representation,
     multi_rank_adapter: Option<&MultiRankAdapterSelection>,
     residual_direction: Option<&ResidualDirectionSelection>,
+    compacted_ffn: Option<&CompactedFfnSelection>,
     row_workers: usize,
 ) -> Result<()> {
     if arguments.len() != 3 {
@@ -746,12 +916,13 @@ fn forward(
     if !valid_tokens(&tokens) || tokens.len() > 16 {
         return Err(reject("forward requires 1..16 valid token IDs"));
     }
-    let (mut graph, multi_metadata) = load_graph_with_all_adapters(
+    let (mut graph, multi_metadata, compacted_metadata) = load_graph_with_all_adapters(
         path,
         backend,
         representation,
         multi_rank_adapter,
         residual_direction,
+        compacted_ffn,
         row_workers,
     )?;
     let mut logits = Vec::new();
@@ -781,6 +952,11 @@ fn forward(
             record["multiRankAdapterMaxRank"] = json!(meta.max_rank);
             attach_multi_rank_json_fields(&mut record, Some(meta));
         }
+        attach_compacted_ffn_json_fields(
+            &mut record,
+            graph.compacted_ffn_saved_bytes(),
+            compacted_metadata.as_ref(),
+        );
         emit(&record)?;
     }
     Ok(())
@@ -791,6 +967,7 @@ fn direction_probe(
     arguments: &[String],
     representation: Representation,
     multi_rank_adapter: Option<&MultiRankAdapterSelection>,
+    compacted_ffn: Option<&CompactedFfnSelection>,
     row_workers: usize,
 ) -> Result<()> {
     if arguments.len() != 3 {
@@ -812,12 +989,13 @@ fn direction_probe(
     if !valid_tokens(&tokens) || tokens.len() > 64 {
         return Err(reject("direction-probe requires 1..64 valid token IDs"));
     }
-    let (mut graph, _) = load_graph_with_all_adapters(
+    let (mut graph, _, _) = load_graph_with_all_adapters(
         path,
         backend,
         representation,
         multi_rank_adapter,
         None,
+        compacted_ffn,
         row_workers,
     )?;
     let (dir_bytes, dir_sha256) = hash_adapter_file(&dir_path)?;
@@ -935,6 +1113,7 @@ fn residual_capture(
     representation: Representation,
     multi_rank_adapter: Option<&MultiRankAdapterSelection>,
     residual_direction: Option<&ResidualDirectionSelection>,
+    compacted_ffn: Option<&CompactedFfnSelection>,
     row_workers: usize,
 ) -> Result<()> {
     if arguments.len() != 4 {
@@ -953,12 +1132,13 @@ fn residual_capture(
             "residual-capture requires 1..=context_tokens valid token IDs",
         ));
     }
-    let (mut graph, _) = load_graph_with_all_adapters(
+    let (mut graph, _, _) = load_graph_with_all_adapters(
         path,
         backend,
         representation,
         multi_rank_adapter,
         residual_direction,
+        compacted_ffn,
         row_workers,
     )?;
     let layer_indices = parse_capture_layers(&arguments[2], graph.layer_count())?;
@@ -1014,6 +1194,7 @@ fn trajectory(
     representation: Representation,
     multi_rank_adapter: Option<&MultiRankAdapterSelection>,
     residual_direction: Option<&ResidualDirectionSelection>,
+    compacted_ffn: Option<&CompactedFfnSelection>,
     row_workers: usize,
 ) -> Result<()> {
     if arguments.len() != 4 {
@@ -1044,12 +1225,13 @@ fn trajectory(
     emit(
         &json!({"event":"trajectory-start","prompt_token_ids":prompt,"prompt_tokens":prompt.len(),"greedy_steps":steps,"context_tokens":swift::CONTEXT_TOKENS,"maximum_snapshot_payload_bytes":MAX_TRAJECTORY_EVIDENCE_BYTES,"snapshot_count":steps+1,"stop_policy":"fixed-step raw greedy; special IDs are included"}),
     )?;
-    let (mut graph, multi_metadata) = load_graph_with_all_adapters(
+    let (mut graph, multi_metadata, compacted_metadata) = load_graph_with_all_adapters(
         path,
         backend,
         representation,
         multi_rank_adapter,
         residual_direction,
+        compacted_ffn,
         row_workers,
     )?;
     for &token in intermediate {
@@ -1068,6 +1250,11 @@ fn trajectory(
         let next = greedy(&logits)?;
         let mut step_record = json!({"event":"trajectory-step","step":step,"position":position,"kind":if step==0 {"prefix"} else {"generated"},"input_token":token,"greedy_token":next,"logits":output,"logit_count":logits.len(),"checkpoint_bytes":graph.checkpoint_bytes(),"identity":graph.identity(),"backend_requested":arguments[1],"snapshot_payload_bytes_written":MAX_TRAJECTORY_EVIDENCE_BYTES-remaining,"row_workers":graph.row_workers(),"parallel_row_operations":graph.backend_statistics().parallel_row_operations,"evaluation_milliseconds":evaluation_milliseconds});
         attach_trajectory_multi_rank(&mut step_record, multi_metadata.as_ref());
+        attach_compacted_ffn_json_fields(
+            &mut step_record,
+            graph.compacted_ffn_saved_bytes(),
+            compacted_metadata.as_ref(),
+        );
         emit(&step_record)?;
         if step < steps {
             generated.push(next);
@@ -1076,6 +1263,11 @@ fn trajectory(
     }
     let mut complete_record = json!({"event":"trajectory-complete","prompt_token_ids":prompt,"generated_token_ids":generated,"prompt_tokens":prompt.len(),"generated_tokens":generated.len(),"snapshot_payload_bytes_written":MAX_TRAJECTORY_EVIDENCE_BYTES-remaining});
     attach_trajectory_multi_rank(&mut complete_record, multi_metadata.as_ref());
+    attach_compacted_ffn_json_fields(
+        &mut complete_record,
+        graph.compacted_ffn_saved_bytes(),
+        compacted_metadata.as_ref(),
+    );
     emit(&complete_record)
 }
 
@@ -1224,6 +1416,7 @@ mod tests {
             std::path::Path::new("missing-relative-model.gguf"),
             super::MatvecBackend::Auto,
             Representation::Bonsai25Pq2,
+            None,
             None,
             2,
         );
@@ -1882,6 +2075,123 @@ mod tests {
         assert_eq!(record["multiRankAdapterExecutionMode"], "sparse-a");
         assert_eq!(record["multiRankAdapterStorageBytes"], 512);
         assert_eq!(record["multiRankAdapterExecutionIdentity"], "e".repeat(64));
+        Ok(())
+    }
+
+    #[test]
+    fn compacted_ffn_prefix_flags_validate_order_paths_and_receipt_fields() -> Result<()> {
+        let base = std::env::temp_dir();
+        let model = base.join("model.gguf").to_string_lossy().into_owned();
+        let plan = base.join("plan.json").to_string_lossy().into_owned();
+        let comp = base.join("comp.json").to_string_lossy().into_owned();
+        let mr = base.join("daisyrose.gguf").to_string_lossy().into_owned();
+
+        // --ffn-compensation without --compacted-ffn-plan must reject.
+        assert!(
+            parse_cli(vec![
+                "--ffn-compensation".into(),
+                comp.clone(),
+                "load".into(),
+                model.clone(),
+            ])
+            .is_err()
+        );
+
+        // Relative or duplicate paths must reject.
+        assert!(
+            parse_cli(vec![
+                "--compacted-ffn-plan".into(),
+                "relative-plan.json".into(),
+                "load".into(),
+                model.clone(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_cli(vec![
+                "--compacted-ffn-plan".into(),
+                plan.clone(),
+                "--compacted-ffn-plan".into(),
+                plan.clone(),
+                "load".into(),
+                model.clone(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_cli(vec![
+                "--compacted-ffn-plan".into(),
+                plan.clone(),
+                "--ffn-compensation".into(),
+                comp.clone(),
+                "--ffn-compensation".into(),
+                comp.clone(),
+                "load".into(),
+                model.clone(),
+            ])
+            .is_err()
+        );
+
+        // inspect rejects compacted FFN prefix.
+        assert!(
+            parse_cli(vec![
+                "--compacted-ffn-plan".into(),
+                plan.clone(),
+                "inspect".into(),
+                model.clone(),
+            ])
+            .is_err()
+        );
+
+        // Valid combination with --multi-rank-adapter and --multi-rank-adapter-sparse-a.
+        let parsed = parse_cli(vec![
+            "--bonsai-2-5".into(),
+            "pq2".into(),
+            "--compacted-ffn-plan".into(),
+            plan.clone(),
+            "--ffn-compensation".into(),
+            comp.clone(),
+            "--multi-rank-adapter".into(),
+            format!("{mr}:1.0"),
+            "--multi-rank-adapter-sparse-a".into(),
+            "load".into(),
+            model,
+        ])?;
+        match parsed {
+            ParsedCommand::Mode {
+                compacted_ffn: Some(sel),
+                multi_rank_adapter: Some(mr_sel),
+                ..
+            } => {
+                assert_eq!(sel.plan_path.to_string_lossy(), plan);
+                assert_eq!(
+                    sel.compensation_path
+                        .ok_or("missing compensation")?
+                        .to_string_lossy(),
+                    comp
+                );
+                assert_eq!(
+                    mr_sel.execution_mode,
+                    super::MultiRankExecutionMode::SparseA
+                );
+            }
+            _ => return Err(super::reject("expected parsed compacted load command")),
+        }
+
+        let mut record = serde_json::json!({"event": "graph-ready"});
+        super::attach_compacted_ffn_json_fields(
+            &mut record,
+            123_456,
+            Some(&super::CompactedFfnMetadata {
+                saved_bytes: 123_456,
+                selective_loading_identity: "m:w8-selective-compacted-ffn-v1:d".to_owned(),
+            }),
+        );
+        assert_eq!(record["compacted_ffn_saved_bytes"], 123_456);
+        assert_eq!(
+            record["selective_loading_identity"],
+            "m:w8-selective-compacted-ffn-v1:d"
+        );
         Ok(())
     }
 }

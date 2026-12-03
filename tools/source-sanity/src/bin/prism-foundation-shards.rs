@@ -291,10 +291,15 @@ fn resolved_features(
                 target.name
             ));
         }
-        if let Some(previous) = enabled.insert(name.clone(), features.clone())
-            && previous != features
-        {
-            return Err(format!("Cargo root feature sets disagree for {name}"));
+        match enabled.entry(name.clone()) {
+            Entry::Occupied(existing) => {
+                if existing.get() != &features {
+                    return Err(format!("Cargo root feature sets disagree for {name}"));
+                }
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(features);
+            }
         }
         let kind = target_kind(&target.kind)?;
         match unit.mode.as_str() {

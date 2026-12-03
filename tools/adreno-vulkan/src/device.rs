@@ -1735,8 +1735,13 @@ impl AdrenoVulkanDevice {
             host_coherent,
             mapped,
         };
-        if let Some(empty_idx) = self.buffers.iter().position(Option::is_none) {
-            self.buffers[empty_idx] = Some(slot);
+        if let Some((empty_idx, empty_slot)) = self
+            .buffers
+            .iter_mut()
+            .enumerate()
+            .find(|(_, entry)| entry.is_none())
+        {
+            *empty_slot = Some(slot);
             Ok(BufferId(empty_idx))
         } else {
             let idx = self.buffers.len();
@@ -3069,18 +3074,15 @@ impl AdrenoVulkanDevice {
                 self.scratch_stage_miss_idx.push(usize::MAX);
             } else {
                 let stage_idx = self.scratch_sets.len();
-                let miss_idx = if let Some(&existing) = self.scratch_miss_lookup.get(&key) {
-                    existing
-                } else {
+                let miss_idx = *self.scratch_miss_lookup.entry(key).or_insert_with(|| {
                     let next_idx = self.scratch_misses.len();
                     self.scratch_misses.push(UniqueMissDescriptor {
                         key,
                         binding_count,
                         first_stage_idx: stage_idx,
                     });
-                    self.scratch_miss_lookup.insert(key, next_idx);
                     next_idx
-                };
+                });
                 self.scratch_sets.push(vk::DescriptorSet::null());
                 self.scratch_stage_miss_idx.push(miss_idx);
             }

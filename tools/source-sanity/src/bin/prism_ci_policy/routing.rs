@@ -379,8 +379,10 @@ fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
         for (name, group) in &config.groups {
             let belongs = matches(path, &group.paths);
             known |= belongs;
-            if belongs || matches(path, &group.observes) {
-                selected.insert(name.clone(), true);
+            if (belongs || matches(path, &group.observes))
+                && let Some(flag) = selected.get_mut(name)
+            {
+                *flag = true;
             }
         }
         if !known && !matches(path, &config.ignored) {
@@ -410,8 +412,8 @@ fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
                     .iter()
                     .any(|watch| watch == "*" || watch == *package)
         });
-        if watched {
-            selected.insert(name.clone(), true);
+        if watched && let Some(flag) = selected.get_mut(name) {
+            *flag = true;
         }
     }
     for _ in 0..config.groups.len() {
@@ -420,8 +422,9 @@ fn select(meta: &Metadata, config: &Config, mut plan: Plan) -> Result<Plan> {
                 .groups
                 .iter()
                 .any(|dependency| selected.get(dependency) == Some(&true))
+                && let Some(flag) = selected.get_mut(name)
             {
-                selected.insert(name.clone(), true);
+                *flag = true;
             }
         }
     }

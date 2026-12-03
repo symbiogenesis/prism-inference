@@ -1,6 +1,6 @@
 //! Windows Job supervision, temporary-index checkout and trusted snapshot checks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -220,8 +220,10 @@ impl CheckSession {
         let mut compared = BTreeSet::new();
         for update in updates {
             for oid in [&update.local_oid, &update.remote_oid] {
-                if !oid.bytes().all(|byte| byte == b'0') && !resolved.contains_key(oid) {
-                    resolved.insert(oid, self.resolve_commit(root, oid, true)?);
+                if !oid.bytes().all(|byte| byte == b'0')
+                    && let Entry::Vacant(vacant) = resolved.entry(oid)
+                {
+                    vacant.insert(self.resolve_commit(root, oid, true)?);
                 }
             }
             let commit = resolved

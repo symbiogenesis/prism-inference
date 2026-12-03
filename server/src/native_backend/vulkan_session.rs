@@ -1034,11 +1034,7 @@ mod platform {
             }
         }
         record("output_norm.weight")?;
-        if model.tensors.contains_key("output.weight") {
-            record("output.weight")?;
-        } else {
-            record("token_embd.weight")?;
-        }
+        record("output.weight").or_else(|| record("token_embd.weight"))?;
         Some((count, bytes))
     }
 

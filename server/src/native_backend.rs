@@ -1301,12 +1301,13 @@ mod warm_tests {
             {
                 b = Some(res);
             }
-            match (a, b.is_some()) {
-                (Some(res), true) => {
-                    let reply = b.take().unwrap_or_else(|| Ok(Vec::new()))?;
-                    Poll::Ready(Ok((res, reply)))
+            match (a.take(), b.take()) {
+                (Some(res), Some(reply)) => Poll::Ready(Ok((res, reply?))),
+                (left, right) => {
+                    a = left;
+                    b = right;
+                    Poll::Pending
                 }
-                _ => Poll::Pending,
             }
         })
         .await

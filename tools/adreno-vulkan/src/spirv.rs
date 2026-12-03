@@ -577,48 +577,49 @@ impl ShaderBuilder {
         words
     }
 
+    fn cached_const(
+        map: &mut BTreeMap<u32, u32>,
+        next_id: &mut u32,
+        types_consts_globals: &mut Vec<u32>,
+        ty: u32,
+        bits: u32,
+    ) -> u32 {
+        *map.entry(bits).or_insert_with(|| {
+            let id = *next_id;
+            *next_id += 1;
+            push_inst(types_consts_globals, OP_CONSTANT, &[ty, id, bits]);
+            id
+        })
+    }
+
     fn const_u32(&mut self, value: u32) -> u32 {
-        if let Some(&id) = self.u32_consts.get(&value) {
-            return id;
-        }
-        let id = self.alloc_id();
-        push_inst(
+        Self::cached_const(
+            &mut self.u32_consts,
+            &mut self.next_id,
             &mut self.types_consts_globals,
-            OP_CONSTANT,
-            &[self.u32_t, id, value],
-        );
-        self.u32_consts.insert(value, id);
-        id
+            self.u32_t,
+            value,
+        )
     }
 
     fn const_i32(&mut self, value: i32) -> u32 {
-        let bits = value.cast_unsigned();
-        if let Some(&id) = self.i32_consts.get(&bits) {
-            return id;
-        }
-        let id = self.alloc_id();
-        push_inst(
+        Self::cached_const(
+            &mut self.i32_consts,
+            &mut self.next_id,
             &mut self.types_consts_globals,
-            OP_CONSTANT,
-            &[self.i32_t, id, bits],
-        );
-        self.i32_consts.insert(bits, id);
-        id
+            self.i32_t,
+            value.cast_unsigned(),
+        )
     }
 
     fn const_f32(&mut self, value: f32) -> u32 {
-        let bits = value.to_bits();
-        if let Some(&id) = self.f32_consts.get(&bits) {
-            return id;
-        }
-        let id = self.alloc_id();
-        push_inst(
+        Self::cached_const(
+            &mut self.f32_consts,
+            &mut self.next_id,
             &mut self.types_consts_globals,
-            OP_CONSTANT,
-            &[self.f32_t, id, bits],
-        );
-        self.f32_consts.insert(bits, id);
-        id
+            self.f32_t,
+            value.to_bits(),
+        )
     }
 
     fn global_invocation_id(&mut self) -> u32 {

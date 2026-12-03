@@ -371,6 +371,15 @@ impl ResidentCache {
         index
     }
 
+    fn storage_key(entry: &ResidentProjection) -> (usize, u32, usize, usize) {
+        (
+            entry.source.as_ptr().addr(),
+            entry.kind,
+            entry.columns,
+            entry.rows,
+        )
+    }
+
     fn rebind_released(
         &mut self,
         index: usize,
@@ -382,41 +391,20 @@ impl ResidentCache {
         if projection.host_released || !released.is_empty() || released.is_mapped() {
             return false;
         }
-        let old_key = (
-            projection.source.as_ptr().addr(),
-            projection.kind,
-            projection.columns,
-            projection.rows,
-        );
+        let old_key = Self::storage_key(projection);
         let new_key = (
             released.as_ptr().addr(),
             projection.kind,
             projection.columns,
             projection.rows,
         );
-        if self
-            .by_storage
-            .binary_search_by_key(&new_key, |&existing| {
-                let entry = &self.projections[existing];
-                (
-                    entry.source.as_ptr().addr(),
-                    entry.kind,
-                    entry.columns,
-                    entry.rows,
-                )
-            })
-            .is_ok()
-        {
+        let Err(new_pos) = self.by_storage.binary_search_by_key(&new_key, |&existing| {
+            Self::storage_key(&self.projections[existing])
+        }) else {
             return false;
-        }
+        };
         let Ok(old_pos) = self.by_storage.binary_search_by_key(&old_key, |&existing| {
-            let entry = &self.projections[existing];
-            (
-                entry.source.as_ptr().addr(),
-                entry.kind,
-                entry.columns,
-                entry.rows,
-            )
+            Self::storage_key(&self.projections[existing])
         }) else {
             return false;
         };
@@ -427,18 +415,8 @@ impl ResidentCache {
         let projection = &mut self.projections[index];
         projection.source = released;
         projection.host_released = true;
-        let Err(new_pos) = self.by_storage.binary_search_by_key(&new_key, |&existing| {
-            let entry = &self.projections[existing];
-            (
-                entry.source.as_ptr().addr(),
-                entry.kind,
-                entry.columns,
-                entry.rows,
-            )
-        }) else {
-            return false;
-        };
-        self.by_storage.insert(new_pos, index);
+        self.by_storage
+            .insert(new_pos - usize::from(old_pos < new_pos), index);
         true
     }
 }
@@ -3950,7 +3928,7 @@ fn read_and_validate_cache_entries<S: NativeQ2Submitter>(
         let byte_len = usize::try_from(byte_len_u64)
             .map_err(|_| invalid("native Q2 arena cache byte length overflow"))?;
         if name != tensor.name
-            || !seen_names.insert(name.clone())
+            || !seen_names.insert(tensor.name.as_str())
             || kind != tensor.kind
             || columns != expected_cols
             || rows != expected_rows
@@ -4403,29 +4381,21 @@ fn is_canonical_layer_projection_suffix(suffix: &str) -> bool {
 fn ordered_layer_projections(
     mut layer_map: BTreeMap<&str, PlannedProjection>,
 ) -> Result<Vec<PlannedProjection>> {
-    let ordered_suffixes: &[&str] = if layer_map.len() == GDN_LAYER_SUFFIXES.len()
-        && GDN_LAYER_SUFFIXES
-            .iter()
-            .all(|suffix| layer_map.contains_key(suffix))
-    {
-        &GDN_LAYER_SUFFIXES
-    } else if layer_map.len() == FULL_ATTN_LAYER_SUFFIXES.len()
-        && FULL_ATTN_LAYER_SUFFIXES
-            .iter()
-            .all(|suffix| layer_map.contains_key(suffix))
-    {
-        &FULL_ATTN_LAYER_SUFFIXES
-    } else {
-        return Err(invalid(
-            "decoder layer does not match canonical Swift 6- or 7-projection structure",
-        ));
+    let ordered_suffixes: &[&str] = match layer_map.len() {
+        len if len == GDN_LAYER_SUFFIXES.len() => &GDN_LAYER_SUFFIXES,
+        len if len == FULL_ATTN_LAYER_SUFFIXES.len() => &FULL_ATTN_LAYER_SUFFIXES,
+        _ => {
+            return Err(invalid(
+                "decoder layer does not match canonical Swift 6- or 7-projection structure",
+            ));
+        }
     };
 
     let mut ordered = Vec::with_capacity(ordered_suffixes.len());
     for &suffix in ordered_suffixes {
-        let projection = layer_map
-            .remove(suffix)
-            .ok_or_else(|| invalid("missing canonical decoder layer projection"))?;
+        let projection = layer_map.remove(suffix).ok_or_else(|| {
+            invalid("decoder layer does not match canonical Swift 6- or 7-projection structure")
+        })?;
         ordered.push(projection);
     }
     Ok(ordered)

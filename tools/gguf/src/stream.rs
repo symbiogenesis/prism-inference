@@ -3,7 +3,7 @@
 //! Intended for callers that already own and verify their stream or mapped handle,
 //! and need configurable bounds, selective array retention, and cooperative cancellation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
 use crate::inspect::{metadata_scalar_bytes, tensor_block_layout};
@@ -539,11 +539,14 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
                 self.policy.max_key_bytes,
                 self.policy.reject_interior_nul_keys,
             )?;
-            if key.is_empty() || metadata.contains_key(&key) {
+            if key.is_empty() {
                 return Err(invalid());
             }
-            let value = self.read_value(&key)?;
-            metadata.insert(key, value);
+            let Entry::Vacant(vacant) = metadata.entry(key) else {
+                return Err(invalid());
+            };
+            let value = self.read_value(vacant.key())?;
+            vacant.insert(value);
         }
 
         let alignment = match metadata
@@ -585,10 +588,12 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
                 self.policy.reject_interior_nul_keys,
             )?;
             let dimension_count = self.read_u32()?;
-            if name.is_empty() || tensors.contains_key(&name) || !(1..=4).contains(&dimension_count)
-            {
+            if name.is_empty() || !(1..=4).contains(&dimension_count) {
                 return Err(invalid());
             }
+            let Entry::Vacant(vacant) = tensors.entry(name) else {
+                return Err(invalid());
+            };
             let mut dimensions =
                 Vec::with_capacity(usize::try_from(dimension_count).map_err(|_| invalid())?);
             let mut elements = 1_u64;
@@ -615,17 +620,14 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
             let bytes = (elements / block)
                 .checked_mul(block_bytes)
                 .ok_or_else(invalid)?;
-            tensors.insert(
-                name,
-                IndexedTensor {
-                    dimensions,
-                    type_id,
-                    relative_offset,
-                    offset: 0,
-                    bytes,
-                    elements,
-                },
-            );
+            vacant.insert(IndexedTensor {
+                dimensions,
+                type_id,
+                relative_offset,
+                offset: 0,
+                bytes,
+                elements,
+            });
         }
         Ok(tensors)
     }

@@ -2654,11 +2654,7 @@ impl VulkanBatchedGraphExecutor {
     }
 
     fn invalidate_decode_cb_cache(&mut self) {
-        if self.decode_cb_cache.is_empty() {
-            return;
-        }
-        let stale = std::mem::take(&mut self.decode_cb_cache);
-        for (_, prog) in stale {
+        for (_, prog) in self.decode_cb_cache.drain() {
             for chunks in prog.layer_chunks {
                 self.device.free_cached_chunks(chunks);
             }
@@ -3808,16 +3804,11 @@ impl VulkanBatchedGraphExecutor {
             } else if let Some(cache_key) =
                 self.decode_cb_cache_key(&prepared, t_len, drain_at_tile_end, output_mode)?
             {
-                if self
-                    .decode_cb_cache
-                    .get(&cache_key)
-                    .is_some_and(|prog| prog.generation != self.device.buffer_free_generation())
-                {
-                    self.invalidate_decode_cb_cache();
-                }
-
-                if let Some(cached) = self.decode_cb_cache.remove(&cache_key) {
-                    let hit_res = (|| -> Result<(), Error> {
+                let current_gen = self.device.buffer_free_generation();
+                let mut cache_hit = false;
+                if let Some(cached) = self.decode_cb_cache.get(&cache_key) {
+                    if cached.generation == current_gen {
+                        cache_hit = true;
                         for (chunk_idx, cb_chunks) in cached.layer_chunks.iter().enumerate() {
                             if chunk_idx > 0 {
                                 check()?;
@@ -3831,14 +3822,14 @@ impl VulkanBatchedGraphExecutor {
                                 self.submits_completed = self.submits_completed.saturating_add(1);
                             }
                         }
-                        Ok(())
-                    })();
-                    self.decode_cb_cache.insert(cache_key, cached);
-                    hit_res?;
-                    if !self.device.has_pending_submissions() {
-                        self.staging_bank_in_flight = [false; 2];
+                        if !self.device.has_pending_submissions() {
+                            self.staging_bank_in_flight = [false; 2];
+                        }
+                    } else {
+                        self.invalidate_decode_cb_cache();
                     }
-                } else {
+                }
+                if !cache_hit {
                     let mut recorded_layers: Vec<Vec<CachedComputeChunk>> =
                         Vec::with_capacity(chunks.len());
                     let mut all_cacheable = true;
@@ -8009,24 +8000,27 @@ fn meta_str<'a>(model: &'a Model, key: &str) -> Result<&'a str, Error> {
         .ok_or_else(|| Error::InvalidInput(format!("required string metadata missing: {key}")))
 }
 
-fn meta_usize(model: &Model, key: &str) -> Result<usize, Error> {
-    let val = model
-        .metadata
-        .get(key)
-        .ok_or_else(|| Error::InvalidInput(format!("required integer metadata missing: {key}")))?;
-    let raw = val.as_u64().ok_or_else(|| {
+fn parse_meta_u64(raw: Option<u64>, key: &str) -> Result<usize, Error> {
+    let raw = raw.ok_or_else(|| {
         Error::InvalidInput(format!("metadata '{key}' is not an unsigned integer"))
     })?;
     usize::try_from(raw)
         .map_err(|_| Error::ResourceLimit(format!("metadata '{key}' overflows usize")))
 }
 
+fn meta_usize(model: &Model, key: &str) -> Result<usize, Error> {
+    let val = model
+        .metadata
+        .get(key)
+        .ok_or_else(|| Error::InvalidInput(format!("required integer metadata missing: {key}")))?;
+    parse_meta_u64(val.as_u64(), key)
+}
+
 fn meta_optional_usize(model: &Model, key: &str, default: usize) -> Result<usize, Error> {
-    if model.metadata.contains_key(key) {
-        meta_usize(model, key)
-    } else {
-        Ok(default)
-    }
+    model
+        .metadata
+        .get(key)
+        .map_or(Ok(default), |val| parse_meta_u64(val.as_u64(), key))
 }
 
 fn meta_f32(model: &Model, key: &str) -> Result<f32, Error> {
@@ -8244,7 +8238,7 @@ fn parse_and_upload_transforms(
     geometry: &GraphGeometry,
     guard: &mut BufferCleanupGuard<'_>,
 ) -> Result<GraphTransforms, Error> {
-    if !model.metadata.contains_key("prism.hadamard.version") {
+    let Some(version_val) = model.metadata.get("prism.hadamard.version") else {
         if model
             .metadata
             .keys()
@@ -8255,9 +8249,9 @@ fn parse_and_upload_transforms(
             ));
         }
         return Ok(GraphTransforms::default());
-    }
+    };
 
-    let version = meta_usize(model, "prism.hadamard.version")?;
+    let version = parse_meta_u64(version_val.as_u64(), "prism.hadamard.version")?;
     let tied = meta_optional_bool(model, "prism.hadamard.tied_output", false)?;
     if !matches!(version, 1 | 2) || (version == 2) != tied {
         return Err(Error::InvalidInput(

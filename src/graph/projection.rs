@@ -21,7 +21,7 @@ fn hash_usize(hasher: &mut Hasher, value: usize) -> Result<()> {
 fn hash_tensor_plan(
     hasher: &mut Hasher,
     decoder: &Qwen35,
-    executor: &dyn Pq2ProjectionExecutor,
+    executor: &(impl Pq2ProjectionExecutor + ?Sized),
     tensor: &Tensor,
 ) -> Result<()> {
     hash_usize(hasher, tensor.name.len())?;
@@ -44,7 +44,7 @@ fn hash_tensor_plan(
 
 fn projection_plan_digest(
     decoder: &Qwen35,
-    executor: &dyn Pq2ProjectionExecutor,
+    executor: &(impl Pq2ProjectionExecutor + ?Sized),
     work: Option<Work>,
 ) -> Result<[u8; 32]> {
     let mut hasher = Hasher::new()?;
@@ -131,7 +131,10 @@ struct Work {
     output: u64,
 }
 
-fn projection_operations(executor: &dyn Pq2ProjectionExecutor, tensor: &Tensor) -> Result<u64> {
+fn projection_operations(
+    executor: &(impl Pq2ProjectionExecutor + ?Sized),
+    tensor: &Tensor,
+) -> Result<u64> {
     let columns = tensor.dimensions[0];
     let selected = (matches!(tensor.kind, 142 | 143)
         && columns.is_multiple_of(128)
@@ -148,7 +151,10 @@ fn projection_operations(executor: &dyn Pq2ProjectionExecutor, tensor: &Tensor) 
 }
 
 impl Work {
-    fn new(decoder: &Qwen35, executor: &dyn Pq2ProjectionExecutor) -> Result<Option<Self>> {
+    fn new(
+        decoder: &Qwen35,
+        executor: &(impl Pq2ProjectionExecutor + ?Sized),
+    ) -> Result<Option<Self>> {
         if executor.operation_capacity().is_none() {
             return Ok(None);
         }
@@ -253,9 +259,9 @@ impl Work {
 /// underlying graph. A checkpoint taken from that graph before wrapping remains
 /// valid while this scope is healthy; foreign graph/model provenance still
 /// rejects. Native queues, in-flight buffers and device resources are excluded.
-pub struct ProjectedQwen35<'a> {
+pub struct ProjectedQwen35<'a, E: Pq2ProjectionExecutor + ?Sized = dyn Pq2ProjectionExecutor> {
     decoder: Qwen35,
-    executor: &'a mut dyn Pq2ProjectionExecutor,
+    executor: &'a mut E,
     identity: String,
     faulted: bool,
     work: Option<Work>,
@@ -272,10 +278,10 @@ impl Qwen35 {
     ///
     /// # Errors
     /// Rejects invalid identities, allocation or missing bounded work counts.
-    pub fn with_projection_executor(
+    pub fn with_projection_executor<E: Pq2ProjectionExecutor + ?Sized>(
         self,
-        executor: &mut dyn Pq2ProjectionExecutor,
-    ) -> Result<ProjectedQwen35<'_>> {
+        executor: &mut E,
+    ) -> Result<ProjectedQwen35<'_, E>> {
         let placement = executor.identity();
         if placement.is_empty()
             || placement.len() > 256
@@ -301,7 +307,7 @@ impl Qwen35 {
     }
 }
 
-impl ProjectedQwen35<'_> {
+impl<E: Pq2ProjectionExecutor + ?Sized> ProjectedQwen35<'_, E> {
     /// Read-only underlying graph for state and CPU-fallback diagnostics.
     #[must_use]
     pub const fn decoder(&self) -> &Qwen35 {
@@ -329,15 +335,18 @@ impl ProjectedQwen35<'_> {
         // Refuse a complete token before any projection or state delta. This
         // refusal leaves the scope healthy; submitted failures remain terminal.
         self.admit_work(usize::from(logits.is_none()), usize::from(logits.is_some()))?;
-        let result =
-            self.decoder
-                .evaluate_token_with_executor(token, logits, Some(self.executor), None);
+        let result = self.decoder.evaluate_token_with_executor(
+            token,
+            logits,
+            Some(&mut self.executor),
+            None,
+        );
         self.faulted = result.is_err();
         result
     }
 }
 
-impl Decoder for ProjectedQwen35<'_> {
+impl<E: Pq2ProjectionExecutor + ?Sized> Decoder for ProjectedQwen35<'_, E> {
     type Checkpoint = ProjectedCheckpoint;
 
     fn identity(&self) -> &str {
@@ -425,9 +434,11 @@ impl Decoder for ProjectedQwen35<'_> {
     ) -> Result<()> {
         self.available()?;
         self.admit_work(tokens.len(), 0)?;
-        let result =
-            self.decoder
-                .ingest_prefill_block_with_executor(tokens, check, Some(self.executor));
+        let result = self.decoder.ingest_prefill_block_with_executor(
+            tokens,
+            check,
+            Some(&mut self.executor),
+        );
         self.faulted = result.is_err();
         result
     }
@@ -455,7 +466,7 @@ impl Decoder for ProjectedQwen35<'_> {
                 tokens,
                 output,
                 check,
-                Some(self.executor),
+                Some(&mut self.executor),
                 true,
             );
         if result.is_err() {

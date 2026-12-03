@@ -135,7 +135,7 @@ impl PreparedMatvec<'_> {
             }
         }
         let scratch = &mut *self.scratch;
-        let dot = scratch.select_q8_groups();
+        let backend = scratch.record_selected_dispatch();
         if scratch.row_parallelism.workers() > 1 {
             scratch.statistics.grouped_row_dispatches =
                 scratch.statistics.grouped_row_dispatches.saturating_add(1);
@@ -155,12 +155,7 @@ impl PreparedMatvec<'_> {
             target_env = "msvc",
             target_feature = "neon"
         ))]
-        if kind == PTQ1
-            && matches!(
-                scratch.selected_backend(),
-                super::super::MatvecBackend::ExperimentalNeon
-            )
-        {
+        if kind == PTQ1 && matches!(backend, super::super::MatvecBackend::ExperimentalNeon) {
             return if scratch.pinned_accumulation {
                 fill_ptq1_siblings_experimental_neon::<true>(
                     scratch,
@@ -177,16 +172,71 @@ impl PreparedMatvec<'_> {
                 )
             };
         }
-        scratch.row_parallelism.fill_siblings(
-            &data[..tensors.len()],
-            row_bytes,
-            outputs,
-            |bytes, output| {
-                for (row, value) in bytes.chunks_exact(row_bytes).zip(output) {
-                    *value = dot(kind, row, &scratch.q8)?;
-                }
-                Ok(())
-            },
-        )
+        #[cfg(all(
+            feature = "experimental-neon",
+            target_arch = "aarch64",
+            target_os = "windows",
+            target_env = "msvc",
+            target_feature = "neon"
+        ))]
+        if matches!(backend, super::super::MatvecBackend::ExperimentalNeon) {
+            return if scratch.pinned_accumulation {
+                fill_q8_siblings_with(
+                    scratch,
+                    kind,
+                    &data[..tensors.len()],
+                    row_bytes,
+                    outputs,
+                    super::super::dot_q8_groups_pinned::<true>,
+                )
+            } else {
+                fill_q8_siblings_with(
+                    scratch,
+                    kind,
+                    &data[..tensors.len()],
+                    row_bytes,
+                    outputs,
+                    super::super::dot_q8_groups_neon,
+                )
+            };
+        }
+        let _ = backend;
+        if scratch.pinned_accumulation {
+            fill_q8_siblings_with(
+                scratch,
+                kind,
+                &data[..tensors.len()],
+                row_bytes,
+                outputs,
+                super::super::dot_q8_groups_pinned::<false>,
+            )
+        } else {
+            fill_q8_siblings_with(
+                scratch,
+                kind,
+                &data[..tensors.len()],
+                row_bytes,
+                outputs,
+                super::super::dot_q8_groups,
+            )
+        }
     }
+}
+
+fn fill_q8_siblings_with(
+    scratch: &super::super::MatvecScratch,
+    kind: u32,
+    data: &[&[u8]],
+    row_bytes: usize,
+    outputs: &mut [&mut Vec<f32>],
+    dot: impl Fn(u32, &[u8], &[super::super::Q8Block]) -> Result<f32> + Sync,
+) -> Result<()> {
+    scratch
+        .row_parallelism
+        .fill_siblings(data, row_bytes, outputs, |bytes, output| {
+            for (row, value) in bytes.chunks_exact(row_bytes).zip(output) {
+                *value = dot(kind, row, &scratch.q8)?;
+            }
+            Ok(())
+        })
 }

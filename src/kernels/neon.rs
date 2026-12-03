@@ -43,6 +43,7 @@ fn pq2_reduce(pairs: i16x8<Neon>) -> i32 {
     (low + high).reduce_sum()
 }
 
+#[cfg(test)]
 #[inline]
 fn scalar(packed: &[u8; 32], activations: &[i8; 128]) -> i32 {
     activations
@@ -61,6 +62,7 @@ fn scalar(packed: &[u8; 32], activations: &[i8; 128]) -> i32 {
 /// establish the complete extents; safe slice loads require no alignment.
 /// The absolute sum is at most 128 * 2 * 128 = 32,768, so all i32 partial
 /// sums and the horizontal reduction fit, including activation -128.
+#[cfg(test)]
 #[inline]
 pub(super) fn dot(packed: &[u8; 32], activations: &[i8; 128]) -> i32 {
     // This statically selected baseline token performs no runtime detection.

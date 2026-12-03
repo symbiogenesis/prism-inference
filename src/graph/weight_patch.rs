@@ -247,17 +247,83 @@ impl FfnPatch {
     }
 }
 
-type SurrogateObserver<'a> = &'a mut dyn FnMut(&[f32], &[f32]) -> Result<()>;
-type GroupObserver<'a> = &'a mut dyn FnMut(&[f32], &[f32], &[f32]) -> Result<()>;
+pub(super) enum InterventionSink<'a> {
+    None,
+    Ffn(&'a mut dyn FnMut(FfnObservation<'_>) -> Result<()>),
+    Surrogate {
+        token_index: usize,
+        output: &'a mut Option<FfnSurrogateObservation>,
+    },
+    GroupOmission {
+        compensation: Option<&'a FfnCompensation>,
+        output: &'a mut Option<FfnGroupObservation>,
+    },
+}
+
+impl InterventionSink<'_> {
+    pub(super) fn record_group(
+        &mut self,
+        input: &[f32],
+        teacher: &[f32],
+        retained: &[f32],
+    ) -> Result<()> {
+        if let Self::GroupOmission {
+            compensation,
+            output,
+        } = self
+        {
+            let compensated_branch = compensation
+                .map(|factors| {
+                    let mut branch = super::copy_values(retained)?;
+                    factors.apply(input, &mut branch)?;
+                    Ok::<_, crate::Error>(branch)
+                })
+                .transpose()?;
+            **output = Some(FfnGroupObservation {
+                input: super::copy_values(input)?,
+                teacher_target: super::copy_values(teacher)?,
+                retained_branch: super::copy_values(retained)?,
+                compensated_branch,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_surrogate(
+        &mut self,
+        layer: usize,
+        input: &[f32],
+        target: &[f32],
+    ) -> Result<()> {
+        if let Self::Surrogate {
+            token_index,
+            output,
+        } = self
+        {
+            **output = Some(FfnSurrogateObservation {
+                layer,
+                token_index: *token_index,
+                input: super::copy_values(input)?,
+                target: super::copy_values(target)?,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_ffn(&mut self, observation: FfnObservation<'_>) -> Result<()> {
+        if let Self::Ffn(observer) = self {
+            observer(observation)?;
+        }
+        Ok(())
+    }
+}
 
 pub(super) struct Intervention<'a> {
     pub(super) layer: usize,
     pub(super) patch: Option<&'a FfnPatch>,
-    pub(super) observer: &'a mut dyn FnMut(FfnObservation<'_>) -> Result<()>,
-    pub(super) surrogate_observer: Option<SurrogateObserver<'a>>,
     pub(super) omission: Option<&'a GroupOmission>,
-    pub(super) group_observer: Option<GroupObserver<'a>>,
     pub(super) compensation: Option<&'a FfnCompensation>,
+    pub(super) sink: InterventionSink<'a>,
 }
 
 /// A sealed experimental graph with one observed and optionally patched FFN.
@@ -435,16 +501,14 @@ impl FfnProbe {
         &mut self,
         token: u32,
         logits: &mut Vec<f32>,
-        observer: &mut impl FnMut(FfnObservation<'_>) -> Result<()>,
+        mut observer: &mut (impl FnMut(FfnObservation<'_>) -> Result<()> + ?Sized),
     ) -> Result<()> {
         let mut intervention = Intervention {
             layer: self.layer,
             patch: self.patch.as_ref(),
-            observer,
-            surrogate_observer: None,
             omission: self.omission.as_ref(),
-            group_observer: None,
             compensation: self.compensation.as_ref(),
+            sink: InterventionSink::Ffn(&mut observer),
         };
         let result = self.graph.evaluate_token_with_executor(
             token,
@@ -477,26 +541,16 @@ impl FfnProbe {
         if self.patch.is_some() || self.omission.is_some() {
             return Err(invalid("FFN surrogate teacher rejects independent patches"));
         }
-        let layer = self.layer;
-        let token_index = self.graph.position;
         let mut observation = None;
-        let mut capture = |input: &[f32], target: &[f32]| {
-            observation = Some(FfnSurrogateObservation {
-                layer,
-                token_index,
-                input: super::copy_values(input)?,
-                target: super::copy_values(target)?,
-            });
-            Ok(())
-        };
         let mut intervention = Intervention {
-            layer,
+            layer: self.layer,
             patch: None,
-            observer: &mut |_| Ok(()),
-            surrogate_observer: Some(&mut capture),
             omission: None,
-            group_observer: None,
             compensation: None,
+            sink: InterventionSink::Surrogate {
+                token_index: self.graph.position,
+                output: &mut observation,
+            },
         };
         let result = self.graph.evaluate_token_with_executor(
             token,
@@ -527,31 +581,15 @@ impl FfnProbe {
             .as_ref()
             .ok_or_else(|| invalid("paired branches require a group-omission probe"))?;
         let mut observation = None;
-        let compensation = self.compensation.as_ref();
-        let mut capture = |input: &[f32], teacher: &[f32], retained: &[f32]| {
-            let compensated_branch = compensation
-                .map(|factors| {
-                    let mut branch = super::copy_values(retained)?;
-                    factors.apply(input, &mut branch)?;
-                    Ok::<_, crate::Error>(branch)
-                })
-                .transpose()?;
-            observation = Some(FfnGroupObservation {
-                input: super::copy_values(input)?,
-                teacher_target: super::copy_values(teacher)?,
-                retained_branch: super::copy_values(retained)?,
-                compensated_branch,
-            });
-            Ok(())
-        };
         let mut intervention = Intervention {
             layer: self.layer,
             patch: None,
-            observer: &mut |_| Ok(()),
-            surrogate_observer: None,
             omission: Some(omission),
-            group_observer: Some(&mut capture),
             compensation: self.compensation.as_ref(),
+            sink: InterventionSink::GroupOmission {
+                compensation: self.compensation.as_ref(),
+                output: &mut observation,
+            },
         };
         let result = self.graph.evaluate_token_with_executor(
             token,
@@ -600,11 +638,9 @@ impl Decoder for FfnProbe {
         let mut intervention = Intervention {
             layer: self.layer,
             patch: self.patch.as_ref(),
-            observer: &mut |_| Ok(()),
-            surrogate_observer: None,
             omission: self.omission.as_ref(),
-            group_observer: None,
             compensation: self.compensation.as_ref(),
+            sink: InterventionSink::None,
         };
         self.graph
             .evaluate_token_with_executor(token, None, None, Some(&mut intervention))

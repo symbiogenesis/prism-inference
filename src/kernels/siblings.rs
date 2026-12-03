@@ -76,7 +76,7 @@ impl PreparedMatvec<'_> {
             }
         }
         let scratch = &mut *self.scratch;
-        let dot = scratch.select_pq2();
+        let backend = scratch.record_selected_dispatch();
         #[cfg(all(
             feature = "experimental-neon",
             target_arch = "aarch64",
@@ -84,8 +84,7 @@ impl PreparedMatvec<'_> {
             target_env = "msvc",
             target_feature = "neon"
         ))]
-        if matches!(scratch.selected_backend(), MatvecBackend::ExperimentalNeon)
-            && scratch.pq2_consumption.is_empty()
+        if matches!(backend, MatvecBackend::ExperimentalNeon) && scratch.pq2_consumption.is_empty()
         {
             scratch.prepare_pq2_consumption()?;
         }
@@ -109,17 +108,33 @@ impl PreparedMatvec<'_> {
             target_env = "msvc",
             target_feature = "neon"
         ))]
-        if matches!(scratch.selected_backend(), MatvecBackend::ExperimentalNeon) {
-            return multiply_pq2_siblings_neon(scratch, data, row_bytes, outputs);
+        if matches!(backend, MatvecBackend::ExperimentalNeon) {
+            return if scratch.pinned_accumulation {
+                multiply_pq2_siblings_neon::<true>(scratch, data, row_bytes, outputs)
+            } else {
+                multiply_pq2_siblings_neon::<false>(scratch, data, row_bytes, outputs)
+            };
         }
-        scratch
-            .row_parallelism
-            .fill_siblings(data, row_bytes, outputs, |bytes, output| {
-                for (row, value) in bytes.chunks_exact(row_bytes).zip(output) {
-                    *value = dot(row, &scratch.q8k)?;
-                }
-                Ok(())
-            })
+        let _ = backend;
+        if scratch.pinned_accumulation {
+            scratch
+                .row_parallelism
+                .fill_siblings(data, row_bytes, outputs, |bytes, output| {
+                    for (row, value) in bytes.chunks_exact(row_bytes).zip(output) {
+                        *value = super::dot_pq2::<true>(row, &scratch.q8k)?;
+                    }
+                    Ok(())
+                })
+        } else {
+            scratch
+                .row_parallelism
+                .fill_siblings(data, row_bytes, outputs, |bytes, output| {
+                    for (row, value) in bytes.chunks_exact(row_bytes).zip(output) {
+                        *value = super::dot_pq2::<false>(row, &scratch.q8k)?;
+                    }
+                    Ok(())
+                })
+        }
     }
 }
 
@@ -130,14 +145,13 @@ impl PreparedMatvec<'_> {
     target_env = "msvc",
     target_feature = "neon"
 ))]
-fn multiply_pq2_siblings_neon(
+fn multiply_pq2_siblings_neon<const PINNED: bool>(
     scratch: &super::MatvecScratch,
     data: &[&[u8]],
     row_bytes: usize,
     outputs: &mut [&mut Vec<f32>],
 ) -> Result<()> {
     let activations = super::packed_pq2::Consumer::new(&scratch.pq2_consumption)?;
-    let pinned = scratch.pinned_accumulation;
     scratch
         .row_parallelism
         .fill_siblings(data, row_bytes, outputs, |bytes, output| {
@@ -145,34 +159,10 @@ fn multiply_pq2_siblings_neon(
                 output,
                 bytes,
                 row_bytes,
-                &|rows| {
-                    if pinned {
-                        activations.dot_sixteen_rows::<true>(rows)
-                    } else {
-                        activations.dot_sixteen_rows::<false>(rows)
-                    }
-                },
-                &|rows| {
-                    if pinned {
-                        activations.dot_eight_rows::<true>(rows)
-                    } else {
-                        activations.dot_eight_rows::<false>(rows)
-                    }
-                },
-                &|rows| {
-                    if pinned {
-                        activations.dot_four_rows::<true>(rows)
-                    } else {
-                        activations.dot_four_rows::<false>(rows)
-                    }
-                },
-                &|bytes| {
-                    if pinned {
-                        activations.dot_row::<true>(bytes)
-                    } else {
-                        activations.dot_row::<false>(bytes)
-                    }
-                },
+                &|rows| activations.dot_sixteen_rows::<PINNED>(rows),
+                &|rows| activations.dot_eight_rows::<PINNED>(rows),
+                &|rows| activations.dot_four_rows::<PINNED>(rows),
+                &|bytes| activations.dot_row::<PINNED>(bytes),
             )
         })
 }

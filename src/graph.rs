@@ -2268,7 +2268,7 @@ impl Transforms {
     }
 
     fn executor_claims_weight(
-        executor: Option<&dyn crate::kernels::Pq2ProjectionExecutor>,
+        executor: Option<&(impl crate::kernels::Pq2ProjectionExecutor + ?Sized)>,
         weight: &Tensor,
     ) -> bool {
         let Some(executor) = executor else {
@@ -5486,9 +5486,7 @@ impl Qwen35 {
                         let teacher = copy_values(attention)?;
                         omission.mask_hidden(up)?;
                         evaluation.project_into(&layer.down, up, attention)?;
-                        if let Some(observer) = &mut probe.group_observer {
-                            observer(normalized, &teacher, attention)?;
-                        }
+                        probe.sink.record_group(normalized, &teacher, attention)?;
                     }
                     if let Some(compensation) = probe.compensation {
                         compensation.apply(normalized, attention)?;
@@ -5496,16 +5494,16 @@ impl Qwen35 {
                     if let Some(patch) = probe.patch {
                         patch.apply(up, attention)?;
                     }
-                    if let Some(observer) = &mut probe.surrogate_observer {
-                        observer(normalized, attention)?;
-                    }
+                    probe
+                        .sink
+                        .record_surrogate(layer_idx, normalized, attention)?;
                     evaluation.adapters.apply_residual_layer(
                         layer_idx,
                         ResidualProjectionSite::FfnDown,
                         attention,
                     )?;
                     add_finite(hidden, attention, "decoder layer output")?;
-                    (probe.observer)(weight_patch::FfnObservation {
+                    probe.sink.record_ffn(weight_patch::FfnObservation {
                         layer: layer_idx,
                         token_index: self.position,
                         activation: up,

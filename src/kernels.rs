@@ -999,6 +999,7 @@ fn dot_pq2<const FUSED: bool>(bytes: &[u8], input: &[Q8KBlock]) -> Result<f32> {
 }
 
 #[cfg(all(
+    test,
     feature = "experimental-neon",
     target_arch = "aarch64",
     target_os = "windows",
@@ -1969,9 +1970,6 @@ impl MatvecStatistics {
     }
 }
 
-type Pq2RowKernel = fn(&[u8], &[Q8KBlock]) -> Result<f32>;
-type Q8GroupRowKernel = fn(u32, &[u8], &[Q8Block]) -> Result<f32>;
-
 impl Default for MatvecScratch {
     fn default() -> Self {
         Self {
@@ -2404,8 +2402,14 @@ impl MatvecScratch {
         self.diagnostics = MatvecDiagnostics::new(self.requested_backend());
     }
 
-    const fn select_pq2(&mut self) -> Pq2RowKernel {
+    pub(super) const fn record_selected_dispatch(&mut self) -> MatvecBackend {
         self.diagnostics = self.diagnostics.select(true);
+        self.selected_backend()
+    }
+
+    #[cfg(test)]
+    fn dot_pq2_selected(&mut self, bytes: &[u8], input: &[Q8KBlock]) -> Result<f32> {
+        let backend = self.record_selected_dispatch();
         #[cfg(all(
             feature = "experimental-neon",
             target_arch = "aarch64",
@@ -2413,17 +2417,18 @@ impl MatvecScratch {
             target_env = "msvc",
             target_feature = "neon"
         ))]
-        if matches!(self.selected_backend(), MatvecBackend::ExperimentalNeon) {
+        if matches!(backend, MatvecBackend::ExperimentalNeon) {
             return if self.pinned_accumulation {
-                dot_pq2_neon::<true>
+                dot_pq2_neon::<true>(bytes, input)
             } else {
-                dot_pq2_neon::<false>
+                dot_pq2_neon::<false>(bytes, input)
             };
         }
+        let _ = backend;
         if self.pinned_accumulation {
-            dot_pq2::<true>
+            dot_pq2::<true>(bytes, input)
         } else {
-            dot_pq2::<false>
+            dot_pq2::<false>(bytes, input)
         }
     }
 
@@ -2434,7 +2439,7 @@ impl MatvecScratch {
         target_env = "msvc",
         target_feature = "neon"
     ))]
-    fn fill_pq2_consumption(
+    fn fill_pq2_consumption<const PINNED: bool>(
         &mut self,
         data: &[u8],
         row_bytes: usize,
@@ -2446,41 +2451,16 @@ impl MatvecScratch {
         if self.pq2_consumption.is_empty() {
             self.prepare_pq2_consumption()?;
         }
-        let pinned = self.pinned_accumulation;
         let activations = packed_pq2::Consumer::new(&self.pq2_consumption)?;
         self.row_parallelism.fill_sixteen_rows(
             data,
             row_bytes,
             output,
             &mut self.row_errors,
-            |rows| {
-                if pinned {
-                    activations.dot_sixteen_rows::<true>(rows)
-                } else {
-                    activations.dot_sixteen_rows::<false>(rows)
-                }
-            },
-            |rows| {
-                if pinned {
-                    activations.dot_eight_rows::<true>(rows)
-                } else {
-                    activations.dot_eight_rows::<false>(rows)
-                }
-            },
-            |rows| {
-                if pinned {
-                    activations.dot_four_rows::<true>(rows)
-                } else {
-                    activations.dot_four_rows::<false>(rows)
-                }
-            },
-            |bytes| {
-                if pinned {
-                    activations.dot_row::<true>(bytes)
-                } else {
-                    activations.dot_row::<false>(bytes)
-                }
-            },
+            |rows| activations.dot_sixteen_rows::<PINNED>(rows),
+            |rows| activations.dot_eight_rows::<PINNED>(rows),
+            |rows| activations.dot_four_rows::<PINNED>(rows),
+            |bytes| activations.dot_row::<PINNED>(bytes),
         )
     }
 
@@ -2623,8 +2603,43 @@ impl MatvecScratch {
         )
     }
 
-    const fn select_q8_groups(&mut self) -> Q8GroupRowKernel {
-        self.diagnostics = self.diagnostics.select(true);
+    #[cfg(test)]
+    fn dot_q8_groups_selected(
+        &mut self,
+        kind: u32,
+        bytes: &[u8],
+        input: &[Q8Block],
+    ) -> Result<f32> {
+        let backend = self.record_selected_dispatch();
+        #[cfg(all(
+            feature = "experimental-neon",
+            target_arch = "aarch64",
+            target_os = "windows",
+            target_env = "msvc",
+            target_feature = "neon"
+        ))]
+        if matches!(backend, MatvecBackend::ExperimentalNeon) {
+            return if self.pinned_accumulation {
+                dot_q8_groups_pinned::<true>(kind, bytes, input)
+            } else {
+                dot_q8_groups_neon(kind, bytes, input)
+            };
+        }
+        let _ = backend;
+        if self.pinned_accumulation {
+            dot_q8_groups_pinned::<false>(kind, bytes, input)
+        } else {
+            dot_q8_groups(kind, bytes, input)
+        }
+    }
+
+    fn fill_q8_groups_rows(
+        &mut self,
+        kind: u32,
+        data: &[u8],
+        row_bytes: usize,
+        output: &mut Vec<f32>,
+    ) -> Result<()> {
         #[cfg(all(
             feature = "experimental-neon",
             target_arch = "aarch64",
@@ -2634,17 +2649,47 @@ impl MatvecScratch {
         ))]
         if matches!(self.selected_backend(), MatvecBackend::ExperimentalNeon) {
             return if self.pinned_accumulation {
-                dot_q8_groups_pinned::<true>
+                fill_q8_groups_with(
+                    self,
+                    kind,
+                    data,
+                    row_bytes,
+                    output,
+                    dot_q8_groups_pinned::<true>,
+                )
             } else {
-                dot_q8_groups_neon
+                fill_q8_groups_with(self, kind, data, row_bytes, output, dot_q8_groups_neon)
             };
         }
         if self.pinned_accumulation {
-            dot_q8_groups_pinned::<false>
+            fill_q8_groups_with(
+                self,
+                kind,
+                data,
+                row_bytes,
+                output,
+                dot_q8_groups_pinned::<false>,
+            )
         } else {
-            dot_q8_groups
+            fill_q8_groups_with(self, kind, data, row_bytes, output, dot_q8_groups)
         }
     }
+}
+
+fn fill_q8_groups_with(
+    scratch: &mut MatvecScratch,
+    kind: u32,
+    data: &[u8],
+    row_bytes: usize,
+    output: &mut Vec<f32>,
+    dot: impl Fn(u32, &[u8], &[Q8Block]) -> Result<f32> + Sync,
+) -> Result<()> {
+    let q8 = &scratch.q8;
+    scratch
+        .row_parallelism
+        .fill(data, row_bytes, output, &mut scratch.row_errors, |bytes| {
+            dot(kind, bytes, q8)
+        })
 }
 
 /// Multiplies packed rows by one activation vector in the stored tensor basis.
@@ -2905,7 +2950,7 @@ impl PreparedMatvec<'_> {
                 )?;
             }
             PQ2 if columns.is_multiple_of(256) => {
-                let dot = scratch.select_pq2();
+                let backend = scratch.record_selected_dispatch();
                 if scratch.row_parallelism.uses_pool(rows) {
                     scratch.statistics.parallel_row_operations =
                         scratch.statistics.parallel_row_operations.saturating_add(1);
@@ -2917,19 +2962,35 @@ impl PreparedMatvec<'_> {
                     target_env = "msvc",
                     target_feature = "neon"
                 ))]
-                if matches!(scratch.selected_backend(), MatvecBackend::ExperimentalNeon) {
-                    return scratch.fill_pq2_consumption(&tensor.data, row_bytes, output);
+                if matches!(backend, MatvecBackend::ExperimentalNeon) {
+                    return if scratch.pinned_accumulation {
+                        scratch.fill_pq2_consumption::<true>(&tensor.data, row_bytes, output)
+                    } else {
+                        scratch.fill_pq2_consumption::<false>(&tensor.data, row_bytes, output)
+                    };
                 }
-                scratch.row_parallelism.fill(
-                    &tensor.data,
-                    row_bytes,
-                    output,
-                    &mut scratch.row_errors,
-                    |bytes| dot(bytes, &scratch.q8k),
-                )?;
+                let _ = backend;
+                let q8k = &scratch.q8k;
+                if scratch.pinned_accumulation {
+                    scratch.row_parallelism.fill(
+                        &tensor.data,
+                        row_bytes,
+                        output,
+                        &mut scratch.row_errors,
+                        |bytes| dot_pq2::<true>(bytes, q8k),
+                    )?;
+                } else {
+                    scratch.row_parallelism.fill(
+                        &tensor.data,
+                        row_bytes,
+                        output,
+                        &mut scratch.row_errors,
+                        |bytes| dot_pq2::<false>(bytes, q8k),
+                    )?;
+                }
             }
             PQ2 | PTQ1 => {
-                let dot = scratch.select_q8_groups();
+                let backend = scratch.record_selected_dispatch();
                 if scratch.row_parallelism.uses_pool(rows) {
                     scratch.statistics.parallel_row_operations =
                         scratch.statistics.parallel_row_operations.saturating_add(1);
@@ -2941,9 +3002,7 @@ impl PreparedMatvec<'_> {
                     target_env = "msvc",
                     target_feature = "neon"
                 ))]
-                if tensor.kind == PTQ1
-                    && matches!(scratch.selected_backend(), MatvecBackend::ExperimentalNeon)
-                {
+                if tensor.kind == PTQ1 && matches!(backend, MatvecBackend::ExperimentalNeon) {
                     return if scratch.pinned_accumulation {
                         scratch.fill_ptq1_experimental_neon::<true>(&tensor.data, row_bytes, output)
                     } else {
@@ -2954,6 +3013,7 @@ impl PreparedMatvec<'_> {
                         )
                     };
                 }
+                let _ = backend;
                 #[cfg(all(
                     feature = "experimental-neon",
                     target_arch = "aarch64",
@@ -2977,13 +3037,7 @@ impl PreparedMatvec<'_> {
                 {
                     return result;
                 }
-                scratch.row_parallelism.fill(
-                    &tensor.data,
-                    row_bytes,
-                    output,
-                    &mut scratch.row_errors,
-                    |bytes| dot(tensor.kind, bytes, &scratch.q8),
-                )?;
+                scratch.fill_q8_groups_rows(tensor.kind, &tensor.data, row_bytes, output)?;
             }
             Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 => {
                 scratch.diagnostics = scratch.diagnostics.select(false);
@@ -6292,13 +6346,15 @@ mod tests {
         ] {
             let mut pinned = MatvecScratch::with_pinned_backend(backend);
             assert_eq!(
-                pinned.select_pq2()(&weights, &activations)?.to_bits(),
+                pinned.dot_pq2_selected(&weights, &activations)?.to_bits(),
                 0xc1f9_0b01
             );
             // Public scalar/native-packed APIs retain the non-fused source order.
             let mut reference = MatvecScratch::with_backend(backend);
             assert_eq!(
-                reference.select_pq2()(&weights, &activations)?.to_bits(),
+                reference
+                    .dot_pq2_selected(&weights, &activations)?
+                    .to_bits(),
                 0xc1f9_0b02
             );
         }
@@ -6348,13 +6404,16 @@ mod tests {
             ] {
                 let mut pinned = MatvecScratch::with_pinned_backend(backend);
                 assert_eq!(
-                    pinned.select_q8_groups()(super::PTQ1, weights, &input)?.to_bits(),
+                    pinned
+                        .dot_q8_groups_selected(super::PTQ1, weights, &input)?
+                        .to_bits(),
                     expected
                 );
                 // Public source/reference APIs keep their unfused group reduction.
                 let mut source = MatvecScratch::with_backend(backend);
-                let source_bits =
-                    source.select_q8_groups()(super::PTQ1, weights, &input)?.to_bits();
+                let source_bits = source
+                    .dot_q8_groups_selected(super::PTQ1, weights, &input)?
+                    .to_bits();
                 assert_ne!(source_bits, expected);
                 assert_eq!(
                     Some(u64::from(source_bits)),

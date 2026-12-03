@@ -31,6 +31,37 @@ use crate::{Decoder, Result, invalid};
 mod swift_state;
 #[cfg(feature = "cli")]
 pub(crate) const SWIFT_RSQ4_FULL_STATE_BYTES: usize = swift_state::SWIFT_RSQ4_FULL_STATE_BYTES;
+#[doc(hidden)]
+pub mod swift_state_control {
+    //! Release-bundle control exports for the extended Swift state scope.
+
+    use super::swift_state;
+    use super::{KvCachePolicy, Metadata};
+    use crate::Result;
+
+    /// Maximum context length for the extended Swift K4/V4 state scope.
+    pub const CONTEXT_TOKENS: usize = swift_state::CONTEXT_TOKENS;
+    /// Packed KV cache bytes per token across all 16 full-attention layers.
+    pub const SWIFT_KV_TOKEN_BYTES: usize = swift_state::KV_TOKEN_BYTES;
+    /// Total F32 recurrent and convolution state bytes across all 48 linear layers.
+    pub const SWIFT_RECURRENT_BYTES: usize = swift_state::RECURRENT_BYTES;
+    /// Complete live/checkpoint byte allowance for full-context Swift K4/V4.
+    pub const SWIFT_RSQ4_FULL_STATE_BYTES: usize = swift_state::SWIFT_RSQ4_FULL_STATE_BYTES;
+
+    /// Compute the geometry-checked Swift live-state payload ceiling in bytes.
+    ///
+    /// # Errors
+    /// Rejects unrecognized identities, unsupported caches, out-of-range context lengths,
+    /// MTP layers, or mismatched Qwen35 geometry/recurrence metadata.
+    pub fn ceiling(
+        identity: &str,
+        metadata: &Metadata,
+        context_tokens: usize,
+        cache: KvCachePolicy,
+    ) -> Result<usize> {
+        swift_state::ceiling(identity, metadata, context_tokens, cache)
+    }
+}
 mod projection;
 pub use projection::{ProjectedCheckpoint, ProjectedQwen35};
 mod prefill;
@@ -3755,8 +3786,12 @@ impl Qwen35 {
         )
     }
 
-    #[cfg(any(feature = "cli", test))]
-    pub(crate) fn with_state_budget_and_adapters_scope(
+    /// Release-bundle control constructor exposing the scoped Swift state budget check.
+    ///
+    /// # Errors
+    /// Rejects invalid budgets, geometries, or incompatible multi-rank adapters.
+    #[doc(hidden)]
+    pub fn with_state_budget_and_adapters_scope(
         model: Model,
         context_limit: usize,
         state_budget_bytes: usize,

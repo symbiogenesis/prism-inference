@@ -308,6 +308,7 @@ jobs:
                 & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --example swift_model_check tests::row_worker_prefix_is_bounded_and_composes_with_exact_profile_selection -- --exact
                 & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --test backend parallel_rows::
                 & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --test graph graph_parallel_rows_preserve_logits_checkpoints_and_recovery -- --exact
+                & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --test bundle_controls tiled_parallel_rows_worker_panic_cannot_strand_caller -- --exact
               }
               if ('prism-inference-server' -cin $packages) {
                 & $env:PRISM_CI_COMMAND --label 'Foundation Cargo test' -- cargo +nightly-2026-11-09 test --manifest-path $manifest @parallelPackages --locked --offline --release --features $parallelFeatureList --lib native_backend::tests::private_readiness_reports_engine_worker_budget_and_rejects_invalid_counts -- --exact

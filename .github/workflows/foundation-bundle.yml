@@ -61,6 +61,7 @@ jobs:
         with:
           toolchain: nightly-2026-11-09-aarch64-pc-windows-msvc
       - name: Reuse locked Cargo downloads
+        id: downloads-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
@@ -69,12 +70,14 @@ jobs:
             ~/.cargo/registry/cache
           key: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Reuse only the matching ARM64 release-build shard artifacts
+        id: target-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
-          key: prism-runtime-v2-aarch64-pc-windows-msvc-build-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', 'src/**', 'server/**', 'tools/**', 'tests/**', 'scripts/**', 'tools/source-sanity/src/bin/prism-foundation-shards.rs', 'rustfmt.toml', 'rust-toolchain.toml') }}-content-v1
+          key: prism-runtime-v2-aarch64-pc-windows-msvc-bundle-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', 'src/**', 'server/**', 'tools/**', 'tests/**', 'scripts/**', 'tools/source-sanity/src/bin/prism-foundation-shards.rs', 'rustfmt.toml', 'rust-toolchain.toml') }}-content-v1
           restore-keys: |
+            prism-runtime-v2-aarch64-pc-windows-msvc-bundle-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-
             prism-runtime-v2-aarch64-pc-windows-msvc-build-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-
       - name: Build the source-bound checks and bind the release version
         shell: pwsh
@@ -115,14 +118,14 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
           $command = $env:PRISM_CI_COMMAND
-          & $command --label bundle-panic-control --expect-rust-test kernels::parallel_rows::tile::tests::tiled_parallel_rows_worker_panic_cannot_strand_caller -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib kernels::parallel_rows::tile::tests::tiled_parallel_rows_worker_panic_cannot_strand_caller -- --exact
-          & $command --label bundle-drain-control --expect-rust-test threadpool::failed_worker_group_drains_before_the_plan_is_reused -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test backend threadpool::failed_worker_group_drains_before_the_plan_is_reused -- --exact
-          & $command --label bundle-geometry-control --expect-rust-test graph::swift_state::tests::full_context_state_scope_is_geometry_derived_and_preserves_generic_cap -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib graph::swift_state::tests::full_context_state_scope_is_geometry_derived_and_preserves_generic_cap -- --exact
-          & $command --label bundle-identity-control --expect-rust-test graph::swift_state::tests::state_scope_rejects_changed_counts_recurrence_and_mtp -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib graph::swift_state::tests::state_scope_rejects_changed_counts_recurrence_and_mtp -- --exact
-          & $command --label bundle-bounds-control --expect-rust-test graph::swift_state::tests::generic_constructors_and_excess_selected_budgets_reject_before_tensor_loading -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib graph::swift_state::tests::generic_constructors_and_excess_selected_budgets_reject_before_tensor_loading -- --exact
-          & $command --label bundle-capacity-control --expect-rust-test swift_session::tests::selected_cache_capacity_covers_packed_geometry_and_staged_windows -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib swift_session::tests::selected_cache_capacity_covers_packed_geometry_and_staged_windows -- --exact
-          & $command --label bundle-checkpoint-control --expect-rust-test swift_session::tests::selected_cache_speculation_reserves_full_scaled_checkpoint -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --lib swift_session::tests::selected_cache_speculation_reserves_full_scaled_checkpoint -- --exact
-          & $command --label bundle-ordering-control --expect-rust-test native_child::tests::native_child_capacity_uses_final_cache_selection_in_either_argument_order -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference-server --features parallel-rows --lib native_child::tests::native_child_capacity_uses_final_cache_selection_in_either_argument_order -- --exact
+          & $command --label bundle-panic-control --expect-rust-test tiled_parallel_rows_worker_panic_cannot_strand_caller -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls tiled_parallel_rows_worker_panic_cannot_strand_caller -- --exact
+          & $command --label bundle-drain-control --expect-rust-test failed_worker_group_drains_before_the_plan_is_reused -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls failed_worker_group_drains_before_the_plan_is_reused -- --exact
+          & $command --label bundle-geometry-control --expect-rust-test full_context_state_scope_is_geometry_derived_and_preserves_generic_cap -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls full_context_state_scope_is_geometry_derived_and_preserves_generic_cap -- --exact
+          & $command --label bundle-identity-control --expect-rust-test state_scope_rejects_changed_counts_recurrence_and_mtp -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls state_scope_rejects_changed_counts_recurrence_and_mtp -- --exact
+          & $command --label bundle-bounds-control --expect-rust-test generic_constructors_and_excess_selected_budgets_reject_before_tensor_loading -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls generic_constructors_and_excess_selected_budgets_reject_before_tensor_loading -- --exact
+          & $command --label bundle-capacity-control --expect-rust-test selected_cache_capacity_covers_packed_geometry_and_staged_windows -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls selected_cache_capacity_covers_packed_geometry_and_staged_windows -- --exact
+          & $command --label bundle-checkpoint-control --expect-rust-test selected_cache_speculation_reserves_full_scaled_checkpoint -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls selected_cache_speculation_reserves_full_scaled_checkpoint -- --exact
+          & $command --label bundle-ordering-control --expect-rust-test native_child_capacity_uses_final_cache_selection_in_either_argument_order -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference-server --features parallel-rows --test bundle_controls native_child_capacity_uses_final_cache_selection_in_either_argument_order -- --exact
       - name: Build and package only the five release executables
         shell: pwsh
         working-directory: ${{ runner.temp }}
@@ -180,3 +183,19 @@ jobs:
             ${{ env.PRISM_CHECK_EVIDENCE }}/command-results.json
             ${{ env.PRISM_CHECK_EVIDENCE }}/*.failure.log
           if-no-files-found: warn
+      - name: Save locked Cargo downloads
+        if: ${{ !cancelled() && steps.downloads-cache.outcome == 'success' && steps.downloads-cache.outputs.cache-primary-key != '' && steps.downloads-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: ${{ steps.downloads-cache.outputs.cache-primary-key }}
+      - name: Save ARM64 release-bundle target artifacts
+        if: ${{ !cancelled() && steps.target-cache.outcome == 'success' && steps.target-cache.outputs.cache-primary-key != '' && steps.target-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: ${{ env.CARGO_TARGET_DIR }}
+          key: ${{ steps.target-cache.outputs.cache-primary-key }}

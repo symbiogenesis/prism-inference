@@ -3,7 +3,7 @@
 use super::{TileReuse, TiledPrefill, project_tile, project_tile_pair};
 use crate::graph::{
     ActiveAdapters, Arithmetic, Geometry, LayerDelta, LayerState, RecurrentAttention, Transforms,
-    copy_into, finite, l2_norm, resize_into, sigmoid, small_float,
+    checked_product, copy_into, finite, l2_norm, resize_into, sigmoid, small_float,
 };
 use crate::kernels::pinned_gdn::{ChunkTokenInput, StateStepInput};
 use crate::kernels::{
@@ -1233,6 +1233,18 @@ pub(super) fn flush_recurrent_carry_layer(
     else {
         return Err(invalid("folded GDN carry flush requires recurrent state"));
     };
+    let width = geometry.ssm_head;
+    let heads = geometry.ssm_values;
+    if width == 0
+        || heads == 0
+        || geometry.ssm_keys == 0
+        || layer_tape.ssm_head != width
+        || layer_tape.ssm_values != heads
+        || layer_tape.ssm_keys != geometry.ssm_keys
+        || previous.len() != checked_product(&[heads, width, width])?
+    {
+        return Err(invalid("folded GDN state matrix geometry mismatch"));
+    }
     let hist_width = geometry.convolution.saturating_sub(1);
     resize_into(history.len(), next_history)?;
     next_history.copy_from_slice(history);
@@ -1245,6 +1257,8 @@ pub(super) fn flush_recurrent_carry_layer(
     )?;
     finite(next_history, "folded convolution history")?;
     resize_into(previous.len(), matrix)?;
+    // Exact extents cover every row, and both replay writers check each final
+    // value before success. Publish the checked provisional matrix directly.
     flush_carry_heads(
         layer_tape,
         previous,
@@ -1254,7 +1268,6 @@ pub(super) fn flush_recurrent_carry_layer(
         row_parallelism,
         kept,
     )?;
-    finite(matrix, "folded GDN state matrix")?;
     std::mem::swap(history, next_history);
     std::mem::swap(previous, matrix);
     layer_tape.clear_carried();
@@ -3182,7 +3195,7 @@ mod tests {
                 };
                 let mut delta = LayerDelta::Recurrent {
                     convolution: Vec::new(),
-                    matrix: Vec::new(),
+                    matrix: vec![f32::NAN; initial_matrix.len()],
                 };
                 let row_parallelism = RowParallelism::new(workers)?;
                 flush_recurrent_carry_layer(
@@ -3228,47 +3241,77 @@ mod tests {
             rope_sections: [2, 0, 0, 0],
             rope_base: 10_000.0,
             epsilon: 1e-6,
-            ssm_head: 32,
+            ssm_head: 17,
             ssm_keys: 2,
             ssm_values: 4,
             convolution: 4,
         };
         let initial_conv =
             vec![0.125_f32; geometry.convolution_width() * (geometry.convolution - 1)];
-        let initial_matrix =
-            vec![0.25_f32; geometry.ssm_values * geometry.ssm_head * geometry.ssm_head];
-        let mut tape = build_folded_carry_tape(2, &geometry)?;
-        tape.carried_decay[0] = f32::NAN;
+        let matrix_len = geometry.ssm_values * geometry.ssm_head * geometry.ssm_head;
+        let tape = build_folded_carry_tape(2, &geometry)?;
+        let assert_rejected =
+            |mut tape: FoldedRecurrentLayerTape, matrix_len, arithmetic, diagnostic: &str| {
+                let initial_matrix = vec![0.25_f32; matrix_len];
+                let mut state = LayerState::Recurrent {
+                    convolution: initial_conv.clone(),
+                    matrix: initial_matrix.clone(),
+                };
+                let mut delta = LayerDelta::Recurrent {
+                    convolution: Vec::new(),
+                    matrix: Vec::new(),
+                };
+                let Err(err) = flush_recurrent_carry_layer(
+                    &mut tape,
+                    &mut state,
+                    &mut delta,
+                    &geometry,
+                    arithmetic,
+                    &RowParallelism::default(),
+                ) else {
+                    return Err(invalid("invalid carry flush must fail"));
+                };
+                assert!(err.to_string().contains(diagnostic), "{err}");
+                let LayerState::Recurrent {
+                    convolution: after_conv,
+                    matrix: after_matrix,
+                } = state
+                else {
+                    return Err(invalid("expected recurrent state"));
+                };
+                assert_eq!(after_conv, initial_conv);
+                assert_eq!(after_matrix, initial_matrix);
+                assert_eq!(tape.carried_len, 2);
+                Ok(())
+            };
 
-        let mut state = LayerState::Recurrent {
-            convolution: initial_conv.clone(),
-            matrix: initial_matrix.clone(),
-        };
-        let mut delta = LayerDelta::Recurrent {
-            convolution: Vec::new(),
-            matrix: Vec::new(),
-        };
-        let Err(err) = flush_recurrent_carry_layer(
-            &mut tape,
-            &mut state,
-            &mut delta,
-            &geometry,
-            Arithmetic::Source,
-            &RowParallelism::default(),
-        ) else {
-            return Err(invalid("invalid decay must fail carry flush"));
-        };
-        assert!(err.to_string().contains("gate bounds"));
-        let LayerState::Recurrent {
-            convolution: after_conv,
-            matrix: after_matrix,
-        } = state
-        else {
-            return Err(invalid("expected recurrent state"));
-        };
-        assert_eq!(after_conv, initial_conv);
-        assert_eq!(after_matrix, initial_matrix);
-        assert_eq!(tape.carried_len, 2);
+        let mut invalid_gate = tape.clone();
+        invalid_gate.carried_decay[0] = f32::NAN;
+        assert_rejected(invalid_gate, matrix_len, Arithmetic::Source, "gate bounds")?;
+        for invalid_len in [matrix_len - 1, matrix_len + 1] {
+            assert_rejected(
+                tape.clone(),
+                invalid_len,
+                Arithmetic::Source,
+                "matrix geometry",
+            )?;
+        }
+        for arithmetic in [Arithmetic::Source, Arithmetic::PinnedSwift] {
+            for column in [15, 16] {
+                // Overflow in the last token and value head, in a full row
+                // group. Exercise both a vector lane and the scalar tail.
+                let mut overflow = tape.clone();
+                let last_head = geometry.ssm_values - 1;
+                overflow.carried_beta[last_head] = 0.0;
+                overflow.carried_beta[geometry.ssm_values + last_head] = 1.0;
+                let key_start = overflow.carried_keys.len() - geometry.ssm_head;
+                overflow.carried_keys[key_start..].fill(0.0);
+                overflow.carried_keys[key_start + column] = 2.0;
+                let value_index = overflow.carried_values.len() - 2;
+                overflow.carried_values[value_index] = f32::MAX;
+                assert_rejected(overflow, matrix_len, arithmetic, "nonfinite")?;
+            }
+        }
         Ok(())
     }
 

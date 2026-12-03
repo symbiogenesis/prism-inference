@@ -160,6 +160,13 @@ fn execute(selection: &Selection<'_>, observation: &mut Observation) -> Result<(
     observation.stage = "session-loading";
     check_deadline(selection.deadline)?;
     let multi_rank_identity = if let Some(multi_rank) = selection.multi_rank_adapter {
+        if multi_rank.execution_mode
+            == bonsai_prism_runtime::model::lora::MultiRankExecutionMode::SparseA
+        {
+            return Err(reject(
+                "request-timing does not support --multi-rank-adapter-sparse-a",
+            ));
+        }
         let (bytes, sha256) = hash_adapter_file(&multi_rank.path)?;
         check_deadline(selection.deadline)?;
         observation.multi_rank_adapter_sha256 = Some(sha256.clone());
@@ -528,6 +535,7 @@ mod tests {
         let multi_rank = MultiRankAdapterSelection {
             path: std::path::PathBuf::from("/private-dir/private-daisyrose.gguf"),
             scale: 0.5,
+            execution_mode: bonsai_prism_runtime::model::lora::MultiRankExecutionMode::Dense,
         };
         let mut sel = selection();
         sel.representation = Representation::NariQ2_5Bpw;

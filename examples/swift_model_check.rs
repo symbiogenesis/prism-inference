@@ -17,7 +17,8 @@ use bonsai_native_hash::Hasher;
 use bonsai_prism_runtime::graph::{KvCachePolicy, Qwen35, StateComponent};
 use bonsai_prism_runtime::kernels::{MAX_ROW_WORKERS, MatvecBackend, RowParallelism};
 use bonsai_prism_runtime::model::lora::{
-    MultiRankAdapter, MultiRankPolicy, ResidualProjection, ResidualProjectionConfig,
+    MultiRankAdapter, MultiRankExecutionMode, MultiRankPolicy, ResidualProjection,
+    ResidualProjectionConfig,
 };
 use bonsai_prism_runtime::model::swift::{self, Representation};
 use bonsai_prism_runtime::runtime::greedy;
@@ -48,7 +49,7 @@ const USAGE: &str = concat!(
     "       swift_model_check ffn-timing <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <absolute-token-ids.json> <absolute-deadline-unix-ms> <source-commit>\n",
     "Prefix any mode with --bonsai-2-5 <pq2|ptq1> (Ternary Bonsai 2.5 27B; pq2 is default) or --nariq <2.5bpw|3.0bpw|2.0bpw> (opt-in NariQ trellis artifact; mutually exclusive prefixes).\n",
     "For load/forward/trajectory/rollback/request-timing/ffn-timing, --row-workers <1..18> follows any representation prefix and precedes any adapter prefix. Default: 1; larger counts require a parallel-rows build.\n",
-    "For load/forward/trajectory/rollback/request-timing/ffn-timing, optionally prefix --multi-rank-adapter <absolute-gguf>[:<scale-0..2>] (default scale 0.0; NpuFriendly policy) and/or --residual-direction <absolute-bin>[:<alpha-0..2>[:np[:<min>-<max>]]].\n",
+    "For load/forward/trajectory/rollback/request-timing/ffn-timing, optionally prefix --multi-rank-adapter <absolute-gguf>[:<scale-0..2>] (default scale 0.0; NpuFriendly policy), --multi-rank-adapter-sparse-a, and/or --residual-direction <absolute-bin>[:<alpha-0..2>[:np[:<min>-<max>]]].\n",
     "forward permits 1..16 exact supplied token IDs and retains its per-token snapshots.\n",
     "trajectory reads a bounded JSON u32 array, reserving all 1..16 greedy steps in the 8192-token context.\n",
     "It snapshots the final prompt token and each fed-back greedy token, including special IDs; model stops do not end this fixed-step diagnostic.\n",
@@ -228,7 +229,7 @@ fn dispatch_mode(
         if !tail.is_empty() {
             return Err(reject("load takes only the model path"));
         }
-        let (graph, _) = load_graph_with_all_adapters(
+        let (graph, multi_metadata) = load_graph_with_all_adapters(
             path,
             MatvecBackend::Auto,
             representation,
@@ -236,9 +237,9 @@ fn dispatch_mode(
             residual_direction,
             row_workers,
         )?;
-        return emit(
-            &json!({"event":"graph-ready","identity":graph.identity(),"vocabulary":graph.vocab_size(),"initial_checkpoint_bytes":graph.checkpoint_bytes(),"maximum_live_state_payload_bytes":swift::STATE_PAYLOAD_BYTES,"full_attention_blocks":16,"recurrent_blocks":48,"row_workers":graph.row_workers(),"parallel_row_operations":graph.backend_statistics().parallel_row_operations}),
-        );
+        let mut ready = json!({"event":"graph-ready","identity":graph.identity(),"vocabulary":graph.vocab_size(),"initial_checkpoint_bytes":graph.checkpoint_bytes(),"maximum_live_state_payload_bytes":swift::STATE_PAYLOAD_BYTES,"full_attention_blocks":16,"recurrent_blocks":48,"row_workers":graph.row_workers(),"parallel_row_operations":graph.backend_statistics().parallel_row_operations});
+        attach_multi_rank_json_fields(&mut ready, multi_metadata.as_ref());
+        return emit(&ready);
     }
     match mode {
         "forward" => forward(
@@ -308,6 +309,7 @@ fn select_row_workers(arguments: &mut Vec<String>) -> Result<Option<usize>> {
 struct MultiRankAdapterSelection {
     path: PathBuf,
     scale: f32,
+    execution_mode: MultiRankExecutionMode,
 }
 
 struct MultiRankMetadata {
@@ -315,6 +317,24 @@ struct MultiRankMetadata {
     max_rank: usize,
     target_count: usize,
     scale: f32,
+    execution_mode: MultiRankExecutionMode,
+    storage_bytes: usize,
+    execution_identity: String,
+}
+
+const fn execution_mode_label(mode: MultiRankExecutionMode) -> &'static str {
+    match mode {
+        MultiRankExecutionMode::Dense => "dense",
+        MultiRankExecutionMode::SparseA => "sparse-a",
+    }
+}
+
+fn attach_multi_rank_json_fields(record: &mut Value, multi_metadata: Option<&MultiRankMetadata>) {
+    if let Some(meta) = multi_metadata {
+        record["multiRankAdapterExecutionMode"] = json!(execution_mode_label(meta.execution_mode));
+        record["multiRankAdapterStorageBytes"] = json!(meta.storage_bytes);
+        record["multiRankAdapterExecutionIdentity"] = json!(meta.execution_identity);
+    }
 }
 
 struct ResidualDirectionSelection {
@@ -412,7 +432,8 @@ fn select_adapter_prefixes(
     Option<MultiRankAdapterSelection>,
     Option<ResidualDirectionSelection>,
 )> {
-    let mut multi_rank = None;
+    let mut multi_rank: Option<(PathBuf, f32)> = None;
+    let mut sparse_a = false;
     let mut residual = None;
     loop {
         match arguments.first().map(String::as_str) {
@@ -427,7 +448,14 @@ fn select_adapter_prefixes(
                 }
                 let (path, scale) = split_multi_rank_path_and_scale(&arguments[1])?;
                 arguments.drain(..2);
-                multi_rank = Some(MultiRankAdapterSelection { path, scale });
+                multi_rank = Some((path, scale));
+            }
+            Some("--multi-rank-adapter-sparse-a") => {
+                if sparse_a {
+                    return Err(reject("duplicate multi-rank sparse-a selection"));
+                }
+                arguments.drain(..1);
+                sparse_a = true;
             }
             Some("--residual-direction") => {
                 if residual.is_some() {
@@ -445,33 +473,35 @@ fn select_adapter_prefixes(
             _ => break,
         }
     }
-    Ok((multi_rank, residual))
+    if sparse_a && multi_rank.is_none() {
+        return Err(reject(
+            "--multi-rank-adapter-sparse-a requires --multi-rank-adapter",
+        ));
+    }
+    let execution_mode = if sparse_a {
+        MultiRankExecutionMode::SparseA
+    } else {
+        MultiRankExecutionMode::Dense
+    };
+    let multi_rank_selection = multi_rank.map(|(path, scale)| MultiRankAdapterSelection {
+        path,
+        scale,
+        execution_mode,
+    });
+    Ok((multi_rank_selection, residual))
 }
 
 #[cfg(test)]
 fn select_multi_rank_adapter(
     arguments: &mut Vec<String>,
 ) -> Result<Option<MultiRankAdapterSelection>> {
-    if arguments
-        .first()
-        .is_none_or(|argument| argument != "--multi-rank-adapter")
-    {
-        return Ok(None);
-    }
-    if arguments.len() < 2 {
+    let (multi_rank, residual) = select_adapter_prefixes(arguments)?;
+    if residual.is_some() {
         return Err(reject(
-            "multi-rank adapter requires an absolute path and optional ':scale'",
+            "unexpected residual direction in multi-rank adapter helper",
         ));
     }
-    let (path, scale) = split_multi_rank_path_and_scale(&arguments[1])?;
-    arguments.drain(..2);
-    if arguments
-        .first()
-        .is_some_and(|argument| argument == "--multi-rank-adapter")
-    {
-        return Err(reject("duplicate multi-rank adapter selection"));
-    }
-    Ok(Some(MultiRankAdapterSelection { path, scale }))
+    Ok(multi_rank)
 }
 
 fn hash_adapter_file(path: &Path) -> Result<(u64, String)> {
@@ -600,21 +630,25 @@ fn load_graph_with_all_adapters(
     report("weights-loaded", receipt, representation)?;
     let (multi_adapter, multi_metadata) = if let Some(selection) = multi_rank {
         let (bytes, sha256) = hash_adapter_file(&selection.path)?;
-        let loaded = MultiRankAdapter::load_verified(
+        let loaded = MultiRankAdapter::load_verified_with_mode(
             &model,
             &selection.path,
             bytes,
             &sha256,
             512 * 1024 * 1024,
             MultiRankPolicy::NpuFriendly,
+            selection.execution_mode,
         )?;
         let metadata = MultiRankMetadata {
             sha256,
             max_rank: loaded.max_rank(),
             target_count: loaded.target_count(),
             scale: selection.scale,
+            execution_mode: loaded.execution_mode(),
+            storage_bytes: loaded.storage_bytes(),
+            execution_identity: loaded.execution_identity().to_owned(),
         };
-        emit(&json!({
+        let mut loaded_event = json!({
             "event": "multi-rank-adapter-loaded",
             "weight_representation": representation.name(),
             "model_sha256": representation.model_sha256(),
@@ -623,7 +657,9 @@ fn load_graph_with_all_adapters(
             "multi_rank_max_rank": metadata.max_rank,
             "multi_rank_scale": metadata.scale,
             "multi_rank_scale_bits": format!("{:08x}", metadata.scale.to_bits()),
-        }))?;
+        });
+        attach_multi_rank_json_fields(&mut loaded_event, Some(&metadata));
+        emit(&loaded_event)?;
         (Some((loaded, selection.scale)), Some(metadata))
     } else {
         (None, None)
@@ -715,6 +751,7 @@ fn forward(
             record["multiRankAdapterSha256"] = json!(meta.sha256);
             record["multiRankAdapterScaleBits"] = json!(format!("{:08x}", meta.scale.to_bits()));
             record["multiRankAdapterMaxRank"] = json!(meta.max_rank);
+            attach_multi_rank_json_fields(&mut record, Some(meta));
         }
         emit(&record)?;
     }
@@ -786,6 +823,7 @@ fn attach_trajectory_multi_rank(record: &mut Value, multi_metadata: Option<&Mult
         record["multi_rank_adapter_sha256"] = json!(meta.sha256);
         record["multi_rank_max_rank"] = json!(meta.max_rank);
         record["multi_rank_scale_bits"] = json!(format!("{:08x}", meta.scale.to_bits()));
+        attach_multi_rank_json_fields(record, Some(meta));
     }
 }
 
@@ -1367,6 +1405,9 @@ mod tests {
                 max_rank: 6,
                 target_count: 12,
                 scale: 0.5,
+                execution_mode: super::MultiRankExecutionMode::SparseA,
+                storage_bytes: 1234,
+                execution_identity: "d".repeat(64),
             }),
         );
         assert_eq!(receipt["multi_rank_adapter_sha256"], "c".repeat(64));
@@ -1375,6 +1416,9 @@ mod tests {
             receipt["multi_rank_scale_bits"],
             format!("{:08x}", 0.5_f32.to_bits())
         );
+        assert_eq!(receipt["multiRankAdapterExecutionMode"], "sparse-a");
+        assert_eq!(receipt["multiRankAdapterStorageBytes"], 1234);
+        assert_eq!(receipt["multiRankAdapterExecutionIdentity"], "d".repeat(64));
 
         // Missing tail argument is rejected for timing/trajectory modes.
         assert!(
@@ -1534,6 +1578,78 @@ mod tests {
             "1,2,3".into(),
         ])?;
         assert!(matches!(probe, ParsedCommand::Mode { ref mode, .. } if mode == "direction-probe"));
+        Ok(())
+    }
+
+    #[test]
+    fn multi_rank_sparse_a_flag_requires_adapter_and_sets_execution_mode() -> Result<()> {
+        let model = std::env::temp_dir()
+            .join("model.gguf")
+            .to_string_lossy()
+            .into_owned();
+        let mr = std::env::temp_dir()
+            .join("daisyrose.gguf")
+            .to_string_lossy()
+            .into_owned();
+
+        // Sparse-A flag without --multi-rank-adapter must reject.
+        assert!(
+            parse_cli(vec![
+                "--multi-rank-adapter-sparse-a".into(),
+                "load".into(),
+                model.clone(),
+            ])
+            .is_err()
+        );
+
+        // Duplicate --multi-rank-adapter-sparse-a must reject.
+        assert!(
+            parse_cli(vec![
+                "--multi-rank-adapter".into(),
+                mr.clone(),
+                "--multi-rank-adapter-sparse-a".into(),
+                "--multi-rank-adapter-sparse-a".into(),
+                "load".into(),
+                model.clone(),
+            ])
+            .is_err()
+        );
+
+        // Sparse-A flag works with --multi-rank-adapter and attaches JSON fields cleanly.
+        let parsed = parse_cli(vec![
+            "--multi-rank-adapter".into(),
+            format!("{mr}:0.5"),
+            "--multi-rank-adapter-sparse-a".into(),
+            "load".into(),
+            model,
+        ])?;
+        match parsed {
+            ParsedCommand::Mode {
+                multi_rank_adapter: Some(sel),
+                ..
+            } => {
+                assert_eq!(sel.execution_mode, super::MultiRankExecutionMode::SparseA);
+                assert_eq!(sel.scale.to_bits(), 0.5_f32.to_bits());
+            }
+            _ => return Err(super::reject("expected parsed load with sparse-a adapter")),
+        }
+
+        let mut record = serde_json::json!({"event": "forward-step"});
+        super::attach_multi_rank_json_fields(
+            &mut record,
+            Some(&MultiRankMetadata {
+                sha256: "a".repeat(64),
+                max_rank: 4,
+                target_count: 2,
+                scale: 0.5,
+                execution_mode: super::MultiRankExecutionMode::SparseA,
+                storage_bytes: 512,
+                execution_identity: "e".repeat(64),
+            }),
+        );
+        assert_eq!(record["multiRankAdapterExecutionMode"], "sparse-a");
+        assert_eq!(record["multiRankAdapterStorageBytes"], 512);
+        assert_eq!(record["multiRankAdapterExecutionIdentity"], "e".repeat(64));
         Ok(())
     }
 }

@@ -267,6 +267,7 @@ pub(super) fn run(
             receipt.value["multiRankAdapterScaleBits"] =
                 json!(format!("{:08x}", meta.scale.to_bits()));
             receipt.value["multiRankAdapterMaxRank"] = json!(meta.max_rank);
+            super::attach_multi_rank_json_fields(&mut receipt.value, Some(&meta));
         }
         receipt.step("exact-model-and-profile-loaded")?;
         exercise(graph, &prompt, evidence, &mut receipt)

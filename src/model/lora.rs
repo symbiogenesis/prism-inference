@@ -4,7 +4,7 @@ use crate::Result;
 use crate::kernels::{MatvecBackend, MatvecScratch};
 
 mod multi_rank;
-pub use multi_rank::{MultiRankAdapter, MultiRankPolicy};
+pub use multi_rank::{MultiRankAdapter, MultiRankExecutionMode, MultiRankPolicy};
 mod residual_projection;
 pub use residual_projection::{
     ResidualProjection, ResidualProjectionConfig, ResidualProjectionSite, ResidualProjectionSites,

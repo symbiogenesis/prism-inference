@@ -37,6 +37,9 @@ struct Observation {
     executable_sha256: Option<String>,
     multi_rank_adapter_sha256: Option<String>,
     multi_rank_adapter_max_rank: Option<usize>,
+    multi_rank_adapter_execution_mode: Option<&'static str>,
+    multi_rank_adapter_storage_bytes: Option<usize>,
+    multi_rank_adapter_execution_identity: Option<String>,
     graph_identity: Option<String>,
     row_workers: Option<usize>,
     load_milliseconds: Option<f64>,
@@ -71,6 +74,9 @@ fn build_receipt(
         "multiRankAdapterSha256":observation.multi_rank_adapter_sha256,
         "multiRankAdapterMaxRank":observation.multi_rank_adapter_max_rank,
         "multiRankAdapterScaleBits":selection.multi_rank_adapter.map(|adapter| format!("{:08x}", adapter.scale.to_bits())),
+        "multiRankAdapterExecutionMode":observation.multi_rank_adapter_execution_mode,
+        "multiRankAdapterStorageBytes":observation.multi_rank_adapter_storage_bytes,
+        "multiRankAdapterExecutionIdentity":observation.multi_rank_adapter_execution_identity,
         "graphIdentity":observation.graph_identity,"backendRequested":selection.arguments[1],
         "requestedRowWorkers":selection.row_workers,"effectiveRowWorkers":observation.row_workers,
         "originalDeadlineUnixMilliseconds":selection.deadline_unix_milliseconds,
@@ -113,6 +119,10 @@ fn execute(selection: &Selection<'_>, observation: &mut Observation) -> Result<(
     if let Some(meta) = multi_meta {
         observation.multi_rank_adapter_sha256 = Some(meta.sha256);
         observation.multi_rank_adapter_max_rank = Some(meta.max_rank);
+        observation.multi_rank_adapter_execution_mode =
+            Some(super::execution_mode_label(meta.execution_mode));
+        observation.multi_rank_adapter_storage_bytes = Some(meta.storage_bytes);
+        observation.multi_rank_adapter_execution_identity = Some(meta.execution_identity);
     }
     observation.load_milliseconds = Some(started.elapsed().as_secs_f64() * 1000.0);
     observation.graph_identity = Some(graph.identity().to_owned());
@@ -262,6 +272,7 @@ mod tests {
         let multi_rank = MultiRankAdapterSelection {
             path: std::path::PathBuf::from("/private-dir/private-mr.gguf"),
             scale: 0.5,
+            execution_mode: bonsai_prism_runtime::model::lora::MultiRankExecutionMode::Dense,
         };
         let mr_selection = Selection {
             model: Path::new("private-model"),

@@ -1,0 +1,308 @@
+//! Coefficient-sparse `A` storage and binary64 reduction for [`MultiRankAdapter`].
+
+use bonsai_ternary::half_to_float;
+
+use super::hash_f32_le_chunks;
+use super::hash_u16_le_chunks;
+use crate::{
+    Result, invalid,
+    kernels::{
+        RowParallelism, lora_multi_b_scale_and_finish_f16, lora_multi_b_scale_and_finish_f32,
+        lora_multi_b_scale_and_finish_tokens_f16, lora_multi_b_scale_and_finish_tokens_f32,
+    },
+};
+
+const COMPACTED_GROUP_WIDTH: usize = 1024;
+const COMPACTED_GROUPS: usize = 17;
+
+/// Maximum `in_features` addressable by `u16` sparse coordinates (`0..=65_535`).
+pub(super) const MAX_SPARSE_A_IN_FEATURES: usize = 65_536;
+
+/// One rank row of zero-pruned `A` coefficients in strictly ascending coordinate order.
+#[derive(Clone)]
+pub(super) struct SparseARow {
+    pub(super) indices: Box<[u16]>,
+    pub(super) values: Box<[f32]>,
+}
+
+impl SparseARow {
+    pub(super) const fn retained_bytes(&self) -> usize {
+        self.indices.len() * size_of::<u16>() + self.values.len() * size_of::<f32>()
+    }
+}
+
+/// Dense `B` factor payload paired with [`SparseARow`] `A` storage.
+#[derive(Clone)]
+pub(super) enum DenseBStorage {
+    F16(Box<[u16]>),
+    F32(Box<[f32]>),
+}
+
+impl DenseBStorage {
+    pub(super) const fn kind_tag(&self) -> u8 {
+        match self {
+            Self::F16(_) => 3,
+            Self::F32(_) => 2,
+        }
+    }
+
+    pub(super) const fn retained_bytes(&self) -> usize {
+        match self {
+            Self::F16(values) => values.len() * size_of::<u16>(),
+            Self::F32(values) => values.len() * size_of::<f32>(),
+        }
+    }
+
+    pub(super) const fn elem_bytes(&self) -> usize {
+        match self {
+            Self::F16(_) => size_of::<u16>(),
+            Self::F32(_) => size_of::<f32>(),
+        }
+    }
+
+    pub(super) fn hash_into(&self, hasher: &mut bonsai_native_hash::Hasher) -> Result<()> {
+        match self {
+            Self::F16(values) => {
+                hasher.update(&u64::try_from(values.len())?.to_le_bytes())?;
+                hash_u16_le_chunks(hasher, values)
+            }
+            Self::F32(values) => {
+                hasher.update(&u64::try_from(values.len())?.to_le_bytes())?;
+                hash_f32_le_chunks(hasher, values)
+            }
+        }
+    }
+
+    pub(super) fn finish_single(
+        &self,
+        ranks: &[f32],
+        effective_scale: f32,
+        output: &mut [f32],
+        correction: &mut Vec<f32>,
+        parallelism: &RowParallelism,
+    ) -> Result<()> {
+        match self {
+            Self::F16(b) => lora_multi_b_scale_and_finish_f16(
+                b,
+                ranks,
+                effective_scale,
+                output,
+                correction,
+                parallelism,
+            ),
+            Self::F32(b) => lora_multi_b_scale_and_finish_f32(
+                b,
+                ranks,
+                effective_scale,
+                output,
+                correction,
+                parallelism,
+            ),
+        }
+    }
+
+    pub(super) fn finish_tokens(
+        &self,
+        ranks: &[f32],
+        rank: usize,
+        effective_scale: f32,
+        outputs: &mut [Vec<f32>],
+        correction: &mut Vec<f32>,
+        parallelism: &RowParallelism,
+    ) -> Result<()> {
+        match self {
+            Self::F16(b) => lora_multi_b_scale_and_finish_tokens_f16(
+                b,
+                ranks,
+                rank,
+                effective_scale,
+                outputs,
+                correction,
+                parallelism,
+            ),
+            Self::F32(b) => lora_multi_b_scale_and_finish_tokens_f32(
+                b,
+                ranks,
+                rank,
+                effective_scale,
+                outputs,
+                correction,
+                parallelism,
+            ),
+        }
+    }
+}
+
+fn try_build_sparse_a<T: Copy>(
+    a_elems: &[T],
+    elem_bytes: usize,
+    in_features: usize,
+    rank: usize,
+    to_f32: impl Fn(T) -> f32,
+) -> Result<Option<Box<[SparseARow]>>> {
+    if in_features > MAX_SPARSE_A_IN_FEATURES {
+        return Ok(None);
+    }
+    let dense_bytes = a_elems
+        .len()
+        .checked_mul(elem_bytes)
+        .ok_or_else(|| invalid("multi-rank LoRA A byte size overflow"))?;
+    let total_nnz = a_elems
+        .iter()
+        .filter(|&&elem| to_f32(elem) != 0.0)
+        .count();
+    let sparse_bytes = total_nnz
+        .checked_mul(size_of::<u16>() + size_of::<f32>())
+        .ok_or_else(|| invalid("sparse multi-rank LoRA A byte size overflow"))?;
+    if sparse_bytes >= dense_bytes {
+        return Ok(None);
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(rank)?;
+    for row_slice in a_elems.chunks_exact(in_features) {
+        let row_nnz = row_slice
+            .iter()
+            .filter(|&&elem| to_f32(elem) != 0.0)
+            .count();
+        let mut indices = Vec::new();
+        let mut values = Vec::new();
+        indices.try_reserve_exact(row_nnz)?;
+        values.try_reserve_exact(row_nnz)?;
+        for (col, &elem) in row_slice.iter().enumerate() {
+            let value = to_f32(elem);
+            if value != 0.0 {
+                indices.push(u16::try_from(col)?);
+                values.push(value);
+            }
+        }
+        rows.push(SparseARow {
+            indices: indices.into_boxed_slice(),
+            values: values.into_boxed_slice(),
+        });
+    }
+    Ok(Some(rows.into_boxed_slice()))
+}
+
+pub(super) fn try_build_sparse_a_f16(
+    a_bits: &[u16],
+    in_features: usize,
+    rank: usize,
+) -> Result<Option<Box<[SparseARow]>>> {
+    try_build_sparse_a(a_bits, size_of::<u16>(), in_features, rank, half_to_float)
+}
+
+pub(super) fn try_build_sparse_a_f32(
+    a_vals: &[f32],
+    in_features: usize,
+    rank: usize,
+) -> Result<Option<Box<[SparseARow]>>> {
+    try_build_sparse_a(a_vals, size_of::<f32>(), in_features, rank, |v| v)
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "Sparse A binary64 reduction explicitly rounds each rank scalar to binary32 before finiteness check."
+)]
+fn narrow_f64_to_f32(value: f64) -> Result<f32> {
+    let out = value as f32;
+    if !out.is_finite() {
+        return Err(invalid("non-finite sparse multi-rank LoRA A activation"));
+    }
+    Ok(out)
+}
+
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "Contract specifies accumulating selected products f64::from(value) * f64::from(input[index]) in ascending index order."
+)]
+fn sparse_dot_f64_to_f32(indices: &[u16], values: &[f32], input: &[f32]) -> Result<f32> {
+    let mut acc = 0.0_f64;
+    for (&index, &value) in indices.iter().zip(values.iter()) {
+        acc += f64::from(value) * f64::from(input[usize::from(index)]);
+    }
+    narrow_f64_to_f32(acc)
+}
+
+pub(super) fn eval_sparse_a_single(
+    a_rows: &[SparseARow],
+    input: &[f32],
+    ranks_out: &mut Vec<f32>,
+) -> Result<()> {
+    ranks_out.clear();
+    if ranks_out.capacity() < a_rows.len() {
+        ranks_out.try_reserve(a_rows.len() - ranks_out.capacity())?;
+    }
+    for row in a_rows {
+        match sparse_dot_f64_to_f32(&row.indices, &row.values, input) {
+            Ok(dot) => ranks_out.push(dot),
+            Err(err) => {
+                ranks_out.clear();
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn eval_sparse_a_tokens(
+    a_rows: &[SparseARow],
+    rank: usize,
+    inputs: &[&[f32]],
+    ranks_out: &mut Vec<f32>,
+) -> Result<()> {
+    let needed = inputs
+        .len()
+        .checked_mul(rank)
+        .ok_or_else(|| invalid("multi-rank LoRA rank buffer overflow"))?;
+    ranks_out.clear();
+    if ranks_out.capacity() < needed {
+        ranks_out.try_reserve(needed - ranks_out.capacity())?;
+    }
+    for &input in inputs {
+        for row in a_rows {
+            match sparse_dot_f64_to_f32(&row.indices, &row.values, input) {
+                Ok(dot) => ranks_out.push(dot),
+                Err(err) => {
+                    ranks_out.clear();
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn compact_sparse_a_rows(
+    old_rows: &[SparseARow],
+    omitted_groups: &[usize],
+) -> Result<Box<[SparseARow]>> {
+    let mut group_remap = [None; COMPACTED_GROUPS];
+    let mut new_group = 0_usize;
+    for (old_group, slot) in group_remap.iter_mut().enumerate() {
+        if !omitted_groups.contains(&old_group) {
+            *slot = Some(u16::try_from(new_group * COMPACTED_GROUP_WIDTH)?);
+            new_group += 1;
+        }
+    }
+    let group_width_u16 = u16::try_from(COMPACTED_GROUP_WIDTH)?;
+    let mut compacted = Vec::new();
+    compacted.try_reserve_exact(old_rows.len())?;
+    for old_row in old_rows {
+        let mut indices = Vec::new();
+        let mut values = Vec::new();
+        for (&idx, &val) in old_row.indices.iter().zip(old_row.values.iter()) {
+            let old_group = usize::from(idx) / COMPACTED_GROUP_WIDTH;
+            let offset = idx % group_width_u16;
+            if let Some(new_base) = group_remap[old_group] {
+                indices.push(new_base + offset);
+                values.push(val);
+            }
+        }
+        compacted.push(SparseARow {
+            indices: indices.into_boxed_slice(),
+            values: values.into_boxed_slice(),
+        });
+    }
+    Ok(compacted.into_boxed_slice())
+}

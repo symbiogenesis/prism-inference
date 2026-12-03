@@ -17,6 +17,13 @@ use crate::{
     model::{Model, Tensor},
 };
 
+mod sparse;
+
+use sparse::{
+    DenseBStorage, SparseARow, compact_sparse_a_rows, eval_sparse_a_single, eval_sparse_a_tokens,
+    try_build_sparse_a_f16, try_build_sparse_a_f32,
+};
+
 const MAX_MULTI_RANK: usize = 256;
 const MAX_MULTI_RANK_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const LORA_A_SUFFIX: &str = ".lora_a";
@@ -45,24 +52,70 @@ impl MultiRankPolicy {
     }
 }
 
+/// Execution and storage mode for multi-rank `LoRA` `A` factor projections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MultiRankExecutionMode {
+    /// Retains dense `A` matrices (`F16` or `F32`) and executes dense `A` kernels.
+    #[default]
+    Dense,
+    /// Prunes zero-valued `A` coefficients per rank row into ascending `(index, value)`
+    /// pairs when `in_features <= 65_536` and sparse storage reduces retained bytes,
+    /// accumulating `A` dot products in `f64` before rounding to `f32`.
+    SparseA,
+}
+
+impl MultiRankExecutionMode {
+    const fn identity_tag(self) -> &'static [u8] {
+        match self {
+            Self::Dense => b"dense-v1",
+            Self::SparseA => b"sparse-a-f64-v1",
+        }
+    }
+}
+
 #[derive(Clone)]
 enum MultiRankStorage {
-    F16 { a: Box<[u16]>, b: Box<[u16]> },
-    F32 { a: Box<[f32]>, b: Box<[f32]> },
+    F16 {
+        a: Box<[u16]>,
+        b: Box<[u16]>,
+    },
+    F32 {
+        a: Box<[f32]>,
+        b: Box<[f32]>,
+    },
+    SparseA {
+        a_rows: Box<[SparseARow]>,
+        b: DenseBStorage,
+    },
 }
 
 impl MultiRankStorage {
     const fn kind_tag(&self) -> u8 {
         match self {
-            Self::F16 { .. } => 1,
             Self::F32 { .. } => 0,
+            Self::F16 { .. } => 1,
+            Self::SparseA { b, .. } => b.kind_tag(),
         }
     }
 
-    const fn retained_bytes(&self) -> usize {
+    fn retained_bytes(&self) -> usize {
         match self {
             Self::F16 { a, b } => (a.len() + b.len()) * size_of::<u16>(),
             Self::F32 { a, b } => (a.len() + b.len()) * size_of::<f32>(),
+            Self::SparseA { a_rows, b } => {
+                let a_bytes: usize = a_rows.iter().map(SparseARow::retained_bytes).sum();
+                a_bytes + b.retained_bytes()
+            }
+        }
+    }
+
+    fn dense_equivalent_bytes(&self, in_features: usize, rank: usize) -> usize {
+        match self {
+            Self::F16 { .. } | Self::F32 { .. } => self.retained_bytes(),
+            Self::SparseA { b, .. } => rank
+                .saturating_mul(in_features)
+                .saturating_mul(b.elem_bytes())
+                .saturating_add(b.retained_bytes()),
         }
     }
 }
@@ -83,6 +136,7 @@ pub struct MultiRankAdapter {
     execution_identity: String,
     base_identity: String,
     policy: MultiRankPolicy,
+    execution_mode: MultiRankExecutionMode,
     alpha: f32,
     max_rank: usize,
     storage_bytes: usize,
@@ -128,7 +182,8 @@ impl MultiRankAdapter {
     /// Default memory ceiling for verified multi-rank adapter loading.
     pub const DEFAULT_MEMORY_LIMIT: usize = MAX_MULTI_RANK_MEMORY_BYTES;
 
-    /// Loads and verifies a GGUF multi-rank adapter from disk against `base`.
+    /// Loads and verifies a GGUF multi-rank adapter from disk against `base`
+    /// using [`MultiRankExecutionMode::Dense`].
     ///
     /// # Errors
     /// Rejects relative paths, zero byte counts, invalid hex SHA-256 digests,
@@ -143,22 +198,67 @@ impl MultiRankAdapter {
         memory_limit: usize,
         policy: MultiRankPolicy,
     ) -> Result<Self> {
+        Self::load_verified_with_mode(
+            base,
+            path,
+            expected_bytes,
+            expected_sha256,
+            memory_limit,
+            policy,
+            MultiRankExecutionMode::Dense,
+        )
+    }
+
+    /// Loads and verifies a GGUF multi-rank adapter from disk against `base`
+    /// with an explicit `A`-factor execution mode.
+    ///
+    /// # Errors
+    /// Rejects relative paths, zero byte counts, invalid hex SHA-256 digests,
+    /// file size/digest mismatches, malformed GGUF metadata or shapes,
+    /// nonfinite or overflowed F16/F32 weights, base shape mismatches, and
+    /// targets disallowed by `policy`.
+    pub fn load_verified_with_mode(
+        base: &Model,
+        path: &Path,
+        expected_bytes: u64,
+        expected_sha256: &str,
+        memory_limit: usize,
+        policy: MultiRankPolicy,
+        execution_mode: MultiRankExecutionMode,
+    ) -> Result<Self> {
         if !path.is_absolute() || expected_bytes == 0 || memory_limit == 0 {
             return Err(invalid(
                 "multi-rank adapter requires an absolute path, positive byte length, and memory limit",
             ));
         }
         let model = Model::load(path, expected_bytes, expected_sha256, memory_limit)?;
-        Self::from_model(base, &model, policy)
+        Self::from_model_with_mode(base, &model, policy, execution_mode)
     }
 
-    /// Validates and builds an immutable `MultiRankAdapter` from loaded GGUF models.
+    /// Validates and builds an immutable `MultiRankAdapter` from loaded GGUF models
+    /// using [`MultiRankExecutionMode::Dense`].
     ///
     /// # Errors
     /// Rejects non-adapter GGUFs, architecture mismatches, missing/mismatched
     /// alpha metadata, unpaired or unknown tensors, disallowed targets,
     /// shape/rank violations, mixed encodings within a target, and nonfinite weights.
     pub fn from_model(base: &Model, adapter: &Model, policy: MultiRankPolicy) -> Result<Self> {
+        Self::from_model_with_mode(base, adapter, policy, MultiRankExecutionMode::Dense)
+    }
+
+    /// Validates and builds an immutable `MultiRankAdapter` from loaded GGUF models
+    /// with an explicit `A`-factor execution mode.
+    ///
+    /// # Errors
+    /// Rejects non-adapter GGUFs, architecture mismatches, missing/mismatched
+    /// alpha metadata, unpaired or unknown tensors, disallowed targets,
+    /// shape/rank violations, mixed encodings within a target, and nonfinite weights.
+    pub fn from_model_with_mode(
+        base: &Model,
+        adapter: &Model,
+        policy: MultiRankPolicy,
+        execution_mode: MultiRankExecutionMode,
+    ) -> Result<Self> {
         validate_metadata(base, adapter)?;
         let alpha = resolve_lora_alpha(adapter)?;
         let pairs = collect_lora_pairs(adapter)?;
@@ -168,7 +268,8 @@ impl MultiRankAdapter {
         let mut storage_bytes = 0_usize;
         for (target_name, (a_tensor, b_tensor)) in pairs {
             validate_target_name(target_name, policy)?;
-            let target = parse_target_pair(base, target_name, a_tensor, b_tensor, alpha)?;
+            let target =
+                parse_target_pair(base, target_name, a_tensor, b_tensor, alpha, execution_mode)?;
             max_rank = max_rank.max(target.rank);
             storage_bytes = storage_bytes
                 .checked_add(target.storage.retained_bytes())
@@ -181,14 +282,20 @@ impl MultiRankAdapter {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let (lookup_slots, lookup_mask) = build_target_index(&targets)?;
-        let execution_identity =
-            compute_execution_identity(&base.identity, policy, alpha, &targets)?;
+        let execution_identity = compute_execution_identity(
+            &base.identity,
+            policy,
+            execution_mode,
+            alpha,
+            &targets,
+        )?;
 
         Ok(Self {
             identity: adapter.identity.clone(),
             execution_identity,
             base_identity: base.identity.clone(),
             policy,
+            execution_mode,
             alpha,
             max_rank,
             storage_bytes,
@@ -223,6 +330,12 @@ impl MultiRankAdapter {
         self.policy
     }
 
+    /// Returns the configured `A`-factor execution mode for this adapter.
+    #[must_use]
+    pub const fn execution_mode(&self) -> MultiRankExecutionMode {
+        self.execution_mode
+    }
+
     /// Returns the verified artifact identity string (lowercase hex SHA-256).
     #[must_use]
     pub fn identity(&self) -> &str {
@@ -231,7 +344,7 @@ impl MultiRankAdapter {
 
     /// Canonical content-addressed execution identity bound into graph checkpoints.
     #[must_use]
-    pub(crate) fn execution_identity(&self) -> &str {
+    pub fn execution_identity(&self) -> &str {
         &self.execution_identity
     }
 
@@ -257,6 +370,18 @@ impl MultiRankAdapter {
     #[must_use]
     pub const fn storage_bytes(&self) -> usize {
         self.storage_bytes
+    }
+
+    /// Equivalent dense factor bytes across all loaded target matrices.
+    #[must_use]
+    pub fn dense_equivalent_storage_bytes(&self) -> usize {
+        self.targets.iter().fold(0_usize, |acc, (_, target)| {
+            acc.saturating_add(
+                target
+                    .storage
+                    .dense_equivalent_bytes(target.in_features, target.rank),
+            )
+        })
     }
 
     #[inline]
@@ -353,6 +478,9 @@ impl MultiRankAdapter {
                 MultiRankStorage::F32 { a, .. } => {
                     *a = compact_multi_a_rows(a, entry.rank, omitted_groups)?;
                 }
+                MultiRankStorage::SparseA { a_rows, .. } => {
+                    *a_rows = compact_sparse_a_rows(a_rows, omitted_groups)?;
+                }
             }
             entry.in_features = new_in_features;
         }
@@ -366,6 +494,7 @@ impl MultiRankAdapter {
         compacted.execution_identity = compute_execution_identity(
             &compacted.base_identity,
             compacted.policy,
+            compacted.execution_mode,
             compacted.alpha,
             &compacted.targets,
         )?;
@@ -434,6 +563,16 @@ impl MultiRankAdapter {
                 )?;
                 lora_multi_b_scale_and_finish_f32(
                     b,
+                    &scratch.multi_ranks,
+                    effective_scale,
+                    output,
+                    &mut scratch.correction,
+                    parallelism,
+                )?;
+            }
+            MultiRankStorage::SparseA { a_rows, b } => {
+                eval_sparse_a_single(a_rows, input, &mut scratch.multi_ranks)?;
+                b.finish_single(
                     &scratch.multi_ranks,
                     effective_scale,
                     output,
@@ -540,6 +679,17 @@ impl MultiRankAdapter {
                     parallelism,
                 )?;
             }
+            MultiRankStorage::SparseA { a_rows, b } => {
+                eval_sparse_a_tokens(a_rows, entry.rank, input_refs, &mut scratch.multi_ranks)?;
+                b.finish_tokens(
+                    &scratch.multi_ranks,
+                    entry.rank,
+                    effective_scale,
+                    outputs,
+                    &mut scratch.correction,
+                    parallelism,
+                )?;
+            }
         }
         Ok(())
     }
@@ -622,6 +772,7 @@ fn parse_target_pair(
     a_tensor: &Tensor,
     b_tensor: &Tensor,
     alpha: f32,
+    execution_mode: MultiRankExecutionMode,
 ) -> Result<MultiRankTarget> {
     let base_tensor = base.tensors.get(target_name).ok_or_else(|| {
         invalid(format!(
@@ -673,14 +824,34 @@ fn parse_target_pair(
         .checked_mul(rank)
         .ok_or_else(|| invalid("multi-rank LoRA B element count overflow"))?;
     let storage = match a_tensor.kind {
-        1 => MultiRankStorage::F16 {
-            a: decode_f16_slice(a_tensor, a_elems, target_name)?,
-            b: decode_f16_slice(b_tensor, b_elems, target_name)?,
-        },
-        0 => MultiRankStorage::F32 {
-            a: decode_f32_slice(a_tensor, a_elems, target_name)?,
-            b: decode_f32_slice(b_tensor, b_elems, target_name)?,
-        },
+        1 => {
+            let a = decode_f16_slice(a_tensor, a_elems, target_name)?;
+            let b = decode_f16_slice(b_tensor, b_elems, target_name)?;
+            if execution_mode == MultiRankExecutionMode::SparseA
+                && let Some(a_rows) = try_build_sparse_a_f16(&a, in_features, rank)?
+            {
+                MultiRankStorage::SparseA {
+                    a_rows,
+                    b: DenseBStorage::F16(b),
+                }
+            } else {
+                MultiRankStorage::F16 { a, b }
+            }
+        }
+        0 => {
+            let a = decode_f32_slice(a_tensor, a_elems, target_name)?;
+            let b = decode_f32_slice(b_tensor, b_elems, target_name)?;
+            if execution_mode == MultiRankExecutionMode::SparseA
+                && let Some(a_rows) = try_build_sparse_a_f32(&a, in_features, rank)?
+            {
+                MultiRankStorage::SparseA {
+                    a_rows,
+                    b: DenseBStorage::F32(b),
+                }
+            } else {
+                MultiRankStorage::F32 { a, b }
+            }
+        }
         kind => {
             return Err(invalid(format!(
                 "unsupported multi-rank adapter encoding {kind} for {target_name}"
@@ -869,6 +1040,7 @@ fn hash_f32_le_chunks(hasher: &mut bonsai_native_hash::Hasher, values: &[f32]) -
 fn compute_execution_identity(
     base_identity: &str,
     policy: MultiRankPolicy,
+    execution_mode: MultiRankExecutionMode,
     alpha: f32,
     targets: &[(String, MultiRankTarget)],
 ) -> Result<String> {
@@ -876,6 +1048,7 @@ fn compute_execution_identity(
     hash_len_bytes(&mut hasher, IDENTITY_DOMAIN)?;
     hash_len_bytes(&mut hasher, base_identity.as_bytes())?;
     hash_len_bytes(&mut hasher, policy.identity_tag())?;
+    hash_len_bytes(&mut hasher, execution_mode.identity_tag())?;
     hasher.update(&alpha.to_bits().to_le_bytes())?;
     hasher.update(&u64::try_from(targets.len())?.to_le_bytes())?;
     for (name, target) in targets {
@@ -896,6 +1069,15 @@ fn compute_execution_identity(
                 hash_f32_le_chunks(&mut hasher, a)?;
                 hasher.update(&u64::try_from(b.len())?.to_le_bytes())?;
                 hash_f32_le_chunks(&mut hasher, b)?;
+            }
+            MultiRankStorage::SparseA { a_rows, b } => {
+                hasher.update(&u64::try_from(a_rows.len())?.to_le_bytes())?;
+                for row in a_rows {
+                    hasher.update(&u64::try_from(row.indices.len())?.to_le_bytes())?;
+                    hash_u16_le_chunks(&mut hasher, &row.indices)?;
+                    hash_f32_le_chunks(&mut hasher, &row.values)?;
+                }
+                b.hash_into(&mut hasher)?;
             }
         }
     }
@@ -1449,6 +1631,254 @@ mod tests {
 
         let benign = build_adapter("tokenizer_note", "non-prefixed metadata remains allowed");
         assert!(MultiRankAdapter::from_model(&base, &benign, MultiRankPolicy::NpuFriendly).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_a_mode_executes_f64_reduction_bypasses_zero_and_reports_bytes() -> Result<()> {
+        use super::{MultiRankExecutionMode, MultiRankStorage};
+
+        let target = "blk.0.attn_q.weight";
+        let in_features = 16_usize;
+        let out_features = 3_usize;
+        let rank = 2_usize;
+        let base = base_model(&[(target, [in_features, out_features])]);
+
+        // Sparse F32 A (2 nonzeros per rank out of 16 -> 4 * 6 = 24 B < 32 * 4 = 128 B).
+        // Rank 0 tests f64 cancellation: 1e8 + 1.0 - 1e8 == 1.0 in f64 (0.0 in f32).
+        let mut a_f32 = vec![0.0_f32; rank * in_features];
+        a_f32[0] = 100_000_000.0;
+        a_f32[3] = 1.0;
+        a_f32[7] = -100_000_000.0;
+        a_f32[in_features + 2] = 0.5;
+        a_f32[in_features + 11] = -0.25;
+        let b_f32 = [2.0_f32, -4.0, 0.5, 1.0, -1.0, 3.0];
+        let adapter_f32_model = Model {
+            identity: "e".repeat(64),
+            metadata: adapter_metadata(2.0), // scaling = 2.0 / 2 = 1.0
+            tensors: BTreeMap::from([
+                (
+                    format!("{target}.lora_a"),
+                    f32_tensor(&format!("{target}.lora_a"), &[in_features, rank], &a_f32),
+                ),
+                (
+                    format!("{target}.lora_b"),
+                    f32_tensor(&format!("{target}.lora_b"), &[rank, out_features], &b_f32),
+                ),
+            ]),
+        };
+
+        let dense = MultiRankAdapter::from_model(
+            &base,
+            &adapter_f32_model,
+            MultiRankPolicy::NpuFriendly,
+        )?;
+        let sparse = MultiRankAdapter::from_model_with_mode(
+            &base,
+            &adapter_f32_model,
+            MultiRankPolicy::NpuFriendly,
+            MultiRankExecutionMode::SparseA,
+        )?;
+        assert_eq!(dense.execution_mode(), MultiRankExecutionMode::Dense);
+        assert_eq!(sparse.execution_mode(), MultiRankExecutionMode::SparseA);
+        assert_eq!(dense.storage_bytes(), dense.dense_equivalent_storage_bytes());
+        assert_eq!(
+            sparse.dense_equivalent_storage_bytes(),
+            dense.storage_bytes()
+        );
+        assert_eq!(sparse.storage_bytes(), 5 * 6 + 6 * 4);
+        assert!(sparse.storage_bytes() < sparse.dense_equivalent_storage_bytes());
+        assert_ne!(sparse.execution_identity(), dense.execution_identity());
+        assert!(matches!(
+            sparse.lookup_target(target).map(|t| &t.storage),
+            Some(MultiRankStorage::SparseA { .. })
+        ));
+
+        let input: Vec<f32> = (0..in_features)
+            .map(|i| match i {
+                0 | 3 | 7 => 1.0,
+                2 => 4.0,
+                11 => 8.0,
+                _ => 0.125,
+            })
+            .collect();
+        let mut scratch = Scratch::new(MatvecBackend::Scalar, false);
+
+        // Scale 0.0 preserves signed zero bits untouched.
+        let mut out_zero = [-0.0_f32, 2.5, -1.5];
+        sparse.linear(target, &input, 0.0, &mut out_zero, &mut scratch)?;
+        assert_eq!(out_zero[0].to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(out_zero[1].to_bits(), 2.5_f32.to_bits());
+        assert_eq!(out_zero[2].to_bits(), (-1.5_f32).to_bits());
+
+        // Rank activations in f64: r0 = 1e8 + 1.0 - 1e8 = 1.0, r1 = 0.5*4 - 0.25*8 = 0.0.
+        let mut out_single = [10.0_f32, -2.0, 5.0];
+        sparse.linear(target, &input, 1.0, &mut out_single, &mut scratch)?;
+        assert_eq!(out_single, [12.0, -1.5, 4.0]);
+
+        // Batched linear_tokens matches single-token bits identically.
+        let inputs = vec![input, vec![0.0_f32; in_features]];
+        let mut out_batch = vec![vec![10.0_f32, -2.0, 5.0], vec![1.0_f32, 2.0, 3.0]];
+        sparse.linear_tokens(target, &inputs, 1.0, &mut out_batch, &mut scratch)?;
+        assert_eq!(
+            out_batch[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            out_single.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(out_batch[1], [1.0, 2.0, 3.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_a_falls_back_when_unprofitable_or_oversized_and_keeps_mode_identity() -> Result<()> {
+        use super::{MultiRankExecutionMode, MultiRankStorage};
+
+        // Case 1: dense nonzeros (unprofitable) -> falls back to Dense storage per target,
+        // yet retains SparseA execution_mode and distinct execution_identity.
+        let target = "blk.0.attn_q.weight";
+        let base_small = base_model(&[(target, [8, 2])]);
+        let model_dense = Model {
+            identity: "f".repeat(64),
+            metadata: adapter_metadata(2.0),
+            tensors: BTreeMap::from([
+                (
+                    format!("{target}.lora_a"),
+                    f16_tensor(&format!("{target}.lora_a"), &[8, 2], &[0.5; 16]),
+                ),
+                (
+                    format!("{target}.lora_b"),
+                    f16_tensor(&format!("{target}.lora_b"), &[2, 2], &[0.25; 4]),
+                ),
+            ]),
+        };
+        let dense = MultiRankAdapter::from_model(
+            &base_small,
+            &model_dense,
+            MultiRankPolicy::NpuFriendly,
+        )?;
+        let fallback = MultiRankAdapter::from_model_with_mode(
+            &base_small,
+            &model_dense,
+            MultiRankPolicy::NpuFriendly,
+            MultiRankExecutionMode::SparseA,
+        )?;
+        assert_eq!(fallback.execution_mode(), MultiRankExecutionMode::SparseA);
+        assert_eq!(
+            fallback.storage_bytes(),
+            fallback.dense_equivalent_storage_bytes()
+        );
+        assert!(matches!(
+            fallback.lookup_target(target).map(|t| &t.storage),
+            Some(MultiRankStorage::F16 { .. })
+        ));
+        assert_ne!(fallback.execution_identity(), dense.execution_identity());
+
+        // Case 2: in_features > 65_536 -> falls back to dense even when completely zero.
+        let wide_in = 65_537_usize;
+        let base_wide = base_model(&[(target, [wide_in, 2])]);
+        let model_wide = Model {
+            identity: "g".repeat(64),
+            metadata: adapter_metadata(2.0),
+            tensors: BTreeMap::from([
+                (
+                    format!("{target}.lora_a"),
+                    f32_tensor(&format!("{target}.lora_a"), &[wide_in, 1], &vec![0.0; wide_in]),
+                ),
+                (
+                    format!("{target}.lora_b"),
+                    f32_tensor(&format!("{target}.lora_b"), &[1, 2], &[0.25; 2]),
+                ),
+            ]),
+        };
+        let wide_fallback = MultiRankAdapter::from_model_with_mode(
+            &base_wide,
+            &model_wide,
+            MultiRankPolicy::NpuFriendly,
+            MultiRankExecutionMode::SparseA,
+        )?;
+        assert_eq!(
+            wide_fallback.execution_mode(),
+            MultiRankExecutionMode::SparseA
+        );
+        assert!(matches!(
+            wide_fallback.lookup_target(target).map(|t| &t.storage),
+            Some(MultiRankStorage::F32 { .. })
+        ));
+        assert_eq!(
+            wide_fallback.storage_bytes(),
+            wide_fallback.dense_equivalent_storage_bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_a_compact_ffn_down_layers_reindexes_and_matches_zeroed_uncompacted() -> Result<()> {
+        use super::{MultiRankExecutionMode, MultiRankStorage};
+
+        let in_features = 17_408_usize;
+        let out_features = 4_usize;
+        let rank = 2_usize;
+        let down_name = "blk.0.ffn_down.weight";
+        let base = base_model(&[(down_name, [in_features, out_features])]);
+
+        let mut a_vals = vec![0.0_f32; rank * in_features];
+        for g in 0..17_usize {
+            a_vals[g * 1024 + (g * 17) % 1024] = if g % 2 == 0 { 0.5 } else { -0.25 };
+            a_vals[in_features + g * 1024 + (g * 31 + 5) % 1024] = 0.125;
+        }
+        let b_vals = [0.5_f32, -0.25, 0.125, -0.375, 0.25, 0.5, -0.125, 0.75];
+        let f16_model = Model {
+            metadata: adapter_metadata(2.0),
+            tensors: BTreeMap::from([
+                (
+                    format!("{down_name}.lora_a"),
+                    f16_tensor(&format!("{down_name}.lora_a"), &[in_features, rank], &a_vals),
+                ),
+                (
+                    format!("{down_name}.lora_b"),
+                    f16_tensor(&format!("{down_name}.lora_b"), &[rank, out_features], &b_vals),
+                ),
+            ]),
+            identity: "mr-sparse-compact-f16".into(),
+        };
+
+        let sparse = MultiRankAdapter::from_model_with_mode(
+            &base,
+            &f16_model,
+            MultiRankPolicy::NpuFriendly,
+            MultiRankExecutionMode::SparseA,
+        )?;
+        assert!(matches!(
+            sparse.lookup_target(down_name).map(|t| &t.storage),
+            Some(MultiRankStorage::SparseA { .. })
+        ));
+        let omitted = [0_usize, 4, 10, 16];
+        let compacted = sparse.compact_ffn_down_layers(&[(0, &omitted)])?;
+        assert_eq!(compacted.execution_mode(), MultiRankExecutionMode::SparseA);
+        assert!(compacted.storage_bytes() < sparse.storage_bytes());
+        assert!(compacted.storage_bytes() < compacted.dense_equivalent_storage_bytes());
+        assert_ne!(compacted.execution_identity(), sparse.execution_identity());
+
+        let mut full_input: Vec<f32> = (0..in_features)
+            .map(|i| [-0.5_f32, 1.25, -0.75, 0.25, 0.125][i % 5])
+            .collect();
+        let mut comp_input = Vec::new();
+        for g in 0..17 {
+            if omitted.contains(&g) {
+                full_input[g * 1024..(g + 1) * 1024].fill(0.0);
+            } else {
+                comp_input.extend_from_slice(&full_input[g * 1024..(g + 1) * 1024]);
+            }
+        }
+        let mut s0 = Scratch::new(MatvecBackend::Scalar, true);
+        let mut s1 = Scratch::new(MatvecBackend::Scalar, true);
+        let mut out0 = vec![0.5_f32; out_features];
+        let mut out1 = out0.clone();
+        sparse.linear(down_name, &full_input, 1.0, &mut out0, &mut s0)?;
+        compacted.linear(down_name, &comp_input, 1.0, &mut out1, &mut s1)?;
+        assert_eq!(
+            out0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            out1.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
         Ok(())
     }
 }

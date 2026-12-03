@@ -6,7 +6,10 @@
 
 use std::{fs::File, io::Read as _, path::Path};
 
-use super::hash_len_bytes;
+use super::{
+    hash_len_bytes,
+    residual_steering::{ResidualSteeringBundle, STEERING_V2_MAGIC},
+};
 use crate::{Result, invalid};
 
 const IDENTITY_DOMAIN: &[u8] = b"prism.residual_projection.v1";
@@ -108,6 +111,8 @@ pub struct ResidualProjectionConfig {
     pub layer_max: Option<usize>,
     /// Residual writer families selected for projection.
     pub sites: ResidualProjectionSites,
+    /// Optional rectified half-space threshold in finite `0.0..=1000.0` (v1 only).
+    pub threshold: Option<f32>,
 }
 
 impl Default for ResidualProjectionConfig {
@@ -126,15 +131,18 @@ impl ResidualProjectionConfig {
             layer_min: None,
             layer_max: None,
             sites: ResidualProjectionSites::ALL,
+            threshold: None,
         }
     }
 
-    /// Validates finite scale bounds (`0.0..=2.0`) and layer bounds against `num_layers`.
+    /// Validates finite scale bounds (`0.0..=2.0`), optional threshold (`0.0..=1000.0`),
+    /// and layer bounds against `num_layers`.
     ///
-    /// Normalizes `-0.0` to `+0.0`.
+    /// Normalizes `-0.0` to `+0.0` in `alpha` and `threshold`.
     ///
     /// # Errors
-    /// Rejects nonfinite/out-of-range scales, out-of-range layer indices, or inverted bounds.
+    /// Rejects nonfinite/out-of-range scales or thresholds, out-of-range layer indices,
+    /// or inverted bounds.
     pub fn validate(mut self, num_layers: usize) -> Result<Self> {
         if !self.alpha.is_finite() || !(0.0..=2.0).contains(&self.alpha) {
             return Err(invalid(
@@ -143,6 +151,16 @@ impl ResidualProjectionConfig {
         }
         if self.alpha == 0.0 {
             self.alpha = 0.0;
+        }
+        if let Some(tau) = self.threshold {
+            if !tau.is_finite() || !(0.0..=1000.0).contains(&tau) {
+                return Err(invalid(
+                    "residual projection threshold must be finite and within 0..=1000",
+                ));
+            }
+            if tau == 0.0 {
+                self.threshold = Some(0.0);
+            }
         }
         if let Some(lo) = self.layer_min
             && lo >= num_layers
@@ -206,13 +224,22 @@ impl ResidualProjectionConfig {
     }
 }
 
-/// Verified immutable unit direction vector for runtime residual projection.
+#[derive(Clone)]
+enum Payload {
+    SingleV1 {
+        direction: Box<[f32]>,
+        d_norm_sq: f64,
+        raw_sha256: String,
+        execution_identity: String,
+    },
+    BundleV2(ResidualSteeringBundle),
+}
+
+/// Verified immutable unit direction vector (v1) or multi-direction bundle (v2)
+/// for runtime residual steering.
 #[derive(Clone)]
 pub struct ResidualProjection {
-    direction: Box<[f32]>,
-    d_norm_sq: f64,
-    raw_sha256: String,
-    execution_identity: String,
+    payload: Payload,
 }
 
 impl ResidualProjection {
@@ -266,7 +293,66 @@ impl ResidualProjection {
             ));
         }
         let projection = Self::from_bytes(&bytes, expected_dim)?;
-        if projection.raw_sha256 != expected_sha256 {
+        if projection.raw_sha256() != expected_sha256 {
+            return Err(invalid(
+                "residual projection SHA-256 digest mismatch against pinned lock",
+            ));
+        }
+        Ok(projection)
+    }
+
+    /// Reads, verifies SHA-256 and exact byte length, and auto-detects v1 raw direction
+    /// vs `SB2STR02` multi-direction bundle files.
+    ///
+    /// # Errors
+    /// Rejects non-absolute paths, zero dimensions/layer counts, invalid SHA-256 hex
+    /// digests, byte length or digest mismatches, malformed payloads, or model
+    /// dimension/layer count mismatches.
+    pub fn from_file_verified_auto(
+        path: &Path,
+        expected_bytes: u64,
+        expected_sha256: &str,
+        expected_dim: usize,
+        num_layers: usize,
+    ) -> Result<Self> {
+        if !path.is_absolute() || expected_dim == 0 || num_layers == 0 {
+            return Err(invalid(
+                "residual projection requires an absolute path, nonzero width, and nonzero layer count",
+            ));
+        }
+        if expected_sha256.len() != 64
+            || !expected_sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(invalid(
+                "residual projection expected_sha256 must be lowercase 64-hex",
+            ));
+        }
+        let expected_len = usize::try_from(expected_bytes)
+            .map_err(|_| invalid("residual projection expected_bytes exceeds addressable range"))?;
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        if metadata.len() != expected_bytes {
+            return Err(invalid(
+                "residual projection file length does not match expected_bytes",
+            ));
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(
+            expected_len
+                .checked_add(1)
+                .ok_or_else(|| invalid("residual projection byte length overflow"))?,
+        )?;
+        let mut limited = file.take(expected_bytes.saturating_add(1));
+        limited.read_to_end(&mut bytes)?;
+        if bytes.len() != expected_len {
+            return Err(invalid(
+                "residual projection read length does not match expected_bytes",
+            ));
+        }
+        let projection = Self::from_bytes_auto(&bytes, expected_dim, num_layers)?;
+        if projection.raw_sha256() != expected_sha256 {
             return Err(invalid(
                 "residual projection SHA-256 digest mismatch against pinned lock",
             ));
@@ -329,41 +415,118 @@ impl ResidualProjection {
         let execution_identity = hex::encode(id_hasher.finish()?);
 
         Ok(Self {
-            direction: direction.into_boxed_slice(),
-            d_norm_sq,
-            raw_sha256,
-            execution_identity,
+            payload: Payload::SingleV1 {
+                direction: direction.into_boxed_slice(),
+                d_norm_sq,
+                raw_sha256,
+                execution_identity,
+            },
         })
+    }
+
+    /// Parses either an `SB2STR02` multi-direction bundle (when prefixed with `b"SB2STR02"`)
+    /// or a raw v1 F32 unit direction vector.
+    ///
+    /// # Errors
+    /// Rejects zero dimensions/layer counts, malformed v1/v2 payloads, or mismatched
+    /// model `expected_dim` / `num_layers`.
+    pub fn from_bytes_auto(bytes: &[u8], expected_dim: usize, num_layers: usize) -> Result<Self> {
+        if expected_dim == 0 || num_layers == 0 {
+            return Err(invalid(
+                "residual projection requires nonzero dimension and layer count",
+            ));
+        }
+        if bytes.starts_with(STEERING_V2_MAGIC) {
+            let bundle = ResidualSteeringBundle::from_bytes(bytes)?;
+            if bundle.dim() != expected_dim {
+                return Err(invalid(
+                    "SB2STR02 bundle dim does not match model embedding width",
+                ));
+            }
+            if bundle.num_layers() != num_layers {
+                return Err(invalid(
+                    "SB2STR02 bundle num_layers does not match model layer count",
+                ));
+            }
+            return Ok(Self {
+                payload: Payload::BundleV2(bundle),
+            });
+        }
+        Self::from_bytes(bytes, expected_dim)
     }
 
     /// Vector width matching model embedding dimension.
     #[must_use]
     pub const fn dim(&self) -> usize {
-        self.direction.len()
+        match &self.payload {
+            Payload::SingleV1 { direction, .. } => direction.len(),
+            Payload::BundleV2(bundle) => bundle.dim(),
+        }
     }
 
-    /// Validated F32 unit direction slice.
+    /// Validated F32 unit direction slice (empty for v2 multi-direction bundles).
     #[must_use]
     pub const fn direction(&self) -> &[f32] {
-        &self.direction
+        match &self.payload {
+            Payload::SingleV1 { direction, .. } => direction,
+            Payload::BundleV2(_) => &[],
+        }
     }
 
-    /// Precomputed `||d||_2^2` in `f64` for norm-preserving rescaling.
+    /// Precomputed `||d||_2^2` in `f64` for norm-preserving rescaling (`0.0` for v2 bundles).
     #[must_use]
     pub const fn d_norm_sq(&self) -> f64 {
-        self.d_norm_sq
+        match &self.payload {
+            Payload::SingleV1 { d_norm_sq, .. } => *d_norm_sq,
+            Payload::BundleV2(_) => 0.0,
+        }
     }
 
-    /// Lowercase 64-hex SHA-256 digest of the raw direction bytes.
+    /// Returns `true` if this artifact is a v2 `SB2STR02` multi-direction bundle.
+    #[must_use]
+    pub const fn is_bundle_v2(&self) -> bool {
+        matches!(self.payload, Payload::BundleV2(_))
+    }
+
+    /// Returns the underlying v2 steering bundle when [`Self::is_bundle_v2`] is `true`.
+    #[must_use]
+    pub const fn bundle(&self) -> Option<&ResidualSteeringBundle> {
+        match &self.payload {
+            Payload::SingleV1 { .. } => None,
+            Payload::BundleV2(bundle) => Some(bundle),
+        }
+    }
+
+    /// Returns `true` when this artifact targets `(layer_idx, site)`.
+    ///
+    /// Always `true` for v1 single-direction vectors (gated solely by config);
+    /// checks the bundle's per-layer entry and site mask for v2 bundles.
+    #[must_use]
+    pub fn applies_to_layer(&self, layer_idx: usize, site: ResidualProjectionSite) -> bool {
+        match &self.payload {
+            Payload::SingleV1 { .. } => true,
+            Payload::BundleV2(bundle) => bundle.applies_to_layer(layer_idx, site),
+        }
+    }
+
+    /// Lowercase 64-hex SHA-256 digest of the raw artifact bytes.
     #[must_use]
     pub fn raw_sha256(&self) -> &str {
-        &self.raw_sha256
+        match &self.payload {
+            Payload::SingleV1 { raw_sha256, .. } => raw_sha256,
+            Payload::BundleV2(bundle) => bundle.raw_sha256(),
+        }
     }
 
     /// Domain-separated SHA-256 identity bound into decoder checkpoints.
     #[must_use]
     pub fn execution_identity(&self) -> &str {
-        &self.execution_identity
+        match &self.payload {
+            Payload::SingleV1 {
+                execution_identity, ..
+            } => execution_identity,
+            Payload::BundleV2(bundle) => bundle.execution_identity(),
+        }
     }
 
     /// Applies `y' = y - alpha * (y . d) * d` in-place (and exact norm rescaling if requested).
@@ -371,24 +534,72 @@ impl ResidualProjection {
     /// Returns immediately without touching `y` when `alpha == 0.0` (bit-exact identity).
     ///
     /// # Errors
-    /// Rejects nonfinite/out-of-range `alpha`, slice length mismatches, or nonfinite outputs.
+    /// Rejects v2 bundles, nonfinite/out-of-range `alpha`, slice length mismatches, or nonfinite outputs.
     pub fn apply_in_place(&self, y: &mut [f32], alpha: f32, norm_preserving: bool) -> Result<()> {
+        self.apply_in_place_with_threshold(y, alpha, norm_preserving, None)
+    }
+
+    /// Applies v1 single-direction projection with optional rectified half-space `threshold`.
+    ///
+    /// When `threshold` is `None`, executes the exact original v1 path (`0-ULP` identical).
+    /// When `threshold` is `Some(tau)`, returns immediately without touching `y` if
+    /// `(y . d) <= tau`, otherwise subtracts `alpha * ((y . d) - tau) * d` (plus F64
+    /// norm preservation if requested).
+    ///
+    /// # Errors
+    /// Rejects v2 bundles, nonfinite/out-of-range `alpha` or `threshold`, slice length
+    /// mismatches, or nonfinite inputs/outputs.
+    pub fn apply_in_place_with_threshold(
+        &self,
+        y: &mut [f32],
+        alpha: f32,
+        norm_preserving: bool,
+        threshold: Option<f32>,
+    ) -> Result<()> {
+        let Payload::SingleV1 {
+            direction,
+            d_norm_sq,
+            ..
+        } = &self.payload
+        else {
+            return Err(invalid(
+                "v2 residual steering bundle requires layer- and site-scoped application",
+            ));
+        };
         if !alpha.is_finite() || !(0.0..=2.0).contains(&alpha) {
             return Err(invalid(
                 "residual projection scale must be finite and within 0..=2",
             ));
         }
+        if let Some(tau) = threshold
+            && (!tau.is_finite() || !(0.0..=1000.0).contains(&tau))
+        {
+            return Err(invalid(
+                "residual projection threshold must be finite and within 0..=1000",
+            ));
+        }
         if alpha == 0.0 {
             return Ok(());
         }
-        if y.len() != self.direction.len() {
+        if y.len() != direction.len() {
             return Err(invalid("residual projection target width mismatch"));
         }
 
         let (dot_yd, norm_sq_before) =
-            dot_and_optional_norm_sq(y, &self.direction, norm_preserving);
+            dot_and_optional_norm_sq(y, direction, norm_preserving);
         let alpha_f64 = f64::from(alpha);
-        let coeff_f64 = alpha_f64 * dot_yd;
+        let coeff_f64 = if let Some(tau) = threshold {
+            if !dot_yd.is_finite() || (norm_preserving && !norm_sq_before.is_finite()) {
+                return Err(invalid("residual projection input contains nonfinite value"));
+            }
+            let tau_f64 = f64::from(tau);
+            if dot_yd <= tau_f64 {
+                return Ok(());
+            }
+            alpha_f64 * (dot_yd - tau_f64)
+        } else {
+            alpha_f64 * dot_yd
+        };
         if !coeff_f64.is_finite() {
             return Err(invalid("residual projection coefficient overflow"));
         }
@@ -400,10 +611,14 @@ impl ResidualProjection {
         let coeff = coeff_f64 as f32;
 
         if norm_preserving {
-            let dot_sq = dot_yd * dot_yd;
-            let linear_term = f64::mul_add(-2.0 * alpha_f64, dot_sq, norm_sq_before);
-            let norm_sq_after =
-                f64::mul_add(alpha_f64 * alpha_f64 * dot_sq, self.d_norm_sq, linear_term).max(0.0);
+            let norm_sq_after = if threshold.is_some() {
+                let linear_term = f64::mul_add(-2.0 * coeff_f64, dot_yd, norm_sq_before);
+                f64::mul_add(coeff_f64 * coeff_f64, *d_norm_sq, linear_term).max(0.0)
+            } else {
+                let dot_sq = dot_yd * dot_yd;
+                let linear_term = f64::mul_add(-2.0 * alpha_f64, dot_sq, norm_sq_before);
+                f64::mul_add(alpha_f64 * alpha_f64 * dot_sq, *d_norm_sq, linear_term).max(0.0)
+            };
             let rescale_f64 = if norm_sq_after > NORM_PRESERVE_FLOOR && norm_sq_before > 0.0 {
                 (norm_sq_before / norm_sq_after).sqrt()
             } else {
@@ -418,7 +633,7 @@ impl ResidualProjection {
                 reason = "Norm-preservation multiplier narrowed once from finite f64 computation."
             )]
             let rescale = rescale_f64 as f32;
-            for (yi, &di) in y.iter_mut().zip(self.direction.iter()) {
+            for (yi, &di) in y.iter_mut().zip(direction.iter()) {
                 let updated = coeff.mul_add(-di, *yi) * rescale;
                 if !updated.is_finite() {
                     return Err(invalid(
@@ -428,7 +643,7 @@ impl ResidualProjection {
                 *yi = updated;
             }
         } else {
-            for (yi, &di) in y.iter_mut().zip(self.direction.iter()) {
+            for (yi, &di) in y.iter_mut().zip(direction.iter()) {
                 let updated = coeff.mul_add(-di, *yi);
                 if !updated.is_finite() {
                     return Err(invalid(
@@ -441,19 +656,83 @@ impl ResidualProjection {
         Ok(())
     }
 
+    /// Dispatches runtime residual steering for `(layer_idx, site)` to either v1
+    /// (`SingleV1` + optional `threshold`) or v2 (`BundleV2` + `decode_step`).
+    ///
+    /// # Errors
+    /// Rejects invalid `config` bounds, `config.threshold.is_some()` on a v2 bundle,
+    /// slice width mismatches, or nonfinite inputs/outputs.
+    pub fn apply_layer_in_place(
+        &self,
+        layer_idx: usize,
+        site: ResidualProjectionSite,
+        y: &mut [f32],
+        config: ResidualProjectionConfig,
+        decode_step: Option<usize>,
+    ) -> Result<()> {
+        if !config.alpha.is_finite() || !(0.0..=2.0).contains(&config.alpha) {
+            return Err(invalid(
+                "residual projection scale must be finite and within 0..=2",
+            ));
+        }
+        if let Some(tau) = config.threshold
+            && (!tau.is_finite() || !(0.0..=1000.0).contains(&tau))
+        {
+            return Err(invalid(
+                "residual projection threshold must be finite and within 0..=1000",
+            ));
+        }
+        if !config.applies_to_layer(layer_idx, site) {
+            return Ok(());
+        }
+        match &self.payload {
+            Payload::SingleV1 { .. } => self.apply_in_place_with_threshold(
+                y,
+                config.alpha,
+                config.norm_preserving,
+                config.threshold,
+            ),
+            Payload::BundleV2(bundle) => {
+                if config.threshold.is_some() {
+                    return Err(invalid(
+                        "v2 residual steering bundle uses per-entry thresholds and does not accept global threshold",
+                    ));
+                }
+                bundle.apply_layer_in_place(
+                    layer_idx,
+                    site,
+                    y,
+                    config.alpha,
+                    config.norm_preserving,
+                    decode_step,
+                )
+            }
+        }
+    }
+
     /// Computes `|y . d| / (||y||_2 * ||d||_2)` in `f64`, returning `0.0` for zero vectors.
     ///
     /// # Errors
-    /// Rejects slice length mismatches or nonfinite elements in `y`.
+    /// Rejects v2 bundles, slice length mismatches, or nonfinite elements in `y`.
     pub fn cosine_alignment(&self, y: &[f32]) -> Result<f32> {
-        if y.len() != self.direction.len() {
+        let Payload::SingleV1 {
+            direction,
+            d_norm_sq,
+            ..
+        } = &self.payload
+        else {
+            return Err(invalid(
+                "cosine alignment requires a single v1 residual direction",
+            ));
+        };
+        if y.len() != direction.len() {
             return Err(invalid("residual alignment target width mismatch"));
         }
-        let (dot_yd, norm_sq_y) = dot_and_optional_norm_sq(y, &self.direction, true);
+        let (dot_yd, norm_sq_y) = dot_and_optional_norm_sq(y, direction, true);
         if !dot_yd.is_finite() || !norm_sq_y.is_finite() {
             return Err(invalid("residual alignment input contains nonfinite value"));
         }
-        let denom = (norm_sq_y * self.d_norm_sq).sqrt();
+        let denom = (norm_sq_y * *d_norm_sq).sqrt();
         if denom == 0.0 || !denom.is_finite() {
             return Ok(0.0);
         }
@@ -467,7 +746,7 @@ impl ResidualProjection {
     }
 }
 
-fn dot_and_optional_norm_sq(y: &[f32], d: &[f32], compute_norm_sq: bool) -> (f64, f64) {
+pub(super) fn dot_and_optional_norm_sq(y: &[f32], d: &[f32], compute_norm_sq: bool) -> (f64, f64) {
     let mut dot0 = 0.0_f64;
     let mut dot1 = 0.0_f64;
     let mut dot2 = 0.0_f64;
@@ -608,6 +887,7 @@ mod tests {
                 ssm_out: false,
                 ffn_down: true,
             },
+            threshold: None,
         }
         .validate(64)?;
         assert_eq!(cfg.identity_flags(), 0x80 | 2 | 8);
@@ -646,6 +926,7 @@ mod tests {
                 layer_min: Some(30),
                 layer_max: Some(20),
                 sites: ResidualProjectionSites::ALL,
+                threshold: None,
             }
             .validate(64)
             .is_err()
@@ -657,10 +938,144 @@ mod tests {
                 layer_min: None,
                 layer_max: Some(64),
                 sites: ResidualProjectionSites::ALL,
+                threshold: None,
             }
             .validate(64)
             .is_err()
         );
+
+        let tau_neg_zero = ResidualProjectionConfig {
+            alpha: 1.0,
+            threshold: Some(-0.0),
+            ..ResidualProjectionConfig::disabled()
+        }
+        .validate(64)?;
+        assert_eq!(tau_neg_zero.threshold.map(f32::to_bits), Some(0));
+
+        assert!(
+            ResidualProjectionConfig {
+                alpha: 1.0,
+                threshold: Some(-0.01),
+                ..ResidualProjectionConfig::disabled()
+            }
+            .validate(64)
+            .is_err()
+        );
+        assert!(
+            ResidualProjectionConfig {
+                alpha: 1.0,
+                threshold: Some(1000.1),
+                ..ResidualProjectionConfig::disabled()
+            }
+            .validate(64)
+            .is_err()
+        );
+        assert!(
+            ResidualProjectionConfig {
+                alpha: 1.0,
+                threshold: Some(f32::NAN),
+                ..ResidualProjectionConfig::disabled()
+            }
+            .validate(64)
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn apply_with_threshold_bit_exact_below_tau_and_half_space_above() -> Result<()> {
+        let bytes = unit_direction_bytes(&[0.6_f32, 0.8, 0.0, 0.0, 0.0]);
+        let proj = ResidualProjection::from_bytes(&bytes, 5)?;
+
+        // y . d = 0.6*1 + 0.8*0.5 ≈ 1.00000003 <= tau=1.01 -> bit-exact bypass
+        let base = vec![1.0_f32, 0.5, -0.0, 2.0, -3.0];
+        let mut below = base.clone();
+        proj.apply_in_place_with_threshold(&mut below, 1.0, true, Some(1.01))?;
+        assert_eq!(
+            below.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            base.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        // Exact boundary y . d == tau -> bit-exact bypass
+        let axis_proj =
+            ResidualProjection::from_bytes(&unit_direction_bytes(&[1.0_f32, 0.0, 0.0, 0.0, 0.0]), 5)?;
+        let mut at_tau = base.clone();
+        axis_proj.apply_in_place_with_threshold(&mut at_tau, 1.0, true, Some(1.0))?;
+        assert_eq!(
+            at_tau.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            base.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        // y . d = 0.6*3 + 0.8*4 = 5.0; tau = 2.0 -> excess = 3.0 -> subtract 1.0 * 3.0 * d = [1.8, 2.4, 0...]
+        let above_orig = vec![3.0_f32, 4.0, 1.5, -2.0, 0.25];
+        let mut above = above_orig.clone();
+        proj.apply_in_place_with_threshold(&mut above, 1.0, false, Some(2.0))?;
+        assert!((above[0] - 1.2).abs() < 1e-6);
+        assert!((above[1] - 1.6).abs() < 1e-6);
+        assert_eq!(above[2].to_bits(), above_orig[2].to_bits());
+
+        let orig_norm: f32 = above_orig.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let mut above_np = above_orig;
+        proj.apply_in_place_with_threshold(&mut above_np, 1.0, true, Some(2.0))?;
+        let np_norm: f32 = above_np.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((np_norm - orig_norm).abs() < 1e-5);
+
+        // threshold = None matches original apply_in_place 0-ULP
+        let mut a = vec![3.0_f32, -4.0, 1.5, 0.5, 2.25];
+        let mut b = a.clone();
+        proj.apply_in_place(&mut a, 1.2, true)?;
+        proj.apply_in_place_with_threshold(&mut b, 1.2, true, None)?;
+        assert_eq!(
+            a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn from_bytes_auto_loads_v1_and_v2_and_dispatches_layer_apply() -> Result<()> {
+        use super::super::residual_steering::{ResidualSteeringBundle, ResidualSteeringEntry};
+
+        let v1_bytes = unit_direction_bytes(&[1.0_f32, 0.0, 0.0, 0.0]);
+        let v1 = ResidualProjection::from_bytes_auto(&v1_bytes, 4, 2)?;
+        assert!(!v1.is_bundle_v2());
+        assert!(v1.bundle().is_none());
+        assert_eq!(v1.direction().len(), 4);
+
+        let entry = ResidualSteeringEntry::new(
+            1,
+            ResidualProjectionSites {
+                token_embd: false,
+                attn_output: false,
+                ssm_out: false,
+                ffn_down: true,
+            },
+            false,
+            vec![1.0],
+            vec![0.0],
+            vec![vec![0.0, 1.0, 0.0, 0.0]],
+            None,
+        )?;
+        let bundle = ResidualSteeringBundle::from_entries(4, 2, false, 0, vec![entry])?;
+        let v2_bytes = bundle.to_bytes()?;
+        let v2 = ResidualProjection::from_bytes_auto(&v2_bytes, 4, 2)?;
+        assert!(v2.is_bundle_v2());
+        assert!(v2.bundle().is_some());
+        assert_eq!(v2.direction(), &[0.0_f32; 0]);
+        assert!(!v2.applies_to_layer(0, ResidualProjectionSite::FfnDown));
+        assert!(v2.applies_to_layer(1, ResidualProjectionSite::FfnDown));
+        assert!(!v2.applies_to_layer(1, ResidualProjectionSite::AttnOutput));
+        assert!(ResidualProjection::from_bytes_auto(&v2_bytes, 4, 3).is_err());
+        assert!(ResidualProjection::from_bytes_auto(&v2_bytes, 5, 2).is_err());
+
+        let mut y = vec![1.0_f32, 2.0, 3.0, 4.0];
+        let cfg = ResidualProjectionConfig {
+            alpha: 1.0,
+            ..ResidualProjectionConfig::disabled()
+        };
+        v2.apply_layer_in_place(1, ResidualProjectionSite::FfnDown, &mut y, cfg, None)?;
+        assert!((y[1] - 0.0).abs() < 1e-6);
+        assert_eq!(y[0], 1.0);
         Ok(())
     }
 }

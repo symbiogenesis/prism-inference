@@ -9,6 +9,8 @@ mod residual_projection;
 pub use residual_projection::{
     ResidualProjection, ResidualProjectionConfig, ResidualProjectionSite, ResidualProjectionSites,
 };
+mod residual_steering;
+pub use residual_steering::{ResidualSteeringBundle, ResidualSteeringEntry, STEERING_V2_MAGIC};
 
 /// Reusable bounded correction storage, independent of base projection scratch.
 #[derive(Default)]

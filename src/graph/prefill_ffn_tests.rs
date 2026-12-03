@@ -2439,6 +2439,7 @@ fn sparse_heterogeneous_multi_rank_keeps_omitted_chain_lora_and_matches_zero_ulp
         layer_min: None,
         layer_max: None,
         sites: crate::model::lora::ResidualProjectionSites::ALL,
+        threshold: None,
     };
 
     let mut rp_exec_graph = make_graph(None)?.with_residual_projection(rp_dir.clone(), rp_cfg)?;

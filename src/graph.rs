@@ -12660,6 +12660,7 @@ mod tests {
                     layer_min: None,
                     layer_max: None,
                     sites: ResidualProjectionSites::ALL,
+                    threshold: None,
                 },
                 ResidualProjectionConfig {
                     alpha: 1.0,
@@ -12667,6 +12668,7 @@ mod tests {
                     layer_min: None,
                     layer_max: None,
                     sites: ResidualProjectionSites::ALL,
+                    threshold: None,
                 },
                 ResidualProjectionConfig {
                     alpha: 1.0,
@@ -12674,6 +12676,7 @@ mod tests {
                     layer_min: Some(1),
                     layer_max: Some(2),
                     sites: ResidualProjectionSites::ALL,
+                    threshold: None,
                 },
             ];
 

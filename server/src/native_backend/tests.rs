@@ -946,6 +946,10 @@ fn canonical_daisyrose_lora_validates_id_and_defaults() -> TestResult {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Covers residual-projection model readiness and validation cases in one test."
+)]
 fn canonical_residual_projection_validates_and_reads_back_in_models() -> TestResult {
     let rp_sha = "ef".repeat(32);
     let profile = ModelProfile {

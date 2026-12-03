@@ -2174,6 +2174,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Covers compacted FFN CLI validation and receipt fields in one test."
+    )]
     fn compacted_ffn_prefix_flags_validate_order_paths_and_receipt_fields() -> Result<()> {
         let base = std::env::temp_dir();
         let model = base.join("model.gguf").to_string_lossy().into_owned();
@@ -2291,6 +2295,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Covers exclude-site and site-sensitivity CLI validation in one test."
+    )]
     fn exclude_site_prefix_and_site_sensitivity_cli_parse() -> Result<()> {
         let base = std::env::temp_dir();
         let model = base.join("model.gguf").to_string_lossy().into_owned();

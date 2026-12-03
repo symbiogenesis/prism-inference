@@ -3202,6 +3202,7 @@ impl Qwen35 {
         }
     }
 
+    #[cfg(any(test, feature = "cli"))]
     pub(crate) const fn decode_turn_state(&self) -> (Option<usize>, Option<usize>) {
         (
             self.workspace.decode_step,
@@ -3214,11 +3215,13 @@ impl Qwen35 {
         self.workspace.decode_step = self.position.checked_sub(prompt_tokens);
     }
 
+    #[cfg(any(test, feature = "cli"))]
     pub(crate) const fn finish_decode_turn(&mut self) {
         self.workspace.decode_step = self.active_decode_step();
         self.workspace.turn_prompt_tokens = None;
     }
 
+    #[cfg(any(test, feature = "cli"))]
     pub(crate) const fn restore_decode_turn_state(
         &mut self,
         saved: (Option<usize>, Option<usize>),
@@ -12182,7 +12185,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "Builds matching 4-layer trellis and dequantized F32 Qwen35 test models with banded/unbanded heads."
     )]
-    pub(crate) fn build_four_layer_trellis_test_models(
+    pub(super) fn build_four_layer_trellis_test_models(
         banded_embed: bool,
     ) -> Result<(super::Model, super::Model)> {
         use crate::kernels::trellis::{TrellisDesc, TrellisWeight, tests::dequantize_reference};

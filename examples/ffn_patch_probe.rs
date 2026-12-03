@@ -1156,17 +1156,17 @@ mod tests {
         let val = serde_json::to_value(&exported)?;
         let rows = val.as_array().ok_or("expected JSON array of RefitRow")?;
         assert_eq!(rows.len(), 2);
-        let row0 = rows[0].as_object().ok_or("expected row0 object")?;
-        assert_eq!(row0.len(), 6);
-        assert_eq!(row0["sampleId"], "fit-1");
-        assert_eq!(row0["groupId"], "fit-grp");
-        assert_eq!(row0["tokenIndex"], 0);
-        assert_eq!(row0["split"], "fit");
-        assert_eq!(row0["label"], "target");
-        assert_eq!(row0["input"], json!([0.25, -0.5]));
-        let row1 = rows[1].as_object().ok_or("expected row1 object")?;
-        assert_eq!(row1.len(), 5);
-        assert!(!row1.contains_key("label"));
+        let first = rows[0].as_object().ok_or("expected row0 object")?;
+        assert_eq!(first.len(), 6);
+        assert_eq!(first["sampleId"], "fit-1");
+        assert_eq!(first["groupId"], "fit-grp");
+        assert_eq!(first["tokenIndex"], 0);
+        assert_eq!(first["split"], "fit");
+        assert_eq!(first["label"], "target");
+        assert_eq!(first["input"], json!([0.25, -0.5]));
+        let second = rows[1].as_object().ok_or("expected row1 object")?;
+        assert_eq!(second.len(), 5);
+        assert!(!second.contains_key("label"));
         Ok(())
     }
 }

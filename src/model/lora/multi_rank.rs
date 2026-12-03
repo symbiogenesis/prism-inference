@@ -2077,6 +2077,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Constructs synthetic multi-site GGUF fixtures to verify zero-ULP exclusion parity."
+    )]
     fn without_sites_matches_reduced_gguf_zero_ulp_and_rejects_invalid_exclusions() -> Result<()> {
         use super::MultiRankExecutionMode;
 

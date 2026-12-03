@@ -610,6 +610,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Covers canonical residual-projection parsing and bounds in one test."
+    )]
     fn canonical_request_parses_and_bounds_residual_projection() {
         let base = json!({
             "messages": [{"role": "user", "content": "hi"}],

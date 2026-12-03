@@ -620,10 +620,10 @@ mod tests {
             vec![0.25_f64.ln(), 0.75_f64.ln()],
         ];
         let entry = compute_site_sensitivity_entry("blk.0.attn_q.weight", &baseline, &ablated)?;
-        let kl0 = 0.8 * (0.8_f64 / 0.5).ln() + 0.2 * (0.2_f64 / 0.5).ln();
-        let kl1 = 0.5 * (0.5_f64 / 0.25).ln() + 0.5 * (0.5_f64 / 0.75).ln();
-        let expected_kl = (0.32 * kl0 + 0.50 * kl1) / (0.32 + 0.50);
-        let expected_fisher = (0.32 + 0.50) / 2.0;
+        let kl0 = 0.2_f64.mul_add((0.2_f64 / 0.5).ln(), 0.8 * (0.8_f64 / 0.5).ln());
+        let kl1 = 0.5_f64.mul_add((0.5_f64 / 0.75).ln(), 0.5 * (0.5_f64 / 0.25).ln());
+        let expected_kl = 0.50_f64.mul_add(kl1, 0.32 * kl0) / (0.32 + 0.50);
+        let expected_fisher = f64::midpoint(0.32, 0.50);
         assert!((entry.reasoning_kl_gap - expected_kl).abs() < 1e-12);
         assert!((entry.softmax_fisher_weight - expected_fisher).abs() < 1e-12);
 

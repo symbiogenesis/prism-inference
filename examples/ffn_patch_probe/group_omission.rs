@@ -6,9 +6,9 @@ use bonsai_prism_runtime::graph::weight_patch::{
 use std::collections::BTreeMap;
 
 use super::{
-    Deadline, Decoder, EXECUTION_PROFILE, FfnProbe, GROUP_OMISSION_PROFILE, Hasher,
-    MAX_CAPTURE_BYTES, Qwen35, Representation, Request, Result, SURROGATE_INPUT_BASIS, Value,
-    encode_digest, f32_le_sha256, json, reject, write_capture,
+    AdapterReceiptMeta, Deadline, Decoder, EXECUTION_PROFILE, FfnProbe, GROUP_OMISSION_PROFILE,
+    Hasher, MAX_CAPTURE_BYTES, Qwen35, Representation, Request, Result, SURROGATE_INPUT_BASIS,
+    Value, encode_digest, f32_le_sha256, json, reject, write_capture,
 };
 
 fn digest(domain: &[u8], bytes: &[u8]) -> Result<String> {
@@ -42,6 +42,7 @@ pub(super) fn capture(
     request: &Request,
     representation: Representation,
     scale: f32,
+    adapter_meta: Option<&AdapterReceiptMeta>,
     executable_sha256: &str,
     graph: Qwen35,
     deadline: &Deadline,
@@ -77,14 +78,17 @@ pub(super) fn capture(
         .omission_signs_sha256()
         .ok_or_else(|| reject("missing actual omission sign identity"))?
         .to_owned();
-    let source = json!({
+    let mut source = json!({
         "modelSha256":representation.model_sha256(),"runtimeSha256":executable_sha256,
         "runtimeSourceCommit":request.runtime_source_commit,
-        "adapterSha256":Value::Null,
+        "adapterSha256":adapter_meta.map(|meta| meta.sha256.as_str()),
         "adapterScaleBits":format!("{:08x}",scale.to_bits()),
         "weightRepresentation":representation.name(),"executionProfile":EXECUTION_PROFILE,
         "graphIdentity":original_graph,
     });
+    if let Some(meta) = adapter_meta {
+        source["adapterTargetCount"] = json!(meta.target_count);
+    }
     let site = json!({"layer":request.layer,"inputBasis":SURROGATE_INPUT_BASIS,
         "targetBasis":"teacher-minus-retained-ffn-branch","inputWidth":5120,"outputWidth":5120});
     let omission = json!({"groupWidth":1024,"originalHiddenWidth":17408,"omittedGroups":groups,
@@ -180,6 +184,10 @@ pub(super) fn capture(
     Ok(json!({"event":"ffn-probe-captured","rows":row_count,
         "captureArtifact":super::capture_artifact_summary("structured-ffn-capture", &request.capture_path, &bytes)?,
         "executionProfile":execution_profile,
+        "adapterSha256":adapter_meta.map(|meta| meta.sha256.as_str()),
+        "adapterScale":scale,
+        "adapterScaleBits":format!("{:08x}",scale.to_bits()),
+        "adapterTargetCount":adapter_meta.map(|meta| meta.target_count),
         "originalReplayPasses":1,"studentReplayPasses":1,"recoveryApplied":recovery_sha256.is_some(),
         "recoveryArtifactSha256":recovery_sha256,"sourceResearchReplayImplemented":true,
         "allWeightsLoaded":true,"fullTeacherFfnExecuted":true,

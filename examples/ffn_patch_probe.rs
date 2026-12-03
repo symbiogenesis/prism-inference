@@ -9,15 +9,16 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bonsai_native_hash::Hasher;
-use bonsai_prism_runtime::graph::Qwen35;
 use bonsai_prism_runtime::graph::weight_patch::{
     EXECUTION_PROFILE, FfnPatch, FfnProbe, GROUP_OMISSION_PROFILE, INPUT_BASIS,
     SURROGATE_INPUT_BASIS, SURROGATE_TARGET_BASIS,
 };
+use bonsai_prism_runtime::graph::{KvCachePolicy, Qwen35};
 use bonsai_prism_runtime::kernels::MatvecBackend;
+use bonsai_prism_runtime::model::lora::{MultiRankAdapter, MultiRankPolicy};
 use bonsai_prism_runtime::model::swift::{self, Representation};
 use bonsai_prism_runtime::{Decoder, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const MAX_REQUEST_BYTES: u64 = 256 * 1024;
@@ -32,13 +33,31 @@ mod group_compensation;
 #[path = "ffn_patch_probe/group_omission.rs"]
 mod group_omission;
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 enum CaptureKind {
     #[default]
     HiddenPatch,
     FfnSurrogate,
     FfnGroupOmission,
+    RefitAFfn,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RefitRowExport {
+    sample_id: String,
+    group_id: String,
+    token_index: u32,
+    split: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    input: Vec<f32>,
+}
+
+struct AdapterReceiptMeta {
+    sha256: String,
+    target_count: usize,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +138,35 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
         return Err(reject("FFN probe JSON exceeds its byte bound"));
     }
     Ok(bytes)
+}
+
+fn hash_regular_file(path: &Path, deadline: &Deadline) -> Result<(u64, String)> {
+    if !path.is_absolute() {
+        return Err(reject("FFN probe requires absolute input paths"));
+    }
+    let mut file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(reject("FFN probe adapter must be a non-empty regular file"));
+    }
+    let mut hash = Hasher::new()?;
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut total_bytes = 0_u64;
+    loop {
+        deadline.check()?;
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count])?;
+        total_bytes = total_bytes
+            .checked_add(u64::try_from(count)?)
+            .ok_or_else(|| reject("FFN probe file length overflow"))?;
+    }
+    if total_bytes != metadata.len() {
+        return Err(reject("FFN probe file length changed during hashing"));
+    }
+    Ok((total_bytes, encode_digest(hash.finish()?)?))
 }
 
 fn hash_file(path: &Path, deadline: &Deadline) -> Result<String> {
@@ -373,12 +421,19 @@ fn validate(request: &Request) -> Result<Representation> {
         || !request.model_path.is_absolute()
         || !request.capture_path.is_absolute()
         || request.capture_path.exists()
+        || request
+            .adapter_path
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
         || request.runtime_source_commit.len() != 40
         || !request.runtime_source_commit.bytes().all(lower_hex)
         || request.layer >= 64
         || request.sequences.is_empty()
         || request.sequences.len() > 16
-        || (request.capture_kind == CaptureKind::FfnSurrogate && request.patch_path.is_some())
+        || (matches!(
+            request.capture_kind,
+            CaptureKind::FfnSurrogate | CaptureKind::RefitAFfn
+        ) && request.patch_path.is_some())
         || match (&request.omitted_groups, request.capture_kind) {
             (Some(groups), CaptureKind::FfnGroupOmission) => {
                 groups.is_empty()
@@ -427,6 +482,13 @@ fn validate(request: &Request) -> Result<Representation> {
                 }
                 CaptureKind::FfnSurrogate | CaptureKind::FfnGroupOmission => {
                     !matches!(sequence.split.as_str(), "fit" | "development")
+                }
+                CaptureKind::RefitAFfn => {
+                    !matches!(sequence.split.as_str(), "fit" | "development")
+                        || !matches!(
+                            sequence.label.as_deref(),
+                            None | Some("target" | "preserve")
+                        )
                 }
             }
             || sequence.token_ids.is_empty()
@@ -506,16 +568,45 @@ fn run() -> Result<Value> {
         .map(|sequence| sequence.token_ids.len())
         .max()
         .ok_or_else(|| reject("missing sequences"))?;
-    let graph = if request.adapter_path.is_some() {
-        return Err(reject("rank-1 adapter support has been removed"));
+    let (graph, adapter_meta) = if let Some(adapter_path) = &request.adapter_path {
+        let (adapter_bytes, adapter_sha256) = hash_regular_file(adapter_path, &deadline)?;
+        deadline.check()?;
+        let adapter = MultiRankAdapter::load_verified(
+            &model,
+            adapter_path,
+            adapter_bytes,
+            &adapter_sha256,
+            512 * 1024 * 1024,
+            MultiRankPolicy::NpuFriendly,
+        )?;
+        let target_count = adapter.target_count();
+        let graph = Qwen35::with_adapters_and_kv(
+            model,
+            context,
+            1024 * 1024 * 1024,
+            MatvecBackend::Scalar,
+            Some((adapter, scale)),
+            KvCachePolicy::F16,
+        )?;
+        (
+            graph,
+            Some(AdapterReceiptMeta {
+                sha256: adapter_sha256,
+                target_count,
+            }),
+        )
     } else {
-        Qwen35::with_backend(model, context, MatvecBackend::Scalar)?
+        (
+            Qwen35::with_backend(model, context, MatvecBackend::Scalar)?,
+            None,
+        )
     };
     if request.capture_kind == CaptureKind::FfnGroupOmission {
         return group_omission::capture(
             &request,
             representation,
             scale,
+            adapter_meta.as_ref(),
             &executable_sha256,
             graph,
             &deadline,
@@ -529,15 +620,16 @@ fn run() -> Result<Value> {
     let mut source = json!({
         "modelSha256":representation.model_sha256(),
         "runtimeSha256":executable_sha256,
-        "adapterSha256":Value::Null,
+        "adapterSha256":adapter_meta.as_ref().map(|meta| meta.sha256.as_str()),
         "adapterScaleBits":format!("{:08x}", scale.to_bits()),
+        "adapterTargetCount":adapter_meta.as_ref().map(|meta| meta.target_count),
         "weightRepresentation":representation.name(),
         "executionProfile":EXECUTION_PROFILE,
         "runtimeSourceCommit":request.runtime_source_commit,
         "graphIdentity":base_probe_identity,
     });
     let site = match request.capture_kind {
-        CaptureKind::HiddenPatch => json!({
+        CaptureKind::HiddenPatch | CaptureKind::RefitAFfn => json!({
             "tensor":format!("blk.{}.ffn_down.weight", request.layer),
             "inputBasis":INPUT_BASIS,"inputWidth":17408,"outputWidth":5120,
         }),
@@ -559,6 +651,7 @@ fn run() -> Result<Value> {
     // later fit on patched captures cannot masquerade as an unpatched fit.
     source["graphIdentity"] = graph.identity().into();
     let mut rows = Vec::new();
+    let mut refit_rows = Vec::new();
     let mut logits = Vec::new();
     let mut first_accumulator = StatsAccumulator::default();
     let mut second_accumulator = StatsAccumulator::default();
@@ -603,6 +696,37 @@ fn run() -> Result<Value> {
                 }
                 continue;
             }
+            if request.capture_kind == CaptureKind::RefitAFfn {
+                if sequence.capture_token_indices.contains(&index) {
+                    let mut captured_input: Option<(Vec<f32>, VectorStats)> = None;
+                    graph.evaluate_observed_into(token, &mut logits, &mut |observation| {
+                        if observation.activation.len() != 17_408 {
+                            return Err(reject(
+                                "actual FFN activation dimension differs from Swift contract",
+                            ));
+                        }
+                        let stats = VectorStats::from_slice(observation.activation)?;
+                        captured_input = Some((observation.activation.to_vec(), stats));
+                        Ok(())
+                    })?;
+                    deadline.check()?;
+                    let (input, stats) = captured_input.ok_or_else(|| {
+                        reject("FFN probe refit-a-ffn capture missed selected token observation")
+                    })?;
+                    first_accumulator.push(&stats)?;
+                    refit_rows.push(RefitRowExport {
+                        sample_id: sequence.sample_id.clone(),
+                        group_id: sequence.group_id.clone(),
+                        token_index: u32::try_from(index)?,
+                        split: sequence.split.clone(),
+                        label: sequence.label.clone(),
+                        input,
+                    });
+                } else {
+                    graph.evaluate_into(token, &mut logits)?;
+                }
+                continue;
+            }
             let mut row = None;
             graph.evaluate_observed_into(token, &mut logits, &mut |observation| {
                 if sequence.capture_token_indices.contains(&index) {
@@ -639,7 +763,11 @@ fn run() -> Result<Value> {
             }
         }
     }
-    let row_count = rows.len();
+    let row_count = if request.capture_kind == CaptureKind::RefitAFfn {
+        refit_rows.len()
+    } else {
+        rows.len()
+    };
     let artifact = match request.capture_kind {
         CaptureKind::HiddenPatch => json!({
             "schemaVersion":1,"source":source,"site":site,"rows":rows,
@@ -666,6 +794,7 @@ fn run() -> Result<Value> {
                 },
             })
         }
+        CaptureKind::RefitAFfn => serde_json::to_value(&refit_rows)?,
         CaptureKind::FfnGroupOmission => {
             return Err(reject("structured capture must use its two-pass path"));
         }
@@ -676,13 +805,27 @@ fn run() -> Result<Value> {
     }
     deadline.check()?;
     write_capture(&request.capture_path, &bytes)?;
-    Ok(json!({
+    let artifact_role = if request.capture_kind == CaptureKind::RefitAFfn {
+        "refit-a-ffn-rows"
+    } else {
+        "ffn-capture"
+    };
+    let mut receipt = json!({
         "event": "ffn-probe-captured",
         "rows": row_count,
-        "captureArtifact": capture_artifact_summary("ffn-capture", &request.capture_path, &bytes)?,
+        "captureArtifact": capture_artifact_summary(artifact_role, &request.capture_path, &bytes)?,
         "executionProfile": EXECUTION_PROFILE,
+        "adapterSha256": adapter_meta.as_ref().map(|meta| meta.sha256.as_str()),
+        "adapterScale": scale,
+        "adapterScaleBits": format!("{:08x}", scale.to_bits()),
+        "adapterTargetCount": adapter_meta.as_ref().map(|meta| meta.target_count),
         "qualification": "unqualified research capture",
-    }))
+    });
+    if request.capture_kind == CaptureKind::RefitAFfn {
+        receipt["captureKind"] = json!("refit-a-ffn");
+        receipt["target"] = json!(format!("blk.{}.ffn_down.weight", request.layer));
+    }
+    Ok(receipt)
 }
 
 fn parse_factor(value: &Value, expected: usize) -> Result<Vec<f32>> {
@@ -931,6 +1074,84 @@ mod tests {
             super::bytes_sha256(b"")?,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn refit_a_ffn_capture_validates_splits_labels_adapter_and_exports_refit_row_schema()
+    -> Result<()> {
+        let mut req: Request = serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "captureKind": "refit-a-ffn",
+            "modelPath": std::env::temp_dir().join("ffn-probe-model.gguf"),
+            "adapterPath": std::env::temp_dir().join("daisyrose.gguf"),
+            "adapterScaleBits": "3f800000",
+            "weightRepresentation": "Bonsai-2.5-PQ2_0",
+            "layer": 0,
+            "runtimeSourceCommit": "1".repeat(40),
+            "absoluteDeadlineUnixMs": 1,
+            "capturePath": std::env::temp_dir().join(format!("refit-a-capture-{}.json", std::process::id())),
+            "patchPath": null,
+            "sequences": [
+                {"sampleId": "fit-1", "groupId": "fit-grp", "split": "fit", "label": "target", "tokenIds": [1, 2], "captureTokenIndices": [0, 1]},
+                {"sampleId": "dev-1", "groupId": "dev-grp", "split": "development", "label": "preserve", "tokenIds": [3], "captureTokenIndices": [0]}
+            ]
+        }))?;
+        assert_eq!(req.capture_kind, CaptureKind::RefitAFfn);
+        assert!(validate(&req).is_ok());
+
+        // Optional labels are also allowed (e.g. activation-weighted-ridge).
+        req.sequences[0].label = None;
+        req.sequences[1].label = None;
+        assert!(validate(&req).is_ok());
+
+        // Invalid label, invalid split, relative adapter path, or patchPath must reject.
+        req.sequences[0].label = Some("bogus".into());
+        assert!(validate(&req).is_err());
+        req.sequences[0].label = None;
+        req.sequences[1].split = "holdout".into();
+        assert!(validate(&req).is_err());
+        req.sequences[1].split = "development".into();
+        req.adapter_path = Some(std::path::PathBuf::from("relative-adapter.gguf"));
+        assert!(validate(&req).is_err());
+        req.adapter_path = None;
+        req.patch_path = Some(std::env::temp_dir().join("patch.json"));
+        assert!(validate(&req).is_err());
+        req.patch_path = None;
+
+        // Verify exported RefitRow array matches Runner's refit_a::RefitRow schema exactly.
+        let exported = vec![
+            super::RefitRowExport {
+                sample_id: "fit-1".into(),
+                group_id: "fit-grp".into(),
+                token_index: 0,
+                split: "fit".into(),
+                label: Some("target".into()),
+                input: vec![0.25, -0.5],
+            },
+            super::RefitRowExport {
+                sample_id: "dev-1".into(),
+                group_id: "dev-grp".into(),
+                token_index: 0,
+                split: "development".into(),
+                label: None,
+                input: vec![0.125, 0.75],
+            },
+        ];
+        let val = serde_json::to_value(&exported)?;
+        let rows = val.as_array().ok_or("expected JSON array of RefitRow")?;
+        assert_eq!(rows.len(), 2);
+        let row0 = rows[0].as_object().ok_or("expected row0 object")?;
+        assert_eq!(row0.len(), 6);
+        assert_eq!(row0["sampleId"], "fit-1");
+        assert_eq!(row0["groupId"], "fit-grp");
+        assert_eq!(row0["tokenIndex"], 0);
+        assert_eq!(row0["split"], "fit");
+        assert_eq!(row0["label"], "target");
+        assert_eq!(row0["input"], json!([0.25, -0.5]));
+        let row1 = rows[1].as_object().ok_or("expected row1 object")?;
+        assert_eq!(row1.len(), 5);
+        assert!(!row1.contains_key("label"));
         Ok(())
     }
 }

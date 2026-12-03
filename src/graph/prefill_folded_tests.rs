@@ -626,6 +626,17 @@ fn folded_verification_matches_sequential_zero_ulp_across_arithmetics_workers_an
         folded.evaluate_into(2, &mut s_tail_folded)?;
         assert_logits_bit_eq(&s_tail_seq, &s_tail_folded, "post-flush tail");
         assert_full_state_bit_eq(&seq, &folded)?;
+
+        // A one-token correction block can materialize carry and commit at once.
+        assert!(folded.supports_folded_correction());
+        folded.evaluate_verification_block_folded(&[], &[5, 0], &mut rows, &|| Ok(()))?;
+        let _ = seq.evaluate(5)?;
+        folded.commit_folded_verification(1)?;
+        folded.evaluate_verification_block_folded(&[5], &[3], &mut rows, &|| Ok(()))?;
+        assert_logits_bit_eq(&seq.evaluate(3)?, &rows[0], "folded correction");
+        folded.commit_full_folded_verification(1)?;
+        assert!(!folded.has_pending_folded_verification());
+        assert_full_state_bit_eq(&seq, &folded)?;
     }
     Ok(())
 }

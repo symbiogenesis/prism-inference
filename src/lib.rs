@@ -452,6 +452,13 @@ pub trait Decoder {
         self.commit_folded_verification(tokens)
     }
 
+    /// Return whether folded verification can evaluate a single correction token
+    /// with carried replay and publish its complete state in one block.
+    #[must_use]
+    fn supports_folded_correction(&self) -> bool {
+        false
+    }
+
     /// Eagerly flush any deferred folded replay state so recurrent layers reach exact serial parity.
     ///
     /// # Errors

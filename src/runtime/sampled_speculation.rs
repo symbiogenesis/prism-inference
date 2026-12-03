@@ -521,6 +521,29 @@ impl<D: Decoder> Runtime<D> {
         stats: &mut SpeculativeStats,
         gate: &mut AdaptiveSpeculationGate,
     ) -> Result<()> {
+        if let Some(anchor) = *pending_anchor
+            && !carried_tokens.is_empty()
+            && self.decoder.supports_folded_correction()
+        {
+            let start = Instant::now();
+            let mut rows = self.evaluate_folded_rows(carried_tokens, &[anchor], check)?;
+            self.decoder.commit_full_folded_verification(1)?;
+            check()?;
+            let row = rows
+                .pop()
+                .ok_or_else(|| invalid("missing folded correction logits"))?;
+            let previous_logits = std::mem::replace(&mut self.logits, Arc::new(row));
+            self.recycle_logits(previous_logits);
+            *pending_anchor = None;
+            carried_tokens.clear();
+            let elapsed = start.elapsed();
+            let costs = &mut stats.sampled_suffix_costs;
+            costs.correction_anchor = costs.correction_anchor.saturating_add(elapsed);
+            stats.target_evaluations = stats.target_evaluations.saturating_add(1);
+            // A combined carry and correction is not a serial decode sample.
+            gate.charge_flush_overhead(elapsed);
+            return Ok(());
+        }
         if self.decoder.has_pending_folded_verification() {
             let flush_start = Instant::now();
             self.decoder.flush_folded_verification(check)?;
@@ -543,6 +566,37 @@ impl<D: Decoder> Runtime<D> {
             gate.record_serial_step(elapsed);
         }
         Ok(())
+    }
+
+    fn evaluate_folded_rows(
+        &mut self,
+        carried_tokens: &[u32],
+        block: &[u32],
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<Vec<Vec<f32>>> {
+        check()?;
+        let mut rows = self.take_batch_rows(block.len())?;
+        let mut row_caps_before = [0_usize; MAX_SPECULATIVE_DRAFT_TOKENS];
+        for (dst, row) in row_caps_before.iter_mut().zip(&rows) {
+            *dst = row.capacity();
+        }
+        let result = self
+            .decoder
+            .evaluate_verification_block_folded(carried_tokens, block, &mut rows, check)
+            .and_then(|()| {
+                self.record_batch_row_witness(&row_caps_before, &rows);
+                check()?;
+                if super::verification::has_invalid_batch_logits(&self.decoder, &rows, block.len())
+                {
+                    return Err(invalid("folded batched decoder returned invalid logits"));
+                }
+                Ok(())
+            });
+        if let Err(error) = result {
+            self.recycle_batch_rows(rows);
+            return Err(error);
+        }
+        Ok(rows)
     }
 
     #[expect(
@@ -611,31 +665,7 @@ impl<D: Decoder> Runtime<D> {
             }
         }
         self.reserve_sampled_suffix_tokens(block.len())?;
-        let mut rows = self.take_batch_rows(block.len())?;
-        let mut row_caps_before = [0_usize; MAX_SPECULATIVE_DRAFT_TOKENS];
-        for (dst, row) in row_caps_before.iter_mut().zip(&rows) {
-            *dst = row.capacity();
-        }
-        check()?;
-        let eval_res = self.decoder.evaluate_verification_block_folded(
-            carried_tokens,
-            block,
-            &mut rows,
-            check,
-        );
-        if let Err(error) = eval_res {
-            self.recycle_batch_rows(rows);
-            return Err(error);
-        }
-        self.record_batch_row_witness(&row_caps_before, &rows);
-        if let Err(error) = check() {
-            self.recycle_batch_rows(rows);
-            return Err(error);
-        }
-        if super::verification::has_invalid_batch_logits(&self.decoder, &rows, block.len()) {
-            self.recycle_batch_rows(rows);
-            return Err(invalid("folded batched decoder returned invalid logits"));
-        }
+        let mut rows = self.evaluate_folded_rows(carried_tokens, block, check)?;
 
         if anchor_len == 1 {
             let previous_logits =
@@ -1595,6 +1625,7 @@ mod tests {
         folded_blocks: usize,
         flushes: usize,
         serial_evals: usize,
+        fold_corrections: bool,
         block_delay: Duration,
         serial_delay: Duration,
     }
@@ -1610,6 +1641,7 @@ mod tests {
                 folded_blocks: 0,
                 flushes: 0,
                 serial_evals: 0,
+                fold_corrections: false,
                 block_delay: Duration::ZERO,
                 serial_delay: Duration::ZERO,
             }
@@ -1667,6 +1699,10 @@ mod tests {
             true
         }
 
+        fn supports_folded_correction(&self) -> bool {
+            self.fold_corrections
+        }
+
         fn has_pending_folded_verification(&self) -> bool {
             !self.pending.is_empty() || !self.carried.is_empty()
         }
@@ -1717,6 +1753,15 @@ mod tests {
             self.carried.clear();
             self.carried.extend_from_slice(&self.pending[..kept]);
             self.pending.clear();
+            Ok(())
+        }
+
+        fn commit_full_folded_verification(&mut self, tokens: usize) -> Result<()> {
+            self.commit_folded_verification(tokens)?;
+            if self.fold_corrections && tokens == 1 {
+                let _ = advance_hybrid(&mut self.recurrent_state, self.carried[0])?;
+                self.carried.clear();
+            }
             Ok(())
         }
 
@@ -1926,6 +1971,83 @@ mod tests {
             assert!(!folded.decoder.has_pending_folded_verification());
             assert_width_accounting(&stats, actual.len());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn folded_terminal_correction_commits_with_carry_in_one_pass() -> Result<()> {
+        let limits = Limits {
+            context_tokens: 64,
+            checkpoints: 2,
+            checkpoint_bytes: 1024,
+        };
+        let options = Generation {
+            max_tokens: 3,
+            stop_tokens: Vec::new(),
+        };
+        let gate = AdaptiveGateConfig {
+            enabled: false,
+            ..AdaptiveGateConfig::default()
+        };
+        let mut baseline = Runtime::new(FoldedBatchControl::new(8), limits)?;
+        let mut control = FoldedBatchControl::new(8);
+        control.fold_corrections = true;
+        let mut folded = Runtime::new(control, limits)?;
+        let mut baseline_sampler = ScriptSampler {
+            script: vec![0, 1, 3],
+            ..ScriptSampler::default()
+        };
+        let mut folded_sampler = baseline_sampler.clone();
+        let mut baseline_tokens = Vec::new();
+        let mut folded_tokens = Vec::new();
+        let generate = |runtime: &mut Runtime<FoldedBatchControl>,
+                        sampler: &mut ScriptSampler,
+                        tokens: &mut Vec<u32>| {
+            runtime.generate_sampled_speculative_with_gate_until(
+                &PROMPT,
+                &options,
+                Prefill::default(),
+                suffix()?,
+                gate,
+                &Cancellation::default(),
+                None,
+                sampler,
+                |token| {
+                    tokens.push(token);
+                    Ok(())
+                },
+            )
+        };
+        let (baseline_completion, baseline_stats) =
+            generate(&mut baseline, &mut baseline_sampler, &mut baseline_tokens)?;
+        let (folded_completion, folded_stats) =
+            generate(&mut folded, &mut folded_sampler, &mut folded_tokens)?;
+
+        assert_eq!(folded_completion, baseline_completion);
+        assert_eq!(folded_tokens, [0, 1, 3]);
+        assert_eq!(folded_tokens, baseline_tokens);
+        assert_eq!(folded_sampler.draws, baseline_sampler.draws);
+        assert_eq!(folded_sampler.observed, baseline_sampler.observed);
+        assert_eq!(folded.tokens, baseline.tokens);
+        assert_eq!(folded.logits, baseline.logits);
+        assert_eq!(folded.decoder.checkpoint()?, baseline.decoder.checkpoint()?);
+        assert_eq!(
+            folded_stats.target_evaluations,
+            baseline_stats.target_evaluations
+        );
+        assert_eq!(folded_stats.correction_tokens, 1);
+        assert_eq!(
+            folded.decoder.folded_blocks,
+            baseline.decoder.folded_blocks + 1
+        );
+        assert_eq!(
+            folded.decoder.serial_evals + 1,
+            baseline.decoder.serial_evals
+        );
+        assert_eq!(baseline_stats.folded_flushes, 1);
+        assert_eq!(folded_stats.folded_flushes, 0);
+        assert_eq!(folded.decoder.flushes, 0);
+        assert!(!folded.decoder.has_pending_folded_verification());
         Ok(())
     }
 

@@ -145,7 +145,7 @@ pub struct SampledSuffixCosts {
     pub serial_steps: usize,
     /// Deferred recurrent state materialization outside a verification block.
     pub folded_flush: std::time::Duration,
-    /// Evaluation of committed corrections that could not be folded into a following block.
+    /// Standalone evaluation of committed corrections, including any carry folded into the same pass.
     pub correction_anchor: std::time::Duration,
 }
 

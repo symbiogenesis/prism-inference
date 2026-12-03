@@ -1073,6 +1073,13 @@ fn json_string(bytes: &[u8], ascii: bool) -> Result<Vec<u8>> {
     output.push(b'"');
     Ok(output)
 }
+fn push_json_indent(output: &mut Vec<u8>, indent: Option<usize>, depth: usize) {
+    if let Some(spaces) = indent {
+        output.push(b'\n');
+        output.resize(output.len() + spaces * depth, b' ');
+    }
+}
+
 fn json_bytes(value: &Val, options: &JsonOptions, depth: usize) -> Result<Vec<u8>> {
     enum JsonAction {
         None,
@@ -1111,17 +1118,11 @@ fn json_bytes(value: &Val, options: &JsonOptions, depth: usize) -> Result<Vec<u8
                     if index != 0 {
                         output.extend(&options.item);
                     }
-                    if let Some(indent) = options.indent {
-                        output.push(b'\n');
-                        output.resize(output.len() + indent * (depth + 1), b' ');
-                    }
+                    push_json_indent(&mut output, options.indent, depth + 1);
                     output.extend(json_bytes(item, options, depth + 1)?);
                 }
-                if !values.is_empty()
-                    && let Some(indent) = options.indent
-                {
-                    output.push(b'\n');
-                    output.resize(output.len() + indent * depth, b' ');
+                if !values.is_empty() {
+                    push_json_indent(&mut output, options.indent, depth);
                 }
                 output.push(b']');
             }
@@ -1140,10 +1141,7 @@ fn json_bytes(value: &Val, options: &JsonOptions, depth: usize) -> Result<Vec<u8
                     if index != 0 {
                         output.extend(&options.item);
                     }
-                    if let Some(indent) = options.indent {
-                        output.push(b'\n');
-                        output.resize(output.len() + indent * (depth + 1), b' ');
-                    }
+                    push_json_indent(&mut output, options.indent, depth + 1);
                     let key_action = match &key.0.borrow().kind {
                         Kind::String(_) | Kind::Int(_) | Kind::Float(_) => JsonKeyAction::Text,
                         Kind::None => JsonKeyAction::Static(b"null"),
@@ -1160,11 +1158,8 @@ fn json_bytes(value: &Val, options: &JsonOptions, depth: usize) -> Result<Vec<u8
                     output.extend(&options.colon);
                     output.extend(json_bytes(item, options, depth + 1)?);
                 }
-                if !entries.is_empty()
-                    && let Some(indent) = options.indent
-                {
-                    output.push(b'\n');
-                    output.resize(output.len() + indent * depth, b' ');
+                if !entries.is_empty() {
+                    push_json_indent(&mut output, options.indent, depth);
                 }
                 output.push(b'}');
             }

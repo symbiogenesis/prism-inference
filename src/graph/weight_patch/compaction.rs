@@ -322,10 +322,7 @@ fn ffn_tensor_block_layout(kind: u32) -> Result<(usize, usize)> {
     clippy::redundant_pub_crate,
     reason = "Re-exported pub(crate) via weight_patch for crate::model and crate::graph."
 )]
-pub(crate) fn compact_gate_up_rows(
-    tensor: &Tensor,
-    omitted_groups: &[usize],
-) -> Result<Tensor> {
+pub(crate) fn compact_gate_up_rows(tensor: &Tensor, omitted_groups: &[usize]) -> Result<Tensor> {
     validate_omitted_groups(omitted_groups)?;
     let [cols, rows] = tensor.dimensions.as_slice() else {
         return Err(invalid("compacted gate/up tensor must be 2D"));
@@ -374,10 +371,7 @@ pub(crate) fn compact_gate_up_rows(
     clippy::redundant_pub_crate,
     reason = "Re-exported pub(crate) via weight_patch for crate::model and crate::graph."
 )]
-pub(crate) fn compact_down_cols(
-    tensor: &Tensor,
-    omitted_groups: &[usize],
-) -> Result<Tensor> {
+pub(crate) fn compact_down_cols(tensor: &Tensor, omitted_groups: &[usize]) -> Result<Tensor> {
     validate_omitted_groups(omitted_groups)?;
     let [cols, rows] = tensor.dimensions.as_slice() else {
         return Err(invalid("compacted down tensor must be 2D"));
@@ -1355,8 +1349,7 @@ mod tests {
         let mut a_vals = vec![0.0_f32; COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH * 2];
         for g in 0..17_usize {
             a_vals[g * 1024 + (g * 19 + 3) % 1024] = if g % 2 == 0 { 0.0625 } else { -0.03125 };
-            a_vals
-                [COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH + g * 1024 + (g * 29 + 7) % 1024] =
+            a_vals[COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH + g * 1024 + (g * 29 + 7) % 1024] =
                 0.125;
         }
         let b_vals: Vec<f32> = (0..2 * COMPACTED_FFN_HIDDEN_WIDTH)
@@ -1534,8 +1527,8 @@ mod tests {
     }
 
     #[test]
-    fn selective_compacted_load_matches_full_compacted_at_zero_ulp_and_enforces_budget() -> Result<()>
-    {
+    fn selective_compacted_load_matches_full_compacted_at_zero_ulp_and_enforces_budget()
+    -> Result<()> {
         assert_selective_compacted_case(PQ2, (0..12_usize).collect(), true)?;
         assert_selective_compacted_case(
             PTQ1,

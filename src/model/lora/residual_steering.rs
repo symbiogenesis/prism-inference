@@ -91,7 +91,9 @@ impl ResidualSteeringEntry {
         cast_detector: Option<Box<[f32]>>,
     ) -> Result<Self> {
         if !(1..=15).contains(&sites.to_mask()) {
-            return Err(invalid("residual steering entry site_mask must be in 1..=15"));
+            return Err(invalid(
+                "residual steering entry site_mask must be in 1..=15",
+            ));
         }
         let rank = basis.len();
         if !(1..=MAX_RANK).contains(&rank) {
@@ -104,7 +106,9 @@ impl ResidualSteeringEntry {
         }
         let dim = basis[0].len();
         if dim == 0 {
-            return Err(invalid("residual steering entry requires nonzero dimension"));
+            return Err(invalid(
+                "residual steering entry requires nonzero dimension",
+            ));
         }
         for &alpha in &alphas {
             if !alpha.is_finite() || !(0.0..=2.0).contains(&alpha) {
@@ -115,9 +119,7 @@ impl ResidualSteeringEntry {
         }
         for &threshold in &thresholds {
             if !threshold.is_finite() {
-                return Err(invalid(
-                    "residual steering entry threshold must be finite",
-                ));
+                return Err(invalid("residual steering entry threshold must be finite"));
             }
             if rectified_half_space && threshold < 0.0 {
                 return Err(invalid(
@@ -151,7 +153,9 @@ impl ResidualSteeringEntry {
         }
         if let Some(detector) = &cast_detector {
             if detector.len() != dim {
-                return Err(invalid("residual steering cast_detector dimension mismatch"));
+                return Err(invalid(
+                    "residual steering cast_detector dimension mismatch",
+                ));
             }
             validate_unit_vector(detector, "cast_detector")?;
         }
@@ -285,7 +289,9 @@ impl ResidualSteeringBundle {
         expected_sha256: &str,
     ) -> Result<Self> {
         if !path.is_absolute() {
-            return Err(invalid("residual steering bundle requires an absolute path"));
+            return Err(invalid(
+                "residual steering bundle requires an absolute path",
+            ));
         }
         if expected_sha256.len() != 64
             || !expected_sha256
@@ -1042,7 +1048,14 @@ mod tests {
         // 1. CAST gate below/equal threshold -> bit-exact bypass
         let base_below_cast = vec![2.0_f32, 1.0, 0.4, -0.0, 3.0, -1.0];
         let mut y = base_below_cast.clone();
-        bundle.apply_layer_in_place(2, ResidualProjectionSite::FfnDown, &mut y, 1.0, false, None)?;
+        bundle.apply_layer_in_place(
+            2,
+            ResidualProjectionSite::FfnDown,
+            &mut y,
+            1.0,
+            false,
+            None,
+        )?;
         assert_eq!(
             y.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             base_below_cast

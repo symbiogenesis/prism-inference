@@ -1705,8 +1705,14 @@ mod tests {
         let bytes = u64::try_from(fixture.bytes.len())?;
         assert!(Model::load(&fixture.path, bytes, sha, tight_budget).is_err());
         assert!(
-            Model::load_verified_compacted_ffn(&fixture.path, bytes, sha, tight_budget - 1, plan.clone())
-                .is_err()
+            Model::load_verified_compacted_ffn(
+                &fixture.path,
+                bytes,
+                sha,
+                tight_budget - 1,
+                plan.clone()
+            )
+            .is_err()
         );
         let bad_sha = "0".repeat(64);
         assert!(

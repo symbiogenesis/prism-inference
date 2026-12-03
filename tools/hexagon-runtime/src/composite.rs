@@ -781,8 +781,12 @@ impl HybridPrefillCoordinator {
         F: FnMut(&HybridPrefillSchedule) -> Result<()>,
     {
         crate::run_with_ubatch_fallback(fallback, |ubatch| {
-            let schedule =
-                crate::plan_hybrid_prefill_pipeline(total_layers, npu_layers, prompt_tokens, ubatch)?;
+            let schedule = crate::plan_hybrid_prefill_pipeline(
+                total_layers,
+                npu_layers,
+                prompt_tokens,
+                ubatch,
+            )?;
             try_warmup(&schedule)?;
             Ok(Self::new(schedule))
         })

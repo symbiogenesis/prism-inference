@@ -810,29 +810,69 @@ mod tests {
 
     #[test]
     fn v1_and_v2_abi_opcodes_guards_and_vrmpy_tiles_match_upstream_spec() -> Result<(), Error> {
-        assert_eq!(HtpOpCode::RmsNormMul.wire_id(HtpAbiVersion::V1GenieX010), Some(10));
-        assert_eq!(HtpOpCode::GluSwiglu.wire_id(HtpAbiVersion::V1GenieX010), Some(22));
-        assert_eq!(HtpOpCode::Hadamard.wire_id(HtpAbiVersion::V1GenieX010), Some(69));
-        assert_eq!(HtpOpCode::RmsNormMulAdd.wire_id(HtpAbiVersion::V1GenieX010), None);
-        assert_eq!(HtpOpCode::MulMatNxGlu.wire_id(HtpAbiVersion::V1GenieX010), None);
+        assert_eq!(
+            HtpOpCode::RmsNormMul.wire_id(HtpAbiVersion::V1GenieX010),
+            Some(10)
+        );
+        assert_eq!(
+            HtpOpCode::GluSwiglu.wire_id(HtpAbiVersion::V1GenieX010),
+            Some(22)
+        );
+        assert_eq!(
+            HtpOpCode::Hadamard.wire_id(HtpAbiVersion::V1GenieX010),
+            Some(69)
+        );
+        assert_eq!(
+            HtpOpCode::RmsNormMulAdd.wire_id(HtpAbiVersion::V1GenieX010),
+            None
+        );
+        assert_eq!(
+            HtpOpCode::MulMatNxGlu.wire_id(HtpAbiVersion::V1GenieX010),
+            None
+        );
 
-        assert_eq!(HtpOpCode::RmsNormMul.wire_id(HtpAbiVersion::V2Hexagon20), Some(10));
-        assert_eq!(HtpOpCode::RmsNormMulAdd.wire_id(HtpAbiVersion::V2Hexagon20), Some(11));
-        assert_eq!(HtpOpCode::GluSwiglu.wire_id(HtpAbiVersion::V2Hexagon20), Some(23));
-        assert_eq!(HtpOpCode::GatedDeltaNet.wire_id(HtpAbiVersion::V2Hexagon20), Some(49));
-        assert_eq!(HtpOpCode::Hadamard.wire_id(HtpAbiVersion::V2Hexagon20), Some(72));
-        assert_eq!(HtpOpCode::MulMatNxGlu.wire_id(HtpAbiVersion::V2Hexagon20), Some(85));
+        assert_eq!(
+            HtpOpCode::RmsNormMul.wire_id(HtpAbiVersion::V2Hexagon20),
+            Some(10)
+        );
+        assert_eq!(
+            HtpOpCode::RmsNormMulAdd.wire_id(HtpAbiVersion::V2Hexagon20),
+            Some(11)
+        );
+        assert_eq!(
+            HtpOpCode::GluSwiglu.wire_id(HtpAbiVersion::V2Hexagon20),
+            Some(23)
+        );
+        assert_eq!(
+            HtpOpCode::GatedDeltaNet.wire_id(HtpAbiVersion::V2Hexagon20),
+            Some(49)
+        );
+        assert_eq!(
+            HtpOpCode::Hadamard.wire_id(HtpAbiVersion::V2Hexagon20),
+            Some(72)
+        );
+        assert_eq!(
+            HtpOpCode::MulMatNxGlu.wire_id(HtpAbiVersion::V2Hexagon20),
+            Some(85)
+        );
 
         assert_eq!(padded_ddr_allocation_bytes(1, false)?, 4096);
         assert_eq!(padded_ddr_allocation_bytes(4096, true)?, 8192);
 
         let v81 = crate::HtpArchProfile::v81();
         let norm_add = solve_rms_norm_mul_add_kparams_for_profile(v81, 5120, 1)?;
-        assert_eq!(u32::from_le_bytes([norm_add[12], norm_add[13], norm_add[14], norm_add[15]]), 1);
+        assert_eq!(
+            u32::from_le_bytes([norm_add[12], norm_add[13], norm_add[14], norm_add[15]]),
+            1
+        );
         let w8a8 = HtpHmxW8A8Params::new(5120, 17_408, true, true)?.encode_kparams();
         assert_eq!(u32::from_le_bytes([w8a8[0], w8a8[1], w8a8[2], w8a8[3]]), 4);
-        assert_eq!(u32::from_le_bytes([w8a8[16], w8a8[17], w8a8[18], w8a8[19]]), 1);
-        let gdn = HtpGdnKernelParams::for_profile(v81, 128, 0.088_388_35, true, true)?.encode_kparams();
+        assert_eq!(
+            u32::from_le_bytes([w8a8[16], w8a8[17], w8a8[18], w8a8[19]]),
+            1
+        );
+        let gdn =
+            HtpGdnKernelParams::for_profile(v81, 128, 0.088_388_35, true, true)?.encode_kparams();
         assert_eq!(u32::from_le_bytes([gdn[12], gdn[13], gdn[14], gdn[15]]), 1);
         assert_eq!(u32::from_le_bytes([gdn[16], gdn[17], gdn[18], gdn[19]]), 1);
 

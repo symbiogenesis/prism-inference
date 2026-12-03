@@ -1150,7 +1150,9 @@ pub(super) fn portable_sign_quant_rows_validated<const ROWS: usize, A: Q8Activat
     let mut output = [0.0_f32; ROWS];
     for (row, dst) in rows.into_iter().zip(&mut output) {
         let mut sum = 0.0_f32;
-        for (block, act_slice) in row.chunks_exact(block_bytes).zip(activation.chunks_exact(groups))
+        for (block, act_slice) in row
+            .chunks_exact(block_bytes)
+            .zip(activation.chunks_exact(groups))
         {
             let row_scale = bonsai_ternary::half_to_float(u16::from_le_bytes([block[0], block[1]]));
             if !row_scale.is_finite() {
@@ -1191,10 +1193,8 @@ pub(super) fn portable_sign_quant_8x_tokens_validated<A: Q8ActivationView>(
         let mut row_scales = [0.0_f32; 8];
         for r in 0..8 {
             let off = blk_idx * block_bytes;
-            let s = bonsai_ternary::half_to_float(u16::from_le_bytes([
-                rows[r][off],
-                rows[r][off + 1],
-            ]));
+            let s =
+                bonsai_ternary::half_to_float(u16::from_le_bytes([rows[r][off], rows[r][off + 1]]));
             if !s.is_finite() {
                 return None;
             }
@@ -4805,12 +4805,12 @@ mod tests {
         let r4: [&[u8]; 4] = std::array::from_fn(|r| rows[r].as_slice());
         let r8: [&[u8]; 8] = std::array::from_fn(|r| rows[r].as_slice());
 
-        let exp1 = super::portable_sign_quant_rows_validated(kind, r1, acts)
-            .map(|v| v.map(f32::to_bits));
-        let exp4 = super::portable_sign_quant_rows_validated(kind, r4, acts)
-            .map(|v| v.map(f32::to_bits));
-        let exp8 = super::portable_sign_quant_rows_validated(kind, r8, acts)
-            .map(|v| v.map(f32::to_bits));
+        let exp1 =
+            super::portable_sign_quant_rows_validated(kind, r1, acts).map(|v| v.map(f32::to_bits));
+        let exp4 =
+            super::portable_sign_quant_rows_validated(kind, r4, acts).map(|v| v.map(f32::to_bits));
+        let exp8 =
+            super::portable_sign_quant_rows_validated(kind, r8, acts).map(|v| v.map(f32::to_bits));
         assert!(exp8.is_some());
 
         for &cap in caps {
@@ -5038,7 +5038,11 @@ mod tests {
             tokens[0][0].scale = f32::INFINITY;
             assert!(detected.dot_q1_0_rows_view([r8[0]], &tokens[0]).is_none());
             assert!(detected.dot_q2_0_rows_view([r8[0]], &tokens[0]).is_none());
-            assert!(detected.dot_pq2_odd_rows_view([r8[0]], &tokens[0]).is_none());
+            assert!(
+                detected
+                    .dot_pq2_odd_rows_view([r8[0]], &tokens[0])
+                    .is_none()
+            );
         }
     }
 }

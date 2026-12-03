@@ -147,10 +147,7 @@ fn try_build_sparse_a<T: Copy>(
         .len()
         .checked_mul(elem_bytes)
         .ok_or_else(|| invalid("multi-rank LoRA A byte size overflow"))?;
-    let total_nnz = a_elems
-        .iter()
-        .filter(|&&elem| to_f32(elem) != 0.0)
-        .count();
+    let total_nnz = a_elems.iter().filter(|&&elem| to_f32(elem) != 0.0).count();
     let sparse_bytes = total_nnz
         .checked_mul(size_of::<u16>() + size_of::<f32>())
         .ok_or_else(|| invalid("sparse multi-rank LoRA A byte size overflow"))?;

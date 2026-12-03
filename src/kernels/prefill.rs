@@ -72,9 +72,13 @@ fn dot_quantized_tile_row(
         {
             return res;
         }
-        if let Some(sign_kind) = super::neon::SignQuantDispatchKind::from_tensor_kind(kind, usize::MAX)
-            && let Some(res) =
-                super::neon::dot_sign_quant_tile_row::<MAX_TILE_TOKENS>(sign_kind, row, preparations)
+        if let Some(sign_kind) =
+            super::neon::SignQuantDispatchKind::from_tensor_kind(kind, usize::MAX)
+            && let Some(res) = super::neon::dot_sign_quant_tile_row::<MAX_TILE_TOKENS>(
+                sign_kind,
+                row,
+                preparations,
+            )
         {
             return res;
         }

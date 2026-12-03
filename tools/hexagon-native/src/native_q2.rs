@@ -4702,7 +4702,10 @@ mod tests {
             .with_mmap_retry_policy(MmapRetryPolicy::new(2)?)
             .with_ddr_guard_page(true)
             .with_abi_version(crate::HtpAbiVersion::V2Hexagon20);
-        assert_eq!(limits.completion_poll_policy(), CompletionPollPolicy::FullSpin);
+        assert_eq!(
+            limits.completion_poll_policy(),
+            CompletionPollPolicy::FullSpin
+        );
         assert_eq!(limits.mmap_retry_policy().max_retries(), 2);
         assert!(limits.has_ddr_guard_page());
         assert_eq!(limits.abi_version(), crate::HtpAbiVersion::V2Hexagon20);

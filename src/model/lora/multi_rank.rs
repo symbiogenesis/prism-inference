@@ -7,12 +7,13 @@ use bonsai_ternary::half_to_float;
 
 use super::{Scratch, hash_len_bytes};
 use crate::{
-    Result, invalid,
+    Result,
     graph::weight_patch::{
         COMPACTED_FFN_GROUP_COUNT, COMPACTED_FFN_GROUP_WIDTH,
         COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH, CompactedFfnPlan, FfnTensorRole,
         parse_ffn_tensor_name,
     },
+    invalid,
     kernels::{
         lora_multi_a_f16, lora_multi_a_f32, lora_multi_a_tokens_f16, lora_multi_a_tokens_f32,
         lora_multi_b_scale_and_finish_f16, lora_multi_b_scale_and_finish_f32,
@@ -358,13 +359,8 @@ impl MultiRankAdapter {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let (lookup_slots, lookup_mask) = build_target_index(&targets)?;
-        let execution_identity = compute_execution_identity(
-            &base.identity,
-            policy,
-            execution_mode,
-            alpha,
-            &targets,
-        )?;
+        let execution_identity =
+            compute_execution_identity(&base.identity, policy, execution_mode, alpha, &targets)?;
 
         Ok(Self {
             identity: adapter.identity.clone(),
@@ -1781,11 +1777,8 @@ mod tests {
             ]),
         };
 
-        let dense = MultiRankAdapter::from_model(
-            &base,
-            &adapter_f32_model,
-            MultiRankPolicy::NpuFriendly,
-        )?;
+        let dense =
+            MultiRankAdapter::from_model(&base, &adapter_f32_model, MultiRankPolicy::NpuFriendly)?;
         let sparse = MultiRankAdapter::from_model_with_mode(
             &base,
             &adapter_f32_model,
@@ -1794,7 +1787,10 @@ mod tests {
         )?;
         assert_eq!(dense.execution_mode(), MultiRankExecutionMode::Dense);
         assert_eq!(sparse.execution_mode(), MultiRankExecutionMode::SparseA);
-        assert_eq!(dense.storage_bytes(), dense.dense_equivalent_storage_bytes());
+        assert_eq!(
+            dense.storage_bytes(),
+            dense.dense_equivalent_storage_bytes()
+        );
         assert_eq!(
             sparse.dense_equivalent_storage_bytes(),
             dense.storage_bytes()
@@ -1863,11 +1859,8 @@ mod tests {
                 ),
             ]),
         };
-        let dense = MultiRankAdapter::from_model(
-            &base_small,
-            &model_dense,
-            MultiRankPolicy::NpuFriendly,
-        )?;
+        let dense =
+            MultiRankAdapter::from_model(&base_small, &model_dense, MultiRankPolicy::NpuFriendly)?;
         let fallback = MultiRankAdapter::from_model_with_mode(
             &base_small,
             &model_dense,
@@ -1894,7 +1887,11 @@ mod tests {
             tensors: BTreeMap::from([
                 (
                     format!("{target}.lora_a"),
-                    f32_tensor(&format!("{target}.lora_a"), &[wide_in, 1], &vec![0.0; wide_in]),
+                    f32_tensor(
+                        &format!("{target}.lora_a"),
+                        &[wide_in, 1],
+                        &vec![0.0; wide_in],
+                    ),
                 ),
                 (
                     format!("{target}.lora_b"),
@@ -1944,11 +1941,19 @@ mod tests {
             tensors: BTreeMap::from([
                 (
                     format!("{down_name}.lora_a"),
-                    f16_tensor(&format!("{down_name}.lora_a"), &[in_features, rank], &a_vals),
+                    f16_tensor(
+                        &format!("{down_name}.lora_a"),
+                        &[in_features, rank],
+                        &a_vals,
+                    ),
                 ),
                 (
                     format!("{down_name}.lora_b"),
-                    f16_tensor(&format!("{down_name}.lora_b"), &[rank, out_features], &b_vals),
+                    f16_tensor(
+                        &format!("{down_name}.lora_b"),
+                        &[rank, out_features],
+                        &b_vals,
+                    ),
                 ),
             ]),
             identity: "mr-sparse-compact-f16".into(),

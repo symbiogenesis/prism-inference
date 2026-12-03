@@ -321,7 +321,8 @@ fn open_module_with_discovery(
         crate::HtpArchProfile::for_architecture(architecture, hvx128_contexts, vtcm_total_bytes)
             .ok_or(Error::Contract)?;
     let require_env = matches!(discovery, crate::HtpLibraryDiscovery::EnvOnly);
-    let guards = session_mapping_native::package_guards_with_env(package, architecture, require_env)?;
+    let guards =
+        session_mapping_native::package_guards_with_env(package, architecture, require_env)?;
     let calls = calls(&driver, fixture)?;
     let control = session_native::session_control(&driver)?;
     let metadata = session_native::prepare_effective_domain(raw, control);
@@ -397,7 +398,8 @@ fn try_open_with_discovery(
     };
 
     if let Some(abs_uri) = abs_module.as_deref() {
-        let prepared = session_native::prepare_uri_for_module(metadata, control, abs_uri, &mut uri)?;
+        let prepared =
+            session_native::prepare_uri_for_module(metadata, control, abs_uri, &mut uri)?;
         report.metadata = prepared;
         if prepared.metadata_prepared() {
             let mut handle = u64::MAX;
@@ -1086,7 +1088,9 @@ mod tests {
 
     unsafe extern "C" fn mock_discovery_open(uri: *const c_char, handle: *mut u64) -> i32 {
         // SAFETY: `uri` is NUL-terminated and `handle` points to writable `u64`.
-        let uri_str = unsafe { CStr::from_ptr(uri) }.to_string_lossy().into_owned();
+        let uri_str = unsafe { CStr::from_ptr(uri) }
+            .to_string_lossy()
+            .into_owned();
         let is_abs = uri_str.contains("C:/Pkg/");
         OPENED_URIS
             .lock()

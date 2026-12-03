@@ -993,12 +993,9 @@ impl VulkanLayerPipelines {
             (b"residual_project_f32", 2, 4, |_, wave64| {
                 spirv::residual_project_f32_with_subgroup(wave64)
             }),
-            (
-                b"attn_flash_gqa6_verify_splitk_f16kv",
-                4,
-                9,
-                |_, wave64| spirv::attn_flash_gqa6_verify_splitk_f16kv_with_subgroup(wave64),
-            ),
+            (b"attn_flash_gqa6_verify_splitk_f16kv", 4, 9, |_, wave64| {
+                spirv::attn_flash_gqa6_verify_splitk_f16kv_with_subgroup(wave64)
+            }),
             (b"attn_flash_verify_combine", 2, 3, |_, _| {
                 spirv::attn_flash_verify_combine_f32()
             }),
@@ -1023,24 +1020,15 @@ impl VulkanLayerPipelines {
             (b"pq2_q8k_verify_mcr_gemv_pinned_lpr2", 3, 4, |sdot, _| {
                 spirv::pq2_q8k_verify_mcr_gemv(sdot, true, false, 2)
             }),
-            (
-                b"pq2_q8k_verify_mcr_gemv_unpinned_lpr0",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 0),
-            ),
-            (
-                b"pq2_q8k_verify_mcr_gemv_unpinned_lpr1",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 1),
-            ),
-            (
-                b"pq2_q8k_verify_mcr_gemv_unpinned_lpr2",
-                3,
-                4,
-                |sdot, _| spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 2),
-            ),
+            (b"pq2_q8k_verify_mcr_gemv_unpinned_lpr0", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 0)
+            }),
+            (b"pq2_q8k_verify_mcr_gemv_unpinned_lpr1", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 1)
+            }),
+            (b"pq2_q8k_verify_mcr_gemv_unpinned_lpr2", 3, 4, |sdot, _| {
+                spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 2)
+            }),
         ];
 
         let modules =
@@ -1231,7 +1219,11 @@ impl VulkanLayerPipelines {
             .try_into()
             .map_err(|_| Error::InvalidInput("layer pipeline count mismatch".to_owned()))?;
 
-        let coopmat = if let Some(shape) = device.capabilities().preferred_fp16_coopmat_shape().cloned() {
+        let coopmat = if let Some(shape) = device
+            .capabilities()
+            .preferred_fp16_coopmat_shape()
+            .cloned()
+        {
             if device.capabilities().shader_float16 {
                 let pack_words = spirv::pack_b_f16_coopmat();
                 let gemm_words = spirv::pq2_q8k_gemm_coopmat_f16(
@@ -1244,9 +1236,10 @@ impl VulkanLayerPipelines {
                     (pack_words.as_slice(), 2, 4),
                     (gemm_words.as_slice(), 3, 5),
                 ])?;
-                let [pack_b_f16, pq2_q8k_gemm]: [PipelineId; 2] = cm_ids.try_into().map_err(|_| {
-                    Error::InvalidInput("coopmat pipeline count mismatch".to_owned())
-                })?;
+                let [pack_b_f16, pq2_q8k_gemm]: [PipelineId; 2] =
+                    cm_ids.try_into().map_err(|_| {
+                        Error::InvalidInput("coopmat pipeline count mismatch".to_owned())
+                    })?;
                 Some(CoopMatPipelines {
                     pack_b_f16,
                     pq2_q8k_gemm,
@@ -5569,7 +5562,11 @@ impl VulkanBatchedGraphExecutor {
             &[rows_u32, blocks_u32, tokens_u32, k_padded, n_padded],
             checked_grid(
                 &self.device,
-                [rows_u32.div_ceil(cm.m_tile), tokens_u32.div_ceil(cm.n_tile), 1],
+                [
+                    rows_u32.div_ceil(cm.m_tile),
+                    tokens_u32.div_ceil(cm.n_tile),
+                    1,
+                ],
             )?,
         );
         Ok(true)
@@ -7651,7 +7648,7 @@ impl VulkanBatchedGraphExecutor {
                             .select_pq2_q8k_decode_splitk(self.resolved_pinned_arithmetic, false)
                     } else if (2..=usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_VERIFY_TOKENS)
                         .unwrap_or(8))
-                    .contains(&tokens)
+                        .contains(&tokens)
                         && cols >= 128
                     {
                         let lpr_log2 = select_verify_mcr_lpr_log2(weight.rows);

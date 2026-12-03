@@ -1013,9 +1013,8 @@ fn canonical_residual_projection_validates_and_reads_back_in_models() -> TestRes
     );
 
     value["residual_projection"] = json!({"scale": 1.0, "threshold": null});
-    let pending_null_tau =
-        parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile)
-            .map_err(|e| format!("{e:?}"))?;
+    let pending_null_tau = parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile)
+        .map_err(|e| format!("{e:?}"))?;
     let roundtrip_null_tau: Value = serde_json::from_slice(&pending_null_tau.body)?;
     assert_eq!(
         roundtrip_null_tau["residual_projection"],

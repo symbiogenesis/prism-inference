@@ -222,7 +222,9 @@ impl PackedCache {
         }
         let context_limit = self.maximum / self.row_bytes;
         let target_tokens = super::kv_request_reserve_tokens(prompt_len, max_tokens, context_limit);
-        let target_bytes = target_tokens.saturating_mul(self.row_bytes).min(self.maximum);
+        let target_bytes = target_tokens
+            .saturating_mul(self.row_bytes)
+            .min(self.maximum);
         if target_bytes <= self.len {
             return;
         }

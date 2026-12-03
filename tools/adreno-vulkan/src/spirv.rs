@@ -1103,7 +1103,11 @@ impl ShaderBuilder {
     fn store_wg_f16(&mut self, wg_var: u32, idx: u32, val: u32) {
         let ptr_t = self.ptr_wg_f16();
         let ptr = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_ACCESS_CHAIN, &[ptr_t, ptr, wg_var, idx]);
+        push_inst(
+            &mut self.fn_body,
+            OP_ACCESS_CHAIN,
+            &[ptr_t, ptr, wg_var, idx],
+        );
         push_inst(&mut self.fn_body, OP_STORE, &[ptr, val]);
     }
 
@@ -1111,7 +1115,11 @@ impl ShaderBuilder {
         let f16_t = self.f16_type();
         let ptr_t = self.ptr_wg_f16();
         let ptr = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_ACCESS_CHAIN, &[ptr_t, ptr, wg_var, idx]);
+        push_inst(
+            &mut self.fn_body,
+            OP_ACCESS_CHAIN,
+            &[ptr_t, ptr, wg_var, idx],
+        );
         let val = self.alloc_id();
         push_inst(&mut self.fn_body, OP_LOAD, &[f16_t, val, ptr]);
         val
@@ -1142,7 +1150,11 @@ impl ShaderBuilder {
 
     fn wg_elem_ptr(&mut self, ptr_t: u32, wg_var: u32, idx: u32) -> u32 {
         let ptr = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_ACCESS_CHAIN, &[ptr_t, ptr, wg_var, idx]);
+        push_inst(
+            &mut self.fn_body,
+            OP_ACCESS_CHAIN,
+            &[ptr_t, ptr, wg_var, idx],
+        );
         ptr
     }
 
@@ -1218,7 +1230,11 @@ impl ShaderBuilder {
             &[ptr_t, STORAGE_FUNCTION, mat_t],
         );
         let var = self.alloc_id();
-        push_inst(&mut self.fn_header, OP_VARIABLE, &[ptr_t, var, STORAGE_FUNCTION]);
+        push_inst(
+            &mut self.fn_header,
+            OP_VARIABLE,
+            &[ptr_t, var, STORAGE_FUNCTION],
+        );
         var
     }
 
@@ -12146,8 +12162,19 @@ pub fn attn_flash_gqa6_verify_splitk_f16kv_with_subgroup(use_subgroup_shuffle: b
         let has_work = b.u_lt(split_start, split_end);
 
         let ctx = build_flash_gqa6_context(
-            b, q_buf, k_buf, v_buf, smem_probs, wg_reduce, lid, kv_h, qi, num_heads,
-            num_kv_heads, head_dim, scale,
+            b,
+            q_buf,
+            k_buf,
+            v_buf,
+            smem_probs,
+            wg_reduce,
+            lid,
+            kv_h,
+            qi,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
         );
         b.emit_if(has_work, |b| {
             emit_flash_gqa6_tile_range(b, &ctx, split_start, split_end);
@@ -16171,7 +16198,8 @@ fn emit_gdn_scan_batched_4row_d128_vec4_impl(
     with_replay: bool,
 ) -> Vec<u32> {
     let push_count = if with_replay { 7 } else { 5 };
-    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, push_count);
+    let (mut b, push_var) =
+        ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, push_count);
     let push_var = push_var.unwrap_or(0);
     let state_buf = b.storage_buffer(0, ElemType::Vec4, AccessMode::ReadWrite);
     let qkv_buf = b.storage_buffer(1, ElemType::Vec4, AccessMode::ReadOnly);
@@ -19007,12 +19035,7 @@ pub fn pack_b_f16_coopmat() -> Vec<u32> {
     clippy::too_many_lines,
     reason = "Dequantizes PQ2 weight tiles into f16 LDS and drives CooperativeMatrix load/mma/store."
 )]
-pub fn pq2_q8k_gemm_coopmat_f16(
-    m_tile: u32,
-    n_tile: u32,
-    k_tile: u32,
-    acc_f32: bool,
-) -> Vec<u32> {
+pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: bool) -> Vec<u32> {
     let m_tile = m_tile.max(1);
     let n_tile = n_tile.max(1);
     let k_tile = k_tile.max(1);
@@ -21318,7 +21341,8 @@ mod tests {
         let insert_at = 5 + 3 * 2;
         let mut ext_words = vec![0_u32];
         let bogus = encode_string("SPV_BOGUS_unknown");
-        ext_words[0] = (u32::try_from(bogus.len() + 1).unwrap_or(1) << 16) | u32::from(OP_EXTENSION);
+        ext_words[0] =
+            (u32::try_from(bogus.len() + 1).unwrap_or(1) << 16) | u32::from(OP_EXTENSION);
         ext_words.extend(bogus);
         bad_ext.splice(insert_at..insert_at, ext_words);
         assert!(validate_spirv_module(&bad_ext, None).is_err());

@@ -1619,11 +1619,12 @@ impl AdrenoVulkanDevice {
         let byte_len = u64::try_from(byte_len_usize)
             .map_err(|_| Error::InvalidInput("LUT f32 byte length overflow".to_owned()))?;
         let buffer = self.create_storage_buffer(byte_len)?;
-        let write_result = self.with_mapped_slice_mut(buffer, 0, byte_len_usize, true, false, |dst| {
-            for (chunk, &val) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-                chunk.copy_from_slice(&val.to_le_bytes());
-            }
-        });
+        let write_result =
+            self.with_mapped_slice_mut(buffer, 0, byte_len_usize, true, false, |dst| {
+                for (chunk, &val) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                    chunk.copy_from_slice(&val.to_le_bytes());
+                }
+            });
         if let Err(err) = write_result {
             self.free_buffer(buffer);
             return Err(err);
@@ -4018,8 +4019,7 @@ fn create_compute_device(
         vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
     let mut vmm_feats =
         vk::PhysicalDeviceVulkanMemoryModelFeatures::default().vulkan_memory_model(true);
-    let mut f16_feats =
-        vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
+    let mut f16_feats = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
     let mut storage16_feats =
         vk::PhysicalDevice16BitStorageFeatures::default().storage_buffer16_bit_access(true);
 
@@ -4714,7 +4714,10 @@ mod tests {
             identity_sha256: String::new(),
         };
         let picked = caps.preferred_fp16_coopmat_shape();
-        assert_eq!(picked.map(|s| (s.m_size, s.n_size, s.c_type.as_str())), Some((8, 8, "f32")));
+        assert_eq!(
+            picked.map(|s| (s.m_size, s.n_size, s.c_type.as_str())),
+            Some((8, 8, "f32"))
+        );
         caps.cooperative_matrix_shapes.remove(1);
         let picked_f16 = caps.preferred_fp16_coopmat_shape();
         assert_eq!(

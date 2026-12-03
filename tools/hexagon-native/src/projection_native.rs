@@ -2,8 +2,9 @@
 
 use super::{
     Driver, ExtraExtent, Map, QueueBuffer, QueueRead, RemoteBuffer, Unmap, WriteCall,
-    cleanup_extents, compute, mapping::{MappedArenaExtent, MappedArenaStack}, null_mut,
-    open_module, open_module_with_discovery, write_packet,
+    cleanup_extents, compute,
+    mapping::{MappedArenaExtent, MappedArenaStack},
+    null_mut, open_module, open_module_with_discovery, write_packet,
 };
 use crate::{
     Error, GuardedQ2Submitter, HMX_Q2_BATCH_OPERATIONS, HMX_Q2_BATCH10_OPERATIONS,
@@ -5993,10 +5994,7 @@ mod tests {
         assert_eq!(MAP_RETRY_ATTEMPTS.load(Ordering::Relaxed), 1);
 
         MAP_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
-        assert_eq!(
-            map_with_retry(mock_flaky_map, 3, 1, null_mut(), 4096, 2),
-            0
-        );
+        assert_eq!(map_with_retry(mock_flaky_map, 3, 1, null_mut(), 4096, 2), 0);
         assert_eq!(MAP_RETRY_ATTEMPTS.load(Ordering::Relaxed), 3);
     }
 }

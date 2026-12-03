@@ -6254,7 +6254,8 @@ pub(super) fn dot_sign_quant_eight_rows_tile<const TOKENS: usize>(
         return None;
     }
     let dotprod = bonsai_neon_dot::Q8Dotprod::detect()?;
-    let valid_panels = panels.filter(|p| dotprod.has_i8mm() && p.len() >= (token_count / 2) * q8_blocks);
+    let valid_panels =
+        panels.filter(|p| dotprod.has_i8mm() && p.len() >= (token_count / 2) * q8_blocks);
     let mut sums = [[0.0_f32; TOKENS]; 8];
     for (chunk_idx, chunk) in preparations[..token_count].chunks(8).enumerate() {
         let mut tok_refs: [&[super::Q8Block]; 8] = [&[]; 8];
@@ -10125,8 +10126,16 @@ mod lora_multi_tests {
             }
             assert_eq!(batch_fin, single_fin);
             assert_eq!(
-                batch_in_place.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
-                single_in_place.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                batch_in_place
+                    .iter()
+                    .copied()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>(),
+                single_in_place
+                    .iter()
+                    .copied()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>(),
             );
         }
 
@@ -10155,8 +10164,16 @@ mod lora_multi_tests {
             }
             assert_eq!(batch_fin, single_fin);
             assert_eq!(
-                batch_into.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
-                single_into.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                batch_into
+                    .iter()
+                    .copied()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>(),
+                single_into
+                    .iter()
+                    .copied()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>(),
             );
         }
         Ok(())
@@ -10185,12 +10202,6 @@ mod lora_multi_tests {
             &weight,
             &freqs,
         )?;
-        verify_heads_rope_parity::<true>(
-            heads,
-            &input_contig,
-            &input_interleaved,
-            &weight,
-            &freqs,
-        )
+        verify_heads_rope_parity::<true>(heads, &input_contig, &input_interleaved, &weight, &freqs)
     }
 }

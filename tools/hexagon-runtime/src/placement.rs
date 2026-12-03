@@ -897,11 +897,7 @@ impl WarmupUbatchFallback {
     ///
     /// # Errors
     /// Rejects zero bounds or `min_ubatch > initial_ubatch`.
-    pub fn new(
-        initial_ubatch: usize,
-        min_ubatch: usize,
-        explicit_override: bool,
-    ) -> Result<Self> {
+    pub fn new(initial_ubatch: usize, min_ubatch: usize, explicit_override: bool) -> Result<Self> {
         if initial_ubatch == 0 || min_ubatch == 0 || min_ubatch > initial_ubatch {
             return Err(invalid("invalid warmup ubatch fallback bounds"));
         }

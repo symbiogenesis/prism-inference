@@ -4977,8 +4977,7 @@ impl Qwen35 {
         let mut capture_cursor = 0_usize;
 
         for (pos, &token) in tokens.iter().enumerate() {
-            let should_capture =
-                capture_token_positions.get(capture_cursor).copied() == Some(pos);
+            let should_capture = capture_token_positions.get(capture_cursor).copied() == Some(pos);
             if should_capture {
                 let slice_start = capture_cursor
                     .checked_mul(token_stride)
@@ -10757,10 +10756,7 @@ mod tests {
 
         assert_eq!(super::kv_request_reserve_tokens(512, 128, 2048), 640);
         assert_eq!(super::kv_request_reserve_tokens(2000, 500, 2048), 2048);
-        assert_eq!(
-            super::kv_request_reserve_tokens(usize::MAX, 16, 4096),
-            4096
-        );
+        assert_eq!(super::kv_request_reserve_tokens(usize::MAX, 16, 4096), 4096);
         let mut reserved_cache = KvCache::new(width, context)?;
         reserved_cache.reserve_request_pages(context + 32, 64);
         assert!(reserved_cache.tail.capacity() <= width * KV_PAGE_TOKENS);

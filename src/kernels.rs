@@ -4429,12 +4429,7 @@ pub(crate) fn rms_norm_rope_round_f16_heads_into<const PINNED: bool>(
             <&[(f32, f32); 32]>::try_from(frequencies),
         )
         && let Some(result) = neon::rms_norm_rope_round_f16_256_heads_into::<PINNED>(
-            inputs,
-            w_arr,
-            epsilon,
-            in_stride,
-            freq_arr,
-            outputs,
+            inputs, w_arr, epsilon, in_stride, freq_arr, outputs,
         )
     {
         return result;

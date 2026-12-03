@@ -317,8 +317,8 @@ mod tests {
     }
 
     #[test]
-    fn absolute_module_uri_formats_forward_slash_cdsp_uri_and_rejects_traversal() -> Result<(), Error>
-    {
+    fn absolute_module_uri_formats_forward_slash_cdsp_uri_and_rejects_traversal()
+    -> Result<(), Error> {
         let uri = absolute_module_uri(81, Path::new(r"C:\ProgramData\Bonsai\hexagon\"))?;
         assert_eq!(
             uri.to_str().ok(),

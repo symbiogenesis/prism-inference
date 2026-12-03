@@ -13435,8 +13435,8 @@ fn unpack_q1_group(bytes4: [u8; 4]) -> [int8x16_t; 2] {
 #[target_feature(enable = "neon")]
 fn unpack_q2_16bytes(chunk16: &[u8; 16], lut: int8x16_t) -> [[int8x16_t; 2]; 2] {
     use core::arch::aarch64::{
-        vqtbl1q_s8, vreinterpretq_u16_u8, vreinterpretq_u8_u16, vzip1q_u16, vzip1q_u8, vzip2q_u16,
-        vzip2q_u8,
+        vqtbl1q_s8, vreinterpretq_u8_u16, vreinterpretq_u16_u8, vzip1q_u8, vzip1q_u16, vzip2q_u8,
+        vzip2q_u16,
     };
     let raw = load_u8x16(chunk16);
     let mask = vdupq_n_u8(0x03);
@@ -13584,7 +13584,10 @@ fn sign_quant_1row_sdot<A: super::Q8ActivationView>(
     let (block_bytes, groups) = kind.layout();
     let lut = q2_sign_lut();
     let mut sum = 0.0_f32;
-    for (blk, act_slice) in row.chunks_exact(block_bytes).zip(activation.chunks_exact(groups)) {
+    for (blk, act_slice) in row
+        .chunks_exact(block_bytes)
+        .zip(activation.chunks_exact(groups))
+    {
         let row_scale = bonsai_ternary::half_to_float(u16::from_le_bytes([blk[0], blk[1]]));
         if !row_scale.is_finite() {
             return None;

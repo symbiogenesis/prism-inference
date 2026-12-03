@@ -585,12 +585,13 @@ impl ResidualProjection {
             return Err(invalid("residual projection target width mismatch"));
         }
 
-        let (dot_yd, norm_sq_before) =
-            dot_and_optional_norm_sq(y, direction, norm_preserving);
+        let (dot_yd, norm_sq_before) = dot_and_optional_norm_sq(y, direction, norm_preserving);
         let alpha_f64 = f64::from(alpha);
         let coeff_f64 = if let Some(tau) = threshold {
             if !dot_yd.is_finite() || (norm_preserving && !norm_sq_before.is_finite()) {
-                return Err(invalid("residual projection input contains nonfinite value"));
+                return Err(invalid(
+                    "residual projection input contains nonfinite value",
+                ));
             }
             let tau_f64 = f64::from(tau);
             if dot_yd <= tau_f64 {
@@ -997,8 +998,10 @@ mod tests {
         );
 
         // Exact boundary y . d == tau -> bit-exact bypass
-        let axis_proj =
-            ResidualProjection::from_bytes(&unit_direction_bytes(&[1.0_f32, 0.0, 0.0, 0.0, 0.0]), 5)?;
+        let axis_proj = ResidualProjection::from_bytes(
+            &unit_direction_bytes(&[1.0_f32, 0.0, 0.0, 0.0, 0.0]),
+            5,
+        )?;
         let mut at_tau = base.clone();
         axis_proj.apply_in_place_with_threshold(&mut at_tau, 1.0, true, Some(1.0))?;
         assert_eq!(

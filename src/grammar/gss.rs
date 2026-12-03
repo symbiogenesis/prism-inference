@@ -4,6 +4,7 @@
 //! hash-consed parent-pointer arena so speculative multi-branch decoding and
 //! checkpoint/rollback avoid cloning full `Vec<Position>` stacks.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
@@ -403,38 +404,56 @@ impl GrammarGss {
     }
 
     fn node_depth(&self, head: u32) -> Result<u32> {
+        Self::node_depth_in(&self.nodes, head)
+    }
+
+    fn node_depth_in(nodes: &[GssNode], head: u32) -> Result<u32> {
         if head == EMPTY_STACK {
             return Ok(0);
         }
         let idx = usize::try_from(head)?;
-        self.nodes
+        nodes
             .get(idx)
             .map(|node| node.depth)
             .ok_or_else(|| invalid("GSS node index outside arena extent"))
     }
 
-    fn intern_push(&mut self, parent: u32, position: Position) -> Result<u32> {
-        if let Some(&existing) = self.intern.get(&(parent, position))
-            && let Some(node) = usize::try_from(existing)
-                .ok()
-                .and_then(|idx| self.nodes.get(idx))
-            && node.parent == parent
-            && node.position == position
-        {
-            return Ok(existing);
-        }
-        if self.nodes.len() >= MAX_GSS_NODES {
+    fn push_node(nodes: &mut Vec<GssNode>, parent: u32, position: Position) -> Result<u32> {
+        if nodes.len() >= MAX_GSS_NODES {
             return Err(invalid("grammar GSS arena exceeds node bound"));
         }
-        let depth = self.node_depth(parent)?.saturating_add(1);
-        let idx = u32::try_from(self.nodes.len())?;
-        self.nodes.push(GssNode {
+        let depth = Self::node_depth_in(nodes, parent)?.saturating_add(1);
+        let idx = u32::try_from(nodes.len())?;
+        nodes.push(GssNode {
             position,
             parent,
             depth,
         });
-        self.intern.insert((parent, position), idx);
         Ok(idx)
+    }
+
+    fn intern_push(&mut self, parent: u32, position: Position) -> Result<u32> {
+        match self.intern.entry((parent, position)) {
+            Entry::Occupied(mut entry) => {
+                let existing = *entry.get();
+                if let Some(node) = usize::try_from(existing)
+                    .ok()
+                    .and_then(|idx| self.nodes.get(idx))
+                    && node.parent == parent
+                    && node.position == position
+                {
+                    return Ok(existing);
+                }
+                let idx = Self::push_node(&mut self.nodes, parent, position)?;
+                entry.insert(idx);
+                Ok(idx)
+            }
+            Entry::Vacant(entry) => {
+                let idx = Self::push_node(&mut self.nodes, parent, position)?;
+                entry.insert(idx);
+                Ok(idx)
+            }
+        }
     }
 
     fn rebuild_intern(&mut self) -> Result<()> {

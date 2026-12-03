@@ -646,15 +646,13 @@ impl SwiftSampler {
             self.sample_custom::<VALIDATE>(logits)?
         };
         if let Some(top_k_logprobs) = self.config.top_logprobs {
-            let mut confidence_buffer = std::mem::take(&mut self.confidence_backing);
             let confidence = compute_token_confidence::<false>(
                 logits,
                 token,
                 usize::from(top_k_logprobs),
-                &mut confidence_buffer,
-            );
-            self.confidence_backing = confidence_buffer;
-            self.last_confidence = Some(confidence?);
+                &mut self.confidence_backing,
+            )?;
+            self.last_confidence = Some(confidence);
         }
         self.accept_sampled_token(token)?;
         Ok(token)
@@ -686,25 +684,31 @@ impl SwiftSampler {
         let mut d_idx = 0_usize;
         let mut r_idx = 0_usize;
         while d_idx < dry_slice.len() || r_idx < rep_slice.len() {
-            let next_id = match (dry_slice.get(d_idx), rep_slice.get(r_idx)) {
-                (Some(&(d_id, _)), Some(&(r_id, _))) => d_id.min(r_id),
-                (Some(&(d_id, _)), None) => d_id,
-                (None, Some(&(r_id, _))) => r_id,
+            let (next_id, dry_pen, rep_count) = match (dry_slice.get(d_idx), rep_slice.get(r_idx)) {
+                (Some(&(d_id, pen)), Some(&(r_id, count))) => match d_id.cmp(&r_id) {
+                    std::cmp::Ordering::Less => {
+                        d_idx += 1;
+                        (d_id, Some(pen), None)
+                    }
+                    std::cmp::Ordering::Greater => {
+                        r_idx += 1;
+                        (r_id, None, Some(count))
+                    }
+                    std::cmp::Ordering::Equal => {
+                        d_idx += 1;
+                        r_idx += 1;
+                        (d_id, Some(pen), Some(count))
+                    }
+                },
+                (Some(&(d_id, pen)), None) => {
+                    d_idx += 1;
+                    (d_id, Some(pen), None)
+                }
+                (None, Some(&(r_id, count))) => {
+                    r_idx += 1;
+                    (r_id, None, Some(count))
+                }
                 (None, None) => break,
-            };
-            let dry_pen = if dry_slice.get(d_idx).is_some_and(|&(id, _)| id == next_id) {
-                let pen = dry_slice[d_idx].1;
-                d_idx += 1;
-                Some(pen)
-            } else {
-                None
-            };
-            let rep_count = if rep_slice.get(r_idx).is_some_and(|&(id, _)| id == next_id) {
-                let count = rep_slice[r_idx].1;
-                r_idx += 1;
-                Some(count)
-            } else {
-                None
             };
             let Ok(idx) = usize::try_from(next_id) else {
                 continue;

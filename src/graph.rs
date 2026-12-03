@@ -1929,6 +1929,11 @@ fn normalize_tile_plain_into(
     }
 }
 
+pub(super) enum BlockHadamard<'a> {
+    Ineligible,
+    Eligible(Option<&'a [f32]>),
+}
+
 #[derive(Default)]
 struct Transforms {
     block: usize,
@@ -2027,8 +2032,8 @@ impl Transforms {
             return Err(invalid("Hadamard weight_names must not be empty"));
         }
         let mut inverse_embedding = false;
-        if metadata.contains_key("prism.hadamard.inverse_weight_names") {
-            for name in array(metadata, "prism.hadamard.inverse_weight_names")?.iter() {
+        if let Some(names) = optional_array(metadata, "prism.hadamard.inverse_weight_names")? {
+            for name in names.iter() {
                 if name.as_str() != Some("token_embd.weight") || inverse_embedding {
                     return Err(invalid(
                         "only one token embedding inverse transform is supported",
@@ -2189,13 +2194,15 @@ impl Transforms {
         self.signs.get(&len).map(Vec::as_slice)
     }
 
-    pub(super) fn can_block_hadamard_for(&self, weight: &Tensor, len: usize) -> bool {
-        self.block >= 16
-            && self.block.is_power_of_two()
-            && len.is_multiple_of(self.block)
-            && self
-                .signs_for(weight, len)
-                .is_none_or(|signs| signs.len() >= len)
+    pub(super) fn block_hadamard_for(&self, weight: &Tensor, len: usize) -> BlockHadamard<'_> {
+        if self.block < 16 || !self.block.is_power_of_two() || !len.is_multiple_of(self.block) {
+            return BlockHadamard::Ineligible;
+        }
+        let signs = self.signs_for(weight, len);
+        if signs.is_some_and(|signs| signs.len() < len) {
+            return BlockHadamard::Ineligible;
+        }
+        BlockHadamard::Eligible(signs)
     }
 
     pub(super) fn is_compacted_layer(&self, layer: usize) -> bool {
@@ -2232,14 +2239,15 @@ impl Transforms {
             return None;
         }
         let len = down_weight.dimensions.first().copied()?;
-        if !self.can_block_hadamard_for(down_weight, len) || self.block < 32 {
+        if self.block < 32 || !self.block.is_power_of_two() || !len.is_multiple_of(self.block) {
             return None;
         }
-        if self.signs_for(down_weight, len).is_some_and(|signs| {
-            signs[..len]
-                .iter()
-                .any(|&s| s.to_bits() != 1.0_f32.to_bits())
-        }) {
+        if let Some(signs) = self.signs.get(&len)
+            && (signs.len() < len
+                || signs[..len]
+                    .iter()
+                    .any(|&s| s.to_bits() != 1.0_f32.to_bits()))
+        {
             return None;
         }
         u32::try_from(self.block).ok().map(Some)
@@ -2559,56 +2567,72 @@ impl Transforms {
         )
     }
 
-    pub(super) fn can_grouped_block_hadamard(&self, weight: &Tensor, geometry: &Geometry) -> bool {
+    pub(super) fn grouped_block_hadamard_for(
+        &self,
+        weight: &Tensor,
+        geometry: &Geometry,
+    ) -> BlockHadamard<'_> {
         let len = geometry.value_width();
-        self.weights.contains(&weight.name)
-            && self.grouped_values
-            && weight.name.ends_with(".ssm_out.weight")
-            && self.block >= 64
-            && self.block.is_power_of_two()
-            && geometry.ssm_head > 0
-            && self.block.is_multiple_of(geometry.ssm_head)
-            && len > 0
-            && len.is_multiple_of(self.block)
-            && self.signs.get(&len).is_none_or(|signs| signs.len() >= len)
+        if !self.weights.contains(&weight.name)
+            || !self.grouped_values
+            || !weight.name.ends_with(".ssm_out.weight")
+            || self.block < 64
+            || !self.block.is_power_of_two()
+            || geometry.ssm_head == 0
+            || !self.block.is_multiple_of(geometry.ssm_head)
+            || len == 0
+            || !len.is_multiple_of(self.block)
+        {
+            return BlockHadamard::Ineligible;
+        }
+        let signs = self.signs.get(&len).map(Vec::as_slice);
+        if signs.is_some_and(|signs| signs.len() < len) {
+            return BlockHadamard::Ineligible;
+        }
+        BlockHadamard::Eligible(signs)
     }
 
+    pub(super) fn fuse_gdn_grouped_hadamard_48x8_signs(
+        &self,
+        weight: &Tensor,
+        geometry: &Geometry,
+    ) -> BlockHadamard<'_> {
+        if geometry.ssm_values == 48
+            && geometry.ssm_keys == 16
+            && self.block == 1024
+            && geometry.ssm_head == 128
+            && geometry.value_width() == 48 * 128
+        {
+            self.grouped_block_hadamard_for(weight, geometry)
+        } else {
+            BlockHadamard::Ineligible
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn can_fuse_gdn_grouped_hadamard_48x8(
         &self,
         weight: &Tensor,
         geometry: &Geometry,
     ) -> bool {
-        self.can_grouped_block_hadamard(weight, geometry)
-            && geometry.ssm_values == 48
-            && geometry.ssm_keys == 16
-            && self.block == 1024
-            && geometry.ssm_head == 128
-            && geometry.value_width() == 48 * 128
+        matches!(
+            self.fuse_gdn_grouped_hadamard_48x8_signs(weight, geometry),
+            BlockHadamard::Eligible(_)
+        )
     }
 
-    pub(super) fn grouped_block_signs(&self, len: usize) -> Option<&[f32]> {
-        self.signs
-            .get(&len)
-            .map(Vec::as_slice)
-            .filter(|signs| signs.len() >= len)
-    }
-
-    pub(super) fn transform_grouped_strided_into_with_parallelism(
+    pub(super) fn transform_grouped_strided_with_signs_into_with_parallelism(
         &self,
         input: &[f32],
         head_stride: usize,
         geometry: &Geometry,
+        valid_signs: Option<&[f32]>,
         parallelism: &RowParallelism,
         transformed: &mut Vec<f32>,
     ) -> Result<()> {
         let len = geometry.value_width();
         resize_into(len, transformed)?;
         let repetitions = geometry.ssm_values / geometry.ssm_keys;
-        let valid_signs = self
-            .signs
-            .get(&len)
-            .map(Vec::as_slice)
-            .filter(|signs| signs.len() >= len);
         let heads_per_block = self.block / geometry.ssm_head;
         if parallelism.workers() > 1 && self.block >= 256 && len >= self.block.saturating_mul(2) {
             return parallelism.update_chunks(transformed, self.block, |base_block, chunk| {
@@ -2653,13 +2677,15 @@ impl Transforms {
         transformed: &mut Vec<f32>,
     ) -> Result<()> {
         if self.grouped_values && weight.name.ends_with(".ssm_out.weight") {
-            if self.can_grouped_block_hadamard(weight, geometry)
+            if let BlockHadamard::Eligible(valid_signs) =
+                self.grouped_block_hadamard_for(weight, geometry)
                 && input.len() == geometry.value_width()
             {
-                return self.transform_grouped_strided_into_with_parallelism(
+                return self.transform_grouped_strided_with_signs_into_with_parallelism(
                     input,
                     geometry.ssm_head,
                     geometry,
+                    valid_signs,
                     parallelism,
                     transformed,
                 );
@@ -2694,48 +2720,54 @@ impl Transforms {
                 }
                 self.sign(transformed);
             }
-        } else if self.block > 0
-            && input.len().is_multiple_of(self.block)
-            && self
-                .signs_for(weight, input.len())
-                .is_none_or(|signs| signs.len() >= input.len())
-        {
-            resize_into(input.len(), transformed)?;
-            let signs = self.signs_for(weight, input.len());
-            if parallelism.workers() > 1
-                && self.block >= 256
-                && input.len() >= self.block.saturating_mul(4)
-            {
-                return parallelism.update_chunks(transformed, self.block, |base_block, chunk| {
-                    for (local_idx, out_block) in chunk.chunks_exact_mut(self.block).enumerate() {
-                        let offset = (base_block + local_idx) * self.block;
-                        let in_block = &input[offset..offset + self.block];
-                        let sign_block = signs.map(|s| &s[offset..offset + self.block]);
-                        crate::kernels::hadamard_into(in_block, sign_block, out_block)?;
-                    }
-                    Ok(())
-                });
-            }
-            for (block_idx, out_block) in transformed.chunks_exact_mut(self.block).enumerate() {
-                let offset = block_idx * self.block;
-                let in_block = &input[offset..offset + self.block];
-                let sign_block = signs.map(|s| &s[offset..offset + self.block]);
-                crate::kernels::hadamard_into(in_block, sign_block, out_block)?;
-            }
-            return Ok(());
-        } else if let Some(signs) = self.signs_for(weight, input.len()) {
-            resize_into(input.len(), transformed)?;
-            let overlap = input.len().min(signs.len());
-            mul_slice_into(
-                &input[..overlap],
-                &signs[..overlap],
-                &mut transformed[..overlap],
-            );
-            if overlap < input.len() {
-                transformed[overlap..].copy_from_slice(&input[overlap..]);
-            }
         } else {
-            copy_into(input, transformed)?;
+            let signs = self.signs_for(weight, input.len());
+            if self.block > 0
+                && input.len().is_multiple_of(self.block)
+                && signs.is_none_or(|signs| signs.len() >= input.len())
+            {
+                resize_into(input.len(), transformed)?;
+                if parallelism.workers() > 1
+                    && self.block >= 256
+                    && input.len() >= self.block.saturating_mul(4)
+                {
+                    return parallelism.update_chunks(
+                        transformed,
+                        self.block,
+                        |base_block, chunk| {
+                            for (local_idx, out_block) in
+                                chunk.chunks_exact_mut(self.block).enumerate()
+                            {
+                                let offset = (base_block + local_idx) * self.block;
+                                let in_block = &input[offset..offset + self.block];
+                                let sign_block = signs.map(|s| &s[offset..offset + self.block]);
+                                crate::kernels::hadamard_into(in_block, sign_block, out_block)?;
+                            }
+                            Ok(())
+                        },
+                    );
+                }
+                for (block_idx, out_block) in transformed.chunks_exact_mut(self.block).enumerate() {
+                    let offset = block_idx * self.block;
+                    let in_block = &input[offset..offset + self.block];
+                    let sign_block = signs.map(|s| &s[offset..offset + self.block]);
+                    crate::kernels::hadamard_into(in_block, sign_block, out_block)?;
+                }
+                return Ok(());
+            } else if let Some(signs) = signs {
+                resize_into(input.len(), transformed)?;
+                let overlap = input.len().min(signs.len());
+                mul_slice_into(
+                    &input[..overlap],
+                    &signs[..overlap],
+                    &mut transformed[..overlap],
+                );
+                if overlap < input.len() {
+                    transformed[overlap..].copy_from_slice(&input[overlap..]);
+                }
+            } else {
+                copy_into(input, transformed)?;
+            }
         }
         self.rotate_with_parallelism(transformed, parallelism)?;
         Ok(())
@@ -3817,7 +3849,7 @@ impl Qwen35 {
             *destination = metadata_usize(value, "RoPE section")?;
         }
         let mut trellis_consumed = BTreeSet::new();
-        let (embedding, output, vocabulary, mut trellis_map, has_trellis) =
+        let (embedding, output, vocabulary, trellis_map, has_trellis) =
             load_trellis_heads_and_weights(
                 &model,
                 metadata,
@@ -3857,30 +3889,30 @@ impl Qwen35 {
                     "Hadamard transforms cannot be combined with coded trellis tensors",
                 ));
             }
-            transforms.trellis = Some(std::mem::take(&mut trellis_map));
+            transforms.trellis = Some(trellis_map);
         }
         let full_interval = optional_integer(metadata, "qwen35.full_attention_interval", 4)?;
         if full_interval == 0 {
             return Err(invalid("full attention interval must be positive"));
         }
-        let recurrent_flags = if metadata.contains_key("qwen35.attention.recurrent_layers") {
-            let flags = array(metadata, "qwen35.attention.recurrent_layers")?;
-            if flags.len() != block_count {
-                return Err(invalid("recurrent layer flags must cover all blocks"));
-            }
-            flags
-                .iter()
-                .map(|value| {
-                    value
-                        .as_bool()
-                        .ok_or_else(|| invalid("recurrent layer flags must be boolean"))
-                })
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            (0..block_count)
-                .map(|index| index < layer_count && !(index + 1).is_multiple_of(full_interval))
-                .collect()
-        };
+        let recurrent_flags =
+            if let Some(flags) = optional_array(metadata, "qwen35.attention.recurrent_layers")? {
+                if flags.len() != block_count {
+                    return Err(invalid("recurrent layer flags must cover all blocks"));
+                }
+                flags
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_bool()
+                            .ok_or_else(|| invalid("recurrent layer flags must be boolean"))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                (0..block_count)
+                    .map(|index| index < layer_count && !(index + 1).is_multiple_of(full_interval))
+                    .collect()
+            };
         let mut state_bytes = 0_usize;
         for &recurrent in recurrent_flags.iter().take(layer_count) {
             let bytes = if recurrent {
@@ -5589,6 +5621,39 @@ impl Qwen35 {
     }
 }
 
+fn prepare_ffn_activation_parts(
+    transforms: &Transforms,
+    geometry: &Geometry,
+    projection: &mut ProjectionScratch,
+    gate_weight: &Tensor,
+    input: &[f32],
+) -> Result<bool> {
+    let pre_transformed = projection.pre_transformed_len.take();
+    let pre_transformed_grouped = std::mem::take(&mut projection.pre_transformed_grouped);
+    let basis = transforms.basis(gate_weight);
+    if !basis.0 {
+        return Ok(false);
+    }
+    if basis.1
+        || pre_transformed_grouped
+        || pre_transformed != Some(input.len())
+        || projection.transformed.len() != input.len()
+    {
+        transforms.transform_into_with_parallelism(
+            gate_weight,
+            input,
+            geometry,
+            projection.matvec.row_parallelism(),
+            &mut projection.transformed,
+        )?;
+    }
+    #[cfg(test)]
+    {
+        projection.transforms += 1;
+    }
+    Ok(true)
+}
+
 impl Evaluation<'_, '_, '_> {
     fn adapter_affects_any(&self, tensors: &[&Tensor]) -> bool {
         self.adapters.affects_any(tensors)
@@ -5660,13 +5725,12 @@ impl Evaluation<'_, '_, '_> {
         self.projection.pre_transformed_len = None;
         self.projection.pre_transformed_grouped = false;
         if self.transforms.basis(first_target) == (true, false)
-            && self
-                .transforms
-                .can_block_hadamard_for(first_target, input.len())
             && first_target.dimensions.first().copied() == Some(input.len())
+            && let BlockHadamard::Eligible(signs) = self
+                .transforms
+                .block_hadamard_for(first_target, input.len())
         {
-            let signs = self.transforms.signs_for(first_target, input.len());
-            let parallelism = self.projection.matvec.clone_row_parallelism();
+            let parallelism = self.projection.matvec.row_parallelism();
             self.projection.fusions.norm_hadamard.attempt();
             if self
                 .arithmetic
@@ -5676,7 +5740,7 @@ impl Evaluation<'_, '_, '_> {
                     self.geometry.epsilon,
                     self.transforms.block,
                     signs,
-                    &parallelism,
+                    parallelism,
                     output,
                     &mut self.projection.transformed,
                 )
@@ -5720,13 +5784,12 @@ impl Evaluation<'_, '_, '_> {
         self.projection.pre_transformed_len = None;
         self.projection.pre_transformed_grouped = false;
         if self.transforms.basis(first_target) == (true, false)
-            && self
-                .transforms
-                .can_block_hadamard_for(first_target, values.len())
             && first_target.dimensions.first().copied() == Some(values.len())
+            && let BlockHadamard::Eligible(signs) = self
+                .transforms
+                .block_hadamard_for(first_target, values.len())
         {
-            let signs = self.transforms.signs_for(first_target, values.len());
-            let parallelism = self.projection.matvec.clone_row_parallelism();
+            let parallelism = self.projection.matvec.row_parallelism();
             self.projection.fusions.add_norm_hadamard.attempt();
             match self.arithmetic.add_normalize_hadamard_into(
                 values,
@@ -5735,7 +5798,7 @@ impl Evaluation<'_, '_, '_> {
                 self.geometry.epsilon,
                 self.transforms.block,
                 signs,
-                &parallelism,
+                parallelism,
                 output,
                 &mut self.projection.transformed,
             ) {
@@ -5753,33 +5816,6 @@ impl Evaluation<'_, '_, '_> {
         }
         self.arithmetic
             .add_normalize(values, delta, weight, self.geometry.epsilon, output)
-    }
-
-    fn prepare_ffn_activation(&mut self, gate_weight: &Tensor, input: &[f32]) -> Result<bool> {
-        let pre_transformed = self.projection.pre_transformed_len.take();
-        let pre_transformed_grouped = std::mem::take(&mut self.projection.pre_transformed_grouped);
-        let basis = self.transforms.basis(gate_weight);
-        if !basis.0 {
-            return Ok(false);
-        }
-        if basis.1
-            || pre_transformed_grouped
-            || pre_transformed != Some(input.len())
-            || self.projection.transformed.len() != input.len()
-        {
-            self.transforms.transform_into_with_parallelism(
-                gate_weight,
-                input,
-                self.geometry,
-                self.projection.matvec.row_parallelism(),
-                &mut self.projection.transformed,
-            )?;
-        }
-        #[cfg(test)]
-        {
-            self.projection.transforms += 1;
-        }
-        Ok(true)
     }
 
     fn try_project_ffn_chain_into(
@@ -5801,41 +5837,39 @@ impl Evaluation<'_, '_, '_> {
         {
             return Ok(false);
         }
-        if !self
-            .executor
-            .as_deref()
-            .is_some_and(|exec| exec.supports_f32_ffn_chain(tensors))
-        {
+        let Some(executor) = self.executor.as_deref_mut() else {
+            return Ok(false);
+        };
+        if !executor.supports_f32_ffn_chain(tensors) {
             return Ok(false);
         }
-        let use_transformed = self.prepare_ffn_activation(gate_weight, input)?;
+        let use_transformed = prepare_ffn_activation_parts(
+            self.transforms,
+            self.geometry,
+            self.projection,
+            gate_weight,
+            input,
+        )?;
         let activation = if use_transformed {
             self.projection.transformed.as_slice()
         } else {
             input
         };
-        let mut prepared = if let Some(exec) = self.executor.as_deref() {
-            self.projection
-                .matvec
-                .prepare_f32_executor_with(gate_weight, activation, exec)?
-        } else {
-            self.projection
-                .matvec
-                .prepare_f32_executor(gate_weight, activation)?
-        };
-        if let Some(executor) = self.executor.as_deref_mut() {
-            self.projection.fusions.external_ffn_chain.attempt();
-            prepared.matvec_ffn_chain_with_executor(
-                tensors,
-                residual,
-                hadamard_block,
-                output,
-                executor,
-            )?;
-            self.projection.fusions.external_ffn_chain.complete();
-            return Ok(true);
-        }
-        Ok(false)
+        let mut prepared = self.projection.matvec.prepare_f32_executor_with(
+            gate_weight,
+            activation,
+            &*executor,
+        )?;
+        self.projection.fusions.external_ffn_chain.attempt();
+        prepared.matvec_ffn_chain_with_executor(
+            tensors,
+            residual,
+            hadamard_block,
+            output,
+            executor,
+        )?;
+        self.projection.fusions.external_ffn_chain.complete();
+        Ok(true)
     }
 
     fn project_ffn_swiglu_into(
@@ -5850,64 +5884,52 @@ impl Evaluation<'_, '_, '_> {
         if !self.adapter_affects_any(&[gate_weight, up_weight])
             && !self.transforms.is_compacted_down(down_weight)
             && self.transforms.basis(gate_weight) == self.transforms.basis(up_weight)
-            && self
-                .executor
-                .as_deref()
-                .is_some_and(|exec| exec.supports_f32_ffn_swiglu(gate_weight, up_weight))
+            && let Some(executor) = self.executor.as_deref_mut()
+            && executor.supports_f32_ffn_swiglu(gate_weight, up_weight)
         {
-            let use_transformed = self.prepare_ffn_activation(gate_weight, input)?;
+            let use_transformed = prepare_ffn_activation_parts(
+                self.transforms,
+                self.geometry,
+                self.projection,
+                gate_weight,
+                input,
+            )?;
             let activation = if use_transformed {
                 self.projection.transformed.as_slice()
             } else {
                 input
             };
-            let mut prepared = if let Some(exec) = self.executor.as_deref() {
-                self.projection
-                    .matvec
-                    .prepare_f32_executor_with(gate_weight, activation, exec)?
-            } else {
-                self.projection
-                    .matvec
-                    .prepare_f32_executor(gate_weight, activation)?
-            };
-            if let Some(executor) = self.executor.as_deref_mut() {
-                self.projection.fusions.external_ffn_swiglu.attempt();
-                prepared.matvec_ffn_swiglu_with_executor(gate_weight, up_weight, up, executor)?;
-                self.projection.fusions.external_ffn_swiglu.complete();
-                return Ok(());
-            }
-        }
-        self.project_group_into([up_weight, gate_weight], input, [up, gate])?;
-        if self.adapters.has_target(&down_weight.name)
-            && self.transforms.basis(down_weight) == (true, false)
-            && self
-                .transforms
-                .can_block_hadamard_for(down_weight, up.len())
-            && down_weight.dimensions.first().copied() == Some(up.len())
-        {
-            let signs = self.transforms.signs_for(down_weight, up.len());
-            self.projection.fusions.adapter_swiglu_hadamard.attempt();
-            self.arithmetic.swiglu_hadamard_preserving_up_into(
-                gate,
-                up,
-                self.transforms.block,
-                signs,
-                self.projection.matvec.row_parallelism(),
-                &mut self.projection.transformed,
+            let mut prepared = self.projection.matvec.prepare_f32_executor_with(
+                gate_weight,
+                activation,
+                &*executor,
             )?;
-            self.projection.fusions.adapter_swiglu_hadamard.complete();
-            self.projection.pre_transformed_len = Some(up.len());
-            self.projection.pre_transformed_grouped = false;
+            self.projection.fusions.external_ffn_swiglu.attempt();
+            prepared.matvec_ffn_swiglu_with_executor(gate_weight, up_weight, up, executor)?;
+            self.projection.fusions.external_ffn_swiglu.complete();
             return Ok(());
         }
-        if !self.adapters.has_target(&down_weight.name)
-            && self.transforms.basis(down_weight) == (true, false)
-            && self
-                .transforms
-                .can_block_hadamard_for(down_weight, up.len())
+        self.project_group_into([up_weight, gate_weight], input, [up, gate])?;
+        if self.transforms.basis(down_weight) == (true, false)
             && down_weight.dimensions.first().copied() == Some(up.len())
+            && let BlockHadamard::Eligible(signs) =
+                self.transforms.block_hadamard_for(down_weight, up.len())
         {
-            let signs = self.transforms.signs_for(down_weight, up.len());
+            if self.adapters.has_target(&down_weight.name) {
+                self.projection.fusions.adapter_swiglu_hadamard.attempt();
+                self.arithmetic.swiglu_hadamard_preserving_up_into(
+                    gate,
+                    up,
+                    self.transforms.block,
+                    signs,
+                    self.projection.matvec.row_parallelism(),
+                    &mut self.projection.transformed,
+                )?;
+                self.projection.fusions.adapter_swiglu_hadamard.complete();
+                self.projection.pre_transformed_len = Some(up.len());
+                self.projection.pre_transformed_grouped = false;
+                return Ok(());
+            }
             self.projection.fusions.swiglu_hadamard.attempt();
             if self
                 .arithmetic
@@ -6906,13 +6928,13 @@ impl Evaluation<'_, '_, '_> {
             pre_transformed_len,
             pre_transformed_grouped,
         }) = fused_output
-            && transforms.can_fuse_gdn_grouped_hadamard_48x8(&layer.output, g)
+            && let BlockHadamard::Eligible(valid_signs) =
+                transforms.fuse_gdn_grouped_hadamard_48x8_signs(&layer.output, g)
             && !adapters.has_target(&layer.output.name)
         {
             *pre_transformed_len = None;
             *pre_transformed_grouped = false;
             resize_into(value_width, transformed)?;
-            let valid_signs = transforms.grouped_block_signs(value_width);
             let remaining: [std::sync::atomic::AtomicU8; 6] =
                 std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(8));
             let finished_heads: [std::sync::OnceLock<&mut [f32]>; 48] =
@@ -7664,11 +7686,8 @@ fn load_trellis_heads_and_weights(
         if vocabulary == 0 || vocabulary > 2_097_152 {
             return Err(invalid("vocabulary size exceeds decoder bounds"));
         }
-        let output = if model.tensors.contains_key("output.weight") {
-            tensor(model, "output.weight", &[embedding_width, vocabulary])?
-        } else {
-            embedding.clone()
-        };
+        let output = optional_tensor(model, "output.weight", &[embedding_width, vocabulary])?
+            .unwrap_or_else(|| embedding.clone());
         return Ok((
             EmbeddingSource::Plain(embedding),
             OutputHead::Plain(output),
@@ -7749,15 +7768,15 @@ fn load_trellis_heads_and_weights(
         }
     }
 
-    let embed_bands = if metadata.contains_key("trellis.embed_bands") {
-        let count = integer(metadata, "trellis.embed_bands")?;
-        if count == 0 || count > 256 {
-            return Err(invalid("trellis.embed_bands must be between 1 and 256"));
-        }
-        Some(count)
-    } else {
-        None
-    };
+    let embed_bands =
+        if let Some(count) = optional_integer_present(metadata, "trellis.embed_bands")? {
+            if count == 0 || count > 256 {
+                return Err(invalid("trellis.embed_bands must be between 1 and 256"));
+            }
+            Some(count)
+        } else {
+            None
+        };
 
     let (embedding, vocabulary) = if let Some(count) = embed_bands {
         if model.tensors.contains_key("token_embd.weight") {
@@ -7822,15 +7841,15 @@ fn load_trellis_heads_and_weights(
         (EmbeddingSource::Plain(emb), vocab)
     };
 
-    let lm_head_bands = if metadata.contains_key("trellis.lm_head_bands") {
-        let count = integer(metadata, "trellis.lm_head_bands")?;
-        if count == 0 || count > 256 {
-            return Err(invalid("trellis.lm_head_bands must be between 1 and 256"));
-        }
-        Some(count)
-    } else {
-        None
-    };
+    let lm_head_bands =
+        if let Some(count) = optional_integer_present(metadata, "trellis.lm_head_bands")? {
+            if count == 0 || count > 256 {
+                return Err(invalid("trellis.lm_head_bands must be between 1 and 256"));
+            }
+            Some(count)
+        } else {
+            None
+        };
 
     let output = if let Some(count) = lm_head_bands {
         if model.tensors.contains_key("output.weight") {
@@ -7877,12 +7896,10 @@ fn load_trellis_heads_and_weights(
             ));
         }
         OutputHead::Trellis(tw)
-    } else if model.tensors.contains_key("output.weight") {
-        OutputHead::Plain(tensor(
-            model,
-            "output.weight",
-            &[embedding_width, vocabulary],
-        )?)
+    } else if let Some(out_tensor) =
+        optional_tensor(model, "output.weight", &[embedding_width, vocabulary])?
+    {
+        OutputHead::Plain(out_tensor)
     } else if let EmbeddingSource::Plain(emb) = &embedding {
         OutputHead::Plain(emb.clone())
     } else {
@@ -7971,11 +7988,7 @@ fn reject_unconsumed_tensors(
     Ok(())
 }
 
-fn tensor(model: &Model, name: &str, shape: &[usize]) -> Result<Tensor> {
-    let tensor = model
-        .tensors
-        .get(name)
-        .ok_or_else(|| invalid(format!("required tensor absent: {name}")))?;
+fn validate_tensor(tensor: &Tensor, name: &str, shape: &[usize]) -> Result<Tensor> {
     if tensor.name != name
         || tensor.dimensions.len() != shape.len()
         || tensor
@@ -7990,6 +8003,22 @@ fn tensor(model: &Model, name: &str, shape: &[usize]) -> Result<Tensor> {
     // model pass validates every immutable payload before graph publication;
     // initial embedding/output bindings are not executed before that pass.
     Ok(tensor.clone())
+}
+
+fn tensor(model: &Model, name: &str, shape: &[usize]) -> Result<Tensor> {
+    let tensor = model
+        .tensors
+        .get(name)
+        .ok_or_else(|| invalid(format!("required tensor absent: {name}")))?;
+    validate_tensor(tensor, name, shape)
+}
+
+fn optional_tensor(model: &Model, name: &str, shape: &[usize]) -> Result<Option<Tensor>> {
+    model
+        .tensors
+        .get(name)
+        .map(|tensor| validate_tensor(tensor, name, shape))
+        .transpose()
 }
 
 fn vector(model: &Model, name: &str, width: usize) -> Result<Vec<f32>> {
@@ -8032,6 +8061,13 @@ fn optional_integer(metadata: &Metadata, key: &str, default: usize) -> Result<us
         .map_or(Ok(default), |value| metadata_usize(value.as_ref(), key))
 }
 
+fn optional_integer_present(metadata: &Metadata, key: &str) -> Result<Option<usize>> {
+    metadata
+        .get(key)
+        .map(|value| metadata_usize(value.as_ref(), key))
+        .transpose()
+}
+
 fn metadata_usize(value: MetadataValueRef<'_>, name: &str) -> Result<usize> {
     usize::try_from(
         value
@@ -8054,6 +8090,17 @@ fn string<'a>(metadata: &'a Metadata, key: &str) -> Result<&'a str> {
         .get(key)
         .and_then(MetadataValue::as_str)
         .ok_or_else(|| invalid(format!("metadata must be a string: {key}")))
+}
+
+fn optional_array<'a>(metadata: &'a Metadata, key: &str) -> Result<Option<&'a MetadataArray>> {
+    metadata
+        .get(key)
+        .map(|value| {
+            value
+                .as_array()
+                .ok_or_else(|| invalid(format!("metadata must be an array: {key}")))
+        })
+        .transpose()
 }
 
 fn array<'a>(metadata: &'a Metadata, key: &str) -> Result<&'a MetadataArray> {

@@ -2,8 +2,9 @@
 
 use super::{TileReuse, TiledPrefill, project_tile, project_tile_pair};
 use crate::graph::{
-    ActiveAdapters, Arithmetic, Geometry, LayerDelta, LayerState, RecurrentAttention, Transforms,
-    checked_product, copy_into, finite, l2_norm, resize_into, sigmoid, small_float,
+    ActiveAdapters, Arithmetic, BlockHadamard, Geometry, LayerDelta, LayerState,
+    RecurrentAttention, Transforms, checked_product, copy_into, finite, l2_norm, resize_into,
+    sigmoid, small_float,
 };
 use crate::kernels::pinned_gdn::{ChunkTokenInput, StateStepInput};
 use crate::kernels::{
@@ -2089,14 +2090,18 @@ fn recurrent_tile_with_tape<'a>(
             &mut tile.gdn_head_outputs,
         )?;
         let value_width = geometry.value_width();
-        let fuse_hadamard = transforms.can_fuse_gdn_grouped_hadamard_48x8(&layer.output, geometry)
-            && !adapters.has_target(&layer.output.name)
-            && count <= GDN_INPUT_CAPACITY;
-        if fuse_hadamard {
+        let fused_hadamard_signs = if !adapters.has_target(&layer.output.name)
+            && count <= GDN_INPUT_CAPACITY
+            && let BlockHadamard::Eligible(valid_signs) =
+                transforms.fuse_gdn_grouped_hadamard_48x8_signs(&layer.output, geometry)
+        {
             for target in &mut tile.transformed[..count] {
                 resize_into(value_width, target)?;
             }
-        }
+            Some(valid_signs)
+        } else {
+            None
+        };
         let mixed_ref: &[Vec<f32>] = &tile.mixed[..count];
         let conv_ref: Option<&[f32]> = conv_head_major.then_some(&tile.gdn_conv_outputs[..]);
         let alpha_ref: &[Vec<f32>] = &tile.alpha[..count];
@@ -2123,8 +2128,7 @@ fn recurrent_tile_with_tape<'a>(
             prev_ref,
             key_dots_ref,
         };
-        if fuse_hadamard {
-            let valid_signs = transforms.grouped_block_signs(value_width);
+        if let Some(valid_signs) = fused_hadamard_signs {
             let remaining: [std::sync::atomic::AtomicU8; 6] =
                 std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(8));
             let finished_heads: [std::sync::OnceLock<&mut [f32]>; 48] =
@@ -2243,8 +2247,9 @@ fn recurrent_tile_with_tape<'a>(
                     Ok(())
                 },
             )?;
-            if transforms.can_grouped_block_hadamard(&layer.output, geometry)
-                && !adapters.has_target(&layer.output.name)
+            if !adapters.has_target(&layer.output.name)
+                && let BlockHadamard::Eligible(valid_signs) =
+                    transforms.grouped_block_hadamard_for(&layer.output, geometry)
             {
                 let head_outputs = &tile.gdn_head_outputs;
                 let parallelism = tile.projector.row_parallelism();
@@ -2256,22 +2261,25 @@ fn recurrent_tile_with_tape<'a>(
                         |base_tok, chunk| {
                             for (offset, target) in chunk.iter_mut().enumerate() {
                                 let tok = base_tok + offset;
-                                transforms.transform_grouped_strided_into_with_parallelism(
-                                    &head_outputs[tok * width..],
-                                    head_out_len,
-                                    geometry,
-                                    &single_worker,
-                                    target,
-                                )?;
+                                transforms
+                                    .transform_grouped_strided_with_signs_into_with_parallelism(
+                                        &head_outputs[tok * width..],
+                                        head_out_len,
+                                        geometry,
+                                        valid_signs,
+                                        &single_worker,
+                                        target,
+                                    )?;
                             }
                             Ok(())
                         },
                     )?;
                 } else {
-                    transforms.transform_grouped_strided_into_with_parallelism(
+                    transforms.transform_grouped_strided_with_signs_into_with_parallelism(
                         head_outputs,
                         head_out_len,
                         geometry,
+                        valid_signs,
                         parallelism,
                         &mut tile.transformed[0],
                     )?;

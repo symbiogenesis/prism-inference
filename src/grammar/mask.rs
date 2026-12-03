@@ -5,6 +5,7 @@
 //! matching [`GrammarState::reject_candidates`](super::runtime::GrammarState::reject_candidates)
 //! semantics across partial UTF-8 boundaries, `NUL` truncation and explicit token rules.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -420,23 +421,25 @@ impl GrammarMaskCache {
                 }
                 continue;
             };
-            let mask: &PositionMask = if let Some(cached) = self.positions.get(&position) {
-                cached
-            } else {
-                let computed = build_position_mask(&self.trie, &self.rules, position)?;
-                if self.positions.len() >= MAX_CACHED_POSITIONS {
-                    // Apply uncached position without overflowing bounded cache map.
-                    apply_position_mask(
-                        &self.trie,
-                        &self.rules,
-                        &computed,
-                        stack,
-                        bitmask,
-                        &mut deferred_stacks,
-                    )?;
-                    continue;
+            let cache_full = self.positions.len() >= MAX_CACHED_POSITIONS;
+            let mask: &PositionMask = match self.positions.entry(position) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let computed = build_position_mask(&self.trie, &self.rules, position)?;
+                    if cache_full {
+                        // Apply uncached position without overflowing bounded cache map.
+                        apply_position_mask(
+                            &self.trie,
+                            &self.rules,
+                            &computed,
+                            stack,
+                            bitmask,
+                            &mut deferred_stacks,
+                        )?;
+                        continue;
+                    }
+                    entry.insert(computed)
                 }
-                self.positions.entry(position).or_insert(computed)
             };
             apply_position_mask(
                 &self.trie,

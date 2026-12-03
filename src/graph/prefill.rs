@@ -4,9 +4,10 @@ use std::fmt::Write as _;
 
 use super::{
     ActiveAdapters, Arithmetic, Attention, AttentionBufferMemory, AttentionScratchMemory,
-    Evaluation, FullAttention, Geometry, KvCache, Layer, LayerDelta, LayerState, Qwen35,
-    RecurrentAttention, Transforms, add_finite, attention_gate, checked_product, finite, l2_norm,
-    recurrent_decay, resize_attention_scores, resize_into, rope_frequencies, sigmoid, small_float,
+    BlockHadamard, Evaluation, FullAttention, Geometry, KvCache, Layer, LayerDelta, LayerState,
+    Qwen35, RecurrentAttention, Transforms, add_finite, attention_gate, checked_product, finite,
+    l2_norm, recurrent_decay, resize_attention_scores, resize_into, rope_frequencies, sigmoid,
+    small_float,
 };
 use crate::kernels::{
     MatvecBackend, RowParallelism,
@@ -4475,10 +4476,9 @@ fn normalize_for_tile_into<'a>(
     if count > 0
         && len > 0
         && transforms.basis(first_target) == (true, false)
-        && transforms.can_block_hadamard_for(first_target, len)
         && first_target.dimensions.first().copied() == Some(len)
+        && let BlockHadamard::Eligible(signs) = transforms.block_hadamard_for(first_target, len)
     {
-        let signs = transforms.signs_for(first_target, len);
         let block = transforms.block;
         let epsilon = geometry.epsilon;
         let fused_ok = if count > 1 && parallelism.workers() > 1 {
@@ -4569,6 +4569,7 @@ fn add_normalize_hadamard_tile_into<'a>(
     arithmetic: Arithmetic,
     weight: &[f32],
     first_target: &'a Tensor,
+    signs: Option<&[f32]>,
     hidden: &mut [Vec<f32>],
     delta: &[Vec<f32>],
     normalized: &mut [Vec<f32>],
@@ -4576,8 +4577,6 @@ fn add_normalize_hadamard_tile_into<'a>(
     parallelism: &RowParallelism,
 ) -> Result<TileReuse<'a>> {
     let count = hidden.len();
-    let len = hidden.first().map_or(0, Vec::len);
-    let signs = transforms.signs_for(first_target, len);
     let block = transforms.block;
     let epsilon = geometry.epsilon;
     if count > 1 && parallelism.workers() > 1 {
@@ -4655,18 +4654,19 @@ fn add_normalize_for_tile_into<'a>(
 ) -> Result<TileReuse<'a>> {
     let count = hidden.len();
     let len = hidden.first().map_or(0, Vec::len);
-    let can_hadamard = count > 0
+    if count > 0
         && len > 0
         && transforms.basis(first_target) == (true, false)
-        && transforms.can_block_hadamard_for(first_target, len)
-        && first_target.dimensions.first().copied() == Some(len);
-    if can_hadamard {
+        && first_target.dimensions.first().copied() == Some(len)
+        && let BlockHadamard::Eligible(signs) = transforms.block_hadamard_for(first_target, len)
+    {
         return add_normalize_hadamard_tile_into(
             transforms,
             geometry,
             arithmetic,
             weight,
             first_target,
+            signs,
             hidden,
             delta,
             normalized,
@@ -5096,65 +5096,57 @@ fn project_tile_ffn_swiglu<'a>(
     )?;
     let count = inputs.len();
     let up_len = up_outputs.first().map_or(0, Vec::len);
-    if adapters.has_target(&down.name)
-        && up_len > 0
+    if up_len > 0
         && transforms.basis(down) == (true, false)
-        && transforms.can_block_hadamard_for(down, up_len)
         && down.dimensions.first().copied() == Some(up_len)
+        && let BlockHadamard::Eligible(signs) = transforms.block_hadamard_for(down, up_len)
     {
-        let signs = transforms.signs_for(down, up_len);
         let block = transforms.block;
-        if count > 1 && projector.row_parallelism().workers() > 1 {
-            let single_worker = RowParallelism::default();
-            projector.row_parallelism().update_paired_chunks(
-                &mut up_outputs[..count],
-                1,
-                &mut transformed[..count],
-                1,
-                |base_tok, up_chunk, out_chunk| {
-                    for (offset, (up_out, target)) in up_chunk.iter_mut().zip(out_chunk).enumerate()
-                    {
-                        arithmetic.swiglu_hadamard_preserving_up_into(
-                            &gate_outputs[base_tok + offset],
-                            up_out,
-                            block,
-                            signs,
-                            &single_worker,
-                            target,
-                        )?;
-                    }
-                    Ok(())
-                },
-            )?;
-        } else {
-            for ((up_out, gate_out), target) in up_outputs[..count]
-                .iter_mut()
-                .zip(&gate_outputs[..count])
-                .zip(&mut transformed[..count])
-            {
-                arithmetic.swiglu_hadamard_preserving_up_into(
-                    gate_out,
-                    up_out,
-                    block,
-                    signs,
-                    projector.row_parallelism(),
-                    target,
+        if adapters.has_target(&down.name) {
+            if count > 1 && projector.row_parallelism().workers() > 1 {
+                let single_worker = RowParallelism::default();
+                projector.row_parallelism().update_paired_chunks(
+                    &mut up_outputs[..count],
+                    1,
+                    &mut transformed[..count],
+                    1,
+                    |base_tok, up_chunk, out_chunk| {
+                        for (offset, (up_out, target)) in
+                            up_chunk.iter_mut().zip(out_chunk).enumerate()
+                        {
+                            arithmetic.swiglu_hadamard_preserving_up_into(
+                                &gate_outputs[base_tok + offset],
+                                up_out,
+                                block,
+                                signs,
+                                &single_worker,
+                                target,
+                            )?;
+                        }
+                        Ok(())
+                    },
                 )?;
+            } else {
+                for ((up_out, gate_out), target) in up_outputs[..count]
+                    .iter_mut()
+                    .zip(&gate_outputs[..count])
+                    .zip(&mut transformed[..count])
+                {
+                    arithmetic.swiglu_hadamard_preserving_up_into(
+                        gate_out,
+                        up_out,
+                        block,
+                        signs,
+                        projector.row_parallelism(),
+                        target,
+                    )?;
+                }
             }
+            return Ok(TileReuse {
+                basis: Some(down),
+                prepared: None,
+            });
         }
-        return Ok(TileReuse {
-            basis: Some(down),
-            prepared: None,
-        });
-    }
-    if !adapters.has_target(&down.name)
-        && up_len > 0
-        && transforms.basis(down) == (true, false)
-        && transforms.can_block_hadamard_for(down, up_len)
-        && down.dimensions.first().copied() == Some(up_len)
-    {
-        let signs = transforms.signs_for(down, up_len);
-        let block = transforms.block;
         let fused_ok = if count > 1 && projector.row_parallelism().workers() > 1 {
             let gate_ref = &gate_outputs[..count];
             let up_ref = &up_outputs[..count];

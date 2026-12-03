@@ -760,6 +760,7 @@ impl Qwen35 {
         tile: &TiledPrefill,
         start_position: usize,
         start_mrope: usize,
+        start_decode_step: Option<usize>,
     ) {
         let rollback = (|| -> Result<()> {
             let mut rec_idx = 0_usize;
@@ -793,6 +794,7 @@ impl Qwen35 {
             folded.clear_all();
             self.position = start_position;
             self.mrope_position = start_mrope;
+            self.workspace.decode_step = start_decode_step;
             self.state_consistent = true;
             Ok(())
         })();
@@ -832,6 +834,7 @@ impl Qwen35 {
         Self::prepare_verification_output(self.vocabulary, tokens.len(), output)?;
         let start_position = self.position;
         let start_mrope = self.mrope_position;
+        let start_decode_step = self.workspace.decode_step;
         let mut tile = self
             .tiled_prefill
             .take()
@@ -863,7 +866,13 @@ impl Qwen35 {
         })();
         if result.is_err() {
             output.clear();
-            self.rollback_failed_folded_block(&mut folded, &tile, start_position, start_mrope);
+            self.rollback_failed_folded_block(
+                &mut folded,
+                &tile,
+                start_position,
+                start_mrope,
+                start_decode_step,
+            );
         }
         tile.folded = Some(folded);
         self.projection_executor = executor;
@@ -938,6 +947,11 @@ impl Qwen35 {
             }
             self.position = target_position;
             self.mrope_position = target_mrope;
+            if let Some(prompt_len) = self.workspace.turn_prompt_tokens {
+                self.workspace.decode_step = target_position.checked_sub(prompt_len);
+            } else if let Some(step) = self.workspace.decode_step {
+                self.workspace.decode_step = Some(step.saturating_sub(pending - kept));
+            }
             for layer_tape in &mut folded.layers {
                 layer_tape.promote_pending_to_carried(kept)?;
             }
@@ -1499,6 +1513,7 @@ impl Qwen35 {
                     layer_idx,
                     ResidualProjectionSite::FfnDown,
                     &mut tile.attention[start..end],
+                    start,
                 )?;
                 for output in &tile.attention[start..end] {
                     finite(output, "CPU tiled decoder layer branch output")?;
@@ -1562,6 +1577,7 @@ impl Qwen35 {
             layer_idx,
             ResidualProjectionSite::FfnDown,
             &mut tile.attention[start..end],
+            start,
         )?;
         Ok(true)
     }
@@ -1664,6 +1680,7 @@ impl Qwen35 {
                     layer_idx,
                     ResidualProjectionSite::SsmOut,
                     &mut tile.attention[..count],
+                    0,
                 )?;
             }
             (Attention::Full(weights), LayerState::Full { keys, values }) => {
@@ -1725,6 +1742,7 @@ impl Qwen35 {
                     layer_idx,
                     ResidualProjectionSite::AttnOutput,
                     &mut tile.attention[..count],
+                    0,
                 )?;
             }
             _ => return Err(invalid("CPU tiled prefill layer/cache mismatch")),
@@ -2113,6 +2131,7 @@ impl Qwen35 {
                     last_idx,
                     ResidualProjectionSite::AttnOutput,
                     &mut tile.attention[last_tok..count],
+                    last_tok,
                 )?;
             }
             (
@@ -2284,6 +2303,7 @@ impl Qwen35 {
                     last_idx,
                     ResidualProjectionSite::SsmOut,
                     &mut tile.attention[last_tok..count],
+                    last_tok,
                 )?;
             }
             _ => return Err(invalid("CPU tiled prefill layer/cache mismatch")),
@@ -2425,7 +2445,7 @@ impl Qwen35 {
             multi_rank_scale: self.multi_rank_adapter_scale,
             residual_projection: self.residual_projection.as_ref(),
             residual_projection_config: self.residual_projection_config,
-            decode_step: None,
+            decode_step: self.active_decode_step(),
         };
         let Some((last_layer, leading_layers)) = self.layers.split_last() else {
             return Err(invalid("CPU tiled prefill requires at least one layer"));
@@ -2518,6 +2538,7 @@ impl Qwen35 {
         )?;
         self.position = base + count;
         self.mrope_position = mrope_base + count;
+        self.sync_decode_step_after_advance(count);
         self.state_consistent = true;
         Ok(())
     }
@@ -2547,7 +2568,7 @@ impl Qwen35 {
             multi_rank_scale: self.multi_rank_adapter_scale,
             residual_projection: self.residual_projection.as_ref(),
             residual_projection_config: self.residual_projection_config,
-            decode_step: None,
+            decode_step: self.active_decode_step(),
         };
         self.state_consistent = false;
         let mut frequencies_ready = false;
@@ -2647,6 +2668,7 @@ impl Qwen35 {
         }
         self.position = base + count;
         self.mrope_position = mrope_base + count;
+        self.sync_decode_step_after_advance(count);
         self.state_consistent = true;
         Ok(())
     }

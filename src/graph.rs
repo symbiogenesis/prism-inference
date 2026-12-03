@@ -1595,6 +1595,8 @@ struct Workspace {
     adapter: AdapterScratch,
     attention_scratch: AttentionScratch,
     deltas: Vec<LayerDelta>,
+    decode_step: Option<usize>,
+    turn_prompt_tokens: Option<usize>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1663,6 +1665,7 @@ impl ActiveAdapters<'_> {
         layer_idx: usize,
         site: ResidualProjectionSite,
         rows: &mut [Vec<f32>],
+        row_offset: usize,
     ) -> Result<()> {
         if let Some(proj) = self.residual_projection
             && self
@@ -1670,13 +1673,13 @@ impl ActiveAdapters<'_> {
                 .applies_to_layer(layer_idx, site)
             && proj.applies_to_layer(layer_idx, site)
         {
-            for row in rows {
+            for (idx, row) in rows.iter_mut().enumerate() {
                 proj.apply_layer_in_place(
                     layer_idx,
                     site,
                     row,
                     self.residual_projection_config,
-                    self.decode_step,
+                    self.decode_step.map(|step| step + row_offset + idx),
                 )?;
             }
         }
@@ -2807,6 +2810,7 @@ pub struct Qwen35Checkpoint {
     context_limit: usize,
     position: usize,
     mrope_position: usize,
+    decode_step: Option<usize>,
     layers: Vec<LayerState>,
     projection_plan_digest: Option<[u8; 32]>,
 }
@@ -3164,8 +3168,63 @@ impl Qwen35 {
             multi_rank_scale: self.multi_rank_adapter_scale,
             residual_projection: self.residual_projection.as_ref(),
             residual_projection_config: self.residual_projection_config,
-            decode_step: None,
+            decode_step: self.active_decode_step(),
         }
+    }
+
+    /// Current per-turn autoregressive decode step (`None` during prompt prefill).
+    #[must_use]
+    pub const fn decode_step(&self) -> Option<usize> {
+        self.active_decode_step()
+    }
+
+    /// Sets or clears the explicit per-turn autoregressive decode step (`None` for prefill).
+    ///
+    /// Clears any automatic turn prompt-length boundary so callers driving `Qwen35`
+    /// directly control when decode begins.
+    pub const fn set_decode_step(&mut self, decode_step: Option<usize>) {
+        self.workspace.decode_step = decode_step;
+        self.workspace.turn_prompt_tokens = None;
+    }
+
+    pub(crate) const fn active_decode_step(&self) -> Option<usize> {
+        match self.workspace.turn_prompt_tokens {
+            Some(prompt_len) => self.position.checked_sub(prompt_len),
+            None => self.workspace.decode_step,
+        }
+    }
+
+    pub(crate) const fn sync_decode_step_after_advance(&mut self, advance: usize) {
+        if let Some(prompt_len) = self.workspace.turn_prompt_tokens {
+            self.workspace.decode_step = self.position.checked_sub(prompt_len);
+        } else if let Some(step) = &mut self.workspace.decode_step {
+            *step = step.saturating_add(advance);
+        }
+    }
+
+    pub(crate) const fn decode_turn_state(&self) -> (Option<usize>, Option<usize>) {
+        (
+            self.workspace.decode_step,
+            self.workspace.turn_prompt_tokens,
+        )
+    }
+
+    pub(crate) const fn begin_decode_turn(&mut self, prompt_tokens: usize) {
+        self.workspace.turn_prompt_tokens = Some(prompt_tokens);
+        self.workspace.decode_step = self.position.checked_sub(prompt_tokens);
+    }
+
+    pub(crate) const fn finish_decode_turn(&mut self) {
+        self.workspace.decode_step = self.active_decode_step();
+        self.workspace.turn_prompt_tokens = None;
+    }
+
+    pub(crate) const fn restore_decode_turn_state(
+        &mut self,
+        saved: (Option<usize>, Option<usize>),
+    ) {
+        self.workspace.decode_step = saved.0;
+        self.workspace.turn_prompt_tokens = saved.1;
     }
 
     /// Number of transformer layers in this decoder graph.
@@ -5277,7 +5336,7 @@ impl Qwen35 {
             multi_rank_scale: self.multi_rank_adapter_scale,
             residual_projection: self.residual_projection.as_ref(),
             residual_projection_config: self.residual_projection_config,
-            decode_step: None,
+            decode_step: self.active_decode_step(),
         };
         let Workspace {
             hidden,
@@ -5287,6 +5346,7 @@ impl Qwen35 {
             adapter: adapter_scratch,
             attention_scratch,
             deltas,
+            ..
         } = &mut self.workspace;
         let mut evaluation = Evaluation {
             geometry: &self.geometry,
@@ -5608,6 +5668,7 @@ impl Qwen35 {
         }
         self.position += 1;
         self.mrope_position += mrope_advance;
+        self.sync_decode_step_after_advance(1);
         Ok(())
     }
 }
@@ -7274,6 +7335,8 @@ impl Decoder for Qwen35 {
         // example request-boundary reset followed by runtime prefix preparation).
         self.discard_folded_verification();
         if self.position == 0 && self.mrope_position == 0 && self.state_consistent {
+            self.workspace.decode_step = None;
+            self.workspace.turn_prompt_tokens = None;
             return Ok(());
         }
         for state in &mut self.state {
@@ -7293,6 +7356,8 @@ impl Decoder for Qwen35 {
         }
         self.position = 0;
         self.mrope_position = 0;
+        self.workspace.decode_step = None;
+        self.workspace.turn_prompt_tokens = None;
         self.state_consistent = true;
         Ok(())
     }
@@ -7404,6 +7469,9 @@ impl Decoder for Qwen35 {
         Self::discard_folded_verification(self);
     }
     fn reserve_request(&mut self, prompt_tokens: usize, max_tokens: usize) {
+        if max_tokens > 0 {
+            self.begin_decode_turn(prompt_tokens);
+        }
         for state in &mut self.state {
             if let LayerState::Full { keys, values } = state {
                 keys.reserve_request_pages(prompt_tokens, max_tokens);
@@ -7448,6 +7516,7 @@ impl Decoder for Qwen35 {
             context_limit: self.context_limit,
             position: self.position,
             mrope_position: self.mrope_position,
+            decode_step: self.active_decode_step(),
             // Graph evaluation commits all layer deltas and position together.
             // Position zero therefore has one exact representation, even after
             // a failed first evaluation has populated workspace scratch.
@@ -7488,6 +7557,7 @@ impl Decoder for Qwen35 {
         target.context_limit = self.context_limit;
         target.position = self.position;
         target.mrope_position = self.mrope_position;
+        target.decode_step = self.active_decode_step();
         target.projection_plan_digest = None;
         Ok(())
     }
@@ -7516,7 +7586,11 @@ impl Decoder for Qwen35 {
         if checkpoint.position == 0 {
             // All provenance and shape checks precede this infallible reset of
             // existing live storage; scratch and other snapshots remain private.
-            return self.reset();
+            let saved_turn_prompt_tokens = self.workspace.turn_prompt_tokens;
+            self.reset()?;
+            self.workspace.turn_prompt_tokens = saved_turn_prompt_tokens;
+            self.workspace.decode_step = checkpoint.decode_step;
+            return Ok(());
         }
         restore_state_in_place_with_parallelism(
             &mut self.state,
@@ -7526,6 +7600,7 @@ impl Decoder for Qwen35 {
         )?;
         self.position = checkpoint.position;
         self.mrope_position = checkpoint.mrope_position;
+        self.workspace.decode_step = checkpoint.decode_step;
         self.state_consistent = true;
         Ok(())
     }
@@ -8801,6 +8876,11 @@ fn rope(input: &mut [f32], geometry: &Geometry, frequencies: &[(f32, f32)]) -> R
         }
     }
     finite(input, "RoPE output")
+}
+
+#[cfg(test)]
+pub(crate) fn test_four_layer_trellis_models(banded_embed: bool) -> Result<(Model, Model)> {
+    tests::build_four_layer_trellis_test_models(banded_embed)
 }
 
 #[cfg(test)]
@@ -12066,7 +12146,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "Builds matching 4-layer trellis and dequantized F32 Qwen35 test models with banded/unbanded heads."
     )]
-    fn build_four_layer_trellis_test_models(
+    pub(crate) fn build_four_layer_trellis_test_models(
         banded_embed: bool,
     ) -> Result<(super::Model, super::Model)> {
         use crate::kernels::trellis::{TrellisDesc, TrellisWeight, tests::dequantize_reference};
@@ -13559,6 +13639,223 @@ mod tests {
         assert_eq!(
             after.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             resumed.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies adaptive withdrawal across prefill, decode steps, tiled verification, and checkpoint rollback."
+    )]
+    fn qwen35_residual_projection_v2_adaptive_withdrawal_and_rollback() -> Result<()> {
+        use crate::model::lora::{
+            ResidualProjection, ResidualProjectionConfig, ResidualProjectionSites,
+            ResidualSteeringBundle, ResidualSteeringEntry,
+        };
+
+        let emb = 32_usize;
+        let mut d0 = vec![0.0_f32; emb];
+        d0[0] = 1.0;
+        let sites = ResidualProjectionSites {
+            token_embd: false,
+            attn_output: true,
+            ssm_out: false,
+            ffn_down: true,
+        };
+        let make_proj = |withdrawal_tokens: u32| -> Result<ResidualProjection> {
+            let e1 = ResidualSteeringEntry::new(
+                1,
+                sites,
+                false,
+                vec![1.0],
+                vec![0.0],
+                vec![d0.clone()],
+                None,
+            )?;
+            let e3 = ResidualSteeringEntry::new(
+                3,
+                sites,
+                false,
+                vec![1.0],
+                vec![0.0],
+                vec![d0.clone()],
+                None,
+            )?;
+            let bundle = ResidualSteeringBundle::from_entries(
+                emb,
+                4,
+                false,
+                withdrawal_tokens,
+                vec![e1, e3],
+            )?;
+            ResidualProjection::from_bytes_auto(&bundle.to_bytes()?, emb, 4)
+        };
+
+        let withdraw_proj = make_proj(2)?;
+        let always_proj = make_proj(0)?;
+        let cfg = ResidualProjectionConfig {
+            alpha: 1.0,
+            norm_preserving: false,
+            ..ResidualProjectionConfig::disabled()
+        };
+
+        let (m_base, _) = build_four_layer_trellis_test_models(false)?;
+        let (m_withdraw, _) = build_four_layer_trellis_test_models(false)?;
+        let (m_always, _) = build_four_layer_trellis_test_models(false)?;
+        let (m_tiled, _) = build_four_layer_trellis_test_models(false)?;
+
+        let mut base_dec = super::Qwen35::with_adapters_and_kv(
+            m_base,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?;
+        let mut withdraw_dec = super::Qwen35::with_adapters_and_kv(
+            m_withdraw,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(withdraw_proj.clone(), cfg)?;
+        let mut always_dec = super::Qwen35::with_adapters_and_kv(
+            m_always,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(always_proj, cfg)?;
+        let mut tiled_base = super::Qwen35::with_adapters_and_kv(
+            m_tiled,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(withdraw_proj, cfg)?;
+        let scratch = tiled_base.tiled_prefill_scratch_bytes(8)?;
+        tiled_base = tiled_base.with_tiled_prefill(8, scratch)?;
+        let vscratch = tiled_base.tiled_verification_scratch_bytes()?;
+        let mut tiled_dec = tiled_base.with_tiled_verification(vscratch)?;
+
+        // 1. Direct boundary check: decode_step = Some(2) >= withdrawal_tokens(2) matches unadapted base bit-exactly.
+        withdraw_dec.set_decode_step(Some(2));
+        let base_direct = crate::Decoder::evaluate(&mut base_dec, 5)?;
+        let withdrawn_direct = crate::Decoder::evaluate(&mut withdraw_dec, 5)?;
+        assert_eq!(withdraw_dec.decode_step(), Some(3));
+        assert_eq!(
+            base_direct.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            withdrawn_direct
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        crate::Decoder::reset(&mut base_dec)?;
+        crate::Decoder::reset(&mut withdraw_dec)?;
+        assert_eq!(withdraw_dec.decode_step(), None);
+
+        // 2. Full turn: 3-token prefill (decode_step=None -> steers even though prompt_len=3 > 2),
+        //    then decode steps 0, 1 (steer) and 2, 3 (withdraw).
+        let prompt = [1_u32, 5, 19];
+        withdraw_dec.begin_decode_turn(prompt.len());
+        tiled_dec.begin_decode_turn(prompt.len());
+        for &tok in &prompt {
+            assert_eq!(withdraw_dec.decode_step(), None);
+            let w = crate::Decoder::evaluate(&mut withdraw_dec, tok)?;
+            let a = crate::Decoder::evaluate(&mut always_dec, tok)?;
+            let b = crate::Decoder::evaluate(&mut base_dec, tok)?;
+            assert_eq!(
+                w.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                a.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_ne!(
+                w.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+        }
+        let mut tiled_prefill_logits = Vec::new();
+        tiled_dec.ingest_prefill_block_and_evaluate_last_into(
+            &prompt,
+            &mut tiled_prefill_logits,
+            &|| Ok(()),
+        )?;
+        assert_eq!(withdraw_dec.decode_step(), Some(0));
+        assert_eq!(tiled_dec.decode_step(), Some(0));
+
+        // Decode step 0 and 1: steered (matches always_dec bit-exactly).
+        let step0_w = crate::Decoder::evaluate(&mut withdraw_dec, 7)?;
+        let step0_a = crate::Decoder::evaluate(&mut always_dec, 7)?;
+        assert_eq!(withdraw_dec.decode_step(), Some(1));
+        assert_eq!(
+            step0_w.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            step0_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        let cp_step1 = crate::Decoder::checkpoint(&withdraw_dec)?;
+        let step1_w = crate::Decoder::evaluate(&mut withdraw_dec, 11)?;
+        let step1_a = crate::Decoder::evaluate(&mut always_dec, 11)?;
+        assert_eq!(withdraw_dec.decode_step(), Some(2));
+        assert_eq!(
+            step1_w.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            step1_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        // Decode step 2 and 3: withdrawn (diverges from always_dec).
+        let cp_step2 = crate::Decoder::checkpoint(&withdraw_dec)?;
+        let step2_w = crate::Decoder::evaluate(&mut withdraw_dec, 13)?;
+        let step2_a = crate::Decoder::evaluate(&mut always_dec, 13)?;
+        assert_eq!(withdraw_dec.decode_step(), Some(3));
+        assert_ne!(
+            step2_w.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            step2_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        let step3_w = crate::Decoder::evaluate(&mut withdraw_dec, 17)?;
+        assert_eq!(withdraw_dec.decode_step(), Some(4));
+
+        // Tiled verification across [7, 11, 13, 17] matches sequential steering (steps 0..2) and withdrawal (steps 2..4).
+        let mut tiled_rows = vec![Vec::new(); 4];
+        tiled_dec.evaluate_verification_block(&[7, 11, 13, 17], &mut tiled_rows, &|| Ok(()))?;
+        assert_eq!(tiled_dec.decode_step(), Some(4));
+        for (idx, (seq_row, tiled_row)) in [step0_w, step1_w.clone(), step2_w.clone(), step3_w]
+            .iter()
+            .zip(tiled_rows.iter())
+            .enumerate()
+        {
+            for (i, (&s, &t)) in seq_row.iter().zip(tiled_row.iter()).enumerate() {
+                assert!(
+                    (s - t).abs() <= 1e-3,
+                    "adaptive withdrawal tiled parity step={idx} logit={i}: seq={s} vs tiled={t}"
+                );
+            }
+        }
+
+        // 3. Rollback restoration: restoring cp_step1 re-enables steering at step 1, and restoring cp_step2 withdraws at step 2.
+        crate::Decoder::restore(&mut withdraw_dec, &cp_step1)?;
+        assert_eq!(withdraw_dec.decode_step(), Some(1));
+        let resumed_step1 = crate::Decoder::evaluate(&mut withdraw_dec, 11)?;
+        assert_eq!(
+            resumed_step1
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            step1_w.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        crate::Decoder::restore(&mut withdraw_dec, &cp_step2)?;
+        assert_eq!(withdraw_dec.decode_step(), Some(2));
+        let resumed_step2 = crate::Decoder::evaluate(&mut withdraw_dec, 13)?;
+        assert_eq!(
+            resumed_step2
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            step2_w.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
         Ok(())
     }

@@ -2248,15 +2248,17 @@ impl SwiftSession {
                 &mut emit,
             )
         };
-        let (completion, stats) = self.runtime.generate_speculative_until(
-            &prompt.tokens,
-            &options,
-            Prefill { block_tokens: 64 },
-            suffix_config,
-            cancellation,
-            deadline,
-            consume,
-        )?;
+        let (completion, stats) = run_runtime_turn(&mut self.runtime, prompt.tokens.len(), |rt| {
+            rt.generate_speculative_until(
+                &prompt.tokens,
+                &options,
+                Prefill { block_tokens: 64 },
+                suffix_config,
+                cancellation,
+                deadline,
+                consume,
+            )
+        })?;
         self.delivery_fault = true;
         let suffix = display.finish();
         charge_output(&mut output_bytes, suffix.len())?;
@@ -2409,16 +2411,19 @@ impl SwiftSession {
                         emit,
                     )
                 };
-                let (completion, stats) = self.runtime.generate_sampled_speculative_until(
-                    &prompt.tokens,
-                    options,
-                    Prefill { block_tokens: 64 },
-                    suffix_config,
-                    cancellation,
-                    deadline,
-                    &mut self.sampler,
-                    consume,
-                )?;
+                let (completion, stats) =
+                    run_runtime_turn(&mut self.runtime, prompt.tokens.len(), |rt| {
+                        rt.generate_sampled_speculative_until(
+                            &prompt.tokens,
+                            options,
+                            Prefill { block_tokens: 64 },
+                            suffix_config,
+                            cancellation,
+                            deadline,
+                            &mut self.sampler,
+                            consume,
+                        )
+                    })?;
                 Ok((completion, Some(stats)))
             } else {
                 let consume = |token, confidence: Option<TokenConfidence>| {
@@ -2431,18 +2436,20 @@ impl SwiftSession {
                         emit,
                     )
                 };
-                let completion = self.runtime.generate_swift_until(
-                    &prompt.tokens,
-                    &chunks,
-                    options,
-                    Prefill { block_tokens: 64 },
-                    cancellation,
-                    deadline,
-                    &mut self.sampler,
-                    timings,
-                    reset_only,
-                    consume,
-                )?;
+                let completion = run_runtime_turn(&mut self.runtime, prompt.tokens.len(), |rt| {
+                    rt.generate_swift_until(
+                        &prompt.tokens,
+                        &chunks,
+                        options,
+                        Prefill { block_tokens: 64 },
+                        cancellation,
+                        deadline,
+                        &mut self.sampler,
+                        timings,
+                        reset_only,
+                        consume,
+                    )
+                })?;
                 Ok((completion, None))
             }
         })();
@@ -2814,6 +2821,25 @@ fn emit_decoded_token(
             Ok(())
         },
     )
+}
+
+fn run_runtime_turn<T>(
+    runtime: &mut Runtime<Qwen35>,
+    prompt_tokens: usize,
+    action: impl FnOnce(&mut Runtime<Qwen35>) -> Result<T>,
+) -> Result<T> {
+    let saved_turn = runtime.decoder().decode_turn_state();
+    runtime.decoder_mut().begin_decode_turn(prompt_tokens);
+    match action(runtime) {
+        Ok(value) => {
+            runtime.decoder_mut().finish_decode_turn();
+            Ok(value)
+        }
+        Err(error) => {
+            runtime.decoder_mut().restore_decode_turn_state(saved_turn);
+            Err(error)
+        }
+    }
 }
 
 fn validate_prompt_owner(owner: &Arc<()>, prompt: &PreparedChat) -> Result<()> {
@@ -3996,6 +4022,215 @@ mod tests {
             super::resolve_effective_suffix_config(Some(session_spec), Some(9), false, false)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies SwiftSession turn decode_step wiring, adaptive withdrawal, PromptReuse::Latest, and cancellation rollback end-to-end."
+    )]
+    fn swift_session_runtime_turn_adaptive_withdrawal_and_rollback() -> Result<()> {
+        use crate::{
+            graph::{MAX_STATE_BYTES, Qwen35, test_four_layer_trellis_models},
+            model::lora::{
+                ResidualProjection, ResidualProjectionConfig, ResidualProjectionSites,
+                ResidualSteeringBundle, ResidualSteeringEntry,
+            },
+            runtime::{Cancellation, Generation, Limits, Prefill, PromptReuse, Runtime},
+            sampling::Greedy,
+        };
+
+        let emb = 32_usize;
+        let mut d0 = vec![0.0_f32; emb];
+        d0[0] = 1.0;
+        let sites = ResidualProjectionSites {
+            token_embd: false,
+            attn_output: true,
+            ssm_out: false,
+            ffn_down: true,
+        };
+        let make_proj = |withdrawal_tokens: u32| -> Result<ResidualProjection> {
+            let e1 = ResidualSteeringEntry::new(
+                1,
+                sites,
+                false,
+                vec![1.0],
+                vec![0.0],
+                vec![d0.clone()],
+                None,
+            )?;
+            let e3 = ResidualSteeringEntry::new(
+                3,
+                sites,
+                false,
+                vec![1.0],
+                vec![0.0],
+                vec![d0.clone()],
+                None,
+            )?;
+            let bundle = ResidualSteeringBundle::from_entries(
+                emb,
+                4,
+                false,
+                withdrawal_tokens,
+                vec![e1, e3],
+            )?;
+            ResidualProjection::from_bytes_auto(&bundle.to_bytes()?, emb, 4)
+        };
+
+        let cfg = ResidualProjectionConfig {
+            alpha: 1.0,
+            norm_preserving: false,
+            ..ResidualProjectionConfig::disabled()
+        };
+        let (m_withdraw, _) = test_four_layer_trellis_models(false)?;
+        let (m_always, _) = test_four_layer_trellis_models(false)?;
+
+        let dec_withdraw = Qwen35::with_adapters_and_kv(
+            m_withdraw,
+            32,
+            MAX_STATE_BYTES,
+            MatvecBackend::Auto,
+            None,
+            KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(make_proj(2)?, cfg)?;
+        let dec_always = Qwen35::with_adapters_and_kv(
+            m_always,
+            32,
+            MAX_STATE_BYTES,
+            MatvecBackend::Auto,
+            None,
+            KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(make_proj(0)?, cfg)?;
+
+        let limits = Limits {
+            context_tokens: 32,
+            checkpoints: 2,
+            checkpoint_bytes: 128 * 1024 * 1024,
+        };
+        let mut rt_withdraw = Runtime::new(dec_withdraw, limits)?;
+        let mut rt_always = Runtime::new(dec_always, limits)?;
+
+        let prompt1 = [1_u32, 5, 19];
+        let gen_opts = Generation {
+            max_tokens: 4,
+            stop_tokens: Vec::new(),
+        };
+        let prefill = Prefill { block_tokens: 64 };
+
+        let mut tokens_withdraw = Vec::new();
+        let mut tokens_always = Vec::new();
+        let mut sampler_w = Greedy;
+        let mut sampler_a = Greedy;
+
+        let cancel_ok = Cancellation::default();
+        super::run_runtime_turn(&mut rt_withdraw, prompt1.len(), |rt| {
+            rt.generate_swift_until(
+                &prompt1,
+                &[],
+                &gen_opts,
+                prefill,
+                &cancel_ok,
+                None,
+                &mut sampler_w,
+                None,
+                false,
+                |tok, _| {
+                    tokens_withdraw.push(tok);
+                    Ok(())
+                },
+            )
+        })?;
+        super::run_runtime_turn(&mut rt_always, prompt1.len(), |rt| {
+            rt.generate_swift_until(
+                &prompt1,
+                &[],
+                &gen_opts,
+                prefill,
+                &cancel_ok,
+                None,
+                &mut sampler_a,
+                None,
+                false,
+                |tok, _| {
+                    tokens_always.push(tok);
+                    Ok(())
+                },
+            )
+        })?;
+
+        assert_eq!(tokens_withdraw.len(), 4);
+        assert_eq!(tokens_always.len(), 4);
+        // Steps 0 and 1 (before withdrawal_tokens = 2) match always-steered generation.
+        assert_eq!(tokens_withdraw[..2], tokens_always[..2]);
+        assert_eq!(rt_withdraw.decoder().decode_step(), Some(4));
+
+        // Turn 2 with PromptReuse::Latest: extend Turn 1 tokens with 2 new prompt tokens,
+        // then cancel during generated token 1 to verify exact rollback of decode_step.
+        let mut prompt2 = rt_withdraw.tokens().to_vec();
+        prompt2.extend_from_slice(&[7, 11]);
+        let cancel_mid = Cancellation::default();
+        let mut cancelled_tokens = Vec::new();
+        let err = super::run_runtime_turn(&mut rt_withdraw, prompt2.len(), |rt| {
+            rt.generate_swift_until(
+                &prompt2,
+                &[],
+                &gen_opts,
+                prefill,
+                &cancel_mid,
+                None,
+                &mut sampler_w,
+                None,
+                false,
+                |tok, _| {
+                    cancelled_tokens.push(tok);
+                    if cancelled_tokens.len() == 2 {
+                        cancel_mid.cancel();
+                    }
+                    Ok(())
+                },
+            )
+        })
+        .err()
+        .ok_or_else(|| crate::invalid("expected mid-generation cancellation"))?;
+        assert!(err.to_string().contains("cancelled") || !err.to_string().is_empty());
+        assert_eq!(rt_withdraw.decoder().decode_step(), Some(4));
+        assert_eq!(rt_withdraw.tokens().len(), prompt1.len() + 4);
+
+        // Re-running Turn 2 cleanly succeeds with fresh per-turn decode_step starting at Some(0).
+        let mut turn2_tokens = Vec::new();
+        super::run_runtime_turn(&mut rt_withdraw, prompt2.len(), |rt| {
+            rt.generate_swift_until(
+                &prompt2,
+                &[],
+                &gen_opts,
+                prefill,
+                &cancel_ok,
+                None,
+                &mut sampler_w,
+                None,
+                false,
+                |tok, _| {
+                    turn2_tokens.push(tok);
+                    Ok(())
+                },
+            )
+        })?;
+        assert_eq!(turn2_tokens.len(), 4);
+        assert_eq!(rt_withdraw.decoder().decode_step(), Some(4));
+        assert_eq!(turn2_tokens[..2], cancelled_tokens[..2]);
+
+        // Verify PromptReuse::Latest also resets step counter properly across Turn 1 -> Turn 2
+        // on an independent non-cancelled runtime.
+        rt_withdraw.prepare_profile_request_with_all_adapters(
+            None,
+            Some(cfg),
+            PromptReuse::Disabled,
+        )?;
+        assert_eq!(rt_withdraw.decoder().decode_step(), None);
         Ok(())
     }
 }

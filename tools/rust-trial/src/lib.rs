@@ -116,7 +116,7 @@ impl<S: LogitsSource> SupportsLogitsView for (S, for<'a> fn(S::Output<'a>) -> Op
 /// source.invalidate(); // The returned view still borrows the source.
 /// assert_eq!(view.len(), 4);
 /// ```
-pub fn with_logits<'a, S: LogitsSource, R>(
+pub fn with_logits<'a, S: LogitsSource + ?Sized, R>(
     source: &'a mut S,
     token: u16,
     consumer: impl FnOnce(S::Output<'a>) -> R,
@@ -126,7 +126,7 @@ pub fn with_logits<'a, S: LogitsSource, R>(
 
 /// Consume a borrowed output through a generic lending interface.
 #[must_use]
-pub fn maximum_logit<S: LogitsSource>(source: &mut S, token: u16) -> Option<f32> {
+pub fn maximum_logit<S: LogitsSource + ?Sized>(source: &mut S, token: u16) -> Option<f32> {
     with_logits(source, token, |output| {
         output.as_ref().iter().copied().reduce(f32::max)
     })

@@ -149,7 +149,7 @@ fn polonius_lends_guarded_option_cache_with_fallback_insert() {
 
 // The recursive opaque return is normalized inside its defining function.
 // https://blog.rust-lang.org/2026/08/21/enabling-next-solver-on-nightly/
-fn recursive_opaque(recursive: bool) -> impl Sized + Debug + PartialEq<u8> {
+fn recursive_opaque(recursive: bool) -> impl Debug + PartialEq<u8> {
     if recursive {
         recursive_opaque(false) + 1_u8
     } else {

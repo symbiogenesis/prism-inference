@@ -6,7 +6,7 @@ Validates the production nightly and compares isolated compiler behavior.
 Compatibility uses the pinned production nightly for formatting, Release Clippy
 and documentation. FullTests adds complete correctness suites only in
 main-branch GitHub Actions. Probe compiles
-small language fixtures using stable and four modes of the same nightly binary.
+small language fixtures using stable and five modes of the same nightly binary.
 PackageGroup and Package partition compatibility for parallel CI while retaining
 each package's registered feature selection.
 Logs, compiler identities and receipts remain in external evidence directories.
@@ -163,6 +163,7 @@ try {
         Get-TrialCompilerIdentity -SelectedToolchain $configuration.NightlyToolchain
         $modes = @(
             @{ Name = 'stable'; Toolchain = $configuration.StableToolchain; Flags = @(); Trait = $false; Polonius = $false },
+            @{ Name = 'nightly-default'; Toolchain = $configuration.NightlyToolchain; Flags = @(); Trait = $true; Polonius = $false },
             @{ Name = 'nightly-old'; Toolchain = $configuration.NightlyToolchain; Flags = @('-Znext-solver=coherence', '-Zpolonius=off'); Trait = $false; Polonius = $false },
             @{ Name = 'nightly-trait'; Toolchain = $configuration.NightlyToolchain; Flags = @('-Znext-solver=globally', '-Zpolonius=off'); Trait = $true; Polonius = $false },
             @{ Name = 'nightly-polonius'; Toolchain = $configuration.NightlyToolchain; Flags = @('-Znext-solver=coherence', '-Zpolonius=next'); Trait = $false; Polonius = $true },

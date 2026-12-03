@@ -2,7 +2,8 @@
 
 use super::{
     Driver, ExtraExtent, Map, QueueBuffer, QueueRead, RemoteBuffer, Unmap, WriteCall,
-    cleanup_extents, compute, null_mut, open_module, write_packet,
+    cleanup_extents, compute, mapping::{MappedArenaExtent, MappedArenaStack}, null_mut,
+    open_module, open_module_with_discovery, write_packet,
 };
 use crate::{
     Error, GuardedQ2Submitter, HMX_Q2_BATCH_OPERATIONS, HMX_Q2_BATCH10_OPERATIONS,
@@ -626,7 +627,13 @@ impl<P: ProgressSink> Session<'_, P> {
         } else {
             op_deadline.min(self.work_deadline)
         };
-        let spin_deadline = (started + Duration::from_millis(15)).min(deadline);
+        let spin_deadline = match self.limits.poll_policy {
+            crate::CompletionPollPolicy::Blocking => started,
+            crate::CompletionPollPolicy::HybridMs(ms) => {
+                (started + Duration::from_millis(u64::from(ms))).min(deadline)
+            }
+            crate::CompletionPollPolicy::FullSpin => deadline,
+        };
         loop {
             if Instant::now() >= deadline {
                 if !self.limits.persistent && Instant::now() >= self.work_deadline {
@@ -2783,6 +2790,26 @@ impl Drop for NativeQ2OpenRollback {
     }
 }
 
+fn map_with_retry(
+    map_fn: Map,
+    domain: i32,
+    fd: i32,
+    memory: *mut c_void,
+    allocation_bytes: usize,
+    max_retries: u8,
+) -> i32 {
+    let mut status = 0;
+    for attempt in 0..=max_retries {
+        // SAFETY: caller owns aligned pointer/FD/extent in `domain`.
+        status = unsafe { map_fn(domain, fd, memory, 0, allocation_bytes, 2) };
+        if status == 0 || attempt == max_retries {
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    status
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Keep module open, FastRPC mapping, queue startup and session construction auditable together"
@@ -2804,13 +2831,14 @@ pub(super) fn open_native_q2(
     };
     let mut report = Q2ProjectionReport::new(SessionPreparationReport::new(0));
     report.batch_operations = mode.batch_operations();
-    let (queue_report, opened) = open_module(
+    let (queue_report, opened) = open_module_with_discovery(
         driver,
         package,
         &mut |queue| {
             report.queue = *queue;
         },
         compute::ComputeFixture::GuardedQ2NoBlock,
+        crate::HtpLibraryDiscovery::AbsoluteUriThenEnv,
     )?;
     report.queue = queue_report;
     let (handle, domain, calls, arch_profile) = opened.ok_or(Error::Contract)?;
@@ -2840,7 +2868,8 @@ pub(super) fn open_native_q2(
     if cap_count != arena_count {
         return Err(Error::Contract);
     }
-    let allocation_bytes = arena_allocations[0];
+    let allocation_bytes =
+        crate::htp_ops::padded_ddr_allocation_bytes(arena_allocations[0], limits.ddr_guard_page)?;
     let allocator_request = i32::try_from(allocation_bytes).map_err(|_| Error::Contract)?;
     let descriptor_size = u32::try_from(allocation_bytes).map_err(|_| Error::Contract)?;
     // SAFETY: one explicitly bounded cached system-heap allocation, under i32 limits.
@@ -2877,12 +2906,20 @@ pub(super) fn open_native_q2(
         }
         return Err(Error::Contract);
     }
+    let mut mapped_stack = MappedArenaStack::new();
+    mapped_stack.push(MappedArenaExtent {
+        fd,
+        base_addr: memory.addr(),
+        allocation_bytes,
+    })?;
     rollback.primary = Some((memory, fd, allocation_bytes));
     let mut mapped_capacities = [0_usize; NATIVE_Q2_MAX_WEIGHT_ARENAS];
     mapped_capacities[0] = arena_capacities[0];
-    let mut total_mapped_bytes = allocation_bytes;
     let allow_partial = limits.allows_partial_secondary_arenas();
-    for (extra_idx, &extra_bytes) in arena_allocations[1..arena_count].iter().enumerate() {
+    let secondary_retries = limits.mmap_retry_policy.max_retries();
+    for (extra_idx, &extra_base_bytes) in arena_allocations[1..arena_count].iter().enumerate() {
+        let extra_bytes =
+            crate::htp_ops::padded_ddr_allocation_bytes(extra_base_bytes, limits.ddr_guard_page)?;
         let extra_req = i32::try_from(extra_bytes).map_err(|_| Error::Contract)?;
         // SAFETY: each secondary weight arena is bounded by 480 MiB (< i32::MAX).
         let extra_mem = unsafe { alloc_fn(25, 1, extra_req) };
@@ -2914,8 +2951,14 @@ pub(super) fn open_native_q2(
             }
             return Err(Error::Contract);
         };
-        // SAFETY: exact aligned pointer/FD/length for each secondary weight arena.
-        let map_status = unsafe { map_fn(domain, extra_fd, extra_mem, 0, extra_bytes, 2) };
+        let map_status = map_with_retry(
+            map_fn,
+            domain,
+            extra_fd,
+            extra_mem,
+            extra_bytes,
+            secondary_retries,
+        );
         if map_status != 0 {
             // SAFETY: fresh secondary pointer failed DSP mapping and is not retained.
             unsafe {
@@ -2926,6 +2969,11 @@ pub(super) fn open_native_q2(
             }
             return Err(Error::Contract);
         }
+        mapped_stack.push(MappedArenaExtent {
+            fd: extra_fd,
+            base_addr: extra_mem.addr(),
+            allocation_bytes: extra_bytes,
+        })?;
         rollback.extra_arenas[extra_idx] = ExtraWeightArena {
             memory: extra_mem,
             fd: extra_fd,
@@ -2935,9 +2983,9 @@ pub(super) fn open_native_q2(
             dsp_mapped: false,
         };
         mapped_capacities[1 + extra_idx] = arena_capacities[1 + extra_idx];
-        total_mapped_bytes += extra_bytes;
         rollback.extra_arena_count = extra_idx + 1;
     }
+    let total_mapped_bytes = mapped_stack.total_mapped_bytes();
     report.queue.allocation_succeeded = true;
     report.mapped_allocation_bytes = total_mapped_bytes;
     let native_resident_weights = NativeQ2WeightRegistry::from_arena_capacities_for_profile(
@@ -5918,5 +5966,37 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    static MAP_RETRY_ATTEMPTS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "C" fn mock_flaky_map(
+        _domain: i32,
+        _fd: i32,
+        _mem: *mut c_void,
+        _off: i32,
+        _bytes: usize,
+        _flags: i32,
+    ) -> i32 {
+        let count = MAP_RETRY_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        if count < 2 { -5 } else { 0 }
+    }
+
+    #[test]
+    fn map_with_retry_retries_bounded_transient_failures_and_respects_zero_budget() {
+        MAP_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
+        assert_eq!(
+            map_with_retry(mock_flaky_map, 3, 1, null_mut(), 4096, 0),
+            -5
+        );
+        assert_eq!(MAP_RETRY_ATTEMPTS.load(Ordering::Relaxed), 1);
+
+        MAP_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
+        assert_eq!(
+            map_with_retry(mock_flaky_map, 3, 1, null_mut(), 4096, 2),
+            0
+        );
+        assert_eq!(MAP_RETRY_ATTEMPTS.load(Ordering::Relaxed), 3);
     }
 }

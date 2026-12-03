@@ -34,12 +34,19 @@ pub use hmx_projection::{
     HmxQ2WeightRegistry,
 };
 pub use htp_ops::{
-    HTP_DMA32_MAX_STRIDE_BYTES, HtpOpCode, HtpOpPassFlags, htp_fastdiv, requires_dma64_stride,
-    solve_binary_kparams, solve_binary_kparams_for_profile, solve_glu_kparams,
-    solve_glu_kparams_for_profile, solve_unary_kparams, solve_unary_kparams_for_profile,
+    HTP_DDR_GUARD_BYTES, HTP_DMA32_MAX_STRIDE_BYTES, HTP_TENSOR_TILE_K_Q1_0,
+    HTP_TENSOR_TILE_K_Q2_0, HTP_TENSOR_TILE_N_ROWS, HTP_TENSOR_TILE_SIZE_Q1_0,
+    HTP_TENSOR_TILE_SIZE_Q2_0, HTP_VTCM_GUARD_BYTES, HtpAbiVersion, HtpGdnKernelParams,
+    HtpHmxW8A8Params, HtpMatmulEngine, HtpOpCode, HtpOpPassFlags, HtpTensorType,
+    RUDIN_SHAPIRO_32_SIGNS, htp_fastdiv, pack_q1_0_vrmpy_tile, pack_q2_0_vrmpy_tile,
+    padded_ddr_allocation_bytes, requires_dma64_stride, solve_binary_kparams,
+    solve_binary_kparams_for_profile, solve_glu_kparams, solve_glu_kparams_for_profile,
+    solve_rms_norm_mul_add_kparams_for_profile, solve_unary_kparams,
+    solve_unary_kparams_for_profile,
 };
 pub use native_q2::{
-    NATIVE_Q2_ARENA_ODD_WEIGHT_STEP_BYTES, NATIVE_Q2_ARENA_WEIGHT_STEP_BYTES,
+    CompletionPollPolicy, HTP_DEFAULT_POLL_MS, HTP_MAX_MMAP_RETRIES, HTP_MAX_POLL_MS,
+    MmapRetryPolicy, NATIVE_Q2_ARENA_ODD_WEIGHT_STEP_BYTES, NATIVE_Q2_ARENA_WEIGHT_STEP_BYTES,
     NATIVE_Q2_MAX_ARENA_WEIGHT_BYTES, NATIVE_Q2_MAX_COLUMNS, NATIVE_Q2_MAX_RESIDENT_WEIGHT_BYTES,
     NATIVE_Q2_MAX_ROWS, NATIVE_Q2_MAX_WEIGHT_ARENAS, NATIVE_Q2_MAX_WEIGHT_BYTES,
     NATIVE_Q2_MAX_WORKING_BYTES, NATIVE_Q2_VTCM_REQUEST_BYTES, NativeQ2ProjectionLimits,
@@ -52,7 +59,7 @@ pub use projection::{
     Q2ProjectionReport,
 };
 pub use session::{
-    GET_EFFECTIVE_DOMAIN_ID, GET_URI, HtpArchProfile, MAP_FD, MAP_FD_DELAYED,
+    GET_EFFECTIVE_DOMAIN_ID, GET_URI, HtpArchProfile, HtpLibraryDiscovery, MAP_FD, MAP_FD_DELAYED,
     SessionPreparationReport, is_supported_htp_architecture,
 };
 pub use session_mapping::SessionMappingReport;

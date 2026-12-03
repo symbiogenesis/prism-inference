@@ -283,10 +283,26 @@ pub(super) fn probe_fixture(
 type OpenedModule = (u64, i32, Calls, crate::HtpArchProfile);
 
 fn open_module(
+    driver: Driver,
+    package: &Path,
+    progress: &mut impl FnMut(&QueueComputeReport),
+    fixture: compute::ComputeFixture,
+) -> Result<(QueueComputeReport, Option<OpenedModule>), Error> {
+    open_module_with_discovery(
+        driver,
+        package,
+        progress,
+        fixture,
+        crate::HtpLibraryDiscovery::EnvOnly,
+    )
+}
+
+fn open_module_with_discovery(
     mut driver: Driver,
     package: &Path,
     progress: &mut impl FnMut(&QueueComputeReport),
     fixture: compute::ComputeFixture,
+    discovery: crate::HtpLibraryDiscovery,
 ) -> Result<(QueueComputeReport, Option<OpenedModule>), Error> {
     crate::self_check()?;
     let raw = driver.capability(Capability::Architecture)?;
@@ -304,7 +320,8 @@ fn open_module(
     let arch_profile =
         crate::HtpArchProfile::for_architecture(architecture, hvx128_contexts, vtcm_total_bytes)
             .ok_or(Error::Contract)?;
-    let guards = session_mapping_native::package_guards(package, architecture)?;
+    let require_env = matches!(discovery, crate::HtpLibraryDiscovery::EnvOnly);
+    let guards = session_mapping_native::package_guards_with_env(package, architecture, require_env)?;
     let calls = calls(&driver, fixture)?;
     let control = session_native::session_control(&driver)?;
     let metadata = session_native::prepare_effective_domain(raw, control);
@@ -339,22 +356,83 @@ fn open_module(
         report.stage = "compute-reference-process-init-refused-pinned";
         return Ok((report, None));
     }
+    let env_ready = std::env::var_os("ADSP_LIBRARY_PATH").as_deref() == Some(package.as_os_str());
+    let Some(handle) = try_open_with_discovery(
+        &mut report,
+        metadata,
+        architecture,
+        package,
+        discovery,
+        env_ready,
+        control,
+        calls.open,
+        progress,
+    )?
+    else {
+        return Ok((report, None));
+    };
+    Ok((report, Some((handle, domain, calls, arch_profile))))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Testable URI discovery and open helper keeping control/open hooks explicit"
+)]
+fn try_open_with_discovery(
+    report: &mut QueueComputeReport,
+    metadata: SessionPreparationReport,
+    architecture: u32,
+    package: &Path,
+    discovery: crate::HtpLibraryDiscovery,
+    env_ready: bool,
+    control: session_native::SessionControl,
+    open: Open,
+    progress: &mut impl FnMut(&QueueComputeReport),
+) -> Result<Option<u64>, Error> {
     let mut uri = [0xa5; 256];
+    let abs_module = if matches!(discovery, crate::HtpLibraryDiscovery::AbsoluteUriThenEnv) {
+        crate::session::absolute_module_uri(architecture, package).ok()
+    } else {
+        None
+    };
+
+    if let Some(abs_uri) = abs_module.as_deref() {
+        let prepared = session_native::prepare_uri_for_module(metadata, control, abs_uri, &mut uri)?;
+        report.metadata = prepared;
+        if prepared.metadata_prepared() {
+            let mut handle = u64::MAX;
+            entered(report, "compute-module-open-entered", progress);
+            // SAFETY: URI is the validated absolute-path HTP module URI.
+            let result = unsafe { open(uri.as_ptr().cast(), &raw mut handle) };
+            report.module_open_result = Some(result);
+            report.handle_observed = handle != u64::MAX;
+            if result == 0 && report.handle_observed {
+                return Ok(Some(handle));
+            }
+            if !env_ready {
+                report.stage = "compute-module-open-refused-pinned";
+                return Ok(None);
+            }
+        } else if !env_ready {
+            return Ok(None);
+        }
+    }
+
     report.metadata = session_native::prepare_fixed_uri(metadata, control, &mut uri)?;
     if !report.metadata.metadata_prepared() {
-        return Ok((report, None));
+        return Ok(None);
     }
     let mut handle = u64::MAX;
-    entered(&mut report, "compute-module-open-entered", progress);
+    entered(report, "compute-module-open-entered", progress);
     // SAFETY: URI is the exact validated, terminated supported HTP/default-CDSP module URI.
-    let result = unsafe { (calls.open)(uri.as_ptr().cast(), &raw mut handle) };
+    let result = unsafe { open(uri.as_ptr().cast(), &raw mut handle) };
     report.module_open_result = Some(result);
     report.handle_observed = handle != u64::MAX;
     if result != 0 || !report.handle_observed {
         report.stage = "compute-module-open-refused-pinned";
-        return Ok((report, None));
+        return Ok(None);
     }
-    Ok((report, Some((handle, domain, calls, arch_profile))))
+    Ok(Some(handle))
 }
 
 #[expect(
@@ -969,5 +1047,117 @@ mod tests {
         );
         assert_eq!(NONBLOCKING_CALLS.load(Ordering::Relaxed), 1);
         assert_eq!(TIMED_CALLS.load(Ordering::Relaxed), 1);
+    }
+
+    static OPENED_URIS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static FAIL_ABS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    #[repr(C)]
+    struct MockGetUri {
+        domain_name: *mut c_char,
+        domain_name_len: u32,
+        session_id: u32,
+        module_uri: *mut c_char,
+        module_uri_len: u32,
+        uri: *mut c_char,
+        uri_len: u32,
+    }
+
+    unsafe extern "C" fn mock_uri_control(request: u32, data: *mut c_void, bytes: u32) -> i32 {
+        if request != crate::GET_URI || bytes != 48 {
+            return 14;
+        }
+        // SAFETY: `try_open_with_discovery` passes a valid 48-byte `GetUri` struct.
+        let req = unsafe { &mut *data.cast::<MockGetUri>() };
+        // SAFETY: caller owns `module_uri_len` input bytes and 256-byte `uri` buffer.
+        let module = unsafe {
+            std::slice::from_raw_parts(
+                req.module_uri.cast::<u8>(),
+                usize::try_from(req.module_uri_len).unwrap_or_default(),
+            )
+        };
+        // SAFETY: caller owns the 256-byte output URI slice.
+        let out = unsafe { std::slice::from_raw_parts_mut(req.uri.cast::<u8>(), 256) };
+        out[..module.len()].copy_from_slice(module);
+        let suffix = c"&_dom=cdsp&_session=0".to_bytes_with_nul();
+        out[module.len()..module.len() + suffix.len()].copy_from_slice(suffix);
+        0
+    }
+
+    unsafe extern "C" fn mock_discovery_open(uri: *const c_char, handle: *mut u64) -> i32 {
+        // SAFETY: `uri` is NUL-terminated and `handle` points to writable `u64`.
+        let uri_str = unsafe { CStr::from_ptr(uri) }.to_string_lossy().into_owned();
+        let is_abs = uri_str.contains("C:/Pkg/");
+        OPENED_URIS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(uri_str);
+        if is_abs && FAIL_ABS_OPEN.load(Ordering::Relaxed) {
+            return -2;
+        }
+        // SAFETY: `handle` points to caller's writable `u64`.
+        unsafe {
+            *handle = 99;
+        }
+        0
+    }
+
+    #[test]
+    fn discovery_opens_absolute_uri_without_env_and_falls_back_when_env_ready() -> Result<(), Error>
+    {
+        let mut metadata = SessionPreparationReport::new(0x81);
+        metadata.domain_result = Some(0);
+        metadata.effective_domain = Some(3);
+        let mut report = QueueComputeReport::new_fixture(metadata, compute::ComputeFixture::F32);
+
+        OPENED_URIS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        FAIL_ABS_OPEN.store(false, Ordering::Relaxed);
+        let h = try_open_with_discovery(
+            &mut report,
+            metadata,
+            81,
+            Path::new(r"C:\Pkg"),
+            crate::HtpLibraryDiscovery::AbsoluteUriThenEnv,
+            false,
+            mock_uri_control,
+            mock_discovery_open,
+            &mut |_| {},
+        )?;
+        assert_eq!(h, Some(99));
+        let uris = OPENED_URIS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(uris.len(), 1);
+        assert!(uris[0].starts_with("file:///C:/Pkg/libggml-htp-v81.so?"));
+
+        OPENED_URIS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        FAIL_ABS_OPEN.store(true, Ordering::Relaxed);
+        let h2 = try_open_with_discovery(
+            &mut report,
+            metadata,
+            81,
+            Path::new(r"C:\Pkg"),
+            crate::HtpLibraryDiscovery::AbsoluteUriThenEnv,
+            true,
+            mock_uri_control,
+            mock_discovery_open,
+            &mut |_| {},
+        )?;
+        assert_eq!(h2, Some(99));
+        let uris2 = OPENED_URIS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(uris2.len(), 2);
+        assert!(uris2[0].starts_with("file:///C:/Pkg/libggml-htp-v81.so?"));
+        assert!(uris2[1].starts_with("file:///libggml-htp-v81.so?"));
+        Ok(())
     }
 }

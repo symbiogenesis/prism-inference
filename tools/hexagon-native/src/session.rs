@@ -4,7 +4,9 @@
     reason = "Private URI and receipt helpers must not become public native-boundary API"
 )]
 
-use std::ffi::CStr;
+use crate::Error;
+use std::ffi::{CStr, CString};
+use std::path::{Component, Path, Prefix};
 
 /// Default-session effective-domain query in the pinned public vendor header.
 pub const GET_EFFECTIVE_DOMAIN_ID: u32 = 14;
@@ -14,6 +16,17 @@ pub const GET_URI: u32 = 15;
 pub const MAP_FD: i32 = 2;
 /// Delayed FD registration; it does not establish a DSP virtual mapping.
 pub const MAP_FD_DELAYED: i32 = 3;
+
+/// Strategy for locating the signed Hexagon HTP shared library (`libggml-htp-v{73|81}.so`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HtpLibraryDiscovery {
+    /// Try opening an absolute-path `file:///<abs_dir>/libggml-htp-vNN.so?...` URI first
+    /// (`ggml-org/llama.cpp` PR `#31781`), falling back to `ADSP_LIBRARY_PATH` if needed.
+    #[default]
+    AbsoluteUriThenEnv,
+    /// Require `ADSP_LIBRARY_PATH` to equal the validated package directory and open via `file:///`.
+    EnvOnly,
+}
 
 /// Result of bounded default-session metadata preparation.
 ///
@@ -171,16 +184,57 @@ pub(crate) const fn module_uri(architecture: u32) -> Option<&'static CStr> {
     }
 }
 
-pub(crate) fn checked_uri(architecture: u32, bytes: &[u8]) -> bool {
-    let Some(module) = module_uri(architecture) else {
-        return false;
+pub(crate) fn absolute_module_uri(architecture: u32, package: &Path) -> Result<CString, Error> {
+    let filename = match architecture {
+        73 => "libggml-htp-v73.so",
+        81 => "libggml-htp-v81.so",
+        _ => return Err(Error::Contract),
     };
+    if !package.is_absolute()
+        || package.components().any(|part| match part {
+            Component::Prefix(prefix) => !matches!(prefix.kind(), Prefix::Disk(_)),
+            Component::Normal(name) => {
+                let lossy = name.to_string_lossy();
+                lossy.contains([':', ';']) || lossy.chars().any(char::is_control)
+            }
+            Component::ParentDir | Component::CurDir => true,
+            Component::RootDir => false,
+        })
+    {
+        return Err(Error::InvalidDriverPath);
+    }
+    let Some(raw) = package.to_str() else {
+        return Err(Error::InvalidDriverPath);
+    };
+    if !raw.is_ascii() || raw.contains('\0') {
+        return Err(Error::InvalidDriverPath);
+    }
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(Error::InvalidDriverPath);
+    }
+    let uri = format!("file:///{trimmed}/{filename}?htp_iface_skel_handle_invoke&_modver=1.0");
+    if uri.len() > 235 {
+        return Err(Error::InvalidDriverPath);
+    }
+    CString::new(uri).map_err(|_| Error::InvalidDriverPath)
+}
+
+pub(crate) fn checked_uri_for_module(module: &CStr, bytes: &[u8]) -> bool {
     let Some(terminator) = bytes.iter().position(|byte| *byte == 0) else {
         return false;
     };
     let mut expected = module.to_bytes().to_vec();
     expected.extend_from_slice(b"&_dom=cdsp&_session=0");
     bytes[..terminator] == expected
+}
+
+pub(crate) fn checked_uri(architecture: u32, bytes: &[u8]) -> bool {
+    let Some(module) = module_uri(architecture) else {
+        return false;
+    };
+    checked_uri_for_module(module, bytes)
 }
 
 pub(crate) fn self_check() -> bool {
@@ -260,5 +314,25 @@ mod tests {
         assert!(!report.metadata_prepared());
         assert_eq!(SessionPreparationReport::new(0x82).architecture, None);
         assert_eq!(SessionPreparationReport::new(0x8f).architecture, None);
+    }
+
+    #[test]
+    fn absolute_module_uri_formats_forward_slash_cdsp_uri_and_rejects_traversal() -> Result<(), Error>
+    {
+        let uri = absolute_module_uri(81, Path::new(r"C:\ProgramData\Bonsai\hexagon\"))?;
+        assert_eq!(
+            uri.to_str().ok(),
+            Some(
+                "file:///C:/ProgramData/Bonsai/hexagon/libggml-htp-v81.so?htp_iface_skel_handle_invoke&_modver=1.0"
+            )
+        );
+        let mut full = uri.to_bytes().to_vec();
+        full.extend_from_slice(c"&_dom=cdsp&_session=0".to_bytes_with_nul());
+        assert!(checked_uri_for_module(&uri, &full));
+        assert!(!checked_uri(81, &full));
+        assert!(absolute_module_uri(81, Path::new(r"C:\foo\..\bar")).is_err());
+        assert!(absolute_module_uri(81, Path::new(r"\\server\share\pkg")).is_err());
+        assert!(absolute_module_uri(79, Path::new(r"C:\pkg")).is_err());
+        Ok(())
     }
 }

@@ -1,10 +1,71 @@
 //! One terminal scratch registration attempt; no DSP module or compute call.
 
 use super::{Driver, RawExport};
-use crate::{Error, MappingProbeReport};
+use crate::{Error, MappingProbeReport, NATIVE_Q2_MAX_WEIGHT_ARENAS};
 use std::ffi::{CStr, c_void};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// One mapped `FastRPC` host extent tracked inside a contiguous LIFO mapping stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MappedArenaExtent {
+    pub(super) fd: i32,
+    pub(super) base_addr: usize,
+    pub(super) allocation_bytes: usize,
+}
+
+/// Host-side `fastrpc_mmap` stacking tracker (`ggml-org/llama.cpp` PR `#32144`)
+/// recording active mappings in deterministic LIFO teardown order and verifying
+/// non-overlapping mapped extents.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MappedArenaStack {
+    entries: [Option<MappedArenaExtent>; NATIVE_Q2_MAX_WEIGHT_ARENAS],
+    len: usize,
+}
+
+impl MappedArenaStack {
+    pub(super) const fn new() -> Self {
+        Self {
+            entries: [None; NATIVE_Q2_MAX_WEIGHT_ARENAS],
+            len: 0,
+        }
+    }
+
+    pub(super) fn push(&mut self, extent: MappedArenaExtent) -> Result<(), Error> {
+        if extent.allocation_bytes == 0 || !extent.allocation_bytes.is_multiple_of(4096) {
+            return Err(Error::Contract);
+        }
+        let Some(end) = extent.base_addr.checked_add(extent.allocation_bytes) else {
+            return Err(Error::Contract);
+        };
+        for existing in self.entries[..self.len].iter().flatten() {
+            let existing_end = existing.base_addr.saturating_add(existing.allocation_bytes);
+            if extent.base_addr < existing_end && existing.base_addr < end {
+                return Err(Error::Contract);
+            }
+        }
+        if self.len >= self.entries.len() {
+            return Err(Error::Contract);
+        }
+        self.entries[self.len] = Some(extent);
+        self.len += 1;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn total_mapped_bytes(&self) -> usize {
+        self.entries[..self.len]
+            .iter()
+            .flatten()
+            .fold(0_usize, |acc, entry| {
+                acc.saturating_add(entry.allocation_bytes)
+            })
+    }
+}
 
 type Alloc = unsafe extern "C" fn(i32, u32, i32) -> *mut c_void;
 type Free = unsafe extern "C" fn(*mut c_void);
@@ -150,4 +211,36 @@ pub(super) fn probe(driver: Driver) -> Result<MappingProbeReport, Error> {
     report.free_completed = true;
     report.stage = "mapped-unmapped-freed";
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapped_arena_stack_rejects_overlap_and_tracks_total_bytes() -> Result<(), Error> {
+        let mut stack = MappedArenaStack::new();
+        stack.push(MappedArenaExtent {
+            fd: 10,
+            base_addr: 0x10_0000,
+            allocation_bytes: 8192,
+        })?;
+        stack.push(MappedArenaExtent {
+            fd: 11,
+            base_addr: 0x10_2000,
+            allocation_bytes: 4096,
+        })?;
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack.total_mapped_bytes(), 12_288);
+        assert!(
+            stack
+                .push(MappedArenaExtent {
+                    fd: 12,
+                    base_addr: 0x10_1000,
+                    allocation_bytes: 4096,
+                })
+                .is_err()
+        );
+        Ok(())
+    }
 }

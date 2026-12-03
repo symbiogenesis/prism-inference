@@ -2,7 +2,7 @@
 
 use super::{Driver, RawExport};
 use crate::{Capability, Error, SessionPreparationReport, session};
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_char, c_void};
 
 pub(super) type SessionControl = unsafe extern "C" fn(u32, *mut c_void, u32) -> i32;
 
@@ -120,17 +120,29 @@ pub(super) fn prepare_effective_domain(
 }
 
 pub(super) fn prepare_fixed_uri(
+    report: SessionPreparationReport,
+    control: SessionControl,
+    uri: &mut [u8; 256],
+) -> Result<SessionPreparationReport, Error> {
+    let Some(architecture) = report.architecture else {
+        return Ok(report);
+    };
+    let module = session::module_uri(architecture).ok_or(Error::Contract)?;
+    prepare_uri_for_module(report, control, module, uri)
+}
+
+pub(super) fn prepare_uri_for_module(
     mut report: SessionPreparationReport,
     control: SessionControl,
+    module: &CStr,
     uri: &mut [u8; 256],
 ) -> Result<SessionPreparationReport, Error> {
     if report.effective_domain.is_none() || report.domain_result != Some(0) {
         return Ok(report);
     }
-    let Some(architecture) = report.architecture else {
+    if report.architecture.is_none() {
         return Ok(report);
-    };
-    let module = session::module_uri(architecture).ok_or(Error::Contract)?;
+    }
     // The vendor ABI excludes the terminator from the declared input length,
     // while the independently writable backing allocation retains that NUL.
     let module_len = u32::try_from(module.count_bytes()).map_err(|_| Error::Contract)?;
@@ -172,7 +184,7 @@ pub(super) fn prepare_fixed_uri(
         report.stage = "session-uri-contract-changed";
         return Ok(report);
     }
-    report.uri_verified = session::checked_uri(architecture, uri);
+    report.uri_verified = session::checked_uri_for_module(module, uri);
     report.stage = if report.uri_verified {
         "session-metadata-prepared"
     } else {

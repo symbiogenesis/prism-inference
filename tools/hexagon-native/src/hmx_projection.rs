@@ -448,7 +448,10 @@ pub(crate) fn start_wire(queue_id: u64, allocation: usize) -> Result<[u8; 48], E
 // Cost ties prefer least tail waste then largest mc*nc, as the source does.
 pub(crate) fn chunks(rows: usize) -> Result<(u32, u32), Error> {
     let vtcm_budget = usize::try_from(HMX_Q2_VTCM_REQUEST_BYTES).map_err(|_| Error::Contract)?;
-    let usable = vtcm_budget - 10_496;
+    let guard = usize::try_from(crate::HTP_VTCM_GUARD_BYTES).map_err(|_| Error::Contract)?;
+    let usable = vtcm_budget
+        .checked_sub(10_496 + guard)
+        .ok_or(Error::Contract)?;
     let mut best: Option<(usize, usize, usize)> = None;
     for columns in (32..=rows.min(usable / 296)).step_by(32) {
         let remaining = usable - columns * 296;

@@ -66,6 +66,21 @@ fn functions(driver: &Driver) -> Result<Functions, Error> {
 }
 
 pub(super) fn package_guards(package: &Path, architecture: u32) -> Result<Vec<File>, Error> {
+    package_guards_with_env(package, architecture, true)
+}
+
+pub(super) fn package_guards_with_env(
+    package: &Path,
+    architecture: u32,
+    require_env: bool,
+) -> Result<Vec<File>, Error> {
+    let env_val = std::env::var_os("ADSP_LIBRARY_PATH");
+    let env_matches = env_val.as_deref() == Some(package.as_os_str());
+    let env_rejected = if require_env {
+        !env_matches
+    } else {
+        env_val.is_some() && !env_matches
+    };
     if !package.is_absolute()
         || package.components().any(|part| match part {
             Component::Prefix(prefix) => !matches!(prefix.kind(), Prefix::Disk(_)),
@@ -76,7 +91,7 @@ pub(super) fn package_guards(package: &Path, architecture: u32) -> Result<Vec<Fi
             Component::ParentDir | Component::CurDir => true,
             Component::RootDir => false,
         })
-        || std::env::var_os("ADSP_LIBRARY_PATH").as_deref() != Some(package.as_os_str())
+        || env_rejected
     {
         return Err(Error::InheritedOverride);
     }

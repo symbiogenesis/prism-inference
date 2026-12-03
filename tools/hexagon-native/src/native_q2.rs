@@ -159,6 +159,72 @@ pub(crate) fn arena_allocation_bytes(
     arena_allocation_bytes_opt(columns, rows, resident_weight_bytes).ok_or(Error::Contract)
 }
 
+/// Default hybrid `FastRPC` completion spin-poll budget in milliseconds (`GGML_HEXAGON_OPPOLL=50`).
+pub const HTP_DEFAULT_POLL_MS: u32 = 50;
+/// Maximum permitted hybrid `FastRPC` completion spin-poll budget in milliseconds.
+pub const HTP_MAX_POLL_MS: u32 = 500;
+/// Maximum opt-in transient `fastrpc_mmap` retry count on secondary arenas.
+pub const HTP_MAX_MMAP_RETRIES: u8 = 2;
+
+/// Host completion polling policy while waiting for HTP opbatch execution (`GGML_HEXAGON_OPPOLL`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionPollPolicy {
+    /// Sleep immediately between `dspqueue_read_noblock` checks (lowest host CPU usage).
+    Blocking,
+    /// Busy-spin for up to `ms` (`1..=500`) per opbatch before falling back to 1 ms sleeps.
+    HybridMs(u32),
+    /// Busy-spin until completion or deadline (minimum wakeup latency for peak benchmarks).
+    FullSpin,
+}
+
+impl Default for CompletionPollPolicy {
+    fn default() -> Self {
+        Self::HybridMs(HTP_DEFAULT_POLL_MS)
+    }
+}
+
+impl CompletionPollPolicy {
+    /// Convert a millisecond poll budget (`0` = blocking, `1..=500` = hybrid) into a policy.
+    ///
+    /// # Errors
+    /// Rejects values above `HTP_MAX_POLL_MS` (`500`).
+    pub const fn from_millis(ms: u32) -> Result<Self, Error> {
+        if ms == 0 {
+            Ok(Self::Blocking)
+        } else if ms <= HTP_MAX_POLL_MS {
+            Ok(Self::HybridMs(ms))
+        } else {
+            Err(Error::Contract)
+        }
+    }
+}
+
+/// Bounded retry policy for transient `fastrpc_mmap` failures on secondary weight arenas
+/// (`ggml-org/llama.cpp` PR `#32144`). Defaults to zero retries (strict fail-closed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MmapRetryPolicy {
+    max_retries: u8,
+}
+
+impl MmapRetryPolicy {
+    /// Construct a bounded retry policy (`0..=HTP_MAX_MMAP_RETRIES`).
+    ///
+    /// # Errors
+    /// Rejects retry counts above `HTP_MAX_MMAP_RETRIES`.
+    pub const fn new(max_retries: u8) -> Result<Self, Error> {
+        if max_retries > HTP_MAX_MMAP_RETRIES {
+            return Err(Error::Contract);
+        }
+        Ok(Self { max_retries })
+    }
+
+    /// Maximum transient retry attempts on secondary arena mapping.
+    #[must_use]
+    pub const fn max_retries(self) -> u8 {
+        self.max_retries
+    }
+}
+
 /// One terminal full-`K` native `HTP_TYPE_Q2_0` session's lifetime and work bounds.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeQ2ProjectionLimits {
@@ -166,6 +232,9 @@ pub struct NativeQ2ProjectionLimits {
     pub(crate) common: Q2ProjectionLimits,
     pub(crate) resident_weight_bytes: usize,
     pub(crate) allow_partial_secondary_arenas: bool,
+    pub(crate) mmap_retry_policy: MmapRetryPolicy,
+    pub(crate) ddr_guard_page: bool,
+    pub(crate) abi_version: crate::HtpAbiVersion,
 }
 
 impl NativeQ2ProjectionLimits {
@@ -188,6 +257,9 @@ impl NativeQ2ProjectionLimits {
             common: Q2ProjectionLimits::new(rows, operations, duration)?,
             resident_weight_bytes: 0,
             allow_partial_secondary_arenas: false,
+            mmap_retry_policy: MmapRetryPolicy::default(),
+            ddr_guard_page: false,
+            abi_version: crate::HtpAbiVersion::V1GenieX010,
         })
     }
 
@@ -226,6 +298,58 @@ impl NativeQ2ProjectionLimits {
         self.common.persistent = true;
         self.common.operations = u32::MAX;
         self
+    }
+
+    /// Configure host completion polling (`GGML_HEXAGON_OPPOLL`).
+    #[must_use]
+    pub const fn with_completion_poll_policy(mut self, policy: CompletionPollPolicy) -> Self {
+        self.common.poll_policy = policy;
+        self
+    }
+
+    /// Configured host completion polling policy.
+    #[must_use]
+    pub const fn completion_poll_policy(self) -> CompletionPollPolicy {
+        self.common.poll_policy
+    }
+
+    /// Configure bounded transient `fastrpc_mmap` retries on secondary arenas.
+    #[must_use]
+    pub const fn with_mmap_retry_policy(mut self, policy: MmapRetryPolicy) -> Self {
+        self.mmap_retry_policy = policy;
+        self
+    }
+
+    /// Configured `fastrpc_mmap` retry policy.
+    #[must_use]
+    pub const fn mmap_retry_policy(self) -> MmapRetryPolicy {
+        self.mmap_retry_policy
+    }
+
+    /// Append a trailing 4 KiB DDR guard page (`HTP_DDR_GUARD_BYTES`) to mapped allocations.
+    #[must_use]
+    pub const fn with_ddr_guard_page(mut self, enabled: bool) -> Self {
+        self.ddr_guard_page = enabled;
+        self
+    }
+
+    /// Whether mapped DDR allocations append a 4 KiB trailing guard page.
+    #[must_use]
+    pub const fn has_ddr_guard_page(self) -> bool {
+        self.ddr_guard_page
+    }
+
+    /// Select the HTP wire ABI generation (`V1GenieX010` or `V2Hexagon20`).
+    #[must_use]
+    pub const fn with_abi_version(mut self, abi_version: crate::HtpAbiVersion) -> Self {
+        self.abi_version = abi_version;
+        self
+    }
+
+    /// Configured HTP wire ABI generation.
+    #[must_use]
+    pub const fn abi_version(self) -> crate::HtpAbiVersion {
+        self.abi_version
     }
 
     /// Explicit opt-in immutable packed-weight payload capacity, excluding padding.
@@ -1225,7 +1349,8 @@ pub(crate) fn hvx_mv_params_for_profile(
         HMX_Q2_VTCM_REQUEST_BYTES
     };
     let vtcm_request = desired_vtcm.min(profile.vtcm_bytes);
-    let vtcm_budget = usize::try_from(vtcm_request).map_err(|_| Error::Contract)?;
+    let vtcm_budget = usize::try_from(vtcm_request.saturating_sub(crate::HTP_VTCM_GUARD_BYTES))
+        .map_err(|_| Error::Contract)?;
     let n_threads = usize::try_from(profile.hvx_workers.max(1)).map_err(|_| Error::Contract)?;
     let k_groups = ((columns + 127) >> 5) & !3;
     let src1_row_size = k_groups * 1280;
@@ -4551,6 +4676,36 @@ mod tests {
         assert!(reg.prepare_validated(128, 32, 1280)?.is_some());
         assert!(reg.prepare_validated(128, 32, 1152)?.is_some());
         assert!(reg.prepare_validated(128, 32, 1024)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn poll_mmap_guard_and_abi_options_enforce_bounds() -> Result<(), Error> {
+        assert_eq!(
+            CompletionPollPolicy::default(),
+            CompletionPollPolicy::HybridMs(50)
+        );
+        assert_eq!(
+            CompletionPollPolicy::from_millis(0)?,
+            CompletionPollPolicy::Blocking
+        );
+        assert_eq!(
+            CompletionPollPolicy::from_millis(25)?,
+            CompletionPollPolicy::HybridMs(25)
+        );
+        assert!(CompletionPollPolicy::from_millis(HTP_MAX_POLL_MS + 1).is_err());
+        assert_eq!(MmapRetryPolicy::default().max_retries(), 0);
+        assert_eq!(MmapRetryPolicy::new(2)?.max_retries(), 2);
+        assert!(MmapRetryPolicy::new(3).is_err());
+        let limits = NativeQ2ProjectionLimits::new(5120, 5120, 32, Duration::from_secs(10))?
+            .with_completion_poll_policy(CompletionPollPolicy::FullSpin)
+            .with_mmap_retry_policy(MmapRetryPolicy::new(2)?)
+            .with_ddr_guard_page(true)
+            .with_abi_version(crate::HtpAbiVersion::V2Hexagon20);
+        assert_eq!(limits.completion_poll_policy(), CompletionPollPolicy::FullSpin);
+        assert_eq!(limits.mmap_retry_policy().max_retries(), 2);
+        assert!(limits.has_ddr_guard_page());
+        assert_eq!(limits.abi_version(), crate::HtpAbiVersion::V2Hexagon20);
         Ok(())
     }
 }

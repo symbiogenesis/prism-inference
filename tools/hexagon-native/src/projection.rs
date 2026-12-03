@@ -29,6 +29,7 @@ pub struct Q2ProjectionLimits {
     pub(crate) operations: u32,
     pub(crate) duration: Duration,
     pub(crate) persistent: bool,
+    pub(crate) poll_policy: crate::CompletionPollPolicy,
 }
 
 impl Q2ProjectionLimits {
@@ -58,6 +59,7 @@ impl Q2ProjectionLimits {
             operations,
             duration,
             persistent: false,
+            poll_policy: crate::CompletionPollPolicy::default(),
         })
     }
 

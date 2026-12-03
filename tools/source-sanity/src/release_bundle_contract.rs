@@ -50,43 +50,43 @@ const FORBIDDEN_WORKFLOW: &[&str] = &[
 const NAMED_CONTROLS: [(&str, &str, &str); 8] = [
     (
         "prism-inference",
-        "--lib",
-        "kernels::parallel_rows::tile::tests::tiled_parallel_rows_worker_panic_cannot_strand_caller",
+        "--test bundle_controls",
+        "tiled_parallel_rows_worker_panic_cannot_strand_caller",
     ),
     (
         "prism-inference",
-        "--test backend",
-        "threadpool::failed_worker_group_drains_before_the_plan_is_reused",
+        "--test bundle_controls",
+        "failed_worker_group_drains_before_the_plan_is_reused",
     ),
     (
         "prism-inference",
-        "--lib",
-        "graph::swift_state::tests::full_context_state_scope_is_geometry_derived_and_preserves_generic_cap",
+        "--test bundle_controls",
+        "full_context_state_scope_is_geometry_derived_and_preserves_generic_cap",
     ),
     (
         "prism-inference",
-        "--lib",
-        "graph::swift_state::tests::state_scope_rejects_changed_counts_recurrence_and_mtp",
+        "--test bundle_controls",
+        "state_scope_rejects_changed_counts_recurrence_and_mtp",
     ),
     (
         "prism-inference",
-        "--lib",
-        "graph::swift_state::tests::generic_constructors_and_excess_selected_budgets_reject_before_tensor_loading",
+        "--test bundle_controls",
+        "generic_constructors_and_excess_selected_budgets_reject_before_tensor_loading",
     ),
     (
         "prism-inference",
-        "--lib",
-        "swift_session::tests::selected_cache_capacity_covers_packed_geometry_and_staged_windows",
+        "--test bundle_controls",
+        "selected_cache_capacity_covers_packed_geometry_and_staged_windows",
     ),
     (
         "prism-inference",
-        "--lib",
-        "swift_session::tests::selected_cache_speculation_reserves_full_scaled_checkpoint",
+        "--test bundle_controls",
+        "selected_cache_speculation_reserves_full_scaled_checkpoint",
     ),
     (
         "prism-inference-server",
-        "--lib",
-        "native_child::tests::native_child_capacity_uses_final_cache_selection_in_either_argument_order",
+        "--test bundle_controls",
+        "native_child_capacity_uses_final_cache_selection_in_either_argument_order",
     ),
 ];
 

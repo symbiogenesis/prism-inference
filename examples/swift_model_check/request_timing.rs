@@ -174,6 +174,11 @@ fn execute(selection: &Selection<'_>, observation: &mut Observation) -> Result<(
                 "request-timing does not support --multi-rank-adapter-sparse-a",
             ));
         }
+        if !multi_rank.excluded_sites.is_empty() {
+            return Err(reject(
+                "request-timing does not support --multi-rank-adapter-exclude-site",
+            ));
+        }
         let (bytes, sha256) = hash_adapter_file(&multi_rank.path)?;
         check_deadline(selection.deadline)?;
         observation.multi_rank_adapter_sha256 = Some(sha256.clone());
@@ -548,6 +553,7 @@ mod tests {
             path: std::path::PathBuf::from("/private-dir/private-daisyrose.gguf"),
             scale: 0.5,
             execution_mode: bonsai_prism_runtime::model::lora::MultiRankExecutionMode::Dense,
+            excluded_sites: Vec::new(),
         };
         let mut sel = selection();
         sel.representation = Representation::NariQ2_5Bpw;

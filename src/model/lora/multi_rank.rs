@@ -1,6 +1,9 @@
 //! Stackable multi-rank `LoRA` adapters (`F16`/`F32`) enforcing NPU-friendly target envelopes.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use bonsai_gguf::MetadataValue;
 use bonsai_ternary::half_to_float;
@@ -576,6 +579,79 @@ impl MultiRankAdapter {
             &compacted.targets,
         )?;
         Ok(compacted)
+    }
+
+    /// Returns a cloned adapter excluding every target named in `excluded`.
+    ///
+    /// Preserves exact remaining factors, `alpha`, per-target scaling, admission
+    /// policy, and `A`-factor execution mode while recomputing retained bytes,
+    /// lookup index, and content-addressed execution identity.
+    ///
+    /// # Errors
+    /// Rejects empty or duplicate target names in `excluded`, targets absent
+    /// from this adapter, excluding all targets, or lookup/identity failures.
+    pub fn without_sites(&self, excluded: &[&str]) -> Result<Self> {
+        let mut excluded_set = BTreeSet::new();
+        for &site in excluded {
+            if site.trim().is_empty() {
+                return Err(invalid("excluded multi-rank site name cannot be empty"));
+            }
+            if !excluded_set.insert(site) {
+                return Err(invalid(format!(
+                    "duplicate excluded multi-rank site {site}"
+                )));
+            }
+            if !self.has_target(site) {
+                return Err(invalid(format!(
+                    "excluded multi-rank site {site} is not present in adapter"
+                )));
+            }
+        }
+        if excluded_set.is_empty() {
+            return Ok(self.clone());
+        }
+        let remaining: Vec<(String, MultiRankTarget)> = self
+            .targets
+            .iter()
+            .filter(|(name, _)| !excluded_set.contains(name.as_str()))
+            .cloned()
+            .collect();
+        if remaining.is_empty() {
+            return Err(invalid("cannot exclude all sites from multi-rank adapter"));
+        }
+        let max_rank = remaining
+            .iter()
+            .map(|(_, target)| target.rank)
+            .max()
+            .unwrap_or(0);
+        let storage_bytes = remaining
+            .iter()
+            .try_fold(0_usize, |acc, (_, target)| {
+                acc.checked_add(target.storage.retained_bytes())
+            })
+            .ok_or_else(|| invalid("multi-rank adapter retained byte overflow"))?;
+        let targets = remaining.into_boxed_slice();
+        let (lookup_slots, lookup_mask) = build_target_index(&targets)?;
+        let execution_identity = compute_execution_identity(
+            &self.base_identity,
+            self.policy,
+            self.execution_mode,
+            self.alpha,
+            &targets,
+        )?;
+        Ok(Self {
+            identity: self.identity.clone(),
+            execution_identity,
+            base_identity: self.base_identity.clone(),
+            policy: self.policy,
+            execution_mode: self.execution_mode,
+            alpha: self.alpha,
+            max_rank,
+            storage_bytes,
+            targets,
+            lookup_slots,
+            lookup_mask,
+        })
     }
 
     /// Applies this adapter in place onto a single token's projection `output`.
@@ -1997,6 +2073,150 @@ mod tests {
             out0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             out1.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn without_sites_matches_reduced_gguf_zero_ulp_and_rejects_invalid_exclusions() -> Result<()> {
+        use super::MultiRankExecutionMode;
+
+        let t_q = "blk.0.attn_q.weight";
+        let t_k = "blk.0.attn_k.weight";
+        let t_down = "blk.0.ffn_down.weight";
+        let base = base_model(&[(t_q, [8, 4]), (t_k, [8, 2]), (t_down, [8, 4])]);
+
+        let a_q = [
+            0.25_f32, -0.5, 0.0, 0.125, -0.25, 0.5, 0.0, 0.0, 0.0, 0.0, 0.375, -0.125, 0.0, 0.25,
+            0.0, -0.5,
+        ];
+        let b_q = [0.5_f32, -0.25, 0.125, 0.75, -0.5, 0.25, -0.125, 0.5];
+        let a_k = [0.5_f32, -0.25, 0.125, 0.0, -0.5, 0.25, 0.0, 0.75];
+        let b_k = [0.25_f32, -0.5];
+        let a_down = [
+            0.0_f32, 0.5, 0.0, 0.0, -0.25, 0.0, 0.0, 0.125, 0.0, 0.0, 0.0, 0.25, 0.0, -0.5, 0.0,
+            0.0,
+        ];
+        let b_down = [0.125_f32, -0.25, 0.5, -0.125, 0.25, 0.75, -0.5, 0.25];
+
+        let full_tensors = BTreeMap::from([
+            (
+                format!("{t_q}.lora_a"),
+                f16_tensor(&format!("{t_q}.lora_a"), &[8, 2], &a_q),
+            ),
+            (
+                format!("{t_q}.lora_b"),
+                f16_tensor(&format!("{t_q}.lora_b"), &[2, 4], &b_q),
+            ),
+            (
+                format!("{t_k}.lora_a"),
+                f16_tensor(&format!("{t_k}.lora_a"), &[8, 1], &a_k),
+            ),
+            (
+                format!("{t_k}.lora_b"),
+                f16_tensor(&format!("{t_k}.lora_b"), &[1, 2], &b_k),
+            ),
+            (
+                format!("{t_down}.lora_a"),
+                f16_tensor(&format!("{t_down}.lora_a"), &[8, 2], &a_down),
+            ),
+            (
+                format!("{t_down}.lora_b"),
+                f16_tensor(&format!("{t_down}.lora_b"), &[2, 4], &b_down),
+            ),
+        ]);
+        let mut reduced_tensors = full_tensors.clone();
+        reduced_tensors.remove(&format!("{t_k}.lora_a"));
+        reduced_tensors.remove(&format!("{t_k}.lora_b"));
+
+        let full_model = Model {
+            identity: "full-adapter".into(),
+            metadata: adapter_metadata(6.0),
+            tensors: full_tensors,
+        };
+        let reduced_model = Model {
+            identity: "reduced-adapter".into(),
+            metadata: adapter_metadata(6.0),
+            tensors: reduced_tensors,
+        };
+
+        for mode in [
+            MultiRankExecutionMode::Dense,
+            MultiRankExecutionMode::SparseA,
+        ] {
+            let full = MultiRankAdapter::from_model_with_mode(
+                &base,
+                &full_model,
+                MultiRankPolicy::NpuFriendly,
+                mode,
+            )?;
+            let expected_reduced = MultiRankAdapter::from_model_with_mode(
+                &base,
+                &reduced_model,
+                MultiRankPolicy::NpuFriendly,
+                mode,
+            )?;
+            let pruned = full.without_sites(&[t_k])?;
+
+            assert_eq!(pruned.target_count(), expected_reduced.target_count());
+            assert_eq!(pruned.max_rank(), expected_reduced.max_rank());
+            assert_eq!(pruned.alpha().to_bits(), expected_reduced.alpha().to_bits());
+            assert_eq!(pruned.policy(), expected_reduced.policy());
+            assert_eq!(pruned.execution_mode(), expected_reduced.execution_mode());
+            assert_eq!(pruned.storage_bytes(), expected_reduced.storage_bytes());
+            assert_eq!(
+                pruned.execution_identity(),
+                expected_reduced.execution_identity()
+            );
+            assert_ne!(pruned.execution_identity(), full.execution_identity());
+            assert!(!pruned.has_target(t_k));
+            assert!(pruned.has_target(t_q));
+            assert!(pruned.has_target(t_down));
+
+            let inputs = vec![
+                vec![1.0_f32, -0.5, 0.25, 2.0, -1.5, 0.75, 0.5, -0.25],
+                vec![-0.25_f32, 1.5, 0.0, -0.5, 0.25, -1.0, 2.0, 0.125],
+            ];
+            let mut s0 = Scratch::new(MatvecBackend::Scalar, false);
+            let mut s1 = Scratch::new(MatvecBackend::Scalar, false);
+            for target in [t_q, t_down] {
+                let mut out_expected = vec![0.5_f32, -1.0, 0.25, 0.0];
+                let mut out_pruned = out_expected.clone();
+                expected_reduced.linear(target, &inputs[0], 1.25, &mut out_expected, &mut s0)?;
+                pruned.linear(target, &inputs[0], 1.25, &mut out_pruned, &mut s1)?;
+                assert_eq!(
+                    out_pruned.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    out_expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+
+                let mut batch_expected = vec![vec![0.5_f32, -1.0, 0.25, 0.0], vec![0.0_f32; 4]];
+                let mut batch_pruned = batch_expected.clone();
+                expected_reduced.linear_tokens(
+                    target,
+                    &inputs,
+                    1.25,
+                    &mut batch_expected,
+                    &mut s0,
+                )?;
+                pruned.linear_tokens(target, &inputs, 1.25, &mut batch_pruned, &mut s1)?;
+                for (a, b) in batch_pruned.iter().zip(&batch_expected) {
+                    assert_eq!(
+                        a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    );
+                }
+            }
+
+            // Fail-closed exclusions: empty name, duplicate, missing site, all sites excluded.
+            assert!(full.without_sites(&[""]).is_err());
+            assert!(full.without_sites(&["   "]).is_err());
+            assert!(full.without_sites(&[t_k, t_k]).is_err());
+            assert!(full.without_sites(&["blk.99.attn_q.weight"]).is_err());
+            assert!(full.without_sites(&[t_q, t_k, t_down]).is_err());
+            assert_eq!(
+                full.without_sites(&[])?.execution_identity(),
+                full.execution_identity()
+            );
+        }
         Ok(())
     }
 }

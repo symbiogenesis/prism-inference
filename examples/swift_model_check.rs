@@ -9,6 +9,8 @@ mod ffn_timing;
 mod request_timing;
 #[path = "swift_model_check/rollback.rs"]
 mod rollback;
+#[path = "swift_model_check/site_sensitivity.rs"]
+mod site_sensitivity;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -52,9 +54,10 @@ const USAGE: &str = concat!(
     "       swift_model_check residual-capture <absolute-model> <scalar|auto|neon> <output-abs-path> <all|min-max|l1,l2,...> <id,id,...>\n",
     "       swift_model_check request-timing <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <absolute-messages.json> <output-1..16> <absolute-deadline-unix-ms> <source-commit>\n",
     "       swift_model_check ffn-timing <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <absolute-token-ids.json> <absolute-deadline-unix-ms> <source-commit>\n",
+    "       swift_model_check site-sensitivity <absolute-model> <scalar|auto|neon> [<output-abs-path>] <id,id,...>\n",
     "Prefix any mode with --bonsai-2-5 <pq2|ptq1> (Ternary Bonsai 2.5 27B; pq2 is default) or --nariq <2.5bpw|3.0bpw|2.0bpw> (opt-in NariQ trellis artifact; mutually exclusive prefixes).\n",
     "For load/forward/trajectory/rollback/request-timing/ffn-timing, --row-workers <1..18> follows any representation prefix and precedes any adapter prefix. Default: 1; larger counts require a parallel-rows build.\n",
-    "For load/forward/trajectory/rollback/residual-capture/request-timing/ffn-timing, optionally prefix --multi-rank-adapter <absolute-gguf>[:<scale-0..2>] (default scale 0.0; NpuFriendly policy), --multi-rank-adapter-sparse-a, --residual-direction <absolute-bin>[:<alpha-0..2>[:np[:<min>-<max>][:tau=<0..1000>]]], and/or --compacted-ffn-plan <absolute-plan-json> [--ffn-compensation <absolute-compensation-json>].\n",
+    "For load/forward/trajectory/rollback/residual-capture/request-timing/ffn-timing/site-sensitivity, optionally prefix --multi-rank-adapter <absolute-gguf>[:<scale-0..2>] (default scale 0.0; NpuFriendly policy), --multi-rank-adapter-sparse-a, repeatable --multi-rank-adapter-exclude-site <target>, --residual-direction <absolute-bin>[:<alpha-0..2>[:np[:<min>-<max>][:tau=<0..1000>]]], and/or --compacted-ffn-plan <absolute-plan-json> [--ffn-compensation <absolute-compensation-json>].\n",
     "forward permits 1..16 exact supplied token IDs and retains its per-token snapshots.\n",
     "trajectory reads a bounded JSON u32 array, reserving all 1..16 greedy steps in the 8192-token context.\n",
     "It snapshots the final prompt token and each fed-back greedy token, including special IDs; model stops do not end this fixed-step diagnostic.\n",
@@ -133,6 +136,7 @@ fn parse_cli(mut arguments: Vec<String>) -> Result<ParsedCommand> {
                 | "residual-capture"
                 | "request-timing"
                 | "ffn-timing"
+                | "site-sensitivity"
         )
     {
         return Err(reject(
@@ -190,6 +194,9 @@ fn validate_mode_tail(mode: &str, tail: &[String]) -> Result<()> {
         )),
         "ffn-timing" if tail.len() != 5 => Err(reject(
             "ffn-timing requires evidence, backend, absolute token input, original deadline and source commit",
+        )),
+        "site-sensitivity" if !matches!(tail.len(), 2 | 3) => Err(reject(
+            "site-sensitivity requires backend, optional output path, and 1..64 token IDs",
         )),
         _ => Ok(()),
     }
@@ -328,6 +335,15 @@ fn dispatch_mode(
             compacted_ffn,
             row_workers,
         ),
+        "site-sensitivity" => site_sensitivity::run(
+            path,
+            tail,
+            representation,
+            multi_rank_adapter,
+            residual_direction,
+            compacted_ffn,
+            row_workers,
+        ),
         _ => Err(reject("unsupported evaluation mode")),
     }
 }
@@ -363,6 +379,7 @@ struct MultiRankAdapterSelection {
     path: PathBuf,
     scale: f32,
     execution_mode: MultiRankExecutionMode,
+    excluded_sites: Vec<String>,
 }
 
 struct MultiRankMetadata {
@@ -509,6 +526,7 @@ fn select_runtime_prefixes(
 )> {
     let mut multi_rank: Option<(PathBuf, f32)> = None;
     let mut sparse_a = false;
+    let mut excluded_sites = Vec::new();
     let mut residual = None;
     let mut compacted_plan: Option<PathBuf> = None;
     let mut ffn_compensation: Option<PathBuf> = None;
@@ -533,6 +551,22 @@ fn select_runtime_prefixes(
                 }
                 arguments.drain(..1);
                 sparse_a = true;
+            }
+            Some("--multi-rank-adapter-exclude-site") => {
+                let raw = arguments.get(1).ok_or_else(|| {
+                    reject("--multi-rank-adapter-exclude-site requires a target tensor name")
+                })?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed != raw {
+                    return Err(reject(
+                        "--multi-rank-adapter-exclude-site target must be non-empty without surrounding whitespace",
+                    ));
+                }
+                if excluded_sites.iter().any(|existing| existing == trimmed) {
+                    return Err(reject("duplicate --multi-rank-adapter-exclude-site target"));
+                }
+                excluded_sites.push(trimmed.to_owned());
+                arguments.drain(..2);
             }
             Some("--residual-direction") => {
                 if residual.is_some() {
@@ -581,6 +615,11 @@ fn select_runtime_prefixes(
             "--multi-rank-adapter-sparse-a requires --multi-rank-adapter",
         ));
     }
+    if !excluded_sites.is_empty() && multi_rank.is_none() {
+        return Err(reject(
+            "--multi-rank-adapter-exclude-site requires --multi-rank-adapter",
+        ));
+    }
     if ffn_compensation.is_some() && compacted_plan.is_none() {
         return Err(reject("--ffn-compensation requires --compacted-ffn-plan"));
     }
@@ -593,6 +632,7 @@ fn select_runtime_prefixes(
         path,
         scale,
         execution_mode,
+        excluded_sites,
     });
     let compacted_selection = compacted_plan.map(|plan_path| CompactedFfnSelection {
         plan_path,
@@ -807,7 +847,7 @@ fn load_graph_with_all_adapters(
         }))?;
         let (multi_adapter, multi_metadata) = if let Some(mr_sel) = multi_rank {
             let (bytes, sha256) = hash_adapter_file(&mr_sel.path)?;
-            let loaded = MultiRankAdapter::load_verified_for_compacted_ffn(
+            let mut loaded = MultiRankAdapter::load_verified_for_compacted_ffn(
                 &compacted,
                 &mr_sel.path,
                 bytes,
@@ -816,6 +856,10 @@ fn load_graph_with_all_adapters(
                 MultiRankPolicy::NpuFriendly,
                 mr_sel.execution_mode,
             )?;
+            if !mr_sel.excluded_sites.is_empty() {
+                let refs: Vec<&str> = mr_sel.excluded_sites.iter().map(String::as_str).collect();
+                loaded = loaded.without_sites(&refs)?;
+            }
             let metadata = emit_multi_rank_loaded(representation, &loaded, sha256, mr_sel.scale)?;
             (Some((loaded, mr_sel.scale)), Some(metadata))
         } else {
@@ -840,7 +884,7 @@ fn load_graph_with_all_adapters(
         report("weights-loaded", receipt, representation)?;
         let (multi_adapter, multi_metadata) = if let Some(selection) = multi_rank {
             let (bytes, sha256) = hash_adapter_file(&selection.path)?;
-            let loaded = MultiRankAdapter::load_verified_with_mode(
+            let mut loaded = MultiRankAdapter::load_verified_with_mode(
                 &model,
                 &selection.path,
                 bytes,
@@ -849,6 +893,14 @@ fn load_graph_with_all_adapters(
                 MultiRankPolicy::NpuFriendly,
                 selection.execution_mode,
             )?;
+            if !selection.excluded_sites.is_empty() {
+                let refs: Vec<&str> = selection
+                    .excluded_sites
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                loaded = loaded.without_sites(&refs)?;
+            }
             let metadata =
                 emit_multi_rank_loaded(representation, &loaded, sha256, selection.scale)?;
             (Some((loaded, selection.scale)), Some(metadata))
@@ -2191,6 +2243,121 @@ mod tests {
         assert_eq!(
             record["selective_loading_identity"],
             "m:w8-selective-compacted-ffn-v1:d"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exclude_site_prefix_and_site_sensitivity_cli_parse() -> Result<()> {
+        let base = std::env::temp_dir();
+        let model = base.join("model.gguf").to_string_lossy().into_owned();
+        let mr = base.join("daisyrose.gguf").to_string_lossy().into_owned();
+        let out = base.join("sensitivity.json").to_string_lossy().into_owned();
+
+        // --multi-rank-adapter-exclude-site requires --multi-rank-adapter.
+        assert!(
+            parse_cli(vec![
+                "--multi-rank-adapter-exclude-site".into(),
+                "blk.0.attn_q.weight".into(),
+                "load".into(),
+                model.clone(),
+            ])
+            .is_err()
+        );
+
+        // Duplicate or empty excluded site fails closed.
+        for bad_site in ["", " blk.0.attn_q.weight", "blk.0.attn_q.weight "] {
+            assert!(
+                parse_cli(vec![
+                    "--multi-rank-adapter".into(),
+                    mr.clone(),
+                    "--multi-rank-adapter-exclude-site".into(),
+                    bad_site.into(),
+                    "load".into(),
+                    model.clone(),
+                ])
+                .is_err()
+            );
+        }
+        assert!(
+            parse_cli(vec![
+                "--multi-rank-adapter".into(),
+                mr.clone(),
+                "--multi-rank-adapter-exclude-site".into(),
+                "blk.0.attn_q.weight".into(),
+                "--multi-rank-adapter-exclude-site".into(),
+                "blk.0.attn_q.weight".into(),
+                "load".into(),
+                model.clone(),
+            ])
+            .is_err()
+        );
+
+        // Repeatable exclusion parses with site-sensitivity (2-arg and 3-arg tails).
+        let parsed_2 = parse_cli(vec![
+            "--multi-rank-adapter".into(),
+            format!("{mr}:1.0"),
+            "--multi-rank-adapter-exclude-site".into(),
+            "blk.0.attn_q.weight".into(),
+            "--multi-rank-adapter-exclude-site".into(),
+            "blk.0.attn_k.weight".into(),
+            "site-sensitivity".into(),
+            model.clone(),
+            "scalar".into(),
+            "1,2,3".into(),
+        ])?;
+        match parsed_2 {
+            ParsedCommand::Mode {
+                mode,
+                tail,
+                multi_rank_adapter: Some(sel),
+                ..
+            } => {
+                assert_eq!(mode, "site-sensitivity");
+                assert_eq!(tail, vec!["scalar", "1,2,3"]);
+                assert_eq!(
+                    sel.excluded_sites,
+                    vec!["blk.0.attn_q.weight", "blk.0.attn_k.weight"]
+                );
+            }
+            _ => {
+                return Err(super::reject(
+                    "expected parsed 2-arg site-sensitivity command",
+                ));
+            }
+        }
+
+        let parsed_3 = parse_cli(vec![
+            "--multi-rank-adapter".into(),
+            format!("{mr}:0.5"),
+            "site-sensitivity".into(),
+            model.clone(),
+            "auto".into(),
+            out,
+            "10,20".into(),
+        ])?;
+        match parsed_3 {
+            ParsedCommand::Mode { mode, tail, .. } => {
+                assert_eq!(mode, "site-sensitivity");
+                assert_eq!(tail.len(), 3);
+            }
+            _ => {
+                return Err(super::reject(
+                    "expected parsed 3-arg site-sensitivity command",
+                ));
+            }
+        }
+
+        // Invalid tail counts reject.
+        assert!(
+            parse_cli(vec![
+                "--multi-rank-adapter".into(),
+                mr,
+                "site-sensitivity".into(),
+                model,
+                "scalar".into(),
+            ])
+            .is_err()
         );
         Ok(())
     }

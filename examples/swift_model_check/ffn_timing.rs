@@ -285,6 +285,7 @@ mod tests {
             path: std::path::PathBuf::from("/private-dir/private-mr.gguf"),
             scale: 0.5,
             execution_mode: bonsai_prism_runtime::model::lora::MultiRankExecutionMode::Dense,
+            excluded_sites: Vec::new(),
         };
         let mr_selection = Selection {
             model: Path::new("private-model"),

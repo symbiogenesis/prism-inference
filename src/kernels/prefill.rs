@@ -49,6 +49,7 @@ const fn supports_tiled_rows(kind: u32) -> bool {
 
 fn dot_quantized_tile_row(
     kind: u32,
+    columns: usize,
     row: &[u8],
     preparations: &[MatvecScratch],
     backend: MatvecBackend,
@@ -72,8 +73,7 @@ fn dot_quantized_tile_row(
         {
             return res;
         }
-        if let Some(sign_kind) =
-            super::neon::SignQuantDispatchKind::from_tensor_kind(kind, usize::MAX)
+        if let Some(sign_kind) = super::neon::SignQuantDispatchKind::from_tensor_kind(kind, columns)
             && let Some(res) = super::neon::dot_sign_quant_tile_row::<MAX_TILE_TOKENS>(
                 sign_kind,
                 row,
@@ -83,7 +83,7 @@ fn dot_quantized_tile_row(
             return res;
         }
     }
-    let _ = backend;
+    let _ = (backend, columns);
     if matches!(kind, Q4_0 | Q8_0) {
         return dot::dot_legacy_tile_row(kind, row, preparations, decoded_blocks);
     }
@@ -309,6 +309,8 @@ impl ProjectionTile {
         pinned: bool,
         check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
+        let erased = || check();
+        let check: &dyn Fn() -> Result<()> = &erased;
         self.project_group_internal(previous, &[tensor], inputs, &mut [outputs], pinned, check)
     }
 
@@ -325,7 +327,7 @@ impl ProjectionTile {
             // same one-row kernel; joining does not require a four-row head.
             && matches!(
                 first.kind,
-                F32 | BF16 | F16 | Q4_0 | Q8_0 | 10..=14 | PQ2 | PTQ1
+                F32 | BF16 | F16 | Q4_0 | Q8_0 | 10..=14 | PQ2 | PTQ1 | 41 | 42
             )
             && tensors.iter().all(|tensor| {
                 tensor.kind == first.kind
@@ -352,6 +354,8 @@ impl ProjectionTile {
             }
             return Err(invalid("incompatible CPU projection siblings"));
         }
+        let erased = || check();
+        let check: &dyn Fn() -> Result<()> = &erased;
         self.project_group_internal(previous, tensors, inputs, outputs, pinned, check)
     }
 
@@ -367,7 +371,7 @@ impl ProjectionTile {
         inputs: &[Vec<f32>],
         all_outputs: &mut [&mut [Vec<f32>]],
         pinned: bool,
-        check: &(impl Fn() -> Result<()> + ?Sized),
+        check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         let tensor = tensors[0];
         for group in all_outputs.iter_mut() {
@@ -945,7 +949,14 @@ impl ProjectionTile {
                     };
                     let dot_quant_one =
                         |row: &[u8], decoded: &mut u64| -> Result<[f32; MAX_TILE_TOKENS]> {
-                            dot_quantized_tile_row(tensor.kind, row, preparations, backend, decoded)
+                            dot_quantized_tile_row(
+                                tensor.kind,
+                                columns,
+                                row,
+                                preparations,
+                                backend,
+                                decoded,
+                            )
                         };
                     let dot_eight = |rows8: [&[u8]; 8], decoded: &mut u64| {
                         #[cfg(all(
@@ -1048,17 +1059,17 @@ impl ProjectionTile {
                         dot_quant_one,
                     );
                 }
-                #[cfg(all(
-                    feature = "experimental-neon",
-                    target_arch = "aarch64",
-                    target_os = "windows",
-                    target_env = "msvc",
-                    target_feature = "neon"
-                ))]
                 if (10..=14).contains(&tensor.kind) && tensors.len() > 1 {
                     let dot_kquant_one =
                         |row: &[u8], decoded: &mut u64| -> Result<[f32; MAX_TILE_TOKENS]> {
-                            dot_quantized_tile_row(tensor.kind, row, preparations, backend, decoded)
+                            dot_quantized_tile_row(
+                                tensor.kind,
+                                columns,
+                                row,
+                                preparations,
+                                backend,
+                                decoded,
+                            )
                         };
                     let dot_eight = |rows8: [&[u8]; 8], decoded: &mut u64| {
                         Ok([
@@ -1102,7 +1113,14 @@ impl ProjectionTile {
                     &mut unused_blocks,
                     check,
                     |row, decoded| {
-                        dot_quantized_tile_row(tensor.kind, row, preparations, backend, decoded)
+                        dot_quantized_tile_row(
+                            tensor.kind,
+                            columns,
+                            row,
+                            preparations,
+                            backend,
+                            decoded,
+                        )
                     },
                 );
             }
@@ -3446,6 +3464,19 @@ mod tests {
                     .collect();
                 kquants::quantize(kind, &input)?
             }
+            41 | 42 => {
+                let mut bytes = Vec::new();
+                for row in 0..rows {
+                    let row_f32: Vec<f32> = (0..columns)
+                        .map(|col| {
+                            let s = (row * 17 + col * 11 + seed * 5) % 31;
+                            (f32::from(u8::try_from(s).unwrap_or(0)) - 15.0) * 0.125
+                        })
+                        .collect();
+                    bytes.extend_from_slice(&super::super::quantize_row(kind, &row_f32)?);
+                }
+                bytes
+            }
             _ => return Err(invalid("unsupported prefill sibling test kind")),
         };
         Ok(Tensor {
@@ -3454,6 +3485,145 @@ mod tests {
             kind,
             data: Arc::<[u8]>::from(data).into(),
         })
+    }
+
+    #[test]
+    fn tiled_kquant_sibling_pair_matches_matvec_into() -> Result<()> {
+        let columns = 256_usize;
+        let workers = if cfg!(feature = "parallel-rows") {
+            4
+        } else {
+            1
+        };
+        for kind in 10..=14 {
+            let tensors = [
+                make_prefill_sibling_tensor(kind, columns, 5, 11)?,
+                make_prefill_sibling_tensor(kind, columns, 9, 13)?,
+            ];
+            assert!(ProjectionTile::supports_siblings(&tensors.each_ref()));
+            let inputs = make_f32_inputs(4, columns, 71 + usize::try_from(kind)?);
+            for backend in [MatvecBackend::Scalar, MatvecBackend::Auto] {
+                for pinned in [false, true] {
+                    let mut tile = ProjectionTile::with_backend(backend);
+                    tile.set_row_parallelism(RowParallelism::new(workers)?);
+                    let mut outputs: [Vec<Vec<f32>>; 2] =
+                        std::array::from_fn(|_| vec![Vec::new(); inputs.len()]);
+                    let [o0, o1] = &mut outputs;
+                    tile.project_siblings_with_previous(
+                        None,
+                        &tensors.each_ref(),
+                        &inputs,
+                        &mut [o0, o1],
+                        pinned,
+                        &|| Ok(()),
+                    )?;
+                    for (tensor, group) in tensors.iter().zip(&outputs) {
+                        for (input, actual) in inputs.iter().zip(group) {
+                            let mut scratch = if pinned {
+                                MatvecScratch::with_pinned_backend(backend)
+                            } else {
+                                MatvecScratch::with_backend(backend)
+                            };
+                            let mut expected = Vec::new();
+                            matvec_into(tensor, input, &mut expected, &mut scratch)?;
+                            assert_eq!(
+                                actual.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                                expected
+                                    .iter()
+                                    .copied()
+                                    .map(f32::to_bits)
+                                    .collect::<Vec<_>>(),
+                                "kquant pair kind={kind} backend={backend:?} pinned={pinned}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_q1_0_and_q2_0_siblings_match_matvec_zero_ulp() -> Result<()> {
+        let columns = 256_usize;
+        let workers = if cfg!(feature = "parallel-rows") {
+            4
+        } else {
+            1
+        };
+        for kind in [41_u32, 42] {
+            let pair = [
+                make_prefill_sibling_tensor(kind, columns, 3, 17)?,
+                make_prefill_sibling_tensor(kind, columns, 9, 19)?,
+            ];
+            let triple = [
+                make_prefill_sibling_tensor(kind, columns, 17, 23)?,
+                make_prefill_sibling_tensor(kind, columns, 5, 29)?,
+                make_prefill_sibling_tensor(kind, columns, 9, 31)?,
+            ];
+            assert!(ProjectionTile::supports_siblings(&pair.each_ref()));
+            assert!(ProjectionTile::supports_siblings(&triple.each_ref()));
+            for tok_count in [2_usize, 9] {
+                let inputs = make_f32_inputs(tok_count, columns, 83 + tok_count);
+                for backend in [
+                    MatvecBackend::Scalar,
+                    MatvecBackend::Auto,
+                    MatvecBackend::ExperimentalNeon,
+                ] {
+                    for pinned in [false, true] {
+                        let mut tile = ProjectionTile::with_backend(backend);
+                        tile.set_row_parallelism(RowParallelism::new(workers)?);
+                        let mut pair_out: [Vec<Vec<f32>>; 2] =
+                            std::array::from_fn(|_| vec![Vec::new(); tok_count]);
+                        let [p0, p1] = &mut pair_out;
+                        tile.project_siblings_with_previous(
+                            None,
+                            &pair.each_ref(),
+                            &inputs,
+                            &mut [p0, p1],
+                            pinned,
+                            &|| Ok(()),
+                        )?;
+                        let mut triple_out: [Vec<Vec<f32>>; 3] =
+                            std::array::from_fn(|_| vec![Vec::new(); tok_count]);
+                        let [t0, t1, t2] = &mut triple_out;
+                        tile.project_siblings_with_previous(
+                            Some(&pair[1]),
+                            &triple.each_ref(),
+                            &inputs,
+                            &mut [t0, t1, t2],
+                            pinned,
+                            &|| Ok(()),
+                        )?;
+                        for (tensor, group) in pair
+                            .iter()
+                            .zip(&pair_out)
+                            .chain(triple.iter().zip(&triple_out))
+                        {
+                            for (input, actual) in inputs.iter().zip(group) {
+                                let mut scratch = if pinned {
+                                    MatvecScratch::with_pinned_backend(backend)
+                                } else {
+                                    MatvecScratch::with_backend(backend)
+                                };
+                                let mut expected = Vec::new();
+                                matvec_into(tensor, input, &mut expected, &mut scratch)?;
+                                assert_eq!(
+                                    actual.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                                    expected
+                                        .iter()
+                                        .copied()
+                                        .map(f32::to_bits)
+                                        .collect::<Vec<_>>(),
+                                    "signquant kind={kind} tok_count={tok_count} backend={backend:?} pinned={pinned}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

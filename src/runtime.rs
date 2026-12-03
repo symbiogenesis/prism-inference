@@ -939,6 +939,7 @@ impl<D: Decoder> Runtime<D> {
                 self.prepare_prompt_prefix_with_media(prefix, &[], false, None, check)?;
             let remaining = prefix.len() - reused;
             self.decoder.admit_work(remaining, 0)?;
+            self.decoder.reserve_request(prefix.len(), 0);
             check()?;
             let mut no_boundary = None;
             let mut boundary_capture = BoundaryCapture {
@@ -2621,8 +2622,8 @@ impl<D: Decoder> Runtime<D> {
             .max_tokens
             .checked_add(usize::from(remaining > 0))
             .ok_or_else(|| invalid("native forward work count overflow"))?;
-        self.decoder
-            .admit_work(remaining.saturating_sub(1), evaluations)?;
+        self.decoder.admit_work(remaining.saturating_sub(1), evaluations)?;
+        self.decoder.reserve_request(prompt.len(), options.max_tokens);
         check()?;
         boundary_capture.boundary = auto_boundary;
         self.prefill_remaining_with_boundary(
@@ -3075,8 +3076,8 @@ impl<D: Decoder> Runtime<D> {
             .max_tokens
             .checked_add(usize::from(remaining > 0))
             .ok_or_else(|| invalid("native forward work count overflow"))?;
-        self.decoder
-            .admit_work(remaining.saturating_sub(1), evaluations)?;
+        self.decoder.admit_work(remaining.saturating_sub(1), evaluations)?;
+        self.decoder.reserve_request(prompt.len(), options.max_tokens);
         check()?;
         boundary_capture.boundary = boundary;
         let stops = self.collect_mid_prompt_boundaries(prompt, &[], reused, boundary);

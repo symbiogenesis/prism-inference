@@ -72,6 +72,12 @@ fn dot_quantized_tile_row(
         {
             return res;
         }
+        if let Some(sign_kind) = super::neon::SignQuantDispatchKind::from_tensor_kind(kind, usize::MAX)
+            && let Some(res) =
+                super::neon::dot_sign_quant_tile_row::<MAX_TILE_TOKENS>(sign_kind, row, preparations)
+        {
+            return res;
+        }
     }
     let _ = backend;
     if matches!(kind, Q4_0 | Q8_0) {
@@ -612,7 +618,8 @@ impl ProjectionTile {
                 target_env = "msvc",
                 target_feature = "neon"
             ))]
-            if tensor.kind == Q8_0
+            if (matches!(tensor.kind, Q8_0 | 41 | 42)
+                || (tensor.kind == PQ2 && !columns.is_multiple_of(256)))
                 && inputs.len() >= 2
                 && columns.is_multiple_of(32)
                 && !matches!(self.backend, MatvecBackend::Scalar)
@@ -912,7 +919,7 @@ impl ProjectionTile {
                 let backend = self.backend;
                 let preparations = &self.preparations[..inputs.len()];
                 let mut unused_blocks = 0_u64;
-                if matches!(tensor.kind, Q4_0 | Q8_0) {
+                if matches!(tensor.kind, Q4_0 | Q8_0 | 41 | 42) {
                     #[cfg(all(
                         feature = "experimental-neon",
                         target_arch = "aarch64",
@@ -920,7 +927,7 @@ impl ProjectionTile {
                         target_env = "msvc",
                         target_feature = "neon"
                     ))]
-                    let q8_panels_opt = if tensor.kind == Q8_0
+                    let q8_panels_opt = if matches!(tensor.kind, Q8_0 | 41 | 42)
                         && backend != MatvecBackend::Scalar
                         && columns.is_multiple_of(32)
                         && self.q8_panels_valid
@@ -944,11 +951,33 @@ impl ProjectionTile {
                             target_env = "msvc",
                             target_feature = "neon"
                         ))]
-                        if let Some(q8_panels) = q8_panels_opt
+                        if tensor.kind == Q8_0
+                            && let Some(q8_panels) = q8_panels_opt
                             && let Some(res) = super::neon::dot_q8_0_eight_rows_tile_with_panels::<
                                 MAX_TILE_TOKENS,
                             >(
                                 rows8, preparations, q8_panels, columns / 32
+                            )
+                        {
+                            return res;
+                        }
+                        #[cfg(all(
+                            feature = "experimental-neon",
+                            target_arch = "aarch64",
+                            target_os = "windows",
+                            target_env = "msvc",
+                            target_feature = "neon"
+                        ))]
+                        if backend != MatvecBackend::Scalar
+                            && let Some(sign_kind) =
+                                super::neon::SignQuantDispatchKind::from_tensor_kind(
+                                    tensor.kind,
+                                    columns,
+                                )
+                            && let Some(res) = super::neon::dot_sign_quant_eight_rows_tile::<
+                                MAX_TILE_TOKENS,
+                            >(
+                                sign_kind, rows8, preparations, q8_panels_opt
                             )
                         {
                             return res;
@@ -1015,6 +1044,13 @@ impl ProjectionTile {
                         dot_quant_one,
                     );
                 }
+                #[cfg(all(
+                    feature = "experimental-neon",
+                    target_arch = "aarch64",
+                    target_os = "windows",
+                    target_env = "msvc",
+                    target_feature = "neon"
+                ))]
                 if (10..=14).contains(&tensor.kind) && tensors.len() > 1 {
                     let dot_kquant_one =
                         |row: &[u8], decoded: &mut u64| -> Result<[f32; MAX_TILE_TOKENS]> {
@@ -1082,6 +1118,26 @@ impl ProjectionTile {
                 .packed_projections
                 .saturating_add(u64::try_from(tensors.len())?);
             let backend = self.backend;
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            let q8_odd_pq2_panels_opt = if tensor.kind == PQ2
+                && !columns.is_multiple_of(256)
+                && backend != MatvecBackend::Scalar
+                && columns.is_multiple_of(32)
+                && self.q8_panels_valid
+                && self.q8_panels_tokens == inputs.len()
+                && self.q8_panels_blocks == columns / 32
+                && self.q8_panels.len() >= (inputs.len() / 2) * (columns / 32)
+            {
+                Some(self.q8_panels.as_slice())
+            } else {
+                None
+            };
             #[cfg(all(
                 feature = "experimental-neon",
                 target_arch = "aarch64",
@@ -1323,6 +1379,29 @@ impl ProjectionTile {
             let dot_one = |row: &[u8],
                            decoded_blocks: &mut u64|
              -> Result<[f32; MAX_TILE_TOKENS]> {
+                #[cfg(all(
+                    feature = "experimental-neon",
+                    target_arch = "aarch64",
+                    target_os = "windows",
+                    target_env = "msvc",
+                    target_feature = "neon"
+                ))]
+                if tensor.kind == PQ2
+                    && !columns.is_multiple_of(256)
+                    && backend != MatvecBackend::Scalar
+                    && let Some(sign_kind) =
+                        super::neon::SignQuantDispatchKind::from_tensor_kind(tensor.kind, columns)
+                    && let Some(res) = super::neon::dot_sign_quant_tile_row::<MAX_TILE_TOKENS>(
+                        sign_kind,
+                        row,
+                        preparations,
+                    )
+                {
+                    let values = res?;
+                    let row_blocks = u64::try_from(row.len() / 34)?;
+                    *decoded_blocks = decoded_blocks.saturating_add(row_blocks);
+                    return Ok(values);
+                }
                 let mut sums = [0.0_f32; MAX_TILE_TOKENS];
                 let mut lanes = [[0.0_f32; 4]; MAX_TILE_TOKENS];
                 let bytes = if tensor.kind == PQ2 { 34 } else { 28 };
@@ -1584,6 +1663,31 @@ impl ProjectionTile {
                     *decoded_blocks =
                         decoded_blocks.saturating_add(block_count_u64.saturating_mul(8));
                     return Ok(sums);
+                }
+                #[cfg(all(
+                    feature = "experimental-neon",
+                    target_arch = "aarch64",
+                    target_os = "windows",
+                    target_env = "msvc",
+                    target_feature = "neon"
+                ))]
+                if tensor.kind == PQ2
+                    && !columns.is_multiple_of(256)
+                    && backend != MatvecBackend::Scalar
+                    && let Some(sign_kind) =
+                        super::neon::SignQuantDispatchKind::from_tensor_kind(tensor.kind, columns)
+                    && let Some(res) = super::neon::dot_sign_quant_eight_rows_tile::<MAX_TILE_TOKENS>(
+                        sign_kind,
+                        rows8,
+                        preparations,
+                        q8_odd_pq2_panels_opt,
+                    )
+                {
+                    let values = res?;
+                    let block_count_u64 = u64::try_from(columns / 128)?;
+                    *decoded_blocks =
+                        decoded_blocks.saturating_add(block_count_u64.saturating_mul(8));
+                    return Ok(values);
                 }
                 if let Some(res) = dot::dot_eight_rows::<MAX_TILE_TOKENS>(
                     rows8,

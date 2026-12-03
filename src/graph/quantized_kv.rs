@@ -216,6 +216,31 @@ impl PackedCache {
         Ok(())
     }
 
+    pub(super) fn reserve_request_pages(&mut self, prompt_len: usize, max_tokens: usize) {
+        if self.row_bytes == 0 || self.page_bytes == 0 {
+            return;
+        }
+        let context_limit = self.maximum / self.row_bytes;
+        let target_tokens = super::kv_request_reserve_tokens(prompt_len, max_tokens, context_limit);
+        let target_bytes = target_tokens.saturating_mul(self.row_bytes).min(self.maximum);
+        if target_bytes <= self.len {
+            return;
+        }
+        let sealed_needed = if target_bytes == self.maximum {
+            target_bytes.div_ceil(self.page_bytes)
+        } else {
+            target_bytes / self.page_bytes
+        };
+        if sealed_needed > self.pages.len() {
+            let _ = self.pages.try_reserve(sealed_needed - self.pages.len());
+        }
+        let page_remaining = target_bytes.saturating_sub(self.len.saturating_sub(self.tail.len()));
+        let tail_target = page_remaining.min(self.page_bytes);
+        if tail_target > self.tail.capacity() {
+            let _ = self.tail.try_reserve_exact(tail_target - self.tail.len());
+        }
+    }
+
     pub(super) fn reserve_batch(&mut self, count: usize) -> Result<PackedBatchReservation> {
         let add_bytes = checked_product(&[count, self.row_bytes])?;
         let next = checked_sum(self.len, add_bytes)?;
@@ -2767,6 +2792,15 @@ mod strided_group_parity_tests {
                 verify_multipage_g_parity(heads_per_kv, policy)?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_cache_reserve_request_pages_preserves_tail_cap() -> Result<()> {
+        let mut cache = super::PackedCache::new(HEAD_DIM * 2, 200, super::Bits::Four, 7, false)?;
+        cache.reserve_request_pages(150, 100);
+        assert!(cache.tail.capacity() <= cache.page_bytes);
+        assert!(cache.pages.capacity() >= 4);
         Ok(())
     }
 }

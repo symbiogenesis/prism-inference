@@ -3206,19 +3206,15 @@ fn full_attention_kv_only_tile(
                 {
                     let tok = base_tok + offset;
                     let frequencies = &frequencies_ref[tok];
-                    let mut key_finite = true;
+                    let key_finite = arithmetic.normalize_rope_round_f16_heads_in_place(
+                        key_tok,
+                        key_norm,
+                        g.epsilon,
+                        g,
+                        frequencies,
+                    )?;
                     let mut value_finite = true;
-                    for (key_head, value_head) in key_tok
-                        .chunks_exact_mut(g.head)
-                        .zip(value_tok.chunks_exact_mut(g.head))
-                    {
-                        key_finite &= arithmetic.normalize_rope_round_f16_in_place(
-                            key_head,
-                            key_norm,
-                            g.epsilon,
-                            g,
-                            frequencies,
-                        )?;
+                    for value_head in value_tok.chunks_exact_mut(g.head) {
                         value_finite &= round_f16_slice(value_head);
                     }
                     if !key_finite {
@@ -3236,19 +3232,15 @@ fn full_attention_kv_only_tile(
             let frequencies = &frequencies_ref[tok];
             let key_tok = &mut tile.recurrent_gate[tok];
             let value_tok = &mut tile.beta[tok];
-            let mut key_finite = true;
+            let key_finite = arithmetic.normalize_rope_round_f16_heads_in_place(
+                key_tok,
+                key_norm,
+                g.epsilon,
+                g,
+                frequencies,
+            )?;
             let mut value_finite = true;
-            for (key_head, value_head) in key_tok
-                .chunks_exact_mut(g.head)
-                .zip(value_tok.chunks_exact_mut(g.head))
-            {
-                key_finite &= arithmetic.normalize_rope_round_f16_in_place(
-                    key_head,
-                    key_norm,
-                    g.epsilon,
-                    g,
-                    frequencies,
-                )?;
+            for value_head in value_tok.chunks_exact_mut(g.head) {
                 value_finite &= round_f16_slice(value_head);
             }
             if !key_finite {
@@ -4008,18 +4000,15 @@ fn full_attention_tile(
             let tok = base_tok + offset;
             let projected = &mixed_ref[tok];
             let frequencies = &frequencies_ref[tok];
-            let mut query_finite = true;
-            for (head_idx, query_head) in query_tok.chunks_exact_mut(g.head).enumerate() {
-                let src = &projected[head_idx * 2 * g.head..(head_idx + 1) * 2 * g.head];
-                query_finite &= arithmetic.normalize_rope_round_f16_into(
-                    &src[..g.head],
-                    query_norm,
-                    g.epsilon,
-                    g,
-                    frequencies,
-                    query_head,
-                )?;
-            }
+            let query_finite = arithmetic.normalize_rope_round_f16_heads_into(
+                projected,
+                query_norm,
+                g.epsilon,
+                2 * g.head,
+                g,
+                frequencies,
+                query_tok,
+            )?;
             if !query_finite {
                 return Err(invalid("nonfinite values in binary16 attention query"));
             }
@@ -4034,19 +4023,15 @@ fn full_attention_tile(
             {
                 let tok = base_tok + offset;
                 let frequencies = &frequencies_ref[tok];
-                let mut key_finite = true;
+                let key_finite = arithmetic.normalize_rope_round_f16_heads_in_place(
+                    key_tok,
+                    key_norm,
+                    g.epsilon,
+                    g,
+                    frequencies,
+                )?;
                 let mut value_finite = true;
-                for (key_head, value_head) in key_tok
-                    .chunks_exact_mut(g.head)
-                    .zip(value_tok.chunks_exact_mut(g.head))
-                {
-                    key_finite &= arithmetic.normalize_rope_round_f16_in_place(
-                        key_head,
-                        key_norm,
-                        g.epsilon,
-                        g,
-                        frequencies,
-                    )?;
+                for value_head in value_tok.chunks_exact_mut(g.head) {
                     value_finite &= round_f16_slice(value_head);
                 }
                 if !key_finite {

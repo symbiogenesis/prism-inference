@@ -3509,6 +3509,292 @@ pub(super) fn rms_norm_rope_round_f16_256_in_place<const PINNED: bool>(
 }
 
 #[inline]
+fn load_rope_256_cos_sin(
+    neon: Neon,
+    frequencies: &[(f32, f32); 32],
+) -> ([f32x4<Neon>; 8], [f32x4<Neon>; 8]) {
+    let cos = std::array::from_fn(|chunk| {
+        let base = chunk * 4;
+        f32x4::load_array(
+            neon,
+            [
+                frequencies[base].0,
+                frequencies[base + 1].0,
+                frequencies[base + 2].0,
+                frequencies[base + 3].0,
+            ],
+        )
+    });
+    let sin = std::array::from_fn(|chunk| {
+        let base = chunk * 4;
+        f32x4::load_array(
+            neon,
+            [
+                frequencies[base].1,
+                frequencies[base + 1].1,
+                frequencies[base + 2].1,
+                frequencies[base + 3].1,
+            ],
+        )
+    });
+    (cos, sin)
+}
+
+#[inline]
+fn rms_norm_rope_round_f16_256_with_preloaded<const PINNED: bool>(
+    neon: Neon,
+    input: &[f32; 256],
+    weight: &[f32; 256],
+    scale: f32,
+    cos_regs: &[f32x4<Neon>; 8],
+    sin_regs: &[f32x4<Neon>; 8],
+    output: &mut [f32; 256],
+) -> Result<bool> {
+    let scale_vec = f32x4::splat(neon, scale);
+    let zero_mask = f32x4::splat(neon, 0.0).is_finite();
+    let mut norm_finite = zero_mask;
+    let mut rope_finite = zero_mask;
+    let mut f16_finite = zero_mask;
+    for chunk in 0..8 {
+        let base = chunk * 4;
+        let x0 = f32x4::from_slice(neon, &input[base..base + 4]);
+        let w0 = f32x4::from_slice(neon, &weight[base..base + 4]);
+        let x1 = f32x4::from_slice(neon, &input[32 + base..36 + base]);
+        let w1 = f32x4::from_slice(neon, &weight[32 + base..36 + base]);
+        let (first, second) = if PINNED {
+            ((x0 * w0) * scale_vec, (x1 * w1) * scale_vec)
+        } else {
+            ((x0 * scale_vec) * w0, (x1 * scale_vec) * w1)
+        };
+        norm_finite = norm_finite & first.is_finite() & second.is_finite();
+        let cos = cos_regs[chunk];
+        let sin = sin_regs[chunk];
+        let (rot0, rot1) = if PINNED {
+            (
+                first.mul_add_precise(cos, -(second * sin)),
+                second.mul_add_precise(cos, first * sin),
+            )
+        } else {
+            (
+                (first * cos) - (second * sin),
+                (first * sin) + (second * cos),
+            )
+        };
+        rope_finite = rope_finite & rot0.is_finite() & rot1.is_finite();
+        let r0 = round_f16_x4(neon, rot0);
+        let r1 = round_f16_x4(neon, rot1);
+        f16_finite = f16_finite & r0.is_finite() & r1.is_finite();
+        r0.store_slice(&mut output[base..base + 4]);
+        r1.store_slice(&mut output[32 + base..36 + base]);
+    }
+    for ((in_chunk, w_chunk), out_chunk) in input[64..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(weight[64..].as_chunks::<4>().0)
+        .zip(output[64..].as_chunks_mut::<4>().0)
+    {
+        let v = f32x4::from_slice(neon, in_chunk);
+        let w = f32x4::from_slice(neon, w_chunk);
+        let norm = if PINNED {
+            (v * w) * scale_vec
+        } else {
+            (v * scale_vec) * w
+        };
+        norm_finite &= norm.is_finite();
+        rope_finite &= norm.is_finite();
+        let rounded = round_f16_x4(neon, norm);
+        f16_finite &= rounded.is_finite();
+        rounded.store_slice(out_chunk);
+    }
+    if !norm_finite.all_true() {
+        return Err(crate::invalid("nonfinite tensor or activation value"));
+    }
+    if !rope_finite.all_true() {
+        return Err(crate::invalid(if PINNED {
+            "nonfinite pinned Swift RoPE output"
+        } else {
+            "nonfinite values in RoPE output"
+        }));
+    }
+    Ok(f16_finite.all_true())
+}
+
+#[inline]
+fn rms_norm_rope_round_f16_256_in_place_with_preloaded<const PINNED: bool>(
+    neon: Neon,
+    values: &mut [f32; 256],
+    weight: &[f32; 256],
+    scale: f32,
+    cos_regs: &[f32x4<Neon>; 8],
+    sin_regs: &[f32x4<Neon>; 8],
+) -> Result<bool> {
+    let scale_vec = f32x4::splat(neon, scale);
+    let zero_mask = f32x4::splat(neon, 0.0).is_finite();
+    let mut norm_finite = zero_mask;
+    let mut rope_finite = zero_mask;
+    let mut f16_finite = zero_mask;
+    let (prefix, suffix) = values.split_at_mut(64);
+    let (first_half, second_half) = prefix.split_at_mut(32);
+    for (chunk, (first_chunk, second_chunk)) in first_half
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(second_half.as_chunks_mut::<4>().0.iter_mut())
+        .enumerate()
+    {
+        let base = chunk * 4;
+        let x0 = f32x4::from_slice(neon, first_chunk);
+        let w0 = f32x4::from_slice(neon, &weight[base..base + 4]);
+        let x1 = f32x4::from_slice(neon, second_chunk);
+        let w1 = f32x4::from_slice(neon, &weight[32 + base..36 + base]);
+        let (first, second) = if PINNED {
+            ((x0 * w0) * scale_vec, (x1 * w1) * scale_vec)
+        } else {
+            ((x0 * scale_vec) * w0, (x1 * scale_vec) * w1)
+        };
+        norm_finite = norm_finite & first.is_finite() & second.is_finite();
+        let cos = cos_regs[chunk];
+        let sin = sin_regs[chunk];
+        let (rot0, rot1) = if PINNED {
+            (
+                first.mul_add_precise(cos, -(second * sin)),
+                second.mul_add_precise(cos, first * sin),
+            )
+        } else {
+            (
+                (first * cos) - (second * sin),
+                (first * sin) + (second * cos),
+            )
+        };
+        rope_finite = rope_finite & rot0.is_finite() & rot1.is_finite();
+        let r0 = round_f16_x4(neon, rot0);
+        let r1 = round_f16_x4(neon, rot1);
+        f16_finite = f16_finite & r0.is_finite() & r1.is_finite();
+        r0.store_slice(first_chunk);
+        r1.store_slice(second_chunk);
+    }
+    for (val_chunk, w_chunk) in suffix
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(weight[64..].as_chunks::<4>().0)
+    {
+        let v = f32x4::from_slice(neon, val_chunk);
+        let w = f32x4::from_slice(neon, w_chunk);
+        let norm = if PINNED {
+            (v * w) * scale_vec
+        } else {
+            (v * scale_vec) * w
+        };
+        norm_finite &= norm.is_finite();
+        rope_finite &= norm.is_finite();
+        let rounded = round_f16_x4(neon, norm);
+        f16_finite &= rounded.is_finite();
+        rounded.store_slice(val_chunk);
+    }
+    if !norm_finite.all_true() {
+        return Err(crate::invalid("nonfinite tensor or activation value"));
+    }
+    if !rope_finite.all_true() {
+        return Err(crate::invalid(if PINNED {
+            "nonfinite pinned Swift RoPE output"
+        } else {
+            "nonfinite values in RoPE output"
+        }));
+    }
+    Ok(f16_finite.all_true())
+}
+
+/// Normalizes, rotates (`rotary == 64`), and rounds multiple contiguous 256-element output
+/// heads while hoisting `cos`/`sin` registers once outside the head loop (`0 ULP` parity).
+pub(super) fn rms_norm_rope_round_f16_256_heads_into<const PINNED: bool>(
+    inputs: &[f32],
+    weight: &[f32; 256],
+    epsilon: f32,
+    in_stride: usize,
+    frequencies: &[(f32, f32); 32],
+    outputs: &mut [f32],
+) -> Option<Result<bool>> {
+    if in_stride < 256
+        || !inputs.len().is_multiple_of(in_stride)
+        || !outputs.len().is_multiple_of(256)
+        || inputs.len() / in_stride != outputs.len() / 256
+    {
+        return None;
+    }
+    if PINNED
+        && frequencies
+            .iter()
+            .any(|&(cosine, sine)| !cosine.is_finite() || !sine.is_finite())
+    {
+        return Some(Err(crate::invalid(
+            "invalid pinned Swift RoPE geometry or frequencies",
+        )));
+    }
+    let neon = fearless_simd::Level::baseline().as_neon()?;
+    let (cos_regs, sin_regs) = load_rope_256_cos_sin(neon, frequencies);
+    let mut all_finite = true;
+    for (in_slice, out_head) in inputs
+        .chunks_exact(in_stride)
+        .zip(outputs.as_chunks_mut::<256>().0.iter_mut())
+    {
+        let Ok(in_head) = <&[f32; 256]>::try_from(&in_slice[..256]) else {
+            return None;
+        };
+        let scale = match super::rms_norm_scale(in_head, weight, epsilon) {
+            Ok(s) => s,
+            Err(err) => return Some(Err(err)),
+        };
+        match rms_norm_rope_round_f16_256_with_preloaded::<PINNED>(
+            neon, in_head, weight, scale, &cos_regs, &sin_regs, out_head,
+        ) {
+            Ok(fin) => all_finite &= fin,
+            Err(err) => return Some(Err(err)),
+        }
+    }
+    Some(Ok(all_finite))
+}
+
+/// Normalizes, rotates (`rotary == 64`), and rounds multiple contiguous 256-element heads
+/// in place while hoisting `cos`/`sin` registers once outside the head loop (`0 ULP` parity).
+pub(super) fn rms_norm_rope_round_f16_256_heads_in_place<const PINNED: bool>(
+    values: &mut [f32],
+    weight: &[f32; 256],
+    epsilon: f32,
+    frequencies: &[(f32, f32); 32],
+) -> Option<Result<bool>> {
+    if !values.len().is_multiple_of(256) {
+        return None;
+    }
+    if PINNED
+        && frequencies
+            .iter()
+            .any(|&(cosine, sine)| !cosine.is_finite() || !sine.is_finite())
+    {
+        return Some(Err(crate::invalid(
+            "invalid pinned Swift RoPE geometry or frequencies",
+        )));
+    }
+    let neon = fearless_simd::Level::baseline().as_neon()?;
+    let (cos_regs, sin_regs) = load_rope_256_cos_sin(neon, frequencies);
+    let mut all_finite = true;
+    for head in values.as_chunks_mut::<256>().0.iter_mut() {
+        let scale = match super::rms_norm_scale(head, weight, epsilon) {
+            Ok(s) => s,
+            Err(err) => return Some(Err(err)),
+        };
+        match rms_norm_rope_round_f16_256_in_place_with_preloaded::<PINNED>(
+            neon, head, weight, scale, &cos_regs, &sin_regs,
+        ) {
+            Ok(fin) => all_finite &= fin,
+            Err(err) => return Some(Err(err)),
+        }
+    }
+    Some(Ok(all_finite))
+}
+
+#[inline]
 #[expect(
     clippy::too_many_arguments,
     reason = "Passes the eight pre-widened activation planes directly in NEON registers."
@@ -5807,6 +6093,222 @@ pub(super) fn dot_q8_0_eight_rows_tile_with_panels<const TOKENS: usize>(
         let base = chunks8.len() * 8;
         for r in 0..8 {
             sums[r][base..base + rem8.len()].copy_from_slice(&out[r][..rem8.len()]);
+        }
+    }
+    Some(Ok(sums))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SignQuantDispatchKind {
+    Q1_0,
+    Q2_0,
+    Pq2Odd,
+}
+
+impl SignQuantDispatchKind {
+    #[inline]
+    pub(super) const fn from_tensor_kind(kind: u32, columns: usize) -> Option<Self> {
+        match kind {
+            41 => Some(Self::Q1_0),
+            42 => Some(Self::Q2_0),
+            super::PQ2 if !columns.is_multiple_of(256) => Some(Self::Pq2Odd),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    const fn layout(self) -> (usize, usize) {
+        match self {
+            Self::Q1_0 => (18, 4),
+            Self::Q2_0 => (18, 2),
+            Self::Pq2Odd => (34, 4),
+        }
+    }
+}
+
+/// Validates `Q8_0` activation scales once per projection and dispatches `Q1_0`, `Q2_0`,
+/// or odd-128 `PQ2_0` via `bonsai_neon_dot`'s `SDOT` kernels (`0 ULP` parity).
+pub(super) fn fill_sign_quant_rows_prepared(
+    row_parallelism: &super::RowParallelism,
+    kind: SignQuantDispatchKind,
+    data: &[u8],
+    row_bytes: usize,
+    output: &mut Vec<f32>,
+    row_errors: &mut Vec<Option<crate::Error>>,
+    input: &[super::Q8Block],
+) -> Option<Result<()>> {
+    let detected = bonsai_neon_dot::Q8Dotprod::detect()?;
+    let (block_bytes, groups) = kind.layout();
+    if row_bytes == 0
+        || !row_bytes.is_multiple_of(block_bytes)
+        || (row_bytes / block_bytes).checked_mul(groups) != Some(input.len())
+    {
+        return Some(Err(crate::invalid("mismatched signquant row byte length")));
+    }
+    let Some(prepared) = detected.prepare_scaled_view(input) else {
+        return Some(Err(crate::invalid("nonfinite tensor or activation value")));
+    };
+    let dot_rows = |rows: [&[u8]; 8]| -> Result<[f32; 8]> {
+        match kind {
+            SignQuantDispatchKind::Q1_0 => prepared.dot_q1_0_rows(rows),
+            SignQuantDispatchKind::Q2_0 => prepared.dot_q2_0_rows(rows),
+            SignQuantDispatchKind::Pq2Odd => prepared.dot_pq2_odd_rows(rows),
+        }
+        .ok_or_else(|| crate::invalid("nonfinite tensor or activation value"))
+    };
+    let dot_four = |rows: [&[u8]; 4]| -> Result<[f32; 4]> {
+        match kind {
+            SignQuantDispatchKind::Q1_0 => prepared.dot_q1_0_rows(rows),
+            SignQuantDispatchKind::Q2_0 => prepared.dot_q2_0_rows(rows),
+            SignQuantDispatchKind::Pq2Odd => prepared.dot_pq2_odd_rows(rows),
+        }
+        .ok_or_else(|| crate::invalid("nonfinite tensor or activation value"))
+    };
+    let dot_one = |row: &[u8]| -> Result<f32> {
+        match kind {
+            SignQuantDispatchKind::Q1_0 => prepared.dot_q1_0_rows([row]),
+            SignQuantDispatchKind::Q2_0 => prepared.dot_q2_0_rows([row]),
+            SignQuantDispatchKind::Pq2Odd => prepared.dot_pq2_odd_rows([row]),
+        }
+        .map(|[v]| v)
+        .ok_or_else(|| crate::invalid("nonfinite tensor or activation value"))
+    };
+    Some(row_parallelism.fill_sixteen_rows(
+        data,
+        row_bytes,
+        output,
+        row_errors,
+        |rows| {
+            let lo = dot_rows(std::array::from_fn(|i| rows[i]))?;
+            let hi = dot_rows(std::array::from_fn(|i| rows[8 + i]))?;
+            Ok([
+                lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7], hi[0], hi[1], hi[2], hi[3],
+                hi[4], hi[5], hi[6], hi[7],
+            ])
+        },
+        dot_rows,
+        dot_four,
+        dot_one,
+    ))
+}
+
+/// Evaluates one `Q1_0`, `Q2_0`, or odd-128 `PQ2_0` row across a token tile using `SDOT`.
+pub(super) fn dot_sign_quant_tile_row<const TOKENS: usize>(
+    kind: SignQuantDispatchKind,
+    row: &[u8],
+    preparations: &[super::MatvecScratch],
+) -> Option<Result<[f32; TOKENS]>> {
+    let dotprod = bonsai_neon_dot::Q8Dotprod::detect()?;
+    let (block_bytes, groups) = kind.layout();
+    if row.is_empty() || !row.len().is_multiple_of(block_bytes) {
+        return None;
+    }
+    let q8_blocks = (row.len() / block_bytes).checked_mul(groups)?;
+    let token_count = preparations.len().min(TOKENS);
+    if token_count == 0
+        || !preparations[..token_count]
+            .iter()
+            .all(|s| s.q8.len() >= q8_blocks)
+    {
+        return None;
+    }
+    let mut sums = [0.0_f32; TOKENS];
+    for (slot, scratch) in sums[..token_count]
+        .iter_mut()
+        .zip(&preparations[..token_count])
+    {
+        let acts = &scratch.q8[..q8_blocks];
+        let val = match kind {
+            SignQuantDispatchKind::Q1_0 => dotprod.dot_q1_0_rows_view([row], acts),
+            SignQuantDispatchKind::Q2_0 => dotprod.dot_q2_0_rows_view([row], acts),
+            SignQuantDispatchKind::Pq2Odd => dotprod.dot_pq2_odd_rows_view([row], acts),
+        };
+        let Some([v]) = val else {
+            return Some(Err(crate::invalid("nonfinite tensor or activation value")));
+        };
+        *slot = v;
+    }
+    Some(Ok(sums))
+}
+
+/// Evaluates eight `Q1_0`, `Q2_0`, or odd-128 `PQ2_0` rows across up to `TOKENS` prefill tokens,
+/// reusing pre-packed `Q8I8mmPairBlock` panels when `I8MM` is active (`0 ULP` parity).
+pub(super) fn dot_sign_quant_eight_rows_tile<const TOKENS: usize>(
+    kind: SignQuantDispatchKind,
+    rows: [&[u8]; 8],
+    preparations: &[super::MatvecScratch],
+    panels: Option<&[bonsai_neon_dot::Q8I8mmPairBlock]>,
+) -> Option<Result<[[f32; TOKENS]; 8]>> {
+    let (block_bytes, groups) = kind.layout();
+    if rows[0].is_empty() || !rows[0].len().is_multiple_of(block_bytes) {
+        return None;
+    }
+    let q8_blocks = (rows[0].len() / block_bytes).checked_mul(groups)?;
+    let token_count = preparations.len().min(TOKENS);
+    if token_count == 0
+        || !rows.iter().all(|r| r.len() == rows[0].len())
+        || !preparations[..token_count]
+            .iter()
+            .all(|s| s.q8.len() >= q8_blocks)
+    {
+        return None;
+    }
+    let dotprod = bonsai_neon_dot::Q8Dotprod::detect()?;
+    let valid_panels = panels.filter(|p| dotprod.has_i8mm() && p.len() >= (token_count / 2) * q8_blocks);
+    let mut sums = [[0.0_f32; TOKENS]; 8];
+    for (chunk_idx, chunk) in preparations[..token_count].chunks(8).enumerate() {
+        let mut tok_refs: [&[super::Q8Block]; 8] = [&[]; 8];
+        for (t, scratch) in chunk.iter().enumerate() {
+            tok_refs[t] = &scratch.q8[..q8_blocks];
+        }
+        let mut out = [[0.0_f32; 8]; 8];
+        let pairs = chunk.len() / 2;
+        let ok = if let Some(panel_buf) = valid_panels.filter(|_| pairs > 0) {
+            let pair_base = chunk_idx * 4;
+            let mut pair_refs: [&[bonsai_neon_dot::Q8I8mmPairBlock]; 4] = [&[]; 4];
+            for (p, slot) in pair_refs[..pairs].iter_mut().enumerate() {
+                let start = (pair_base + p) * q8_blocks;
+                *slot = &panel_buf[start..start + q8_blocks];
+            }
+            match kind {
+                SignQuantDispatchKind::Q1_0 => dotprod.dot_q1_0_8x_tokens_with_panels(
+                    rows,
+                    &tok_refs[..chunk.len()],
+                    &pair_refs[..pairs],
+                    &mut out,
+                ),
+                SignQuantDispatchKind::Q2_0 => dotprod.dot_q2_0_8x_tokens_with_panels(
+                    rows,
+                    &tok_refs[..chunk.len()],
+                    &pair_refs[..pairs],
+                    &mut out,
+                ),
+                SignQuantDispatchKind::Pq2Odd => dotprod.dot_pq2_odd_8x_tokens_with_panels(
+                    rows,
+                    &tok_refs[..chunk.len()],
+                    &pair_refs[..pairs],
+                    &mut out,
+                ),
+            }
+        } else {
+            match kind {
+                SignQuantDispatchKind::Q1_0 => {
+                    dotprod.dot_q1_0_8x_tokens_view(rows, &tok_refs[..chunk.len()], &mut out)
+                }
+                SignQuantDispatchKind::Q2_0 => {
+                    dotprod.dot_q2_0_8x_tokens_view(rows, &tok_refs[..chunk.len()], &mut out)
+                }
+                SignQuantDispatchKind::Pq2Odd => {
+                    dotprod.dot_pq2_odd_8x_tokens_view(rows, &tok_refs[..chunk.len()], &mut out)
+                }
+            }
+        };
+        let Some(()) = ok else {
+            return Some(Err(crate::invalid("nonfinite tensor or activation value")));
+        };
+        let base = chunk_idx * 8;
+        for r in 0..8 {
+            sums[r][base..base + chunk.len()].copy_from_slice(&out[r][..chunk.len()]);
         }
     }
     Some(Ok(sums))
@@ -9592,5 +10094,103 @@ mod lora_multi_tests {
             .is_err()
         );
         Ok(())
+    }
+
+    fn verify_heads_rope_parity<const PINNED: bool>(
+        heads: usize,
+        input_contig: &[f32],
+        input_interleaved: &[f32],
+        weight: &[f32; 256],
+        freqs: &[(f32, f32); 32],
+    ) -> crate::Result<()> {
+        let mut batch_in_place = input_contig.to_vec();
+        let mut single_in_place = input_contig.to_vec();
+        if let Some(res) = super::rms_norm_rope_round_f16_256_heads_in_place::<PINNED>(
+            &mut batch_in_place,
+            weight,
+            1e-6,
+            freqs,
+        ) {
+            let batch_fin = res?;
+            let mut single_fin = true;
+            for h in 0..heads {
+                let head_slice =
+                    <&mut [f32; 256]>::try_from(&mut single_in_place[h * 256..(h + 1) * 256])
+                        .map_err(|_| crate::invalid("slice"))?;
+                let scale = crate::kernels::rms_norm_scale(head_slice, weight, 1e-6)?;
+                single_fin &= super::rms_norm_rope_round_f16_256_in_place::<PINNED>(
+                    head_slice, weight, scale, freqs,
+                )
+                .ok_or_else(|| crate::invalid("neon missing"))??;
+            }
+            assert_eq!(batch_fin, single_fin);
+            assert_eq!(
+                batch_in_place.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                single_in_place.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+            );
+        }
+
+        let mut batch_into = vec![0.0_f32; heads * 256];
+        let mut single_into = vec![0.0_f32; heads * 256];
+        if let Some(res) = super::rms_norm_rope_round_f16_256_heads_into::<PINNED>(
+            input_interleaved,
+            weight,
+            1e-6,
+            512,
+            freqs,
+            &mut batch_into,
+        ) {
+            let batch_fin = res?;
+            let mut single_fin = true;
+            for h in 0..heads {
+                let src = <&[f32; 256]>::try_from(&input_interleaved[h * 512..h * 512 + 256])
+                    .map_err(|_| crate::invalid("slice"))?;
+                let dst = <&mut [f32; 256]>::try_from(&mut single_into[h * 256..(h + 1) * 256])
+                    .map_err(|_| crate::invalid("slice"))?;
+                let scale = crate::kernels::rms_norm_scale(src, weight, 1e-6)?;
+                single_fin &= super::rms_norm_rope_round_f16_256_into::<PINNED>(
+                    src, weight, scale, freqs, dst,
+                )
+                .ok_or_else(|| crate::invalid("neon missing"))??;
+            }
+            assert_eq!(batch_fin, single_fin);
+            assert_eq!(
+                batch_into.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                single_into.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rms_norm_rope_round_f16_256_heads_matches_per_head_zero_ulp() -> crate::Result<()> {
+        let heads = 6_usize;
+        let weight: [f32; 256] = std::array::from_fn(|i| {
+            f32::mul_add(f32::from(u8::try_from(i % 13).unwrap_or(0)), 0.125, 0.5)
+        });
+        let freqs: [(f32, f32); 32] = std::array::from_fn(|i| {
+            let angle = f32::from(u8::try_from(i + 1).unwrap_or(1)) * 0.03125;
+            (angle.cos(), angle.sin())
+        });
+        let input_contig: Vec<f32> = (0..heads * 256)
+            .map(|i| [-1.25_f32, 0.5, -0.0, 2.75, -0.125, 1.5][(i * 7 + 3) % 6])
+            .collect();
+        let input_interleaved: Vec<f32> = (0..heads * 512)
+            .map(|i| [-1.25_f32, 0.5, -0.0, 2.75, -0.125, 1.5][(i * 5 + 1) % 6])
+            .collect();
+        verify_heads_rope_parity::<false>(
+            heads,
+            &input_contig,
+            &input_interleaved,
+            &weight,
+            &freqs,
+        )?;
+        verify_heads_rope_parity::<true>(
+            heads,
+            &input_contig,
+            &input_interleaved,
+            &weight,
+            &freqs,
+        )
     }
 }

@@ -470,4 +470,7 @@ pub trait Decoder {
 
     /// Discard any uncommitted or deferred folded verification buffers on rollback or error.
     fn discard_folded_verification(&mut self) {}
+
+    /// Hint expected total KV capacity (`prompt_tokens + max_tokens`, clamped to context) before prompt ingest.
+    fn reserve_request(&mut self, _prompt_tokens: usize, _max_tokens: usize) {}
 }

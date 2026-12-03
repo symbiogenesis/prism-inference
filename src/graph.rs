@@ -179,38 +179,45 @@ impl Arithmetic {
         }
     }
 
-    fn normalize_rope_round_f16_into(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Batch multi-head RMSNorm+RoPE+F16 rounding preserves per-head error/finite semantics."
+    )]
+    fn normalize_rope_round_f16_heads_into(
         self,
-        input: &[f32],
+        inputs: &[f32],
         weight: &[f32],
         epsilon: f32,
+        in_stride: usize,
         geometry: &Geometry,
         frequencies: &[(f32, f32)],
-        output: &mut [f32],
+        outputs: &mut [f32],
     ) -> Result<bool> {
         match self {
-            Self::Source => crate::kernels::rms_norm_rope_round_f16_into::<false>(
-                input,
+            Self::Source => crate::kernels::rms_norm_rope_round_f16_heads_into::<false>(
+                inputs,
                 weight,
                 epsilon,
                 geometry.head,
+                in_stride,
                 geometry.rope,
                 frequencies,
-                output,
+                outputs,
             ),
-            Self::PinnedSwift => crate::kernels::rms_norm_rope_round_f16_into::<true>(
-                input,
+            Self::PinnedSwift => crate::kernels::rms_norm_rope_round_f16_heads_into::<true>(
+                inputs,
                 weight,
                 epsilon,
                 geometry.head,
+                in_stride,
                 geometry.rope,
                 frequencies,
-                output,
+                outputs,
             ),
         }
     }
 
-    fn normalize_rope_round_f16_in_place(
+    fn normalize_rope_round_f16_heads_in_place(
         self,
         values: &mut [f32],
         weight: &[f32],
@@ -219,7 +226,7 @@ impl Arithmetic {
         frequencies: &[(f32, f32)],
     ) -> Result<bool> {
         match self {
-            Self::Source => crate::kernels::rms_norm_rope_round_f16_in_place::<false>(
+            Self::Source => crate::kernels::rms_norm_rope_round_f16_heads_in_place::<false>(
                 values,
                 weight,
                 epsilon,
@@ -227,7 +234,7 @@ impl Arithmetic {
                 geometry.rope,
                 frequencies,
             ),
-            Self::PinnedSwift => crate::kernels::rms_norm_rope_round_f16_in_place::<true>(
+            Self::PinnedSwift => crate::kernels::rms_norm_rope_round_f16_heads_in_place::<true>(
                 values,
                 weight,
                 epsilon,
@@ -1049,6 +1056,21 @@ impl Arithmetic {
 const MAX_LAYERS: usize = 256;
 const KV_PAGE_TOKENS: usize = 64;
 
+/// Returns the bounded KV cache reservation token count for one request (`(prompt_len + max_tokens).min(context_limit)`).
+#[must_use]
+pub const fn kv_request_reserve_tokens(
+    prompt_len: usize,
+    max_tokens: usize,
+    context_limit: usize,
+) -> usize {
+    let total = prompt_len.saturating_add(max_tokens);
+    if total < context_limit {
+        total
+    } else {
+        context_limit
+    }
+}
+
 /// Completed pages never mutate. Checkpoints share them and independently copy
 /// only the bounded tail; appending and restoring never copy a sealed payload.
 struct KvCache {
@@ -1113,6 +1135,35 @@ impl KvCache {
             self.pages.try_reserve_exact(1)?;
         }
         Ok(())
+    }
+
+    fn reserve_request_pages(&mut self, prompt_len: usize, max_tokens: usize) {
+        if let Some(packed) = &mut self.packed {
+            packed.reserve_request_pages(prompt_len, max_tokens);
+            return;
+        }
+        if self.width == 0 || self.page_elements == 0 {
+            return;
+        }
+        let context_limit = self.maximum / self.width;
+        let target_tokens = kv_request_reserve_tokens(prompt_len, max_tokens, context_limit);
+        let target_elems = target_tokens.saturating_mul(self.width).min(self.maximum);
+        if target_elems <= self.len {
+            return;
+        }
+        let sealed_needed = if target_elems == self.maximum {
+            target_elems.div_ceil(self.page_elements)
+        } else {
+            target_elems / self.page_elements
+        };
+        if sealed_needed > self.pages.len() {
+            let _ = self.pages.try_reserve(sealed_needed - self.pages.len());
+        }
+        let page_remaining = target_elems.saturating_sub(self.len.saturating_sub(self.tail.len()));
+        let tail_target = page_remaining.min(self.page_elements);
+        if tail_target > self.tail.capacity() {
+            let _ = self.tail.try_reserve_exact(tail_target - self.tail.len());
+        }
     }
 
     fn append(&mut self, values: &[f32]) {
@@ -5946,19 +5997,15 @@ impl Evaluation<'_, '_, '_> {
             .matvec
             .row_parallelism()
             .update_paired_chunks(key, g.head, value, g.head, |_, key_chunk, value_chunk| {
-                let mut key_finite = true;
+                let key_finite = arithmetic.normalize_rope_round_f16_heads_in_place(
+                    key_chunk,
+                    key_norm,
+                    g.epsilon,
+                    g,
+                    frequencies,
+                )?;
                 let mut value_finite = true;
-                for (key_head, value_head) in key_chunk
-                    .chunks_exact_mut(g.head)
-                    .zip(value_chunk.chunks_exact_mut(g.head))
-                {
-                    key_finite &= arithmetic.normalize_rope_round_f16_in_place(
-                        key_head,
-                        key_norm,
-                        g.epsilon,
-                        g,
-                        frequencies,
-                    )?;
+                for value_head in value_chunk.chunks_exact_mut(g.head) {
                     value_finite &= round_f16_slice(value_head);
                 }
                 if !key_finite {
@@ -6007,20 +6054,18 @@ impl Evaluation<'_, '_, '_> {
         let query_norm: &[f32] = &layer.query_norm;
         let frequencies: &[(f32, f32)] = frequencies_scratch;
         let normalize_queries = |base_head: usize, query_chunk: &mut [f32]| {
-            let mut query_finite = true;
-            for (head_offset, query_head) in query_chunk.chunks_exact_mut(g.head).enumerate() {
-                let head_idx = base_head + head_offset;
-                let src = &projected[head_idx * 2 * g.head..(head_idx + 1) * 2 * g.head];
-                // F16 K x Q converts the F32 query to F16 even with F32 precision.
-                query_finite &= arithmetic.normalize_rope_round_f16_into(
-                    &src[..g.head],
-                    query_norm,
-                    g.epsilon,
-                    g,
-                    frequencies,
-                    query_head,
-                )?;
-            }
+            let heads = query_chunk.len() / g.head;
+            let src = &projected[base_head * 2 * g.head..(base_head + heads) * 2 * g.head];
+            // F16 K x Q converts the F32 query to F16 even with F32 precision.
+            let query_finite = arithmetic.normalize_rope_round_f16_heads_into(
+                src,
+                query_norm,
+                g.epsilon,
+                2 * g.head,
+                g,
+                frequencies,
+                query_chunk,
+            )?;
             if !query_finite {
                 return Err(invalid("nonfinite values in binary16 attention query"));
             }
@@ -6028,19 +6073,15 @@ impl Evaluation<'_, '_, '_> {
         };
         let key_norm: &[f32] = &layer.key_norm;
         let normalize_key_values = |key_chunk: &mut [f32], value_chunk: &mut [f32]| {
-            let mut key_finite = true;
+            let key_finite = arithmetic.normalize_rope_round_f16_heads_in_place(
+                key_chunk,
+                key_norm,
+                g.epsilon,
+                g,
+                frequencies,
+            )?;
             let mut value_finite = true;
-            for (key_head, value_head) in key_chunk
-                .chunks_exact_mut(g.head)
-                .zip(value_chunk.chunks_exact_mut(g.head))
-            {
-                key_finite &= arithmetic.normalize_rope_round_f16_in_place(
-                    key_head,
-                    key_norm,
-                    g.epsilon,
-                    g,
-                    frequencies,
-                )?;
+            for value_head in value_chunk.chunks_exact_mut(g.head) {
                 value_finite &= round_f16_slice(value_head);
             }
             if !key_finite {
@@ -7342,6 +7383,14 @@ impl Decoder for Qwen35 {
     }
     fn discard_folded_verification(&mut self) {
         Self::discard_folded_verification(self);
+    }
+    fn reserve_request(&mut self, prompt_tokens: usize, max_tokens: usize) {
+        for state in &mut self.state {
+            if let LayerState::Full { keys, values } = state {
+                keys.reserve_request_pages(prompt_tokens, max_tokens);
+                values.reserve_request_pages(prompt_tokens, max_tokens);
+            }
+        }
     }
     fn checkpoint_bytes(&self) -> usize {
         // Deliberately charge each referenced page in full for every snapshot,
@@ -10705,6 +10754,19 @@ mod tests {
         assert!(KvCache::new(usize::MAX, 2).is_err());
         assert!(KvCache::new(1, MAX_STATE_BYTES).is_err());
         assert!(KvCache::new(0, 1).is_err());
+
+        assert_eq!(super::kv_request_reserve_tokens(512, 128, 2048), 640);
+        assert_eq!(super::kv_request_reserve_tokens(2000, 500, 2048), 2048);
+        assert_eq!(
+            super::kv_request_reserve_tokens(usize::MAX, 16, 4096),
+            4096
+        );
+        let mut reserved_cache = KvCache::new(width, context)?;
+        reserved_cache.reserve_request_pages(context + 32, 64);
+        assert!(reserved_cache.tail.capacity() <= width * KV_PAGE_TOKENS);
+        assert!(reserved_cache.pages.capacity() >= 3);
+        let restore_empty = reserved_cache.copy()?;
+        reserved_cache.validate_restore(&restore_empty, None)?;
         Ok(())
     }
 

@@ -2859,6 +2859,29 @@ impl PreparedMatvec<'_> {
                 }
             }
             16..=23 | 29 | 34 | 35 | 39..=42 => {
+                #[cfg(all(
+                    feature = "experimental-neon",
+                    target_arch = "aarch64",
+                    target_os = "windows",
+                    target_env = "msvc",
+                    target_feature = "neon"
+                ))]
+                if !matches!(scratch.requested_backend(), MatvecBackend::Scalar)
+                    && let Some(sign_kind) =
+                        neon::SignQuantDispatchKind::from_tensor_kind(tensor.kind, columns)
+                    && let Some(result) = neon::fill_sign_quant_rows_prepared(
+                        &scratch.row_parallelism,
+                        sign_kind,
+                        &tensor.data,
+                        row_bytes,
+                        output,
+                        &mut scratch.row_errors,
+                        &scratch.q8,
+                    )
+                {
+                    scratch.diagnostics = scratch.diagnostics.select(false);
+                    return result;
+                }
                 scratch.diagnostics = scratch.diagnostics.select(false);
                 let q8 = &scratch.q8;
                 let q8k = &scratch.q8k;
@@ -2930,6 +2953,29 @@ impl PreparedMatvec<'_> {
                             output,
                         )
                     };
+                }
+                #[cfg(all(
+                    feature = "experimental-neon",
+                    target_arch = "aarch64",
+                    target_os = "windows",
+                    target_env = "msvc",
+                    target_feature = "neon"
+                ))]
+                if tensor.kind == PQ2
+                    && !matches!(scratch.requested_backend(), MatvecBackend::Scalar)
+                    && let Some(sign_kind) =
+                        neon::SignQuantDispatchKind::from_tensor_kind(tensor.kind, columns)
+                    && let Some(result) = neon::fill_sign_quant_rows_prepared(
+                        &scratch.row_parallelism,
+                        sign_kind,
+                        &tensor.data,
+                        row_bytes,
+                        output,
+                        &mut scratch.row_errors,
+                        &scratch.q8,
+                    )
+                {
+                    return result;
                 }
                 scratch.row_parallelism.fill(
                     &tensor.data,
@@ -4346,6 +4392,113 @@ pub(crate) fn rms_norm_rope_round_f16_in_place<const PINNED: bool>(
         }
     }
     Ok(round_f16_slice(values))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Batch multi-head RMSNorm+RoPE+F16 rounding preserves per-head error/finite semantics."
+)]
+pub(crate) fn rms_norm_rope_round_f16_heads_into<const PINNED: bool>(
+    inputs: &[f32],
+    weight: &[f32],
+    epsilon: f32,
+    head: usize,
+    in_stride: usize,
+    rotary: usize,
+    frequencies: &[(f32, f32)],
+    outputs: &mut [f32],
+) -> Result<bool> {
+    if head == 0 || in_stride < head || !outputs.len().is_multiple_of(head) {
+        return Err(invalid("invalid multi-head RoPE output geometry"));
+    }
+    let head_count = outputs.len() / head;
+    if inputs.len() != head_count.saturating_mul(in_stride) {
+        return Err(invalid("invalid multi-head RoPE input extent"));
+    }
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    if head == 256
+        && rotary == 64
+        && let (Ok(w_arr), Ok(freq_arr)) = (
+            <&[f32; 256]>::try_from(weight),
+            <&[(f32, f32); 32]>::try_from(frequencies),
+        )
+        && let Some(result) = neon::rms_norm_rope_round_f16_256_heads_into::<PINNED>(
+            inputs,
+            w_arr,
+            epsilon,
+            in_stride,
+            freq_arr,
+            outputs,
+        )
+    {
+        return result;
+    }
+    let mut all_finite = true;
+    for (in_slice, out_head) in inputs
+        .chunks_exact(in_stride)
+        .zip(outputs.chunks_exact_mut(head))
+    {
+        all_finite &= rms_norm_rope_round_f16_into::<PINNED>(
+            &in_slice[..head],
+            weight,
+            epsilon,
+            head,
+            rotary,
+            frequencies,
+            out_head,
+        )?;
+    }
+    Ok(all_finite)
+}
+
+pub(crate) fn rms_norm_rope_round_f16_heads_in_place<const PINNED: bool>(
+    values: &mut [f32],
+    weight: &[f32],
+    epsilon: f32,
+    head: usize,
+    rotary: usize,
+    frequencies: &[(f32, f32)],
+) -> Result<bool> {
+    if head == 0 || !values.len().is_multiple_of(head) {
+        return Err(invalid("invalid multi-head in-place RoPE geometry"));
+    }
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    if head == 256
+        && rotary == 64
+        && let (Ok(w_arr), Ok(freq_arr)) = (
+            <&[f32; 256]>::try_from(weight),
+            <&[(f32, f32); 32]>::try_from(frequencies),
+        )
+        && let Some(result) = neon::rms_norm_rope_round_f16_256_heads_in_place::<PINNED>(
+            values, w_arr, epsilon, freq_arr,
+        )
+    {
+        return result;
+    }
+    let mut all_finite = true;
+    for head_slice in values.chunks_exact_mut(head) {
+        all_finite &= rms_norm_rope_round_f16_in_place::<PINNED>(
+            head_slice,
+            weight,
+            epsilon,
+            head,
+            rotary,
+            frequencies,
+        )?;
+    }
+    Ok(all_finite)
 }
 
 fn rms_norm_scale(input: &[f32], weight: &[f32], epsilon: f32) -> Result<f32> {

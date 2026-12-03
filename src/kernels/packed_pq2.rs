@@ -1093,7 +1093,7 @@ mod native_tests {
 
         let scale_bits_pool: [u16; 16] = [
             0x3c00, 0xbc00, 0x3800, 0xb800, 0x3a00, 0xba00, 0x3400, 0xb400, 0x3e00, 0xbe00, 0x4000,
-            0xc000, 0x3600, 0xb600, 0x8000, 0x0000,
+            0xc000, 0x0001, 0x8001, 0x8000, 0x0000,
         ];
         let mut rows_data = vec![[0_u8; 136]; 33];
         for (row_idx, row) in rows_data.iter_mut().enumerate() {
@@ -1151,6 +1151,17 @@ mod native_tests {
                     .as_deref(),
                 Some("incompatible packed consumption activation extent")
             );
+
+            // Each scale lane must participate in the nonfinite check,
+            // including those in the second eight-row group.
+            for lane in 0..16 {
+                let mut bad_weight = rows_data[lane];
+                bad_weight[102..104].copy_from_slice(&0xfc01_u16.to_le_bytes());
+                let mut bad_rows = refs16;
+                bad_rows[lane] = &bad_weight;
+                assert!(consumer.dot_sixteen_rows::<true>(bad_rows).is_err());
+                assert!(consumer.dot_sixteen_rows::<false>(bad_rows).is_err());
+            }
         }
 
         let flat_data: Vec<u8> = rows_data

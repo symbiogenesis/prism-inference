@@ -883,13 +883,16 @@ impl CpuBackend {
             }
             "ggml_cpy" => {
                 let b = tensor(args, 2)?;
-                let bi = self.info(b)?.clone();
-                if product(shape)? != product(bi.shape)? {
+                let (bi_shape, bi_kind, bi_strides) = {
+                    let bi = self.info(b)?;
+                    (bi.shape, bi.kind, bi.strides)
+                };
+                if product(shape)? != product(bi_shape)? {
                     return Err(invalid("CPU copy element counts differ"));
                 }
-                shape = bi.shape;
-                kind = bi.kind;
-                view = Some((b, bi.strides, 0));
+                shape = bi_shape;
+                kind = bi_kind;
+                view = Some((b, bi_strides, 0));
                 sources.push(b);
                 34
             }
@@ -980,14 +983,14 @@ impl CpuBackend {
             }
             "ggml_set_rows" => {
                 let b = tensor(args, 2)?;
-                let bi = self.info(b)?.clone();
+                let bi_shape = self.info(b)?.shape;
                 let ids = tensor(args, 3)?;
                 let index_shape = self.info(ids)?.shape;
-                if shape[0] != bi.shape[0]
-                    || shape[2..] != bi.shape[2..]
-                    || bi.shape[1] != index_shape[0]
-                    || !bi.shape[2].is_multiple_of(index_shape[1])
-                    || !bi.shape[3].is_multiple_of(index_shape[2])
+                if shape[0] != bi_shape[0]
+                    || shape[2..] != bi_shape[2..]
+                    || bi_shape[1] != index_shape[0]
+                    || !bi_shape[2].is_multiple_of(index_shape[1])
+                    || !bi_shape[3].is_multiple_of(index_shape[2])
                 {
                     return Err(invalid("CPU row assignment shapes differ"));
                 }

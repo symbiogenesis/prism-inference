@@ -634,11 +634,14 @@ impl Statements {
                                 let body = self.body(&["elif", "else", "endif"])?;
                                 branches.push((condition, body));
                                 if self.stop(&["elif"]) {
-                                    let header = self.header().unwrap_or("").to_owned();
+                                    condition = Expression::new(
+                                        self.header()
+                                            .unwrap_or("")
+                                            .strip_prefix("elif")
+                                            .unwrap_or(""),
+                                    )?
+                                    .complete()?;
                                     self.position += 1;
-                                    condition =
-                                        Expression::new(header.strip_prefix("elif").unwrap_or(""))?
-                                            .complete()?;
                                 } else {
                                     break;
                                 }

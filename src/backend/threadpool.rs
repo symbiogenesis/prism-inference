@@ -155,35 +155,40 @@ impl CpuThreadPool {
     }
 
     fn matmul(&self, backend: &mut CpuBackend, node: TensorId, plan: &CpuPlan) -> Result<()> {
-        let info = backend.info(node)?.clone();
-        let left = *info
-            .sources
-            .first()
-            .ok_or_else(|| invalid("CPU matrix source missing"))?;
-        let right = *info
-            .sources
-            .get(1)
-            .ok_or_else(|| invalid("CPU matrix activation missing"))?;
-        let left_info = backend.info(left)?.clone();
+        let (left, right, shape, output_elements) = {
+            let info = backend.info(node)?;
+            let left = *info
+                .sources
+                .first()
+                .ok_or_else(|| invalid("CPU matrix source missing"))?;
+            let right = *info
+                .sources
+                .get(1)
+                .ok_or_else(|| invalid("CPU matrix activation missing"))?;
+            (left, right, info.shape, info.elements())
+        };
+        let (left_shape, left_kind) = {
+            let left_info = backend.info(left)?;
+            (left_info.shape, left_info.kind)
+        };
         let right_shape = backend.info(right)?.shape;
         let input = Arc::new(backend.values(right)?);
-        let shape = info.shape;
-        if left_info.shape[0] != right_shape[0]
-            || !right_shape[2].is_multiple_of(left_info.shape[2])
-            || !right_shape[3].is_multiple_of(left_info.shape[3])
+        if left_shape[0] != right_shape[0]
+            || !right_shape[2].is_multiple_of(left_shape[2])
+            || !right_shape[3].is_multiple_of(left_shape[3])
         {
             return Err(invalid("CPU pool matrix shapes differ"));
         }
-        let row_bytes = left_info.shape[0] / type_layout(left_info.kind)?.block
-            * type_layout(left_info.kind)?.bytes;
-        let mut output = vec![0.0; info.elements()];
+        let row_bytes =
+            left_shape[0] / type_layout(left_kind)?.block * type_layout(left_kind)?.bytes;
+        let mut output = vec![0.0; output_elements];
         let threads = plan.threads();
         for batch3 in 0..shape[3] {
             for batch2 in 0..shape[2] {
                 let matrix = backend.matrix(
                     left,
-                    batch2 / (right_shape[2] / left_info.shape[2]),
-                    batch3 / (right_shape[3] / left_info.shape[3]),
+                    batch2 / (right_shape[2] / left_shape[2]),
+                    batch3 / (right_shape[3] / left_shape[3]),
                 )?;
                 let scratch = Arc::clone(&plan.scratch);
                 let input = Arc::clone(&input);

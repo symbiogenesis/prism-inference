@@ -44,18 +44,21 @@ enum Node {
 }
 
 impl Node {
-    fn get(&self, key: &str) -> &Self {
+    fn get_opt(&self, key: &str) -> Option<&Self> {
         if let Self::Object(values) = self {
             values
                 .iter()
                 .find(|(name, _)| name == key)
-                .map_or(&Self::Null, |(_, value)| value)
+                .map(|(_, value)| value)
         } else {
-            &Self::Null
+            None
         }
     }
+    fn get(&self, key: &str) -> &Self {
+        self.get_opt(key).unwrap_or(&Self::Null)
+    }
     fn has(&self, key: &str) -> bool {
-        matches!(self, Self::Object(values) if values.iter().any(|(name, _)| name == key))
+        self.get_opt(key).is_some()
     }
     fn text(&self) -> Option<&str> {
         if let Self::String(value) = self {
@@ -386,9 +389,8 @@ impl Converter {
                 for value in values {
                     walk(converter, value, root, depth + 1)?;
                 }
-            } else if node.has("$ref") {
-                let reference = node
-                    .get("$ref")
+            } else if let Some(ref_node) = node.get_opt("$ref") {
+                let reference = ref_node
                     .text()
                     .ok_or_else(|| invalid("schema reference must be text"))?;
                 if converter.refs.contains_key(reference) {
@@ -530,7 +532,7 @@ impl Converter {
             "\"{{\" space {}",
             mandatory
                 .iter()
-                .map(|key| rules[key].clone())
+                .map(|key| rules[key].as_str())
                 .collect::<Vec<_>>()
                 .join(" \",\" space ")
         );
@@ -550,10 +552,10 @@ impl Converter {
             result.push_str(" )?");
         }
         result.push_str(" space \"}\"");
-        Ok(declared.map_or_else(
-            || result.clone(),
-            |declared| format!("{declared} | {result}"),
-        ))
+        Ok(match declared {
+            Some(declared) => format!("{declared} | {result}"),
+            None => result,
+        })
     }
     fn optional_rest(
         &mut self,
@@ -656,24 +658,16 @@ impl Converter {
         } else {
             name.to_owned()
         };
-        if schema.has("$ref") {
+        if let Some(ref_node) = schema.get_opt("$ref") {
             let value = self.reference(
-                schema
-                    .get("$ref")
+                ref_node
                     .text()
                     .ok_or_else(|| invalid("schema ref must be text"))?,
             )?;
             return Ok(self.add(&rule_name, &value));
         }
-        if schema.has("oneOf") || schema.has("anyOf") {
-            let alternatives = schema
-                .get(if schema.has("oneOf") {
-                    "oneOf"
-                } else {
-                    "anyOf"
-                })
-                .array();
-            let rule = self.union(name, alternatives)?;
+        if let Some(alt_node) = schema.get_opt("oneOf").or_else(|| schema.get_opt("anyOf")) {
+            let rule = self.union(name, alt_node.array())?;
             return Ok(self.add(&rule_name, &rule));
         }
         if let Node::Array(types) = kind {
@@ -688,12 +682,11 @@ impl Converter {
             let rule = self.union(name, &alternatives)?;
             return Ok(self.add(&rule_name, &rule));
         }
-        if schema.has("const") {
-            return Ok(self.add(&rule_name, &format_literal(&schema.get("const").dump()?)));
+        if let Some(const_node) = schema.get_opt("const") {
+            return Ok(self.add(&rule_name, &format_literal(&const_node.dump()?)));
         }
-        if schema.has("enum") {
-            let values = schema
-                .get("enum")
+        if let Some(enum_node) = schema.get_opt("enum") {
+            let values = enum_node
                 .array()
                 .iter()
                 .map(|value| value.dump().map(|value| format_literal(&value)))
@@ -702,8 +695,9 @@ impl Converter {
         }
         if (matches!(kind, Node::Null) || kind.is("object"))
             && (schema.has("properties")
-                || schema.has("additionalProperties")
-                    && schema.get("additionalProperties") != &Node::Bool(true))
+                || schema
+                    .get_opt("additionalProperties")
+                    .is_some_and(|node| node != &Node::Bool(true)))
         {
             let required: HashSet<_> = schema
                 .get("required")
@@ -721,20 +715,20 @@ impl Converter {
             return Ok(self.add(&rule_name, &rule));
         }
         if (matches!(kind, Node::Null) || kind.is("object") || kind.is("string"))
-            && schema.has("allOf")
+            && let Some(all_of_node) = schema.get_opt("allOf")
         {
+            let all_of = all_of_node.array();
             let mut properties = Vec::new();
             let mut required = HashSet::new();
             let mut enums = BTreeMap::new();
-            for component in schema.get("allOf").array() {
-                let (components, mandatory) = if component.has("anyOf") {
-                    (component.get("anyOf").array().to_vec(), false)
-                } else {
-                    (vec![component.clone()], true)
-                };
+            for component in all_of {
+                let (components, mandatory) = component.get_opt("anyOf").map_or_else(
+                    || (std::slice::from_ref(component), true),
+                    |any_of| (any_of.array(), false),
+                );
                 for component in components {
                     self.component(
-                        &component,
+                        component,
                         mandatory,
                         &mut properties,
                         &mut required,
@@ -744,11 +738,10 @@ impl Converter {
                 }
             }
             if !enums.is_empty() {
+                let all_of_len = all_of.len();
                 let intersection: Vec<_> = enums
                     .into_iter()
-                    .filter_map(|(key, count)| {
-                        (count == schema.get("allOf").array().len()).then_some(key)
-                    })
+                    .filter_map(|(key, count)| (count == all_of_len).then_some(key))
                     .collect();
                 if !intersection.is_empty() {
                     return Ok(self.add(&rule_name, &format!("({})", intersection.join(" | "))));
@@ -763,13 +756,10 @@ impl Converter {
             format!("{name}-")
         };
         if (matches!(kind, Node::Null) || kind.is("array"))
-            && (schema.has("items") || schema.has("prefixItems"))
+            && let Some(items) = schema
+                .get_opt("items")
+                .or_else(|| schema.get_opt("prefixItems"))
         {
-            let items = schema.get(if schema.has("items") {
-                "items"
-            } else {
-                "prefixItems"
-            });
             let rule = if let Node::Array(values) = items {
                 let mut rules = Vec::new();
                 for (index, value) in values.iter().enumerate() {
@@ -790,10 +780,11 @@ impl Converter {
             };
             return Ok(self.add(&rule_name, &rule));
         }
-        if (matches!(kind, Node::Null) || kind.is("string")) && schema.has("pattern") {
+        if (matches!(kind, Node::Null) || kind.is("string"))
+            && let Some(pattern) = schema.get_opt("pattern")
+        {
             return self.pattern(
-                schema
-                    .get("pattern")
+                pattern
                     .text()
                     .ok_or_else(|| invalid("schema pattern must be text"))?,
                 &rule_name,
@@ -887,22 +878,22 @@ impl Converter {
         if depth > 128 {
             return Err(invalid("schema intersection ref depth exceeded"));
         }
-        if component.has("$ref") {
+        if let Some(ref_node) = component.get_opt("$ref") {
             let target = self
                 .refs
-                .get(component.get("$ref").text().unwrap_or(""))
+                .get(ref_node.text().unwrap_or(""))
                 .ok_or_else(|| invalid("unresolved intersection ref"))?;
             return self.component(target, mandatory, properties, required, enums, depth + 1);
         }
-        if component.has("properties") {
-            for (key, value) in component.get("properties").object() {
+        if let Some(props) = component.get_opt("properties") {
+            for (key, value) in props.object() {
                 properties.push((key.clone(), value.clone()));
                 if mandatory {
                     required.insert(key.clone());
                 }
             }
-        } else if component.has("enum") {
-            for value in component.get("enum").array() {
+        } else if let Some(enum_node) = component.get_opt("enum") {
+            for value in enum_node.array() {
                 *enums.entry(format_literal(&value.dump()?)).or_default() += 1;
             }
         }

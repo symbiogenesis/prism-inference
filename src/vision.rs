@@ -30,9 +30,7 @@ use crate::model::swift::MmprojLoadReceipt;
 use crate::model::{Model, Tensor};
 use crate::{Result, invalid};
 
-use decode::{
-    DecodedImage, ImageDimensionBudget, decode_encoded_image_within, decode_image_data_url_raw,
-};
+use decode::{ImageDimensionBudget, decode_encoded_image_within, decode_image_data_url_raw};
 
 const DEFAULT_MIN_IMAGE_TOKENS: usize = 4;
 const MAX_CACHE_ENTRIES: usize = 8;
@@ -259,7 +257,13 @@ impl SwiftVisionEncoder {
             return Ok(cached);
         }
         let decoded = decode_encoded_image_within(format, &raw, budget)?;
-        let encoded = self.encode_decoded(&decoded, sha256, max_tokens)?;
+        let encoded = self.encode_decoded(
+            &decoded.rgb,
+            decoded.width,
+            decoded.height,
+            sha256,
+            max_tokens,
+        )?;
         self.cache_store(sha256, max_tokens, encoded.clone())?;
         Ok(encoded)
     }
@@ -291,12 +295,7 @@ impl SwiftVisionEncoder {
         if let Some(cached) = self.cache_lookup(sha256, max_tokens)? {
             return Ok(cached);
         }
-        let decoded = DecodedImage {
-            width,
-            height,
-            rgb: rgb.to_vec(),
-        };
-        let encoded = self.encode_decoded(&decoded, sha256, max_tokens)?;
+        let encoded = self.encode_decoded(rgb, width, height, sha256, max_tokens)?;
         self.cache_store(sha256, max_tokens, encoded.clone())?;
         Ok(encoded)
     }
@@ -349,23 +348,20 @@ impl SwiftVisionEncoder {
 
     fn encode_decoded(
         &self,
-        decoded: &DecodedImage,
+        rgb: &[u8],
+        width: usize,
+        height: usize,
         sha256: [u8; 32],
         max_tokens: usize,
     ) -> Result<EncodedImage> {
         let factor = self.config.patch_size * self.config.spatial_merge;
         let min_tokens = DEFAULT_MIN_IMAGE_TOKENS.min(max_tokens).max(1);
-        let (resized_w, resized_h) = plan_grid_with_factor(
-            decoded.width,
-            decoded.height,
-            factor,
-            min_tokens,
-            max_tokens,
-        )?;
+        let (resized_w, resized_h) =
+            plan_grid_with_factor(width, height, factor, min_tokens, max_tokens)?;
         let planar = resize_bicubic_normalize(
-            &decoded.rgb,
-            decoded.width,
-            decoded.height,
+            rgb,
+            width,
+            height,
             resized_w,
             resized_h,
             self.config.mean,

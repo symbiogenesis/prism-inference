@@ -54,7 +54,8 @@ impl Val {
             if visited > MAX_DAG_STEPS || depth > MAX_TRAVERSAL_DEPTH || bytes > 4 * 1024 * 1024 {
                 return Err(invalid("Jinja value graph bound exceeded"));
             }
-            match value.kind() {
+            let next_depth = depth + 1;
+            match &value.0.borrow().kind {
                 Kind::String(parts) => {
                     bytes += parts.iter().map(|part| part.bytes.len()).sum::<usize>();
                     if bytes > 4 * 1024 * 1024 {
@@ -62,12 +63,12 @@ impl Val {
                     }
                 }
                 Kind::Array(values) | Kind::Tuple(values) => {
-                    pending.extend(values.into_iter().map(|value| (value, depth + 1)));
+                    pending.extend(values.iter().map(|value| (value.clone(), next_depth)));
                 }
                 Kind::Object(values) => {
                     for (key, value) in values {
-                        pending.push((key, depth + 1));
-                        pending.push((value, depth + 1));
+                        pending.push((key.clone(), next_depth));
+                        pending.push((value.clone(), next_depth));
                     }
                 }
                 _ => {}
@@ -91,14 +92,15 @@ impl Val {
             if !seen.insert(Rc::as_ptr(&node.0)) {
                 continue;
             }
-            match node.kind() {
+            let next_depth = depth + 1;
+            match &node.0.borrow().kind {
                 Kind::Array(values) | Kind::Tuple(values) => {
-                    pending.extend(values.into_iter().map(|child| (child, depth + 1)));
+                    pending.extend(values.iter().map(|child| (child.clone(), next_depth)));
                 }
                 Kind::Object(values) => {
                     for (key, value) in values {
-                        pending.push((key, depth + 1));
-                        pending.push((value, depth + 1));
+                        pending.push((key.clone(), next_depth));
+                        pending.push((value.clone(), next_depth));
                     }
                 }
                 _ => {}
@@ -117,11 +119,35 @@ impl Val {
     pub(super) fn kind(&self) -> Kind {
         self.0.borrow().kind.clone()
     }
+    pub(super) fn is_undefined(&self) -> bool {
+        matches!(self.0.borrow().kind, Kind::Undefined)
+    }
     pub(super) fn is_string(&self) -> bool {
         matches!(self.0.borrow().kind, Kind::String(_))
     }
+    pub(super) fn all_parts_input(&self) -> bool {
+        matches!(
+            &self.0.borrow().kind,
+            Kind::String(parts) if parts.iter().all(|part| part.input)
+        )
+    }
     pub(super) fn is_int(&self) -> bool {
         matches!(self.0.borrow().kind, Kind::Int(_))
+    }
+    pub(super) fn as_int(&self) -> Option<i64> {
+        match self.0.borrow().kind {
+            Kind::Int(value) => Some(value),
+            _ => None,
+        }
+    }
+    pub(super) fn is_int_or_bool(&self) -> bool {
+        matches!(self.0.borrow().kind, Kind::Int(_) | Kind::Bool(_))
+    }
+    pub(super) fn is_array_or_tuple(&self) -> bool {
+        matches!(self.0.borrow().kind, Kind::Array(_) | Kind::Tuple(_))
+    }
+    pub(super) fn is_tuple(&self) -> bool {
+        matches!(self.0.borrow().kind, Kind::Tuple(_))
     }
     pub(super) fn raw_text_eq(&self, expected: &[u8]) -> bool {
         let borrowed = self.0.borrow();
@@ -166,14 +192,15 @@ impl Val {
             }
             steps += 1;
             value.mark();
-            match value.kind() {
+            let next_depth = depth + 1;
+            match &value.0.borrow().kind {
                 Kind::Array(values) | Kind::Tuple(values) => {
-                    pending.extend(values.into_iter().map(|child| (child, depth + 1)));
+                    pending.extend(values.iter().map(|child| (child.clone(), next_depth)));
                 }
                 Kind::Object(values) => {
                     for (key, value) in values {
-                        pending.push((key, depth + 1));
-                        pending.push((value, depth + 1));
+                        pending.push((key.clone(), next_depth));
+                        pending.push((value.clone(), next_depth));
                     }
                 }
                 _ => {}
@@ -249,10 +276,10 @@ impl Val {
         {
             return false;
         }
-        match self.kind() {
+        match &self.0.borrow().kind {
             Kind::Undefined => true,
             Kind::None => push_bounded(out, b"None"),
-            Kind::Bool(value) => push_bounded(out, if value { b"True" } else { b"False" }),
+            Kind::Bool(value) => push_bounded(out, if *value { b"True" } else { b"False" }),
             Kind::Int(value) => push_bounded(out, value.to_string().as_bytes()),
             Kind::Float(value) => {
                 let mut text = value.to_string();
@@ -270,11 +297,9 @@ impl Val {
                 true
             }
             Kind::Array(values) => {
-                append_sequence(&values, b"[", b"]", false, out, depth + 1, steps)
+                append_sequence(values, b"[", b"]", false, out, depth + 1, steps)
             }
-            Kind::Tuple(values) => {
-                append_sequence(&values, b"(", b")", true, out, depth + 1, steps)
-            }
+            Kind::Tuple(values) => append_sequence(values, b"(", b")", true, out, depth + 1, steps),
             Kind::Object(values) => {
                 if !push_bounded(out, b"{") {
                     return false;
@@ -303,12 +328,12 @@ impl Val {
         {
             return false;
         }
-        if let Kind::String(parts) = self.kind() {
+        if let Kind::String(parts) = &self.0.borrow().kind {
             if !push_bounded(out, b"'") {
                 return false;
             }
             for part in parts {
-                for byte in part.bytes {
+                for &byte in &part.bytes {
                     let ok = match byte {
                         b'\'' => push_bounded(out, b"\\'"),
                         b'\\' => push_bounded(out, b"\\\\"),
@@ -329,14 +354,13 @@ impl Val {
     }
     pub(super) fn parts(&self) -> Vec<Part> {
         self.recursive_mark();
-        if let Kind::String(parts) = self.kind() {
-            parts
-        } else {
-            vec![Part {
-                bytes: self.text(),
-                input: false,
-            }]
+        if let Kind::String(parts) = &self.0.borrow().kind {
+            return parts.clone();
         }
+        vec![Part {
+            bytes: self.text(),
+            input: false,
+        }]
     }
     pub(super) fn len(&self) -> Result<usize> {
         self.mark();
@@ -350,16 +374,17 @@ impl Val {
     }
     pub(super) fn elements(&self) -> Result<Vec<Self>> {
         self.mark();
-        match self.kind() {
+        match &self.0.borrow().kind {
             Kind::Undefined => Ok(Vec::new()),
-            Kind::Array(values) | Kind::Tuple(values) => Ok(values),
-            Kind::Object(values) => Ok(values.into_iter().map(|pair| pair.0).collect()),
+            Kind::Array(values) | Kind::Tuple(values) => Ok(values.clone()),
+            Kind::Object(values) => Ok(values.iter().map(|pair| pair.0.clone()).collect()),
             Kind::String(parts) => Ok(parts
-                .into_iter()
+                .iter()
                 .flat_map(|part| {
+                    let input = part.input;
                     part.bytes
-                        .into_iter()
-                        .map(move |byte| Self::bytes(vec![byte], part.input))
+                        .iter()
+                        .map(move |&byte| Self::bytes(vec![byte], input))
                 })
                 .collect()),
             _ => Err(invalid("Jinja value is not iterable")),
@@ -370,28 +395,41 @@ impl Val {
             self.mark();
             self.0.borrow_mut().array_access = true;
         }
-        match self.kind() {
+        let needs_int = matches!(
+            &self.0.borrow().kind,
+            Kind::Array(_) | Kind::Tuple(_) | Kind::String(_)
+        );
+        let key_index = if needs_int { key.integer().ok() } else { None };
+        match &self.0.borrow().kind {
             Kind::Object(values) => values
-                .into_iter()
+                .iter()
                 .find(|(candidate, _)| equal(candidate, key))
-                .map_or_else(Self::undefined, |pair| pair.1),
-            Kind::Array(values) | Kind::Tuple(values) => key
-                .integer()
-                .ok()
+                .map_or_else(Self::undefined, |pair| pair.1.clone()),
+            Kind::Array(values) | Kind::Tuple(values) => key_index
                 .and_then(|index| index_at(index, values.len()))
                 .and_then(|index| values.get(index).cloned())
                 .unwrap_or_else(Self::undefined),
             Kind::String(parts) => {
-                let bytes: Vec<_> = parts
+                let Some(index) = key_index else {
+                    return Self::undefined();
+                };
+                let len: usize = parts.iter().map(|part| part.bytes.len()).sum();
+                let Some(index) = index_at(index, len) else {
+                    return Self::undefined();
+                };
+                let mut offset = index;
+                let byte = parts
                     .iter()
-                    .flat_map(|part| part.bytes.iter().copied())
-                    .collect();
-                key.integer()
-                    .ok()
-                    .and_then(|index| index_at(index, bytes.len()))
-                    .map_or_else(Self::undefined, |index| {
-                        Self::bytes(vec![bytes[index]], parts.iter().any(|part| part.input))
+                    .find_map(|part| {
+                        if offset < part.bytes.len() {
+                            Some(part.bytes[offset])
+                        } else {
+                            offset -= part.bytes.len();
+                            None
+                        }
                     })
+                    .unwrap_or(0);
+                Self::bytes(vec![byte], parts.iter().any(|part| part.input))
             }
             _ => Self::undefined(),
         }
@@ -471,71 +509,96 @@ pub(super) fn equal(left: &Val, right: &Val) -> bool {
 }
 
 fn equal_bounded(left: &Val, right: &Val, depth: usize, steps: &mut usize) -> bool {
+    enum Action {
+        Done(bool),
+        Numeric,
+        Str,
+    }
     *steps += 1;
     if depth > MAX_TRAVERSAL_DEPTH || *steps > MAX_DAG_STEPS {
         return false;
     }
-    match (left.kind(), right.kind()) {
-        (Kind::Undefined, Kind::Undefined) | (Kind::None, Kind::None) => true,
-        (
-            Kind::Bool(_) | Kind::Int(_) | Kind::Float(_),
-            Kind::Bool(_) | Kind::Int(_) | Kind::Float(_),
-        ) => left.number().ok() == right.number().ok(),
-        (Kind::String(a), Kind::String(b)) => {
+    let action = {
+        let left_ref = left.0.borrow();
+        let right_ref = right.0.borrow();
+        match (&left_ref.kind, &right_ref.kind) {
+            (Kind::Undefined, Kind::Undefined) | (Kind::None, Kind::None) => Action::Done(true),
+            (
+                Kind::Bool(_) | Kind::Int(_) | Kind::Float(_),
+                Kind::Bool(_) | Kind::Int(_) | Kind::Float(_),
+            ) => Action::Numeric,
+            (Kind::String(_), Kind::String(_)) => Action::Str,
+            (Kind::Array(a), Kind::Array(b)) | (Kind::Tuple(a), Kind::Tuple(b)) => {
+                return a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(a, b)| equal_bounded(a, b, depth + 1, steps));
+            }
+            (Kind::Object(a), Kind::Object(b)) => {
+                return a.len() == b.len()
+                    && a.iter().all(|(key, value)| {
+                        b.iter().any(|(other_key, other_value)| {
+                            equal_bounded(key, other_key, depth + 1, steps)
+                                && equal_bounded(value, other_value, depth + 1, steps)
+                        })
+                    });
+            }
+            _ => Action::Done(false),
+        }
+    };
+    match action {
+        Action::Done(result) => result,
+        Action::Numeric => left.number().ok() == right.number().ok(),
+        Action::Str => {
             left.mark();
             right.mark();
-            a.iter()
-                .flat_map(|part| part.bytes.iter().copied())
-                .eq(b.iter().flat_map(|part| part.bytes.iter().copied()))
+            let left_ref = left.0.borrow();
+            let right_ref = right.0.borrow();
+            if let (Kind::String(a), Kind::String(b)) = (&left_ref.kind, &right_ref.kind) {
+                a.iter()
+                    .flat_map(|part| part.bytes.iter().copied())
+                    .eq(b.iter().flat_map(|part| part.bytes.iter().copied()))
+            } else {
+                false
+            }
         }
-        (Kind::Array(a), Kind::Array(b)) | (Kind::Tuple(a), Kind::Tuple(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .zip(&b)
-                    .all(|(a, b)| equal_bounded(a, b, depth + 1, steps))
-        }
-        (Kind::Object(a), Kind::Object(b)) => {
-            a.len() == b.len()
-                && a.iter().all(|(key, value)| {
-                    b.iter().any(|(other_key, other_value)| {
-                        equal_bounded(key, other_key, depth + 1, steps)
-                            && equal_bounded(value, other_value, depth + 1, steps)
-                    })
-                })
-        }
-        _ => false,
     }
 }
 pub(super) fn compare(left: &Val, right: &Val) -> Result<std::cmp::Ordering> {
-    if let (Kind::String(a), Kind::String(b)) = (left.kind(), right.kind()) {
+    if left.is_string() && right.is_string() {
         left.mark();
         right.mark();
-        Ok(a.iter()
-            .flat_map(|part| part.bytes.iter().copied())
-            .cmp(b.iter().flat_map(|part| part.bytes.iter().copied())))
-    } else {
-        left.number()?
-            .partial_cmp(&right.number()?)
-            .ok_or_else(|| invalid("Jinja unordered numeric comparison"))
+        let left_ref = left.0.borrow();
+        let right_ref = right.0.borrow();
+        if let (Kind::String(a), Kind::String(b)) = (&left_ref.kind, &right_ref.kind) {
+            return Ok(a
+                .iter()
+                .flat_map(|part| part.bytes.iter().copied())
+                .cmp(b.iter().flat_map(|part| part.bytes.iter().copied())));
+        }
     }
+    left.number()?
+        .partial_cmp(&right.number()?)
+        .ok_or_else(|| invalid("Jinja unordered numeric comparison"))
 }
 pub(super) fn contains(container: &Val, needle: &Val) -> Result<bool> {
     container.mark();
-    Ok(match container.kind() {
-        Kind::String(_) => {
-            let needle = needle.text();
-            needle.is_empty()
-                || container
-                    .text()
-                    .windows(needle.len())
-                    .any(|part| part == needle)
-        }
-        Kind::Object(values) => values.iter().any(|(key, _)| equal(key, needle)),
-        _ => container
-            .elements()?
-            .iter()
-            .any(|value| equal(value, needle)),
-    })
+    let is_str = container.is_string();
+    if is_str {
+        let needle = needle.text();
+        return Ok(needle.is_empty()
+            || container
+                .text()
+                .windows(needle.len())
+                .any(|part| part == needle));
+    }
+    if let Kind::Object(values) = &container.0.borrow().kind {
+        return Ok(values.iter().any(|(key, _)| equal(key, needle)));
+    }
+    Ok(container
+        .elements()?
+        .iter()
+        .any(|value| equal(value, needle)))
 }
 pub(super) fn merge(parts: Vec<Part>) -> Vec<Part> {
     let mut result: Vec<Part> = Vec::new();
@@ -610,15 +673,15 @@ pub(super) fn variables(json: &str) -> Result<Val> {
         if level > 32 {
             return Err(invalid("Jinja variables exceed nesting bound"));
         }
-        match value.kind() {
+        match &value.0.borrow().kind {
             Kind::Array(values) => {
                 for value in values {
-                    depth(&value, level + 1)?;
+                    depth(value, level + 1)?;
                 }
             }
             Kind::Object(values) => {
                 for (_, value) in values {
-                    depth(&value, level + 1)?;
+                    depth(value, level + 1)?;
                 }
             }
             _ => {}
@@ -629,7 +692,7 @@ pub(super) fn variables(json: &str) -> Result<Val> {
         return Err(invalid("Jinja variables exceed byte bound"));
     }
     let value: Val = serde_json::from_str(json)?;
-    if !matches!(value.kind(), Kind::Object(_)) {
+    if !matches!(value.0.borrow().kind, Kind::Object(_)) {
         return Err(invalid("Jinja variables must be an object"));
     }
     depth(&value, 0)?;

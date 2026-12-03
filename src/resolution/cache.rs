@@ -408,26 +408,24 @@ impl Resolver {
             else {
                 continue;
             };
-            if subpath(name).is_none() || !valid_hash(commit, &[40]) {
+            let Some(branch_path) = subpath(name) else {
+                continue;
+            };
+            if !valid_hash(commit, &[40]) {
                 continue;
             }
             if name == "main" || selected.is_none() {
-                selected = Some((name, commit));
+                selected = Some((name, branch_path, commit));
             }
             if name == "main" {
                 break;
             }
         }
-        let Some((name, commit)) = selected else {
+        let Some((_name, branch_path, commit)) = selected else {
             return Ok(Vec::new());
         };
         let root = self.repo_root(repo);
-        atomic_write(
-            &root
-                .join("refs")
-                .join(subpath(name).ok_or_else(|| invalid("invalid HF branch"))?),
-            commit.as_bytes(),
-        )?;
+        atomic_write(&root.join("refs").join(branch_path), commit.as_bytes())?;
         let tree: Value = serde_json::from_slice(&http_get(
             &format!(
                 "{}api/models/{repo}/tree/{commit}?recursive=true",

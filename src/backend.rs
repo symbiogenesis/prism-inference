@@ -609,32 +609,38 @@ impl CpuBackend {
     }
 
     fn copy_storage(&mut self, destination: TensorId, source: TensorId) -> Result<()> {
-        let input = self.info(source)?.clone();
-        let output = self.info(destination)?.clone();
-        if input.kind != output.kind || input.elements() != output.elements() {
+        let (in_kind, in_elements, in_shape, in_strides) = {
+            let input = self.info(source)?;
+            (input.kind, input.elements(), input.shape, input.strides)
+        };
+        let (out_kind, out_elements, out_shape, out_strides) = {
+            let output = self.info(destination)?;
+            (output.kind, output.elements(), output.shape, output.strides)
+        };
+        if in_kind != out_kind || in_elements != out_elements {
             return Err(invalid("CPU bit-preserving copy shapes or types differ"));
         }
-        let layout = type_layout(input.kind)?;
+        let layout = type_layout(in_kind)?;
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(input.elements() / layout.block * layout.bytes)?;
-        let mut shape = input.shape;
+        bytes.try_reserve_exact(in_elements / layout.block * layout.bytes)?;
+        let mut shape = in_shape;
         shape[0] /= layout.block;
-        for index in 0..input.elements() / layout.block {
+        for index in 0..in_elements / layout.block {
             let coordinate = coordinates(index, shape);
             let offset: usize = coordinate
                 .iter()
-                .zip(input.strides)
+                .zip(in_strides)
                 .map(|(&index, stride)| index * stride)
                 .sum();
             bytes.extend_from_slice(self.get(source, offset, layout.bytes)?);
         }
-        shape = output.shape;
+        shape = out_shape;
         shape[0] /= layout.block;
         for (index, bytes) in bytes.chunks_exact(layout.bytes).enumerate() {
             let coordinate = coordinates(index, shape);
             let offset: usize = coordinate
                 .iter()
-                .zip(output.strides)
+                .zip(out_strides)
                 .map(|(&index, stride)| index * stride)
                 .sum();
             self.set(destination, offset, bytes)?;
@@ -677,37 +683,39 @@ impl CpuBackend {
     /// # Errors
     /// Rejects wrong element counts, unavailable encoders and invalid storage.
     pub fn set_values(&mut self, tensor: TensorId, values: &[f32]) -> Result<()> {
-        let info = self.info(tensor)?.clone();
-        let layout = type_layout(info.kind)?;
-        if values.len() != info.elements() {
+        let (kind, elements, shape, strides) = {
+            let info = self.info(tensor)?;
+            (info.kind, info.elements(), info.shape, info.strides)
+        };
+        let layout = type_layout(kind)?;
+        if values.len() != elements {
             return Err(invalid("CPU scalar output extent or type differs"));
         }
         self.ensure_storage(tensor)?;
-        if info.elements() == 0 {
+        if elements == 0 {
             return Ok(());
         }
         if layout.block != 1 {
-            for (row, values) in values.chunks_exact(info.shape[0]).enumerate() {
-                let row_indices =
-                    coordinates(row, [info.shape[1], info.shape[2], info.shape[3], 1]);
-                let row_offset = row_indices[0] * info.strides[1]
-                    + row_indices[1] * info.strides[2]
-                    + row_indices[2] * info.strides[3];
-                let bytes = crate::kernels::quantize_row(u32::try_from(info.kind)?, values)?;
+            for (row, values) in values.chunks_exact(shape[0]).enumerate() {
+                let row_indices = coordinates(row, [shape[1], shape[2], shape[3], 1]);
+                let row_offset = row_indices[0] * strides[1]
+                    + row_indices[1] * strides[2]
+                    + row_indices[2] * strides[3];
+                let bytes = crate::kernels::quantize_row(u32::try_from(kind)?, values)?;
                 for (block, bytes) in bytes.chunks_exact(layout.bytes).enumerate() {
-                    self.set(tensor, row_offset + block * info.strides[0], bytes)?;
+                    self.set(tensor, row_offset + block * strides[0], bytes)?;
                 }
             }
             return Ok(());
         }
         for (index, &value) in values.iter().enumerate() {
-            let coordinate = coordinates(index, info.shape);
+            let coordinate = coordinates(index, shape);
             let offset: usize = coordinate
                 .iter()
-                .zip(info.strides)
+                .zip(strides)
                 .map(|(&index, stride)| index * stride)
                 .sum();
-            let bytes = match info.kind {
+            let bytes = match kind {
                 0 => value.to_le_bytes().to_vec(),
                 1 => crate::kernels::half_bits(value).to_le_bytes().to_vec(),
                 24 => (value as i8).to_le_bytes().to_vec(),

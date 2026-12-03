@@ -21,7 +21,7 @@ use bonsai_prism_runtime::{
 };
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     io::Write,
     path::PathBuf,
     process::ExitCode,
@@ -209,17 +209,19 @@ fn parse_option_values(
                 | "--temperature"
                 | "--top-k"
                 | "--top-p"
-        ) || values.contains_key(&key)
-        {
+        ) {
             return Err(invalid_input("unknown or repeated option"));
         }
+        let Entry::Vacant(vacant) = values.entry(key) else {
+            return Err(invalid_input("unknown or repeated option"));
+        };
         let value = args
             .next()
             .ok_or_else(|| invalid_input("missing option value"))?;
         if value.len() > 4 * 1024 * 1024 {
             return Err(invalid_input("option exceeds bounded input size"));
         }
-        values.insert(key, value);
+        vacant.insert(value);
     }
     Ok(values)
 }

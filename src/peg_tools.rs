@@ -256,16 +256,13 @@ impl Arena {
                 seq(items)
             } else {
                 let mut fields = vec![
-                    (
-                        effective_name.to_owned(),
-                        field(effective_name, tool_name(name)),
-                    ),
-                    (effective_args.to_owned(), field(effective_args, arguments)),
+                    (effective_name, field(effective_name, tool_name(name))),
+                    (effective_args, field(effective_args, arguments)),
                 ];
                 for key in [&call_id, &generated_id] {
                     if !key.is_empty() {
                         fields.push((
-                            key.clone(),
+                            key.as_str(),
                             optional(wrap("atomic", field(key, id_value(true)))),
                         ));
                     }

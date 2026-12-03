@@ -45,11 +45,14 @@ impl<W: Write + Send> Logger<W> {
         }
     }
 
-    fn state(&self) -> Result<MutexGuard<'_, State<W>>> {
-        let state = self
-            .state
+    fn lock(&self) -> Result<MutexGuard<'_, State<W>>> {
+        self.state
             .lock()
-            .map_err(|_| invalid("logger worker poisoned the writer"))?;
+            .map_err(|_| invalid("logger worker poisoned the writer"))
+    }
+
+    fn state(&self) -> Result<MutexGuard<'_, State<W>>> {
+        let state = self.lock()?;
         if state.writer.is_none() {
             return Err(invalid("logger is closed"));
         }
@@ -82,7 +85,7 @@ impl<W: Write + Send> Logger<W> {
         if text.len() > 1024 || text.contains('\0') {
             return Err(invalid("log record exceeds bounds"));
         }
-        let mut state = self.state()?;
+        let mut state = self.lock()?;
         let timestamps = state.timestamps;
         let prefix = state.prefix;
         let writer = state
@@ -111,7 +114,7 @@ impl<W: Write + Send> Logger<W> {
     /// # Errors
     /// Rejects a closed/poisoned writer and propagates flush failures.
     pub fn flush(&self) -> Result<()> {
-        self.state()?
+        self.lock()?
             .writer
             .as_mut()
             .ok_or_else(|| invalid("logger is closed"))?
@@ -125,7 +128,7 @@ impl<W: Write + Send> Logger<W> {
     /// Rejects repeated close, poisoning and flush errors. On a flush error the
     /// writer remains owned so the caller can retry or inspect its sink.
     pub fn close(&self) -> Result<()> {
-        let mut state = self.state()?;
+        let mut state = self.lock()?;
         state
             .writer
             .as_mut()

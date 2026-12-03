@@ -548,7 +548,7 @@ impl CpuBackend {
                 let ids = self.integer_values(ids_id)?;
                 let ids_shape = self.info(ids_id)?.shape;
                 if info.kind == 26 {
-                    let source_info = self.info(source(0)?)?.clone();
+                    let source_strides = self.info(source(0)?)?.strides;
                     let mut bytes = Vec::new();
                     bytes.try_reserve_exact(n * 4)?;
                     for index in 0..n {
@@ -562,7 +562,7 @@ impl CpuBackend {
                         let coordinate = [coord[0], row, coord[2], coord[3]];
                         let offset: usize = coordinate
                             .iter()
-                            .zip(source_info.strides)
+                            .zip(source_strides)
                             .map(|(&index, stride)| index * stride)
                             .sum();
                         bytes.extend_from_slice(self.get(source(0)?, offset, 4)?);

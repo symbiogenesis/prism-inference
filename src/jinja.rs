@@ -158,10 +158,15 @@ impl Template {
                 input: true,
             }]);
         }
-        let scope = if let Kind::Object(values) = globals.kind() {
+        let scope = if let Kind::Object(values) = &globals.0.borrow().kind {
             values
-                .into_iter()
-                .map(|(key, value)| (String::from_utf8_lossy(&key.text()).into_owned(), value))
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        String::from_utf8_lossy(&key.text()).into_owned(),
+                        value.clone(),
+                    )
+                })
                 .collect()
         } else {
             BTreeMap::new()
@@ -476,13 +481,14 @@ impl Runtime {
                 if positional.len() > parameters.len() {
                     return Err(invalid("too many Jinja macro arguments"));
                 }
+                let mut positional = positional.into_iter();
                 let mut values = BTreeMap::new();
-                for (index, (name, default)) in parameters.iter().enumerate() {
-                    let value = if let Some(value) = positional.get(index) {
+                for (name, default) in &parameters {
+                    let value = if let Some(value) = positional.next() {
                         if keywords.contains_key(name) {
                             return Err(invalid("duplicate Jinja macro argument"));
                         }
-                        value.clone()
+                        value
                     } else if let Some(value) = keywords.get(name) {
                         value.clone()
                     } else if let Some(default) = default {
@@ -506,14 +512,12 @@ impl Runtime {
                 Ok(Val::new(Kind::String(result)))
             }
             Kind::Caller(parameters, body, captured) => {
+                let mut positional = positional.into_iter();
                 let mut scope = BTreeMap::new();
-                for (index, name) in parameters.iter().enumerate() {
+                for name in &parameters {
                     scope.insert(
                         name.clone(),
-                        positional
-                            .get(index)
-                            .cloned()
-                            .unwrap_or_else(Val::undefined),
+                        positional.next().unwrap_or_else(Val::undefined),
                     );
                 }
                 let previous = std::mem::replace(&mut self.scopes, captured);
@@ -623,7 +627,7 @@ impl Runtime {
                         Ok(value)
                     }
                     "-" => {
-                        if let Kind::Int(number) = value.kind() {
+                        if let Some(number) = value.as_int() {
                             Ok(Val::int(number.checked_neg().ok_or_else(|| {
                                 invalid("Jinja integer negation overflow")
                             })?))
@@ -670,15 +674,11 @@ impl Runtime {
             Expr::Slice(..) => Err(invalid("Jinja slice outside indexing")),
         }
     }
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep checked operator dispatch and all operand type branches together"
-    )]
     fn binary(&mut self, operator: &str, left: Val, right: Val) -> Result<Val> {
         self.tick()?;
         if matches!(operator, "+" | "-" | "*" | "%")
-            && matches!(left.kind(), Kind::Int(_) | Kind::Bool(_))
-            && matches!(right.kind(), Kind::Int(_) | Kind::Bool(_))
+            && left.is_int_or_bool()
+            && right.is_int_or_bool()
         {
             let a = left.integer()?;
             let b = right.integer()?;
@@ -711,15 +711,13 @@ impl Runtime {
                 parts.extend(right.parts());
                 Ok(Val::new(Kind::String(parts)))
             }
-            "+" if matches!(left.kind(), Kind::String(_))
-                && matches!(right.kind(), Kind::String(_)) =>
-            {
+            "+" if left.is_string() && right.is_string() => {
                 let mut parts = left.parts();
                 parts.extend(right.parts());
                 Ok(Val::new(Kind::String(parts)))
             }
-            "+" if matches!(left.kind(), Kind::Array(_) | Kind::Tuple(_)) => {
-                let tuple = matches!(left.kind(), Kind::Tuple(_));
+            "+" if left.is_array_or_tuple() => {
+                let tuple = left.is_tuple();
                 let mut values = left.elements()?;
                 values.extend(right.elements()?);
                 if values.len() > 65536 {
@@ -731,13 +729,8 @@ impl Runtime {
                     Kind::Array(values)
                 }))
             }
-            "*" if matches!(
-                left.kind(),
-                Kind::String(_) | Kind::Array(_) | Kind::Tuple(_)
-            ) || matches!(
-                right.kind(),
-                Kind::String(_) | Kind::Array(_) | Kind::Tuple(_)
-            ) =>
+            "*" if (left.is_string() || left.is_array_or_tuple())
+                || (right.is_string() || right.is_array_or_tuple()) =>
             {
                 let (container, count) = if left.is_int() {
                     (right, left.integer()?)
@@ -840,12 +833,14 @@ impl Runtime {
             };
             index = next;
         }
-        Ok(match container.kind() {
-            Kind::String(_) => Val::new(Kind::String(
+        if container.is_string() {
+            Ok(Val::new(Kind::String(
                 result.into_iter().flat_map(|value| value.parts()).collect(),
-            )),
-            Kind::Tuple(_) => Val::new(Kind::Tuple(result)),
-            _ => Val::new(Kind::Array(result)),
-        })
+            )))
+        } else if container.is_tuple() {
+            Ok(Val::new(Kind::Tuple(result)))
+        } else {
+            Ok(Val::new(Kind::Array(result)))
+        }
     }
 }

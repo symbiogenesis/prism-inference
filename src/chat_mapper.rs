@@ -144,6 +144,17 @@ impl Mapper {
                 .get(node.start..node.end)
                 .ok_or_else(|| invalid("chat capture byte extent invalid"))?,
         )?;
+        let sync_existing = match node.tag.as_str() {
+            "tool-id"
+            | "tool-name"
+            | "tool-args"
+            | "tool-arg-name"
+            | "tool-arg-value"
+            | "tool-arg-string-value"
+            | "tool-arg-close"
+            | "tool-close" => self.index,
+            _ => None,
+        };
         match node.tag.as_str() {
             "reasoning" => self.message.reasoning_content.push_str(text),
             "content" => self.message.content.push_str(text),
@@ -248,7 +259,7 @@ impl Mapper {
             }
             _ => {}
         }
-        if let (Some(index), Some(call)) = (self.index, &self.current) {
+        if let (Some(index), Some(call)) = (sync_existing, &self.current) {
             self.message.tool_calls[index] = call.clone();
         }
         for child in &node.children {

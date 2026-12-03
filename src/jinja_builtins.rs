@@ -30,7 +30,7 @@ pub(super) fn has_method(value: &Val, name: &str) -> bool {
     if value.0.borrow().namespace {
         return false;
     }
-    match value.kind() {
+    match &value.0.borrow().kind {
         Kind::String(_) => matches!(
             name,
             "default"
@@ -125,17 +125,10 @@ fn find(bytes: &[u8], needle: &[u8]) -> Option<usize> {
     }
 }
 fn transformed(value: &Val, bytes: Vec<u8>) -> Val {
-    Val::bytes(
-        bytes,
-        if let Kind::String(parts) = value.kind() {
-            parts.iter().all(|part| part.input)
-        } else {
-            false
-        },
-    )
+    Val::bytes(bytes, value.all_parts_input())
 }
 fn attribute(value: &Val, key: &Val) -> Val {
-    if let Kind::String(_) = key.kind() {
+    if key.is_string() {
         let mut result = value.clone();
         for name in key.text().split(|&byte| byte == b'.') {
             let name = String::from_utf8_lossy(name);
@@ -238,17 +231,15 @@ impl Runtime {
             "default" | "d" => {
                 let fallback = arg(&pos, &kw, "default_value", 1, Val::string(""));
                 let boolean = arg(&pos, &kw, "boolean", 2, Val::boolean(false)).truth();
-                Ok(
-                    if matches!(value.kind(), Kind::Undefined) || boolean && !value.truth() {
-                        fallback
-                    } else {
-                        value
-                    },
-                )
+                Ok(if value.is_undefined() || boolean && !value.truth() {
+                    fallback
+                } else {
+                    value
+                })
             }
             "length" | "count" => Ok(Val::int(i64::try_from(value.len()?)?)),
             "string" | "safe" => {
-                if matches!(value.kind(), Kind::String(_)) {
+                if value.is_string() {
                     Ok(value)
                 } else {
                     Ok(Val::bytes(value.text(), false))
@@ -400,8 +391,7 @@ impl Runtime {
                 let bytes = value.text();
                 let mut result = Vec::new();
                 let mut literal = Vec::new();
-                let input =
-                    matches!(value.kind(),Kind::String(parts)if parts.iter().all(|part|part.input));
+                let input = value.all_parts_input();
                 let mut index = 0;
                 let mut automatic = 1;
                 while index < bytes.len() {
@@ -464,10 +454,10 @@ impl Runtime {
                 Ok(Val::new(Kind::String(result)))
             }
             "int" => {
-                if matches!(value.kind(), Kind::Undefined) {
+                if value.is_undefined() {
                     return Ok(Val::int(0));
                 }
-                if !matches!(value.kind(), Kind::String(_)) {
+                if !value.is_string() {
                     return Ok(Val::int(value.integer()?));
                 }
                 let fallback = arg(&pos, &kw, "default", 1, Val::int(0));
@@ -511,7 +501,7 @@ impl Runtime {
                 Ok(result.map_or(fallback, Val::int))
             }
             "float" => {
-                if !matches!(value.kind(), Kind::String(_)) {
+                if !value.is_string() {
                     return Ok(Val::new(Kind::Float(value.number()?)));
                 }
                 let text = String::from_utf8(value.text())?;
@@ -526,7 +516,7 @@ impl Runtime {
                 ))
             }
             "abs" => {
-                if let Kind::Int(number) = value.kind() {
+                if let Some(number) = value.as_int() {
                     Ok(Val::int(number.checked_abs().ok_or_else(|| {
                         invalid("Jinja absolute integer overflow")
                     })?))
@@ -558,7 +548,7 @@ impl Runtime {
                     if index != 0 {
                         parts.extend(delimiter.parts());
                     }
-                    let item = if matches!(attribute_key.kind(), Kind::Undefined) {
+                    let item = if attribute_key.is_undefined() {
                         item.clone()
                     } else {
                         attribute(item, &attribute_key)
@@ -607,12 +597,12 @@ impl Runtime {
                 );
                 let mut keyed = Vec::new();
                 for item in values {
-                    let mut sort_key = if matches!(key.kind(), Kind::Undefined) {
+                    let mut sort_key = if key.is_undefined() {
                         item.clone()
                     } else {
                         attribute(&item, &key)
                     };
-                    if !sensitive && matches!(sort_key.kind(), Kind::String(_)) {
+                    if !sensitive && sort_key.is_string() {
                         let mut bytes = sort_key.text();
                         bytes.make_ascii_lowercase();
                         sort_key = Val::bytes(bytes, false);
@@ -652,7 +642,7 @@ impl Runtime {
                 let default = arg(&pos, &kw, "default", usize::MAX, Val::undefined());
                 let mut values = Vec::new();
                 for item in value.elements()? {
-                    let mapped = if matches!(key.kind(), Kind::Undefined) {
+                    let mapped = if key.is_undefined() {
                         let name = String::from_utf8(
                             pos.get(1)
                                 .ok_or_else(|| invalid("Jinja map needs an attribute or filter"))?
@@ -664,7 +654,7 @@ impl Runtime {
                     } else {
                         attribute(&item, &key)
                     };
-                    values.push(if matches!(mapped.kind(), Kind::Undefined) {
+                    values.push(if mapped.is_undefined() {
                         default.clone()
                     } else {
                         mapped
@@ -717,7 +707,7 @@ impl Runtime {
                 let key = arg(&pos, &kw, "attribute", 1, Val::undefined());
                 let mut total = arg(&pos, &kw, "start", 2, Val::int(0));
                 for item in value.elements()? {
-                    let item = if matches!(key.kind(), Kind::Undefined) {
+                    let item = if key.is_undefined() {
                         item
                     } else {
                         attribute(&item, &key)
@@ -729,19 +719,45 @@ impl Runtime {
             "get" => {
                 let key = pos.get(1).ok_or_else(|| invalid("Jinja get needs a key"))?;
                 let result = value.get(key, true);
-                Ok(if matches!(result.kind(), Kind::Undefined) {
+                Ok(if result.is_undefined() {
                     arg(&pos, &kw, "default", 2, Val::new(Kind::None))
                 } else {
                     result
                 })
             }
             "items" | "keys" | "values" | "dictsort" => {
-                if matches!(value.kind(), Kind::Undefined) {
+                if value.is_undefined() {
                     return Ok(Val::new(Kind::Array(Vec::new())));
                 }
                 value.mark();
-                let Kind::Object(mut values) = value.kind() else {
-                    return Err(invalid("Jinja object builtin needs an object"));
+                let mut values = {
+                    let borrowed = value.0.borrow();
+                    let Kind::Object(values) = &borrowed.kind else {
+                        return Err(invalid("Jinja object builtin needs an object"));
+                    };
+                    match name {
+                        "keys" => {
+                            return Ok(Val::new(Kind::Array(
+                                values.iter().map(|(key, _)| key.clone()).collect(),
+                            )));
+                        }
+                        "values" => {
+                            return Ok(Val::new(Kind::Array(
+                                values.iter().map(|(_, item)| item.clone()).collect(),
+                            )));
+                        }
+                        "items" => {
+                            return Ok(Val::new(Kind::Array(
+                                values
+                                    .iter()
+                                    .map(|(key, item)| {
+                                        Val::new(Kind::Tuple(vec![key.clone(), item.clone()]))
+                                    })
+                                    .collect(),
+                            )));
+                        }
+                        _ => values.clone(),
+                    }
                 };
                 if name == "dictsort" {
                     let sensitive =
@@ -756,7 +772,7 @@ impl Runtime {
                         let a = if by == b"key" { &a.0 } else { &a.1 };
                         let b = if by == b"key" { &b.0 } else { &b.1 };
                         let key = |value: &Val| {
-                            if !sensitive && matches!(value.kind(), Kind::String(_)) {
+                            if !sensitive && value.is_string() {
                                 let mut bytes = value.text();
                                 bytes.make_ascii_lowercase();
                                 Val::bytes(bytes, false)
@@ -800,7 +816,7 @@ impl Runtime {
             }
             "indent" => {
                 let width = arg(&pos, &kw, "width", 1, Val::int(4));
-                let indent = if matches!(width.kind(), Kind::String(_)) {
+                let indent = if width.is_string() {
                     width.text()
                 } else {
                     let count = width.integer()?;
@@ -861,29 +877,37 @@ impl Runtime {
         self.tick()?;
         value.mark();
         let other = args.first().cloned().unwrap_or_else(Val::undefined);
+        let borrowed = value.0.borrow();
         Ok(match name {
-            "defined" => !matches!(value.kind(), Kind::Undefined),
-            "undefined" => matches!(value.kind(), Kind::Undefined),
-            "none" => matches!(value.kind(), Kind::None),
-            "boolean" => matches!(value.kind(), Kind::Bool(_)),
-            "true" => matches!(value.kind(), Kind::Bool(true)),
-            "false" => matches!(value.kind(), Kind::Bool(false)),
-            "integer" => matches!(value.kind(), Kind::Int(_)),
-            "float" => matches!(value.kind(), Kind::Float(_)),
-            "number" => matches!(value.kind(), Kind::Int(_) | Kind::Float(_)),
-            "string" => matches!(value.kind(), Kind::String(_)),
-            "mapping" => matches!(value.kind(), Kind::Object(_)),
+            "defined" => !matches!(borrowed.kind, Kind::Undefined),
+            "undefined" => matches!(borrowed.kind, Kind::Undefined),
+            "none" => matches!(borrowed.kind, Kind::None),
+            "boolean" => matches!(borrowed.kind, Kind::Bool(_)),
+            "true" => matches!(borrowed.kind, Kind::Bool(true)),
+            "false" => matches!(borrowed.kind, Kind::Bool(false)),
+            "integer" => matches!(borrowed.kind, Kind::Int(_)),
+            "float" => matches!(borrowed.kind, Kind::Float(_)),
+            "number" => matches!(borrowed.kind, Kind::Int(_) | Kind::Float(_)),
+            "string" => matches!(borrowed.kind, Kind::String(_)),
+            "mapping" => matches!(borrowed.kind, Kind::Object(_)),
             "sequence" | "iterable" => matches!(
-                value.kind(),
+                borrowed.kind,
                 Kind::Undefined | Kind::Array(_) | Kind::Tuple(_) | Kind::String(_)
             ),
             "callable" => matches!(
-                value.kind(),
+                borrowed.kind,
                 Kind::Function(_) | Kind::Method(..) | Kind::Macro(..) | Kind::Caller(..)
             ),
-            "odd" => value.integer()? % 2 != 0,
-            "even" => value.integer()? % 2 == 0,
+            "odd" => {
+                drop(borrowed);
+                value.integer()? % 2 != 0
+            }
+            "even" => {
+                drop(borrowed);
+                value.integer()? % 2 == 0
+            }
             "divisibleby" => {
+                drop(borrowed);
                 let divisor = other.integer()?;
                 if divisor == 0 {
                     return Err(invalid("Jinja divisibleby zero"));
@@ -973,7 +997,7 @@ struct JsonOptions {
 impl JsonOptions {
     fn new(pos: &[Val], kw: &BTreeMap<String, Val>) -> Result<Self> {
         let indentation = arg(pos, kw, "indent", 1, Val::undefined());
-        let indent = if matches!(indentation.kind(), Kind::Undefined | Kind::None) {
+        let indent = if matches!(&indentation.0.borrow().kind, Kind::Undefined | Kind::None) {
             None
         } else {
             let value = indentation.integer()?;
@@ -983,7 +1007,7 @@ impl JsonOptions {
             Some(usize::try_from(value)?)
         };
         let separators = arg(pos, kw, "separators", usize::MAX, Val::undefined());
-        let (item, colon) = if matches!(separators.kind(), Kind::Undefined) {
+        let (item, colon) = if separators.is_undefined() {
             (
                 if indent.is_some() {
                     b",".to_vec()
@@ -1041,10 +1065,10 @@ fn json_bytes(value: &Val, options: &JsonOptions, depth: usize) -> Result<Vec<u8
     }
     value.mark();
     let mut output = Vec::new();
-    match value.kind() {
+    match &value.0.borrow().kind {
         Kind::Undefined => return Err(invalid("Jinja undefined is not JSON serializable")),
         Kind::None => output.extend(b"null"),
-        Kind::Bool(value) => output.extend(if value { &b"true"[..] } else { b"false" }),
+        Kind::Bool(value) => output.extend(if *value { &b"true"[..] } else { b"false" }),
         Kind::Int(_) | Kind::Float(_) => output.extend(value.text()),
         Kind::String(_) => output.extend(json_string(&value.text(), options.ascii)?),
         Kind::Array(values) | Kind::Tuple(values) => {
@@ -1067,12 +1091,18 @@ fn json_bytes(value: &Val, options: &JsonOptions, depth: usize) -> Result<Vec<u8
             }
             output.push(b']');
         }
-        Kind::Object(mut values) => {
-            if options.sort {
-                values.sort_by_key(|(a, _)| a.text());
-            }
+        Kind::Object(values) => {
+            let sorted;
+            let entries: &[(Val, Val)] = if options.sort {
+                let mut cloned = values.clone();
+                cloned.sort_by_key(|(a, _)| a.text());
+                sorted = cloned;
+                &sorted
+            } else {
+                values
+            };
             output.push(b'{');
-            for (index, (key, value)) in values.iter().enumerate() {
+            for (index, (key, value)) in entries.iter().enumerate() {
                 if index != 0 {
                     output.extend(&options.item);
                 }
@@ -1080,11 +1110,11 @@ fn json_bytes(value: &Val, options: &JsonOptions, depth: usize) -> Result<Vec<u8
                     output.push(b'\n');
                     output.resize(output.len() + indent * (depth + 1), b' ');
                 }
-                let key = match key.kind() {
+                let key = match &key.0.borrow().kind {
                     Kind::String(_) | Kind::Int(_) | Kind::Float(_) => key.text(),
                     Kind::None => b"null".to_vec(),
                     Kind::Bool(value) => {
-                        if value {
+                        if *value {
                             b"true".to_vec()
                         } else {
                             b"false".to_vec()
@@ -1097,7 +1127,7 @@ fn json_bytes(value: &Val, options: &JsonOptions, depth: usize) -> Result<Vec<u8
                 output.extend(&options.colon);
                 output.extend(json_bytes(value, options, depth + 1)?);
             }
-            if !values.is_empty()
+            if !entries.is_empty()
                 && let Some(indent) = options.indent
             {
                 output.push(b'\n');

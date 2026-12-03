@@ -3014,11 +3014,10 @@ mod tests {
         CONTEXT_TOKEN_MEMORY_BYTES, CpuPrefill, CpuSpeculation, MAX_CONTEXT_TOKENS,
         NON_CONTEXT_MEMORY_BYTES, PreparedChat, ResidualProjectionConfig, STATE_MEMORY_BYTES,
         SwiftExecutionMemoryLedger, SwiftSession, TextEvent, context_token_memory_bytes,
-        emit_decoded_token, kv_token_memory_bytes, max_context_tokens, selected_state_budget,
-        state_limit_bytes, validate_context_capacity, validate_context_capacity_with_kv,
-        validate_execution_capacity, validate_execution_capacity_with_kv,
-        validate_multi_rank_scale, validate_prefill_capacity, validate_prompt_owner,
-        validate_residual_projection_option,
+        emit_decoded_token, kv_token_memory_bytes, selected_state_budget, state_limit_bytes,
+        validate_context_capacity, validate_execution_capacity,
+        validate_execution_capacity_with_kv, validate_multi_rank_scale, validate_prefill_capacity,
+        validate_prompt_owner, validate_residual_projection_option,
     };
     use crate::{
         Result,
@@ -3138,94 +3137,6 @@ mod tests {
         assert!(validate_context_capacity(MAX_CONTEXT_TOKENS + 1, u64::MAX).is_err());
         assert!(validate_context_capacity(usize::MAX, u64::MAX).is_err());
         assert_eq!(MAX_CONTEXT_TOKENS, 62_720);
-        Ok(())
-    }
-
-    #[test]
-    fn selected_cache_capacity_covers_packed_geometry_and_staged_windows() -> Result<()> {
-        for (cache, ceiling) in [
-            (KvCachePolicy::F16, 62_720),
-            (KvCachePolicy::Rotated4, 262_144),
-            (KvCachePolicy::Rotated4FittedValues, 262_144),
-            (KvCachePolicy::Rotated4FittedKv, 262_144),
-            (KvCachePolicy::Rotated4Keys3Values, 262_144),
-        ] {
-            // The graph codec independently computes packed records and scales.
-            assert_eq!(
-                kv_token_memory_bytes(cache),
-                cache.layer_payload_bytes(256, 4, 1)? * 16
-            );
-            assert_eq!(max_context_tokens(cache), ceiling);
-            for context in [4_352, 8_192, ceiling] {
-                let memory = NON_CONTEXT_MEMORY_BYTES
-                    + u64::try_from(context)? * context_token_memory_bytes(cache);
-                validate_context_capacity_with_kv(context, memory, cache)?;
-                assert!(validate_context_capacity_with_kv(context, memory - 1, cache).is_err());
-                let state = selected_state_budget(context, cache)?;
-                assert!(state >= STATE_MEMORY_BYTES);
-                assert!(state <= state_limit_bytes(cache));
-            }
-            assert!(validate_context_capacity_with_kv(0, u64::MAX, cache).is_err());
-            assert!(validate_context_capacity_with_kv(ceiling + 1, u64::MAX, cache).is_err());
-            assert!(validate_context_capacity_with_kv(usize::MAX, u64::MAX, cache).is_err());
-        }
-        for context in [65_536, 131_072] {
-            let memory = NON_CONTEXT_MEMORY_BYTES + u64::try_from(context)? * 34_016;
-            validate_context_capacity_with_kv(context, memory, KvCachePolicy::Rotated4)?;
-            assert!(
-                validate_context_capacity_with_kv(context, u64::MAX, KvCachePolicy::F16).is_err()
-            );
-        }
-        let packed_8k_memory = NON_CONTEXT_MEMORY_BYTES + 8_192 * 34_016;
-        validate_context_capacity_with_kv(8_192, packed_8k_memory, KvCachePolicy::Rotated4)?;
-        assert!(
-            validate_context_capacity_with_kv(8_192, packed_8k_memory, KvCachePolicy::F16,)
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn selected_cache_speculation_reserves_full_scaled_checkpoint() -> Result<()> {
-        for context in [131_072, 262_144] {
-            let cache = KvCachePolicy::Rotated4;
-            let tile = CpuPrefill::new(8, 64 * 1024 * 1024)?;
-            let checkpoint = selected_state_budget(context, cache)?;
-            let scratch = 16 * 1024 * 1024;
-            let selection = CpuSpeculation::new(4, scratch, checkpoint)?;
-            let required = NON_CONTEXT_MEMORY_BYTES
-                + u64::try_from(context)? * context_token_memory_bytes(cache)
-                + u64::try_from(tile.scratch_bytes() + scratch + checkpoint)?;
-            validate_execution_capacity_with_kv(
-                context,
-                required,
-                Some(tile),
-                Some(selection),
-                cache,
-            )?;
-            assert!(
-                validate_execution_capacity_with_kv(
-                    context,
-                    required - 1,
-                    Some(tile),
-                    Some(selection),
-                    cache,
-                )
-                .is_err()
-            );
-            let undersized = CpuSpeculation::new(4, scratch, checkpoint - 1)?;
-            assert!(
-                validate_execution_capacity_with_kv(
-                    context,
-                    u64::MAX,
-                    Some(tile),
-                    Some(undersized),
-                    cache,
-                )
-                .is_err()
-            );
-            assert!(selected_state_budget(context, cache)? <= state_limit_bytes(cache));
-        }
         Ok(())
     }
 

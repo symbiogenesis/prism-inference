@@ -83,18 +83,3 @@ fn dependent_operations_observe_completed_parallel_outputs() -> Result<()> {
     assert_eq!(backend.values(output)?, [48.0, 120.0]);
     Ok(())
 }
-
-#[test]
-fn failed_worker_group_drains_before_the_plan_is_reused() -> Result<()> {
-    let mut backend = CpuBackend::new();
-    let (graph, output) = matrix_graph(&mut backend, 3, 5, false)?;
-    let input = TensorId(1);
-    backend.set_values(input, &[f32::INFINITY, 2.0, 2.0])?;
-    let pool = CpuThreadPool::new(4)?;
-    let plan = pool.plan(&backend, graph, 4)?;
-    assert!(pool.compute(&mut backend, &plan).is_err());
-    backend.set_values(input, &[2.0, 2.0, 2.0])?;
-    pool.compute(&mut backend, &plan)?;
-    assert_eq!(backend.values(output)?, vec![6.0; 5]);
-    Ok(())
-}

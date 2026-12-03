@@ -301,6 +301,23 @@ impl RowParallelism {
         check()
     }
 
+    /// Release-bundle control entry point for [`RowParallelism`] tile dispatch.
+    ///
+    /// # Errors
+    /// Returns any geometry, feature, cancellation, or row callback error from tile execution.
+    #[doc(hidden)]
+    pub fn fill_tile_for_control<const TOKENS: usize>(
+        &self,
+        data: &[u8],
+        row_bytes: usize,
+        outputs: &mut [Vec<f32>],
+        decoded_blocks: &mut u64,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+        dot: impl Fn(&[u8], &mut u64) -> Result<[f32; TOKENS]> + Sync,
+    ) -> Result<()> {
+        self.fill_tile(data, row_bytes, outputs, decoded_blocks, check, dot)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,

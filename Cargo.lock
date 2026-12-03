@@ -154,9 +154,9 @@ version = "0.1.16"
 
 [[package]]
 name = "bonsai-windows-credentials"
-version = "0.1.12"
+version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba30473f2830f6ae31e93f1196626b94dc43136c950920367dd5efb38dab188d"
+checksum = "a901d51ca040a0eed3ab00d9d5dbe5c660a50ab8113bae89ccb630508280bed3"
 dependencies = [
  "bonsai-native-hash",
  "hex",
@@ -167,11 +167,12 @@ dependencies = [
 
 [[package]]
 name = "bonsai-windows-process"
-version = "0.1.10"
+version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe9be95f14ccbac4d1c413ae71fe94b30db6d0e2646d5f4f857db512f7fd775a"
+checksum = "54db0096b360aa12f88dd6bcc352829b676611951d4f87b0744b32fe780e83ad"
 dependencies = [
  "hex",
+ "tracelogging",
  "windows-sys",
 ]
 
@@ -1109,6 +1110,21 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "tracelogging"
+version = "1.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0015caf14cad7613b7bbbb9ee44399ad9a694307be545d8af4e2711178e547e"
+dependencies = [
+ "tracelogging_macros",
+]
+
+[[package]]
+name = "tracelogging_macros"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95e2d891464ff33bc1814c4cbbb251bae7800458b1efdb6ac8b7c01ee6382563"
 
 [[package]]
 name = "typenum"

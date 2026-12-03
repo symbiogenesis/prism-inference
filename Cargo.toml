@@ -151,8 +151,8 @@ bonsai-native-hash = { version = "=0.1.17", path = "tools/native-hash" }
 bonsai-neon-dot = { version = "=0.1.20", path = "tools/neon-dot" }
 bonsai-prism = { version = "=0.1.19", path = "tools/prism" }
 bonsai-ternary = { version = "=0.1.16", path = "tools/ternary" }
-bonsai-windows-credentials = "=0.1.12"
-bonsai-windows-process = "=0.1.10"
+bonsai-windows-credentials = "=0.1.13"
+bonsai-windows-process = "=0.1.11"
 hex = "=0.4.3"
 serde = "=1.0.229"
 serde_json = "=1.0.154"

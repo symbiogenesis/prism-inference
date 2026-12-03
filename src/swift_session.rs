@@ -1002,6 +1002,7 @@ pub struct SwiftSession {
     secondary_adapter_storage_bytes: Option<usize>,
     residual_projection_sha256: Option<String>,
     residual_projection_is_v2: bool,
+    residual_projection_default_norm_preserving: bool,
     runtime: Runtime<Qwen35>,
     chat: SwiftChatSession,
     vocabulary: Vocabulary,
@@ -1460,6 +1461,8 @@ impl SwiftSession {
             residual_projection,
         )?;
         let residual_projection_is_v2 = decoder.residual_projection_is_v2();
+        let residual_projection_default_norm_preserving =
+            decoder.residual_projection_default_norm_preserving();
         decoder.set_row_parallelism(parallelism);
         if let Some(prefill) = cpu_prefill {
             decoder = decoder.with_tiled_prefill(prefill.tokens, prefill.scratch_bytes)?;
@@ -1495,6 +1498,7 @@ impl SwiftSession {
             secondary_adapter_storage_bytes,
             residual_projection_sha256,
             residual_projection_is_v2,
+            residual_projection_default_norm_preserving,
             runtime,
             chat,
             vocabulary,
@@ -1593,6 +1597,18 @@ impl SwiftSession {
     #[must_use]
     pub fn residual_projection_sha256(&self) -> Option<&str> {
         self.residual_projection_sha256.as_deref()
+    }
+
+    /// Returns `true` when the loaded residual projection is a v2 `SB2STR02` bundle.
+    #[must_use]
+    pub const fn residual_projection_is_v2(&self) -> bool {
+        self.residual_projection_is_v2
+    }
+
+    /// Returns the bundle header's default `norm_preserving` flag (`false` for v1 or absent).
+    #[must_use]
+    pub const fn residual_projection_default_norm_preserving(&self) -> bool {
+        self.residual_projection_default_norm_preserving
     }
 
     /// Active runtime residual-projection configuration, when a direction vector is loaded.

@@ -111,6 +111,22 @@ pub(crate) fn parse_canonical_request(
     has_multi_rank: bool,
     has_residual_projection: bool,
 ) -> Result<CanonicalRequest<'_>, Rejection> {
+    parse_canonical_request_with_residual_defaults(
+        value,
+        has_multi_rank,
+        has_residual_projection,
+        false,
+        false,
+    )
+}
+
+pub(crate) fn parse_canonical_request_with_residual_defaults(
+    value: &serde_json::Value,
+    has_multi_rank: bool,
+    has_residual_projection: bool,
+    default_norm_preserving: bool,
+    residual_projection_is_v2: bool,
+) -> Result<CanonicalRequest<'_>, Rejection> {
     let messages = value.get("messages").ok_or(Rejection::ChatSchema)?;
     let kwargs = value
         .get("chat_template_kwargs")
@@ -132,7 +148,12 @@ pub(crate) fn parse_canonical_request(
         .and_then(|n| usize::try_from(n).ok())
         .ok_or(Rejection::CompletionLimit)?;
     let multi_rank_scale = parse_adapter_scales(value, has_multi_rank)?;
-    let residual_projection = parse_residual_projection(value, has_residual_projection)?;
+    let residual_projection = parse_residual_projection(
+        value,
+        has_residual_projection,
+        default_norm_preserving,
+        residual_projection_is_v2,
+    )?;
     let speculative_max_draft = parse_speculative_max_draft(value)?;
     let defaults = SwiftSamplerConfig::default();
     let top_k = match value.get("top_k") {
@@ -218,10 +239,12 @@ pub fn prepare(session: &SwiftSession, pending: PendingChat) -> Result<NativeCha
     let admitted = pending.admit_with_context(session.context_tokens(), |body| {
         let value: serde_json::Value =
             serde_json::from_slice(body).map_err(|_| Rejection::ChatSchema)?;
-        let request = parse_canonical_request(
+        let request = parse_canonical_request_with_residual_defaults(
             &value,
             session.secondary_adapter_identity().is_some(),
             session.residual_projection_sha256().is_some(),
+            session.residual_projection_default_norm_preserving(),
+            session.residual_projection_is_v2(),
         )?;
         let options = SwiftRequestOptions {
             enable_thinking: request.enable_thinking,
@@ -282,6 +305,8 @@ pub(crate) fn parse_adapter_scales(
 fn parse_residual_projection(
     value: &serde_json::Value,
     has_residual_projection: bool,
+    default_norm_preserving: bool,
+    residual_projection_is_v2: bool,
 ) -> Result<Option<ResidualProjectionConfig>, Rejection> {
     let Some(raw) = value.get("residual_projection") else {
         return Ok(has_residual_projection.then_some(ResidualProjectionConfig::disabled()));
@@ -304,7 +329,7 @@ fn parse_residual_projection(
         return Err(Rejection::ChatSchema);
     }
     let norm_preserving = match obj.get("norm_preserving") {
-        None => false,
+        None => default_norm_preserving,
         Some(flag) => flag.as_bool().ok_or(Rejection::ChatSchema)?,
     };
     let parse_layer = |key: &str| -> Result<Option<usize>, Rejection> {
@@ -324,6 +349,9 @@ fn parse_residual_projection(
     let layer_min = parse_layer("layer_min")?;
     let layer_max = parse_layer("layer_max")?;
     let threshold = parse_threshold_value(obj.get("threshold"))?;
+    if residual_projection_is_v2 && threshold.is_some() {
+        return Err(Rejection::ChatSchema);
+    }
     let cfg = ResidualProjectionConfig {
         alpha: scale,
         norm_preserving,
@@ -656,7 +684,7 @@ mod tests {
             })
         ));
 
-        let mut with_null_tau = base;
+        let mut with_null_tau = base.clone();
         with_null_tau["residual_projection"] = json!({"scale": 1.0, "threshold": null});
         assert!(matches!(
             parse_canonical_request(&with_null_tau, false, true),
@@ -665,6 +693,35 @@ mod tests {
                 threshold: None,
                 ..super::ResidualProjectionConfig::default()
             })
+        ));
+
+        let mut omitted_np = base.clone();
+        omitted_np["residual_projection"] = json!({"scale": 1.0});
+        assert!(matches!(
+            super::parse_canonical_request_with_residual_defaults(&omitted_np, false, true, true, true),
+            Ok(ref req) if req.residual_projection == Some(super::ResidualProjectionConfig {
+                alpha: 1.0,
+                norm_preserving: true,
+                ..super::ResidualProjectionConfig::default()
+            })
+        ));
+
+        let mut explicit_false_np = base;
+        explicit_false_np["residual_projection"] = json!({"scale": 1.0, "norm_preserving": false});
+        assert!(matches!(
+            super::parse_canonical_request_with_residual_defaults(&explicit_false_np, false, true, true, true),
+            Ok(ref req) if req.residual_projection == Some(super::ResidualProjectionConfig {
+                alpha: 1.0,
+                norm_preserving: false,
+                ..super::ResidualProjectionConfig::default()
+            })
+        ));
+
+        assert!(matches!(
+            super::parse_canonical_request_with_residual_defaults(
+                &with_tau, false, true, true, true
+            ),
+            Err(Rejection::ChatSchema)
         ));
     }
 }

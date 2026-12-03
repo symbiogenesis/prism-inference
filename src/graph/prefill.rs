@@ -1413,20 +1413,19 @@ impl Qwen35 {
                     }
                 }
             }
-            if let Some(proj) = &self.residual_projection
-                && !proj.is_bundle_v2()
-                && self.residual_projection_config.applies_to_embedding()
-            {
-                let alpha = self.residual_projection_config.alpha;
-                let norm_preserving = self.residual_projection_config.norm_preserving;
-                let threshold = self.residual_projection_config.threshold;
-                for hidden in &mut tile.hidden[..count] {
-                    proj.apply_in_place_with_threshold(hidden, alpha, norm_preserving, threshold)?;
-                }
+            let base_decode_step = self.active_decode_step();
+            for (row_idx, hidden) in tile.hidden[..count].iter_mut().enumerate() {
+                Self::apply_embedding_residual_projection_with(
+                    self.residual_projection.as_ref(),
+                    self.residual_projection_config,
+                    hidden,
+                    base_decode_step.map(|step| step + row_idx),
+                )?;
             }
             return Ok(());
         }
-        for (token, hidden) in tokens.iter().zip(&mut tile.hidden) {
+        let base_decode_step = self.active_decode_step();
+        for (row_idx, (token, hidden)) in tokens.iter().zip(&mut tile.hidden).enumerate() {
             check()?;
             self.embedding.row_into(
                 usize::try_from(*token)?,
@@ -1438,17 +1437,12 @@ impl Qwen35 {
                     .rotate_with_parallelism(hidden, tile.projector.row_parallelism())?;
                 self.transforms.sign(hidden);
             }
-            if let Some(proj) = &self.residual_projection
-                && !proj.is_bundle_v2()
-                && self.residual_projection_config.applies_to_embedding()
-            {
-                proj.apply_in_place_with_threshold(
-                    hidden,
-                    self.residual_projection_config.alpha,
-                    self.residual_projection_config.norm_preserving,
-                    self.residual_projection_config.threshold,
-                )?;
-            }
+            Self::apply_embedding_residual_projection_with(
+                self.residual_projection.as_ref(),
+                self.residual_projection_config,
+                hidden,
+                base_decode_step.map(|step| step + row_idx),
+            )?;
         }
         Ok(())
     }

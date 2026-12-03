@@ -23,7 +23,7 @@ use crate::kernels::{
 };
 use crate::model::lora::{
     MultiRankAdapter, ResidualProjection, ResidualProjectionConfig, ResidualProjectionSite,
-    Scratch as AdapterScratch,
+    ResidualSteeringBundle, Scratch as AdapterScratch,
 };
 use crate::model::{Model, Tensor};
 use crate::{Decoder, Result, invalid};
@@ -3285,6 +3285,15 @@ impl Qwen35 {
             .is_some_and(ResidualProjection::is_bundle_v2)
     }
 
+    /// Returns `true` when the attached v2 `SB2STR02` bundle sets `default_norm_preserving`.
+    #[must_use]
+    pub fn residual_projection_default_norm_preserving(&self) -> bool {
+        self.residual_projection
+            .as_ref()
+            .and_then(ResidualProjection::bundle)
+            .is_some_and(ResidualSteeringBundle::default_norm_preserving)
+    }
+
     /// Consumes an empty decoder and attaches a verified runtime [`ResidualProjection`].
     ///
     /// Preserves checkpoints isolation by binding the direction digest and validated
@@ -5114,32 +5123,59 @@ impl Qwen35 {
         })
     }
 
-    fn embed_token_hidden(&mut self, token_idx: usize) -> Result<()> {
-        let hidden = &mut self.workspace.hidden;
-        self.embedding.row_into(
-            token_idx,
-            hidden,
-            &mut self.workspace.projection.trellis.tmp,
-        )?;
-        if self.transforms.inverse_embedding {
-            self.transforms.rotate_with_parallelism(
-                hidden,
-                self.workspace.projection.matvec.row_parallelism(),
-            )?;
-            self.transforms.sign(hidden);
-        }
-        if let Some(proj) = &self.residual_projection
-            && !proj.is_bundle_v2()
-            && self.residual_projection_config.applies_to_embedding()
+    pub(super) fn apply_embedding_residual_projection_with(
+        residual_projection: Option<&ResidualProjection>,
+        config: ResidualProjectionConfig,
+        hidden: &mut [f32],
+        decode_step: Option<usize>,
+    ) -> Result<()> {
+        if let Some(proj) = residual_projection
+            && config.applies_to_embedding()
         {
-            proj.apply_in_place_with_threshold(
-                hidden,
-                self.residual_projection_config.alpha,
-                self.residual_projection_config.norm_preserving,
-                self.residual_projection_config.threshold,
-            )?;
+            if let Some(bundle) = proj.bundle() {
+                bundle.apply_layer_in_place(
+                    0,
+                    ResidualProjectionSite::TokenEmbd,
+                    hidden,
+                    config.alpha,
+                    config.norm_preserving,
+                    decode_step,
+                )?;
+            } else {
+                proj.apply_in_place_with_threshold(
+                    hidden,
+                    config.alpha,
+                    config.norm_preserving,
+                    config.threshold,
+                )?;
+            }
         }
         Ok(())
+    }
+
+    fn embed_token_hidden(&mut self, token_idx: usize) -> Result<()> {
+        let decode_step = self.active_decode_step();
+        {
+            let hidden = &mut self.workspace.hidden;
+            self.embedding.row_into(
+                token_idx,
+                hidden,
+                &mut self.workspace.projection.trellis.tmp,
+            )?;
+            if self.transforms.inverse_embedding {
+                self.transforms.rotate_with_parallelism(
+                    hidden,
+                    self.workspace.projection.matvec.row_parallelism(),
+                )?;
+                self.transforms.sign(hidden);
+            }
+        }
+        Self::apply_embedding_residual_projection_with(
+            self.residual_projection.as_ref(),
+            self.residual_projection_config,
+            &mut self.workspace.hidden,
+            decode_step,
+        )
     }
 
     /// Ingest a spatially gridded sequence of projected vision patch embeddings
@@ -13856,6 +13892,191 @@ mod tests {
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>(),
             step2_w.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies v2 TokenEmbd site bit application, bit-exact bypass when unset, adaptive withdrawal, and default_norm_preserving."
+    )]
+    fn qwen35_residual_projection_v2_token_embd_site_bit_and_norm_preserving_default() -> Result<()>
+    {
+        use crate::model::lora::{
+            ResidualProjection, ResidualProjectionConfig, ResidualProjectionSites,
+            ResidualSteeringBundle, ResidualSteeringEntry,
+        };
+
+        let emb = 32_usize;
+        let mut d0 = vec![0.0_f32; emb];
+        d0[0] = 1.0;
+
+        let embd_sites = ResidualProjectionSites {
+            token_embd: true,
+            attn_output: false,
+            ssm_out: false,
+            ffn_down: false,
+        };
+        let ffn_only_sites = ResidualProjectionSites {
+            token_embd: false,
+            attn_output: false,
+            ssm_out: false,
+            ffn_down: true,
+        };
+
+        let make_proj = |sites: ResidualProjectionSites,
+                         default_np: bool,
+                         withdrawal_tokens: u32|
+         -> Result<ResidualProjection> {
+            let entry = ResidualSteeringEntry::new(
+                0,
+                sites,
+                false,
+                vec![1.0],
+                vec![0.0],
+                vec![d0.clone()],
+                None,
+            )?;
+            let bundle = ResidualSteeringBundle::from_entries(
+                emb,
+                4,
+                default_np,
+                withdrawal_tokens,
+                vec![entry],
+            )?;
+            ResidualProjection::from_bytes_auto(&bundle.to_bytes()?, emb, 4)
+        };
+
+        let embd_proj = make_proj(embd_sites, true, 2)?;
+        let ffn_proj = make_proj(ffn_only_sites, false, 0)?;
+        let cfg = ResidualProjectionConfig {
+            alpha: 1.0,
+            norm_preserving: true,
+            ..ResidualProjectionConfig::disabled()
+        };
+
+        let (m_base, _) = build_four_layer_trellis_test_models(false)?;
+        let (m_embd, _) = build_four_layer_trellis_test_models(false)?;
+        let (m_tiled, _) = build_four_layer_trellis_test_models(false)?;
+        let (m_ffn, _) = build_four_layer_trellis_test_models(false)?;
+
+        let mut base_dec = super::Qwen35::with_adapters_and_kv(
+            m_base,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?;
+        let mut embd_dec = super::Qwen35::with_adapters_and_kv(
+            m_embd,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(embd_proj.clone(), cfg)?;
+        let mut ffn_dec = super::Qwen35::with_adapters_and_kv(
+            m_ffn,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(
+            ffn_proj,
+            ResidualProjectionConfig {
+                norm_preserving: false,
+                ..cfg
+            },
+        )?;
+
+        assert!(!base_dec.residual_projection_default_norm_preserving());
+        assert!(embd_dec.residual_projection_default_norm_preserving());
+        assert!(!ffn_dec.residual_projection_default_norm_preserving());
+
+        // 1. Embedding lookup with TokenEmbd bit 0 unset bypasses embedding residual bit-exactly;
+        //    with TokenEmbd bit 0 set steers embedding residual and matches tiled prefill.
+        base_dec.embed_token_hidden(5)?;
+        ffn_dec.embed_token_hidden(5)?;
+        embd_dec.embed_token_hidden(5)?;
+        assert_eq!(
+            base_dec
+                .workspace
+                .hidden
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            ffn_dec
+                .workspace
+                .hidden
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_ne!(
+            base_dec
+                .workspace
+                .hidden
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            embd_dec
+                .workspace
+                .hidden
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+
+        let mut tiled_base = super::Qwen35::with_adapters_and_kv(
+            m_tiled,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(embd_proj, cfg)?;
+        let scratch = tiled_base.tiled_prefill_scratch_bytes(8)?;
+        tiled_base = tiled_base.with_tiled_prefill(8, scratch)?;
+        let vscratch = tiled_base.tiled_verification_scratch_bytes()?;
+        let mut tiled_dec = tiled_base.with_tiled_verification(vscratch)?;
+
+        let prompt = [1_u32, 5, 19];
+        let mut seq_rows = Vec::with_capacity(prompt.len());
+        for &tok in &prompt {
+            seq_rows.push(crate::Decoder::evaluate(&mut embd_dec, tok)?);
+        }
+        let mut tiled_rows = vec![Vec::new(); prompt.len()];
+        tiled_dec.evaluate_verification_block(&prompt, &mut tiled_rows, &|| Ok(()))?;
+        for (tok_idx, (seq_row, tiled_row)) in seq_rows.iter().zip(tiled_rows.iter()).enumerate() {
+            for (i, (&s, &t)) in seq_row.iter().zip(tiled_row.iter()).enumerate() {
+                assert!(
+                    (s - t).abs() <= 1e-3,
+                    "v2 TokenEmbd tok_idx={tok_idx} logit={i}: seq={s} vs tiled={t}"
+                );
+            }
+        }
+
+        // 2. Adaptive withdrawal also gates TokenEmbd bit 0 when decode_step >= withdrawal_tokens.
+        crate::Decoder::reset(&mut base_dec)?;
+        crate::Decoder::reset(&mut embd_dec)?;
+        embd_dec.set_decode_step(Some(2));
+        let base_withdrawn = crate::Decoder::evaluate(&mut base_dec, 5)?;
+        let embd_withdrawn = crate::Decoder::evaluate(&mut embd_dec, 5)?;
+        assert_eq!(
+            base_withdrawn
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            embd_withdrawn
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
         );
         Ok(())
     }

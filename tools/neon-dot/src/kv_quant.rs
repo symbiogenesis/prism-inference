@@ -5,6 +5,9 @@
 //! callers separately. Consumers decode only four coordinates at a time and
 //! never construct an expanded cache. Both Snapdragon X1 and X2 use this same
 //! runtime-detected 128-bit NEON path; no optional ISA or speed claim is assumed.
+//! Native key dots use binary64 fused multiply-add. The product of two finite
+//! binary32 operands is exact in binary64, including products of subnormals,
+//! so fusion preserves each lane's ordered sum and the final reduction.
 
 const DIMENSION: usize = 256;
 
@@ -2624,10 +2627,10 @@ fn portable_hadamard(values: &mut [f32; DIMENSION]) {
 mod native {
     use core::arch::aarch64::{
         float32x4_t, float32x4x4_t, float64x2_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x4_t,
-        uint32x4_t, vabdq_f32, vaddq_f32, vaddq_f64, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32,
-        vbslq_f32, vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcltq_f32, vcltq_u32, vcombine_u16,
+        uint32x4_t, vabdq_f32, vaddq_f32, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32, vbslq_f32,
+        vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcltq_f32, vcltq_u32, vcombine_u16,
         vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f64,
-        vdupq_laneq_f32, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u32, vdupq_n_u64,
+        vdupq_laneq_f32, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u32, vdupq_n_u64, vfmaq_f64,
         vget_high_u16, vget_low_f32, vget_low_u16, vld1_u8, vld1q_f32, vld1q_f64, vld1q_s32,
         vld1q_u8, vld1q_u8_x2, vld1q_u8_x4, vld3q_u8, vld4q_f32, vmaxvq_u32, vminq_u32, vminvq_u32,
         vmovl_u8, vmovl_u16, vmulq_f32, vmulq_f64, vmulq_u32, vorrq_u8, vorrq_u32, vqmovn_u16,
@@ -2894,10 +2897,12 @@ mod native {
         for head in 0..G {
             // SAFETY: callers only pass base offsets where base + 4 <= DIMENSION.
             let query = unsafe { vld1q_f32(queries[head][base..].as_ptr()) };
-            let low = vmulq_f64(values_low, vcvt_f64_f32(vget_low_f32(query)));
-            let high = vmulq_f64(values_high, vcvt_high_f64_f32(query));
-            low_sums[head] = vaddq_f64(low_sums[head], low);
-            high_sums[head] = vaddq_f64(high_sums[head], high);
+            low_sums[head] = vfmaq_f64(
+                low_sums[head],
+                values_low,
+                vcvt_f64_f32(vget_low_f32(query)),
+            );
+            high_sums[head] = vfmaq_f64(high_sums[head], values_high, vcvt_high_f64_f32(query));
         }
     }
 
@@ -3207,8 +3212,8 @@ mod native {
         let values_high = vcvt_high_f64_f32(values);
         for h in 0..H {
             let [q_lo, q_hi] = widened_tile[head_start + h];
-            low_sums[h] = vaddq_f64(low_sums[h], vmulq_f64(values_low, q_lo));
-            high_sums[h] = vaddq_f64(high_sums[h], vmulq_f64(values_high, q_hi));
+            low_sums[h] = vfmaq_f64(low_sums[h], values_low, q_lo);
+            high_sums[h] = vfmaq_f64(high_sums[h], values_high, q_hi);
         }
     }
 
@@ -3452,11 +3457,11 @@ mod native {
         let values_high = vcvt_high_f64_f32(values);
         for head in 0..G {
             let [q0_lo, q0_hi] = widened0_tile[head];
-            low0[head] = vaddq_f64(low0[head], vmulq_f64(values_low, q0_lo));
-            high0[head] = vaddq_f64(high0[head], vmulq_f64(values_high, q0_hi));
+            low0[head] = vfmaq_f64(low0[head], values_low, q0_lo);
+            high0[head] = vfmaq_f64(high0[head], values_high, q0_hi);
             let [q1_lo, q1_hi] = widened1_tile[head];
-            low1[head] = vaddq_f64(low1[head], vmulq_f64(values_low, q1_lo));
-            high1[head] = vaddq_f64(high1[head], vmulq_f64(values_high, q1_hi));
+            low1[head] = vfmaq_f64(low1[head], values_low, q1_lo);
+            high1[head] = vfmaq_f64(high1[head], values_high, q1_hi);
         }
     }
 
@@ -3715,8 +3720,8 @@ mod native {
                 let values_low = vcvt_f64_f32(vget_low_f32(values));
                 let values_high = vcvt_high_f64_f32(values);
                 let [q_lo, q_hi] = cache.widened[tile_idx][head];
-                low = vaddq_f64(low, vmulq_f64(values_low, q_lo));
-                high = vaddq_f64(high, vmulq_f64(values_high, q_hi));
+                low = vfmaq_f64(low, values_low, q_lo);
+                high = vfmaq_f64(high, values_high, q_hi);
             }
             reduce_pair_lane(low, high)
         })
@@ -3752,8 +3757,8 @@ mod native {
                 let values_low = vcvt_f64_f32(vget_low_f32(values));
                 let values_high = vcvt_high_f64_f32(values);
                 let [q_lo, q_hi] = cache.widened0[tile_idx][head];
-                low = vaddq_f64(low, vmulq_f64(values_low, q_lo));
-                high = vaddq_f64(high, vmulq_f64(values_high, q_hi));
+                low = vfmaq_f64(low, values_low, q_lo);
+                high = vfmaq_f64(high, values_high, q_hi);
             }
             reduce_pair_lane(low, high)
         });
@@ -3764,8 +3769,8 @@ mod native {
                 let values_low = vcvt_f64_f32(vget_low_f32(values));
                 let values_high = vcvt_high_f64_f32(values);
                 let [q_lo, q_hi] = cache.widened1[tile_idx][head];
-                low = vaddq_f64(low, vmulq_f64(values_low, q_lo));
-                high = vaddq_f64(high, vmulq_f64(values_high, q_hi));
+                low = vfmaq_f64(low, values_low, q_lo);
+                high = vfmaq_f64(high, values_high, q_hi);
             }
             reduce_pair_lane(low, high)
         });
@@ -3802,8 +3807,8 @@ mod native {
                 let values_low = vcvt_f64_f32(vget_low_f32(values));
                 let values_high = vcvt_high_f64_f32(values);
                 let [q_lo, q_hi] = cache.widened1[tile_idx][head];
-                low = vaddq_f64(low, vmulq_f64(values_low, q_lo));
-                high = vaddq_f64(high, vmulq_f64(values_high, q_hi));
+                low = vfmaq_f64(low, values_low, q_lo);
+                high = vfmaq_f64(high, values_high, q_hi);
             }
             reduce_pair_lane(low, high)
         })
@@ -4004,18 +4009,18 @@ mod native {
             let q2_lo = q_tile[head_start + 2][0];
             for r in 0..R {
                 let v_lo = widened_strip[r][tile][0];
-                ls[r][0] = vaddq_f64(ls[r][0], vmulq_f64(v_lo, q0_lo));
-                ls[r][1] = vaddq_f64(ls[r][1], vmulq_f64(v_lo, q1_lo));
-                ls[r][2] = vaddq_f64(ls[r][2], vmulq_f64(v_lo, q2_lo));
+                ls[r][0] = vfmaq_f64(ls[r][0], v_lo, q0_lo);
+                ls[r][1] = vfmaq_f64(ls[r][1], v_lo, q1_lo);
+                ls[r][2] = vfmaq_f64(ls[r][2], v_lo, q2_lo);
             }
             let q0_hi = q_tile[head_start][1];
             let q1_hi = q_tile[head_start + 1][1];
             let q2_hi = q_tile[head_start + 2][1];
             for r in 0..R {
                 let v_hi = widened_strip[r][tile][1];
-                hs[r][0] = vaddq_f64(hs[r][0], vmulq_f64(v_hi, q0_hi));
-                hs[r][1] = vaddq_f64(hs[r][1], vmulq_f64(v_hi, q1_hi));
-                hs[r][2] = vaddq_f64(hs[r][2], vmulq_f64(v_hi, q2_hi));
+                hs[r][0] = vfmaq_f64(hs[r][0], v_hi, q0_hi);
+                hs[r][1] = vfmaq_f64(hs[r][1], v_hi, q1_hi);
+                hs[r][2] = vfmaq_f64(hs[r][2], v_hi, q2_hi);
             }
         }
         *low_sums = ls;
@@ -7262,6 +7267,67 @@ mod native {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn packed_key_fused_dots_match_separate_binary64_accumulation() {
+            use super::super::{
+                DIMENSION, pack_codes, portable_dot_group, portable_dot_group_pair,
+            };
+
+            if !std::arch::is_aarch64_feature_detected!("neon") {
+                return;
+            }
+            let centroids = [
+                f32::MAX,
+                -f32::MAX,
+                -0.0,
+                0.0,
+                f32::from_bits(1),
+                -f32::from_bits(1),
+                f32::MIN_POSITIVE,
+                -f32::MIN_POSITIVE,
+                -1.123_456_7,
+                81.625,
+                -37.375,
+                17.125,
+                0.5,
+                -0.125,
+                2.25,
+                -4.5,
+            ];
+            let queries: [[f32; DIMENSION]; 6] = std::array::from_fn(|head| {
+                std::array::from_fn(|index| centroids[(index * 13 + index / 4 + head) % 16])
+            });
+            let first: [&[f32; DIMENSION]; 6] = std::array::from_fn(|head| &queries[head]);
+            let second: [&[f32; DIMENSION]; 6] = std::array::from_fn(|head| &queries[5 - head]);
+            for bits in [3_u8, 4] {
+                let mask = (1_u8 << bits) - 1;
+                let codes = std::array::from_fn(|index: usize| index.to_le_bytes()[0] & mask);
+                let mut storage = [0; DIMENSION / 2];
+                let packed = &mut storage[..DIMENSION * usize::from(bits) / 8];
+                assert!(pack_codes(&codes, bits, packed));
+
+                let expected = portable_dot_group(packed, bits, &centroids, &first);
+                let cache = super::prepare_group_scan_cache(bits, &centroids, &first);
+                assert_eq!(
+                    super::dot_group(packed, bits, &centroids, &first).map(f64::to_bits),
+                    expected.map(f64::to_bits),
+                );
+                assert_eq!(
+                    super::dot_group_cached(packed, bits, &cache).map(f64::to_bits),
+                    expected.map(f64::to_bits),
+                );
+                let expected = portable_dot_group_pair(packed, bits, &centroids, &first, &second);
+                let cache = super::prepare_pair_scan_cache(bits, &centroids, &first, &second);
+                let actual = super::dot_group_pair_cached(packed, bits, &cache);
+                assert_eq!(actual.0.map(f64::to_bits), expected.0.map(f64::to_bits));
+                assert_eq!(actual.1.map(f64::to_bits), expected.1.map(f64::to_bits));
+                assert_eq!(
+                    super::dot_group_pair_second_cached(packed, bits, &cache).map(f64::to_bits),
+                    expected.1.map(f64::to_bits),
+                );
+            }
+        }
+
         #[test]
         fn four_bit_lookup_preserves_every_nibble_lane_and_centroid_bits() {
             if !std::arch::is_aarch64_feature_detected!("neon") {

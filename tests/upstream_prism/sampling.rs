@@ -7,6 +7,7 @@
 //! filters and distribution sampling. The original performance path is a
 //! separate CI-only entry and never contributes to correctness results.
 
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::ffi::OsStr;
 
 use serde_json::{Value, json};
@@ -180,7 +181,7 @@ fn runtime_handle(action: &Value, name: &str) -> Result<u32> {
 
 fn runtime_snapshot(
     action: &Value,
-    candidates: &std::collections::BTreeMap<u32, RuntimeCandidates>,
+    candidates: &BTreeMap<u32, RuntimeCandidates>,
 ) -> Result<Value> {
     exact_fields(action, &["Kind", "Candidates"])?;
     let value = candidates
@@ -190,9 +191,7 @@ fn runtime_snapshot(
     Ok(json!({"Data":data,"Size":data.len(),"Selected":value.selected(),"Sorted":value.sorted()}))
 }
 
-fn runtime_check_retained(
-    candidates: &std::collections::BTreeMap<u32, RuntimeCandidates>,
-) -> Result<()> {
+fn runtime_check_retained(candidates: &BTreeMap<u32, RuntimeCandidates>) -> Result<()> {
     if candidates
         .values()
         .map(RuntimeCandidates::backing_len)
@@ -210,8 +209,8 @@ fn runtime_trace(operation: &Value) -> Result<Value> {
     if actions.is_empty() || actions.len() > 4096 {
         return Err(invalid("sampling action count exceeds bound"));
     }
-    let mut samplers = std::collections::BTreeMap::<u32, State>::new();
-    let mut candidates = std::collections::BTreeMap::<u32, RuntimeCandidates>::new();
+    let mut samplers = BTreeMap::<u32, State>::new();
+    let mut candidates = BTreeMap::<u32, RuntimeCandidates>::new();
     let mut trace = Vec::with_capacity(actions.len());
     let clock = std::time::Instant::now();
     for action in actions {
@@ -224,10 +223,10 @@ fn runtime_trace(operation: &Value) -> Result<Value> {
             "init-sampler" => {
                 exact_fields(action, &["Kind", "Sampler", "Type", "Parameters"])?;
                 let handle = runtime_handle(action, "Sampler")?;
-                if samplers.contains_key(&handle) {
+                let Entry::Vacant(vacant) = samplers.entry(handle) else {
                     return Err(invalid("sampler handle already exists"));
-                }
-                samplers.insert(handle, State::new(runtime_config(action)?)?);
+                };
+                vacant.insert(State::new(runtime_config(action)?)?);
             }
             "init-candidates" => {
                 exact_fields(
@@ -235,10 +234,10 @@ fn runtime_trace(operation: &Value) -> Result<Value> {
                     &["Kind", "Candidates", "Data", "Selected", "Sorted"],
                 )?;
                 let handle = runtime_handle(action, "Candidates")?;
-                if candidates.contains_key(&handle) {
+                let Entry::Vacant(vacant) = candidates.entry(handle) else {
                     return Err(invalid("candidate handle already exists"));
-                }
-                candidates.insert(handle, runtime_candidates(action)?);
+                };
+                vacant.insert(runtime_candidates(action)?);
             }
             "copy-candidates" => {
                 exact_fields(action, &["Kind", "Source", "Target"])?;

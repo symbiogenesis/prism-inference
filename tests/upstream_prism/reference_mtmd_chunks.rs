@@ -7,7 +7,7 @@
 //! Upstream MIT attribution remains in tools/prism/upstream/LICENSE.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     io::{Cursor, Read as _},
 };
 
@@ -400,11 +400,16 @@ fn operation(operation: &Operation) -> Result<Value> {
                 handle(buffer, 63)?;
                 handle(length, LIMIT)?;
                 allocated += length;
-                if length == 0 || allocated > 4 * LIMIT || buffers.contains_key(&buffer) {
+                if length == 0 || allocated > 4 * LIMIT {
                     return Err(invalid(
                         "independent chunk buffer reused/empty or aggregate bound exceeded",
                     ));
                 }
+                let Entry::Vacant(vacant) = buffers.entry(buffer) else {
+                    return Err(invalid(
+                        "independent chunk buffer reused/empty or aggregate bound exceeded",
+                    ));
+                };
                 let payload = &live(chunk, &handles, &collections)?.bytes;
                 let mut output = vec![0; length];
                 let code = if length < payload.len() {
@@ -413,7 +418,7 @@ fn operation(operation: &Operation) -> Result<Value> {
                     output[..payload.len()].copy_from_slice(payload);
                     0
                 };
-                buffers.insert(buffer, output);
+                vacant.insert(output);
                 json!({"Allocated":true,"ReturnCode":code})
             }
             Action::Load {

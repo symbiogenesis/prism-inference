@@ -472,9 +472,9 @@ fn dispatch(state: &State, value: &Value, callbacks: &mut HashSet<u64>) -> Resul
         return Ok(());
     }
     let id = unsigned(value, "Id")?;
-    let response = if value.get("Result").is_some() {
+    let response = if let Some(result) = value.get("Result") {
         exact_keys(value, &["Id", "Result"])?;
-        Ok(value["Result"].clone())
+        Ok(result.clone())
     } else {
         exact_keys(value, &["Id", "Error"])?;
         Err(value["Error"]

@@ -4,7 +4,7 @@
 //! suffix buffer. Counting uses accepted-event ordinals rather than a decrementing
 //! budget. No production sampler, native library or expected-answer fixture is used.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -270,30 +270,29 @@ fn trace(actions: Vec<Action>) -> Result<Value> {
                 initial_state,
             } => {
                 if sampler >= 32
-                    || samplers.contains_key(&sampler)
                     || !vocabulary.is_null()
                     || initial_state > 4
                     || forced_tokens.len() > 1024
                 {
                     return Err(invalid("reference sampler initialization outside contract"));
                 }
-                samplers.insert(
-                    sampler,
-                    Some(Sampler {
-                        start: Delimiters::new(start_sequences)?,
-                        end: Delimiters::new(end_sequences)?,
-                        forced: forced_tokens,
-                        budget,
-                        state: if initial_state == 1 && budget <= 0 {
-                            2
-                        } else {
-                            initial_state
-                        },
-                        accepted: 0,
-                        forced_accepted: 0,
-                        end_match: None,
-                    }),
-                );
+                let Entry::Vacant(vacant) = samplers.entry(sampler) else {
+                    return Err(invalid("reference sampler initialization outside contract"));
+                };
+                vacant.insert(Some(Sampler {
+                    start: Delimiters::new(start_sequences)?,
+                    end: Delimiters::new(end_sequences)?,
+                    forced: forced_tokens,
+                    budget,
+                    state: if initial_state == 1 && budget <= 0 {
+                        2
+                    } else {
+                        initial_state
+                    },
+                    accepted: 0,
+                    forced_accepted: 0,
+                    end_match: None,
+                }));
             }
             Action::Apply {
                 sampler,
@@ -329,10 +328,13 @@ fn trace(actions: Vec<Action>) -> Result<Value> {
             }
             Action::Clone { sampler, target } => {
                 let cloned = sampler_mut(&mut samplers, sampler)?.cloned();
-                if target >= 32 || samplers.contains_key(&target) {
+                if target >= 32 {
                     return Err(invalid("reference clone target outside contract"));
                 }
-                samplers.insert(target, cloned);
+                let Entry::Vacant(vacant) = samplers.entry(target) else {
+                    return Err(invalid("reference clone target outside contract"));
+                };
+                vacant.insert(cloned);
             }
             Action::State { sampler } => {
                 event = json!({"State":sampler_mut(&mut samplers, sampler)?.map_or(0, |sampler| sampler.state)});

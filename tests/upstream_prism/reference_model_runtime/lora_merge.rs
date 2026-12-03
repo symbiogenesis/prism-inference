@@ -2,7 +2,7 @@
 //!
 //! No `bonsai_prism_runtime`, `bonsai_gguf`, or external `llama-export-lora` executable is used.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::Path;
@@ -31,9 +31,9 @@ pub(super) fn export_lora_in_process(
         .unwrap_or(1.0);
     let mut merged = (*base_arc).clone();
     let pairs = collect_lora_pairs(&adapter_arc)?;
-    for (target_name, (a_name, b_name)) in pairs {
+    for (target_name, (a_entry, b_entry)) in pairs {
         if let Some(entry) = merged.tensors.get_mut(&target_name) {
-            merge_one_tensor(entry, &adapter_arc, &a_name, &b_name, alpha)?;
+            merge_one_tensor(entry, a_entry, b_entry, alpha)?;
         }
     }
     let out_file = File::create(output)?;
@@ -56,36 +56,36 @@ pub(super) fn export_lora_in_process(
     }))
 }
 
-fn collect_lora_pairs(adapter: &ModelData) -> Result<BTreeMap<String, (String, String)>> {
+fn collect_lora_pairs(adapter: &ModelData) -> Result<Vec<(String, (&TensorEntry, &TensorEntry))>> {
     let mut bases = BTreeSet::new();
     for name in &adapter.tensor_order {
         if let Some(stem) = name.strip_suffix(".lora_a") {
-            bases.insert(stem.to_owned());
+            bases.insert(stem);
         } else if let Some(stem) = name.strip_suffix(".lora_b") {
-            bases.insert(stem.to_owned());
+            bases.insert(stem);
         }
     }
-    let mut pairs = BTreeMap::new();
+    let mut pairs = Vec::with_capacity(bases.len());
     for stem in bases {
-        let a_name = format!("{stem}.lora_a");
-        let b_name = format!("{stem}.lora_b");
-        if !adapter.tensors.contains_key(&a_name) || !adapter.tensors.contains_key(&b_name) {
-            return Err(invalid(format!("incomplete LoRA factor pair for {stem}")));
-        }
-        pairs.insert(stem, (a_name, b_name));
+        let a = adapter
+            .tensors
+            .get(&format!("{stem}.lora_a"))
+            .ok_or_else(|| invalid(format!("incomplete LoRA factor pair for {stem}")))?;
+        let b = adapter
+            .tensors
+            .get(&format!("{stem}.lora_b"))
+            .ok_or_else(|| invalid(format!("incomplete LoRA factor pair for {stem}")))?;
+        pairs.push((stem.to_owned(), (a, b)));
     }
     Ok(pairs)
 }
 
 fn merge_one_tensor(
     entry: &mut TensorEntry,
-    adapter: &ModelData,
-    a_name: &str,
-    b_name: &str,
+    a: &TensorEntry,
+    b: &TensorEntry,
     alpha: f32,
 ) -> Result<()> {
-    let a = &adapter.tensors[a_name];
-    let b = &adapter.tensors[b_name];
     let in_dim = usize::try_from(a.ne[0])?;
     let rank = usize::try_from(a.ne[1])?;
     let out_dim = usize::try_from(b.ne[1])?;

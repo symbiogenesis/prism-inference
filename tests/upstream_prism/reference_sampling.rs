@@ -12,7 +12,7 @@
 )]
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use std::hash::{BuildHasher, Hasher};
 use std::time::Instant;
 
@@ -1075,11 +1075,11 @@ fn execute_trace_action(
         "init-sampler" => {
             fields(action, &["Kind", "Sampler", "Type", "Parameters"])?;
             let id = u32_bound(&action["Sampler"], MAX_HANDLE)?;
-            if samplers.contains_key(&id) {
+            let Entry::Vacant(vacant) = samplers.entry(id) else {
                 return Err(invalid("sampler handle already exists"));
-            }
+            };
             let spec = parse_sampler_spec(text(&action["Type"])?, &action["Parameters"])?;
-            samplers.insert(id, Sampler::new(spec));
+            vacant.insert(Sampler::new(spec));
         }
         "init-candidates" => {
             fields(
@@ -1087,10 +1087,10 @@ fn execute_trace_action(
                 &["Kind", "Candidates", "Data", "Selected", "Sorted"],
             )?;
             let id = u32_bound(&action["Candidates"], MAX_HANDLE)?;
-            if candidates.contains_key(&id) {
+            let Entry::Vacant(vacant) = candidates.entry(id) else {
                 return Err(invalid("candidate handle already exists"));
-            }
-            candidates.insert(id, parse_candidates(action)?);
+            };
+            vacant.insert(parse_candidates(action)?);
         }
         "copy-candidates" => {
             fields(action, &["Kind", "Source", "Target"])?;

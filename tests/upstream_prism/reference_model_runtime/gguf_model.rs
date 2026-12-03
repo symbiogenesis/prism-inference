@@ -2,7 +2,7 @@
 //!
 //! No `bonsai_prism_runtime`, `bonsai_gguf`, or native GGML libraries are linked or called.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -597,18 +597,21 @@ fn read_gguf_tensors(
         } else {
             Vec::new()
         };
-        if !tensors.contains_key(name) {
-            tensor_order.push(name.clone());
+        let entry = TensorEntry {
+            name: name.clone(),
+            kind: *kind,
+            ne: *ne,
+            raw,
+        };
+        match tensors.entry(name.clone()) {
+            Entry::Occupied(mut occupied) => {
+                occupied.insert(entry);
+            }
+            Entry::Vacant(vacant) => {
+                tensor_order.push(vacant.key().clone());
+                vacant.insert(entry);
+            }
         }
-        tensors.insert(
-            name.clone(),
-            TensorEntry {
-                name: name.clone(),
-                kind: *kind,
-                ne: *ne,
-                raw,
-            },
-        );
         if let Some(cb) = progress.as_deref_mut()
             && !specs.is_empty()
             && (idx + 1 == specs.len() || (idx + 1) * 4 % specs.len() < 4)
@@ -658,10 +661,15 @@ fn parse_gguf_stream(
         let key = r.string()?;
         let kind = r.u32()?;
         let val = r.value(kind, 0)?;
-        if !kvs.contains_key(&key) {
-            kv_order.push(key.clone());
+        match kvs.entry(key) {
+            Entry::Occupied(mut occupied) => {
+                occupied.insert(val);
+            }
+            Entry::Vacant(vacant) => {
+                kv_order.push(vacant.key().clone());
+                vacant.insert(val);
+            }
         }
-        kvs.insert(key, val);
     }
     if let Some(cb) = progress.as_deref_mut()
         && !cb(0.25)

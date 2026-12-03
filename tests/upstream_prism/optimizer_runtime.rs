@@ -7,7 +7,7 @@ use bonsai_prism_runtime::backend::{TensorId, TensorInfo};
 use bonsai_prism_runtime::optimization::{
     Dataset, Fit, Graph, Kind, Loss, Metrics, Operator, Optimizer, Parameters, Training, fit,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 fn number(value: &Value, name: &str, maximum: usize) -> Result<usize> {
     let number = usize::try_from(uint(value, name)?)?;
@@ -226,9 +226,12 @@ impl Transport {
             ],
         )?;
         let id = handle(action, "Handle")?;
-        if self.datasets.len() >= 16 || self.datasets.contains_key(&id) {
+        if self.datasets.len() >= 16 {
             return Err(invalid("optimizer dataset handle exists or exceeds bound"));
         }
+        let Entry::Vacant(vacant) = self.datasets.entry(id) else {
+            return Err(invalid("optimizer dataset handle exists or exceeds bound"));
+        };
         let labels = floats(&json!({"DataHex":field(action, "LabelsHex")?}))?;
         let count = number(action, "Count", 4096)?;
         let dataset = Dataset::new(
@@ -239,7 +242,7 @@ impl Transport {
             floats(action)?,
             labels,
         )?;
-        self.datasets.insert(id, dataset);
+        vacant.insert(dataset);
         Ok(json!({"Count":count}))
     }
     fn epoch(&mut self, action: &Value) -> Result<()> {

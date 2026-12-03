@@ -614,14 +614,15 @@ impl Session {
     }
 
     fn op_trace(&self, worker: u32, operation: &Value) -> Result<Value> {
-        let mut actions = if operation.get("ActionsFile").is_some() {
+        let mut actions = if let Some(actions_file) = operation.get("ActionsFile") {
             exact_fields(operation, &["Op", "ActionsFile"])?;
-            let filename = self.session_path(&operation["ActionsFile"])?;
+            let filename = self.session_path(actions_file)?;
             read_actions_json(&filename)?
         } else {
             exact_fields(operation, &["Op", "Actions"])?;
-            check_json_depth(&operation["Actions"], MAX_JSON_DEPTH)?;
-            operation["Actions"].clone()
+            let actions_val = &operation["Actions"];
+            check_json_depth(actions_val, MAX_JSON_DEPTH)?;
+            actions_val.clone()
         };
 
         let mut trace = Vec::new();

@@ -159,8 +159,7 @@ fn special(
     let post = &tokenizer["post_processor"];
     let processors = post["processors"]
         .as_array()
-        .cloned()
-        .unwrap_or_else(|| vec![post.clone()]);
+        .map_or_else(|| std::slice::from_ref(post), Vec::as_slice);
     for processor in processors {
         if processor["type"] == "TemplateProcessing" {
             if let Some(single) = processor["single"].as_array().filter(|v| v.len() > 1) {

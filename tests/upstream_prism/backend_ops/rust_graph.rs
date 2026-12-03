@@ -7,7 +7,7 @@ use super::{
 };
 use bonsai_prism_runtime::backend::{GraphId, operation_name, type_layout, unary_name};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -182,8 +182,13 @@ fn metadata(backend: &CpuBackend, aliases: &TensorAliases, tensor: TensorId) -> 
     } else {
         operation_name(info.operation)
     };
+    let alias_list = aliases.get(&tensor).cloned().unwrap_or_default();
+    let canonical_id = alias_list
+        .first()
+        .copied()
+        .unwrap_or_else(|| 0x8000_0000 + u32::try_from(tensor.0).unwrap_or(u32::MAX - 0x8000_0000));
     Ok(
-        json!({"Id":canonical(aliases,tensor),"Aliases":aliases.get(&tensor).cloned().unwrap_or_default(),"Type":info.kind,"NE":info.shape,"NB":info.strides,"Op":info.operation,"Flags":info.flags,"Name":info.name,
+        json!({"Id":canonical_id,"Aliases":alias_list,"Type":info.kind,"NE":info.shape,"NB":info.strides,"Op":info.operation,"Flags":info.flags,"Name":info.name,
         "ViewSource":info.view.map(|id|canonical(aliases,id)),"ViewOffset":info.offset,"Sources":sources,"OpParamsHex":hex(&info.parameters),"NBytes":info.bytes()?,"NElements":info.elements(),"NRows":info.rows(),"BlockSize":layout.block,"TypeSize":layout.bytes,"OpDescription":description,"Contiguous":info.contiguous(),"IsTransposed":info.strides[0]>info.strides[1]}),
     )
 }
@@ -470,14 +475,16 @@ impl State {
             "call" => self.call(action),
             "scalar" => {
                 let handle = id(&action["Scalar"])?;
-                let value = self
-                    .scalars
-                    .get(&handle)
-                    .ok_or_else(|| invalid("Rust scalar missing"))?
-                    .clone();
-                if action["Release"] == true {
-                    self.scalars.remove(&handle);
-                }
+                let value = if action["Release"] == true {
+                    self.scalars
+                        .remove(&handle)
+                        .ok_or_else(|| invalid("Rust scalar missing"))?
+                } else {
+                    self.scalars
+                        .get(&handle)
+                        .ok_or_else(|| invalid("Rust scalar missing"))?
+                        .clone()
+                };
                 Ok(json!({"Value":value}))
             }
             "context-snapshot" => {
@@ -486,9 +493,7 @@ impl State {
                 let mut aliases = tensor_aliases(&self.tensors);
                 for &tensor in &ids {
                     let canonical = canonical(&aliases, tensor);
-                    if let std::collections::btree_map::Entry::Vacant(entry) =
-                        self.tensors.entry(canonical)
-                    {
+                    if let Entry::Vacant(entry) = self.tensors.entry(canonical) {
                         entry.insert(Some(tensor));
                         aliases.entry(tensor).or_default().push(canonical);
                     }
@@ -505,9 +510,7 @@ impl State {
                 for &context in &self.contexts {
                     for tensor in self.backend.context_tensors(context) {
                         let canonical = canonical(&aliases, tensor);
-                        if let std::collections::btree_map::Entry::Vacant(entry) =
-                            self.tensors.entry(canonical)
-                        {
+                        if let Entry::Vacant(entry) = self.tensors.entry(canonical) {
                             entry.insert(Some(tensor));
                             aliases.entry(tensor).or_default().push(canonical);
                         }
@@ -536,17 +539,18 @@ impl State {
                         .flatten(),
                 );
                 for tensor in exposed {
-                    if aliases.contains_key(&tensor) {
+                    let Entry::Vacant(vacant) = aliases.entry(tensor) else {
                         continue;
-                    }
-                    let mut handle = canonical(&aliases, tensor);
+                    };
+                    let mut handle =
+                        0x8000_0000 + u32::try_from(tensor.0).unwrap_or(u32::MAX - 0x8000_0000);
                     while self.tensors.contains_key(&handle) {
                         handle = handle
                             .checked_add(1)
                             .ok_or_else(|| invalid("Rust snapshot tensor handles exhausted"))?;
                     }
                     self.tensors.insert(handle, Some(tensor));
-                    aliases.insert(tensor, vec![handle]);
+                    vacant.insert(vec![handle]);
                 }
                 let gradients = nodes
                     .iter()
@@ -798,8 +802,8 @@ pub(super) fn execute(operation: &Value) -> Result<Value> {
         Path::new(text(&operation["Directory"])?),
         unsigned(&operation["MaxFileBytes"])?,
     )?;
-    let mut supplied = if operation.get("ActionsFile").is_some() {
-        actions(&state, &operation["ActionsFile"])?
+    let mut supplied = if let Some(actions_file) = operation.get("ActionsFile") {
+        actions(&state, actions_file)?
     } else {
         array(&operation["Actions"])?.to_vec()
     };

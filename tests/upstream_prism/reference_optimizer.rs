@@ -6,7 +6,7 @@
 //! Bessel-corrected result metrics, and an MSVC-compatible MT19937 dataset
 //! shuffler directly from the protocol specification.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use serde_json::{Value, json};
 
@@ -1540,11 +1540,14 @@ impl TraceState {
             "optimizer saved tensor extent invalid",
         )?;
         if save {
-            require(
-                self.saved.len() < MAX_SAVED || self.saved.contains_key(&id),
-                "optimizer saved tensor count exceeds bound",
-            )?;
-            self.saved.insert(id, self.objects[obj].values.clone());
+            if self.saved.len() >= MAX_SAVED {
+                let Some(existing) = self.saved.get_mut(&id) else {
+                    return Err(invalid("optimizer saved tensor count exceeds bound"));
+                };
+                existing.clone_from(&self.objects[obj].values);
+            } else {
+                self.saved.insert(id, self.objects[obj].values.clone());
+            }
         } else {
             let saved = self
                 .saved
@@ -1562,9 +1565,12 @@ impl TraceState {
     fn dataset_action(&mut self, action: &Value) -> Result<Value> {
         let id = handle(action, "Handle")?;
         require(
-            self.datasets.len() < MAX_DATASETS && !self.datasets.contains_key(&id),
+            self.datasets.len() < MAX_DATASETS,
             "optimizer dataset exists or count exceeds bound",
         )?;
+        let Entry::Vacant(vacant) = self.datasets.entry(id) else {
+            return Err(invalid("optimizer dataset exists or count exceeds bound"));
+        };
         let count = usize::try_from(uint_field(action, "Count", 1, MAX_DATASET_COUNT_U64)?)?;
         let width = usize::try_from(uint_field(
             action,
@@ -1582,7 +1588,7 @@ impl TraceState {
         let data = unhex_f32(field(action, "DataHex")?)?;
         let labels = unhex_f32(field(action, "LabelsHex")?)?;
         let dataset = Dataset::new(width, label_width, count, shard, data, labels)?;
-        self.datasets.insert(id, dataset);
+        vacant.insert(dataset);
         Ok(json!({"Count": count}))
     }
 

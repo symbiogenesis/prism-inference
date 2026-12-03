@@ -2088,14 +2088,16 @@ fn validate_graph(
         "PEG statements exceed bound",
     )?;
     for statement in statements {
-        if statement.get("Let").is_some() {
+        let let_name = if let Some(val) = statement.get("Let") {
             exact_fields(statement, &["Let", "Expr"])?;
             let _ = text_field(statement, "Let", MAX_LOCAL_NAME)?;
+            val.as_str()
         } else {
             exact_fields(statement, &["Expr"])?;
-        }
+            None
+        };
         validate_expr(field(statement, "Expr")?, &locals, depth + 1, count)?;
-        if let Some(let_name) = statement.get("Let").and_then(Value::as_str) {
+        if let Some(let_name) = let_name {
             locals.insert(let_name.to_owned());
         }
     }

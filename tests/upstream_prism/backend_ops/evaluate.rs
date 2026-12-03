@@ -77,7 +77,7 @@ pub(super) fn allocate(
             "ggml_build_forward_expand",
             &[graph_value(forward), tensor_value(output)],
         )?;
-        for id in host.sentinels.clone() {
+        for &id in &host.sentinels {
             let _ = host.graph.call(
                 "ggml_graph_add_node",
                 &[graph_value(forward), tensor_value(id)],

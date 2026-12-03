@@ -254,9 +254,12 @@ enum Render<'a> {
 }
 
 fn render_result(value: &Value) -> Result<Render<'_>> {
-    if value.get("Rendered").is_some() {
+    if let Some(rendered) = value.get("Rendered") {
         exact_fields(value, &["Rendered"])?;
-        return Ok(Render::Text(text(value, "Rendered")?));
+        let text = rendered
+            .as_str()
+            .ok_or_else(|| invalid("Jinja Rendered must be text"))?;
+        return Ok(Render::Text(text));
     }
     exact_fields(value, &["ExceptionKind", "Message"])?;
     let kind = text(value, "ExceptionKind")?;

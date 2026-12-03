@@ -2,7 +2,7 @@
 //!
 //! No `bonsai_prism_runtime`, `bonsai_gguf`, or native GGML libraries are linked or called.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -987,16 +987,17 @@ fn run_dspark_decode(
         let mut emb = embed_token(&model, drow.token)?;
         let is_mask = drow.token == model.mask_token_id;
         if let (Some(w1), Some(w2)) = (&snr_w1, &snr_w2) {
-            let cond: &[f32] = if let Some(cached) = two_row_cache.get(&is_mask) {
-                cached
-            } else {
-                let snr_val = if is_mask { 0.0_f32 } else { 1.0_f32 };
-                let in_dim = w1.len() / n_embd.max(1);
-                let snr_in = vec![snr_val; in_dim.max(1)];
-                let h1 = matvec_f64_round(w1, &snr_in)?;
-                let silu: Vec<f32> = h1.into_iter().map(|x| x / (1.0 + (-x).exp())).collect();
-                let h2 = matvec_f64_round(w2, &silu)?;
-                two_row_cache.entry(is_mask).or_insert(h2)
+            let cond: &[f32] = match two_row_cache.entry(is_mask) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let snr_val = if is_mask { 0.0_f32 } else { 1.0_f32 };
+                    let in_dim = w1.len() / n_embd.max(1);
+                    let snr_in = vec![snr_val; in_dim.max(1)];
+                    let h1 = matvec_f64_round(w1, &snr_in)?;
+                    let silu: Vec<f32> = h1.into_iter().map(|x| x / (1.0 + (-x).exp())).collect();
+                    let h2 = matvec_f64_round(w2, &silu)?;
+                    entry.insert(h2)
+                }
             };
             fc2_all.extend_from_slice(cond);
             for (ei, &ci) in emb.iter_mut().zip(cond) {

@@ -169,15 +169,19 @@ fn observe_trace(operation: &Value) -> Result<Value> {
                 });
             }
             "parse" => {
-                let input = if action.get("Input").is_some() {
-                    inputs
-                        .get(&usize::try_from(uint(action, "Input")?)?)
-                        .ok_or("chat input handle missing")?
-                        .clone()
+                let owned_input;
+                let input: &[u8] = if let Some(input_handle) = action.get("Input") {
+                    let handle = usize::try_from(
+                        input_handle
+                            .as_u64()
+                            .ok_or("chat parse Input must be unsigned")?,
+                    )?;
+                    inputs.get(&handle).ok_or("chat input handle missing")?
                 } else {
-                    bytes(field(action, "Bytes")?)?
+                    owned_input = bytes(field(action, "Bytes")?)?;
+                    &owned_input
                 };
-                let value = match parse_action(&arena, action, &input) {
+                let value = match parse_action(&arena, action, input) {
                     Ok((value, retained)) => {
                         if let Some(message) = retained {
                             messages.insert(index, message);
@@ -192,10 +196,13 @@ fn observe_trace(operation: &Value) -> Result<Value> {
             }
             "init-input" | "append-input" => {
                 let handle = usize::try_from(uint(action, "Input")?)?;
-                if text(action, "Kind")? == "init-input" {
-                    inputs.insert(handle, Vec::new());
-                }
-                let input = inputs.get_mut(&handle).ok_or("chat input handle missing")?;
+                let input = if text(action, "Kind")? == "init-input" {
+                    let buf = inputs.entry(handle).or_default();
+                    buf.clear();
+                    buf
+                } else {
+                    inputs.get_mut(&handle).ok_or("chat input handle missing")?
+                };
                 input.extend(bytes(field(action, "Bytes")?)?);
                 if input.len() > 1024 * 1024 {
                     return Err(invalid("chat assembled input exceeds byte bound"));

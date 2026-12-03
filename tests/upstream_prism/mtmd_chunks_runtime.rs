@@ -1,6 +1,6 @@
 //! Typed serialization/lifetime dispatch to the production media chunk API.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use bonsai_prism_runtime::media::chunks::{self, Chunk};
 use serde_json::{Value, json};
@@ -180,12 +180,12 @@ fn operation(operation: &Value) -> Result<Value> {
                             let id = integer(action, "Buffer", 63)?;
                             let length = integer(action, "Length", 1024 * 1024)?;
                             allocated += length;
-                            if length == 0
-                                || allocated > 4 * 1024 * 1024
-                                || buffers.contains_key(&id)
-                            {
+                            if length == 0 || allocated > 4 * 1024 * 1024 {
                                 return Err(invalid("invalid or reused chunk cache buffer"));
                             }
+                            let Entry::Vacant(vacant) = buffers.entry(id) else {
+                                return Err(invalid("invalid or reused chunk cache buffer"));
+                            };
                             let bytes = chunk.save()?;
                             let mut output = vec![0; length];
                             let code = if bytes.len() <= length {
@@ -194,7 +194,7 @@ fn operation(operation: &Value) -> Result<Value> {
                             } else {
                                 -1
                             };
-                            buffers.insert(id, output);
+                            vacant.insert(output);
                             json!({"Allocated":true,"ReturnCode":code})
                         }
                         _ => return Err(invalid("unknown chunk action")),

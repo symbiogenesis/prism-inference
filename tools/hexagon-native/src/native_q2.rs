@@ -636,6 +636,14 @@ pub type NativeQ2ProjectionReport = Q2ProjectionReport;
 
 /// Synchronous full-`K` 1-op native `HTP_TYPE_Q2_0` projection submission.
 pub trait NativeQ2Submitter {
+    /// Configure the HTP wire ABI generation for subsequent descriptor writes.
+    ///
+    /// # Errors
+    /// Rejects ABI transitions once operations have been attempted or after failure.
+    fn set_abi_version(&mut self, _abi_version: crate::HtpAbiVersion) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Remaining writes in the actual borrowed native session, when known.
     fn remaining_operations(&self) -> Option<u64> {
         None
@@ -1044,6 +1052,10 @@ pub trait NativeQ2Submitter {
 }
 
 impl<S: NativeQ2Submitter + ?Sized> NativeQ2Submitter for &mut S {
+    fn set_abi_version(&mut self, abi_version: crate::HtpAbiVersion) -> Result<(), Error> {
+        (**self).set_abi_version(abi_version)
+    }
+
     fn htp_architecture(&self) -> u32 {
         (**self).htp_architecture()
     }
@@ -1536,6 +1548,7 @@ pub(crate) fn validate_weights(
 )]
 pub(crate) fn image_for_profile(
     profile: crate::HtpArchProfile,
+    abi_version: crate::HtpAbiVersion,
     bytes: &mut [u8],
     base: u64,
     fd: u32,
@@ -1562,6 +1575,7 @@ pub(crate) fn image_for_profile(
         activation,
         hvx_mv_params_for_profile(profile, columns, rows)?,
         hvx_workers,
+        abi_version,
     )?;
     bytes[weights_offset..weights_offset + weights.len()].copy_from_slice(weights);
     Ok(active)
@@ -1580,7 +1594,12 @@ pub(crate) struct ResidentLayout {
     pub(crate) n_bufs: u32,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Forwards explicit HTP ABI version alongside the 7-parameter resident Q2 frame layout"
+)]
 pub(crate) fn image_resident(
+    abi_version: crate::HtpAbiVersion,
     bytes: &mut [u8],
     base: u64,
     fd: u32,
@@ -1617,6 +1636,7 @@ pub(crate) fn image_resident(
             activation,
             handle.hvx_params,
             handle.hvx_workers,
+            abi_version,
         )?;
         return Ok(ResidentLayout {
             output: active.output,
@@ -1666,6 +1686,7 @@ pub(crate) fn image_resident(
         active.output,
         handle.hvx_params,
         handle.hvx_workers,
+        abi_version,
     )?;
     for (dst, &value) in working[active.activation..active.activation + act_bytes]
         .as_chunks_mut::<4>()
@@ -1693,7 +1714,12 @@ pub(crate) struct BatchLayout<const B: usize> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Forwards explicit HTP ABI version alongside the 7-parameter batch resident Q2 frame layout"
+)]
 pub(crate) fn image_batch_resident<const B: usize>(
+    abi_version: crate::HtpAbiVersion,
     bytes: &mut [u8],
     base: u64,
     fd: u32,
@@ -1706,6 +1732,7 @@ pub(crate) fn image_batch_resident<const B: usize>(
         return Err(Error::Contract);
     }
     image_multi_resident(
+        abi_version,
         bytes,
         base,
         fd,
@@ -1716,7 +1743,12 @@ pub(crate) fn image_batch_resident<const B: usize>(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Forwards explicit HTP ABI version alongside the 7-parameter multi-resident Q2 frame layout"
+)]
 pub(crate) fn image_multi_resident<const B: usize>(
+    abi_version: crate::HtpAbiVersion,
     bytes: &mut [u8],
     base: u64,
     fd: u32,
@@ -1730,6 +1762,7 @@ pub(crate) fn image_multi_resident<const B: usize>(
     }
     let cmd_pad = if B > 4 { 4096 } else { 2048 };
     image_multi_resident_with_pad(
+        abi_version,
         bytes,
         base,
         fd,
@@ -1747,6 +1780,7 @@ pub(crate) fn image_multi_resident<const B: usize>(
     reason = "Keep multi-arena batch descriptor assembly and poison region together"
 )]
 fn image_multi_resident_with_pad<const B: usize>(
+    abi_version: crate::HtpAbiVersion,
     bytes: &mut [u8],
     base: u64,
     fd: u32,
@@ -1901,6 +1935,7 @@ fn image_multi_resident_with_pad<const B: usize>(
             output_offsets[member],
             handle.hvx_params,
             handle.hvx_workers,
+            abi_version,
         )?;
     }
     for (member, &activation) in activations.iter().enumerate() {
@@ -1946,6 +1981,7 @@ pub(crate) struct FfnSwigluLayout {
 )]
 pub(crate) fn image_ffn_swiglu_resident_for_profile(
     profile: crate::HtpArchProfile,
+    abi_version: crate::HtpAbiVersion,
     bytes: &mut [u8],
     base: u64,
     fd: u32,
@@ -1965,6 +2001,7 @@ pub(crate) fn image_ffn_swiglu_resident_for_profile(
         return Err(Error::Contract);
     }
     let batch = image_multi_resident::<2>(
+        abi_version,
         bytes,
         base,
         fd,
@@ -2058,11 +2095,10 @@ pub(crate) fn image_ffn_swiglu_resident_for_profile(
 
     let glu_op_desc = new_ops_base + 2 * 232;
     working[glu_op_desc..glu_op_desc + 232].fill(0);
-    write_u32_le(
-        working,
-        glu_op_desc,
-        crate::htp_ops::HtpOpCode::GluSwiglu.id(),
-    );
+    let glu_op_id = crate::htp_ops::HtpOpCode::GluSwiglu
+        .wire_id(abi_version)
+        .ok_or(Error::Contract)?;
+    write_u32_le(working, glu_op_desc, glu_op_id);
     write_u32_le(working, glu_op_desc + 4, glu_pass.bits());
     working[glu_op_desc + 72..glu_op_desc + 84].copy_from_slice(&glu_kp);
     working[glu_op_desc + 200..glu_op_desc + 228].fill(0xff);
@@ -2100,6 +2136,7 @@ pub(crate) struct FfnSwigluMulti2Layout {
 )]
 pub(crate) fn image_ffn_swiglu_multi2_resident_for_profile(
     profile: crate::HtpArchProfile,
+    abi_version: crate::HtpAbiVersion,
     bytes: &mut [u8],
     base: u64,
     fd: u32,
@@ -2120,6 +2157,7 @@ pub(crate) fn image_ffn_swiglu_multi2_resident_for_profile(
         return Err(Error::Contract);
     }
     let batch = image_multi_resident_with_pad::<4>(
+        abi_version,
         bytes,
         base,
         fd,
@@ -2245,14 +2283,13 @@ pub(crate) fn image_ffn_swiglu_multi2_resident_for_profile(
         }
     }
 
+    let glu_op_id = crate::htp_ops::HtpOpCode::GluSwiglu
+        .wire_id(abi_version)
+        .ok_or(Error::Contract)?;
     for (op_idx, src0_ti, src1_ti, dst_ti) in [(2_usize, 6_u16, 7_u16, 8_u16), (5, 15, 16, 17)] {
         let glu_op_desc = new_ops_base + op_idx * 232;
         working[glu_op_desc..glu_op_desc + 232].fill(0);
-        write_u32_le(
-            working,
-            glu_op_desc,
-            crate::htp_ops::HtpOpCode::GluSwiglu.id(),
-        );
+        write_u32_le(working, glu_op_desc, glu_op_id);
         write_u32_le(working, glu_op_desc + 4, glu_pass.bits());
         working[glu_op_desc + 72..glu_op_desc + 84].copy_from_slice(&glu_kp);
         working[glu_op_desc + 200..glu_op_desc + 228].fill(0xff);
@@ -2373,6 +2410,7 @@ pub(crate) struct FfnFullChainBatchLayout<const B: usize> {
 )]
 pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
     profile: crate::HtpArchProfile,
+    abi_version: crate::HtpAbiVersion,
     bytes: &mut [u8],
     base: u64,
     fd: u32,
@@ -2608,6 +2646,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
             gate_out_offset,
             gate_handle.hvx_params,
             gate_handle.hvx_workers,
+            abi_version,
         )?;
         write_u32_le(working, ops_base + 4, keep_vtcm.bits());
 
@@ -2625,6 +2664,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
             up_out_offset,
             up_handle.hvx_params,
             up_handle.hvx_workers,
+            abi_version,
         )?;
         write_u32_le(working, ops_base + 232 + 4, keep_vtcm.bits());
 
@@ -2668,11 +2708,10 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
         } else {
             crate::htp_ops::HtpOpPassFlags::NONE
         };
-        write_u32_le(
-            working,
-            glu_op_desc,
-            crate::htp_ops::HtpOpCode::GluSwiglu.id(),
-        );
+        let glu_op_id = crate::htp_ops::HtpOpCode::GluSwiglu
+            .wire_id(abi_version)
+            .ok_or(Error::Contract)?;
+        write_u32_le(working, glu_op_desc, glu_op_id);
         write_u32_le(working, glu_op_desc + 4, glu_flags.bits());
         working[glu_op_desc + 72..glu_op_desc + 84].copy_from_slice(&glu_kp);
         working[glu_op_desc + 200..glu_op_desc + 228].fill(0xff);
@@ -2715,11 +2754,10 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
             )?;
             let lora_op_desc = ops_base + next_op * 232;
             let kp = lora_op_desc + 72;
-            write_u32_le(
-                working,
-                lora_op_desc,
-                crate::htp_ops::HtpOpCode::MulMat.id(),
-            );
+            let mul_mat_op_id = crate::htp_ops::HtpOpCode::MulMat
+                .wire_id(abi_version)
+                .ok_or(Error::Contract)?;
+            write_u32_le(working, lora_op_desc, mul_mat_op_id);
             write_u32_le(
                 working,
                 lora_op_desc + 4,
@@ -2789,11 +2827,10 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
             } else {
                 crate::htp_ops::HtpOpPassFlags::NONE
             };
-            write_u32_le(
-                working,
-                had_op_desc,
-                crate::htp_ops::HtpOpCode::Hadamard.id(),
-            );
+            let had_op_id = crate::htp_ops::HtpOpCode::Hadamard
+                .wire_id(abi_version)
+                .ok_or(Error::Contract)?;
+            write_u32_le(working, had_op_desc, had_op_id);
             write_u32_le(working, had_op_desc + 4, had_flags.bits());
             working[had_op_desc + 72..had_op_desc + 136].copy_from_slice(&had_kp);
             working[had_op_desc + 200..had_op_desc + 228].fill(0xff);
@@ -2819,6 +2856,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
             down_out_offset,
             down_handle.hvx_params,
             down_handle.hvx_workers,
+            abi_version,
         )?;
         let down_flags = if vtcm_chain {
             let mut base_flags = if hadamard_block_size.is_some() || lora_a.is_none() {
@@ -2878,7 +2916,10 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
             } else {
                 crate::htp_ops::HtpOpPassFlags::NONE
             };
-            write_u32_le(working, add_op_desc, crate::htp_ops::HtpOpCode::Add.id());
+            let add_op_id = crate::htp_ops::HtpOpCode::Add
+                .wire_id(abi_version)
+                .ok_or(Error::Contract)?;
+            write_u32_le(working, add_op_desc, add_op_id);
             write_u32_le(working, add_op_desc + 4, add_flags.bits());
             working[add_op_desc + 72..add_op_desc + 168].copy_from_slice(&add_kp);
             working[add_op_desc + 200..add_op_desc + 228].fill(0xff);
@@ -2984,6 +3025,7 @@ fn write_frame(
     activation: &[f32],
     hvx_params: (u8, u32, u32),
     hvx_workers: u8,
+    abi_version: crate::HtpAbiVersion,
 ) -> Result<(), Error> {
     if activation.len() != columns {
         return Err(Error::Contract);
@@ -3001,6 +3043,7 @@ fn write_frame(
         active.output,
         hvx_params,
         hvx_workers,
+        abi_version,
     )?;
     let act_bytes = columns * 4;
     let out_bytes = rows * 4;
@@ -3036,6 +3079,7 @@ fn write_descriptors(
     out_offset: usize,
     hvx_params: (u8, u32, u32),
     hvx_workers: u8,
+    abi_version: crate::HtpAbiVersion,
 ) -> Result<(), Error> {
     bytes[..1024].fill(0);
     write_u64_le(bytes, 0, base);
@@ -3059,6 +3103,7 @@ fn write_descriptors(
         out_offset,
         hvx_params,
         hvx_workers,
+        abi_version,
     )
 }
 
@@ -3080,6 +3125,7 @@ fn write_member_descriptors(
     out_offset: usize,
     hvx_params: (u8, u32, u32),
     hvx_workers: u8,
+    abi_version: crate::HtpAbiVersion,
 ) -> Result<(), Error> {
     let (n_prefetch, src1_row_size, vtcm_size) = hvx_params;
     let weight_row_bytes = 36 * (columns / 128);
@@ -3144,7 +3190,10 @@ fn write_member_descriptors(
         );
     }
     let kp = op_desc + 72;
-    write_u32_le(bytes, op_desc, 4); // HTP_OP_MUL_MAT, no stub or fusion flags.
+    let mul_mat_op_id = crate::htp_ops::HtpOpCode::MulMat
+        .wire_id(abi_version)
+        .ok_or(Error::Contract)?;
+    write_u32_le(bytes, op_desc, mul_mat_op_id); // HTP_OP_MUL_MAT, no stub or fusion flags.
     bytes[kp] = 7; // HTP_MM_KERNEL_HVX_QUANT_ROW_N1 (N = 1 < n_threads).
     bytes[kp + 4] = hvx_workers;
     bytes[kp + 6] = n_prefetch;
@@ -3441,6 +3490,7 @@ mod tests {
         assert!(
             image_ffn_full_chain_resident_batch(
                 crate::HtpArchProfile::v81(),
+                crate::HtpAbiVersion::V1GenieX010,
                 &mut image,
                 0x1000_0000,
                 7,
@@ -3503,6 +3553,7 @@ mod tests {
                 )?;
                 let pair = image_ffn_full_chain_resident_batch(
                     crate::HtpArchProfile::v81(),
+                    crate::HtpAbiVersion::V1GenieX010,
                     &mut paired,
                     0x1000_0000,
                     7,
@@ -3533,6 +3584,7 @@ mod tests {
                     let mut single = vec![0_u8; paired.len()];
                     let original = image_ffn_full_chain_resident_batch(
                         crate::HtpArchProfile::v81(),
+                        crate::HtpAbiVersion::V1GenieX010,
                         &mut single,
                         0x1000_0000,
                         7,
@@ -3602,6 +3654,7 @@ mod tests {
                 assert!(
                     image_ffn_full_chain_resident_batch(
                         crate::HtpArchProfile::v81(),
+                        crate::HtpAbiVersion::V1GenieX010,
                         &mut insufficient,
                         0x1000_0000,
                         7,
@@ -3709,6 +3762,7 @@ mod tests {
                 offset,
                 handle.hvx_params,
                 handle.hvx_workers,
+                crate::HtpAbiVersion::V1GenieX010,
             )?;
             for word in bytes[offset..offset + handle.rows * 4]
                 .as_chunks_mut::<4>()
@@ -3779,6 +3833,7 @@ mod tests {
                     command_bytes,
                 )?;
                 image_multi_resident_with_pad(
+                    crate::HtpAbiVersion::V1GenieX010,
                     &mut actual,
                     0x1_0000,
                     17,
@@ -3829,6 +3884,7 @@ mod tests {
             let before = bytes.clone();
             assert!(
                 image_multi_resident(
+                    crate::HtpAbiVersion::V1GenieX010,
                     &mut bytes,
                     0x1_0000,
                     17,
@@ -3896,6 +3952,7 @@ mod tests {
                     8192,
                     handle.hvx_params,
                     handle.hvx_workers,
+                    crate::HtpAbiVersion::V1GenieX010,
                 )?;
                 let kernel = 192 + 72;
                 assert_eq!(actual[kernel], 7);
@@ -3933,6 +3990,7 @@ mod tests {
                 let mut expected = vec![0xa5_u8; active.allocation];
                 image_for_profile(
                     crate::HtpArchProfile::v81(),
+                    crate::HtpAbiVersion::V1GenieX010,
                     &mut expected,
                     0x1_0000,
                     17,
@@ -3944,6 +4002,7 @@ mod tests {
                 let mut actual = vec![0xa5_u8; active.allocation];
                 actual[arena_start..arena_start + weights.len()].copy_from_slice(&weights);
                 let frame = image_resident(
+                    crate::HtpAbiVersion::V1GenieX010,
                     &mut actual,
                     0x1_0000,
                     17,
@@ -4135,6 +4194,7 @@ mod tests {
         let mut arena = vec![0_u8; arena_start + 4096];
         let activation = vec![1.5_f32; 128];
         let batch = image_batch_resident(
+            crate::HtpAbiVersion::V1GenieX010,
             &mut arena,
             0x1000_0000,
             7,
@@ -4217,6 +4277,7 @@ mod tests {
             fd: 9,
         }];
         let single_multi = image_resident(
+            crate::HtpAbiVersion::V1GenieX010,
             &mut arena,
             0x1000_0000,
             7,
@@ -4241,6 +4302,7 @@ mod tests {
         );
 
         let batch_multi = image_batch_resident(
+            crate::HtpAbiVersion::V1GenieX010,
             &mut arena,
             0x1000_0000,
             7,
@@ -4270,6 +4332,7 @@ mod tests {
 
         let act1 = vec![2.5_f32; 128];
         let multi4 = image_multi_resident(
+            crate::HtpAbiVersion::V1GenieX010,
             &mut arena,
             0x1000_0000,
             7,
@@ -4287,6 +4350,7 @@ mod tests {
         let arena8_start = 16_384_usize;
         let mut arena8 = vec![0_u8; arena8_start + 4096];
         let multi8 = image_multi_resident(
+            crate::HtpAbiVersion::V1GenieX010,
             &mut arena8,
             0x1000_0000,
             7,
@@ -4313,6 +4377,7 @@ mod tests {
 
         let swiglu = image_ffn_swiglu_resident_for_profile(
             crate::HtpArchProfile::v81(),
+            crate::HtpAbiVersion::V1GenieX010,
             &mut arena,
             0x1000_0000,
             7,
@@ -4349,7 +4414,9 @@ mod tests {
                     .try_into()
                     .map_err(|_| Error::Contract)?
             ),
-            crate::htp_ops::HtpOpCode::GluSwiglu.id()
+            crate::htp_ops::HtpOpCode::GluSwiglu
+                .wire_id(crate::HtpAbiVersion::V1GenieX010)
+                .ok_or(Error::Contract)?
         );
         assert_eq!(
             u32::from_le_bytes(
@@ -4364,6 +4431,7 @@ mod tests {
 
         let swiglu_multi2 = image_ffn_swiglu_multi2_resident_for_profile(
             crate::HtpArchProfile::v81(),
+            crate::HtpAbiVersion::V1GenieX010,
             &mut arena8,
             0x1000_0000,
             7,
@@ -4386,7 +4454,9 @@ mod tests {
                         .try_into()
                         .map_err(|_| Error::Contract)?
                 ),
-                crate::htp_ops::HtpOpCode::GluSwiglu.id()
+                crate::htp_ops::HtpOpCode::GluSwiglu
+                    .wire_id(crate::HtpAbiVersion::V1GenieX010)
+                    .ok_or(Error::Contract)?
             );
         }
 
@@ -4404,6 +4474,7 @@ mod tests {
         }];
         let chain = image_ffn_full_chain_resident_batch(
             crate::HtpArchProfile::v81(),
+            crate::HtpAbiVersion::V1GenieX010,
             &mut arena8,
             0x1000_0000,
             7,
@@ -4418,12 +4489,24 @@ mod tests {
         assert_eq!(chain.n_ops, 6);
         let chain_ops_base = 2 * 24 + 17 * 56;
         let expected_opcodes = [
-            crate::htp_ops::HtpOpCode::MulMat.id(),
-            crate::htp_ops::HtpOpCode::MulMat.id(),
-            crate::htp_ops::HtpOpCode::GluSwiglu.id(),
-            crate::htp_ops::HtpOpCode::Hadamard.id(),
-            crate::htp_ops::HtpOpCode::MulMat.id(),
-            crate::htp_ops::HtpOpCode::Add.id(),
+            crate::htp_ops::HtpOpCode::MulMat
+                .wire_id(crate::HtpAbiVersion::V1GenieX010)
+                .ok_or(Error::Contract)?,
+            crate::htp_ops::HtpOpCode::MulMat
+                .wire_id(crate::HtpAbiVersion::V1GenieX010)
+                .ok_or(Error::Contract)?,
+            crate::htp_ops::HtpOpCode::GluSwiglu
+                .wire_id(crate::HtpAbiVersion::V1GenieX010)
+                .ok_or(Error::Contract)?,
+            crate::htp_ops::HtpOpCode::Hadamard
+                .wire_id(crate::HtpAbiVersion::V1GenieX010)
+                .ok_or(Error::Contract)?,
+            crate::htp_ops::HtpOpCode::MulMat
+                .wire_id(crate::HtpAbiVersion::V1GenieX010)
+                .ok_or(Error::Contract)?,
+            crate::htp_ops::HtpOpCode::Add
+                .wire_id(crate::HtpAbiVersion::V1GenieX010)
+                .ok_or(Error::Contract)?,
         ];
         for (op_idx, expected_op) in expected_opcodes.into_iter().enumerate() {
             let op_off = chain_ops_base + op_idx * 232;
@@ -4434,6 +4517,31 @@ mod tests {
                         .map_err(|_| Error::Contract)?
                 ),
                 expected_op
+            );
+        }
+
+        // Verify V2Hexagon20 ABI emits V2 wire IDs (GluSwiglu=23, Hadamard=72) in the same chain.
+        let _chain_v2 = image_ffn_full_chain_resident_batch(
+            crate::HtpArchProfile::v81(),
+            crate::HtpAbiVersion::V2Hexagon20,
+            &mut arena8,
+            0x1000_0000,
+            7,
+            arena8_start,
+            &extra_large,
+            [&h_gate128, &h_gate128, &h_down],
+            &FfnChainInputs::new(&h_gate128, [&activation], [Some(&act1)], None)?,
+            Some(64),
+        )?;
+        for (op_idx, expected_v2_op) in [4_u32, 4, 23, 72, 4, 1].into_iter().enumerate() {
+            let op_off = chain_ops_base + op_idx * 232;
+            assert_eq!(
+                u32::from_le_bytes(
+                    arena8[op_off..op_off + 4]
+                        .try_into()
+                        .map_err(|_| Error::Contract)?
+                ),
+                expected_v2_op
             );
         }
 
@@ -4530,6 +4638,7 @@ mod tests {
             let mut arena = vec![0xff_u8; arena_start + 32_768];
             let layout = image_ffn_full_chain_resident_batch(
                 crate::HtpArchProfile::v81(),
+                crate::HtpAbiVersion::V1GenieX010,
                 &mut arena,
                 0x1000_0000,
                 7,
@@ -4561,7 +4670,9 @@ mod tests {
             let glu_op = ops_base + 2 * 232;
             assert_eq!(
                 read_u32(&arena, glu_op)?,
-                crate::htp_ops::HtpOpCode::GluSwiglu.id()
+                crate::htp_ops::HtpOpCode::GluSwiglu
+                    .wire_id(crate::HtpAbiVersion::V1GenieX010)
+                    .ok_or(Error::Contract)?
             );
             assert_eq!(
                 read_u32(&arena, glu_op + 4)?,
@@ -4574,7 +4685,9 @@ mod tests {
             let lora_op = ops_base + 3 * 232;
             assert_eq!(
                 read_u32(&arena, lora_op)?,
-                crate::htp_ops::HtpOpCode::MulMat.id()
+                crate::htp_ops::HtpOpCode::MulMat
+                    .wire_id(crate::HtpAbiVersion::V1GenieX010)
+                    .ok_or(Error::Contract)?
             );
             assert_eq!(read_u32(&arena, lora_op + 4)?, 0);
             assert_eq!(arena[lora_op + 72], 4);
@@ -4615,7 +4728,9 @@ mod tests {
                 let had_op = ops_base + 4 * 232;
                 assert_eq!(
                     read_u32(&arena, had_op)?,
-                    crate::htp_ops::HtpOpCode::Hadamard.id()
+                    crate::htp_ops::HtpOpCode::Hadamard
+                        .wire_id(crate::HtpAbiVersion::V1GenieX010)
+                        .ok_or(Error::Contract)?
                 );
                 assert_eq!(
                     read_u32(&arena, had_op + 4)?,

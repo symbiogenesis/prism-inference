@@ -533,6 +533,9 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         if self.statistics.operations_attempted != 0 || self.failed {
             return Err(invalid("cannot change HTP ABI version after execution"));
         }
+        self.submitter
+            .set_abi_version(abi_version)
+            .map_err(|_| invalid("submitter rejected HTP ABI version change"))?;
         self.abi_version = abi_version;
         Ok(self)
     }
@@ -8995,6 +8998,75 @@ mod tests {
         assert!(executor.prewarm_tensor_with_scratch(&t0, &mut scratch)?);
         executor.scratch_weights = scratch;
         assert!(executor.supports_f32_group(&[&t1, &t0, &t2]));
+        Ok(())
+    }
+
+    #[test]
+    fn with_abi_version_propagates_to_submitter_and_rejects_after_attempt() -> Result<()> {
+        struct AbiRecordingSubmitter {
+            abi: Option<HtpAbiVersion>,
+            reject: bool,
+        }
+
+        impl NativeQ2Submitter for AbiRecordingSubmitter {
+            fn set_abi_version(
+                &mut self,
+                abi_version: HtpAbiVersion,
+            ) -> std::result::Result<(), hexagon_native_rpc::Error> {
+                if self.reject {
+                    return Err(hexagon_native_rpc::Error::Contract);
+                }
+                self.abi = Some(abi_version);
+                Ok(())
+            }
+
+            fn submit(
+                &mut self,
+                _columns: usize,
+                _rows: usize,
+                _weights: &[u8],
+                _activation: &[f32],
+                _output: &mut [f32],
+            ) -> std::result::Result<(), hexagon_native_rpc::Error> {
+                Ok(())
+            }
+        }
+
+        let limits = NativeQ2ProjectionLimits::new(128, 128, 16, Duration::from_secs(10))
+            .map_err(|_| invalid("limits"))?;
+        let executor = NativeQ2Executor::new(
+            AbiRecordingSubmitter {
+                abi: None,
+                reject: false,
+            },
+            limits,
+            1024 * 1024,
+        )
+        .with_abi_version(HtpAbiVersion::V2Hexagon20)?;
+        assert_eq!(executor.abi_version(), HtpAbiVersion::V2Hexagon20);
+        assert_eq!(executor.submitter.abi, Some(HtpAbiVersion::V2Hexagon20));
+
+        let mut after_attempt = executor;
+        after_attempt.statistics.operations_attempted = 1;
+        assert!(
+            after_attempt
+                .with_abi_version(HtpAbiVersion::V1GenieX010)
+                .is_err()
+        );
+
+        let rejecting = NativeQ2Executor::new(
+            AbiRecordingSubmitter {
+                abi: None,
+                reject: true,
+            },
+            limits,
+            1024 * 1024,
+        );
+        assert!(
+            rejecting
+                .with_abi_version(HtpAbiVersion::V2Hexagon20)
+                .is_err()
+        );
         Ok(())
     }
 }

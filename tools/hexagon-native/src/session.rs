@@ -190,6 +190,8 @@ pub(crate) const fn module_uri(architecture: u32) -> Option<&'static CStr> {
 
 #[cfg(any(test, all(windows, target_arch = "aarch64")))]
 pub(crate) fn absolute_module_uri(architecture: u32, package: &Path) -> Result<CString, Error> {
+    // `prepare_uri_for_module` appends `&_dom=cdsp&_session=0\0` (22 bytes) inside a 256-byte buffer.
+    const MAX_MODULE_URI_BYTES: usize = 256 - b"&_dom=cdsp&_session=0\0".len();
     let filename = match architecture {
         73 => "libggml-htp-v73.so",
         81 => "libggml-htp-v81.so",
@@ -220,7 +222,7 @@ pub(crate) fn absolute_module_uri(architecture: u32, package: &Path) -> Result<C
         return Err(Error::InvalidDriverPath);
     }
     let uri = format!("file:///{trimmed}/{filename}?htp_iface_skel_handle_invoke&_modver=1.0");
-    if uri.len() > 235 {
+    if uri.len() > MAX_MODULE_URI_BYTES {
         return Err(Error::InvalidDriverPath);
     }
     CString::new(uri).map_err(|_| Error::InvalidDriverPath)
@@ -338,6 +340,20 @@ mod tests {
         assert!(absolute_module_uri(81, Path::new(r"C:\foo\..\bar")).is_err());
         assert!(absolute_module_uri(81, Path::new(r"\\server\share\pkg")).is_err());
         assert!(absolute_module_uri(79, Path::new(r"C:\pkg")).is_err());
+
+        // Exact 256-byte buffer boundary: prefix + trimmed + "/" + filename + query <= 234.
+        let fixed_len =
+            "file:///C://libggml-htp-v81.so?htp_iface_skel_handle_invoke&_modver=1.0".len();
+        let max_pkg_tail = 234 - fixed_len;
+        let exact_pkg = format!(r"C:\{}", "x".repeat(max_pkg_tail));
+        let exact_uri = absolute_module_uri(81, Path::new(&exact_pkg))?;
+        assert_eq!(exact_uri.to_bytes().len(), 234);
+        assert!(
+            exact_uri.to_bytes().len() + b"&_dom=cdsp&_session=0\0".len() == 256,
+            "accepted URI plus CDSP suffix and NUL must fit in 256 bytes"
+        );
+        let over_pkg = format!(r"C:\{}", "x".repeat(max_pkg_tail + 1));
+        assert!(absolute_module_uri(81, Path::new(&over_pkg)).is_err());
         Ok(())
     }
 }

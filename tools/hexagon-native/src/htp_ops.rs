@@ -136,57 +136,49 @@ impl HtpTensorType {
 
 /// Operation codes supported by the signed `libggml-htp-v81.so` CDSP binary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
 pub enum HtpOpCode {
     /// Elementwise multiplication (`HTP_OP_MUL`).
-    Mul = 0,
+    Mul,
     /// Elementwise addition (`HTP_OP_ADD`).
-    Add = 1,
+    Add,
     /// Elementwise subtraction (`HTP_OP_SUB`).
-    Sub = 2,
+    Sub,
     /// Elementwise division (`HTP_OP_DIV`).
-    Div = 3,
+    Div,
     /// Matrix multiplication (`HTP_OP_MUL_MAT`).
-    MulMat = 4,
+    MulMat,
     /// Matrix multiplication with bias/residual addition (`HTP_OP_MUL_MAT_ADD`).
-    MulMatAdd = 8,
+    MulMatAdd,
     /// Root-mean-square layer normalization (`HTP_OP_RMS_NORM`).
-    RmsNorm = 9,
+    RmsNorm,
     /// Fused root-mean-square normalization and scale multiply (`HTP_OP_RMS_NORM_MUL`).
-    RmsNormMul = 10,
+    RmsNormMul,
     /// Fused RMS norm, scale multiply, and residual add (`HTP_OP_RMS_NORM_MUL_ADD`, V2 only).
-    RmsNormMulAdd = 11,
+    RmsNormMulAdd,
     /// Unary `SiLU` activation (`HTP_OP_UNARY_SILU`).
-    UnarySilu = 12,
+    UnarySilu,
     /// Gated Linear Unit with `SwiGLU` activation (`HTP_OP_GLU_SWIGLU`).
-    GluSwiglu = 23,
+    GluSwiglu,
     /// Rotary position embedding (`HTP_OP_ROPE`).
-    Rope = 29,
+    Rope,
     /// Extended `FlashAttention` (`HTP_OP_FLASH_ATTN_EXT`).
-    FlashAttnExt = 30,
+    FlashAttnExt,
     /// State-space causal 1D convolution (`HTP_OP_SSM_CONV`).
-    SsmConv = 42,
+    SsmConv,
     /// Gated `DeltaNet` recurrent state update (`HTP_OP_GATED_DELTA_NET`).
-    GatedDeltaNet = 49,
+    GatedDeltaNet,
     /// Fast Walsh-Hadamard transform (`HTP_OP_HADAMARD`).
-    Hadamard = 72,
+    Hadamard,
     /// Fused multi-projection matrix multiplication and GLU activation (`HTP_OP_MUL_MAT_NX_GLU`, V2 only).
-    MulMatNxGlu = 85,
+    MulMatNxGlu,
 }
 
 impl HtpOpCode {
-    /// Raw 32-bit opcode for the pinned `GenieX` `v0.10.0` (`V1GenieX010`) wire layout.
-    ///
-    /// Preserves V1 IDs for all V1 operations; V2-only operations return their V2 ID.
+    /// Raw 32-bit opcode for the pinned `GenieX` `v0.10.0` (`V1GenieX010`) wire layout,
+    /// or `None` when the operation is V2-only (`RmsNormMulAdd`, `MulMatNxGlu`).
     #[must_use]
-    pub const fn id(self) -> u32 {
-        match self.wire_id(HtpAbiVersion::V1GenieX010) {
-            Some(v1) => v1,
-            None => match self.wire_id(HtpAbiVersion::V2Hexagon20) {
-                Some(v2) => v2,
-                None => 0,
-            },
-        }
+    pub const fn v1_id(self) -> Option<u32> {
+        self.wire_id(HtpAbiVersion::V1GenieX010)
     }
 
     /// Raw 32-bit opcode for the selected [`HtpAbiVersion`] written at offset `0` of `htp_op_desc`.
@@ -855,7 +847,6 @@ mod tests {
             HtpOpCode::MulMatNxGlu.wire_id(HtpAbiVersion::V2Hexagon20),
             Some(85)
         );
-
         assert_eq!(padded_ddr_allocation_bytes(1, false)?, 4096);
         assert_eq!(padded_ddr_allocation_bytes(4096, true)?, 8192);
 
@@ -893,6 +884,45 @@ mod tests {
         assert_eq!(q1_tile[128 + 3 * 4 + 1], 1 << 2);
         assert!(pack_q2_0_vrmpy_tile(&[[4_u8; 64]; 32], &scales).is_err());
         assert!(pack_q1_0_vrmpy_tile(&[[2_u8; 128]; 32], &scales).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn v1_and_v2_abi_opcodes_have_zero_collision_and_distinct_v1_id() -> Result<(), Error> {
+        let all_ops = [
+            HtpOpCode::Mul,
+            HtpOpCode::Add,
+            HtpOpCode::Sub,
+            HtpOpCode::Div,
+            HtpOpCode::MulMat,
+            HtpOpCode::MulMatAdd,
+            HtpOpCode::RmsNorm,
+            HtpOpCode::RmsNormMul,
+            HtpOpCode::RmsNormMulAdd,
+            HtpOpCode::UnarySilu,
+            HtpOpCode::GluSwiglu,
+            HtpOpCode::Rope,
+            HtpOpCode::FlashAttnExt,
+            HtpOpCode::SsmConv,
+            HtpOpCode::GatedDeltaNet,
+            HtpOpCode::Hadamard,
+            HtpOpCode::MulMatNxGlu,
+        ];
+        let mut v1_ids = std::collections::BTreeSet::new();
+        let mut v2_ids = std::collections::BTreeSet::new();
+        for op in all_ops {
+            assert_eq!(op.v1_id(), op.wire_id(HtpAbiVersion::V1GenieX010));
+            if let Some(id) = op.wire_id(HtpAbiVersion::V1GenieX010) {
+                assert!(v1_ids.insert(id), "duplicate V1 wire ID {id} for {op:?}");
+            }
+            let v2 = op
+                .wire_id(HtpAbiVersion::V2Hexagon20)
+                .ok_or(Error::Contract)?;
+            assert!(v2_ids.insert(v2), "duplicate V2 wire ID {v2} for {op:?}");
+        }
+        assert_eq!(HtpOpCode::UnarySilu.v1_id(), Some(11));
+        assert_eq!(HtpOpCode::RmsNormMulAdd.v1_id(), None);
+        assert_eq!(HtpOpCode::MulMatNxGlu.v1_id(), None);
         Ok(())
     }
 }

@@ -420,6 +420,11 @@ fn try_open_with_discovery(
         }
     }
 
+    if !env_ready {
+        report.stage = "compute-module-open-refused-pinned";
+        return Ok(None);
+    }
+
     report.metadata = session_native::prepare_fixed_uri(metadata, control, &mut uri)?;
     if !report.metadata.metadata_prepared() {
         return Ok(None);
@@ -1162,6 +1167,48 @@ mod tests {
         assert_eq!(uris2.len(), 2);
         assert!(uris2[0].starts_with("file:///C:/Pkg/libggml-htp-v81.so?"));
         assert!(uris2[1].starts_with("file:///libggml-htp-v81.so?"));
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_refuses_unpinned_fallback_when_abs_uri_fails_and_env_not_ready()
+    -> Result<(), Error> {
+        let mut metadata = SessionPreparationReport::new(0x81);
+        metadata.domain_result = Some(0);
+        metadata.effective_domain = Some(3);
+
+        for invalid_pkg in [
+            std::path::PathBuf::from(format!(r"C:\{}", "a".repeat(240))),
+            std::path::PathBuf::from(r"C:\Pkg\ñon_ascii"),
+        ] {
+            let mut report =
+                QueueComputeReport::new_fixture(metadata, compute::ComputeFixture::F32);
+            OPENED_URIS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            let h = try_open_with_discovery(
+                &mut report,
+                metadata,
+                81,
+                &invalid_pkg,
+                crate::HtpLibraryDiscovery::AbsoluteUriThenEnv,
+                false,
+                mock_uri_control,
+                mock_discovery_open,
+                &mut |_| {},
+            )?;
+            assert_eq!(h, None);
+            assert_eq!(report.stage, "compute-module-open-refused-pinned");
+            let uris = OPENED_URIS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            assert!(
+                uris.is_empty(),
+                "must not invoke open() on unpinned fallback when env_ready is false"
+            );
+        }
         Ok(())
     }
 }

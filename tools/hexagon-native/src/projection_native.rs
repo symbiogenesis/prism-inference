@@ -131,6 +131,7 @@ pub(super) fn run_native_q2(
     progress: impl FnMut(&Q2ProjectionReport),
     work: impl FnOnce(&mut dyn NativeQ2Submitter) -> Result<(), Error>,
 ) -> Result<Q2ProjectionReport, Error> {
+    let abi_version = limits.abi_version();
     run_mode(
         driver,
         package,
@@ -140,7 +141,10 @@ pub(super) fn run_native_q2(
         },
         limits.resident_weight_bytes,
         progress,
-        |session| work(session),
+        |session| {
+            session.abi_version = abi_version;
+            work(session)
+        },
     )
 }
 
@@ -399,6 +403,7 @@ fn run_mode<P: ProgressSink>(
             limits,
             mode,
             arch_profile,
+            abi_version: crate::HtpAbiVersion::V1GenieX010,
             resident_weights: HmxQ2WeightRegistry::new(if mode.is_hmx() {
                 resident_weight_bytes
             } else {
@@ -479,6 +484,7 @@ struct Session<'a, P> {
     limits: Q2ProjectionLimits,
     mode: Mode,
     arch_profile: crate::HtpArchProfile,
+    abi_version: crate::HtpAbiVersion,
     resident_weights: HmxQ2WeightRegistry,
     native_resident_weights: NativeQ2WeightRegistry,
     dirty_resident_weights: bool,
@@ -919,6 +925,7 @@ impl<P: ProgressSink> Session<'_, P> {
                     Activation::NativeQ2(values),
                 ) => native_q2::image_for_profile(
                     self.arch_profile,
+                    self.abi_version,
                     &mut image[..working_bytes],
                     base,
                     self.expected.fd,
@@ -930,6 +937,7 @@ impl<P: ProgressSink> Session<'_, P> {
                 .map(|layout| (layout.output, 1_u32)),
                 (Weights::NativeResident(handle), Activation::NativeQ2(values)) => {
                     native_q2::image_resident(
+                        self.abi_version,
                         image,
                         base,
                         self.expected.fd,
@@ -1279,6 +1287,7 @@ impl<P: ProgressSink> Session<'_, P> {
                 std::slice::from_raw_parts_mut(self.memory.cast::<u8>(), allocation_bytes)
             };
             let Ok(active) = native_q2::image_multi_resident::<B>(
+                self.abi_version,
                 image,
                 base,
                 self.expected.fd,
@@ -1435,6 +1444,7 @@ impl<P: ProgressSink> Session<'_, P> {
             };
             let Ok(active) = native_q2::image_ffn_swiglu_resident_for_profile(
                 self.arch_profile,
+                self.abi_version,
                 image,
                 base,
                 self.expected.fd,
@@ -1639,6 +1649,7 @@ impl<P: ProgressSink> Session<'_, P> {
             };
             let Ok(active) = native_q2::image_ffn_full_chain_resident_batch(
                 self.arch_profile,
+                self.abi_version,
                 image,
                 base,
                 self.expected.fd,
@@ -1843,6 +1854,7 @@ impl<P: ProgressSink> Session<'_, P> {
             };
             let Ok(active) = native_q2::image_ffn_full_chain_resident_batch(
                 self.arch_profile,
+                self.abi_version,
                 image,
                 base,
                 self.expected.fd,
@@ -2018,6 +2030,7 @@ impl<P: ProgressSink> Session<'_, P> {
             };
             let Ok(active) = native_q2::image_ffn_swiglu_multi2_resident_for_profile(
                 self.arch_profile,
+                self.abi_version,
                 image,
                 base,
                 self.expected.fd,
@@ -2388,6 +2401,14 @@ impl<P: ProgressSink> NativeQ2Submitter for Session<'_, P> {
         self.arch_profile.architecture
     }
 
+    fn set_abi_version(&mut self, abi_version: crate::HtpAbiVersion) -> Result<(), Error> {
+        if self.report.operations_submitted != 0 || self.failed {
+            return Err(Error::Contract);
+        }
+        self.abi_version = abi_version;
+        Ok(())
+    }
+
     fn remaining_operations(&self) -> Option<u64> {
         if self.failed {
             Some(0)
@@ -2691,6 +2712,7 @@ pub(crate) struct NativeQ2Session {
     limits: Q2ProjectionLimits,
     columns: usize,
     arch_profile: crate::HtpArchProfile,
+    abi_version: crate::HtpAbiVersion,
     resident_weights: HmxQ2WeightRegistry,
     native_resident_weights: NativeQ2WeightRegistry,
     dirty_resident_weights: bool,
@@ -2793,6 +2815,36 @@ impl Drop for NativeQ2OpenRollback {
             }
         }
     }
+}
+
+fn register_primary_and_push(
+    rollback: &mut NativeQ2OpenRollback,
+    mapped_stack: &mut MappedArenaStack,
+    memory: *mut c_void,
+    fd: i32,
+    allocation_bytes: usize,
+) -> Result<(), Error> {
+    rollback.primary = Some((memory, fd, allocation_bytes));
+    mapped_stack.push(MappedArenaExtent {
+        fd,
+        base_addr: memory.addr(),
+        allocation_bytes,
+    })
+}
+
+fn register_extra_and_push(
+    rollback: &mut NativeQ2OpenRollback,
+    mapped_stack: &mut MappedArenaStack,
+    extra_idx: usize,
+    arena: ExtraWeightArena,
+) -> Result<(), Error> {
+    rollback.extra_arenas[extra_idx] = arena;
+    rollback.extra_arena_count = extra_idx + 1;
+    mapped_stack.push(MappedArenaExtent {
+        fd: arena.fd,
+        base_addr: arena.memory.addr(),
+        allocation_bytes: arena.allocation_bytes,
+    })
 }
 
 fn map_with_retry(
@@ -2912,12 +2964,13 @@ pub(super) fn open_native_q2(
         return Err(Error::Contract);
     }
     let mut mapped_stack = MappedArenaStack::new();
-    mapped_stack.push(MappedArenaExtent {
+    register_primary_and_push(
+        &mut rollback,
+        &mut mapped_stack,
+        memory,
         fd,
-        base_addr: memory.addr(),
         allocation_bytes,
-    })?;
-    rollback.primary = Some((memory, fd, allocation_bytes));
+    )?;
     let mut mapped_capacities = [0_usize; NATIVE_Q2_MAX_WEIGHT_ARENAS];
     mapped_capacities[0] = arena_capacities[0];
     let allow_partial = limits.allows_partial_secondary_arenas();
@@ -2974,21 +3027,20 @@ pub(super) fn open_native_q2(
             }
             return Err(Error::Contract);
         }
-        mapped_stack.push(MappedArenaExtent {
-            fd: extra_fd,
-            base_addr: extra_mem.addr(),
-            allocation_bytes: extra_bytes,
-        })?;
-        rollback.extra_arenas[extra_idx] = ExtraWeightArena {
-            memory: extra_mem,
-            fd: extra_fd,
-            fd_u32: extra_fd_u32,
-            allocation_bytes: extra_bytes,
-            dirty: false,
-            dsp_mapped: false,
-        };
+        register_extra_and_push(
+            &mut rollback,
+            &mut mapped_stack,
+            extra_idx,
+            ExtraWeightArena {
+                memory: extra_mem,
+                fd: extra_fd,
+                fd_u32: extra_fd_u32,
+                allocation_bytes: extra_bytes,
+                dirty: false,
+                dsp_mapped: false,
+            },
+        )?;
         mapped_capacities[1 + extra_idx] = arena_capacities[1 + extra_idx];
-        rollback.extra_arena_count = extra_idx + 1;
     }
     let total_mapped_bytes = mapped_stack.total_mapped_bytes();
     report.queue.allocation_succeeded = true;
@@ -3058,6 +3110,7 @@ pub(super) fn open_native_q2(
         limits: limits.common,
         columns: limits.columns,
         arch_profile,
+        abi_version: limits.abi_version(),
         resident_weights,
         native_resident_weights,
         dirty_resident_weights: false,
@@ -3107,6 +3160,7 @@ impl NativeQ2Session {
                 columns: self.columns,
             },
             arch_profile: self.arch_profile,
+            abi_version: self.abi_version,
             resident_weights: self.resident_weights,
             native_resident_weights: self.native_resident_weights,
             dirty_resident_weights: self.dirty_resident_weights,
@@ -3125,6 +3179,14 @@ impl NativeQ2Session {
 }
 
 impl NativeQ2Submitter for NativeQ2Session {
+    fn set_abi_version(&mut self, abi_version: crate::HtpAbiVersion) -> Result<(), Error> {
+        if self.report.operations_submitted != 0 || self.failed {
+            return Err(Error::Contract);
+        }
+        self.abi_version = abi_version;
+        Ok(())
+    }
+
     fn htp_architecture(&self) -> u32 {
         self.arch_profile.architecture
     }
@@ -3675,6 +3737,7 @@ mod tests {
             limits: limits.common,
             columns: limits.columns,
             arch_profile: crate::HtpArchProfile::v81(),
+            abi_version: crate::HtpAbiVersion::V1GenieX010,
             resident_weights: HmxQ2WeightRegistry::new(0)?,
             native_resident_weights: NativeQ2WeightRegistry::new(4096)?,
             dirty_resident_weights: false,
@@ -3961,6 +4024,7 @@ mod tests {
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
                 arch_profile: crate::HtpArchProfile::v81(),
+                abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: if case == 4 {
                     Instant::now()
                 } else {
@@ -4084,6 +4148,7 @@ mod tests {
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
                 arch_profile: crate::HtpArchProfile::v81(),
+                abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: if case == 4 {
                     Instant::now()
                 } else {
@@ -4198,6 +4263,7 @@ mod tests {
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
                 arch_profile: crate::HtpArchProfile::v81(),
+                abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: if case == 4 {
                     Instant::now()
                 } else {
@@ -4335,6 +4401,7 @@ mod tests {
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
                 arch_profile: crate::HtpArchProfile::v81(),
+                abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
                 progress: &mut progress,
                 failed: false,
@@ -4470,6 +4537,7 @@ mod tests {
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
                 arch_profile: crate::HtpArchProfile::v81(),
+                abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
                 progress: &mut progress,
                 failed: false,
@@ -4574,6 +4642,7 @@ mod tests {
                 native_resident_weights: NativeQ2WeightRegistry::new(capacity)?,
                 dirty_resident_weights: false,
                 arch_profile: crate::HtpArchProfile::v81(),
+                abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(4),
                 progress: &mut progress,
                 failed: false,
@@ -4720,6 +4789,7 @@ mod tests {
             native_resident_weights: NativeQ2WeightRegistry::new(limits.resident_weight_bytes())?,
             dirty_resident_weights: false,
             arch_profile: crate::HtpArchProfile::v81(),
+            abi_version: crate::HtpAbiVersion::V1GenieX010,
             work_deadline: Instant::now() + Duration::from_secs(1),
             progress: &mut progress,
             failed: false,
@@ -4879,6 +4949,7 @@ mod tests {
                 )?,
                 dirty_resident_weights: false,
                 arch_profile: crate::HtpArchProfile::v81(),
+                abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
                 progress: &mut progress,
                 failed: false,
@@ -5023,6 +5094,7 @@ mod tests {
                     )?,
                     dirty_resident_weights: false,
                     arch_profile: crate::HtpArchProfile::v81(),
+                    abi_version: crate::HtpAbiVersion::V1GenieX010,
                     work_deadline: Instant::now() + Duration::from_secs(1),
                     progress: &mut progress,
                     failed: false,
@@ -5149,6 +5221,7 @@ mod tests {
                 )?,
                 dirty_resident_weights: false,
                 arch_profile: crate::HtpArchProfile::v81(),
+                abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
                 progress: &mut progress,
                 failed: false,
@@ -5287,6 +5360,7 @@ mod tests {
             native_resident_weights: NativeQ2WeightRegistry::new(limits.resident_weight_bytes())?,
             dirty_resident_weights: false,
             arch_profile: crate::HtpArchProfile::v81(),
+            abi_version: crate::HtpAbiVersion::V1GenieX010,
             work_deadline: Instant::now() + Duration::from_secs(1),
             progress: &mut progress,
             failed: false,
@@ -5428,6 +5502,7 @@ mod tests {
             native_resident_weights: registry,
             dirty_resident_weights: false,
             arch_profile: crate::HtpArchProfile::v81(),
+            abi_version: crate::HtpAbiVersion::V1GenieX010,
             work_deadline: Instant::now() + Duration::from_secs(1),
             progress: &mut progress,
             failed: false,
@@ -5577,6 +5652,7 @@ mod tests {
             native_resident_weights: NativeQ2WeightRegistry::new(limits.resident_weight_bytes())?,
             dirty_resident_weights: false,
             arch_profile: crate::HtpArchProfile::v81(),
+            abi_version: crate::HtpAbiVersion::V1GenieX010,
             work_deadline: Instant::now() + Duration::from_secs(1),
             progress: &mut progress,
             failed: false,
@@ -5690,6 +5766,7 @@ mod tests {
             limits: limits.common,
             mode: Mode::NativeQ2 { columns: 128 },
             arch_profile: v73,
+            abi_version: crate::HtpAbiVersion::V1GenieX010,
             resident_weights: HmxQ2WeightRegistry::new(0)?,
             native_resident_weights: NativeQ2WeightRegistry::from_arena_capacities_for_profile(
                 partial_caps,
@@ -5765,6 +5842,7 @@ mod tests {
                 )?,
                 dirty_resident_weights: false,
                 arch_profile: crate::HtpArchProfile::v81(),
+                abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
                 progress: &mut progress,
                 failed: false,
@@ -6000,5 +6078,88 @@ mod tests {
         MAP_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
         assert_eq!(map_with_retry(mock_flaky_map, 3, 1, null_mut(), 4096, 2), 0);
         assert_eq!(MAP_RETRY_ATTEMPTS.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn register_and_push_rollback_unmaps_and_frees_on_stack_failure() -> Result<(), Error> {
+        let _serial = SERIAL.lock().map_err(|_| Error::Contract)?;
+        let make_calls = || super::super::Calls {
+            open: rollback_mock_open,
+            close: rollback_mock_close,
+            invoke: rollback_mock_invoke,
+            alloc: rollback_mock_alloc,
+            free: rollback_mock_free,
+            to_fd: rollback_mock_to_fd,
+            map: rollback_mock_map,
+            unmap: rollback_mock_unmap,
+            queue_create: rollback_mock_qcreate,
+            queue_export: rollback_mock_qexport,
+            queue_close: rollback_mock_qclose,
+            queue_write: WriteCall::Nonblocking(write),
+            queue_read: read,
+        };
+
+        // Primary push failure (non-page-multiple extent) must still unmap and free primary via rollback.
+        ROLLBACK_LOG.lock().map_err(|_| Error::Contract)?.clear();
+        {
+            let mut guard = NativeQ2OpenRollback::new(42, 3, make_calls());
+            let mut stack = MappedArenaStack::new();
+            assert!(
+                register_primary_and_push(
+                    &mut guard,
+                    &mut stack,
+                    std::ptr::without_provenance_mut(0x1000),
+                    10,
+                    4097,
+                )
+                .is_err()
+            );
+            assert!(guard.primary.is_some());
+        }
+        let log_primary = ROLLBACK_LOG.lock().map_err(|_| Error::Contract)?.clone();
+        assert_eq!(log_primary, vec!["unmap-primary", "close", "free-primary"]);
+
+        // Secondary push failure (overlapping extent 0x2000..0x3000 inside 0x1000..0x3000) must unmap and free both.
+        ROLLBACK_LOG.lock().map_err(|_| Error::Contract)?.clear();
+        {
+            let mut guard = NativeQ2OpenRollback::new(42, 3, make_calls());
+            let mut stack = MappedArenaStack::new();
+            register_primary_and_push(
+                &mut guard,
+                &mut stack,
+                std::ptr::without_provenance_mut(0x1000),
+                10,
+                8192,
+            )?;
+            assert!(
+                register_extra_and_push(
+                    &mut guard,
+                    &mut stack,
+                    0,
+                    ExtraWeightArena {
+                        memory: std::ptr::without_provenance_mut(0x2000),
+                        fd: 11,
+                        fd_u32: 11,
+                        allocation_bytes: 4096,
+                        dirty: false,
+                        dsp_mapped: false,
+                    },
+                )
+                .is_err()
+            );
+            assert_eq!(guard.extra_arena_count, 1);
+        }
+        let log_extra = ROLLBACK_LOG.lock().map_err(|_| Error::Contract)?.clone();
+        assert_eq!(
+            log_extra,
+            vec![
+                "unmap-extra0",
+                "unmap-primary",
+                "close",
+                "free-extra0",
+                "free-primary",
+            ]
+        );
+        Ok(())
     }
 }

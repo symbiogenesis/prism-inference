@@ -20,8 +20,8 @@ pub use residency::HmxResidencyStatistics;
 /// coefficient -128. Original scale bits and CPU reduction order stay unchanged.
 /// Eight planes are one token's integer decomposition, not eight prefill tokens.
 /// The caller owns signed-device qualification and the terminal session bounds.
-pub struct HmxQ2Executor<'a> {
-    submitter: &'a mut dyn HmxQ2Submitter,
+pub struct HmxQ2Executor<'a, S: HmxQ2Submitter + ?Sized = dyn HmxQ2Submitter> {
+    submitter: &'a mut S,
     maximum_rows: usize,
     maximum_operations: u32,
     maximum_owned_payload_bytes: usize,
@@ -34,7 +34,7 @@ pub struct HmxQ2Executor<'a> {
     row_parallelism: Option<RowParallelism>,
 }
 
-impl<'a> HmxQ2Executor<'a> {
+impl<'a, S: HmxQ2Submitter + ?Sized> HmxQ2Executor<'a, S> {
     /// Bind one existing HMX session and a separately admitted host-payload cap.
     ///
     /// The cap charges provisional output, padded weights, plane results and
@@ -43,7 +43,7 @@ impl<'a> HmxQ2Executor<'a> {
     /// device operation occurs until an admitted projection is executed.
     #[must_use]
     pub const fn new(
-        submitter: &'a mut dyn HmxQ2Submitter,
+        submitter: &'a mut S,
         limits: HmxQ2ProjectionLimits,
         maximum_owned_payload_bytes: usize,
     ) -> Self {
@@ -472,7 +472,7 @@ impl<'a> HmxQ2Executor<'a> {
     }
 }
 
-impl Pq2ProjectionExecutor for HmxQ2Executor<'_> {
+impl<S: HmxQ2Submitter + ?Sized> Pq2ProjectionExecutor for HmxQ2Executor<'_, S> {
     fn identity(&self) -> &'static str {
         match (self.residency.is_some(), self.batch_operations) {
             (false, 10) => "hexagon-hmx-binary-pq2-q8k-batch10-v1-experimental",

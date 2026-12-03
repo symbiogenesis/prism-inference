@@ -36,15 +36,18 @@ struct Selected {
 /// selected projections. No session capacity, lifetime or resource limit is
 /// enlarged. This supports bounded partial-placement qualification; it establishes
 /// neither device qualification nor efficient complete-model NPU inference.
-pub struct PlacedProjectionExecutor<'a> {
-    executor: &'a mut dyn Pq2ProjectionExecutor,
+pub struct PlacedProjectionExecutor<
+    'a,
+    E: Pq2ProjectionExecutor + ?Sized = dyn Pq2ProjectionExecutor,
+> {
+    executor: &'a mut E,
     selected: Vec<Selected>,
     identity: String,
     f32_groups: bool,
     faulted: bool,
 }
 
-impl<'a> PlacedProjectionExecutor<'a> {
+impl<'a, E: Pq2ProjectionExecutor + ?Sized> PlacedProjectionExecutor<'a, E> {
     /// Freeze a nonempty set of at most 1024 uniquely named model projections.
     ///
     /// The placement identity binds the inner executor, verified model identity,
@@ -56,11 +59,7 @@ impl<'a> PlacedProjectionExecutor<'a> {
     /// # Errors
     /// Rejects unknown, duplicate or unsupported selections, malformed identities,
     /// missing nonzero counts for a bounded executor, and allocation failures.
-    pub fn new(
-        executor: &'a mut dyn Pq2ProjectionExecutor,
-        model: &Model,
-        names: &[&str],
-    ) -> Result<Self> {
+    pub fn new(executor: &'a mut E, model: &Model, names: &[&str]) -> Result<Self> {
         if names.is_empty()
             || names.len() > MAX_SELECTIONS
             || !valid_identity(executor.identity())
@@ -180,7 +179,7 @@ fn hash_bytes(digest: &mut Hasher, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-impl Pq2ProjectionExecutor for PlacedProjectionExecutor<'_> {
+impl<E: Pq2ProjectionExecutor + ?Sized> Pq2ProjectionExecutor for PlacedProjectionExecutor<'_, E> {
     fn identity(&self) -> &str {
         &self.identity
     }

@@ -118,6 +118,21 @@ pub trait GuardedQ2Submitter {
     ) -> Result<(), Error>;
 }
 
+impl<S: GuardedQ2Submitter + ?Sized> GuardedQ2Submitter for &mut S {
+    fn remaining_operations(&self) -> Option<u64> {
+        (**self).remaining_operations()
+    }
+
+    fn submit(
+        &mut self,
+        weights: &[u8],
+        activation: &[[f32; 256]; 2],
+        output: &mut [f32],
+    ) -> Result<(), Error> {
+        (**self).submit(weights, activation, output)
+    }
+}
+
 /// Separate observations of native lifetime and complete caller-owned work.
 #[derive(Clone, Copy, Debug)]
 pub struct Q2ProjectionReport {

@@ -657,8 +657,8 @@ fn token_timings(
 }
 
 /// Independent scalar oracle over each signed operation's serialized operands.
-struct CheckedSubmitter<'a> {
-    native: &'a mut dyn GuardedQ2Submitter,
+struct CheckedSubmitter<'a, S: GuardedQ2Submitter + ?Sized = dyn GuardedQ2Submitter> {
+    native: &'a mut S,
     timings: &'a SubmitTimings,
     compared: u64,
     failed: bool,
@@ -707,7 +707,7 @@ fn compare_limbs(weights: &[u8], activation: &[[f32; 256]; 2], output: &[f32]) -
     Ok(u64::try_from(output.len())?)
 }
 
-impl GuardedQ2Submitter for CheckedSubmitter<'_> {
+impl<S: GuardedQ2Submitter + ?Sized> GuardedQ2Submitter for CheckedSubmitter<'_, S> {
     fn remaining_operations(&self) -> Option<u64> {
         if self.failed {
             Some(0)
@@ -785,14 +785,14 @@ fn compare_planes(weights: &[u8], activation: &[[f32; 128]; 8], output: &[f32]) 
     Ok(u64::try_from(output.len())?)
 }
 
-struct CheckedHmxSubmitter<'a> {
-    native: &'a mut dyn HmxQ2Submitter,
+struct CheckedHmxSubmitter<'a, S: HmxQ2Submitter + ?Sized = dyn HmxQ2Submitter> {
+    native: &'a mut S,
     timings: &'a SubmitTimings,
     compared: u64,
     failed: bool,
 }
 
-impl HmxQ2Submitter for CheckedHmxSubmitter<'_> {
+impl<S: HmxQ2Submitter + ?Sized> HmxQ2Submitter for CheckedHmxSubmitter<'_, S> {
     fn remaining_operations(&self) -> Option<u64> {
         if self.failed {
             Some(0)
@@ -925,13 +925,13 @@ impl HmxQ2Submitter for CheckedHmxSubmitter<'_> {
 
 /// Resident timing mode checks complete graph parity instead of replaying dots.
 /// It owns no copied weight oracle and refuses any streaming fallback.
-struct TimedHmxSubmitter<'a> {
-    native: &'a mut dyn HmxQ2Submitter,
+struct TimedHmxSubmitter<'a, S: HmxQ2Submitter + ?Sized = dyn HmxQ2Submitter> {
+    native: &'a mut S,
     timings: &'a SubmitTimings,
     failed: bool,
 }
 
-impl HmxQ2Submitter for TimedHmxSubmitter<'_> {
+impl<S: HmxQ2Submitter + ?Sized> HmxQ2Submitter for TimedHmxSubmitter<'_, S> {
     fn remaining_operations(&self) -> Option<u64> {
         if self.failed {
             Some(0)
@@ -1082,14 +1082,14 @@ impl HmxQ2Submitter for TimedHmxSubmitter<'_> {
     }
 }
 
-struct TimedNativeQ2Submitter<'a> {
-    native: &'a mut dyn NativeQ2Submitter,
+struct TimedNativeQ2Submitter<'a, S: NativeQ2Submitter + ?Sized = dyn NativeQ2Submitter> {
+    native: &'a mut S,
     timings: &'a SubmitTimings,
     resident_only: bool,
     failed: bool,
 }
 
-impl NativeQ2Submitter for TimedNativeQ2Submitter<'_> {
+impl<S: NativeQ2Submitter + ?Sized> NativeQ2Submitter for TimedNativeQ2Submitter<'_, S> {
     fn remaining_operations(&self) -> Option<u64> {
         if self.failed {
             Some(0)
@@ -1256,7 +1256,7 @@ fn compute_logits_tolerance(actual: &[f32], expected: &[f32]) -> Result<(bool, V
 #[cfg(windows)]
 fn compare_graph_sequence(
     graph: Qwen35,
-    executor: &mut dyn Pq2ProjectionExecutor,
+    executor: &mut (impl Pq2ProjectionExecutor + ?Sized),
     placement_model: &Model,
     controls: &[Control],
     request: &Request,

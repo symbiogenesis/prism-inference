@@ -42,8 +42,8 @@ fn weight_scale(block: &[u8], kind: u32) -> Result<f32> {
 /// preserve every signed code, while original float reductions remain on CPU.
 /// This compatibility composition establishes neither efficient placement nor
 /// signed-device arithmetic, actual-model parity or a daily service contract.
-pub struct HmxQ8Executor<'a> {
-    submitter: &'a mut dyn HmxQ2Submitter,
+pub struct HmxQ8Executor<'a, S: HmxQ2Submitter + ?Sized = dyn HmxQ2Submitter> {
+    submitter: &'a mut S,
     maximum_rows: usize,
     maximum_operations: u32,
     maximum_owned_payload_bytes: usize,
@@ -51,7 +51,7 @@ pub struct HmxQ8Executor<'a> {
     statistics: ProjectionStatistics,
 }
 
-impl<'a> HmxQ8Executor<'a> {
+impl<'a, S: HmxQ2Submitter + ?Sized> HmxQ8Executor<'a, S> {
     /// Bind a fresh or independently capacity-adjusted terminal HMX session.
     ///
     /// The payload cap includes provisional lane/output storage, packed tiles,
@@ -60,7 +60,7 @@ impl<'a> HmxQ8Executor<'a> {
     /// temporaries require separate admission.
     #[must_use]
     pub const fn new(
-        submitter: &'a mut dyn HmxQ2Submitter,
+        submitter: &'a mut S,
         limits: HmxQ2ProjectionLimits,
         maximum_owned_payload_bytes: usize,
     ) -> Self {
@@ -216,7 +216,7 @@ impl<'a> HmxQ8Executor<'a> {
     }
 }
 
-impl Pq2ProjectionExecutor for HmxQ8Executor<'_> {
+impl<S: HmxQ2Submitter + ?Sized> Pq2ProjectionExecutor for HmxQ8Executor<'_, S> {
     fn identity(&self) -> &'static str {
         "hexagon-hmx-q8-zero-native-lanes-v1-experimental"
     }

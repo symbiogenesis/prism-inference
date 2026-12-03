@@ -490,7 +490,7 @@ fn hmx_resident_source_identity_retains_arc_and_checks_geometry() -> Result<()> 
     let mut changed_data = tensor.clone();
     let mut changed_geometry = tensor.clone();
     changed_geometry.dimensions = vec![512, 1];
-    let compare = |current: &Tensor, executor: &mut HmxQ2Executor<'_>| -> Result<()> {
+    let compare = |current: &Tensor, executor: &mut HmxQ2Executor<'_, _>| -> Result<()> {
         let input = vec![1.0; current.dimensions[0]];
         let mut expected = Vec::new();
         matvec_into(

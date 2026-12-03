@@ -2276,7 +2276,7 @@ impl<P: ProgressSink> Session<'_, P> {
         &mut self,
         columns: usize,
         rows: usize,
-        initialize: &mut dyn FnMut(&mut [u8]) -> Result<(), Error>,
+        initialize: &mut (impl FnMut(&mut [u8]) -> Result<(), Error> + ?Sized),
         validate_initialized: bool,
     ) -> Result<Option<NativeQ2WeightHandle>, Error> {
         let Mode::NativeQ2 {

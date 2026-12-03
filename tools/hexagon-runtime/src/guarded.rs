@@ -69,8 +69,8 @@ pub struct ProjectionStatistics {
 /// `Q8_K` codes/scales and fused/nonfused reduction ordering stay CPU-owned. The
 /// signed quantizer and all used shapes still need independent device parity.
 /// F32 integer checks detect corruption, not plausible but incorrect results.
-pub struct GuardedQ2Executor<'a> {
-    submitter: &'a mut dyn GuardedQ2Submitter,
+pub struct GuardedQ2Executor<'a, S: GuardedQ2Submitter + ?Sized = dyn GuardedQ2Submitter> {
+    submitter: &'a mut S,
     maximum_rows: usize,
     maximum_operations: u32,
     maximum_owned_payload_bytes: usize,
@@ -78,7 +78,7 @@ pub struct GuardedQ2Executor<'a> {
     statistics: ProjectionStatistics,
 }
 
-impl<'a> GuardedQ2Executor<'a> {
+impl<'a, S: GuardedQ2Submitter + ?Sized> GuardedQ2Executor<'a, S> {
     /// Bind the same checked row bound used to create the native session.
     ///
     /// `maximum_owned_payload_bytes` bounds provisional output, packed tile and
@@ -88,7 +88,7 @@ impl<'a> GuardedQ2Executor<'a> {
     /// No device is opened and no allocation occurs here.
     #[must_use]
     pub const fn new(
-        submitter: &'a mut dyn GuardedQ2Submitter,
+        submitter: &'a mut S,
         limits: Q2ProjectionLimits,
         maximum_owned_payload_bytes: usize,
     ) -> Self {
@@ -209,7 +209,7 @@ impl<'a> GuardedQ2Executor<'a> {
     }
 }
 
-impl Pq2ProjectionExecutor for GuardedQ2Executor<'_> {
+impl<S: GuardedQ2Submitter + ?Sized> Pq2ProjectionExecutor for GuardedQ2Executor<'_, S> {
     fn identity(&self) -> &'static str {
         "hexagon-guarded-hvx-pq2-q8k-v1-experimental"
     }

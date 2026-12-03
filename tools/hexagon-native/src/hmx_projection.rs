@@ -394,6 +394,74 @@ pub trait HmxQ2Submitter {
     }
 }
 
+impl<S: HmxQ2Submitter + ?Sized> HmxQ2Submitter for &mut S {
+    fn remaining_operations(&self) -> Option<u64> {
+        (**self).remaining_operations()
+    }
+
+    fn residency_capacity_bytes(&self) -> usize {
+        (**self).residency_capacity_bytes()
+    }
+
+    fn prepare_weights(&mut self, weights: &[u8]) -> Result<Option<HmxQ2WeightHandle>, Error> {
+        (**self).prepare_weights(weights)
+    }
+
+    fn submit_resident(
+        &mut self,
+        handle: &HmxQ2WeightHandle,
+        activation: &[[f32; 128]; 8],
+        output: &mut [f32],
+    ) -> Result<(), Error> {
+        (**self).submit_resident(handle, activation, output)
+    }
+
+    fn submit(
+        &mut self,
+        weights: &[u8],
+        activation: &[[f32; 128]; 8],
+        output: &mut [f32],
+    ) -> Result<(), Error> {
+        (**self).submit(weights, activation, output)
+    }
+
+    fn submit_batch4(
+        &mut self,
+        weights: [&[u8]; HMX_Q2_BATCH_OPERATIONS],
+        activations: [&[[f32; 128]; 8]; HMX_Q2_BATCH_OPERATIONS],
+        outputs: [&mut [f32]; HMX_Q2_BATCH_OPERATIONS],
+    ) -> Result<(), Error> {
+        (**self).submit_batch4(weights, activations, outputs)
+    }
+
+    fn submit_resident_batch4(
+        &mut self,
+        handles: [&HmxQ2WeightHandle; HMX_Q2_BATCH_OPERATIONS],
+        activations: [&[[f32; 128]; 8]; HMX_Q2_BATCH_OPERATIONS],
+        outputs: [&mut [f32]; HMX_Q2_BATCH_OPERATIONS],
+    ) -> Result<(), Error> {
+        (**self).submit_resident_batch4(handles, activations, outputs)
+    }
+
+    fn submit_batch10(
+        &mut self,
+        weights: [&[u8]; HMX_Q2_BATCH10_OPERATIONS],
+        activations: [&[[f32; 128]; 8]; HMX_Q2_BATCH10_OPERATIONS],
+        outputs: [&mut [f32]; HMX_Q2_BATCH10_OPERATIONS],
+    ) -> Result<(), Error> {
+        (**self).submit_batch10(weights, activations, outputs)
+    }
+
+    fn submit_resident_batch10(
+        &mut self,
+        handles: [&HmxQ2WeightHandle; HMX_Q2_BATCH10_OPERATIONS],
+        activations: [&[[f32; 128]; 8]; HMX_Q2_BATCH10_OPERATIONS],
+        outputs: [&mut [f32]; HMX_Q2_BATCH10_OPERATIONS],
+    ) -> Result<(), Error> {
+        (**self).submit_resident_batch10(handles, activations, outputs)
+    }
+}
+
 pub(crate) const fn layout(rows: usize) -> projection::Layout {
     let weights = rows / 32 * 1152;
     let activation = (1024 + weights).next_multiple_of(128);

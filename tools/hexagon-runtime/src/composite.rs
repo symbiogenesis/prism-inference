@@ -2012,7 +2012,7 @@ mod tests {
         tensors: &mut std::collections::BTreeMap<String, Tensor>,
         p: &str,
         seed: u8,
-        ones: &dyn Fn(&str, usize) -> Tensor,
+        ones: &(impl Fn(&str, usize) -> Tensor + ?Sized),
     ) {
         for (suffix, tensor) in [
             (
@@ -2086,7 +2086,7 @@ mod tests {
     fn insert_composite_layer_tensors(
         tensors: &mut std::collections::BTreeMap<String, Tensor>,
         layer: usize,
-        ones: &dyn Fn(&str, usize) -> Tensor,
+        ones: &(impl Fn(&str, usize) -> Tensor + ?Sized),
     ) {
         let p = format!("blk.{layer}");
         let seed = u8::try_from(layer * 16).unwrap_or(0);

@@ -1001,6 +1001,7 @@ pub struct SwiftSession {
     secondary_adapter_max_rank: Option<usize>,
     secondary_adapter_storage_bytes: Option<usize>,
     residual_projection_sha256: Option<String>,
+    residual_projection_is_v2: bool,
     runtime: Runtime<Qwen35>,
     chat: SwiftChatSession,
     vocabulary: Vocabulary,
@@ -1458,6 +1459,7 @@ impl SwiftSession {
             )?,
             residual_projection,
         )?;
+        let residual_projection_is_v2 = decoder.residual_projection_is_v2();
         decoder.set_row_parallelism(parallelism);
         if let Some(prefill) = cpu_prefill {
             decoder = decoder.with_tiled_prefill(prefill.tokens, prefill.scratch_bytes)?;
@@ -1492,6 +1494,7 @@ impl SwiftSession {
             secondary_adapter_max_rank,
             secondary_adapter_storage_bytes,
             residual_projection_sha256,
+            residual_projection_is_v2,
             runtime,
             chat,
             vocabulary,
@@ -1967,6 +1970,7 @@ impl SwiftSession {
         )?;
         let residual_projection = validate_residual_projection_option(
             self.residual_projection_sha256.is_some(),
+            self.residual_projection_is_v2,
             self.runtime.decoder().layer_count(),
             options.residual_projection,
         )?;
@@ -2036,6 +2040,7 @@ impl SwiftSession {
         )?;
         let residual_projection = validate_residual_projection_option(
             self.residual_projection_sha256.is_some(),
+            self.residual_projection_is_v2,
             self.runtime.decoder().layer_count(),
             options.residual_projection,
         )?;
@@ -2282,6 +2287,7 @@ impl SwiftSession {
         )?;
         let residual_projection = validate_residual_projection_option(
             self.residual_projection_sha256.is_some(),
+            self.residual_projection_is_v2,
             self.runtime.decoder().layer_count(),
             prompt.residual_projection,
         )?;
@@ -2881,11 +2887,12 @@ fn attach_session_residual_projection(
     let Some(spec) = spec else {
         return Ok((decoder, None));
     };
-    let loaded = ResidualProjection::from_file_verified(
+    let loaded = ResidualProjection::from_file_verified_auto(
         spec.path,
         spec.bytes,
         spec.sha256,
         decoder.embedding_dim(),
+        decoder.layer_count(),
     )?;
     let sha = loaded.raw_sha256().to_owned();
     decoder = decoder.with_residual_projection(loaded, ResidualProjectionConfig::disabled())?;
@@ -2904,12 +2911,21 @@ fn validate_multi_rank_scale(loaded: bool, scale: Option<f32>) -> Result<()> {
 
 fn validate_residual_projection_option(
     loaded: bool,
+    is_v2: bool,
     layer_count: usize,
     config: Option<ResidualProjectionConfig>,
 ) -> Result<Option<ResidualProjectionConfig>> {
     match (loaded, config) {
         (false, None) => Ok(None),
-        (true, Some(cfg)) => cfg.validate(layer_count).map(Some),
+        (true, Some(cfg)) => {
+            let validated = cfg.validate(layer_count)?;
+            if is_v2 && validated.threshold.is_some() {
+                return Err(invalid(
+                    "v2 residual steering bundle does not accept global threshold",
+                ));
+            }
+            Ok(Some(validated))
+        }
         (true, None) => Err(invalid(
             "Swift residual projection config is required when a direction vector is loaded",
         )),
@@ -3211,16 +3227,33 @@ mod tests {
         for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 2.01] {
             assert!(validate_multi_rank_scale(true, Some(scale)).is_err());
         }
-        assert_eq!(validate_residual_projection_option(false, 64, None)?, None);
-        assert!(validate_residual_projection_option(true, 64, None).is_err());
-        assert!(validate_residual_projection_option(false, 64, Some(rp_cfg)).is_err());
         assert_eq!(
-            validate_residual_projection_option(true, 64, Some(rp_cfg))?,
+            validate_residual_projection_option(false, false, 64, None)?,
+            None
+        );
+        assert!(validate_residual_projection_option(true, false, 64, None).is_err());
+        assert!(validate_residual_projection_option(false, false, 64, Some(rp_cfg)).is_err());
+        assert_eq!(
+            validate_residual_projection_option(true, false, 64, Some(rp_cfg))?,
+            Some(rp_cfg)
+        );
+        let tau_cfg = ResidualProjectionConfig {
+            threshold: Some(0.5),
+            ..rp_cfg
+        };
+        assert_eq!(
+            validate_residual_projection_option(true, false, 64, Some(tau_cfg))?,
+            Some(tau_cfg)
+        );
+        assert!(validate_residual_projection_option(true, true, 64, Some(tau_cfg)).is_err());
+        assert_eq!(
+            validate_residual_projection_option(true, true, 64, Some(rp_cfg))?,
             Some(rp_cfg)
         );
         assert!(
             validate_residual_projection_option(
                 true,
+                false,
                 64,
                 Some(ResidualProjectionConfig {
                     layer_max: Some(64),

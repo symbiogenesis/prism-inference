@@ -1559,6 +1559,7 @@ pub(super) struct ActiveAdapters<'a> {
     pub(super) multi_rank_scale: f32,
     pub(super) residual_projection: Option<&'a ResidualProjection>,
     pub(super) residual_projection_config: ResidualProjectionConfig,
+    pub(super) decode_step: Option<usize>,
 }
 
 impl ActiveAdapters<'_> {
@@ -1583,15 +1584,16 @@ impl ActiveAdapters<'_> {
         self.affects_multi_rank_any(tensors)
     }
 
-    pub(super) const fn applies_residual_to_layer(
+    pub(super) fn applies_residual_to_layer(
         self,
         layer_idx: usize,
         site: ResidualProjectionSite,
     ) -> bool {
-        self.residual_projection.is_some()
-            && self
-                .residual_projection_config
+        self.residual_projection.is_some_and(|proj| {
+            self.residual_projection_config
                 .applies_to_layer(layer_idx, site)
+                && proj.applies_to_layer(layer_idx, site)
+        })
     }
 
     pub(super) fn apply_residual_layer(
@@ -1600,15 +1602,13 @@ impl ActiveAdapters<'_> {
         site: ResidualProjectionSite,
         target: &mut [f32],
     ) -> Result<()> {
-        if let Some(proj) = self.residual_projection
-            && self
-                .residual_projection_config
-                .applies_to_layer(layer_idx, site)
-        {
-            proj.apply_in_place(
+        if let Some(proj) = self.residual_projection {
+            proj.apply_layer_in_place(
+                layer_idx,
+                site,
                 target,
-                self.residual_projection_config.alpha,
-                self.residual_projection_config.norm_preserving,
+                self.residual_projection_config,
+                self.decode_step,
             )?;
         }
         Ok(())
@@ -1624,12 +1624,15 @@ impl ActiveAdapters<'_> {
             && self
                 .residual_projection_config
                 .applies_to_layer(layer_idx, site)
+            && proj.applies_to_layer(layer_idx, site)
         {
             for row in rows {
-                proj.apply_in_place(
+                proj.apply_layer_in_place(
+                    layer_idx,
+                    site,
                     row,
-                    self.residual_projection_config.alpha,
-                    self.residual_projection_config.norm_preserving,
+                    self.residual_projection_config,
+                    self.decode_step,
                 )?;
             }
         }
@@ -3085,6 +3088,7 @@ impl Qwen35 {
             multi_rank_scale: self.multi_rank_adapter_scale,
             residual_projection: self.residual_projection.as_ref(),
             residual_projection_config: self.residual_projection_config,
+            decode_step: None,
         }
     }
 
@@ -3138,6 +3142,14 @@ impl Qwen35 {
             .map(ResidualProjection::raw_sha256)
     }
 
+    /// Returns `true` when the attached residual projection is a v2 `SB2STR02` bundle.
+    #[must_use]
+    pub fn residual_projection_is_v2(&self) -> bool {
+        self.residual_projection
+            .as_ref()
+            .is_some_and(ResidualProjection::is_bundle_v2)
+    }
+
     /// Consumes an empty decoder and attaches a verified runtime [`ResidualProjection`].
     ///
     /// Preserves checkpoints isolation by binding the direction digest and validated
@@ -3160,7 +3172,19 @@ impl Qwen35 {
                 "residual projection dimension does not match model embedding width",
             ));
         }
+        if let Some(bundle) = projection.bundle()
+            && bundle.num_layers() != self.layers.len()
+        {
+            return Err(invalid(
+                "SB2STR02 bundle layer count does not match model decoder layer count",
+            ));
+        }
         let validated = config.validate(self.layers.len())?;
+        if projection.is_bundle_v2() && validated.threshold.is_some() {
+            return Err(invalid(
+                "v2 residual steering bundle does not accept global threshold",
+            ));
+        }
         let identity = self.build_extended_identity(
             self.multi_rank_adapter
                 .as_ref()
@@ -3187,7 +3211,10 @@ impl Qwen35 {
                 "multi-rank graph identity is missing its adapter contract",
             ));
         }
-        if self.residual_projection.is_some() && !self.identity.contains(":residual-proj-v1:") {
+        if self.residual_projection.is_some()
+            && !self.identity.contains(":residual-proj-v1:")
+            && !self.identity.contains(":residual-proj-v2:")
+        {
             return Err(invalid(
                 "residual projection graph identity is missing its adapter contract",
             ));
@@ -3195,6 +3222,7 @@ impl Qwen35 {
         let cutoff = [
             ":multi-rank-lora-v1:",
             ":residual-proj-v1:",
+            ":residual-proj-v2:",
             ":w8-compacted-ffn-v1:",
             ":w8-selective-compacted-ffn-v1:",
             ":cpu-tiled-ffn-v1:",
@@ -3215,7 +3243,7 @@ impl Qwen35 {
         let base_identity = self.base_identity_before_extensions()?;
         let mr_extra = multi_rank.map_or(0, |(adapter, _)| adapter.execution_identity().len() + 32);
         let rp_extra =
-            residual_projection.map_or(0, |(proj, _)| proj.execution_identity().len() + 64);
+            residual_projection.map_or(0, |(proj, _)| proj.execution_identity().len() + 80);
         let compact_extra = compacted_suffix.map_or(0, str::len);
         let mut identity = String::new();
         identity.try_reserve_exact(base_identity.len() + mr_extra + rp_extra + compact_extra)?;
@@ -3235,13 +3263,26 @@ impl Qwen35 {
             let layer_max = cfg
                 .layer_max
                 .map_or_else(|| "all".to_owned(), |value| value.to_string());
+            let tag = if proj.is_bundle_v2() {
+                ":residual-proj-v2:"
+            } else {
+                ":residual-proj-v1:"
+            };
             write!(
                 identity,
-                ":residual-proj-v1:{}:{:08x}:{:02x}:{layer_min}:{layer_max}",
+                "{tag}{}:{:08x}:{:02x}:{layer_min}:{layer_max}",
                 proj.execution_identity(),
                 cfg.alpha.to_bits(),
                 cfg.identity_flags(),
             )?;
+            if let Some(tau) = cfg.threshold {
+                let tau_bytes = tau.to_bits().to_le_bytes();
+                write!(
+                    identity,
+                    ":tau:{:02x}{:02x}{:02x}{:02x}",
+                    tau_bytes[0], tau_bytes[1], tau_bytes[2], tau_bytes[3]
+                )?;
+            }
         }
         if let Some(suffix) = compacted_suffix {
             identity.push_str(suffix);
@@ -3471,7 +3512,15 @@ impl Qwen35 {
             (None, None) => None,
         };
         let resolved_rp = match (&self.residual_projection, residual_config) {
-            (Some(_), Some(cfg)) => Some(cfg.validate(self.layers.len())?),
+            (Some(proj), Some(cfg)) => {
+                let validated = cfg.validate(self.layers.len())?;
+                if proj.is_bundle_v2() && validated.threshold.is_some() {
+                    return Err(invalid(
+                        "v2 residual steering bundle does not accept global threshold",
+                    ));
+                }
+                Some(validated)
+            }
             (Some(_), None) => {
                 return Err(invalid(
                     "residual projection requires a residual projection config",
@@ -4462,6 +4511,301 @@ impl<'a> ResidualAlignmentCollector<'a> {
     }
 }
 
+const CAPTURE_MAGIC: &[u8; 8] = b"SB2CAP01";
+const CAPTURE_VERSION: u32 = 1;
+const CAPTURE_HEADER_BYTES: usize = 28;
+
+/// Post-block hidden-state capture across selected layers and prompt positions (`SB2CAP01`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResidualCapture {
+    dim: usize,
+    num_layers: usize,
+    layer_indices: Vec<usize>,
+    token_count: usize,
+    vectors: Vec<f32>,
+}
+
+impl ResidualCapture {
+    /// Hidden dimension width of each captured vector.
+    #[must_use]
+    pub const fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Total decoder layer count of the captured model.
+    #[must_use]
+    pub const fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
+    /// Strictly ascending captured transformer layer indices.
+    #[must_use]
+    pub fn layer_indices(&self) -> &[usize] {
+        &self.layer_indices
+    }
+
+    /// Number of captured token positions.
+    #[must_use]
+    pub const fn token_count(&self) -> usize {
+        self.token_count
+    }
+
+    /// Flat token-major, layer-minor hidden vectors of length `token_count * layer_count * dim`.
+    #[must_use]
+    pub fn vectors(&self) -> &[f32] {
+        &self.vectors
+    }
+
+    /// Returns the captured slice for `(token_slot, layer_slot)` in capture order.
+    #[must_use]
+    pub fn vector(&self, token_slot: usize, layer_slot: usize) -> Option<&[f32]> {
+        if token_slot >= self.token_count || layer_slot >= self.layer_indices.len() {
+            return None;
+        }
+        let stride = token_slot
+            .checked_mul(self.layer_indices.len())?
+            .checked_add(layer_slot)?
+            .checked_mul(self.dim)?;
+        let end = stride.checked_add(self.dim)?;
+        self.vectors.get(stride..end)
+    }
+
+    /// Serializes this capture into canonical little-endian `SB2CAP01` bytes.
+    ///
+    /// # Errors
+    /// Rejects nonfinite float values or integer overflow when encoding header counts.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let dim_u32 = u32::try_from(self.dim)?;
+        let num_layers_u32 = u32::try_from(self.num_layers)?;
+        let layer_count_u32 = u32::try_from(self.layer_indices.len())?;
+        let token_count_u32 = u32::try_from(self.token_count)?;
+        let header_and_indices = CAPTURE_HEADER_BYTES
+            .checked_add(
+                self.layer_indices
+                    .len()
+                    .checked_mul(size_of::<u32>())
+                    .ok_or_else(|| invalid("SB2CAP01 layer index byte count overflow"))?,
+            )
+            .ok_or_else(|| invalid("SB2CAP01 header byte count overflow"))?;
+        let payload_bytes = self
+            .vectors
+            .len()
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| invalid("SB2CAP01 vector byte count overflow"))?;
+        let total_bytes = header_and_indices
+            .checked_add(payload_bytes)
+            .ok_or_else(|| invalid("SB2CAP01 total byte count overflow"))?;
+
+        let mut out = Vec::new();
+        out.try_reserve_exact(total_bytes)?;
+        out.extend_from_slice(CAPTURE_MAGIC);
+        out.extend_from_slice(&CAPTURE_VERSION.to_le_bytes());
+        out.extend_from_slice(&dim_u32.to_le_bytes());
+        out.extend_from_slice(&num_layers_u32.to_le_bytes());
+        out.extend_from_slice(&layer_count_u32.to_le_bytes());
+        out.extend_from_slice(&token_count_u32.to_le_bytes());
+        for &layer_idx in &self.layer_indices {
+            out.extend_from_slice(&u32::try_from(layer_idx)?.to_le_bytes());
+        }
+        for &value in &self.vectors {
+            if !value.is_finite() {
+                return Err(invalid("SB2CAP01 cannot serialize nonfinite float value"));
+            }
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Parses and validates an `SB2CAP01` capture buffer.
+    ///
+    /// # Errors
+    /// Rejects truncated/trailing payloads, wrong magic/version, invalid counts,
+    /// non-ascending or out-of-range layer indices, or nonfinite vector values.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < CAPTURE_HEADER_BYTES {
+            return Err(invalid("SB2CAP01 header is truncated"));
+        }
+        let mut cursor = 0_usize;
+        if capture_take(bytes, &mut cursor, 8)? != CAPTURE_MAGIC {
+            return Err(invalid("invalid SB2CAP01 magic"));
+        }
+        if capture_read_u32(bytes, &mut cursor)? != CAPTURE_VERSION {
+            return Err(invalid("unsupported SB2CAP01 version"));
+        }
+        let dim = usize::try_from(capture_read_u32(bytes, &mut cursor)?)?;
+        let num_layers = usize::try_from(capture_read_u32(bytes, &mut cursor)?)?;
+        let layer_count = usize::try_from(capture_read_u32(bytes, &mut cursor)?)?;
+        let token_count = usize::try_from(capture_read_u32(bytes, &mut cursor)?)?;
+        if dim == 0 || num_layers == 0 || token_count == 0 {
+            return Err(invalid(
+                "SB2CAP01 requires nonzero dim, num_layers, and token_count",
+            ));
+        }
+        if layer_count == 0 || layer_count > num_layers {
+            return Err(invalid("SB2CAP01 layer_count must be in 1..=num_layers"));
+        }
+
+        let mut layer_indices = Vec::new();
+        layer_indices.try_reserve_exact(layer_count)?;
+        let mut prev: Option<usize> = None;
+        for _ in 0..layer_count {
+            let idx = usize::try_from(capture_read_u32(bytes, &mut cursor)?)?;
+            if idx >= num_layers {
+                return Err(invalid("SB2CAP01 layer index exceeds num_layers"));
+            }
+            if let Some(p) = prev
+                && idx <= p
+            {
+                return Err(invalid("SB2CAP01 layer_indices must be strictly ascending"));
+            }
+            prev = Some(idx);
+            layer_indices.push(idx);
+        }
+
+        let vec_len = checked_product(&[token_count, layer_count, dim])?;
+        let vec_bytes = checked_product(&[vec_len, size_of::<f32>()])?;
+        let payload = capture_take(bytes, &mut cursor, vec_bytes)?;
+        if cursor != bytes.len() {
+            return Err(invalid("SB2CAP01 contains trailing bytes"));
+        }
+        let (chunks, rem) = payload.as_chunks::<4>();
+        if !rem.is_empty() {
+            return Err(invalid("SB2CAP01 unaligned vector tail"));
+        }
+        let mut vectors = Vec::new();
+        vectors.try_reserve_exact(vec_len)?;
+        for &chunk in chunks {
+            let value = f32::from_le_bytes(chunk);
+            if !value.is_finite() {
+                return Err(invalid("SB2CAP01 vector contains nonfinite float"));
+            }
+            vectors.push(value);
+        }
+
+        Ok(Self {
+            dim,
+            num_layers,
+            layer_indices,
+            token_count,
+            vectors,
+        })
+    }
+}
+
+fn capture_take<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [u8]> {
+    let end = cursor
+        .checked_add(len)
+        .ok_or_else(|| invalid("SB2CAP01 byte offset overflow"))?;
+    let slice = bytes
+        .get(*cursor..end)
+        .ok_or_else(|| invalid("SB2CAP01 unexpected end of input"))?;
+    *cursor = end;
+    Ok(slice)
+}
+
+fn capture_read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32> {
+    let slice = capture_take(bytes, cursor, 4)?;
+    let array: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| invalid("SB2CAP01 failed to decode u32"))?;
+    Ok(u32::from_le_bytes(array))
+}
+
+fn validate_strictly_ascending_bounds(indices: &[usize], limit: usize, label: &str) -> Result<()> {
+    if indices.is_empty() {
+        return Err(invalid(format!("{label} must be nonempty")));
+    }
+    let mut prev: Option<usize> = None;
+    for &idx in indices {
+        if idx >= limit {
+            return Err(invalid(format!("{label} index {idx} >= limit {limit}")));
+        }
+        if let Some(p) = prev
+            && idx <= p
+        {
+            return Err(invalid(format!("{label} must be strictly ascending")));
+        }
+        prev = Some(idx);
+    }
+    Ok(())
+}
+
+struct ResidualCaptureCollector<'a> {
+    layer_indices: &'a [usize],
+    dim: usize,
+    layer_cursor: usize,
+    token_slice: &'a mut [f32],
+}
+
+impl<'a> ResidualCaptureCollector<'a> {
+    const fn new(layer_indices: &'a [usize], dim: usize, token_slice: &'a mut [f32]) -> Self {
+        Self {
+            layer_indices,
+            dim,
+            layer_cursor: 0,
+            token_slice,
+        }
+    }
+
+    fn record_residual(
+        &mut self,
+        layer_idx: usize,
+        hidden: &[f32],
+        pending: Option<&[f32]>,
+    ) -> Result<()> {
+        let Some(&expected) = self.layer_indices.get(self.layer_cursor) else {
+            return Ok(());
+        };
+        if layer_idx != expected {
+            return Ok(());
+        }
+        let start = self
+            .layer_cursor
+            .checked_mul(self.dim)
+            .ok_or_else(|| invalid("SB2CAP01 capture slot overflow"))?;
+        let end = start
+            .checked_add(self.dim)
+            .ok_or_else(|| invalid("SB2CAP01 capture slot end overflow"))?;
+        let dst = self
+            .token_slice
+            .get_mut(start..end)
+            .ok_or_else(|| invalid("SB2CAP01 capture destination out of bounds"))?;
+        if let Some(delta) = pending {
+            for ((out, &h), &a) in dst.iter_mut().zip(hidden.iter()).zip(delta.iter()) {
+                let sum = h + a;
+                if !sum.is_finite() {
+                    return Err(invalid("SB2CAP01 captured nonfinite hidden activation"));
+                }
+                *out = sum;
+            }
+        } else {
+            finite(hidden, "SB2CAP01 captured hidden activation")?;
+            dst.copy_from_slice(hidden);
+        }
+        self.layer_cursor += 1;
+        Ok(())
+    }
+}
+
+enum ResidualObserver<'a, 'b> {
+    Alignment(&'a mut ResidualAlignmentCollector<'b>),
+    Capture(&'a mut ResidualCaptureCollector<'b>),
+}
+
+impl ResidualObserver<'_, '_> {
+    fn record_residual(
+        &mut self,
+        layer_idx: usize,
+        hidden: &[f32],
+        pending: Option<&[f32]>,
+    ) -> Result<()> {
+        match self {
+            Self::Alignment(collector) => collector.record_residual(hidden, pending),
+            Self::Capture(collector) => collector.record_residual(layer_idx, hidden, pending),
+        }
+    }
+}
+
 impl Qwen35 {
     /// Evaluates one token and records `|<h_l, d>| / ||h_l||` across embedding and every layer.
     ///
@@ -4496,6 +4840,147 @@ impl Qwen35 {
         }
         let mut collector =
             ResidualAlignmentCollector::new(probe_dir, self.layers.len(), self.geometry.embedding)?;
+        self.embed_token_hidden(token_idx)?;
+        let embedding_cos = probe_dir.cosine_alignment(&self.workspace.hidden)?;
+        let mrope = [
+            self.mrope_position,
+            self.mrope_position,
+            self.mrope_position,
+            0,
+        ];
+        let mut executor = self.projection_executor.take();
+        let result = self.evaluate_hidden_with_executor(
+            logits,
+            executor.as_mut().map(Self::coerce_executor),
+            None,
+            None,
+            Some(ResidualObserver::Alignment(&mut collector)),
+            mrope,
+            1,
+        );
+        self.projection_executor = executor;
+        result?;
+        Ok(ResidualAlignmentTrace {
+            embedding: embedding_cos,
+            layers: collector.layers,
+        })
+    }
+
+    /// Evaluates `tokens` sequentially and captures post-block hidden states (`SB2CAP01`)
+    /// at the requested strictly-ascending `layer_indices` and `capture_token_positions`.
+    ///
+    /// Advances decoder state sequentially across `tokens` (leaving KV/recurrent state
+    /// updated identically to calling `ingest` on each token).
+    ///
+    /// # Errors
+    /// Rejects pending folded verification, inconsistent state, empty or out-of-range
+    /// token/layer/position lists, context overflow, or nonfinite activations.
+    pub fn forward_with_residual_capture(
+        &mut self,
+        tokens: &[u32],
+        layer_indices: &[usize],
+        capture_token_positions: &[usize],
+    ) -> Result<ResidualCapture> {
+        if self.has_pending_folded_verification() {
+            return Err(invalid(
+                "folded verification state must be committed or flushed before residual capture",
+            ));
+        }
+        if !self.state_consistent {
+            return Err(invalid(
+                "decoder state is inconsistent after failed evaluation and requires reset or restore",
+            ));
+        }
+        if tokens.is_empty() {
+            return Err(invalid("residual capture requires at least one token"));
+        }
+        if self
+            .position
+            .checked_add(tokens.len())
+            .is_none_or(|end| end > self.context_limit)
+        {
+            return Err(invalid("residual capture tokens exceed remaining context"));
+        }
+        for &token in tokens {
+            if usize::try_from(token)? >= self.vocabulary {
+                return Err(invalid("residual capture token is outside the vocabulary"));
+            }
+        }
+        validate_strictly_ascending_bounds(
+            layer_indices,
+            self.layers.len(),
+            "residual capture layer_indices",
+        )?;
+        validate_strictly_ascending_bounds(
+            capture_token_positions,
+            tokens.len(),
+            "residual capture capture_token_positions",
+        )?;
+
+        let dim = self.geometry.embedding;
+        let layer_count = layer_indices.len();
+        let token_count = capture_token_positions.len();
+        let total_floats = checked_product(&[token_count, layer_count, dim])?;
+        let token_stride = checked_product(&[layer_count, dim])?;
+        let mut vectors = vec![0.0_f32; total_floats];
+        let mut capture_cursor = 0_usize;
+
+        for (pos, &token) in tokens.iter().enumerate() {
+            let should_capture =
+                capture_token_positions.get(capture_cursor).copied() == Some(pos);
+            if should_capture {
+                let slice_start = capture_cursor
+                    .checked_mul(token_stride)
+                    .ok_or_else(|| invalid("residual capture offset overflow"))?;
+                let slice_end = slice_start
+                    .checked_add(token_stride)
+                    .ok_or_else(|| invalid("residual capture end overflow"))?;
+                let token_idx = usize::try_from(token)?;
+                self.embed_token_hidden(token_idx)?;
+                let mut collector = ResidualCaptureCollector::new(
+                    layer_indices,
+                    dim,
+                    &mut vectors[slice_start..slice_end],
+                );
+                let mrope = [
+                    self.mrope_position,
+                    self.mrope_position,
+                    self.mrope_position,
+                    0,
+                ];
+                let mut executor = self.projection_executor.take();
+                let result = self.evaluate_hidden_with_executor(
+                    None,
+                    executor.as_mut().map(Self::coerce_executor),
+                    None,
+                    None,
+                    Some(ResidualObserver::Capture(&mut collector)),
+                    mrope,
+                    1,
+                );
+                self.projection_executor = executor;
+                result?;
+                if collector.layer_cursor != layer_count {
+                    return Err(invalid(
+                        "residual capture failed to record all requested layers",
+                    ));
+                }
+                capture_cursor += 1;
+            } else {
+                self.evaluate_token_into(token, None)?;
+            }
+        }
+
+        Ok(ResidualCapture {
+            dim,
+            num_layers: self.layers.len(),
+            layer_indices: layer_indices.to_vec(),
+            token_count,
+            vectors,
+        })
+    }
+
+    fn embed_token_hidden(&mut self, token_idx: usize) -> Result<()> {
         let hidden = &mut self.workspace.hidden;
         self.embedding.row_into(
             token_idx,
@@ -4510,37 +4995,17 @@ impl Qwen35 {
             self.transforms.sign(hidden);
         }
         if let Some(proj) = &self.residual_projection
+            && !proj.is_bundle_v2()
             && self.residual_projection_config.applies_to_embedding()
         {
-            proj.apply_in_place(
+            proj.apply_in_place_with_threshold(
                 hidden,
                 self.residual_projection_config.alpha,
                 self.residual_projection_config.norm_preserving,
+                self.residual_projection_config.threshold,
             )?;
         }
-        let embedding_cos = probe_dir.cosine_alignment(hidden)?;
-        let mrope = [
-            self.mrope_position,
-            self.mrope_position,
-            self.mrope_position,
-            0,
-        ];
-        let mut executor = self.projection_executor.take();
-        let result = self.evaluate_hidden_with_executor(
-            logits,
-            executor.as_mut().map(Self::coerce_executor),
-            None,
-            None,
-            Some(&mut collector),
-            mrope,
-            1,
-        );
-        self.projection_executor = executor;
-        result?;
-        Ok(ResidualAlignmentTrace {
-            embedding: embedding_cos,
-            layers: collector.layers,
-        })
+        Ok(())
     }
 
     /// Ingest a spatially gridded sequence of projected vision patch embeddings
@@ -4707,25 +5172,7 @@ impl Qwen35 {
                 "token is outside the vocabulary or context is exhausted",
             ));
         }
-        let hidden = &mut self.workspace.hidden;
-        self.embedding
-            .row_into(token, hidden, &mut self.workspace.projection.trellis.tmp)?;
-        if self.transforms.inverse_embedding {
-            self.transforms.rotate_with_parallelism(
-                hidden,
-                self.workspace.projection.matvec.row_parallelism(),
-            )?;
-            self.transforms.sign(hidden);
-        }
-        if let Some(proj) = &self.residual_projection
-            && self.residual_projection_config.applies_to_embedding()
-        {
-            proj.apply_in_place(
-                hidden,
-                self.residual_projection_config.alpha,
-                self.residual_projection_config.norm_preserving,
-            )?;
-        }
+        self.embed_token_hidden(token)?;
         let mrope = [
             self.mrope_position,
             self.mrope_position,
@@ -4746,7 +5193,7 @@ impl Qwen35 {
         executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
         mut probe: Option<&mut weight_patch::Intervention<'_>>,
         mut timings: Option<&mut TokenTimings>,
-        mut alignment: Option<&mut ResidualAlignmentCollector<'_>>,
+        mut observer: Option<ResidualObserver<'_, '_>>,
         mrope_positions: [usize; 4],
         mrope_advance: usize,
     ) -> Result<()> {
@@ -4755,6 +5202,7 @@ impl Qwen35 {
             multi_rank_scale: self.multi_rank_adapter_scale,
             residual_projection: self.residual_projection.as_ref(),
             residual_projection_config: self.residual_projection_config,
+            decode_step: None,
         };
         let Workspace {
             hidden,
@@ -4778,7 +5226,7 @@ impl Qwen35 {
             executor,
         };
         let total_layers = self.layers.len();
-        let narrow_final = logits.is_none() && self.narrow_last_layer;
+        let narrow_final = logits.is_none() && observer.is_none() && self.narrow_last_layer;
         let mut pending_residual = false;
         for (layer_idx, ((layer, state), delta)) in self
             .layers
@@ -4838,8 +5286,8 @@ impl Qwen35 {
                     _ => return Err(invalid("decoder layer/cache kind mismatch")),
                 }
                 timing::complete(attention_timer);
-                if let Some(collector) = alignment.as_deref_mut() {
-                    collector.record_residual(hidden, None)?;
+                if let Some(obs) = observer.as_mut() {
+                    obs.record_residual(layer_idx, hidden, None)?;
                 }
                 continue;
             }
@@ -4982,8 +5430,8 @@ impl Qwen35 {
                         residual: hidden,
                     })?;
                     timing::complete(ffn_timer);
-                    if let Some(collector) = alignment.as_deref_mut() {
-                        collector.record_residual(hidden, None)?;
+                    if let Some(obs) = observer.as_mut() {
+                        obs.record_residual(layer_idx, hidden, None)?;
                     }
                     continue;
                 }
@@ -4999,9 +5447,12 @@ impl Qwen35 {
                 pending_residual = true;
             }
             timing::complete(ffn_timer);
-            if let Some(collector) = alignment.as_deref_mut() {
-                collector
-                    .record_residual(hidden, pending_residual.then_some(attention.as_slice()))?;
+            if let Some(obs) = observer.as_mut() {
+                obs.record_residual(
+                    layer_idx,
+                    hidden,
+                    pending_residual.then_some(attention.as_slice()),
+                )?;
             }
         }
         if let Some(logits) = logits {
@@ -12815,6 +13266,253 @@ mod tests {
                 "final projected residual should be ~orthogonal"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen35_residual_projection_threshold_identity_and_bypass() -> Result<()> {
+        use crate::model::lora::{
+            ResidualProjection, ResidualProjectionConfig, ResidualProjectionSites,
+        };
+
+        let emb = 32_usize;
+        let mut dir = vec![0.0_f32; emb];
+        dir[0] = 1.0;
+        let dir_bytes: Vec<u8> = dir.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let residual_dir = ResidualProjection::from_bytes(&dir_bytes, emb)?;
+
+        let (m_base, _) = build_four_layer_trellis_test_models(false)?;
+        let (m_none, _) = build_four_layer_trellis_test_models(false)?;
+        let (m_tau_high, _) = build_four_layer_trellis_test_models(false)?;
+        let (m_tau_zero, _) = build_four_layer_trellis_test_models(false)?;
+
+        let base_cfg = ResidualProjectionConfig {
+            alpha: 1.0,
+            norm_preserving: false,
+            layer_min: None,
+            layer_max: None,
+            sites: ResidualProjectionSites::ALL,
+            threshold: None,
+        };
+        let high_tau_cfg = ResidualProjectionConfig {
+            threshold: Some(1000.0),
+            ..base_cfg
+        };
+        let zero_tau_cfg = ResidualProjectionConfig {
+            threshold: Some(0.0),
+            ..base_cfg
+        };
+
+        let mut base_dec = super::Qwen35::with_adapters_and_kv(
+            m_base,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?;
+        let mut none_dec = super::Qwen35::with_adapters_and_kv(
+            m_none,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(residual_dir.clone(), base_cfg)?;
+        let mut high_dec = super::Qwen35::with_adapters_and_kv(
+            m_tau_high,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(residual_dir.clone(), high_tau_cfg)?;
+        let mut zero_dec = super::Qwen35::with_adapters_and_kv(
+            m_tau_zero,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(residual_dir, zero_tau_cfg)?;
+
+        // threshold: None preserves exact :residual-proj-v1: identity without :tau:
+        assert!(none_dec.identity.contains(":residual-proj-v1:"));
+        assert!(!none_dec.identity.contains(":tau:"));
+        assert!(high_dec.identity.contains(":tau:"));
+        assert_ne!(none_dec.identity, zero_dec.identity);
+
+        // Checkpoint isolation between threshold=None and threshold=Some(0.0)
+        let cp_none = crate::Decoder::checkpoint(&none_dec)?;
+        assert!(crate::Decoder::restore(&mut zero_dec, &cp_none).is_err());
+
+        // Very high threshold (1000.0) keeps hidden states below tau -> bit-exact match with base model
+        let base_logits = crate::Decoder::evaluate(&mut base_dec, 5)?;
+        let high_logits = crate::Decoder::evaluate(&mut high_dec, 5)?;
+        assert_eq!(
+            base_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            high_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        let _none_logits = crate::Decoder::evaluate(&mut none_dec, 5)?;
+        Ok(())
+    }
+
+    #[test]
+    fn qwen35_residual_projection_v2_bundle_decode_prefill_and_rollback_parity() -> Result<()> {
+        use crate::model::lora::{
+            ResidualProjection, ResidualProjectionConfig, ResidualProjectionSites,
+            ResidualSteeringBundle, ResidualSteeringEntry,
+        };
+
+        let emb = 32_usize;
+        let mut d0 = vec![0.0_f32; emb];
+        d0[0] = 1.0;
+        let mut d1 = vec![0.0_f32; emb];
+        d1[1] = 1.0;
+        let mut gate = vec![0.0_f32; emb];
+        gate[2] = 1.0;
+        let sites = ResidualProjectionSites {
+            token_embd: false,
+            attn_output: true,
+            ssm_out: false,
+            ffn_down: true,
+        };
+        let e1 = ResidualSteeringEntry::new(
+            1,
+            sites,
+            true,
+            vec![1.0, 0.5],
+            vec![0.0, 0.0],
+            vec![d0.clone(), d1],
+            Some((-100.0, gate)),
+        )?;
+        let e3 = ResidualSteeringEntry::new(3, sites, false, vec![1.0], vec![0.0], vec![d0], None)?;
+        let bundle = ResidualSteeringBundle::from_entries(emb, 4, true, 0, vec![e1, e3])?;
+        let v2_proj = ResidualProjection::from_bytes_auto(&bundle.to_bytes()?, emb, 4)?;
+        assert!(v2_proj.is_bundle_v2());
+
+        let (m_seq, _) = build_four_layer_trellis_test_models(false)?;
+        let (m_tiled, _) = build_four_layer_trellis_test_models(false)?;
+        let cfg = ResidualProjectionConfig {
+            alpha: 1.0,
+            norm_preserving: true,
+            ..ResidualProjectionConfig::disabled()
+        };
+        let mut seq_dec = super::Qwen35::with_adapters_and_kv(
+            m_seq,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(v2_proj.clone(), cfg)?;
+        assert!(seq_dec.residual_projection_is_v2());
+        assert!(seq_dec.identity.contains(":residual-proj-v2:"));
+        let bad_tau = ResidualProjectionConfig {
+            threshold: Some(0.5),
+            ..cfg
+        };
+        assert!(seq_dec.reset_with_residual_projection(bad_tau).is_err());
+
+        let mut tiled_base = super::Qwen35::with_adapters_and_kv(
+            m_tiled,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?
+        .with_residual_projection(v2_proj, cfg)?;
+        let scratch = tiled_base.tiled_prefill_scratch_bytes(8)?;
+        tiled_base = tiled_base.with_tiled_prefill(8, scratch)?;
+        let vscratch = tiled_base.tiled_verification_scratch_bytes()?;
+        let mut tiled_dec = tiled_base.with_tiled_verification(vscratch)?;
+
+        let prompt = [1_u32, 5, 19, 31];
+        let mut seq_all = Vec::with_capacity(prompt.len());
+        for &tok in &prompt {
+            seq_all.push(crate::Decoder::evaluate(&mut seq_dec, tok)?);
+        }
+        let mut tiled_rows = vec![Vec::new(); prompt.len()];
+        tiled_dec.evaluate_verification_block(&prompt, &mut tiled_rows, &|| Ok(()))?;
+        for (tok_idx, (seq_row, tiled_row)) in seq_all.iter().zip(tiled_rows.iter()).enumerate() {
+            for (i, (&s, &t)) in seq_row.iter().zip(tiled_row.iter()).enumerate() {
+                assert!(
+                    (s - t).abs() <= 1e-3,
+                    "v2 bundle tok_idx={tok_idx} logit={i}: seq={s} vs tiled={t}"
+                );
+            }
+        }
+
+        let cp = crate::Decoder::checkpoint(&seq_dec)?;
+        let after = crate::Decoder::evaluate(&mut seq_dec, 9)?;
+        crate::Decoder::restore(&mut seq_dec, &cp)?;
+        let resumed = crate::Decoder::evaluate(&mut seq_dec, 9)?;
+        assert_eq!(
+            after.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            resumed.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn qwen35_residual_projection_forward_capture_sb2cap01_roundtrip() -> Result<()> {
+        let (model, _) = build_four_layer_trellis_test_models(false)?;
+        let mut dec = super::Qwen35::with_adapters_and_kv(
+            model,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )?;
+        let tokens = [2_u32, 7, 13];
+        let layers = [0_usize, 2, 3];
+        let positions = [1_usize, 2];
+
+        let capture = dec.forward_with_residual_capture(&tokens, &layers, &positions)?;
+        assert_eq!(capture.dim(), 32);
+        assert_eq!(capture.num_layers(), 4);
+        assert_eq!(capture.layer_indices(), &layers);
+        assert_eq!(capture.token_count(), 2);
+        assert_eq!(capture.vectors().len(), 2 * 3 * 32);
+        for tok_slot in 0..2 {
+            for layer_slot in 0..3 {
+                let vec = capture
+                    .vector(tok_slot, layer_slot)
+                    .ok_or_else(|| crate::invalid("missing captured vector"))?;
+                assert_eq!(vec.len(), 32);
+                assert!(vec.iter().all(|v| v.is_finite()));
+                assert!(vec.iter().any(|&v| v != 0.0));
+            }
+        }
+
+        let bytes = capture.to_bytes()?;
+        assert_eq!(&bytes[0..8], b"SB2CAP01");
+        let parsed = super::ResidualCapture::from_bytes(&bytes)?;
+        assert_eq!(parsed, capture);
+
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(super::ResidualCapture::from_bytes(&trailing).is_err());
+        assert!(super::ResidualCapture::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+
+        // Reject invalid capture arguments without mutating decoder position
+        let pos_before = dec.position;
+        assert!(
+            dec.forward_with_residual_capture(&tokens, &[2, 1], &[2])
+                .is_err()
+        );
+        assert!(
+            dec.forward_with_residual_capture(&tokens, &[0], &[3])
+                .is_err()
+        );
+        assert_eq!(dec.position, pos_before);
         Ok(())
     }
 

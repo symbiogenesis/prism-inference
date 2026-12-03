@@ -1399,12 +1399,14 @@ impl Qwen35 {
                 }
             }
             if let Some(proj) = &self.residual_projection
+                && !proj.is_bundle_v2()
                 && self.residual_projection_config.applies_to_embedding()
             {
                 let alpha = self.residual_projection_config.alpha;
                 let norm_preserving = self.residual_projection_config.norm_preserving;
+                let threshold = self.residual_projection_config.threshold;
                 for hidden in &mut tile.hidden[..count] {
-                    proj.apply_in_place(hidden, alpha, norm_preserving)?;
+                    proj.apply_in_place_with_threshold(hidden, alpha, norm_preserving, threshold)?;
                 }
             }
             return Ok(());
@@ -1422,12 +1424,14 @@ impl Qwen35 {
                 self.transforms.sign(hidden);
             }
             if let Some(proj) = &self.residual_projection
+                && !proj.is_bundle_v2()
                 && self.residual_projection_config.applies_to_embedding()
             {
-                proj.apply_in_place(
+                proj.apply_in_place_with_threshold(
                     hidden,
                     self.residual_projection_config.alpha,
                     self.residual_projection_config.norm_preserving,
+                    self.residual_projection_config.threshold,
                 )?;
             }
         }
@@ -2420,6 +2424,7 @@ impl Qwen35 {
             multi_rank_scale: self.multi_rank_adapter_scale,
             residual_projection: self.residual_projection.as_ref(),
             residual_projection_config: self.residual_projection_config,
+            decode_step: None,
         };
         let Some((last_layer, leading_layers)) = self.layers.split_last() else {
             return Err(invalid("CPU tiled prefill requires at least one layer"));
@@ -2541,6 +2546,7 @@ impl Qwen35 {
             multi_rank_scale: self.multi_rank_adapter_scale,
             residual_projection: self.residual_projection.as_ref(),
             residual_projection_config: self.residual_projection_config,
+            decode_step: None,
         };
         self.state_consistent = false;
         let mut frequencies_ready = false;

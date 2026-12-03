@@ -2711,10 +2711,17 @@ impl VulkanBatchedGraphExecutor {
         residual_config: Option<ResidualProjectionConfig>,
     ) -> Result<Option<ResidualProjectionConfig>, Error> {
         match (self.residual_direction_span.is_some(), residual_config) {
-            (true, Some(cfg)) => cfg
-                .validate(self.layers.len())
-                .map(Some)
-                .map_err(|err| Error::InvalidInput(err.to_string())),
+            (true, Some(cfg)) => {
+                let validated = cfg
+                    .validate(self.layers.len())
+                    .map_err(|err| Error::InvalidInput(err.to_string()))?;
+                if validated.threshold.is_some() {
+                    return Err(Error::InvalidInput(
+                        "Vulkan backend does not support residual projection threshold".to_owned(),
+                    ));
+                }
+                Ok(Some(validated))
+            }
             (true, None) => Err(Error::InvalidInput(
                 "residual projection config update requires an explicit configuration when loaded"
                     .to_owned(),
@@ -8395,6 +8402,11 @@ fn prepare_adapters_upload(
     }
 
     if let Some(spec) = adapters.residual_projection {
+        if spec.projection.is_bundle_v2() {
+            return Err(Error::InvalidInput(
+                "Vulkan backend does not support v2 residual steering bundles".to_owned(),
+            ));
+        }
         if spec.projection.dim() != geometry.embedding {
             return Err(Error::InvalidInput(format!(
                 "residual projection dimension {} does not match model embedding {}",
@@ -8406,6 +8418,11 @@ fn prepare_adapters_upload(
             .config
             .validate(recurrent_flags.len())
             .map_err(|err| Error::InvalidInput(err.to_string()))?;
+        if validated_cfg.threshold.is_some() {
+            return Err(Error::InvalidInput(
+                "Vulkan backend does not support residual projection threshold".to_owned(),
+            ));
+        }
         let d_norm_sq_f32 = f64_to_f32_ieee(spec.projection.d_norm_sq());
         if !d_norm_sq_f32.is_finite() || d_norm_sq_f32 <= 0.0 {
             return Err(Error::InvalidInput(
@@ -11696,6 +11713,90 @@ mod tests {
         assert_eq!(words.len(), geometry.embedding);
         assert_eq!(words[0], 1.0_f32.to_bits());
         assert!(words[1..].iter().all(|&w| w == 0.0_f32.to_bits()));
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_adapters_upload_rejects_v2_bundle_and_threshold() -> Result<(), Error> {
+        let geometry = GraphGeometry {
+            embedding: 16,
+            feed_forward: 32,
+            vocabulary: 8,
+            heads: 2,
+            kv_heads: 1,
+            head: 16,
+            rope: 8,
+            rope_sections: [4, 0, 0, 0],
+            rope_base: 10_000.0,
+            epsilon: 1e-6,
+            ssm_head: 8,
+            ssm_keys: 1,
+            ssm_values: 2,
+            convolution: 2,
+            context_limit: 32,
+        };
+        let base_model = test_heterogeneous_base_model(&geometry);
+        let recurrent_flags = [true, true, true, false];
+        let proj = unit_residual_projection(geometry.embedding)?;
+
+        let tau_err = prepare_adapters_upload(
+            &base_model,
+            &geometry,
+            &recurrent_flags,
+            true,
+            VulkanBatchedAdapters {
+                multi_rank: None,
+                residual_projection: Some(VulkanResidualProjectionSpec {
+                    projection: &proj,
+                    config: ResidualProjectionConfig {
+                        alpha: 1.0,
+                        threshold: Some(0.5),
+                        ..ResidualProjectionConfig::default()
+                    },
+                }),
+            },
+        );
+        assert!(tau_err.is_err());
+
+        let mut dir = vec![0.0_f32; geometry.embedding];
+        dir[0] = 1.0;
+        let v2_entry = bonsai_prism_runtime::model::lora::ResidualSteeringEntry::new(
+            0,
+            bonsai_prism_runtime::model::lora::ResidualProjectionSites::ALL,
+            false,
+            vec![1.0],
+            vec![0.0],
+            vec![dir],
+            None,
+        )
+        .map_err(|err| Error::InvalidInput(err.to_string()))?;
+        let v2_bundle = bonsai_prism_runtime::model::lora::ResidualSteeringBundle::from_entries(
+            geometry.embedding,
+            4,
+            false,
+            0,
+            vec![v2_entry],
+        )
+        .map_err(|err| Error::InvalidInput(err.to_string()))?;
+        let v2_bytes = v2_bundle
+            .to_bytes()
+            .map_err(|err| Error::InvalidInput(err.to_string()))?;
+        let v2_proj = ResidualProjection::from_bytes_auto(&v2_bytes, geometry.embedding, 4)
+            .map_err(|err| Error::InvalidInput(err.to_string()))?;
+        let v2_err = prepare_adapters_upload(
+            &base_model,
+            &geometry,
+            &recurrent_flags,
+            true,
+            VulkanBatchedAdapters {
+                multi_rank: None,
+                residual_projection: Some(VulkanResidualProjectionSpec {
+                    projection: &v2_proj,
+                    config: ResidualProjectionConfig::default(),
+                }),
+            },
+        );
+        assert!(v2_err.is_err());
         Ok(())
     }
 

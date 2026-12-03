@@ -201,7 +201,7 @@ fn reference_after_domain(
     mut report: SessionMappingReport,
     control: session_native::SessionControl,
     calls: &Functions,
-    progress: &mut impl FnMut(&SessionMappingReport),
+    progress: &mut (impl FnMut(&SessionMappingReport) + ?Sized),
 ) -> SessionMappingReport {
     let Some(domain) = report.metadata.effective_domain else {
         return report;
@@ -247,7 +247,7 @@ fn reference_after_domain(
 fn entered(
     report: &mut SessionMappingReport,
     stage: &'static str,
-    progress: &mut impl FnMut(&SessionMappingReport),
+    progress: &mut (impl FnMut(&SessionMappingReport) + ?Sized),
 ) {
     report.stage = stage;
     progress(report);
@@ -257,7 +257,7 @@ fn close_module(
     report: &mut SessionMappingReport,
     handle: u64,
     calls: &Functions,
-    progress: &mut impl FnMut(&SessionMappingReport),
+    progress: &mut (impl FnMut(&SessionMappingReport) + ?Sized),
 ) {
     entered(report, "module-close-entered", progress);
     // SAFETY: the handle came from the successful fixed open, no compute was
@@ -271,7 +271,7 @@ fn exercise(
     mut report: SessionMappingReport,
     uri: &[u8; 256],
     calls: &Functions,
-    progress: &mut impl FnMut(&SessionMappingReport),
+    progress: &mut (impl FnMut(&SessionMappingReport) + ?Sized),
 ) -> SessionMappingReport {
     let metadata = report.metadata;
     let Some(domain) = metadata.effective_domain else {

@@ -9,7 +9,7 @@ pub(super) struct ControlGroup {
 }
 
 impl ControlGroup {
-    pub(super) fn controls(&self, target: &str) -> impl Iterator<Item = &'static str> {
+    pub(super) fn controls(&self, target: &str) -> impl Iterator<Item = &'static str> + use<'_> {
         let extra = if target == WINDOWS_ARM64_TARGET {
             self.windows_arm64
         } else {

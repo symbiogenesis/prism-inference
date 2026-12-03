@@ -537,7 +537,7 @@ impl<W: AsyncWrite + Unpin> ResponseDelivery<W> {
         Ok(())
     }
 
-    async fn frame(&mut self, value: &impl Serialize) -> Result<(), ResponseError> {
+    async fn frame(&mut self, value: &(impl Serialize + ?Sized)) -> Result<(), ResponseError> {
         self.payload_buffer.clear();
         self.payload_buffer.extend_from_slice(b"data: ");
         serde_json::to_writer(&mut self.payload_buffer, value)

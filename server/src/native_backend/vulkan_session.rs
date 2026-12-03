@@ -1159,7 +1159,7 @@ mod platform {
         display: &mut Utf8Output,
         output_bytes: &mut usize,
         token: u32,
-        emit: &mut impl FnMut(TextEvent<'_>) -> RuntimeResult<()>,
+        emit: &mut (impl FnMut(TextEvent<'_>) -> RuntimeResult<()> + ?Sized),
     ) -> RuntimeResult<()> {
         if vocabulary.is_control(token)? {
             let pending = display.flush_incomplete();

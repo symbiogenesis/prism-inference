@@ -393,7 +393,7 @@ struct Stream {
 fn stream_command(
     command: &[OsString],
     stream: &mut Stream,
-    output: &mut impl io::Write,
+    output: &mut (impl io::Write + ?Sized),
     mut capture: Option<&mut File>,
     mut control: Option<&mut OutputCheck<'_>>,
 ) -> io::Result<ExitStatus> {

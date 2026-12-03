@@ -2049,13 +2049,6 @@ impl MatvecScratch {
     }
 
     /// Share the prefill private pool with another scoped prefill projection consumer.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "Wired into Qwen35 prefill scratch during P1/P2/P3 integration."
-        )
-    )]
     pub(crate) fn clone_prefill_row_parallelism(&self) -> RowParallelism {
         self.prefill_row_parallelism().clone()
     }
@@ -7503,8 +7496,7 @@ mod tests {
         Ok(())
     }
 
-    #[allow(
-        clippy::similar_names,
+    #[expect(
         clippy::too_many_lines,
         reason = "Compares NEON (USE_NEON = true) against scalar (USE_NEON = false) multi-rank LoRA kernels across all F16/F32 matrix shapes."
     )]
@@ -8017,7 +8009,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "Compares parallel and scalar rank-16 multi-token LoRA-A across token counts."
     )]

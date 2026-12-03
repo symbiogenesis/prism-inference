@@ -2273,10 +2273,6 @@ pub(crate) fn image_ffn_swiglu_multi2_resident_for_profile(
     })
 }
 
-#[allow(
-    dead_code,
-    reason = "Keep F32 2D tensor descriptor fields together for intra-layer VTCM chains"
-)]
 fn write_f32_2d_tensor_desc(
     working: &mut [u8],
     tensors_base: usize,

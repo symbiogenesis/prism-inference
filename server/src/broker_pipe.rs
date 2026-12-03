@@ -793,7 +793,7 @@ enum HeaderRead {
     CleanEof,
 }
 
-fn read_header<R: Read>(reader: &mut R) -> io::Result<HeaderRead> {
+fn read_header<R: Read + ?Sized>(reader: &mut R) -> io::Result<HeaderRead> {
     let mut header = [0_u8; FRAME_HEADER_BYTES];
     let mut read = 0_usize;
     while read < FRAME_HEADER_BYTES {
@@ -1167,7 +1167,7 @@ fn run_writer<W: Write>(mut writer: W, outgoing: &Arc<OutgoingQueue>, pool: &Buf
 // covered separately by the inherited-section tests in bonsai-native-hash.
 #[cfg(test)]
 pub(super) fn write_test_section(
-    writer: &mut impl Write,
+    writer: &mut (impl Write + ?Sized),
     slot: u32,
     byte_len: u64,
     sha256: [u8; 32],
@@ -1281,7 +1281,7 @@ mod tests {
     }
 
     fn write_frame(
-        writer: &mut impl Write,
+        writer: &mut (impl Write + ?Sized),
         stream_id: u32,
         kind: u8,
         payload: &[u8],
@@ -1292,7 +1292,7 @@ mod tests {
         writer.flush()
     }
 
-    fn read_frame(reader: &mut impl Read) -> io::Result<(u32, u8, Vec<u8>)> {
+    fn read_frame(reader: &mut (impl Read + ?Sized)) -> io::Result<(u32, u8, Vec<u8>)> {
         let HeaderRead::Frame(header) = read_header(reader)? else {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
         };

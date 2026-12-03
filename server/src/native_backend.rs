@@ -351,7 +351,7 @@ fn classify_accept_error(error: &std::io::Error) -> AcceptAction {
 }
 
 fn write_accept_failure(
-    writer: &mut impl std::io::Write,
+    writer: &mut (impl std::io::Write + ?Sized),
     error: &std::io::Error,
 ) -> std::io::Result<()> {
     writeln!(
@@ -362,7 +362,7 @@ fn write_accept_failure(
 }
 
 fn write_nodelay_failure(
-    writer: &mut impl std::io::Write,
+    writer: &mut (impl std::io::Write + ?Sized),
     error: &std::io::Error,
 ) -> std::io::Result<()> {
     writeln!(
@@ -454,7 +454,7 @@ async fn serve_broker_pipe_with_worker(
 }
 
 fn write_request_failure(
-    writer: &mut impl std::io::Write,
+    writer: &mut (impl std::io::Write + ?Sized),
     error: NativeBackendError,
 ) -> std::io::Result<()> {
     if matches!(
@@ -1488,7 +1488,7 @@ mod warm_tests {
     }
 
     fn send_pipe_frame(
-        writer: &mut impl std::io::Write,
+        writer: &mut (impl std::io::Write + ?Sized),
         stream_id: u32,
         kind: u8,
         payload: &[u8],
@@ -1503,7 +1503,9 @@ mod warm_tests {
         writer.flush()
     }
 
-    fn recv_pipe_frame(reader: &mut impl std::io::Read) -> std::io::Result<(u32, u8, Vec<u8>)> {
+    fn recv_pipe_frame(
+        reader: &mut (impl std::io::Read + ?Sized),
+    ) -> std::io::Result<(u32, u8, Vec<u8>)> {
         let mut header = [0_u8; 9];
         reader.read_exact(&mut header)?;
         let stream_id = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
@@ -1518,7 +1520,7 @@ mod warm_tests {
     }
 
     fn read_stream_reply(
-        reader: &mut impl std::io::Read,
+        reader: &mut (impl std::io::Read + ?Sized),
         expected_stream: u32,
     ) -> std::io::Result<Vec<u8>> {
         let mut reply = Vec::new();

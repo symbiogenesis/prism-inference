@@ -590,10 +590,7 @@ impl PackedCache {
         self.len = saved.len;
     }
 
-    #[allow(
-        dead_code,
-        reason = "Direct in-place restoration contract tested and available alongside two-phase restore."
-    )]
+    #[cfg(test)]
     pub(super) fn restore_in_place(&mut self, saved: &Self) -> Result<()> {
         self.reserve_restore(saved, None)?;
         self.apply_restore_in_place(saved);

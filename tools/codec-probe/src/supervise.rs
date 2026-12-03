@@ -15,7 +15,7 @@ const OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
 fn run_child(
     spec: &ProcessSpec,
     parent: &ParentProcess,
-    launch: fn(&ProcessSpec) -> std::io::Result<OwnedProcess>,
+    launch: impl FnOnce(&ProcessSpec) -> std::io::Result<OwnedProcess>,
 ) -> Result<usize, String> {
     parent.ensure_alive().map_err(|error| error.to_string())?;
     let process = launch(spec).map_err(|error| error.to_string())?;

@@ -34,7 +34,7 @@ pub(super) enum ProjectionCounts {
 }
 
 pub(super) fn write_generation(
-    writer: &mut impl Write,
+    writer: &mut (impl Write + ?Sized),
     succeeded: bool,
     elapsed: Duration,
     prompt_tokens: usize,
@@ -90,7 +90,7 @@ pub(super) fn write_generation(
 }
 
 fn write_optional(
-    writer: &mut impl Write,
+    writer: &mut (impl Write + ?Sized),
     value: Option<impl std::fmt::Display>,
 ) -> io::Result<()> {
     if let Some(value) = value {
@@ -100,7 +100,11 @@ fn write_optional(
     }
 }
 
-fn write_phase(writer: &mut impl Write, name: &str, timing: &PhaseTiming) -> io::Result<()> {
+fn write_phase(
+    writer: &mut (impl Write + ?Sized),
+    name: &str,
+    timing: &PhaseTiming,
+) -> io::Result<()> {
     write!(
         writer,
         " {name}Micros={} {name}Calls={}/{} {name}Tokens={}/{} {name}PartialUnknown={}",

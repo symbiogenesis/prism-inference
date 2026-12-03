@@ -3844,17 +3844,17 @@ fn cache_tensor_geometry(
     Ok((columns, rows, mapped_rows, packed_bytes))
 }
 
-fn read_exact_bytes<const N: usize>(reader: &mut impl Read) -> Result<[u8; N]> {
+fn read_exact_bytes<const N: usize>(reader: &mut (impl Read + ?Sized)) -> Result<[u8; N]> {
     let mut buf = [0_u8; N];
     reader.read_exact(&mut buf)?;
     Ok(buf)
 }
 
-fn read_u32_le(reader: &mut impl Read) -> Result<u32> {
+fn read_u32_le(reader: &mut (impl Read + ?Sized)) -> Result<u32> {
     Ok(u32::from_le_bytes(read_exact_bytes::<4>(reader)?))
 }
 
-fn read_u64_le(reader: &mut impl Read) -> Result<u64> {
+fn read_u64_le(reader: &mut (impl Read + ?Sized)) -> Result<u64> {
     Ok(u64::from_le_bytes(read_exact_bytes::<8>(reader)?))
 }
 
@@ -3865,7 +3865,7 @@ struct CacheHeader {
     payload_sha256: [u8; 32],
 }
 
-fn read_cache_header(reader: &mut impl Read) -> Result<CacheHeader> {
+fn read_cache_header(reader: &mut (impl Read + ?Sized)) -> Result<CacheHeader> {
     let magic = read_exact_bytes::<8>(reader)?;
     if &magic != NATIVE_Q2_ARENA_CACHE_MAGIC {
         return Err(invalid("native Q2 arena cache magic mismatch"));
@@ -3891,7 +3891,7 @@ fn read_cache_header(reader: &mut impl Read) -> Result<CacheHeader> {
 }
 
 fn read_and_validate_cache_entries<S: NativeQ2Submitter>(
-    reader: &mut impl Read,
+    reader: &mut (impl Read + ?Sized),
     executor: &NativeQ2Executor<S>,
     tensors: &[Tensor],
 ) -> Result<(Vec<NativeQ2ArenaCacheEntry>, Vec<usize>, usize)> {
@@ -3957,7 +3957,7 @@ fn read_and_validate_cache_entries<S: NativeQ2Submitter>(
 }
 
 fn read_and_hash_skipped_payload(
-    reader: &mut impl Read,
+    reader: &mut (impl Read + ?Sized),
     hasher: &mut bonsai_native_hash::Hasher,
     scratch_buf: &mut [u8],
     mut remaining: usize,

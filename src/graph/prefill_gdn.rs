@@ -3323,7 +3323,7 @@ mod tests {
         Ok(())
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "Chunkwise subchunk verification helper compares multiple state steps."
     )]

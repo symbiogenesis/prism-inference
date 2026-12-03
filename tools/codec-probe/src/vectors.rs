@@ -34,7 +34,7 @@ type DequantizedBlocks = ([f32; 128], [f32; 128]);
 
 fn check_block_parity(
     source: &Pq2Block,
-    decode: &mut impl FnMut(&Pq2Block, &PtqBlock) -> Result<DequantizedBlocks, String>,
+    decode: &mut (impl FnMut(&Pq2Block, &PtqBlock) -> Result<DequantizedBlocks, String> + ?Sized),
 ) -> Result<(), String> {
     let packed = pack_ptq(source).map_err(|error| error.to_string())?;
     if unpack_ptq(&packed).map_err(|error| error.to_string())? != *source {

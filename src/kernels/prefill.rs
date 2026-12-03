@@ -2779,7 +2779,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "Tests signed-zero preservation, unaligned rows, and nonfinite rejection across shapes."
     )]

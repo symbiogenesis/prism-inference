@@ -7243,7 +7243,7 @@ fn q8k_scale_from_max(b: &mut ShaderBuilder, maximum: u32) -> (u32, u32, u32) {
     (is_zero, iscale, scale)
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "Maintains clean SPIR-V emission separation for 128-element half-sum header reduction."
 )]

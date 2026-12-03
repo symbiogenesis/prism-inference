@@ -93,7 +93,7 @@ impl PreparedMatvec<'_> {
         result
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "Keep complete group admission and exact native/portable row dispatch together."
     )]

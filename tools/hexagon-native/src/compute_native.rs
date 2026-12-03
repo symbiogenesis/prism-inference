@@ -253,7 +253,7 @@ fn calls(driver: &Driver, fixture: compute::ComputeFixture) -> Result<Calls, Err
 fn entered(
     report: &mut QueueComputeReport,
     stage: &'static str,
-    progress: &mut impl FnMut(&QueueComputeReport),
+    progress: &mut (impl FnMut(&QueueComputeReport) + ?Sized),
 ) {
     report.stage = stage;
     progress(report);
@@ -285,7 +285,7 @@ type OpenedModule = (u64, i32, Calls, crate::HtpArchProfile);
 fn open_module(
     driver: Driver,
     package: &Path,
-    progress: &mut impl FnMut(&QueueComputeReport),
+    progress: &mut (impl FnMut(&QueueComputeReport) + ?Sized),
     fixture: compute::ComputeFixture,
 ) -> Result<(QueueComputeReport, Option<OpenedModule>), Error> {
     open_module_with_discovery(
@@ -300,7 +300,7 @@ fn open_module(
 fn open_module_with_discovery(
     mut driver: Driver,
     package: &Path,
-    progress: &mut impl FnMut(&QueueComputeReport),
+    progress: &mut (impl FnMut(&QueueComputeReport) + ?Sized),
     fixture: compute::ComputeFixture,
     discovery: crate::HtpLibraryDiscovery,
 ) -> Result<(QueueComputeReport, Option<OpenedModule>), Error> {
@@ -388,7 +388,7 @@ fn try_open_with_discovery(
     env_ready: bool,
     control: session_native::SessionControl,
     open: Open,
-    progress: &mut impl FnMut(&QueueComputeReport),
+    progress: &mut (impl FnMut(&QueueComputeReport) + ?Sized),
 ) -> Result<Option<u64>, Error> {
     let mut uri = [0xa5; 256];
     let abs_module = if matches!(discovery, crate::HtpLibraryDiscovery::AbsoluteUriThenEnv) {
@@ -446,7 +446,7 @@ fn exercise(
     handle: u64,
     domain: i32,
     calls: &Calls,
-    progress: &mut impl FnMut(&QueueComputeReport),
+    progress: &mut (impl FnMut(&QueueComputeReport) + ?Sized),
 ) -> QueueComputeReport {
     entered(&mut report, "compute-allocation-entered", progress);
     // SAFETY: one fixed cached system-heap 16KiB allocation.
@@ -684,7 +684,7 @@ fn cleanup(
     domain: i32,
     fd: i32,
     memory: *mut c_void,
-    progress: &mut impl FnMut(&QueueComputeReport),
+    progress: &mut (impl FnMut(&QueueComputeReport) + ?Sized),
 ) -> QueueComputeReport {
     cleanup_extent(
         report, calls, handle, queue, domain, fd, memory, 16_384, progress,
@@ -711,7 +711,7 @@ fn cleanup_extent(
     fd: i32,
     memory: *mut c_void,
     allocation_bytes: usize,
-    progress: &mut impl FnMut(&QueueComputeReport),
+    progress: &mut (impl FnMut(&QueueComputeReport) + ?Sized),
 ) -> QueueComputeReport {
     cleanup_extents(
         report,
@@ -741,7 +741,7 @@ fn cleanup_extents(
     memory: *mut c_void,
     allocation_bytes: usize,
     extra_extents: &[ExtraExtent],
-    progress: &mut impl FnMut(&QueueComputeReport),
+    progress: &mut (impl FnMut(&QueueComputeReport) + ?Sized),
 ) -> QueueComputeReport {
     entered(&mut report, "compute-queue-stop-entered", progress);
     // SAFETY: method3 has no buffers/handles and null args, as in the independent

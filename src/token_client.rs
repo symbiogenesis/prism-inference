@@ -330,7 +330,7 @@ impl<R: BufRead, W: Write> TokenClient<R, W> {
 }
 
 fn read_response<'a>(
-    input: &mut impl BufRead,
+    input: &mut (impl BufRead + ?Sized),
     response: &'a mut Vec<u8>,
     response_limit: usize,
 ) -> Result<Response<'a>, ClientError> {

@@ -91,7 +91,7 @@ pub(crate) fn classify_at_stage(stage: Stage, error: &(dyn Error + 'static)) -> 
 ///
 /// # Errors
 /// Returns a failed write to the caller-owned diagnostic stream.
-pub fn write_failure(output: &mut impl Write, error: &io::Error) -> io::Result<()> {
+pub fn write_failure(output: &mut (impl Write + ?Sized), error: &io::Error) -> io::Result<()> {
     if let Some(failure) = error
         .get_ref()
         .and_then(|error| error.downcast_ref::<StartupFailure>())

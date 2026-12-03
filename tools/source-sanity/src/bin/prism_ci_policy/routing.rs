@@ -716,7 +716,7 @@ fn gate_errors(
     Ok(errors)
 }
 
-fn summary_cell(value: &impl Serialize) -> Result<String> {
+fn summary_cell(value: &(impl Serialize + ?Sized)) -> Result<String> {
     serde_json::to_string(value)
         .map(|text| text.replace('|', "&#124;"))
         .map_err(|error| error.to_string())

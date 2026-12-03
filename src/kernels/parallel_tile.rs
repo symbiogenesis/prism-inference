@@ -106,9 +106,9 @@ fn fill_tile_task<const TOKENS: usize>(
     bytes: &[u8],
     row_bytes: usize,
     cancelled: &std::sync::atomic::AtomicBool,
-    dot_eight: &(impl Fn([&[u8]; 8], &mut u64) -> Result<[[f32; TOKENS]; 8]> + Sync),
-    dot_four: &(impl Fn([&[u8]; 4], &mut u64) -> Result<[[f32; TOKENS]; 4]> + Sync),
-    dot: &(impl Fn(&[u8], &mut u64) -> Result<[f32; TOKENS]> + Sync),
+    dot_eight: &(impl Fn([&[u8]; 8], &mut u64) -> Result<[[f32; TOKENS]; 8]> + Sync + ?Sized),
+    dot_four: &(impl Fn([&[u8]; 4], &mut u64) -> Result<[[f32; TOKENS]; 4]> + Sync + ?Sized),
+    dot: &(impl Fn(&[u8], &mut u64) -> Result<[f32; TOKENS]> + Sync + ?Sized),
 ) {
     use std::sync::atomic::Ordering;
 

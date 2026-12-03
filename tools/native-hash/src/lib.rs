@@ -47,10 +47,10 @@ use portable::Sha256;
 /// Rejects an empty buffer, short/long streams, overflow, failed reads or native
 /// hashing, and checkpoint failure. No partial digest is returned on any error.
 pub fn hash_reader(
-    reader: &mut impl Read,
+    reader: &mut (impl Read + ?Sized),
     expected: u64,
     buffer: &mut [u8],
-    checkpoint: &mut impl FnMut() -> io::Result<()>,
+    checkpoint: &mut (impl FnMut() -> io::Result<()> + ?Sized),
 ) -> io::Result<[u8; 32]> {
     if buffer.is_empty() {
         return Err(io::Error::new(

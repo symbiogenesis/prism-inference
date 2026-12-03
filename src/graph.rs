@@ -1328,10 +1328,7 @@ impl KvCache {
         self.len = saved.len;
     }
 
-    #[allow(
-        dead_code,
-        reason = "Direct single-cache in-place restore helper exercised alongside multi-layer restore."
-    )]
+    #[cfg(test)]
     fn restore_in_place(&mut self, saved: &Self) -> Result<()> {
         self.reserve_restore(saved, None)?;
         self.apply_restore_in_place(saved);
@@ -1347,10 +1344,6 @@ impl KvCache {
         self.len = 0;
     }
 
-    #[allow(
-        dead_code,
-        reason = "Pure-KV truncation helper for attention-only rollback and boundary tests."
-    )]
     fn truncate_to(&mut self, position: usize) -> Result<()> {
         if self.width == 0
             || self.page_elements == 0

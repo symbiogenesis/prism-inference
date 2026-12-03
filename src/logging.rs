@@ -29,7 +29,7 @@ struct State<W> {
 ///
 /// Record writes and format changes serialize on one mutex; close flushes the
 /// writer and rejects later operations. The sink owns any persistent storage.
-pub struct Logger<W: Write + Send> {
+pub struct Logger<W> {
     state: Mutex<State<W>>,
 }
 

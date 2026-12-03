@@ -1012,9 +1012,9 @@ pub(super) fn fill_batched_chunk(
     bytes: &[u8],
     row_bytes: usize,
     chunk: &mut [f32],
-    dot_eight: &impl Fn([&[u8]; 8]) -> Result<[f32; 8]>,
-    dot_four: &impl Fn([&[u8]; 4]) -> Result<[f32; 4]>,
-    dot: &impl Fn(&[u8]) -> Result<f32>,
+    dot_eight: &(impl Fn([&[u8]; 8]) -> Result<[f32; 8]> + ?Sized),
+    dot_four: &(impl Fn([&[u8]; 4]) -> Result<[f32; 4]> + ?Sized),
+    dot: &(impl Fn(&[u8]) -> Result<f32> + ?Sized),
 ) -> Result<()> {
     let (octets, after_octets) = chunk.as_chunks_mut::<8>();
     let (octet_bytes, after_octet_bytes) = bytes.split_at(octets.len() * 8 * row_bytes);
@@ -1062,10 +1062,10 @@ pub(super) fn fill_sixteen_batched_chunk(
     chunk: &mut [f32],
     bytes: &[u8],
     row_bytes: usize,
-    dot_sixteen: &(impl Fn([&[u8]; 16]) -> Result<[f32; 16]> + Sync),
-    dot_eight: &(impl Fn([&[u8]; 8]) -> Result<[f32; 8]> + Sync),
-    dot_four: &(impl Fn([&[u8]; 4]) -> Result<[f32; 4]> + Sync),
-    dot: &(impl Fn(&[u8]) -> Result<f32> + Sync),
+    dot_sixteen: &(impl Fn([&[u8]; 16]) -> Result<[f32; 16]> + Sync + ?Sized),
+    dot_eight: &(impl Fn([&[u8]; 8]) -> Result<[f32; 8]> + Sync + ?Sized),
+    dot_four: &(impl Fn([&[u8]; 4]) -> Result<[f32; 4]> + Sync + ?Sized),
+    dot: &(impl Fn(&[u8]) -> Result<f32> + Sync + ?Sized),
 ) -> Result<()> {
     let (sixteens, after_sixteens) = chunk.as_chunks_mut::<16>();
     let sixteens_len = sixteens.len() * 16 * row_bytes;

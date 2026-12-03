@@ -42,7 +42,7 @@ const fn skip_all_scalar_arrays(_key: &str, _element_type_id: u32) -> bool {
 
 /// Bounds and retention policy for [`read_index`] and [`read_index_cancellable`].
 #[derive(Clone, Copy, Debug)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "Explicit policy booleans mirror downstream intake and weights validation flags."
 )]
@@ -222,7 +222,7 @@ pub struct ParsedIndex {
     pub tensors: BTreeMap<String, IndexedTensor>,
 }
 
-struct StreamReader<'a, R, C: ?Sized> {
+struct StreamReader<'a, R: ?Sized, C: ?Sized> {
     reader: BufReader<&'a mut R>,
     position: u64,
     file_bytes: u64,
@@ -233,7 +233,7 @@ struct StreamReader<'a, R, C: ?Sized> {
     scratch: Vec<u8>,
 }
 
-impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
+impl<R: Read + Seek + ?Sized, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
     fn charge_metadata_budget(&mut self, bytes: usize) -> io::Result<()> {
         self.remaining_metadata_budget = self
             .remaining_metadata_budget
@@ -745,7 +745,7 @@ impl<R: Read + Seek, C: FnMut() -> bool + ?Sized> StreamReader<'_, R, C> {
 /// # Errors
 /// Returns [`io::ErrorKind::InvalidData`] on malformed headers, unsupported versions/types,
 /// out-of-range offsets, overlapping tensor extents, or policy budget violations.
-pub fn read_index<R: Read + Seek>(
+pub fn read_index<R: Read + Seek + ?Sized>(
     source: &mut R,
     file_bytes: u64,
     policy: &IndexPolicy<'_>,
@@ -762,7 +762,7 @@ pub fn read_index<R: Read + Seek>(
 /// Returns [`io::ErrorKind::Interrupted`] if `cancel` returns `true` (leaving `source` untouched
 /// when pre-cancelled), [`io::ErrorKind::InvalidData`] on malformed headers or policy violations,
 /// or underlying stream I/O errors.
-pub fn read_index_cancellable<R: Read + Seek>(
+pub fn read_index_cancellable<R: Read + Seek + ?Sized>(
     source: &mut R,
     file_bytes: u64,
     policy: &IndexPolicy<'_>,

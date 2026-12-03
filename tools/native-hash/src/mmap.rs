@@ -25,7 +25,7 @@ const MIN_PIPELINED_HASH_BYTES: usize = 4 * PREFETCH_WINDOW_BYTES;
 #[cfg(windows)]
 fn hash_mapped_windows(
     bytes: &[u8],
-    checkpoint: &mut impl FnMut(u64) -> io::Result<()>,
+    checkpoint: &mut (impl FnMut(u64) -> io::Result<()> + ?Sized),
     mut prefetch_window: impl FnMut(usize, usize),
 ) -> io::Result<[u8; 32]> {
     let mut hash = Sha256::new()?;
@@ -44,8 +44,8 @@ fn hash_mapped_windows(
 #[cfg(windows)]
 fn hash_mapped_windows_pipelined(
     bytes: &[u8],
-    checkpoint: &mut impl FnMut(u64) -> io::Result<()>,
-    prefetch: &(impl Fn(usize, usize) + Sync),
+    checkpoint: &mut (impl FnMut(u64) -> io::Result<()> + ?Sized),
+    prefetch: &(impl Fn(usize, usize) + Sync + ?Sized),
 ) -> io::Result<[u8; 32]> {
     let finished = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -282,7 +282,7 @@ impl MappedReadOnlyFile {
     /// Returns any checkpoint cancellation error or OS SHA-256 error.
     pub fn sha256_with_checkpoint(
         &self,
-        checkpoint: &mut impl FnMut(u64) -> io::Result<()>,
+        checkpoint: &mut (impl FnMut(u64) -> io::Result<()> + ?Sized),
     ) -> io::Result<[u8; 32]> {
         #[cfg(not(windows))]
         {

@@ -85,6 +85,34 @@ pub trait Sampler {
     }
 }
 
+impl<S: Sampler + ?Sized> Sampler for &mut S {
+    fn sample(&mut self, logits: &[f32]) -> Result<u32> {
+        (**self).sample(logits)
+    }
+
+    fn sample_finite(&mut self, logits: FiniteLogits<'_>) -> Result<u32> {
+        (**self).sample_finite(logits)
+    }
+
+    fn take_last_confidence(&mut self) -> Option<TokenConfidence> {
+        (**self).take_last_confidence()
+    }
+}
+
+impl<S: Sampler + ?Sized> Sampler for Box<S> {
+    fn sample(&mut self, logits: &[f32]) -> Result<u32> {
+        (**self).sample(logits)
+    }
+
+    fn sample_finite(&mut self, logits: FiniteLogits<'_>) -> Result<u32> {
+        (**self).sample_finite(logits)
+    }
+
+    fn take_last_confidence(&mut self) -> Option<TokenConfidence> {
+        (**self).take_last_confidence()
+    }
+}
+
 /// Deterministic maximum-logit selection, with the lowest token ID winning ties.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Greedy;

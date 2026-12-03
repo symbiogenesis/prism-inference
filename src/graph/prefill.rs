@@ -1570,7 +1570,7 @@ impl Qwen35 {
         clippy::too_many_arguments,
         reason = "Keep full causal layer attention execution explicit across leading and final tiles."
     )]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "Keep full causal layer attention execution unified across recurrent and full layers."
     )]
@@ -1805,7 +1805,7 @@ impl Qwen35 {
         clippy::too_many_arguments,
         reason = "Keep causal output-head normalization, projection and finite verification explicit."
     )]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "Keep plain and banded output-head range evaluation in one explicit path."
     )]
@@ -2403,7 +2403,7 @@ impl Qwen35 {
         check()
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "Keep tiled prefill with fused last-token evaluation in a single linear pass."
     )]
@@ -2522,7 +2522,7 @@ impl Qwen35 {
         Ok(())
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "Keep tiled prefill with folded verification and logits capture in one pass."
     )]
@@ -7329,7 +7329,7 @@ mod fused_last_token_tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "Fixture setup and assertions for fused last-token decode executor."
     )]

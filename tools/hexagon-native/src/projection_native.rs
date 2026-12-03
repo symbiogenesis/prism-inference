@@ -74,7 +74,11 @@ impl ProgressSink for NoopProgress {
     fn report(&mut self, _report: &Q2ProjectionReport) {}
 }
 
-fn entered(report: &mut Q2ProjectionReport, stage: &'static str, progress: &mut impl ProgressSink) {
+fn entered(
+    report: &mut Q2ProjectionReport,
+    stage: &'static str,
+    progress: &mut (impl ProgressSink + ?Sized),
+) {
     report.queue.stage = stage;
     progress.report(report);
 }

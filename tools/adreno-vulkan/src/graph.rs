@@ -2595,7 +2595,7 @@ impl VulkanBatchedGraphExecutor {
         &mut self,
         tokens: &[u32],
         logits: &mut Vec<f32>,
-        check: &mut impl FnMut() -> Result<(), Error>,
+        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
     ) -> Result<(), Error> {
         logits.clear();
         let res = self.ingest_tokens_and_maybe_eval_last_with_check(tokens, Some(logits), check);
@@ -3457,7 +3457,7 @@ impl VulkanBatchedGraphExecutor {
     fn ingest_tokens_batched_with_check(
         &mut self,
         tokens: &[u32],
-        check: &mut impl FnMut() -> Result<(), Error>,
+        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
     ) -> Result<(), Error> {
         self.ingest_tokens_and_maybe_eval_last_with_check(tokens, None, check)
     }
@@ -3466,7 +3466,7 @@ impl VulkanBatchedGraphExecutor {
         &mut self,
         tokens: &[u32],
         mut logits_out: Option<&mut Vec<f32>>,
-        check: &mut impl FnMut() -> Result<(), Error>,
+        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
     ) -> Result<(), Error> {
         self.validate_execution_ready(tokens)?;
         let tile_cap = self.scratch.allocated_tile_tokens.max(1);
@@ -3669,7 +3669,7 @@ impl VulkanBatchedGraphExecutor {
         tokens: &[u32],
         logits_out: Option<&mut Vec<f32>>,
         drain_at_tile_end: bool,
-        check: &mut impl FnMut() -> Result<(), Error>,
+        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
     ) -> Result<(), Error> {
         let t_len = tokens.len();
         if let Some(dst) = logits_out {
@@ -3699,7 +3699,7 @@ impl VulkanBatchedGraphExecutor {
         &mut self,
         tokens: &[u32],
         logits_out: Option<&mut Vec<f32>>,
-        check: &mut impl FnMut() -> Result<(), Error>,
+        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
     ) -> Result<(), Error> {
         self.run_tile_gpu_pipelined_into(tokens, logits_out, true, check)
     }
@@ -3709,7 +3709,7 @@ impl VulkanBatchedGraphExecutor {
         tokens: &[u32],
         logits_out: Option<&mut Vec<f32>>,
         drain_at_tile_end: bool,
-        check: &mut impl FnMut() -> Result<(), Error>,
+        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
     ) -> Result<(), Error> {
         let target = logits_out.map_or(TileOutputTarget::None, TileOutputTarget::Logits);
         self.run_tile_gpu_target_into(tokens, target, drain_at_tile_end, check)
@@ -3724,7 +3724,7 @@ impl VulkanBatchedGraphExecutor {
         tokens: &[u32],
         target: TileOutputTarget<'_>,
         drain_at_tile_end: bool,
-        check: &mut impl FnMut() -> Result<(), Error>,
+        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
     ) -> Result<(), Error> {
         let t_len = tokens.len();
         let output_mode = target.mode();
@@ -6690,7 +6690,7 @@ const MAX_STACK_PROJECTION_TARGETS: usize = 8;
 
 fn with_filtered_targets<T: Copy, F, R>(
     items: &[T],
-    predicate: impl Fn(&T) -> bool,
+    mut predicate: impl FnMut(&T) -> bool,
     f: F,
 ) -> Result<R, Error>
 where

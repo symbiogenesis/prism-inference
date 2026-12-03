@@ -2597,7 +2597,7 @@ impl std::io::Write for TestPipeSide {
 }
 
 fn pipe_write_frame(
-    writer: &mut impl std::io::Write,
+    writer: &mut (impl std::io::Write + ?Sized),
     stream_id: u32,
     kind: u8,
     payload: &[u8],
@@ -2612,7 +2612,9 @@ fn pipe_write_frame(
     writer.flush()
 }
 
-fn pipe_read_frame(reader: &mut impl std::io::Read) -> std::io::Result<(u32, u8, Vec<u8>)> {
+fn pipe_read_frame(
+    reader: &mut (impl std::io::Read + ?Sized),
+) -> std::io::Result<(u32, u8, Vec<u8>)> {
     let mut header = [0_u8; 9];
     reader.read_exact(&mut header)?;
     let stream_id = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
@@ -2627,7 +2629,7 @@ fn pipe_read_frame(reader: &mut impl std::io::Read) -> std::io::Result<(u32, u8,
 }
 
 fn pipe_read_stream(
-    reader: &mut impl std::io::Read,
+    reader: &mut (impl std::io::Read + ?Sized),
     expected_stream: u32,
 ) -> std::io::Result<Vec<u8>> {
     const KIND_DATA: u8 = 2;

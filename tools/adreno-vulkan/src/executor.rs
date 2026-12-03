@@ -1461,7 +1461,7 @@ impl VulkanPq2Executor {
         res
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "Centralizes single-projection weight lease, scratch activation/output upload, and finite verification."
     )]
@@ -1743,11 +1743,6 @@ impl VulkanPq2Executor {
         Ok(leases)
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "Centralizes shared-input multi-token F32 projection group submission on Vulkan."
-    )]
     fn execute_f32_group_batched(
         &mut self,
         tensors: &[&Tensor],
@@ -1928,7 +1923,7 @@ impl VulkanPq2Executor {
         run_result
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "Executes complete fused FFN chain (with optional Hadamard, residual, and LoRA A dot) in one Vulkan submission."
     )]
@@ -2083,7 +2078,7 @@ impl VulkanPq2Executor {
         run_result
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "Encodes and submits the barrier-aware FFN chain command buffer with a single fence wait."
     )]
@@ -2971,7 +2966,7 @@ impl VulkanAttentionExecutor {
         })
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "Encapsulates fused submission, readback, finite verification, and witness emission."
     )]
@@ -3002,7 +2997,7 @@ impl VulkanAttentionExecutor {
         })
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "Coordinates 3-stage dispatches, cancellation checkpoints, and optional stage capture."
     )]

@@ -6655,6 +6655,9 @@ impl Decoder for Qwen35 {
     fn commit_folded_verification(&mut self, kept: usize) -> Result<()> {
         Self::commit_folded_verification(self, kept)
     }
+    fn commit_full_folded_verification(&mut self, tokens: usize) -> Result<()> {
+        Self::commit_full_folded_verification(self, tokens)
+    }
     fn flush_folded_verification(&mut self, check: &dyn Fn() -> Result<()>) -> Result<()> {
         Self::flush_folded_verification(self, check)
     }

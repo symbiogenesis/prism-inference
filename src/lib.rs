@@ -439,6 +439,19 @@ pub trait Decoder {
         Ok(())
     }
 
+    /// Commit a fully accepted folded block of `tokens` tokens.
+    ///
+    /// Decoders may publish the complete state already computed by verification.
+    /// Callers should carry the block forward only if
+    /// [`Self::has_pending_folded_verification`] is still true after commit.
+    /// The default retains the decoder's ordinary folded commit behavior.
+    ///
+    /// # Errors
+    /// Propagates a decoder error while committing the block.
+    fn commit_full_folded_verification(&mut self, tokens: usize) -> Result<()> {
+        self.commit_folded_verification(tokens)
+    }
+
     /// Eagerly flush any deferred folded replay state so recurrent layers reach exact serial parity.
     ///
     /// # Errors

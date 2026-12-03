@@ -692,9 +692,11 @@ impl<D: Decoder> Runtime<D> {
         }
 
         let kept = block.len();
-        self.decoder.commit_folded_verification(kept)?;
+        self.decoder.commit_full_folded_verification(kept)?;
         carried_tokens.clear();
-        carried_tokens.extend_from_slice(block);
+        if self.decoder.has_pending_folded_verification() {
+            carried_tokens.extend_from_slice(block);
+        }
         self.recycle_batch_rows(rows);
         stats.record_verified_round(VerifiedRound {
             proposed: draft.len(),

@@ -957,6 +957,81 @@ impl Qwen35 {
         Ok(())
     }
 
+    pub(super) fn commit_full_folded_verification(&mut self, tokens: usize) -> Result<()> {
+        if !self.state_consistent {
+            return Err(invalid(
+                "decoder state is inconsistent after failed evaluation and requires reset or restore",
+            ));
+        }
+        let folded = self
+            .tiled_prefill
+            .as_mut()
+            .and_then(|tile| tile.folded.as_mut())
+            .ok_or_else(|| invalid("missing folded verification state"))?;
+        if tokens == 0 || tokens != folded.pending_tokens.len() || !folded.carried_tokens.is_empty()
+        {
+            return Err(invalid(
+                "full folded commit requires the entire pending block",
+            ));
+        }
+
+        let mut tapes = folded.layers.iter();
+        for (state, delta) in self.state.iter().zip(&self.workspace.deltas) {
+            match (state, delta) {
+                (
+                    LayerState::Recurrent {
+                        convolution,
+                        matrix,
+                    },
+                    LayerDelta::Recurrent {
+                        convolution: next_convolution,
+                        matrix: next_matrix,
+                    },
+                ) if convolution.len() == next_convolution.len()
+                    && matrix.len() == next_matrix.len() =>
+                {
+                    let tape = tapes.next().ok_or_else(|| {
+                        invalid("folded verification recurrent layer tape missing")
+                    })?;
+                    tape.validate_pending_promotion(tokens)?;
+                    finite(next_convolution, "convolution state")?;
+                }
+                (LayerState::Full { .. }, LayerDelta::Full { .. }) => {}
+                _ => {
+                    return Err(invalid(
+                        "folded verification state and delta geometry mismatch",
+                    ));
+                }
+            }
+        }
+        if tapes.next().is_some() || self.state.len() != self.workspace.deltas.len() {
+            return Err(invalid(
+                "folded verification state and delta layer count mismatch",
+            ));
+        }
+
+        // Verification already appended these KV rows and checked the GDN
+        // updates as it produced them. Publish the existing provisional buffers.
+        for (state, delta) in self.state.iter_mut().zip(&mut self.workspace.deltas) {
+            if let (
+                LayerState::Recurrent {
+                    convolution,
+                    matrix,
+                },
+                LayerDelta::Recurrent {
+                    convolution: next_convolution,
+                    matrix: next_matrix,
+                },
+            ) = (state, delta)
+            {
+                std::mem::swap(convolution, next_convolution);
+                std::mem::swap(matrix, next_matrix);
+            }
+        }
+        folded.clear_all();
+        Ok(())
+    }
+
     pub(super) fn flush_folded_verification(
         &mut self,
         check: &dyn Fn() -> Result<()>,

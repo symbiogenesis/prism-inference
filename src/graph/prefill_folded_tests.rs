@@ -598,10 +598,15 @@ fn folded_verification_matches_sequential_zero_ulp_across_arithmetics_workers_an
         assert_logits_bit_eq(&s5, &rows[0], "round2 tok 5");
         assert_logits_bit_eq(&s0, &rows[1], "round2 tok 0");
         assert_logits_bit_eq(&s1b, &rows[2], "round2 tok 1");
-        folded.commit_folded_verification(3)?;
+        // A short commit is rejected before changing the provisional block.
+        assert!(folded.commit_full_folded_verification(2).is_err());
+        assert!(folded.has_pending_folded_verification());
+        folded.commit_full_folded_verification(3)?;
+        assert!(!folded.has_pending_folded_verification());
+        assert_full_state_bit_eq(&seq, &folded)?;
 
-        // Round 3 folds carried [5, 0, 1] into [2, 3] and keeps 0 (full discard!).
-        folded.evaluate_verification_block_folded(&[5, 0, 1], &[2, 3], &mut rows, &|| Ok(()))?;
+        // Round 3 starts from the committed state and keeps none of [2, 3].
+        folded.evaluate_verification_block_folded(&[], &[2, 3], &mut rows, &|| Ok(()))?;
         folded.commit_folded_verification(0)?;
         assert!(!folded.has_pending_folded_verification());
         assert_full_state_bit_eq(&seq, &folded)?;

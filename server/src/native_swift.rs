@@ -293,7 +293,7 @@ fn parse_residual_projection(
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
-            "scale" | "norm_preserving" | "layer_min" | "layer_max"
+            "scale" | "norm_preserving" | "layer_min" | "layer_max" | "threshold"
         ) {
             return Err(Rejection::ChatSchema);
         }
@@ -323,16 +323,41 @@ fn parse_residual_projection(
     };
     let layer_min = parse_layer("layer_min")?;
     let layer_max = parse_layer("layer_max")?;
+    let threshold = parse_threshold_value(obj.get("threshold"))?;
     let cfg = ResidualProjectionConfig {
         alpha: scale,
         norm_preserving,
         layer_min,
         layer_max,
+        threshold,
         ..ResidualProjectionConfig::default()
     };
     cfg.validate(64)
         .map(Some)
         .map_err(|_| Rejection::ChatSchema)
+}
+
+fn parse_threshold_value(raw_opt: Option<&serde_json::Value>) -> Result<Option<f32>, Rejection> {
+    let Some(entry) = raw_opt else {
+        return Ok(None);
+    };
+    if entry.is_null() {
+        return Ok(None);
+    }
+    let raw = f64::deserialize(entry).map_err(|_| Rejection::ChatSchema)?;
+    if !raw.is_finite() || raw.is_sign_negative() || !(0.0..=1000.0).contains(&raw) {
+        return Err(Rejection::ChatSchema);
+    }
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "Threshold is validated finite and within [0.0, 1000.0] before narrowing to binary32."
+    )]
+    let tau = raw as f32;
+    if !tau.is_finite() || tau.is_sign_negative() || !(0.0..=1000.0).contains(&tau) {
+        return Err(Rejection::ChatSchema);
+    }
+    Ok(Some(tau))
 }
 
 pub(crate) fn classify_preparation_error(
@@ -596,6 +621,10 @@ mod tests {
             json!({"scale": 1.0, "layer_min": 64}),
             json!({"scale": 1.0, "layer_min": 10, "layer_max": 5}),
             json!({"scale": 1.0, "extra": 1}),
+            json!({"scale": 1.0, "threshold": -0.1}),
+            json!({"scale": 1.0, "threshold": 1000.1}),
+            json!({"scale": 1.0, "threshold": "bad"}),
+            json!({"scale": 1.0, "threshold": -0.0_f64}),
         ] {
             let mut body = base.clone();
             body["residual_projection"] = bad;
@@ -604,5 +633,38 @@ mod tests {
                 Err(Rejection::ChatSchema)
             ));
         }
+
+        let mut with_tau = base.clone();
+        with_tau["residual_projection"] = json!({"scale": 1.0, "threshold": 0.5});
+        assert!(matches!(
+            parse_canonical_request(&with_tau, false, true),
+            Ok(ref req) if req.residual_projection == Some(super::ResidualProjectionConfig {
+                alpha: 1.0,
+                threshold: Some(0.5),
+                ..super::ResidualProjectionConfig::default()
+            })
+        ));
+
+        let mut with_zero_tau = base.clone();
+        with_zero_tau["residual_projection"] = json!({"scale": 1.0, "threshold": 0.0});
+        assert!(matches!(
+            parse_canonical_request(&with_zero_tau, false, true),
+            Ok(ref req) if req.residual_projection == Some(super::ResidualProjectionConfig {
+                alpha: 1.0,
+                threshold: Some(0.0),
+                ..super::ResidualProjectionConfig::default()
+            })
+        ));
+
+        let mut with_null_tau = base;
+        with_null_tau["residual_projection"] = json!({"scale": 1.0, "threshold": null});
+        assert!(matches!(
+            parse_canonical_request(&with_null_tau, false, true),
+            Ok(ref req) if req.residual_projection == Some(super::ResidualProjectionConfig {
+                alpha: 1.0,
+                threshold: None,
+                ..super::ResidualProjectionConfig::default()
+            })
+        ));
     }
 }

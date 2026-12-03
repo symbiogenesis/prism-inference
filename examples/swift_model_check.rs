@@ -45,11 +45,12 @@ const USAGE: &str = concat!(
     "       swift_model_check trajectory <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <absolute-prompt-ids.json> <greedy-steps>\n",
     "       swift_model_check rollback <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <id,id,...>\n",
     "       swift_model_check direction-probe <absolute-model> <absolute-direction-bin> <scalar|auto|neon> <id,id,...>\n",
+    "       swift_model_check residual-capture <absolute-model> <scalar|auto|neon> <output-abs-path> <all|min-max|l1,l2,...> <id,id,...>\n",
     "       swift_model_check request-timing <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <absolute-messages.json> <output-1..16> <absolute-deadline-unix-ms> <source-commit>\n",
     "       swift_model_check ffn-timing <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <absolute-token-ids.json> <absolute-deadline-unix-ms> <source-commit>\n",
     "Prefix any mode with --bonsai-2-5 <pq2|ptq1> (Ternary Bonsai 2.5 27B; pq2 is default) or --nariq <2.5bpw|3.0bpw|2.0bpw> (opt-in NariQ trellis artifact; mutually exclusive prefixes).\n",
     "For load/forward/trajectory/rollback/request-timing/ffn-timing, --row-workers <1..18> follows any representation prefix and precedes any adapter prefix. Default: 1; larger counts require a parallel-rows build.\n",
-    "For load/forward/trajectory/rollback/request-timing/ffn-timing, optionally prefix --multi-rank-adapter <absolute-gguf>[:<scale-0..2>] (default scale 0.0; NpuFriendly policy), --multi-rank-adapter-sparse-a, and/or --residual-direction <absolute-bin>[:<alpha-0..2>[:np[:<min>-<max>]]].\n",
+    "For load/forward/trajectory/rollback/residual-capture/request-timing/ffn-timing, optionally prefix --multi-rank-adapter <absolute-gguf>[:<scale-0..2>] (default scale 0.0; NpuFriendly policy), --multi-rank-adapter-sparse-a, and/or --residual-direction <absolute-bin>[:<alpha-0..2>[:np[:<min>-<max>][:tau=<0..1000>]]].\n",
     "forward permits 1..16 exact supplied token IDs and retains its per-token snapshots.\n",
     "trajectory reads a bounded JSON u32 array, reserving all 1..16 greedy steps in the 8192-token context.\n",
     "It snapshots the final prompt token and each fed-back greedy token, including special IDs; model stops do not end this fixed-step diagnostic.\n",
@@ -123,6 +124,7 @@ fn parse_cli(mut arguments: Vec<String>) -> Result<ParsedCommand> {
                 | "trajectory"
                 | "rollback"
                 | "direction-probe"
+                | "residual-capture"
                 | "request-timing"
                 | "ffn-timing"
         )
@@ -171,6 +173,9 @@ fn validate_mode_tail(mode: &str, tail: &[String]) -> Result<()> {
         )),
         "direction-probe" if tail.len() != 3 => Err(reject(
             "direction-probe requires direction binary, backend and token IDs",
+        )),
+        "residual-capture" if tail.len() != 4 => Err(reject(
+            "residual-capture requires backend, output path, layer selection and token IDs",
         )),
         "request-timing" if tail.len() != 6 => Err(reject(
             "request-timing requires evidence, backend, messages, output bound, original deadline and source commit",
@@ -269,6 +274,14 @@ fn dispatch_mode(
         "direction-probe" => {
             direction_probe(path, tail, representation, multi_rank_adapter, row_workers)
         }
+        "residual-capture" => residual_capture(
+            path,
+            tail,
+            representation,
+            multi_rank_adapter,
+            residual_direction,
+            row_workers,
+        ),
         "request-timing" => {
             request_timing::run(path, tail, representation, multi_rank_adapter, row_workers)
         }
@@ -394,18 +407,29 @@ fn split_residual_direction_spec(raw: &str) -> Result<ResidualDirectionSelection
     };
     if let Some(opts) = opts_opt {
         let parts: Vec<&str> = opts.split(':').collect();
-        if parts.is_empty() || parts.len() > 3 || parts[0].is_empty() {
+        if parts.is_empty() || parts.len() > 4 || parts[0].is_empty() {
             return Err(reject(
-                "residual direction options must match :<alpha>[:np[:<min>-<max>]]",
+                "residual direction options must match :<alpha>[:np[:<min>-<max>][:tau=<0..1000>]]",
             ));
         }
         config.alpha = parts[0].parse::<f32>()?;
         let mut saw_np = false;
         let mut saw_range = false;
+        let mut saw_tau = false;
         for &part in &parts[1..] {
             if part == "np" && !saw_np {
                 config.norm_preserving = true;
                 saw_np = true;
+            } else if !saw_tau && let Some(tau_str) = part.strip_prefix("tau=") {
+                if tau_str.is_empty() {
+                    return Err(reject("residual direction tau= value cannot be empty"));
+                }
+                let tau = tau_str.parse::<f32>()?;
+                if tau.is_sign_negative() {
+                    return Err(reject("residual direction tau cannot be negative"));
+                }
+                config.threshold = Some(tau);
+                saw_tau = true;
             } else if !saw_range && let Some((lo_str, hi_str)) = part.split_once('-') {
                 let lo = lo_str.parse::<usize>()?;
                 let hi = hi_str.parse::<usize>()?;
@@ -414,7 +438,7 @@ fn split_residual_direction_spec(raw: &str) -> Result<ResidualDirectionSelection
                 saw_range = true;
             } else {
                 return Err(reject(
-                    "invalid residual direction option; expected np or <min>-<max>",
+                    "invalid residual direction option; expected np, <min>-<max>, or tau=<f32>",
                 ));
             }
         }
@@ -674,23 +698,27 @@ fn load_graph_with_all_adapters(
     )?;
     if let Some(selection) = residual_direction {
         let (bytes, sha256) = hash_adapter_file(&selection.path)?;
-        let loaded = ResidualProjection::from_file_verified(
+        let loaded = ResidualProjection::from_file_verified_auto(
             &selection.path,
             bytes,
             &sha256,
             graph.embedding_dim(),
+            graph.layer_count(),
         )?;
+        let is_v2 = loaded.is_bundle_v2();
         graph = graph.with_residual_projection(loaded, selection.config)?;
         emit(&json!({
             "event": "residual-projection-loaded",
             "weight_representation": representation.name(),
             "model_sha256": representation.model_sha256(),
             "residual_direction_sha256": sha256,
+            "is_v2": is_v2,
             "alpha": selection.config.alpha,
             "alpha_bits": format!("{:08x}", selection.config.alpha.to_bits()),
             "norm_preserving": selection.config.norm_preserving,
             "layer_min": selection.config.layer_min,
             "layer_max": selection.config.layer_max,
+            "threshold": selection.config.threshold,
         }))?;
     }
     graph.set_row_parallelism(parallelism);
@@ -815,6 +843,159 @@ fn direction_probe(
         "probed_token": last,
         "embedding": trace.embedding,
         "layers": trace.layers,
+    }))
+}
+
+fn parse_backend_label(raw: &str) -> Result<MatvecBackend> {
+    match raw {
+        "scalar" => Ok(MatvecBackend::Scalar),
+        "auto" => Ok(MatvecBackend::Auto),
+        "neon" => Ok(MatvecBackend::ExperimentalNeon),
+        _ => Err(reject("invalid backend")),
+    }
+}
+
+fn parse_capture_layers(spec: &str, num_layers: usize) -> Result<Vec<usize>> {
+    if num_layers == 0 {
+        return Err(reject("model has zero layers"));
+    }
+    if spec == "all" {
+        return Ok((0..num_layers).collect());
+    }
+    if let Some((lo_str, hi_str)) = spec.split_once('-') {
+        if lo_str.is_empty() || hi_str.is_empty() {
+            return Err(reject("residual-capture layer range cannot be empty"));
+        }
+        let lo = lo_str.parse::<usize>()?;
+        let hi = hi_str.parse::<usize>()?;
+        if lo > hi || hi >= num_layers {
+            return Err(reject("residual-capture layer range out of bounds"));
+        }
+        return Ok((lo..=hi).collect());
+    }
+    let mut layers = Vec::new();
+    let mut prev: Option<usize> = None;
+    for part in spec.split(',') {
+        if part.is_empty() {
+            return Err(reject("residual-capture layer list contains empty entry"));
+        }
+        let idx = part.parse::<usize>()?;
+        if idx >= num_layers {
+            return Err(reject("residual-capture layer index exceeds model layers"));
+        }
+        if let Some(p) = prev
+            && idx <= p
+        {
+            return Err(reject(
+                "residual-capture explicit layer indices must be strictly ascending",
+            ));
+        }
+        prev = Some(idx);
+        layers.push(idx);
+    }
+    if layers.is_empty() {
+        return Err(reject("residual-capture requires at least one layer"));
+    }
+    Ok(layers)
+}
+
+fn write_bytes_atomic(output_path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = output_path
+        .parent()
+        .filter(|dir| dir.is_dir())
+        .ok_or_else(|| reject("residual-capture output parent directory must exist"))?;
+    let file_name = output_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| reject("residual-capture output path must end with a UTF-8 file name"))?;
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, output_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn residual_capture(
+    path: &Path,
+    arguments: &[String],
+    representation: Representation,
+    multi_rank_adapter: Option<&MultiRankAdapterSelection>,
+    residual_direction: Option<&ResidualDirectionSelection>,
+    row_workers: usize,
+) -> Result<()> {
+    if arguments.len() != 4 {
+        return Err(reject(
+            "residual-capture requires backend, output path, layer selection and token IDs",
+        ));
+    }
+    let backend = parse_backend_label(&arguments[0])?;
+    let output_path = validate_expanded_abs_path(&arguments[1], "residual-capture output path")?;
+    let tokens = arguments[3]
+        .split(',')
+        .map(str::parse::<u32>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !valid_tokens(&tokens) || tokens.len() > swift::CONTEXT_TOKENS {
+        return Err(reject(
+            "residual-capture requires 1..=context_tokens valid token IDs",
+        ));
+    }
+    let (mut graph, _) = load_graph_with_all_adapters(
+        path,
+        backend,
+        representation,
+        multi_rank_adapter,
+        residual_direction,
+        row_workers,
+    )?;
+    let layer_indices = parse_capture_layers(&arguments[2], graph.layer_count())?;
+    let capture =
+        graph.forward_with_residual_capture(&tokens, &layer_indices, &[tokens.len() - 1])?;
+    let bytes = capture.to_bytes()?;
+    let mut hasher = Hasher::new()?;
+    hasher.update(&bytes)?;
+    let sha256 = hex::encode(hasher.finish()?);
+    write_bytes_atomic(&output_path, &bytes)?;
+
+    let mut layer_l2_norms = Vec::with_capacity(layer_indices.len());
+    for layer_slot in 0..layer_indices.len() {
+        let vec = capture
+            .vector(0, layer_slot)
+            .ok_or_else(|| reject("residual-capture missing vector slice"))?;
+        let mut norm_sq = 0.0_f64;
+        for &val in vec {
+            let v64 = f64::from(val);
+            norm_sq = f64::mul_add(v64, v64, norm_sq);
+        }
+        layer_l2_norms.push(norm_sq.sqrt());
+    }
+
+    emit(&json!({
+        "event": "residual-capture",
+        "weight_representation": representation.name(),
+        "model_sha256": representation.model_sha256(),
+        "identity": graph.identity(),
+        "output_path": output_path.to_string_lossy(),
+        "sha256": sha256,
+        "bytes": bytes.len(),
+        "dim": capture.dim(),
+        "layers": capture.layer_indices(),
+        "tokenCount": capture.token_count(),
+        "promptTokenCount": tokens.len(),
+        "layerL2Norms": layer_l2_norms,
     }))
 }
 
@@ -980,8 +1161,9 @@ fn report(event: &str, receipt: swift::LoadReceipt, representation: Representati
 mod tests {
     use super::{
         MultiRankMetadata, ParsedCommand, Representation, ResidualProjectionConfig, Result,
-        attach_trajectory_multi_rank, model_budget_for, parse_cli, select_multi_rank_adapter,
-        select_representation, select_row_workers, split_residual_direction_spec, write_values,
+        attach_trajectory_multi_rank, model_budget_for, parse_capture_layers, parse_cli,
+        select_multi_rank_adapter, select_representation, select_row_workers,
+        split_residual_direction_spec, write_values,
     };
 
     #[test]
@@ -1534,12 +1716,32 @@ mod tests {
             }
         );
 
+        let tau_sel = split_residual_direction_spec(&format!("{bin}:1.0:np:8-56:tau=0.75"))?;
+        assert_eq!(
+            tau_sel.config,
+            ResidualProjectionConfig {
+                alpha: 1.0,
+                norm_preserving: true,
+                layer_min: Some(8),
+                layer_max: Some(56),
+                threshold: Some(0.75),
+                ..ResidualProjectionConfig::default()
+            }
+        );
+        let tau_only_sel = split_residual_direction_spec(&format!("{bin}:0.5:tau=0.0"))?;
+        assert_eq!(tau_only_sel.config.threshold, Some(0.0));
+
         for bad in [
             format!("{bin}:"),
             format!("{bin}:2.5"),
             format!("{bin}:1.0:bad"),
             format!("{bin}:1.0:np:40-10"),
             format!("{bin}:1.0:np:0-64"),
+            format!("{bin}:1.0:tau="),
+            format!("{bin}:1.0:tau=-0.1"),
+            format!("{bin}:1.0:tau=-0.0"),
+            format!("{bin}:1.0:tau=1000.1"),
+            format!("{bin}:1.0:tau=0.5:tau=0.6"),
         ] {
             assert!(split_residual_direction_spec(&bad).is_err());
         }
@@ -1578,6 +1780,36 @@ mod tests {
             "1,2,3".into(),
         ])?;
         assert!(matches!(probe, ParsedCommand::Mode { ref mode, .. } if mode == "direction-probe"));
+        Ok(())
+    }
+
+    #[test]
+    fn residual_capture_cli_and_layer_parse() -> Result<()> {
+        assert_eq!(parse_capture_layers("all", 4)?, vec![0, 1, 2, 3]);
+        assert_eq!(parse_capture_layers("1-3", 4)?, vec![1, 2, 3]);
+        assert_eq!(parse_capture_layers("0,2,3", 4)?, vec![0, 2, 3]);
+        for bad_layers in ["", "3-1", "0-4", "2,1", "1,1", "4", "0,"] {
+            assert!(parse_capture_layers(bad_layers, 4).is_err());
+        }
+        let model = std::env::temp_dir()
+            .join("model.gguf")
+            .to_string_lossy()
+            .into_owned();
+        let cap_out = std::env::temp_dir()
+            .join("cap.sb2cap01")
+            .to_string_lossy()
+            .into_owned();
+        let capture_cmd = parse_cli(vec![
+            "residual-capture".into(),
+            model,
+            "auto".into(),
+            cap_out,
+            "all".into(),
+            "1,2,3".into(),
+        ])?;
+        assert!(
+            matches!(capture_cmd, ParsedCommand::Mode { ref mode, .. } if mode == "residual-capture")
+        );
         Ok(())
     }
 

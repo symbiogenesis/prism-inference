@@ -434,12 +434,18 @@ mod platform {
                 };
             let (residual_model, residual_projection_sha256) = match residual_projection {
                 Some(spec) => {
-                    let loaded = ResidualProjection::from_file_verified(
+                    let loaded = ResidualProjection::from_file_verified_auto(
                         spec.path,
                         spec.bytes,
                         spec.sha256,
                         embedding_dim,
+                        layer_count,
                     )?;
+                    if loaded.is_bundle_v2() {
+                        return Err(runtime_invalid(
+                            "Vulkan backend does not support v2 residual steering bundles",
+                        ));
+                    }
                     let sha = Arc::from(loaded.raw_sha256());
                     (Some(loaded), Some(sha))
                 }
@@ -1126,7 +1132,15 @@ mod platform {
     ) -> RuntimeResult<Option<ResidualProjectionConfig>> {
         match (loaded, config) {
             (false, None) => Ok(None),
-            (true, Some(cfg)) => cfg.validate(layer_count).map(Some),
+            (true, Some(cfg)) => {
+                let validated = cfg.validate(layer_count)?;
+                if validated.threshold.is_some() {
+                    return Err(runtime_invalid(
+                        "Vulkan backend does not support residual projection threshold",
+                    ));
+                }
+                Ok(Some(validated))
+            }
             (true, None) => Err(runtime_invalid(
                 "Swift residual projection config is required when a direction vector is loaded",
             )),

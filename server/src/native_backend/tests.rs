@@ -990,10 +990,40 @@ fn canonical_residual_projection_validates_and_reads_back_in_models() -> TestRes
         json!({"scale": 1.0, "layer_min": 64}),
         json!({"scale": 1.0, "layer_min": 20, "layer_max": 10}),
         json!({"scale": 1.0, "unknown": 1}),
+        json!({"scale": 1.0, "threshold": -0.1}),
+        json!({"scale": 1.0, "threshold": 1000.1}),
+        json!({"scale": 1.0, "threshold": "bad"}),
+        json!({"scale": 1.0, "threshold": -0.0_f64}),
     ] {
         value["residual_projection"] = invalid;
         assert!(parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile).is_err());
     }
+
+    value["residual_projection"] = json!({"scale": 1.0, "threshold": 0.75});
+    let pending_tau = parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile)
+        .map_err(|e| format!("{e:?}"))?;
+    let roundtrip_tau: Value = serde_json::from_slice(&pending_tau.body)?;
+    assert_eq!(
+        roundtrip_tau["residual_projection"],
+        json!({
+            "scale": 1.0,
+            "norm_preserving": false,
+            "threshold": 0.75
+        })
+    );
+
+    value["residual_projection"] = json!({"scale": 1.0, "threshold": null});
+    let pending_null_tau =
+        parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile)
+            .map_err(|e| format!("{e:?}"))?;
+    let roundtrip_null_tau: Value = serde_json::from_slice(&pending_null_tau.body)?;
+    assert_eq!(
+        roundtrip_null_tau["residual_projection"],
+        json!({
+            "scale": 1.0,
+            "norm_preserving": false
+        })
+    );
     Ok(())
 }
 

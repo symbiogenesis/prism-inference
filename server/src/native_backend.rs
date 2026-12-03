@@ -935,6 +935,8 @@ struct PinnedResidualProjection {
     layer_min: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     layer_max: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    threshold: Option<f64>,
 }
 
 fn optional_lora<'de, D: Deserializer<'de>>(
@@ -1004,11 +1006,17 @@ fn validate_canonical_residual_projection(
     {
         return Err(NativeBackendError::Schema);
     }
+    if let Some(tau) = entry.threshold
+        && (!tau.is_finite() || tau.is_sign_negative() || !(0.0..=1000.0).contains(&tau))
+    {
+        return Err(NativeBackendError::Schema);
+    }
     Ok(Some(PinnedResidualProjection {
         scale: if entry.scale == 0.0 { 0.0 } else { entry.scale },
         norm_preserving: Some(entry.norm_preserving.unwrap_or(false)),
         layer_min: entry.layer_min,
         layer_max: entry.layer_max,
+        threshold: entry.threshold,
     }))
 }
 

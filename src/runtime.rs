@@ -3125,10 +3125,16 @@ impl<D: Decoder> Runtime<D> {
         };
         let mut stats = SpeculativeStats::default();
         let mut draft_storage = [0; MAX_SPECULATIVE_DRAFT_TOKENS];
+        let mut suffix_tree_synced = false;
         while completion.generated_tokens < options.max_tokens {
             check()?;
             let remaining_budget = options.max_tokens - completion.generated_tokens;
-            self.suffix_tree.sync(&self.tokens)?;
+            if suffix_tree_synced {
+                self.suffix_tree.extend_committed_prefix(&self.tokens)?;
+            } else {
+                self.suffix_tree.sync(&self.tokens)?;
+                suffix_tree_synced = true;
+            }
             let draft_len = self.suffix_tree.propose_into(
                 suffix_config,
                 remaining_budget,
@@ -3906,6 +3912,7 @@ mod deadline_tests {
             })?;
 
         let (mut spec_rt, _) = make_runtime()?;
+        spec_rt.suffix_tree.sync(&[7; 5])?;
         let mut spec_out = Vec::new();
         let (spec_comp, spec_stats) = spec_rt.generate_speculative(
             &prompt,

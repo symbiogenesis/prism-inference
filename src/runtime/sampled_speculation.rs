@@ -303,6 +303,7 @@ impl<D: Decoder> Runtime<D> {
         let folded_enabled = self.decoder.supports_folded_verification() && capacity >= 2;
         let mut pending_anchor: Option<u32> = None;
         let mut carried_tokens = Vec::with_capacity(MAX_SPECULATIVE_DRAFT_TOKENS);
+        let mut suffix_tree_synced = false;
 
         while completion.generated_tokens < options.max_tokens {
             check()?;
@@ -332,7 +333,13 @@ impl<D: Decoder> Runtime<D> {
             }
 
             let proposal_start = Instant::now();
-            self.suffix_tree.sync(&self.tokens)?;
+            // A rejected tile restores at most to its already indexed round start.
+            if suffix_tree_synced {
+                self.suffix_tree.extend_committed_prefix(&self.tokens)?;
+            } else {
+                self.suffix_tree.sync(&self.tokens)?;
+                suffix_tree_synced = true;
+            }
             let anchor_len = usize::from(pending_anchor.is_some());
             let draft_limit = if folded_enabled {
                 remaining.min(capacity.saturating_sub(anchor_len))
@@ -1144,6 +1151,9 @@ mod tests {
             for rejected in 0..=4 {
                 let mut ordinary = runtime(capacity)?;
                 let mut speculative = runtime(capacity)?;
+                // Simulate the retained index after an edited or rolled-back request.
+                // The first verification must find PROMPT's actual continuation.
+                speculative.suffix_tree.sync(&[3; PROMPT.len() + 2])?;
                 let mut script = (0..16).map(|index| MATCHED[index % 4]).collect::<Vec<_>>();
                 if rejected < 4 {
                     script[rejected] = 3;

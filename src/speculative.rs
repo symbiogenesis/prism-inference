@@ -1562,11 +1562,8 @@ impl SuffixTree {
         if tokens.len() > MAX_SUFFIX_TREE_TOKENS {
             return Err(invalid("suffix tree history exceeds maximum token bound"));
         }
-        if tokens.len() >= self.history.len() && tokens.starts_with(&self.history) {
-            for &token in &tokens[self.history.len()..] {
-                self.push(token)?;
-            }
-            return Ok(());
+        if tokens.starts_with(&self.history) {
+            return self.extend_committed_prefix(tokens);
         }
         self.clear();
         self.history.try_reserve(tokens.len())?;
@@ -1575,7 +1572,19 @@ impl SuffixTree {
         if !tokens.is_empty() {
             self.reserve_root_edge_index(tokens.len())?;
         }
-        for &token in tokens {
+        self.extend_committed_prefix(tokens)
+    }
+
+    /// Append the remainder of an already synchronized, append-only history.
+    /// The request owner establishes prefix identity with `sync` before using this path.
+    pub(crate) fn extend_committed_prefix(&mut self, tokens: &[u32]) -> Result<()> {
+        if tokens.len() > MAX_SUFFIX_TREE_TOKENS {
+            return Err(invalid("suffix tree history exceeds maximum token bound"));
+        }
+        let tail = tokens
+            .get(self.history.len()..)
+            .ok_or_else(|| invalid("suffix tree committed prefix shrank"))?;
+        for &token in tail {
             self.push(token)?;
         }
         Ok(())

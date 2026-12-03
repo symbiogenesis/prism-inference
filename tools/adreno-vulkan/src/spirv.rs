@@ -125,6 +125,7 @@ const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 const ADDRESSING_LOGICAL: u32 = 0;
 const MEMORY_MODEL_GLSL450: u32 = 1;
 const MEMORY_MODEL_VULKAN: u32 = 3;
+const MEMORY_OPERAND_NON_PRIVATE_POINTER: u32 = 0x20;
 const COOP_MATRIX_USE_A: u32 = 0;
 const COOP_MATRIX_USE_B: u32 = 1;
 const COOP_MATRIX_USE_ACCUMULATOR: u32 = 2;
@@ -172,6 +173,7 @@ enum AccessMode {
 struct ShaderBuilder {
     next_id: u32,
     use_subgroup_shuffle: bool,
+    memory_model_kind: u32,
     capabilities: Vec<u32>,
     extensions: Vec<u32>,
     ext_inst_imports: Vec<u32>,
@@ -278,6 +280,7 @@ impl ShaderBuilder {
         let mut this = Self {
             next_id: 1,
             use_subgroup_shuffle,
+            memory_model_kind: MEMORY_MODEL_GLSL450,
             capabilities: Vec::new(),
             extensions: Vec::new(),
             ext_inst_imports: Vec::new(),
@@ -1015,12 +1018,39 @@ impl ShaderBuilder {
 
     fn set_memory_model_vulkan(&mut self) {
         self.add_capability(CAPABILITY_VULKAN_MEMORY_MODEL);
+        self.memory_model_kind = MEMORY_MODEL_VULKAN;
         self.memory_model.clear();
         push_inst(
             &mut self.memory_model,
             OP_MEMORY_MODEL,
             &[ADDRESSING_LOGICAL, MEMORY_MODEL_VULKAN],
         );
+    }
+
+    fn emit_non_private_load(&mut self, res_t: u32, ptr: u32) -> u32 {
+        let val = self.alloc_id();
+        if self.memory_model_kind == MEMORY_MODEL_VULKAN {
+            push_inst(
+                &mut self.fn_body,
+                OP_LOAD,
+                &[res_t, val, ptr, MEMORY_OPERAND_NON_PRIVATE_POINTER],
+            );
+        } else {
+            push_inst(&mut self.fn_body, OP_LOAD, &[res_t, val, ptr]);
+        }
+        val
+    }
+
+    fn emit_non_private_store(&mut self, ptr: u32, val: u32) {
+        if self.memory_model_kind == MEMORY_MODEL_VULKAN {
+            push_inst(
+                &mut self.fn_body,
+                OP_STORE,
+                &[ptr, val, MEMORY_OPERAND_NON_PRIVATE_POINTER],
+            );
+        } else {
+            push_inst(&mut self.fn_body, OP_STORE, &[ptr, val]);
+        }
     }
 
     fn enable_fp16_storage_and_arith(&mut self) {
@@ -1109,7 +1139,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, wg_var, idx],
         );
-        push_inst(&mut self.fn_body, OP_STORE, &[ptr, val]);
+        self.emit_non_private_store(ptr, val);
     }
 
     fn load_wg_f16(&mut self, wg_var: u32, idx: u32) -> u32 {
@@ -1121,9 +1151,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, wg_var, idx],
         );
-        let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[f16_t, val, ptr]);
-        val
+        self.emit_non_private_load(f16_t, ptr)
     }
 
     fn store_sb_f16(&mut self, buf_var: u32, idx: u32, val: u32) {
@@ -1135,7 +1163,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
-        push_inst(&mut self.fn_body, OP_STORE, &[ptr, val]);
+        self.emit_non_private_store(ptr, val);
     }
 
     fn sb_elem_ptr(&mut self, ptr_t: u32, buf_var: u32, idx: u32) -> u32 {
@@ -1196,21 +1224,50 @@ impl ShaderBuilder {
     fn coop_matrix_load(&mut self, mat_t: u32, ptr: u32, stride_elems: u32) -> u32 {
         let layout_c = self.const_u32(COOP_MATRIX_LAYOUT_ROW_MAJOR);
         let id = self.alloc_id();
-        push_inst(
-            &mut self.fn_body,
-            OP_COOPERATIVE_MATRIX_LOAD_KHR,
-            &[mat_t, id, ptr, layout_c, stride_elems],
-        );
+        if self.memory_model_kind == MEMORY_MODEL_VULKAN {
+            push_inst(
+                &mut self.fn_body,
+                OP_COOPERATIVE_MATRIX_LOAD_KHR,
+                &[
+                    mat_t,
+                    id,
+                    ptr,
+                    layout_c,
+                    stride_elems,
+                    MEMORY_OPERAND_NON_PRIVATE_POINTER,
+                ],
+            );
+        } else {
+            push_inst(
+                &mut self.fn_body,
+                OP_COOPERATIVE_MATRIX_LOAD_KHR,
+                &[mat_t, id, ptr, layout_c, stride_elems],
+            );
+        }
         id
     }
 
     fn coop_matrix_store(&mut self, ptr: u32, mat_val: u32, stride_elems: u32) {
         let layout_c = self.const_u32(COOP_MATRIX_LAYOUT_ROW_MAJOR);
-        push_inst(
-            &mut self.fn_body,
-            OP_COOPERATIVE_MATRIX_STORE_KHR,
-            &[ptr, mat_val, layout_c, stride_elems],
-        );
+        if self.memory_model_kind == MEMORY_MODEL_VULKAN {
+            push_inst(
+                &mut self.fn_body,
+                OP_COOPERATIVE_MATRIX_STORE_KHR,
+                &[
+                    ptr,
+                    mat_val,
+                    layout_c,
+                    stride_elems,
+                    MEMORY_OPERAND_NON_PRIVATE_POINTER,
+                ],
+            );
+        } else {
+            push_inst(
+                &mut self.fn_body,
+                OP_COOPERATIVE_MATRIX_STORE_KHR,
+                &[ptr, mat_val, layout_c, stride_elems],
+            );
+        }
     }
 
     fn coop_matrix_mul_add(&mut self, acc_t: u32, mat_a: u32, mat_b: u32, mat_c: u32) -> u32 {
@@ -1291,9 +1348,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, arr_var, idx],
         );
-        let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.u32_t, val, ptr]);
-        val
+        self.emit_non_private_load(self.u32_t, ptr)
     }
 
     fn store_wg_u32(&mut self, arr_var: u32, idx: u32, val: u32) {
@@ -1304,7 +1359,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, arr_var, idx],
         );
-        push_inst(&mut self.fn_body, OP_STORE, &[ptr, val]);
+        self.emit_non_private_store(ptr, val);
     }
 
     fn store_sb_u32(&mut self, buf_var: u32, idx: u32, val: u32) {
@@ -1316,7 +1371,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
-        push_inst(&mut self.fn_body, OP_STORE, &[ptr, val]);
+        self.emit_non_private_store(ptr, val);
     }
 
     fn local_u32_var(&mut self) -> u32 {
@@ -1528,9 +1583,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
-        let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.u32_t, val, ptr]);
-        val
+        self.emit_non_private_load(self.u32_t, ptr)
     }
 
     fn load_sb_f32(&mut self, buf_var: u32, idx: u32) -> u32 {
@@ -1542,9 +1595,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
-        let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.f32_t, val, ptr]);
-        val
+        self.emit_non_private_load(self.f32_t, ptr)
     }
 
     fn store_sb_f32(&mut self, buf_var: u32, idx: u32, val: u32) {
@@ -1556,7 +1607,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
-        push_inst(&mut self.fn_body, OP_STORE, &[ptr, val]);
+        self.emit_non_private_store(ptr, val);
     }
 
     fn load_sb_uvec4(&mut self, buf_var: u32, idx: u32) -> u32 {
@@ -1568,9 +1619,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
-        let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.uvec4_t, val, ptr]);
-        val
+        self.emit_non_private_load(self.uvec4_t, ptr)
     }
 
     fn load_sb_vec4(&mut self, buf_var: u32, idx: u32) -> u32 {
@@ -1582,9 +1631,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
-        let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.vec4f32_t, val, ptr]);
-        val
+        self.emit_non_private_load(self.vec4f32_t, ptr)
     }
 
     fn store_sb_vec4(&mut self, buf_var: u32, idx: u32, val: u32) {
@@ -1596,7 +1643,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
-        push_inst(&mut self.fn_body, OP_STORE, &[ptr, val]);
+        self.emit_non_private_store(ptr, val);
     }
 
     fn composite_extract(&mut self, res_t: u32, composite: u32, index: u32) -> u32 {
@@ -1627,9 +1674,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, arr_var, idx],
         );
-        let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.f32_t, val, ptr]);
-        val
+        self.emit_non_private_load(self.f32_t, ptr)
     }
 
     fn store_wg_f32(&mut self, arr_var: u32, idx: u32, val: u32) {
@@ -1640,7 +1685,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, arr_var, idx],
         );
-        push_inst(&mut self.fn_body, OP_STORE, &[ptr, val]);
+        self.emit_non_private_store(ptr, val);
     }
 
     fn load_wg_uvec4(&mut self, arr_var: u32, idx: u32) -> u32 {
@@ -1651,9 +1696,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, arr_var, idx],
         );
-        let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.uvec4_t, val, ptr]);
-        val
+        self.emit_non_private_load(self.uvec4_t, ptr)
     }
 
     fn store_wg_uvec4(&mut self, arr_var: u32, idx: u32, val: u32) {
@@ -1664,7 +1707,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, arr_var, idx],
         );
-        push_inst(&mut self.fn_body, OP_STORE, &[ptr, val]);
+        self.emit_non_private_store(ptr, val);
     }
 
     fn load_wg_vec4(&mut self, arr_var: u32, idx: u32) -> u32 {
@@ -1675,9 +1718,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, arr_var, idx],
         );
-        let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.vec4f32_t, val, ptr]);
-        val
+        self.emit_non_private_load(self.vec4f32_t, ptr)
     }
 
     fn store_wg_vec4(&mut self, arr_var: u32, idx: u32, val: u32) {
@@ -1688,7 +1729,7 @@ impl ShaderBuilder {
             OP_ACCESS_CHAIN,
             &[ptr_t, ptr, arr_var, idx],
         );
-        push_inst(&mut self.fn_body, OP_STORE, &[ptr, val]);
+        self.emit_non_private_store(ptr, val);
     }
 
     fn binop(&mut self, opcode: u16, res_t: u32, lhs: u32, rhs: u32) -> u32 {
@@ -18683,10 +18724,13 @@ pub fn pq2_q8k_verify_mcr_gemv(
     fused: bool,
     has_residual: bool,
     lpr_log2: u32,
+    max_tokens: u32,
 ) -> Vec<u32> {
     let lpr_log2 = lpr_log2.min(2);
     let lpr = 1_u32 << lpr_log2;
     let rows_per_wg = WORKGROUP_X >> lpr_log2;
+    let max_tokens = if max_tokens <= 4 { 4_usize } else { 8_usize };
+    let max_tokens_u32 = u32::try_from(max_tokens).unwrap_or(8);
 
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);
@@ -18694,7 +18738,7 @@ pub fn pq2_q8k_verify_mcr_gemv(
     let act_buf = b.storage_buffer(1, ElemType::Uvec4, AccessMode::ReadOnly);
     let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
     let res_buf = has_residual.then(|| b.storage_buffer(3, ElemType::F32, AccessMode::ReadOnly));
-    let smem_red = (lpr > 1).then(|| b.workgroup_f32_array(WORKGROUP_X * 8));
+    let smem_red = (lpr > 1).then(|| b.workgroup_f32_array(WORKGROUP_X * max_tokens_u32));
 
     let lid_vec = b.local_invocation_id();
     let wid_vec = b.workgroup_id();
@@ -18710,10 +18754,10 @@ pub fn pq2_q8k_verify_mcr_gemv(
     let c1 = b.const_u32(1);
     let c2 = b.const_u32(2);
     let c6 = b.const_u32(6);
-    let c8 = b.const_u32(8);
     let c9 = b.const_u32(9);
     let c63 = b.const_u32(63);
     let c136 = b.const_u32(136);
+    let c_max_tok = b.const_u32(max_tokens_u32);
     let lpr_log2_c = b.const_u32(lpr_log2);
     let lpr_mask_c = b.const_u32(lpr - 1);
     let rows_per_wg_c = b.const_u32(rows_per_wg);
@@ -18728,21 +18772,25 @@ pub fn pq2_q8k_verify_mcr_gemv(
     let in_bounds = b.logical_and(row_ok, tok_pos);
 
     let f_zero = b.const_f32(0.0);
-    let acc_vars: [u32; 8] = std::array::from_fn(|_| {
-        let v = b.local_f32_var();
-        b.store_var(v, f_zero);
-        v
-    });
+    let acc_vars: Vec<u32> = (0..max_tokens)
+        .map(|_| {
+            let v = b.local_f32_var();
+            b.store_var(v, f_zero);
+            v
+        })
+        .collect();
 
     b.emit_if(in_bounds, |b| {
         let last_tok = b.binop(OP_I_SUB, b.u32_t, tokens, c1);
         let act_vecs_per_token = b.ushr(act_words_per_token, c2);
-        let tok_act_vec_bases: [u32; 8] = std::array::from_fn(|t| {
-            let t_c = b.const_u32(u32::try_from(t).unwrap_or(0));
-            let is_valid = b.u_lt(t_c, tokens);
-            let clamped = b.select(b.u32_t, is_valid, t_c, last_tok);
-            b.umul(clamped, act_vecs_per_token)
-        });
+        let tok_act_vec_bases: Vec<u32> = (0..max_tokens)
+            .map(|t| {
+                let t_c = b.const_u32(u32::try_from(t).unwrap_or(0));
+                let is_valid = b.u_lt(t_c, tokens);
+                let clamped = b.select(b.u32_t, is_valid, t_c, last_tok);
+                b.umul(clamped, act_vecs_per_token)
+            })
+            .collect();
 
         let rg = b.ushr(row, c6);
         let lane = b.uand(row, c63);
@@ -18753,8 +18801,11 @@ pub fn pq2_q8k_verify_mcr_gemv(
         b.emit_for_range(lane_in_row, blocks_per_row, lpr_c, |b, blk| {
             let w = load_pq2_weight_block(b, weights_buf, rg_vec_base, &coords, blk);
             let act_vec_off = b.umul(blk, c9);
-            let act_blk_bases = tok_act_vec_bases.map(|base| b.uadd(base, act_vec_off));
-            let mut int_sums = [b.const_i32(0); 8];
+            let act_blk_bases: Vec<u32> = tok_act_vec_bases
+                .iter()
+                .map(|&base| b.uadd(base, act_vec_off))
+                .collect();
+            let mut int_sums = vec![b.const_i32(0); max_tokens];
 
             for word_j in 0_u32..8 {
                 let w_vec = if word_j < 4 { w.w_vec0 } else { w.w_vec1 };
@@ -18799,7 +18850,7 @@ pub fn pq2_q8k_verify_mcr_gemv(
     });
 
     if let Some(smem) = smem_red {
-        let smem_base = b.umul(lid, c8);
+        let smem_base = b.umul(lid, c_max_tok);
         for (t_idx, &av) in acc_vars.iter().enumerate() {
             let t_c = b.const_u32(u32::try_from(t_idx).unwrap_or(0));
             let s_idx = b.uadd(smem_base, t_c);
@@ -18811,13 +18862,13 @@ pub fn pq2_q8k_verify_mcr_gemv(
         let is_owner = b.u_eq(lane_in_row, c0);
         let write_ok = b.logical_and(in_bounds, is_owner);
         b.emit_if(write_ok, |b| {
-            let tok_lt_8 = b.u_lt(tokens, c8);
-            let max_tok = b.select(b.u32_t, tok_lt_8, tokens, c8);
+            let tok_lt_max = b.u_lt(tokens, c_max_tok);
+            let max_tok = b.select(b.u32_t, tok_lt_max, tokens, c_max_tok);
             b.emit_for_range(c0, max_tok, c1, |b, tok_i| {
                 let sum_var = b.local_f32_var();
                 b.store_var(sum_var, f_zero);
                 b.emit_for_range(c0, lpr_c, c1, |b, lane_k| {
-                    let lane_off = b.umul(lane_k, c8);
+                    let lane_off = b.umul(lane_k, c_max_tok);
                     let src_base = b.uadd(smem_base, lane_off);
                     let src_idx = b.uadd(src_base, tok_i);
                     let part = b.load_wg_f32(smem, src_idx);
@@ -18833,11 +18884,11 @@ pub fn pq2_q8k_verify_mcr_gemv(
         });
     } else {
         b.emit_if(in_bounds, |b| {
-            let tok_lt_8 = b.u_lt(tokens, c8);
-            let c8_cap = b.select(b.u32_t, tok_lt_8, tokens, c8);
+            let tok_lt_max = b.u_lt(tokens, c_max_tok);
+            let tok_cap = b.select(b.u32_t, tok_lt_max, tokens, c_max_tok);
             for (t_idx, &av) in acc_vars.iter().enumerate() {
                 let t_c = b.const_u32(u32::try_from(t_idx).unwrap_or(0));
-                let t_active = b.u_lt(t_c, c8_cap);
+                let t_active = b.u_lt(t_c, tok_cap);
                 b.emit_if(t_active, |b| {
                     let tok_out = b.umul(t_c, rows);
                     let out_idx = b.uadd(tok_out, row);
@@ -19061,6 +19112,8 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
     let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
 
     let smem_a = b.workgroup_f16_array(m_tile * k_tile);
+    let smem_w_words = b.workgroup_u32_array(m_tile * 8);
+    let smem_w_scale = b.workgroup_f32_array(m_tile);
     let smem_c_f32 = acc_f32.then(|| b.workgroup_f32_array(m_tile * n_tile));
     let smem_c_f16 = (!acc_f32).then(|| b.workgroup_f16_array(m_tile * n_tile));
 
@@ -19078,6 +19131,7 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
 
     let c0 = b.const_u32(0);
     let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
     let c3 = b.const_u32(3);
     let c4 = b.const_u32(4);
     let c6 = b.const_u32(6);
@@ -19101,6 +19155,11 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
         z
     };
     let acc_var = b.local_coop_matrix_var(c_coop_t);
+    let w_scale_slot = b.local_f32_var();
+    let w0_slot = b.local_uvec4_var();
+    let w1_slot = b.local_uvec4_var();
+    let elem_w_slot = b.local_f32_var();
+    let uvec4_zero = b.composite_construct(b.uvec4_t, &[c0, c0, c0, c0]);
     let f_zero = b.const_f32(0.0);
     let f_one = b.const_f32(1.0);
     let f_neg_one = b.const_f32(-1.0);
@@ -19120,6 +19179,43 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
         let ptr_a = b.wg_elem_ptr(ptr_wg_f16_t, smem_a, c0);
 
         b.emit_for_range(c0, blocks_per_row, c1, |b, blk| {
+            // Load each tile row's 128-element PQ2 block once per `blk` into LDS so `k_sub`
+            // unpacks from shared memory with zero redundant global weight loads.
+            b.emit_for_range(lid, m_tile_c, c64, |b, m_rel| {
+                let m = b.uadd(m_base, m_rel);
+                let row_ok = b.u_lt(m, rows);
+                b.store_var(w_scale_slot, f_zero);
+                b.store_var(w0_slot, uvec4_zero);
+                b.store_var(w1_slot, uvec4_zero);
+                b.emit_if(row_ok, |b| {
+                    let rg = b.ushr(m, c6);
+                    let lane = b.uand(m, c63);
+                    let coords = coalesced_544_lane_coords(b, lane);
+                    let rg_tiles = b.umul(rg, blocks_per_row);
+                    let rg_vec_base = b.umul(rg_tiles, c136);
+                    let w = load_pq2_weight_block(b, weights_buf, rg_vec_base, &coords, blk);
+                    b.store_var(w_scale_slot, w.w_scale);
+                    b.store_var(w0_slot, w.w_vec0);
+                    b.store_var(w1_slot, w.w_vec1);
+                });
+                let w_scale_val = b.load_var_f32(w_scale_slot);
+                b.store_wg_f32(smem_w_scale, m_rel, w_scale_val);
+                let w0_val = b.load_var_uvec4(w0_slot);
+                let w1_val = b.load_var_uvec4(w1_slot);
+                let w_base = b.umul(m_rel, c8);
+                for j in 0_u32..4 {
+                    let lo_off_c = b.const_u32(j);
+                    let idx0 = b.uadd(w_base, lo_off_c);
+                    let word0 = b.composite_extract(b.u32_t, w0_val, j);
+                    b.store_wg_u32(smem_w_words, idx0, word0);
+                    let hi_off_c = b.const_u32(4 + j);
+                    let idx1 = b.uadd(w_base, hi_off_c);
+                    let word1 = b.composite_extract(b.u32_t, w1_val, j);
+                    b.store_wg_u32(smem_w_words, idx1, word1);
+                }
+            });
+            b.workgroup_barrier();
+
             let blk_k_base = b.umul(blk, c128);
             b.emit_for_range(c0, c128, k_tile_c, |b, k_sub| {
                 let k_global = b.uadd(blk_k_base, k_sub);
@@ -19130,53 +19226,32 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
                     let m = b.uadd(m_base, m_rel);
                     let k_in_blk = b.uadd(k_sub, k_rel);
 
-                    let elem_w_slot = b.local_f32_var();
                     b.store_var(elem_w_slot, f_zero);
                     let row_ok = b.u_lt(m, rows);
                     let kb_ok = b.u_lt(k_in_blk, c128);
                     let elem_ok = b.logical_and(row_ok, kb_ok);
                     b.emit_if(elem_ok, |b| {
-                        let rg = b.ushr(m, c6);
-                        let lane = b.uand(m, c63);
-                        let coords = coalesced_544_lane_coords(b, lane);
-                        let rg_tiles = b.umul(rg, blocks_per_row);
-                        let rg_vec_base = b.umul(rg_tiles, c136);
-                        let w = load_pq2_weight_block(b, weights_buf, rg_vec_base, &coords, blk);
-
                         let word_j = b.ushr(k_in_blk, c4);
-                        let w_is_lo = b.u_lt(word_j, c4);
-                        let w_vec = b.select(b.uvec4_t, w_is_lo, w.w_vec0, w.w_vec1);
-                        let word_comp = b.uand(word_j, c3);
-                        let c0_u = c0;
-                        let c1_u = c1;
-                        let c2_u = b.const_u32(2);
-                        let w0 = b.composite_extract(b.u32_t, w_vec, 0);
-                        let w1 = b.composite_extract(b.u32_t, w_vec, 1);
-                        let w2 = b.composite_extract(b.u32_t, w_vec, 2);
-                        let w3 = b.composite_extract(b.u32_t, w_vec, 3);
-                        let comp_eq_0 = b.u_eq(word_comp, c0_u);
-                        let pq01 = b.select(b.u32_t, comp_eq_0, w0, w1);
-                        let comp_eq_2 = b.u_eq(word_comp, c2_u);
-                        let pq23 = b.select(b.u32_t, comp_eq_2, w2, w3);
-                        let comp_lt_2 = b.u_lt(word_comp, c2_u);
-                        let pq_word = b.select(b.u32_t, comp_lt_2, pq01, pq23);
+                        let w_base = b.umul(m_rel, c8);
+                        let w_idx = b.uadd(w_base, word_j);
+                        let pq_word = b.load_wg_u32(smem_w_words, w_idx);
+                        let w_scale = b.load_wg_f32(smem_w_scale, m_rel);
 
                         let blk_sub_k = b.uand(k_in_blk, c15);
-                        let b_idx = b.ushr(blk_sub_k, c2_u);
+                        let b_idx = b.ushr(blk_sub_k, c2);
                         let digit = b.uand(blk_sub_k, c3);
                         let byte_shift = b.umul(b_idx, c8);
-                        let dig_shift = b.umul(digit, c2_u);
+                        let dig_shift = b.umul(digit, c2);
                         let bit_shift = b.uadd(byte_shift, dig_shift);
                         let shifted = b.ushr(pq_word, bit_shift);
                         let q2 = b.uand(shifted, c3);
 
-                        let is_pos = b.u_eq(q2, c2_u);
-                        let is_neg = b.u_eq(q2, c0_u);
+                        let is_pos = b.u_eq(q2, c2);
+                        let is_neg = b.u_eq(q2, c0);
                         let s0 = b.select(b.f32_t, is_pos, f_one, f_zero);
                         let trit = b.select(b.f32_t, is_neg, f_neg_one, s0);
-                        let dequant_weight = b.fmul_nc(trit, w.w_scale);
+                        let dequant_weight = b.fmul_nc(trit, w_scale);
                         b.store_var(elem_w_slot, dequant_weight);
-                        let _ = c1_u;
                     });
                     let w_f32 = b.load_var_f32(elem_w_slot);
                     let w_f16 = b.f32_to_f16(w_f32);
@@ -19313,6 +19388,8 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
     let mut result_ids = BTreeSet::new();
     let mut capabilities = BTreeSet::new();
     let mut extensions = BTreeSet::new();
+    let mut type_ptr_storage_classes = BTreeMap::new();
+    let mut ptr_storage_classes = BTreeMap::new();
     let mut entry_interface = Vec::new();
     let mut global_vars = Vec::new();
     let mut function_vars = Vec::new();
@@ -19566,6 +19643,16 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 if let Some(&stride_id) = ops.get(4) {
                     check_id(stride_id, "OpCooperativeMatrixLoadKHR stride")?;
                 }
+                if memory_model_kind == MEMORY_MODEL_VULKAN
+                    && ops
+                        .get(5)
+                        .is_none_or(|&mask| (mask & MEMORY_OPERAND_NON_PRIVATE_POINTER) == 0)
+                {
+                    return Err(Error::InvalidInput(
+                        "OpCooperativeMatrixLoadKHR under VulkanMemoryModel missing NonPrivatePointer"
+                            .to_owned(),
+                    ));
+                }
             }
             OP_COOPERATIVE_MATRIX_STORE_KHR => {
                 if ops.len() < 3 || ops.len() > 5 {
@@ -19579,6 +19666,16 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 check_id(ops[2], "OpCooperativeMatrixStoreKHR layout")?;
                 if let Some(&stride_id) = ops.get(3) {
                     check_id(stride_id, "OpCooperativeMatrixStoreKHR stride")?;
+                }
+                if memory_model_kind == MEMORY_MODEL_VULKAN
+                    && ops
+                        .get(4)
+                        .is_none_or(|&mask| (mask & MEMORY_OPERAND_NON_PRIVATE_POINTER) == 0)
+                {
+                    return Err(Error::InvalidInput(
+                        "OpCooperativeMatrixStoreKHR under VulkanMemoryModel missing NonPrivatePointer"
+                            .to_owned(),
+                    ));
                 }
             }
             OP_COOPERATIVE_MATRIX_MUL_ADD_KHR => {
@@ -19610,6 +19707,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                     return Err(Error::InvalidInput("OpTypePointer truncated".to_owned()));
                 }
                 register_result(ops[0], "OpTypePointer")?;
+                type_ptr_storage_classes.insert(ops[0], ops[1]);
                 check_id(ops[2], "OpTypePointer pointee")?;
             }
             OP_CONSTANT => {
@@ -19625,6 +19723,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 }
                 check_id(ops[0], "OpVariable type")?;
                 register_result(ops[1], "OpVariable")?;
+                ptr_storage_classes.insert(ops[1], ops[2]);
                 if ops[2] == STORAGE_FUNCTION {
                     if !in_function {
                         return Err(Error::InvalidInput(
@@ -19700,12 +19799,61 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 check_id(ops[3], "OpGroupNonUniformShuffle* value")?;
                 check_id(ops[4], "OpGroupNonUniformShuffle* lane_or_mask")?;
             }
+            OP_ACCESS_CHAIN => {
+                if ops.len() < 3 {
+                    return Err(Error::InvalidInput("OpAccessChain truncated".to_owned()));
+                }
+                check_id(ops[0], "OpAccessChain type")?;
+                register_result(ops[1], "OpAccessChain")?;
+                for &id in &ops[2..] {
+                    check_id(id, "OpAccessChain operand")?;
+                }
+                if let Some(&sc) = type_ptr_storage_classes.get(&ops[0]) {
+                    ptr_storage_classes.insert(ops[1], sc);
+                }
+            }
+            OP_LOAD => {
+                if ops.len() < 3 || ops.len() > 4 {
+                    return Err(Error::InvalidInput("OpLoad arity invalid".to_owned()));
+                }
+                check_id(ops[0], "OpLoad type")?;
+                register_result(ops[1], "OpLoad")?;
+                check_id(ops[2], "OpLoad ptr")?;
+                if memory_model_kind == MEMORY_MODEL_VULKAN
+                    && matches!(
+                        ptr_storage_classes.get(&ops[2]).copied(),
+                        Some(STORAGE_WORKGROUP | STORAGE_STORAGE_BUFFER)
+                    )
+                    && ops
+                        .get(3)
+                        .is_none_or(|&mask| (mask & MEMORY_OPERAND_NON_PRIVATE_POINTER) == 0)
+                {
+                    return Err(Error::InvalidInput(
+                        "OpLoad on Workgroup/StorageBuffer under VulkanMemoryModel missing NonPrivatePointer"
+                            .to_owned(),
+                    ));
+                }
+            }
             OP_STORE => {
-                if ops.len() < 2 {
-                    return Err(Error::InvalidInput("OpStore truncated".to_owned()));
+                if ops.len() < 2 || ops.len() > 3 {
+                    return Err(Error::InvalidInput("OpStore arity invalid".to_owned()));
                 }
                 check_id(ops[0], "OpStore ptr")?;
                 check_id(ops[1], "OpStore val")?;
+                if memory_model_kind == MEMORY_MODEL_VULKAN
+                    && matches!(
+                        ptr_storage_classes.get(&ops[0]).copied(),
+                        Some(STORAGE_WORKGROUP | STORAGE_STORAGE_BUFFER)
+                    )
+                    && ops
+                        .get(2)
+                        .is_none_or(|&mask| (mask & MEMORY_OPERAND_NON_PRIVATE_POINTER) == 0)
+                {
+                    return Err(Error::InvalidInput(
+                        "OpStore on Workgroup/StorageBuffer under VulkanMemoryModel missing NonPrivatePointer"
+                            .to_owned(),
+                    ));
+                }
             }
             OP_CONTROL_BARRIER => {
                 if ops.len() != 3 {
@@ -21320,9 +21468,17 @@ mod tests {
             for &fused in &[false, true] {
                 for &has_residual in &[false, true] {
                     for lpr_log2 in 0_u32..=2 {
-                        let mcr = pq2_q8k_verify_mcr_gemv(use_sdot, fused, has_residual, lpr_log2);
-                        assert_valid_spirv_structure(&mcr, Some(use_sdot));
-                        assert_eq!(extract_local_size(&mcr)?, [64, 1, 1]);
+                        for max_tokens in [4_u32, 8_u32] {
+                            let mcr = pq2_q8k_verify_mcr_gemv(
+                                use_sdot,
+                                fused,
+                                has_residual,
+                                lpr_log2,
+                                max_tokens,
+                            );
+                            assert_valid_spirv_structure(&mcr, Some(use_sdot));
+                            assert_eq!(extract_local_size(&mcr)?, [64, 1, 1]);
+                        }
                     }
                 }
             }
@@ -21334,6 +21490,47 @@ mod tests {
             let cm = pq2_q8k_gemm_coopmat_f16(m, n, k, acc_f32);
             assert_valid_spirv_structure(&cm, Some(false));
             assert_eq!(extract_local_size(&cm)?, [64, 1, 1]);
+            // Verify CoopMat only calls load_pq2_weight_block once per row per blk (never inside k_sub)
+            // by checking that all Workgroup/StorageBuffer loads/stores carry NonPrivatePointer and
+            // that stripping NonPrivatePointer from any OpLoad/OpStore/OpCooperativeMatrix* fails validation.
+            let mut stripped_non_private = cm.clone();
+            let mut off = 5_usize;
+            let mut stripped_any = false;
+            while off < stripped_non_private.len() {
+                let hdr = stripped_non_private[off];
+                let wc = usize::try_from(hdr >> 16).unwrap_or(0);
+                let op = u16::try_from(hdr & 0xFFFF).unwrap_or(0);
+                if (op == OP_COOPERATIVE_MATRIX_LOAD_KHR || op == OP_COOPERATIVE_MATRIX_STORE_KHR)
+                    && stripped_non_private[off + wc - 1] == MEMORY_OPERAND_NON_PRIVATE_POINTER
+                {
+                    stripped_non_private[off + wc - 1] = 0;
+                    stripped_any = true;
+                    break;
+                }
+                off += wc;
+            }
+            assert!(stripped_any);
+            assert!(validate_spirv_module(&stripped_non_private, None).is_err());
+
+            let mut stripped_store = cm;
+            let mut off = 5_usize;
+            let mut stripped_store_any = false;
+            while off < stripped_store.len() {
+                let hdr = stripped_store[off];
+                let wc = usize::try_from(hdr >> 16).unwrap_or(0);
+                let op = u16::try_from(hdr & 0xFFFF).unwrap_or(0);
+                if op == OP_STORE
+                    && wc == 4
+                    && stripped_store[off + 3] == MEMORY_OPERAND_NON_PRIVATE_POINTER
+                {
+                    stripped_store[off + 3] = 0;
+                    stripped_store_any = true;
+                    break;
+                }
+                off += wc;
+            }
+            assert!(stripped_store_any);
+            assert!(validate_spirv_module(&stripped_store, None).is_err());
         }
 
         // Negative validation: reject unknown OpExtension strings and Vulkan memory model

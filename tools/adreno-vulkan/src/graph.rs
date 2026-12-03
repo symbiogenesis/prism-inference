@@ -354,6 +354,8 @@ pub struct VulkanLayerPipelines {
     gdn_scan_batched_4row_d128_vec4_replay: PipelineId,
     soft_max_short_f32: PipelineId,
     sum_rows_short_f32: PipelineId,
+    pq2_q8k_verify_mcr_gemv_4tok_pinned: [PipelineId; 3],
+    pq2_q8k_verify_mcr_gemv_4tok_unpinned: [PipelineId; 3],
     pq2_q8k_verify_mcr_gemv_pinned: [PipelineId; 3],
     pq2_q8k_verify_mcr_gemv_unpinned: [PipelineId; 3],
     coopmat: Option<CoopMatPipelines>,
@@ -482,7 +484,7 @@ struct PreparedLayerShaders {
     use_sdot: bool,
     use_wave64: bool,
     proj: PreparedProjectionShaders,
-    modules: [PreparedShaderSpec; 134],
+    modules: [PreparedShaderSpec; 140],
     shader_digests_sha256: String,
 }
 
@@ -530,7 +532,7 @@ impl VulkanLayerPipelines {
         hash_bytes(&mut hasher, b"proj_bundle:")?;
         hash_bytes(&mut hasher, proj.digest_sha256.as_bytes())?;
 
-        let descriptors: [ShaderModuleDescriptor; 134] = [
+        let descriptors: [ShaderModuleDescriptor; 140] = [
             (b"attn_qk_scores", 3, 8, |_, _| spirv::attn_qk_scores()),
             (b"attn_qk_scores_f16kv", 3, 8, |_, _| {
                 spirv::attn_qk_scores_f16kv()
@@ -1011,23 +1013,59 @@ impl VulkanLayerPipelines {
             (b"sum_rows_short_f32", 2, 2, |_, wave64| {
                 spirv::sum_rows_short_f32(wave64)
             }),
+            (
+                b"pq2_q8k_verify_mcr_gemv_4tok_pinned_lpr0",
+                3,
+                4,
+                |sdot, _| spirv::pq2_q8k_verify_mcr_gemv(sdot, true, false, 0, 4),
+            ),
+            (
+                b"pq2_q8k_verify_mcr_gemv_4tok_pinned_lpr1",
+                3,
+                4,
+                |sdot, _| spirv::pq2_q8k_verify_mcr_gemv(sdot, true, false, 1, 4),
+            ),
+            (
+                b"pq2_q8k_verify_mcr_gemv_4tok_pinned_lpr2",
+                3,
+                4,
+                |sdot, _| spirv::pq2_q8k_verify_mcr_gemv(sdot, true, false, 2, 4),
+            ),
+            (
+                b"pq2_q8k_verify_mcr_gemv_4tok_unpinned_lpr0",
+                3,
+                4,
+                |sdot, _| spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 0, 4),
+            ),
+            (
+                b"pq2_q8k_verify_mcr_gemv_4tok_unpinned_lpr1",
+                3,
+                4,
+                |sdot, _| spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 1, 4),
+            ),
+            (
+                b"pq2_q8k_verify_mcr_gemv_4tok_unpinned_lpr2",
+                3,
+                4,
+                |sdot, _| spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 2, 4),
+            ),
             (b"pq2_q8k_verify_mcr_gemv_pinned_lpr0", 3, 4, |sdot, _| {
-                spirv::pq2_q8k_verify_mcr_gemv(sdot, true, false, 0)
+                spirv::pq2_q8k_verify_mcr_gemv(sdot, true, false, 0, 8)
             }),
             (b"pq2_q8k_verify_mcr_gemv_pinned_lpr1", 3, 4, |sdot, _| {
-                spirv::pq2_q8k_verify_mcr_gemv(sdot, true, false, 1)
+                spirv::pq2_q8k_verify_mcr_gemv(sdot, true, false, 1, 8)
             }),
             (b"pq2_q8k_verify_mcr_gemv_pinned_lpr2", 3, 4, |sdot, _| {
-                spirv::pq2_q8k_verify_mcr_gemv(sdot, true, false, 2)
+                spirv::pq2_q8k_verify_mcr_gemv(sdot, true, false, 2, 8)
             }),
             (b"pq2_q8k_verify_mcr_gemv_unpinned_lpr0", 3, 4, |sdot, _| {
-                spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 0)
+                spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 0, 8)
             }),
             (b"pq2_q8k_verify_mcr_gemv_unpinned_lpr1", 3, 4, |sdot, _| {
-                spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 1)
+                spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 1, 8)
             }),
             (b"pq2_q8k_verify_mcr_gemv_unpinned_lpr2", 3, 4, |sdot, _| {
-                spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 2)
+                spirv::pq2_q8k_verify_mcr_gemv(sdot, false, false, 2, 8)
             }),
         ];
 
@@ -1209,13 +1247,19 @@ impl VulkanLayerPipelines {
             gdn_scan_batched_4row_d128_vec4_replay,
             soft_max_short_f32,
             sum_rows_short_f32,
+            pin_mcr4_0,
+            pin_mcr4_1,
+            pin_mcr4_2,
+            unpin_mcr4_0,
+            unpin_mcr4_1,
+            unpin_mcr4_2,
             pin_mcr0,
             pin_mcr1,
             pin_mcr2,
             unpin_mcr0,
             unpin_mcr1,
             unpin_mcr2,
-        ]: [PipelineId; 134] = ids
+        ]: [PipelineId; 140] = ids
             .try_into()
             .map_err(|_| Error::InvalidInput("layer pipeline count mismatch".to_owned()))?;
 
@@ -1232,21 +1276,32 @@ impl VulkanLayerPipelines {
                     shape.k_size,
                     shape.c_type == "f32",
                 );
-                let cm_ids = device.create_compute_pipelines_batch(&[
+                match device.create_compute_pipelines_batch(&[
                     (pack_words.as_slice(), 2, 4),
                     (gemm_words.as_slice(), 3, 5),
-                ])?;
-                let [pack_b_f16, pq2_q8k_gemm]: [PipelineId; 2] =
-                    cm_ids.try_into().map_err(|_| {
-                        Error::InvalidInput("coopmat pipeline count mismatch".to_owned())
-                    })?;
-                Some(CoopMatPipelines {
-                    pack_b_f16,
-                    pq2_q8k_gemm,
-                    m_tile: shape.m_size,
-                    n_tile: shape.n_size,
-                    k_tile: shape.k_size,
-                })
+                ]) {
+                    Ok(cm_ids) => {
+                        if let Ok([pack_b_f16, pq2_q8k_gemm]) = <[PipelineId; 2]>::try_from(cm_ids)
+                        {
+                            Some(CoopMatPipelines {
+                                pack_b_f16,
+                                pq2_q8k_gemm,
+                                m_tile: shape.m_size,
+                                n_tile: shape.n_size,
+                                k_tile: shape.k_size,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    Err(err @ (Error::DeviceFault(_) | Error::Cancelled)) => return Err(err),
+                    Err(
+                        Error::Unsupported
+                        | Error::Vulkan(_)
+                        | Error::InvalidInput(_)
+                        | Error::ResourceLimit(_),
+                    ) => None,
+                }
             } else {
                 None
             }
@@ -1275,6 +1330,8 @@ impl VulkanLayerPipelines {
             gdn_scan_batched_4row_d128_vec4_replay,
             soft_max_short_f32,
             sum_rows_short_f32,
+            pq2_q8k_verify_mcr_gemv_4tok_pinned: [pin_mcr4_0, pin_mcr4_1, pin_mcr4_2],
+            pq2_q8k_verify_mcr_gemv_4tok_unpinned: [unpin_mcr4_0, unpin_mcr4_1, unpin_mcr4_2],
             pq2_q8k_verify_mcr_gemv_pinned: [pin_mcr0, pin_mcr1, pin_mcr2],
             pq2_q8k_verify_mcr_gemv_unpinned: [unpin_mcr0, unpin_mcr1, unpin_mcr2],
             coopmat,
@@ -2530,7 +2587,7 @@ impl VulkanBatchedGraphExecutor {
             &[token],
             TileOutputTarget::Argmax(&mut best_token),
             true,
-            &mut || Ok(()),
+            &|| Ok(()),
         )
         .map_err(|err| err.to_string())?;
         self.commit_tile_position(1);
@@ -2559,7 +2616,7 @@ impl VulkanBatchedGraphExecutor {
     /// or exceeds `context_limit`, or [`Error::ResourceLimit`]/[`Error::DeviceFault`]/[`Error::Vulkan`]
     /// on GPU failure.
     pub fn ingest_tokens_batched(&mut self, tokens: &[u32]) -> Result<(), Error> {
-        self.ingest_tokens_batched_with_check(tokens, &mut || Ok(()))
+        self.ingest_tokens_batched_with_check(tokens, &|| Ok(()))
     }
 
     /// Advances model recurrent/KV state on GPU across `tokens` in batched GPU tiles and writes
@@ -2598,6 +2655,9 @@ impl VulkanBatchedGraphExecutor {
         check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
     ) -> Result<(), Error> {
         logits.clear();
+        let check_cell = std::cell::RefCell::new(check);
+        let erased = || (check_cell.borrow_mut())();
+        let check: &dyn Fn() -> Result<(), Error> = &erased;
         let res = self.ingest_tokens_and_maybe_eval_last_with_check(tokens, Some(logits), check);
         if res.is_err() {
             logits.clear();
@@ -3394,7 +3454,7 @@ impl VulkanBatchedGraphExecutor {
         logits_out: Option<&mut Vec<f32>>,
     ) -> Result<(), Error> {
         self.validate_execution_ready(&[token])?;
-        self.step_tile_pipelined_impl(&[token], logits_out, true, &mut || Ok(()))
+        self.step_tile_pipelined_impl(&[token], logits_out, true, &|| Ok(()))
     }
 
     fn validate_execution_ready(&self, tokens: &[u32]) -> Result<(), Error> {
@@ -3457,7 +3517,7 @@ impl VulkanBatchedGraphExecutor {
     fn ingest_tokens_batched_with_check(
         &mut self,
         tokens: &[u32],
-        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
+        check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.ingest_tokens_and_maybe_eval_last_with_check(tokens, None, check)
     }
@@ -3466,7 +3526,7 @@ impl VulkanBatchedGraphExecutor {
         &mut self,
         tokens: &[u32],
         mut logits_out: Option<&mut Vec<f32>>,
-        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
+        check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.validate_execution_ready(tokens)?;
         let tile_cap = self.scratch.allocated_tile_tokens.max(1);
@@ -3669,7 +3729,7 @@ impl VulkanBatchedGraphExecutor {
         tokens: &[u32],
         logits_out: Option<&mut Vec<f32>>,
         drain_at_tile_end: bool,
-        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
+        check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
         let t_len = tokens.len();
         if let Some(dst) = logits_out {
@@ -3699,7 +3759,7 @@ impl VulkanBatchedGraphExecutor {
         &mut self,
         tokens: &[u32],
         logits_out: Option<&mut Vec<f32>>,
-        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
+        check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.run_tile_gpu_pipelined_into(tokens, logits_out, true, check)
     }
@@ -3709,7 +3769,7 @@ impl VulkanBatchedGraphExecutor {
         tokens: &[u32],
         logits_out: Option<&mut Vec<f32>>,
         drain_at_tile_end: bool,
-        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
+        check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
         let target = logits_out.map_or(TileOutputTarget::None, TileOutputTarget::Logits);
         self.run_tile_gpu_target_into(tokens, target, drain_at_tile_end, check)
@@ -3724,7 +3784,7 @@ impl VulkanBatchedGraphExecutor {
         tokens: &[u32],
         target: TileOutputTarget<'_>,
         drain_at_tile_end: bool,
-        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
+        check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
         let t_len = tokens.len();
         let output_mode = target.mode();
@@ -7644,7 +7704,13 @@ impl VulkanBatchedGraphExecutor {
                     {
                         let lpr_log2 = select_verify_mcr_lpr_log2(weight.rows);
                         let lpr_idx = usize::try_from(lpr_log2).unwrap_or(0).min(2);
-                        let pipe = if self.resolved_pinned_arithmetic {
+                        let pipe = if tokens <= 4 {
+                            if self.resolved_pinned_arithmetic {
+                                self.pipelines.pq2_q8k_verify_mcr_gemv_4tok_pinned[lpr_idx]
+                            } else {
+                                self.pipelines.pq2_q8k_verify_mcr_gemv_4tok_unpinned[lpr_idx]
+                            }
+                        } else if self.resolved_pinned_arithmetic {
                             self.pipelines.pq2_q8k_verify_mcr_gemv_pinned[lpr_idx]
                         } else {
                             self.pipelines.pq2_q8k_verify_mcr_gemv_unpinned[lpr_idx]
@@ -7915,7 +7981,7 @@ impl Decoder for VulkanBatchedGraphExecutor {
         output.clear();
         self.validate_execution_ready(&[token])
             .map_err(Error::into_runtime_error)?;
-        if let Err(err) = self.run_tile_gpu_into(&[token], Some(output), &mut || Ok(())) {
+        if let Err(err) = self.run_tile_gpu_into(&[token], Some(output), &|| Ok(())) {
             output.clear();
             return Err(err.into_runtime_error());
         }
@@ -7963,17 +8029,20 @@ impl Decoder for VulkanBatchedGraphExecutor {
             )
             .into_runtime_error());
         }
-        let mut pending_check_err: Option<bonsai_prism_runtime::Error> = None;
-        let mut wrapped_check = || -> Result<(), Error> {
+        let pending_check_err: std::cell::RefCell<Option<bonsai_prism_runtime::Error>> =
+            std::cell::RefCell::new(None);
+        let erased = || -> Result<(), Error> {
             if let Err(err) = check() {
-                pending_check_err = Some(err);
+                *pending_check_err.borrow_mut() = Some(err);
                 return Err(Error::Cancelled);
             }
             Ok(())
         };
-        let res = self.ingest_tokens_batched_with_check(tokens, &mut wrapped_check);
+        let check: &dyn Fn() -> Result<(), Error> = &erased;
+        let res = self.ingest_tokens_batched_with_check(tokens, check);
         res.map_err(|err| {
             pending_check_err
+                .borrow_mut()
                 .take()
                 .unwrap_or_else(|| err.into_runtime_error())
         })
@@ -11905,6 +11974,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies all prepared layer shader tags and distinct capability-dependent digests."
+    )]
     fn prepared_layer_pipelines_v9_includes_fused_kernels_and_distinct_digests() -> Result<(), Error>
     {
         let p_base = VulkanLayerPipelines::prepare(false, false)?;
@@ -11912,8 +11985,8 @@ mod tests {
         let p_wave = VulkanLayerPipelines::prepare(false, true)?;
         let p_both = VulkanLayerPipelines::prepare(true, true)?;
 
-        assert_eq!(p_base.modules.len(), 134);
-        assert_eq!(p_both.modules.len(), 134);
+        assert_eq!(p_base.modules.len(), 140);
+        assert_eq!(p_both.modules.len(), 140);
         assert_eq!(
             p_both.shader_digests_sha256,
             VulkanLayerPipelines::prepare(true, true)?.shader_digests_sha256
@@ -11990,6 +12063,12 @@ mod tests {
             b"gdn_scan_batched_4row_d128_vec4_replay_f32".as_slice(),
             b"soft_max_short_f32".as_slice(),
             b"sum_rows_short_f32".as_slice(),
+            b"pq2_q8k_verify_mcr_gemv_4tok_pinned_lpr0".as_slice(),
+            b"pq2_q8k_verify_mcr_gemv_4tok_pinned_lpr1".as_slice(),
+            b"pq2_q8k_verify_mcr_gemv_4tok_pinned_lpr2".as_slice(),
+            b"pq2_q8k_verify_mcr_gemv_4tok_unpinned_lpr0".as_slice(),
+            b"pq2_q8k_verify_mcr_gemv_4tok_unpinned_lpr1".as_slice(),
+            b"pq2_q8k_verify_mcr_gemv_4tok_unpinned_lpr2".as_slice(),
             b"pq2_q8k_verify_mcr_gemv_pinned_lpr0".as_slice(),
             b"pq2_q8k_verify_mcr_gemv_pinned_lpr1".as_slice(),
             b"pq2_q8k_verify_mcr_gemv_pinned_lpr2".as_slice(),

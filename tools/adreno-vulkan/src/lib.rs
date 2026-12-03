@@ -223,31 +223,47 @@ impl VulkanDeviceCapabilities {
 
     /// Selects the preferred subgroup-scoped `f16` x `f16` `VK_KHR_cooperative_matrix` tile shape.
     ///
-    /// Requires `a_type == "f16"`, `b_type == "f16"`, `c_type`/`result_type` in `{"f16", "f32"}`,
-    /// subgroup scope (`scope == 3`), and positive tile dimensions. Deterministically prefers
-    /// `f32` accumulation/result over `f16` when both exist, and larger `m_size * n_size * k_size`
-    /// products within the same precision tier.
+    /// Requires `a_type == "f16"`, `b_type == "f16"`, matching `c_type == result_type` in
+    /// `{"f16", "f32"}`, non-saturating accumulation, subgroup scope (`scope == 3`), positive tile
+    /// dimensions with `128 % k_size == 0`, and workgroup LDS usage within
+    /// `max_compute_shared_memory_size`. Deterministically prefers `f32` accumulation/result over
+    /// `f16` when both exist, and larger `m_size * n_size * k_size` products within the same
+    /// precision tier.
     #[must_use]
     pub fn preferred_fp16_coopmat_shape(&self) -> Option<&CoopMatShape> {
         self.cooperative_matrix_shapes
             .iter()
             .filter(|shape| {
-                shape.a_type == "f16"
+                if !(shape.a_type == "f16"
                     && shape.b_type == "f16"
                     && (shape.c_type == "f16" || shape.c_type == "f32")
-                    && (shape.result_type == "f16" || shape.result_type == "f32")
+                    && shape.c_type == shape.result_type
+                    && !shape.saturating_accumulation
                     && shape.scope == 3
                     && shape.m_size > 0
                     && shape.n_size > 0
                     && shape.k_size > 0
+                    && 128_u32.is_multiple_of(shape.k_size))
+                {
+                    return false;
+                }
+                let acc_bytes = if shape.c_type == "f32" { 4_u64 } else { 2_u64 };
+                let m = u64::from(shape.m_size);
+                let n = u64::from(shape.n_size);
+                let k = u64::from(shape.k_size);
+                let lds_bytes = m
+                    .saturating_mul(8 * 4)
+                    .saturating_add(m.saturating_mul(4))
+                    .saturating_add(m.saturating_mul(k).saturating_mul(2))
+                    .saturating_add(m.saturating_mul(n).saturating_mul(acc_bytes));
+                lds_bytes <= u64::from(self.compute_limits.max_compute_shared_memory_size)
             })
             .max_by_key(|shape| {
                 let f32_acc = u8::from(shape.c_type == "f32" && shape.result_type == "f32");
-                let f32_either = u8::from(shape.c_type == "f32" || shape.result_type == "f32");
                 let volume = u64::from(shape.m_size)
                     .saturating_mul(u64::from(shape.n_size))
                     .saturating_mul(u64::from(shape.k_size));
-                (f32_acc, f32_either, volume)
+                (f32_acc, volume)
             })
     }
 

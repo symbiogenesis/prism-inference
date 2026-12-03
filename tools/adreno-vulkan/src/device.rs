@@ -837,12 +837,25 @@ enum StageSpans<'a> {
     Spans(&'a [BufferSpan]),
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Tracks independent logical Vulkan device extensions and feature flags."
+)]
+struct EnabledDeviceFeatures {
+    sdot_enabled: bool,
+    coopmat_enabled: bool,
+    vulkan_memory_model_enabled: bool,
+    shader_float16_enabled: bool,
+    storage_buffer_16bit_enabled: bool,
+}
+
 /// Self-contained native Qualcomm Adreno Vulkan compute device and resource owner.
 pub struct AdrenoVulkanDevice {
     capabilities: VulkanDeviceCapabilities,
     min_storage_buffer_offset_alignment: u64,
     non_coherent_atom_size: u64,
-    sdot_enabled: bool,
+    enabled_features: EnabledDeviceFeatures,
     buffers: Vec<Option<OwnedBuffer>>,
     uncertain_buffers: Vec<OwnedBuffer>,
     pipelines: Vec<OwnedPipeline>,
@@ -1290,7 +1303,7 @@ impl AdrenoVulkanDevice {
             }
         };
 
-        let (device, sdot_enabled) =
+        let (device, enabled_features) =
             match create_compute_device(&instance, phys, queue_family, &caps) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -1309,7 +1322,7 @@ impl AdrenoVulkanDevice {
             caps,
             pipeline_cache_uuid,
             initial_pipeline_cache,
-            sdot_enabled,
+            enabled_features,
             &mem_properties,
             min_offset_align,
             non_coherent_atom_size,
@@ -1331,7 +1344,7 @@ impl AdrenoVulkanDevice {
         capabilities: VulkanDeviceCapabilities,
         pipeline_cache_uuid: [u8; vk::UUID_SIZE],
         initial_pipeline_cache: Option<&[u8]>,
-        sdot_enabled: bool,
+        enabled_features: EnabledDeviceFeatures,
         mem_properties: &vk::PhysicalDeviceMemoryProperties,
         min_storage_buffer_offset_alignment: u64,
         non_coherent_atom_size: u64,
@@ -1411,7 +1424,7 @@ impl AdrenoVulkanDevice {
             capabilities,
             min_storage_buffer_offset_alignment,
             non_coherent_atom_size,
-            sdot_enabled,
+            enabled_features,
             buffers: Vec::new(),
             uncertain_buffers: Vec::new(),
             pipelines: Vec::new(),
@@ -1546,7 +1559,7 @@ impl AdrenoVulkanDevice {
     /// Returns `true` if `VK_KHR_shader_integer_dot_product` was enabled on the logical device.
     #[must_use]
     pub const fn integer_dot_product_enabled(&self) -> bool {
-        self.sdot_enabled
+        self.enabled_features.sdot_enabled
     }
 
     /// Returns `true` if a timeout or device loss latched a terminal fault state.
@@ -2268,13 +2281,11 @@ impl AdrenoVulkanDevice {
                 "push constants ({push_bytes} B) exceed limit ({max_push} B)"
             )));
         }
-        let uses_subgroup_size_64 = spirv_requires_subgroup_size_64(spirv_words);
-        if uses_subgroup_size_64
-            && (!self.capabilities.wave64_subgroup_shuffle
-                && !spirv_only_coopmat_without_shuffle(spirv_words))
-        {
-            return Err(Error::Unsupported);
-        }
+        let uses_subgroup_size_64 = validate_spirv_device_capabilities(
+            spirv_words,
+            self.enabled_features,
+            self.capabilities.wave64_subgroup_shuffle,
+        )?;
         Ok((push_bytes, uses_subgroup_size_64))
     }
 
@@ -3792,10 +3803,14 @@ fn inspect_adreno_candidate(
     let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
     let mut subgroup_size_ctrl_props = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
     let mut sdot_props = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
+    let mut coop_props = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
     let mut props2 = vk::PhysicalDeviceProperties2::default()
         .push_next(&mut subgroup)
         .push_next(&mut subgroup_size_ctrl_props)
         .push_next(&mut sdot_props);
+    if ext_set.contains("VK_KHR_cooperative_matrix") {
+        props2 = props2.push_next(&mut coop_props);
+    }
     // SAFETY: Querying physical device properties2 chain.
     unsafe { instance.get_physical_device_properties2(phys, &mut props2) };
     let props = props2.properties;
@@ -3851,6 +3866,9 @@ fn inspect_adreno_candidate(
 
     let coop_shapes = if ext_set.contains("VK_KHR_cooperative_matrix")
         && coop_feats.cooperative_matrix == vk::TRUE
+        && coop_props
+            .cooperative_matrix_supported_stages
+            .contains(vk::ShaderStageFlags::COMPUTE)
         && vmm_feats.vulkan_memory_model == vk::TRUE
         && storage16_feats.storage_buffer16_bit_access == vk::TRUE
         && f16_feats.shader_float16 == vk::TRUE
@@ -4002,7 +4020,7 @@ fn create_compute_device(
     phys: vk::PhysicalDevice,
     queue_family: u32,
     caps: &VulkanDeviceCapabilities,
-) -> Result<(ash::Device, bool), Error> {
+) -> Result<(ash::Device, EnabledDeviceFeatures), Error> {
     let priorities = [1.0_f32];
     let queue_info = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(queue_family)
@@ -4010,7 +4028,9 @@ fn create_compute_device(
 
     let enable_sdot = caps.shader_integer_dot_product;
     let enable_subgroup_ctrl = caps.wave64_subgroup_shuffle;
-    let enable_coopmat = caps.preferred_fp16_coopmat_shape().is_some() && caps.shader_float16;
+    let enable_coopmat = caps.preferred_fp16_coopmat_shape().is_some()
+        && caps.shader_float16
+        && caps.wave64_subgroup_shuffle;
     let coopmat_ext_name = ash::khr::cooperative_matrix::NAME.as_ptr();
     let enabled_extensions = [coopmat_ext_name];
     let mut sdot_feats = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
@@ -4044,7 +4064,16 @@ fn create_compute_device(
     // SAFETY: `create_info`, extension name slices, and enabled feature structs remain live across `create_device`.
     let device = unsafe { instance.create_device(phys, &create_info, None) }
         .map_err(|err| Error::Vulkan(format!("vkCreateDevice failed: {err:?}")))?;
-    Ok((device, enable_sdot))
+    Ok((
+        device,
+        EnabledDeviceFeatures {
+            sdot_enabled: enable_sdot,
+            coopmat_enabled: enable_coopmat,
+            vulkan_memory_model_enabled: enable_coopmat,
+            shader_float16_enabled: enable_coopmat,
+            storage_buffer_16bit_enabled: enable_coopmat,
+        },
+    ))
 }
 
 fn spirv_has_capability(words: &[u32], target_cap: u32) -> bool {
@@ -4072,11 +4101,31 @@ fn spirv_requires_subgroup_size_64(words: &[u32]) -> bool {
         || spirv_has_capability(words, CAP_COOPERATIVE_MATRIX_KHR)
 }
 
-fn spirv_only_coopmat_without_shuffle(words: &[u32]) -> bool {
-    const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+fn validate_spirv_device_capabilities(
+    spirv_words: &[u32],
+    enabled: EnabledDeviceFeatures,
+    wave64_subgroup_shuffle: bool,
+) -> Result<bool, Error> {
+    const CAP_FLOAT16: u32 = 9;
+    const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
+    const CAP_VULKAN_MEMORY_MODEL: u32 = 5345;
     const CAP_COOPERATIVE_MATRIX_KHR: u32 = 6022;
-    spirv_has_capability(words, CAP_COOPERATIVE_MATRIX_KHR)
-        && !spirv_has_capability(words, CAP_GROUP_NON_UNIFORM_SHUFFLE)
+
+    if (spirv_has_capability(spirv_words, CAP_COOPERATIVE_MATRIX_KHR) && !enabled.coopmat_enabled)
+        || (spirv_has_capability(spirv_words, CAP_VULKAN_MEMORY_MODEL)
+            && !enabled.vulkan_memory_model_enabled)
+        || (spirv_has_capability(spirv_words, CAP_FLOAT16) && !enabled.shader_float16_enabled)
+        || (spirv_has_capability(spirv_words, CAP_STORAGE_BUFFER_16BIT_ACCESS)
+            && !enabled.storage_buffer_16bit_enabled)
+    {
+        return Err(Error::Unsupported);
+    }
+
+    let uses_subgroup_size_64 = spirv_requires_subgroup_size_64(spirv_words);
+    if uses_subgroup_size_64 && !wave64_subgroup_shuffle {
+        return Err(Error::Unsupported);
+    }
+    Ok(uses_subgroup_size_64)
 }
 
 fn validate_buffer_span_limits(
@@ -4636,7 +4685,10 @@ mod tests {
     fn spirv_requires_subgroup_size_64_detects_shuffle_and_coopmat_capabilities() {
         const OP_CAPABILITY: u32 = 17;
         const CAP_SHADER: u32 = 1;
+        const CAP_FLOAT16: u32 = 9;
         const CAP_SHUFFLE: u32 = 65;
+        const CAP_STORAGE_16: u32 = 4433;
+        const CAP_VMM: u32 = 5345;
         const CAP_COOPMAT: u32 = 6022;
         let cap_word = |cap: u32| [(2_u32 << 16) | OP_CAPABILITY, cap];
         let mut base = vec![0x0723_0203_u32, 0x0001_0600, 0, 1, 0];
@@ -4646,16 +4698,55 @@ mod tests {
         let mut with_shuffle = base.clone();
         with_shuffle.extend_from_slice(&cap_word(CAP_SHUFFLE));
         assert!(spirv_requires_subgroup_size_64(&with_shuffle));
-        assert!(!spirv_only_coopmat_without_shuffle(&with_shuffle));
 
-        let mut with_coopmat = base;
+        let mut with_coopmat = base.clone();
         with_coopmat.extend_from_slice(&cap_word(CAP_COOPMAT));
         assert!(spirv_requires_subgroup_size_64(&with_coopmat));
-        assert!(spirv_only_coopmat_without_shuffle(&with_coopmat));
+
+        let all_enabled = EnabledDeviceFeatures {
+            sdot_enabled: true,
+            coopmat_enabled: true,
+            vulkan_memory_model_enabled: true,
+            shader_float16_enabled: true,
+            storage_buffer_16bit_enabled: true,
+        };
+        assert_eq!(
+            validate_spirv_device_capabilities(&with_coopmat, all_enabled, true),
+            Ok(true)
+        );
+        // CoopMat shader without wave64_subgroup_shuffle must be rejected so [64, 1, 1]
+        // subgroup-scoped kernels cannot race on smem_c.
+        assert_eq!(
+            validate_spirv_device_capabilities(&with_coopmat, all_enabled, false),
+            Err(Error::Unsupported)
+        );
+
+        for cap in [CAP_FLOAT16, CAP_STORAGE_16, CAP_VMM, CAP_COOPMAT] {
+            let mut shader = base.clone();
+            shader.extend_from_slice(&cap_word(cap));
+            assert_eq!(
+                validate_spirv_device_capabilities(&shader, EnabledDeviceFeatures::default(), true),
+                Err(Error::Unsupported)
+            );
+        }
     }
 
     #[test]
     fn preferred_fp16_coopmat_shape_prefers_f32_acc_and_largest_volume() {
+        let make_shape =
+            |m: u32, n: u32, k: u32, a: &str, b: &str, c: &str, res: &str, sat: bool| {
+                CoopMatShape {
+                    m_size: m,
+                    n_size: n,
+                    k_size: k,
+                    a_type: a.to_owned(),
+                    b_type: b.to_owned(),
+                    c_type: c.to_owned(),
+                    result_type: res.to_owned(),
+                    scope: 3,
+                    saturating_accumulation: sat,
+                }
+            };
         let mut caps = VulkanDeviceCapabilities {
             device_name: "Qualcomm(R) Adreno(TM) X2-90 GPU".to_owned(),
             family: AdrenoFamily::X2,
@@ -4669,39 +4760,17 @@ mod tests {
             shader_integer_dot_product: true,
             integer_dot_4x8_packed_signed_accelerated: true,
             cooperative_matrix_shapes: vec![
-                CoopMatShape {
-                    m_size: 16,
-                    n_size: 16,
-                    k_size: 16,
-                    a_type: "f16".to_owned(),
-                    b_type: "f16".to_owned(),
-                    c_type: "f16".to_owned(),
-                    result_type: "f16".to_owned(),
-                    scope: 3,
-                    saturating_accumulation: false,
-                },
-                CoopMatShape {
-                    m_size: 8,
-                    n_size: 8,
-                    k_size: 16,
-                    a_type: "f16".to_owned(),
-                    b_type: "f16".to_owned(),
-                    c_type: "f32".to_owned(),
-                    result_type: "f32".to_owned(),
-                    scope: 3,
-                    saturating_accumulation: false,
-                },
-                CoopMatShape {
-                    m_size: 16,
-                    n_size: 16,
-                    k_size: 16,
-                    a_type: "i8".to_owned(),
-                    b_type: "i8".to_owned(),
-                    c_type: "i32".to_owned(),
-                    result_type: "i32".to_owned(),
-                    scope: 3,
-                    saturating_accumulation: false,
-                },
+                make_shape(16, 16, 16, "f16", "f16", "f16", "f16", false),
+                make_shape(8, 8, 16, "f16", "f16", "f32", "f32", false),
+                make_shape(16, 16, 16, "i8", "i8", "i32", "i32", false),
+                // Mixed c_type / result_type must be rejected.
+                make_shape(32, 32, 16, "f16", "f16", "f32", "f16", false),
+                // Saturating accumulation must be rejected.
+                make_shape(32, 32, 16, "f16", "f16", "f32", "f32", true),
+                // Non-divisor k_size (128 % 24 != 0) must be rejected.
+                make_shape(32, 32, 24, "f16", "f16", "f32", "f32", false),
+                // Oversized LDS must be rejected (64*8*4 + 64*4 + 64*128*2 + 64*64*4 = 35072 > 32768).
+                make_shape(64, 64, 128, "f16", "f16", "f32", "f32", false),
             ],
             qcom_cooperative_matrix_conversion: false,
             compute_limits: VulkanComputeLimits {
@@ -4726,5 +4795,8 @@ mod tests {
             picked_f16.map(|s| (s.m_size, s.n_size, s.c_type.as_str())),
             Some((16, 16, "f16"))
         );
+        // Tightening max_compute_shared_memory_size below 16*8*4 + 16*4 + 16*16*2 + 16*16*2 = 1600 rejects (16,16,16,f16).
+        caps.compute_limits.max_compute_shared_memory_size = 1599;
+        assert_eq!(caps.preferred_fp16_coopmat_shape(), None);
     }
 }

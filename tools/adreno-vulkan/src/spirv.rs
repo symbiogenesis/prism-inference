@@ -12101,7 +12101,7 @@ pub fn attn_flash_verify_combine_f32() -> Vec<u32> {
 
 /// Emits Split-K GQA-6 speculative-verify `FlashDecoding` partial kernel (`N = 1..=8`, packed FP16 KV).
 ///
-/// Reuses [`build_flash_gqa6_context`] and [`emit_flash_gqa6_tile_range`] per speculative query token
+/// Reuses `build_flash_gqa6_context` and `emit_flash_gqa6_tile_range` per speculative query token
 /// `qi = wid.z`, preserving `f32` precision for `Q·K`, probabilities `P`, and output accumulators
 /// `O`. Writes partial `[token, split, head, head_dim + 2]` slices for [`attn_flash_verify_combine_f32`].
 ///

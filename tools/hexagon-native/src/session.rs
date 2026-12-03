@@ -4,8 +4,12 @@
     reason = "Private URI and receipt helpers must not become public native-boundary API"
 )]
 
+#[cfg(any(test, all(windows, target_arch = "aarch64")))]
 use crate::Error;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
+#[cfg(any(test, all(windows, target_arch = "aarch64")))]
+use std::ffi::CString;
+#[cfg(any(test, all(windows, target_arch = "aarch64")))]
 use std::path::{Component, Path, Prefix};
 
 /// Default-session effective-domain query in the pinned public vendor header.
@@ -184,6 +188,7 @@ pub(crate) const fn module_uri(architecture: u32) -> Option<&'static CStr> {
     }
 }
 
+#[cfg(any(test, all(windows, target_arch = "aarch64")))]
 pub(crate) fn absolute_module_uri(architecture: u32, package: &Path) -> Result<CString, Error> {
     let filename = match architecture {
         73 => "libggml-htp-v73.so",

@@ -163,7 +163,7 @@ try {
         Get-TrialCompilerIdentity -SelectedToolchain $configuration.NightlyToolchain
         $modes = @(
             @{ Name = 'stable'; Toolchain = $configuration.StableToolchain; Flags = @(); Trait = $false; Polonius = $false },
-            @{ Name = 'nightly-default'; Toolchain = $configuration.NightlyToolchain; Flags = @(); Trait = $true; Polonius = $false },
+            @{ Name = 'nightly-default'; Toolchain = $configuration.NightlyToolchain; Flags = @(); Trait = $true; Polonius = $true },
             @{ Name = 'nightly-old'; Toolchain = $configuration.NightlyToolchain; Flags = @('-Znext-solver=coherence', '-Zpolonius=off'); Trait = $false; Polonius = $false },
             @{ Name = 'nightly-trait'; Toolchain = $configuration.NightlyToolchain; Flags = @('-Znext-solver=globally', '-Zpolonius=off'); Trait = $true; Polonius = $false },
             @{ Name = 'nightly-polonius'; Toolchain = $configuration.NightlyToolchain; Flags = @('-Znext-solver=coherence', '-Zpolonius=next'); Trait = $false; Polonius = $true },

@@ -35,8 +35,10 @@ impl<D: Decoder> Runtime<D> {
     /// logits. This contract does not apply to probabilistic learned drafters.
     ///
     /// Eligible two-through-eight-token blocks use the decoder's explicit batched
-    /// capability. Rejection or a stop inside a proposed block restores complete
-    /// KV/recurrent/convolution state and replays only the accepted prefix.
+    /// capability. When the first target distribution is already available, a
+    /// leading rejection or stop skips the batch. Rejection or a stop inside an
+    /// evaluated block restores complete KV/recurrent/convolution state and
+    /// replays only the accepted prefix.
     /// Simultaneous request and block checkpoints retain their full byte charge.
     /// Other decoders retain sequential target evaluation. No mode is selected
     /// automatically and this method establishes no measured speed benefit.
@@ -262,10 +264,9 @@ impl<D: Decoder> Runtime<D> {
             .batched_evaluation_capacity()
             .min(MAX_SPECULATIVE_DRAFT_TOKENS)
             .min(suffix_config.max_draft_tokens);
-        // A rejection at position zero can waste the entire proposed tile
-        // before one correction. Every further accepted token also bounds its
-        // own replay. Reserve this worst case for the complete output cap,
-        // including a possible stop draw, before starting prompt work.
+        // A folded correction anchor can hide the first target distribution
+        // until its tile is evaluated. Reserve the worst case of a rejected tile
+        // and a correction for the whole output cap, including a stop draw.
         let factor = if capacity >= 2 { capacity + 1 } else { 1 };
         let evaluations = options
             .max_tokens
@@ -527,6 +528,7 @@ impl<D: Decoder> Runtime<D> {
             let elapsed = serial_start.elapsed();
             let costs = &mut stats.sampled_suffix_costs;
             costs.correction_anchor = costs.correction_anchor.saturating_add(elapsed);
+            stats.target_evaluations = stats.target_evaluations.saturating_add(1);
             gate.record_serial_step(elapsed);
         }
         Ok(())
@@ -551,14 +553,53 @@ impl<D: Decoder> Runtime<D> {
     ) -> Result<(SampledRound, usize)> {
         let verify_start = Instant::now();
         let draft = &block[anchor_len..];
-        let cap_before = self.tokens.capacity();
-        self.tokens.try_reserve(block.len())?;
-        if self.tokens.capacity() > cap_before {
-            self.reallocation_witness.growth_reallocations = self
-                .reallocation_witness
-                .growth_reallocations
-                .saturating_add(1);
+        // With no unevaluated correction anchor, the first draw is already
+        // available even when the recurrent state still has a carried prefix.
+        let mut first_target = if anchor_len == 0 {
+            Some(self.sampled_suffix_token(check, effects.sampler)?)
+        } else {
+            None
+        };
+        if let Some(target) = first_target {
+            let stopped = options.stop_tokens.contains(&target);
+            if stopped || target != draft[0] {
+                if !stopped {
+                    self.reserve_sampled_suffix_tokens(1)?;
+                    // Leave the existing carry intact for the next tile or flush.
+                    self.tokens.push(target);
+                    *pending_anchor = Some(target);
+                    Self::sampled_suffix_emit(target, check, &mut effects.emit)?;
+                }
+                let emitted = usize::from(!stopped);
+                stats.record_verified_round(VerifiedRound {
+                    proposed: draft.len(),
+                    accepted: 0,
+                    verified: 1,
+                    target_evaluations: 0,
+                    rolled_back: false,
+                    bonus_tokens: 0,
+                    correction_tokens: u64::from(!stopped),
+                    fallback_tokens: 0,
+                    replay_tokens: 0,
+                });
+                gate.record_verify_round(
+                    draft.len(),
+                    0,
+                    emitted,
+                    verify_start.elapsed(),
+                    Duration::ZERO,
+                );
+                return Ok((
+                    SampledRound {
+                        emitted,
+                        stopped,
+                        eager_replay: Duration::ZERO,
+                    },
+                    0,
+                ));
+            }
         }
+        self.reserve_sampled_suffix_tokens(block.len())?;
         let mut rows = self.take_batch_rows(block.len())?;
         let mut row_caps_before = [0_usize; MAX_SPECULATIVE_DRAFT_TOKENS];
         for (dst, row) in row_caps_before.iter_mut().zip(&rows) {
@@ -593,7 +634,10 @@ impl<D: Decoder> Runtime<D> {
 
         let mut accepted = 0_usize;
         for (index, &candidate) in draft.iter().enumerate() {
-            let target = self.sampled_suffix_token(check, effects.sampler)?;
+            let target = match first_target.take() {
+                Some(target) => target,
+                None => self.sampled_suffix_token(check, effects.sampler)?,
+            };
             let stopped = options.stop_tokens.contains(&target);
             if stopped || target != candidate {
                 let kept = anchor_len + accepted;
@@ -733,23 +777,28 @@ impl<D: Decoder> Runtime<D> {
         Ok(false)
     }
 
-    fn prepare_sampled_suffix_batch(
-        &mut self,
-        draft: &[u32],
-        check: &impl Fn() -> Result<()>,
-        reserved: usize,
-    ) -> Result<(usize, PreparedSuffixBatch<D::Checkpoint>)> {
-        if draft.len() < 2 || draft.len() > self.decoder.batched_evaluation_capacity() {
-            return Ok((0, None));
-        }
+    fn reserve_sampled_suffix_tokens(&mut self, count: usize) -> Result<()> {
         let cap_before = self.tokens.capacity();
-        self.tokens.try_reserve(draft.len())?;
+        self.tokens.try_reserve(count)?;
         if self.tokens.capacity() > cap_before {
             self.reallocation_witness.growth_reallocations = self
                 .reallocation_witness
                 .growth_reallocations
                 .saturating_add(1);
         }
+        Ok(())
+    }
+
+    fn prepare_sampled_suffix_batch(
+        &mut self,
+        draft: &[u32],
+        check: &impl Fn() -> Result<()>,
+        reserved: usize,
+    ) -> Result<PreparedSuffixBatch<D::Checkpoint>> {
+        if draft.len() < 2 || draft.len() > self.decoder.batched_evaluation_capacity() {
+            return Ok(None);
+        }
+        self.reserve_sampled_suffix_tokens(draft.len())?;
         let checkpoint = self.capture_transient(reserved, check)?;
         let mut rows = self.take_batch_rows(draft.len())?;
         let mut row_caps_before = [0_usize; MAX_SPECULATIVE_DRAFT_TOKENS];
@@ -765,7 +814,7 @@ impl<D: Decoder> Runtime<D> {
             self.recycle_batch_rows(rows);
             return Err(invalid("batched decoder returned invalid logits"));
         }
-        Ok((draft.len(), Some((checkpoint, rows))))
+        Ok(Some((checkpoint, rows)))
     }
 
     fn sampled_suffix_round_with_outcome(
@@ -777,16 +826,22 @@ impl<D: Decoder> Runtime<D> {
         stats: &mut SpeculativeStats,
         reserved: usize,
     ) -> Result<(SampledRound, usize)> {
-        let (batch_evals, mut batch) = self.prepare_sampled_suffix_batch(draft, check, reserved)?;
+        let first_target = self.sampled_suffix_token(check, effects.sampler)?;
+        let mut batch = if first_target == draft[0] && !options.stop_tokens.contains(&first_target)
+        {
+            self.prepare_sampled_suffix_batch(draft, check, reserved)?
+        } else {
+            None
+        };
+        let batch_evals = usize::from(batch.is_some()) * draft.len();
         let mut sequential_evals = 0_usize;
         let mut accepted = 0_usize;
-        let verified = usize::from(batch.is_some()) * draft.len();
-        let mut seq_verified = 0_usize;
         for (index, &candidate) in draft.iter().enumerate() {
-            if batch.is_none() {
-                seq_verified += 1;
-            }
-            let target = self.sampled_suffix_token(check, effects.sampler)?;
+            let target = if index == 0 {
+                first_target
+            } else {
+                self.sampled_suffix_token(check, effects.sampler)?
+            };
             let stopped = options.stop_tokens.contains(&target);
             if stopped || target != candidate {
                 let replay_start = Instant::now();
@@ -816,7 +871,7 @@ impl<D: Decoder> Runtime<D> {
                 stats.record_verified_round(VerifiedRound {
                     proposed: draft.len(),
                     accepted,
-                    verified: verified.max(seq_verified),
+                    verified: batch_evals.max(index + 1),
                     target_evaluations: batch_evals + sequential_evals,
                     rolled_back,
                     bonus_tokens: 0,
@@ -852,7 +907,7 @@ impl<D: Decoder> Runtime<D> {
         stats.record_verified_round(VerifiedRound {
             proposed: draft.len(),
             accepted,
-            verified: verified.max(seq_verified),
+            verified: draft.len(),
             target_evaluations: batch_evals + sequential_evals,
             rolled_back: false,
             bonus_tokens: 0,
@@ -1140,7 +1195,7 @@ mod tests {
                     assert_eq!(stats.rollback_restores, 0);
                     assert_eq!(stats.sampled_suffix_costs.by_draft_width[3].rounds, 4);
                 }
-                if capacity > 0 && rejected < 4 {
+                if capacity > 0 && (1..4).contains(&rejected) {
                     assert!(stats.rollback_restores > 0);
                 }
             }
@@ -1206,9 +1261,7 @@ mod tests {
     }
 
     #[test]
-    fn sampled_suffix_matching_stop_restores_the_entire_proposed_suffix() -> Result<()> {
-        // A stop can equal the proposed token itself. The evaluated stop and
-        // every following proposed state still have to be removed.
+    fn sampled_suffix_matching_stop_skips_the_entire_proposed_suffix() -> Result<()> {
         let mut speculative = runtime(8)?;
         let mut sampler = ScriptSampler {
             script: vec![0],
@@ -1231,9 +1284,55 @@ mod tests {
         assert_eq!(completion.finish, Finish::Stop);
         assert_eq!(speculative.tokens, PROMPT);
         assert_eq!(speculative.decoder.state.tokens, PROMPT);
+        assert_eq!(speculative.decoder.batches, 0);
+        assert_eq!(stats.draft_tokens_proposed, 4);
         assert_eq!(stats.draft_tokens_accepted, 0);
-        assert_eq!(stats.rollback_restores, 1);
+        assert_eq!(stats.draft_tokens_verified, 1);
+        assert_eq!(stats.target_evaluations, 0);
+        assert_eq!(stats.rollback_restores, 0);
         assert_eq!(sampler.draws, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_suffix_leading_mismatch_evaluates_only_the_correction() -> Result<()> {
+        let mut speculative = runtime(8)?;
+        let mut sampler = ScriptSampler {
+            script: vec![3, 1],
+            ..ScriptSampler::default()
+        };
+        let (completion, stats) = speculative.generate_sampled_speculative_with_gate_until(
+            &PROMPT,
+            &Generation {
+                max_tokens: 4,
+                stop_tokens: vec![1],
+            },
+            Prefill::default(),
+            suffix()?,
+            AdaptiveGateConfig {
+                warmup_rounds: 1,
+                ..AdaptiveGateConfig::default()
+            },
+            &Cancellation::default(),
+            None,
+            &mut sampler,
+            |token| {
+                assert_eq!(token, 3);
+                Ok(())
+            },
+        )?;
+        assert_eq!(completion.finish, Finish::Stop);
+        assert_eq!(completion.generated_tokens, 1);
+        assert_eq!(speculative.decoder.batches, 0);
+        assert_eq!(stats.draft_tokens_proposed, 4);
+        assert_eq!(stats.draft_tokens_verified, 1);
+        assert_eq!(stats.target_evaluations, 1);
+        assert_eq!(stats.correction_tokens, 1);
+        assert_eq!(stats.rollback_restores, 0);
+        assert_eq!(stats.replay_steps, 0);
+        assert_eq!(sampler.draws, 2);
+        assert_eq!(speculative.decoder.state.tokens, speculative.tokens);
+        assert_eq!(speculative.tokens.last(), Some(&3));
         Ok(())
     }
 
@@ -1742,6 +1841,79 @@ mod tests {
     }
 
     #[test]
+    fn folded_leading_draw_skips_the_tile_after_an_accepted_prefix() -> Result<()> {
+        for stopped in [false, true] {
+            let limits = Limits {
+                context_tokens: 64,
+                checkpoints: 0,
+                checkpoint_bytes: 1024,
+            };
+            let mut ordinary = Runtime::new(FoldedBatchControl::new(0), limits)?;
+            let mut folded = Runtime::new(FoldedBatchControl::new(8), limits)?;
+            let mut expected_sampler = ScriptSampler {
+                script: vec![0, 1, 2, 0, 3, 2],
+                ..ScriptSampler::default()
+            };
+            let mut actual_sampler = expected_sampler.clone();
+            let options = Generation {
+                max_tokens: 6,
+                stop_tokens: if stopped { vec![3] } else { Vec::new() },
+            };
+            let mut expected = Vec::new();
+            let mut actual = Vec::new();
+            let expected_completion = ordinary.generate_sampled_until(
+                &PROMPT,
+                &options,
+                Prefill::default(),
+                &Cancellation::default(),
+                None,
+                &mut expected_sampler,
+                |token| {
+                    expected.push(token);
+                    Ok(())
+                },
+            )?;
+            let (completion, stats) = folded.generate_sampled_speculative_with_gate_until(
+                &PROMPT,
+                &options,
+                Prefill::default(),
+                suffix()?,
+                AdaptiveGateConfig {
+                    warmup_rounds: 2,
+                    initial_verify_to_serial_ratio: 4.5,
+                    ..AdaptiveGateConfig::default()
+                },
+                &Cancellation::default(),
+                None,
+                &mut actual_sampler,
+                |token| {
+                    actual.push(token);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(completion, expected_completion);
+            assert_eq!(actual, expected);
+            assert_eq!(actual_sampler.draws, expected_sampler.draws);
+            assert_eq!(actual_sampler.observed, expected_sampler.observed);
+            assert_eq!(folded.logits, ordinary.logits);
+            assert_eq!(folded.decoder.kv_state, ordinary.decoder.kv_state);
+            assert_eq!(
+                folded.decoder.recurrent_state,
+                ordinary.decoder.recurrent_state
+            );
+            assert_eq!(folded.decoder.folded_blocks, 1);
+            assert_eq!(folded.decoder.flushes, 1);
+            assert_eq!(stats.draft_tokens_proposed, 6);
+            assert_eq!(stats.draft_tokens_verified, 5);
+            assert_eq!(stats.target_evaluations, completion.generated_tokens);
+            assert_eq!(stats.correction_tokens, u64::from(!stopped));
+            assert!(!folded.decoder.has_pending_folded_verification());
+            assert_width_accounting(&stats, actual.len());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn folded_adaptive_gate_pauses_low_acceptance_prose_into_serial_burst() -> Result<()> {
         let limits = Limits {
             context_tokens: 128,
@@ -1757,7 +1929,7 @@ mod tests {
         spec.block_delay = Duration::from_micros(900);
         let mut gated = Runtime::new(spec, limits)?;
 
-        let script = vec![3, 1, 2, 3, 2, 1, 3, 2, 1, 0, 3, 2, 1, 0, 2, 3, 1, 2, 0, 1];
+        let script = vec![0, 3, 2, 3, 2, 1, 3, 2, 1, 0, 3, 2, 1, 0, 2, 3, 1, 2, 0, 1];
         let mut exp_sampler = ScriptSampler {
             script,
             ..ScriptSampler::default()
@@ -1769,7 +1941,7 @@ mod tests {
         };
         let gate_cfg = AdaptiveGateConfig {
             enabled: true,
-            warmup_rounds: 2,
+            warmup_rounds: 1,
             smoothing: 0.5,
             initial_verify_to_serial_ratio: 2.5,
             break_even_margin: 1.0,

@@ -201,7 +201,14 @@ fn sampled_suffix_stops_inside_a_quantized_tile_without_committing_the_suffix() 
             );
             assert_eq!(completion.generated_tokens, stop);
             assert_eq!(stats.draft_tokens_proposed, 8);
-            assert!(stats.target_evaluations >= 8);
+            if stop == 0 {
+                assert_eq!(stats.draft_tokens_verified, 1);
+                assert_eq!(stats.target_evaluations, 0);
+                assert_eq!(stats.rollback_restores, 0);
+            } else {
+                assert_eq!(stats.draft_tokens_verified, 8);
+                assert!(stats.target_evaluations >= 8);
+            }
             assert_eq!(actual_sampler.position, expected_sampler.position);
             assert_eq!(actual.tokens(), expected.tokens());
             assert_eq!(

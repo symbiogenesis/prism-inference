@@ -106,6 +106,7 @@ fn parse_speculative_max_draft(value: &serde_json::Value) -> Result<Option<usize
     Ok(Some(n_max))
 }
 
+#[cfg(test)]
 pub(crate) fn parse_canonical_request(
     value: &serde_json::Value,
     has_multi_rank: bool,

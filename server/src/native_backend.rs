@@ -1008,9 +1008,7 @@ fn validate_canonical_residual_projection(
     {
         return Err(NativeBackendError::Schema);
     }
-    if entry.threshold.is_some()
-        && (profile.residual_projection_is_v2 || profile.placement == Placement::Vulkan)
-    {
+    if entry.threshold.is_some() && profile.residual_projection_is_v2 {
         return Err(NativeBackendError::Schema);
     }
     if let Some(tau) = entry.threshold

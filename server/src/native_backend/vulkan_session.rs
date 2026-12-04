@@ -38,6 +38,7 @@ mod platform {
             Model,
             lora::{
                 MultiRankAdapter, MultiRankPolicy, ResidualProjection, ResidualProjectionConfig,
+                ResidualSteeringBundle,
             },
             swift,
         },
@@ -221,6 +222,12 @@ mod platform {
                 .map_err(|_| runtime_invalid("Vulkan batched executor borrow conflict"))?;
             Decoder::restore(&mut inner.executor, checkpoint)
         }
+
+        fn reserve_request(&mut self, prompt_tokens: usize, max_tokens: usize) {
+            if let Ok(mut inner) = self.shared.try_borrow_mut() {
+                Decoder::reserve_request(&mut inner.executor, prompt_tokens, max_tokens);
+            }
+        }
     }
 
     impl VulkanBatchedDecoder {
@@ -313,6 +320,8 @@ mod platform {
         secondary_adapter_identity: Option<Arc<str>>,
         secondary_adapter_max_rank: Option<u16>,
         residual_projection_sha256: Option<Arc<str>>,
+        residual_projection_is_v2: bool,
+        residual_projection_default_norm_preserving: bool,
         layer_count: usize,
         chat: SwiftChatSession,
         vocabulary: Vocabulary,
@@ -432,7 +441,12 @@ mod platform {
                     }
                     None => (None, None, None),
                 };
-            let (residual_model, residual_projection_sha256) = match residual_projection {
+            let (
+                residual_model,
+                residual_projection_sha256,
+                residual_projection_is_v2,
+                residual_projection_default_norm_preserving,
+            ) = match residual_projection {
                 Some(spec) => {
                     let loaded = ResidualProjection::from_file_verified_auto(
                         spec.path,
@@ -441,15 +455,14 @@ mod platform {
                         embedding_dim,
                         layer_count,
                     )?;
-                    if loaded.is_bundle_v2() {
-                        return Err(runtime_invalid(
-                            "Vulkan backend does not support v2 residual steering bundles",
-                        ));
-                    }
+                    let is_v2 = loaded.is_bundle_v2();
+                    let default_np = loaded
+                        .bundle()
+                        .is_some_and(ResidualSteeringBundle::default_norm_preserving);
                     let sha = Arc::from(loaded.raw_sha256());
-                    (Some(loaded), Some(sha))
+                    (Some(loaded), Some(sha), is_v2, default_np)
                 }
-                None => (None, None),
+                None => (None, None, false, false),
             };
 
             let runtime_checkpoints = if prompt_reuse == PromptReuse::Disabled {
@@ -464,6 +477,8 @@ mod platform {
                 secondary_adapter_identity,
                 secondary_adapter_max_rank,
                 residual_projection_sha256,
+                residual_projection_is_v2,
+                residual_projection_default_norm_preserving,
                 layer_count,
                 chat,
                 vocabulary,
@@ -511,6 +526,8 @@ mod platform {
         ) -> Result<VulkanPreparedChat, Rejection> {
             let has_multi_rank = self.secondary_adapter_identity.is_some();
             let has_residual_projection = self.residual_projection_sha256.is_some();
+            let residual_default_np = self.residual_projection_default_norm_preserving;
+            let residual_is_v2 = self.residual_projection_is_v2;
             let mut prepared = None;
             let admitted = pending.admit_with_context(self.context_tokens, |body| {
                 if self.is_faulted() {
@@ -518,15 +535,18 @@ mod platform {
                 }
                 let value: serde_json::Value =
                     serde_json::from_slice(body).map_err(|_| Rejection::ChatSchema)?;
-                let request = crate::native_swift::parse_canonical_request(
+                let request = crate::native_swift::parse_canonical_request_with_residual_defaults(
                     &value,
                     has_multi_rank,
                     has_residual_projection,
+                    residual_default_np,
+                    residual_is_v2,
                 )?;
                 validate_multi_rank_scale(has_multi_rank, request.multi_rank_scale)
                     .map_err(|_| Rejection::ChatSchema)?;
                 let residual_projection = validate_residual_projection_option(
                     has_residual_projection,
+                    residual_is_v2,
                     self.layer_count,
                     request.residual_projection,
                 )
@@ -596,6 +616,7 @@ mod platform {
             )?;
             let prepared_rp = validate_residual_projection_option(
                 self.residual_projection_sha256.is_some(),
+                self.residual_projection_is_v2,
                 self.layer_count,
                 prepared.residual_projection,
             )?;
@@ -620,6 +641,13 @@ mod platform {
                     self.layer_count,
                     prompt_reuse,
                 )?;
+                let saved_turn = runtime
+                    .decoder()
+                    .shared
+                    .try_borrow()
+                    .map_err(|_| runtime_invalid("Vulkan executor borrow conflict"))?
+                    .executor
+                    .decode_turn_state();
                 let vocabulary = &self.vocabulary;
                 let consume = |token| {
                     emit_decoded_token(
@@ -630,7 +658,7 @@ mod platform {
                         &mut emit,
                     )
                 };
-                runtime.generate_sampled_until_with_timings(
+                let gen_res = runtime.generate_sampled_until_with_timings(
                     &prepared.tokens,
                     &options,
                     Prefill {
@@ -641,7 +669,22 @@ mod platform {
                     &mut self.sampler,
                     timings,
                     consume,
-                )
+                );
+                let mut inner = runtime
+                    .decoder()
+                    .shared
+                    .try_borrow_mut()
+                    .map_err(|_| runtime_invalid("Vulkan executor borrow conflict"))?;
+                match gen_res {
+                    Ok(completion) => {
+                        inner.executor.finish_decode_turn();
+                        Ok(completion)
+                    }
+                    Err(err) => {
+                        inner.executor.restore_decode_turn_state(saved_turn);
+                        Err(err)
+                    }
+                }
             })?;
 
             self.delivery_fault = true;
@@ -670,7 +713,7 @@ mod platform {
                 daisyrose_adapter_sha256: self.secondary_adapter_identity.clone(),
                 daisyrose_adapter_max_rank: self.secondary_adapter_max_rank,
                 residual_projection: self.residual_projection_sha256.is_some(),
-                residual_projection_is_v2: false,
+                residual_projection_is_v2: self.residual_projection_is_v2,
                 residual_projection_sha256: self.residual_projection_sha256.clone(),
                 vision: false,
                 image_max_tokens: None,
@@ -872,6 +915,7 @@ mod platform {
                 prepared_mr,
                 inner.executor.residual_projection_config(),
                 prepared_rp,
+                inner.executor.residual_projection_is_v2(),
                 layer_count,
                 prompt_reuse,
             )?
@@ -904,7 +948,8 @@ mod platform {
         multi_rank_scale: Option<f32>,
         reuse: PromptReuse,
     ) -> RuntimeResult<AdapterScaleAction> {
-        match decide_all_adapters_action(current_mr, multi_rank_scale, None, None, 0, reuse)? {
+        match decide_all_adapters_action(current_mr, multi_rank_scale, None, None, false, 0, reuse)?
+        {
             AllAdaptersAction::Reuse => Ok(AdapterScaleAction::Reuse),
             AllAdaptersAction::Reset {
                 multi_rank_scale: update_scale,
@@ -918,6 +963,7 @@ mod platform {
         multi_rank_scale: Option<f32>,
         current_rp: Option<ResidualProjectionConfig>,
         residual_config: Option<ResidualProjectionConfig>,
+        residual_is_v2: bool,
         layer_count: usize,
         reuse: PromptReuse,
     ) -> RuntimeResult<AllAdaptersAction> {
@@ -935,6 +981,7 @@ mod platform {
         };
         let normalized_rp = validate_residual_projection_option(
             current_rp.is_some(),
+            residual_is_v2,
             layer_count,
             residual_config,
         )?;
@@ -1124,6 +1171,7 @@ mod platform {
 
     fn validate_residual_projection_option(
         loaded: bool,
+        is_v2: bool,
         layer_count: usize,
         config: Option<ResidualProjectionConfig>,
     ) -> RuntimeResult<Option<ResidualProjectionConfig>> {
@@ -1131,9 +1179,9 @@ mod platform {
             (false, None) => Ok(None),
             (true, Some(cfg)) => {
                 let validated = cfg.validate(layer_count)?;
-                if validated.threshold.is_some() {
+                if is_v2 && validated.threshold.is_some() {
                     return Err(runtime_invalid(
-                        "Vulkan backend does not support residual projection threshold",
+                        "v2 residual steering bundle does not accept global threshold",
                     ));
                 }
                 Ok(Some(validated))

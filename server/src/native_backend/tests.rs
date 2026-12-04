@@ -1062,13 +1062,22 @@ fn canonical_residual_projection_validates_and_reads_back_in_models() -> TestRes
         json!({"scale": 1.0, "norm_preserving": false})
     );
 
-    let vulkan_profile = ModelProfile {
+    let vulkan_v1_profile = ModelProfile {
         placement: Placement::Vulkan,
         residual_projection: true,
         residual_projection_is_v2: false,
         residual_projection_sha256: Some(Arc::from(rp_sha.as_str())),
         ..ModelProfile::default()
     };
+    let vulkan_v2_profile = ModelProfile {
+        residual_projection_is_v2: true,
+        ..vulkan_v1_profile.clone()
+    };
+    let vk_v2_reply = vulkan_v2_profile.readiness(17);
+    assert_eq!(
+        vk_v2_reply["data"][0]["residual_projection_is_v2"],
+        json!(true)
+    );
     for tau in [0.0, 0.75] {
         value["residual_projection"] = json!({"scale": 1.0, "threshold": tau});
         let tau_bytes = serde_json::to_vec(&value)?;
@@ -1077,8 +1086,19 @@ fn canonical_residual_projection_validates_and_reads_back_in_models() -> TestRes
             Some(NativeBackendError::Schema)
         );
         assert_eq!(
-            parse_canonical_chat_for_profile(&tau_bytes, &vulkan_profile).err(),
+            parse_canonical_chat_for_profile(&tau_bytes, &vulkan_v2_profile).err(),
             Some(NativeBackendError::Schema)
+        );
+        let vk_v1_tau = parse_canonical_chat_for_profile(&tau_bytes, &vulkan_v1_profile)
+            .map_err(|e| format!("{e:?}"))?;
+        let vk_v1_roundtrip: Value = serde_json::from_slice(&vk_v1_tau.body)?;
+        assert_eq!(
+            vk_v1_roundtrip["residual_projection"],
+            json!({
+                "scale": 1.0,
+                "norm_preserving": false,
+                "threshold": tau
+            })
         );
     }
 
@@ -1086,7 +1106,7 @@ fn canonical_residual_projection_validates_and_reads_back_in_models() -> TestRes
         let observed = Observation::default();
         let mut worker =
             Worker::new(FakeEngine(observed.clone()), 42).map_err(|e| format!("{e:?}"))?;
-        for rejected_profile in [v2_profile, vulkan_profile] {
+        for rejected_profile in [v2_profile, vulkan_v2_profile] {
             worker.profile = rejected_profile;
             value["residual_projection"] = json!({"scale": 1.0, "threshold": 0.5});
             let bad_body = serde_json::to_vec(&value)?;

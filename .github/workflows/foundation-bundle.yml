@@ -75,7 +75,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
-          key: prism-runtime-v2-aarch64-pc-windows-msvc-bundle-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', 'src/**', 'server/**', 'tools/**', 'tests/**', 'scripts/**', 'tools/source-sanity/src/bin/prism-foundation-shards.rs', 'rustfmt.toml', 'rust-toolchain.toml') }}-content-v1
+          key: prism-runtime-v2-aarch64-pc-windows-msvc-bundle-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'src/**', 'server/**', 'tools/**', 'tests/**', 'examples/**', 'scripts/**', 'tools/source-sanity/src/bin/prism-foundation-shards.rs', 'clippy.toml', 'rustfmt.toml', 'rust-toolchain.toml') }}-content-v1
           restore-keys: |
             prism-runtime-v2-aarch64-pc-windows-msvc-bundle-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-
             prism-runtime-v2-aarch64-pc-windows-msvc-build-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-
@@ -94,7 +94,7 @@ jobs:
           "PRISM_VERSION=$version" >> $env:GITHUB_ENV
           "PRISM_RELEASE_CHECK=$releaseCheck" >> $env:GITHUB_ENV
           "PRISM_CI_COMMAND=$(Join-Path $tools 'prism-ci-command.exe')" >> $env:GITHUB_ENV
-      - name: Check final source policies and analyzers without the full correctness suite
+      - name: Fetch locked Cargo downloads
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
@@ -104,6 +104,24 @@ jobs:
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
           $command = $env:PRISM_CI_COMMAND
           & $command --label bundle-locked-fetch -- cargo +nightly-2026-11-09 fetch --manifest-path $manifest --locked
+      - name: Save locked Cargo downloads
+        if: ${{ success() && steps.downloads-cache.outcome == 'success' && steps.downloads-cache.outputs.cache-primary-key != '' && steps.downloads-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: ${{ steps.downloads-cache.outputs.cache-primary-key }}
+      - name: Check final source policies and analyzers without the full correctness suite
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
+          $command = $env:PRISM_CI_COMMAND
           & $command --label bundle-efficiency-receipt-controls --expect-rust-test-count 6 -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline -p prism-source-sanity --features inference-efficiency --bin prism-inference-efficiency
           & $command --label bundle-release-check-controls --expect-rust-test-count 8 -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline -p prism-source-sanity --bin prism-release-check
           & $command --label bundle-source-format -- cargo +nightly-2026-11-09 fmt --manifest-path $manifest --all -- --check
@@ -183,17 +201,8 @@ jobs:
             ${{ env.PRISM_CHECK_EVIDENCE }}/command-results.json
             ${{ env.PRISM_CHECK_EVIDENCE }}/*.failure.log
           if-no-files-found: warn
-      - name: Save locked Cargo downloads
-        if: ${{ !cancelled() && steps.downloads-cache.outcome == 'success' && steps.downloads-cache.outputs.cache-primary-key != '' && steps.downloads-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        continue-on-error: true
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-          key: ${{ steps.downloads-cache.outputs.cache-primary-key }}
       - name: Save ARM64 release-bundle target artifacts
-        if: ${{ !cancelled() && steps.target-cache.outcome == 'success' && steps.target-cache.outputs.cache-primary-key != '' && steps.target-cache.outputs.cache-hit != 'true' }}
+        if: ${{ success() && steps.target-cache.outcome == 'success' && steps.target-cache.outputs.cache-primary-key != '' && steps.target-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:

@@ -404,6 +404,7 @@ jobs:
           set -euo pipefail
           rustup target add --toolchain nightly-2026-11-09-aarch64-unknown-linux-gnu x86_64-pc-windows-msvc
           cargo +nightly-2026-11-09 check --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" --workspace --all-targets --locked
+          cargo +nightly-2026-11-09 check --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" --locked --offline --workspace --features parallel-rows --all-targets
           cargo +nightly-2026-11-09 check --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" --workspace --all-targets --locked --target x86_64-pc-windows-msvc
           cargo +nightly-2026-11-09 check --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" -p prism-inference --lib --tests --no-default-features --locked
   source-checks:

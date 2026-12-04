@@ -3074,7 +3074,7 @@ mod tests {
                     .iter()
                     .all(|value| value.to_bits() == 0.25_f32.to_bits())
             );
-            assert_eq!(carry_state, [] as [f32; 0]);
+            assert_eq!(carry_state.len(), 0);
         }
         Ok(())
     }

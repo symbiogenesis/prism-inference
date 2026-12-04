@@ -12,7 +12,7 @@ use bonsai_native_hash::Hasher;
 
 use crate::{Error, ProjectionKernelPath};
 
-const SPIRV_MAGIC: u32 = 0x0723_0203;
+// Explicit SPIR-V 1.6 version word (matches spirv::MAJOR_VERSION = 1, spirv::MINOR_VERSION = 6).
 const SPIRV_VERSION_1_6: u32 = 0x0001_0600;
 const WORKGROUP_X: u32 = 64;
 const RMS_NORM_VEC4_WG_X: u32 = 256;
@@ -22,138 +22,41 @@ const MAX_RMS_NORM_VEC4_CHUNKS: usize = 8;
 /// and [`add_rms_norm_vec4_f32_with_subgroup`] (`256` threads * `4` lanes * `8` chunks = `8192`).
 pub const MAX_RMS_NORM_VEC4_DIM: usize = 8192;
 
-const OP_EXTENSION: u16 = 10;
-const OP_EXT_INST_IMPORT: u16 = 11;
-const OP_EXT_INST: u16 = 12;
-const OP_MEMORY_MODEL: u16 = 14;
-const OP_ENTRY_POINT: u16 = 15;
-const OP_EXECUTION_MODE: u16 = 16;
-const OP_CAPABILITY: u16 = 17;
-const OP_TYPE_VOID: u16 = 19;
-const OP_TYPE_BOOL: u16 = 20;
-const OP_TYPE_INT: u16 = 21;
-const OP_TYPE_FLOAT: u16 = 22;
-const OP_TYPE_VECTOR: u16 = 23;
-const OP_TYPE_ARRAY: u16 = 28;
-const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
-const OP_TYPE_STRUCT: u16 = 30;
-const OP_TYPE_POINTER: u16 = 32;
-const OP_TYPE_FUNCTION: u16 = 33;
-const OP_CONSTANT: u16 = 43;
-const OP_FUNCTION: u16 = 54;
-const OP_FUNCTION_END: u16 = 56;
-const OP_VARIABLE: u16 = 59;
-const OP_LOAD: u16 = 61;
-const OP_STORE: u16 = 62;
-const OP_ACCESS_CHAIN: u16 = 65;
-const OP_DECORATE: u16 = 71;
-const OP_MEMBER_DECORATE: u16 = 72;
-const OP_COMPOSITE_CONSTRUCT: u16 = 80;
-const OP_COMPOSITE_EXTRACT: u16 = 81;
-const OP_CONVERT_F_TO_S: u16 = 110;
-const OP_CONVERT_S_TO_F: u16 = 111;
-const OP_CONVERT_U_TO_F: u16 = 112;
-const OP_F_CONVERT: u16 = 115;
-const OP_BITCAST: u16 = 124;
-const OP_I_ADD: u16 = 128;
-const OP_F_ADD: u16 = 129;
-const OP_I_SUB: u16 = 130;
-const OP_F_SUB: u16 = 131;
-const OP_I_MUL: u16 = 132;
-const OP_F_MUL: u16 = 133;
-const OP_U_DIV: u16 = 134;
-const OP_F_DIV: u16 = 136;
-const OP_LOGICAL_OR: u16 = 166;
-const OP_LOGICAL_AND: u16 = 167;
-const OP_SELECT: u16 = 169;
-const OP_I_EQUAL: u16 = 170;
-const OP_I_NOT_EQUAL: u16 = 171;
-const OP_U_GREATER_THAN_EQUAL: u16 = 174;
-const OP_U_LESS_THAN: u16 = 176;
-const OP_F_ORD_EQUAL: u16 = 180;
-const OP_F_ORD_LESS_THAN: u16 = 184;
-const OP_F_ORD_GREATER_THAN: u16 = 186;
-const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
-const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
-const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
-const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
-const OP_BITWISE_OR: u16 = 197;
-const OP_BITWISE_XOR: u16 = 198;
-const OP_BITWISE_AND: u16 = 199;
-const OP_CONTROL_BARRIER: u16 = 224;
-const OP_PHI: u16 = 245;
-const OP_LOOP_MERGE: u16 = 246;
-const OP_SELECTION_MERGE: u16 = 247;
-const OP_LABEL: u16 = 248;
-const OP_BRANCH: u16 = 249;
-const OP_BRANCH_CONDITIONAL: u16 = 250;
-const OP_RETURN: u16 = 253;
-const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
-const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u16 = 346;
-const OP_S_DOT: u16 = 4450;
-const OP_TYPE_COOPERATIVE_MATRIX_KHR: u16 = 4456;
-const OP_COOPERATIVE_MATRIX_LOAD_KHR: u16 = 4457;
-const OP_COOPERATIVE_MATRIX_STORE_KHR: u16 = 4458;
-const OP_COOPERATIVE_MATRIX_MUL_ADD_KHR: u16 = 4459;
-const OP_COOPERATIVE_MATRIX_LENGTH_KHR: u16 = 4460;
+trait SpirvWord {
+    fn word(self) -> u32;
+}
 
-const CAPABILITY_SHADER: u32 = 1;
-const CAPABILITY_FLOAT16: u32 = 9;
-const CAPABILITY_FLOAT64: u32 = 10;
-const CAPABILITY_INT64: u32 = 11;
-const CAPABILITY_GROUP_NON_UNIFORM: u32 = 61;
-const CAPABILITY_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
-const CAPABILITY_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
-const CAPABILITY_VULKAN_MEMORY_MODEL: u32 = 5345;
-const CAPABILITY_DOT_PRODUCT_INPUT_4X8_BIT_PACKED: u32 = 6018;
-const CAPABILITY_DOT_PRODUCT: u32 = 6019;
-const CAPABILITY_COOPERATIVE_MATRIX_KHR: u32 = 6022;
+macro_rules! impl_spirv_word {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl SpirvWord for $ty {
+                #[expect(
+                    clippy::as_conversions,
+                    reason = "spirv repr(u32) enum does not implement Into<u32>"
+                )]
+                fn word(self) -> u32 {
+                    self as u32
+                }
+            }
+        )+
+    };
+}
 
-const GLSL_FABS: u32 = 4;
-const GLSL_FLOOR: u32 = 8;
-const GLSL_EXP: u32 = 27;
-const GLSL_LOG: u32 = 28;
-const GLSL_SQRT: u32 = 31;
-const GLSL_SMIN: u32 = 39;
-const GLSL_FMAX: u32 = 40;
-const GLSL_SMAX: u32 = 42;
-const GLSL_FMA: u32 = 50;
-const GLSL_UNPACK_HALF_2X16: u32 = 62;
-
-const EXEC_MODEL_GL_COMPUTE: u32 = 5;
-const EXEC_MODE_LOCAL_SIZE: u32 = 17;
-const ADDRESSING_LOGICAL: u32 = 0;
-const MEMORY_MODEL_GLSL450: u32 = 1;
-const MEMORY_MODEL_VULKAN: u32 = 3;
-const MEMORY_OPERAND_NON_PRIVATE_POINTER: u32 = 0x20;
-const COOP_MATRIX_USE_A: u32 = 0;
-const COOP_MATRIX_USE_B: u32 = 1;
-const COOP_MATRIX_USE_ACCUMULATOR: u32 = 2;
-const COOP_MATRIX_LAYOUT_ROW_MAJOR: u32 = 0;
-
-const STORAGE_INPUT: u32 = 1;
-const STORAGE_WORKGROUP: u32 = 4;
-const STORAGE_FUNCTION: u32 = 7;
-const STORAGE_PUSH_CONSTANT: u32 = 9;
-const STORAGE_STORAGE_BUFFER: u32 = 12;
-
-const DECORATION_BLOCK: u32 = 2;
-const DECORATION_ARRAY_STRIDE: u32 = 6;
-const DECORATION_BUILT_IN: u32 = 11;
-const DECORATION_NON_WRITABLE: u32 = 24;
-const DECORATION_BINDING: u32 = 33;
-const DECORATION_DESCRIPTOR_SET: u32 = 34;
-const DECORATION_OFFSET: u32 = 35;
-const DECORATION_NO_CONTRACTION: u32 = 42;
-
-const BUILTIN_WORKGROUP_ID: u32 = 26;
-const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
-const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
-
-const SCOPE_WORKGROUP: u32 = 2;
-const SCOPE_SUBGROUP: u32 = 3;
-const SEMANTICS_ACQUIRE_RELEASE_WORKGROUP: u32 = 0x108;
-const PACKED_FORMAT_4X8_BIT: u32 = 0;
+impl_spirv_word!(
+    spirv::AddressingModel,
+    spirv::BuiltIn,
+    spirv::Capability,
+    spirv::CooperativeMatrixLayout,
+    spirv::CooperativeMatrixUse,
+    spirv::Decoration,
+    spirv::ExecutionMode,
+    spirv::ExecutionModel,
+    spirv::GlslStd450Op,
+    spirv::MemoryModel,
+    spirv::PackedVectorFormat,
+    spirv::Scope,
+    spirv::StorageClass,
+);
 
 #[derive(Clone, Copy)]
 enum ElemType {
@@ -173,7 +76,7 @@ enum AccessMode {
 struct ShaderBuilder {
     next_id: u32,
     use_subgroup_shuffle: bool,
-    memory_model_kind: u32,
+    memory_model_kind: spirv::MemoryModel,
     capabilities: Vec<u32>,
     extensions: Vec<u32>,
     ext_inst_imports: Vec<u32>,
@@ -245,10 +148,31 @@ struct ShaderBuilder {
     wid_var: Option<u32>,
 }
 
-fn push_inst(out: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
-    let words = u32::try_from(operands.len() + 1).unwrap_or(1);
-    out.push((words << 16) | u32::from(opcode));
+fn try_push_inst(out: &mut Vec<u32>, op: spirv::Op, operands: &[u32]) -> Result<(), Error> {
+    let opcode = u16::try_from(u32::from(op))
+        .map_err(|_| Error::InvalidInput(format!("SPIR-V opcode {op:?} exceeds u16 range")))?;
+    let word_count = operands
+        .len()
+        .checked_add(1)
+        .and_then(|count| u16::try_from(count).ok())
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "SPIR-V instruction {op:?} word count exceeds u16::MAX ({} operands)",
+                operands.len()
+            ))
+        })?;
+    out.push((u32::from(word_count) << 16) | u32::from(opcode));
     out.extend_from_slice(operands);
+    Ok(())
+}
+
+fn push_inst(out: &mut Vec<u32>, op: spirv::Op, operands: &[u32]) {
+    if try_push_inst(out, op, operands).is_err() {
+        // Fail closed: emit a zero-word-count sentinel without operands so
+        // `validate_spirv_module` rejects the module instead of silently
+        // truncating a >16-bit word count or decoding operands as instructions.
+        out.push(0);
+    }
 }
 
 fn encode_string(text: &str) -> Vec<u32> {
@@ -280,7 +204,7 @@ impl ShaderBuilder {
         let mut this = Self {
             next_id: 1,
             use_subgroup_shuffle,
-            memory_model_kind: MEMORY_MODEL_GLSL450,
+            memory_model_kind: spirv::MemoryModel::GLSL450,
             capabilities: Vec::new(),
             extensions: Vec::new(),
             ext_inst_imports: Vec::new(),
@@ -347,29 +271,33 @@ impl ShaderBuilder {
             wid_var: None,
         };
 
-        push_inst(&mut this.capabilities, OP_CAPABILITY, &[CAPABILITY_SHADER]);
+        push_inst(
+            &mut this.capabilities,
+            spirv::Op::Capability,
+            &[spirv::Capability::Shader.word()],
+        );
         if use_subgroup_shuffle {
             push_inst(
                 &mut this.capabilities,
-                OP_CAPABILITY,
-                &[CAPABILITY_GROUP_NON_UNIFORM],
+                spirv::Op::Capability,
+                &[spirv::Capability::GroupNonUniform.word()],
             );
             push_inst(
                 &mut this.capabilities,
-                OP_CAPABILITY,
-                &[CAPABILITY_GROUP_NON_UNIFORM_SHUFFLE],
+                spirv::Op::Capability,
+                &[spirv::Capability::GroupNonUniformShuffle.word()],
             );
         }
         if use_sdot {
             push_inst(
                 &mut this.capabilities,
-                OP_CAPABILITY,
-                &[CAPABILITY_DOT_PRODUCT],
+                spirv::Op::Capability,
+                &[spirv::Capability::DotProduct.word()],
             );
             push_inst(
                 &mut this.capabilities,
-                OP_CAPABILITY,
-                &[CAPABILITY_DOT_PRODUCT_INPUT_4X8_BIT_PACKED],
+                spirv::Op::Capability,
+                &[spirv::Capability::DotProductInput4x8BitPacked.word()],
             );
         }
 
@@ -377,11 +305,18 @@ impl ShaderBuilder {
         this.glsl_id = glsl_id;
         let mut ext_import = vec![glsl_id];
         ext_import.extend(encode_string("GLSL.std.450"));
-        push_inst(&mut this.ext_inst_imports, OP_EXT_INST_IMPORT, &ext_import);
+        push_inst(
+            &mut this.ext_inst_imports,
+            spirv::Op::ExtInstImport,
+            &ext_import,
+        );
         push_inst(
             &mut this.memory_model,
-            OP_MEMORY_MODEL,
-            &[ADDRESSING_LOGICAL, MEMORY_MODEL_GLSL450],
+            spirv::Op::MemoryModel,
+            &[
+                spirv::AddressingModel::Logical.word(),
+                spirv::MemoryModel::GLSL450.word(),
+            ],
         );
 
         this.init_core_types();
@@ -390,7 +325,7 @@ impl ShaderBuilder {
         let fn_t = this.alloc_id();
         push_inst(
             &mut this.types_consts_globals,
-            OP_TYPE_FUNCTION,
+            spirv::Op::TypeFunction,
             &[fn_t, this.void_t],
         );
 
@@ -400,72 +335,93 @@ impl ShaderBuilder {
         this.current_label = entry_lbl;
         push_inst(
             &mut this.fn_header,
-            OP_FUNCTION,
-            &[this.void_t, main_id, 0, fn_t],
+            spirv::Op::Function,
+            &[
+                this.void_t,
+                main_id,
+                spirv::FunctionControl::NONE.bits(),
+                fn_t,
+            ],
         );
-        push_inst(&mut this.fn_header, OP_LABEL, &[entry_lbl]);
+        push_inst(&mut this.fn_header, spirv::Op::Label, &[entry_lbl]);
 
         (this, push_var)
     }
 
     fn init_core_types(&mut self) {
         self.void_t = self.alloc_id();
-        push_inst(&mut self.types_consts_globals, OP_TYPE_VOID, &[self.void_t]);
+        push_inst(
+            &mut self.types_consts_globals,
+            spirv::Op::TypeVoid,
+            &[self.void_t],
+        );
         self.bool_t = self.alloc_id();
-        push_inst(&mut self.types_consts_globals, OP_TYPE_BOOL, &[self.bool_t]);
+        push_inst(
+            &mut self.types_consts_globals,
+            spirv::Op::TypeBool,
+            &[self.bool_t],
+        );
         self.u32_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_INT,
+            spirv::Op::TypeInt,
             &[self.u32_t, 32, 0],
         );
         self.i32_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_INT,
+            spirv::Op::TypeInt,
             &[self.i32_t, 32, 1],
         );
         self.f32_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_FLOAT,
+            spirv::Op::TypeFloat,
             &[self.f32_t, 32],
         );
         self.vec2f32_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_VECTOR,
+            spirv::Op::TypeVector,
             &[self.vec2f32_t, self.f32_t, 2],
         );
         self.vec3u32_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_VECTOR,
+            spirv::Op::TypeVector,
             &[self.vec3u32_t, self.u32_t, 3],
         );
         self.uvec4_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_VECTOR,
+            spirv::Op::TypeVector,
             &[self.uvec4_t, self.u32_t, 4],
         );
         self.vec4f32_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_VECTOR,
+            spirv::Op::TypeVector,
             &[self.vec4f32_t, self.f32_t, 4],
         );
         self.ptr_input_vec3u32_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[self.ptr_input_vec3u32_t, STORAGE_INPUT, self.vec3u32_t],
+            spirv::Op::TypePointer,
+            &[
+                self.ptr_input_vec3u32_t,
+                spirv::StorageClass::Input.word(),
+                self.vec3u32_t,
+            ],
         );
         self.ptr_input_u32_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[self.ptr_input_u32_t, STORAGE_INPUT, self.u32_t],
+            spirv::Op::TypePointer,
+            &[
+                self.ptr_input_u32_t,
+                spirv::StorageClass::Input.word(),
+                self.u32_t,
+            ],
         );
     }
 
@@ -478,38 +434,59 @@ impl ShaderBuilder {
         for _ in 0..push_u32_count {
             operands.push(self.u32_t);
         }
-        push_inst(&mut self.types_consts_globals, OP_TYPE_STRUCT, &operands);
+        push_inst(
+            &mut self.types_consts_globals,
+            spirv::Op::TypeStruct,
+            &operands,
+        );
         push_inst(
             &mut self.annotations,
-            OP_DECORATE,
-            &[struct_t, DECORATION_BLOCK],
+            spirv::Op::Decorate,
+            &[struct_t, spirv::Decoration::Block.word()],
         );
         for idx in 0..push_u32_count {
             let idx_u32 = u32::try_from(idx).unwrap_or(0);
             push_inst(
                 &mut self.annotations,
-                OP_MEMBER_DECORATE,
-                &[struct_t, idx_u32, DECORATION_OFFSET, idx_u32 * 4],
+                spirv::Op::MemberDecorate,
+                &[
+                    struct_t,
+                    idx_u32,
+                    spirv::Decoration::Offset.word(),
+                    idx_u32 * 4,
+                ],
             );
         }
         let ptr_push_struct = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[ptr_push_struct, STORAGE_PUSH_CONSTANT, struct_t],
+            spirv::Op::TypePointer,
+            &[
+                ptr_push_struct,
+                spirv::StorageClass::PushConstant.word(),
+                struct_t,
+            ],
         );
         let ptr_push_u32 = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[ptr_push_u32, STORAGE_PUSH_CONSTANT, self.u32_t],
+            spirv::Op::TypePointer,
+            &[
+                ptr_push_u32,
+                spirv::StorageClass::PushConstant.word(),
+                self.u32_t,
+            ],
         );
         self.ptr_push_u32_t = Some(ptr_push_u32);
         let var_id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_VARIABLE,
-            &[ptr_push_struct, var_id, STORAGE_PUSH_CONSTANT],
+            spirv::Op::Variable,
+            &[
+                ptr_push_struct,
+                var_id,
+                spirv::StorageClass::PushConstant.word(),
+            ],
         );
         self.record_entry_interface(var_id);
         Some(var_id)
@@ -532,23 +509,23 @@ impl ShaderBuilder {
     }
 
     fn finish_with_local_size(mut self, local_size: [u32; 3]) -> Vec<u32> {
-        let mut ep = vec![EXEC_MODEL_GL_COMPUTE, self.main_fn_id];
+        let mut ep = vec![spirv::ExecutionModel::GLCompute.word(), self.main_fn_id];
         ep.extend(encode_string("main"));
         ep.extend(self.entry_interface.iter().copied());
-        push_inst(&mut self.entry_points, OP_ENTRY_POINT, &ep);
+        push_inst(&mut self.entry_points, spirv::Op::EntryPoint, &ep);
         push_inst(
             &mut self.execution_modes,
-            OP_EXECUTION_MODE,
+            spirv::Op::ExecutionMode,
             &[
                 self.main_fn_id,
-                EXEC_MODE_LOCAL_SIZE,
+                spirv::ExecutionMode::LocalSize.word(),
                 local_size[0],
                 local_size[1],
                 local_size[2],
             ],
         );
-        push_inst(&mut self.fn_body, OP_RETURN, &[]);
-        push_inst(&mut self.fn_body, OP_FUNCTION_END, &[]);
+        push_inst(&mut self.fn_body, spirv::Op::Return, &[]);
+        push_inst(&mut self.fn_body, spirv::Op::FunctionEnd, &[]);
 
         let mut words = Vec::with_capacity(
             5 + self.capabilities.len()
@@ -562,7 +539,7 @@ impl ShaderBuilder {
                 + self.fn_header.len()
                 + self.fn_body.len(),
         );
-        words.push(SPIRV_MAGIC);
+        words.push(spirv::MAGIC_NUMBER);
         words.push(SPIRV_VERSION_1_6);
         words.push(0);
         words.push(self.next_id);
@@ -590,7 +567,7 @@ impl ShaderBuilder {
         *map.entry(bits).or_insert_with(|| {
             let id = *next_id;
             *next_id += 1;
-            push_inst(types_consts_globals, OP_CONSTANT, &[ty, id, bits]);
+            push_inst(types_consts_globals, spirv::Op::Constant, &[ty, id, bits]);
             id
         })
     }
@@ -625,6 +602,17 @@ impl ShaderBuilder {
         )
     }
 
+    fn const_f16_zero(&mut self) -> u32 {
+        let f16_t = self.f16_type();
+        let id = self.alloc_id();
+        push_inst(
+            &mut self.types_consts_globals,
+            spirv::Op::Constant,
+            &[f16_t, id, 0],
+        );
+        id
+    }
+
     fn global_invocation_id(&mut self) -> u32 {
         if let Some(id) = self.gid_var {
             return id;
@@ -632,13 +620,21 @@ impl ShaderBuilder {
         let var = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_VARIABLE,
-            &[self.ptr_input_vec3u32_t, var, STORAGE_INPUT],
+            spirv::Op::Variable,
+            &[
+                self.ptr_input_vec3u32_t,
+                var,
+                spirv::StorageClass::Input.word(),
+            ],
         );
         push_inst(
             &mut self.annotations,
-            OP_DECORATE,
-            &[var, DECORATION_BUILT_IN, BUILTIN_GLOBAL_INVOCATION_ID],
+            spirv::Op::Decorate,
+            &[
+                var,
+                spirv::Decoration::BuiltIn.word(),
+                spirv::BuiltIn::GlobalInvocationId.word(),
+            ],
         );
         self.record_entry_interface(var);
         self.gid_var = Some(var);
@@ -652,13 +648,21 @@ impl ShaderBuilder {
         let var = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_VARIABLE,
-            &[self.ptr_input_vec3u32_t, var, STORAGE_INPUT],
+            spirv::Op::Variable,
+            &[
+                self.ptr_input_vec3u32_t,
+                var,
+                spirv::StorageClass::Input.word(),
+            ],
         );
         push_inst(
             &mut self.annotations,
-            OP_DECORATE,
-            &[var, DECORATION_BUILT_IN, BUILTIN_LOCAL_INVOCATION_ID],
+            spirv::Op::Decorate,
+            &[
+                var,
+                spirv::Decoration::BuiltIn.word(),
+                spirv::BuiltIn::LocalInvocationId.word(),
+            ],
         );
         self.record_entry_interface(var);
         self.lid_var = Some(var);
@@ -672,13 +676,21 @@ impl ShaderBuilder {
         let var = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_VARIABLE,
-            &[self.ptr_input_vec3u32_t, var, STORAGE_INPUT],
+            spirv::Op::Variable,
+            &[
+                self.ptr_input_vec3u32_t,
+                var,
+                spirv::StorageClass::Input.word(),
+            ],
         );
         push_inst(
             &mut self.annotations,
-            OP_DECORATE,
-            &[var, DECORATION_BUILT_IN, BUILTIN_WORKGROUP_ID],
+            spirv::Op::Decorate,
+            &[
+                var,
+                spirv::Decoration::BuiltIn.word(),
+                spirv::BuiltIn::WorkgroupId.word(),
+            ],
         );
         self.record_entry_interface(var);
         self.wid_var = Some(var);
@@ -690,11 +702,11 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[self.ptr_input_u32_t, ptr, builtin_var, comp_const],
         );
         let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.u32_t, val, ptr]);
+        push_inst(&mut self.fn_body, spirv::Op::Load, &[self.u32_t, val, ptr]);
         val
     }
 
@@ -707,13 +719,13 @@ impl ShaderBuilder {
                 let rt = self.alloc_id();
                 push_inst(
                     &mut self.types_consts_globals,
-                    OP_TYPE_RUNTIME_ARRAY,
+                    spirv::Op::TypeRuntimeArray,
                     &[rt, self.u32_t],
                 );
                 push_inst(
                     &mut self.annotations,
-                    OP_DECORATE,
-                    &[rt, DECORATION_ARRAY_STRIDE, 4],
+                    spirv::Op::Decorate,
+                    &[rt, spirv::Decoration::ArrayStride.word(), 4],
                 );
                 self.rt_u32_t = Some(rt);
                 rt
@@ -726,13 +738,13 @@ impl ShaderBuilder {
                 let rt = self.alloc_id();
                 push_inst(
                     &mut self.types_consts_globals,
-                    OP_TYPE_RUNTIME_ARRAY,
+                    spirv::Op::TypeRuntimeArray,
                     &[rt, f16_t],
                 );
                 push_inst(
                     &mut self.annotations,
-                    OP_DECORATE,
-                    &[rt, DECORATION_ARRAY_STRIDE, 2],
+                    spirv::Op::Decorate,
+                    &[rt, spirv::Decoration::ArrayStride.word(), 2],
                 );
                 self.rt_f16_t = Some(rt);
                 rt
@@ -744,13 +756,13 @@ impl ShaderBuilder {
                 let rt = self.alloc_id();
                 push_inst(
                     &mut self.types_consts_globals,
-                    OP_TYPE_RUNTIME_ARRAY,
+                    spirv::Op::TypeRuntimeArray,
                     &[rt, self.f32_t],
                 );
                 push_inst(
                     &mut self.annotations,
-                    OP_DECORATE,
-                    &[rt, DECORATION_ARRAY_STRIDE, 4],
+                    spirv::Op::Decorate,
+                    &[rt, spirv::Decoration::ArrayStride.word(), 4],
                 );
                 self.rt_f32_t = Some(rt);
                 rt
@@ -762,13 +774,13 @@ impl ShaderBuilder {
                 let rt = self.alloc_id();
                 push_inst(
                     &mut self.types_consts_globals,
-                    OP_TYPE_RUNTIME_ARRAY,
+                    spirv::Op::TypeRuntimeArray,
                     &[rt, self.uvec4_t],
                 );
                 push_inst(
                     &mut self.annotations,
-                    OP_DECORATE,
-                    &[rt, DECORATION_ARRAY_STRIDE, 16],
+                    spirv::Op::Decorate,
+                    &[rt, spirv::Decoration::ArrayStride.word(), 16],
                 );
                 self.rt_uvec4_t = Some(rt);
                 rt
@@ -780,13 +792,13 @@ impl ShaderBuilder {
                 let rt = self.alloc_id();
                 push_inst(
                     &mut self.types_consts_globals,
-                    OP_TYPE_RUNTIME_ARRAY,
+                    spirv::Op::TypeRuntimeArray,
                     &[rt, self.vec4f32_t],
                 );
                 push_inst(
                     &mut self.annotations,
-                    OP_DECORATE,
-                    &[rt, DECORATION_ARRAY_STRIDE, 16],
+                    spirv::Op::Decorate,
+                    &[rt, spirv::Decoration::ArrayStride.word(), 16],
                 );
                 self.rt_vec4f32_t = Some(rt);
                 rt
@@ -830,24 +842,28 @@ impl ShaderBuilder {
         let ptr_struct = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[ptr_struct, STORAGE_STORAGE_BUFFER, struct_t],
+            spirv::Op::TypePointer,
+            &[
+                ptr_struct,
+                spirv::StorageClass::StorageBuffer.word(),
+                struct_t,
+            ],
         );
         let var = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_VARIABLE,
-            &[ptr_struct, var, STORAGE_STORAGE_BUFFER],
+            spirv::Op::Variable,
+            &[ptr_struct, var, spirv::StorageClass::StorageBuffer.word()],
         );
         push_inst(
             &mut self.annotations,
-            OP_DECORATE,
-            &[var, DECORATION_DESCRIPTOR_SET, 0],
+            spirv::Op::Decorate,
+            &[var, spirv::Decoration::DescriptorSet.word(), 0],
         );
         push_inst(
             &mut self.annotations,
-            OP_DECORATE,
-            &[var, DECORATION_BINDING, binding],
+            spirv::Op::Decorate,
+            &[var, spirv::Decoration::Binding.word(), binding],
         );
         self.record_entry_interface(var);
         var
@@ -857,24 +873,24 @@ impl ShaderBuilder {
         let struct_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_STRUCT,
+            spirv::Op::TypeStruct,
             &[struct_t, rt_t],
         );
         push_inst(
             &mut self.annotations,
-            OP_DECORATE,
-            &[struct_t, DECORATION_BLOCK],
+            spirv::Op::Decorate,
+            &[struct_t, spirv::Decoration::Block.word()],
         );
         push_inst(
             &mut self.annotations,
-            OP_MEMBER_DECORATE,
-            &[struct_t, 0, DECORATION_OFFSET, 0],
+            spirv::Op::MemberDecorate,
+            &[struct_t, 0, spirv::Decoration::Offset.word(), 0],
         );
         if read_only {
             push_inst(
                 &mut self.annotations,
-                OP_MEMBER_DECORATE,
-                &[struct_t, 0, DECORATION_NON_WRITABLE],
+                spirv::Op::MemberDecorate,
+                &[struct_t, 0, spirv::Decoration::NonWritable.word()],
             );
         }
         struct_t
@@ -887,8 +903,8 @@ impl ShaderBuilder {
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_STORAGE_BUFFER, self.u32_t],
+            spirv::Op::TypePointer,
+            &[id, spirv::StorageClass::StorageBuffer.word(), self.u32_t],
         );
         self.ptr_sb_u32_t = Some(id);
         id
@@ -901,8 +917,8 @@ impl ShaderBuilder {
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_STORAGE_BUFFER, self.f32_t],
+            spirv::Op::TypePointer,
+            &[id, spirv::StorageClass::StorageBuffer.word(), self.f32_t],
         );
         self.ptr_sb_f32_t = Some(id);
         id
@@ -915,8 +931,8 @@ impl ShaderBuilder {
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_STORAGE_BUFFER, self.uvec4_t],
+            spirv::Op::TypePointer,
+            &[id, spirv::StorageClass::StorageBuffer.word(), self.uvec4_t],
         );
         self.ptr_sb_uvec4_t = Some(id);
         id
@@ -929,8 +945,12 @@ impl ShaderBuilder {
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_STORAGE_BUFFER, self.vec4f32_t],
+            spirv::Op::TypePointer,
+            &[
+                id,
+                spirv::StorageClass::StorageBuffer.word(),
+                self.vec4f32_t,
+            ],
         );
         self.ptr_sb_vec4f32_t = Some(id);
         id
@@ -941,20 +961,20 @@ impl ShaderBuilder {
         let arr_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_ARRAY,
+            spirv::Op::TypeArray,
             &[arr_t, self.f32_t, len_c],
         );
         let ptr_arr = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[ptr_arr, STORAGE_WORKGROUP, arr_t],
+            spirv::Op::TypePointer,
+            &[ptr_arr, spirv::StorageClass::Workgroup.word(), arr_t],
         );
         let var = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_VARIABLE,
-            &[ptr_arr, var, STORAGE_WORKGROUP],
+            spirv::Op::Variable,
+            &[ptr_arr, var, spirv::StorageClass::Workgroup.word()],
         );
         self.record_entry_interface(var);
         var
@@ -965,20 +985,20 @@ impl ShaderBuilder {
         let arr_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_ARRAY,
+            spirv::Op::TypeArray,
             &[arr_t, self.vec4f32_t, len_c],
         );
         let ptr_arr = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[ptr_arr, STORAGE_WORKGROUP, arr_t],
+            spirv::Op::TypePointer,
+            &[ptr_arr, spirv::StorageClass::Workgroup.word(), arr_t],
         );
         let var = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_VARIABLE,
-            &[ptr_arr, var, STORAGE_WORKGROUP],
+            spirv::Op::Variable,
+            &[ptr_arr, var, spirv::StorageClass::Workgroup.word()],
         );
         self.record_entry_interface(var);
         var
@@ -989,79 +1009,91 @@ impl ShaderBuilder {
         let arr_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_ARRAY,
+            spirv::Op::TypeArray,
             &[arr_t, self.uvec4_t, len_c],
         );
         let ptr_arr = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[ptr_arr, STORAGE_WORKGROUP, arr_t],
+            spirv::Op::TypePointer,
+            &[ptr_arr, spirv::StorageClass::Workgroup.word(), arr_t],
         );
         let var = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_VARIABLE,
-            &[ptr_arr, var, STORAGE_WORKGROUP],
+            spirv::Op::Variable,
+            &[ptr_arr, var, spirv::StorageClass::Workgroup.word()],
         );
         self.record_entry_interface(var);
         var
     }
 
-    fn add_capability(&mut self, cap: u32) {
-        push_inst(&mut self.capabilities, OP_CAPABILITY, &[cap]);
+    fn add_capability(&mut self, cap: spirv::Capability) {
+        push_inst(&mut self.capabilities, spirv::Op::Capability, &[cap.word()]);
     }
 
     fn add_extension(&mut self, name: &str) {
-        push_inst(&mut self.extensions, OP_EXTENSION, &encode_string(name));
+        push_inst(
+            &mut self.extensions,
+            spirv::Op::Extension,
+            &encode_string(name),
+        );
     }
 
     fn set_memory_model_vulkan(&mut self) {
-        self.add_capability(CAPABILITY_VULKAN_MEMORY_MODEL);
-        self.memory_model_kind = MEMORY_MODEL_VULKAN;
+        self.add_capability(spirv::Capability::VulkanMemoryModel);
+        self.memory_model_kind = spirv::MemoryModel::Vulkan;
         self.memory_model.clear();
         push_inst(
             &mut self.memory_model,
-            OP_MEMORY_MODEL,
-            &[ADDRESSING_LOGICAL, MEMORY_MODEL_VULKAN],
+            spirv::Op::MemoryModel,
+            &[
+                spirv::AddressingModel::Logical.word(),
+                spirv::MemoryModel::Vulkan.word(),
+            ],
         );
     }
 
     fn emit_non_private_load(&mut self, res_t: u32, ptr: u32) -> u32 {
         let val = self.alloc_id();
-        if self.memory_model_kind == MEMORY_MODEL_VULKAN {
+        if self.memory_model_kind == spirv::MemoryModel::Vulkan {
             push_inst(
                 &mut self.fn_body,
-                OP_LOAD,
-                &[res_t, val, ptr, MEMORY_OPERAND_NON_PRIVATE_POINTER],
+                spirv::Op::Load,
+                &[
+                    res_t,
+                    val,
+                    ptr,
+                    spirv::MemoryAccess::NON_PRIVATE_POINTER.bits(),
+                ],
             );
         } else {
-            push_inst(&mut self.fn_body, OP_LOAD, &[res_t, val, ptr]);
+            push_inst(&mut self.fn_body, spirv::Op::Load, &[res_t, val, ptr]);
         }
         val
     }
 
     fn emit_non_private_store(&mut self, ptr: u32, val: u32) {
-        if self.memory_model_kind == MEMORY_MODEL_VULKAN {
+        if self.memory_model_kind == spirv::MemoryModel::Vulkan {
             push_inst(
                 &mut self.fn_body,
-                OP_STORE,
-                &[ptr, val, MEMORY_OPERAND_NON_PRIVATE_POINTER],
+                spirv::Op::Store,
+                &[ptr, val, spirv::MemoryAccess::NON_PRIVATE_POINTER.bits()],
             );
         } else {
-            push_inst(&mut self.fn_body, OP_STORE, &[ptr, val]);
+            push_inst(&mut self.fn_body, spirv::Op::Store, &[ptr, val]);
         }
     }
 
     fn enable_fp16_storage_and_arith(&mut self) {
-        self.add_capability(CAPABILITY_FLOAT16);
-        self.add_capability(CAPABILITY_STORAGE_BUFFER_16BIT_ACCESS);
+        self.add_capability(spirv::Capability::Float16);
+        self.add_capability(spirv::Capability::StorageBuffer16BitAccess);
         let _ = self.f16_type();
     }
 
     fn enable_coopmat_khr(&mut self) {
         self.enable_fp16_storage_and_arith();
-        self.add_capability(CAPABILITY_COOPERATIVE_MATRIX_KHR);
+        self.add_capability(spirv::Capability::CooperativeMatrixKHR);
         self.add_extension("SPV_KHR_cooperative_matrix");
         self.set_memory_model_vulkan();
     }
@@ -1071,7 +1103,11 @@ impl ShaderBuilder {
             return id;
         }
         let id = self.alloc_id();
-        push_inst(&mut self.types_consts_globals, OP_TYPE_FLOAT, &[id, 16]);
+        push_inst(
+            &mut self.types_consts_globals,
+            spirv::Op::TypeFloat,
+            &[id, 16],
+        );
         self.f16_t = Some(id);
         id
     }
@@ -1084,8 +1120,8 @@ impl ShaderBuilder {
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_STORAGE_BUFFER, f16_t],
+            spirv::Op::TypePointer,
+            &[id, spirv::StorageClass::StorageBuffer.word(), f16_t],
         );
         self.ptr_sb_f16_t = Some(id);
         id
@@ -1099,8 +1135,8 @@ impl ShaderBuilder {
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_WORKGROUP, f16_t],
+            spirv::Op::TypePointer,
+            &[id, spirv::StorageClass::Workgroup.word(), f16_t],
         );
         self.ptr_wg_f16_t = Some(id);
         id
@@ -1112,20 +1148,20 @@ impl ShaderBuilder {
         let arr_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_ARRAY,
+            spirv::Op::TypeArray,
             &[arr_t, f16_t, len_c],
         );
         let ptr_arr = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[ptr_arr, STORAGE_WORKGROUP, arr_t],
+            spirv::Op::TypePointer,
+            &[ptr_arr, spirv::StorageClass::Workgroup.word(), arr_t],
         );
         let var = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_VARIABLE,
-            &[ptr_arr, var, STORAGE_WORKGROUP],
+            spirv::Op::Variable,
+            &[ptr_arr, var, spirv::StorageClass::Workgroup.word()],
         );
         self.record_entry_interface(var);
         var
@@ -1136,7 +1172,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, wg_var, idx],
         );
         self.emit_non_private_store(ptr, val);
@@ -1148,7 +1184,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, wg_var, idx],
         );
         self.emit_non_private_load(f16_t, ptr)
@@ -1160,7 +1196,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
         self.emit_non_private_store(ptr, val);
@@ -1171,7 +1207,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
         ptr
@@ -1181,7 +1217,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, wg_var, idx],
         );
         ptr
@@ -1190,57 +1226,65 @@ impl ShaderBuilder {
     fn f32_to_f16(&mut self, val_f32: u32) -> u32 {
         let f16_t = self.f16_type();
         let id = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_F_CONVERT, &[f16_t, id, val_f32]);
+        push_inst(
+            &mut self.fn_body,
+            spirv::Op::FConvert,
+            &[f16_t, id, val_f32],
+        );
         id
     }
 
     fn f16_to_f32(&mut self, val_f16: u32) -> u32 {
         let id = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_F_CONVERT, &[self.f32_t, id, val_f16]);
+        push_inst(
+            &mut self.fn_body,
+            spirv::Op::FConvert,
+            &[self.f32_t, id, val_f16],
+        );
         id
     }
 
     fn type_coop_matrix(
         &mut self,
         elem_t: u32,
-        scope: u32,
+        scope: spirv::Scope,
         rows: u32,
         cols: u32,
-        use_kind: u32,
+        use_kind: spirv::CooperativeMatrixUse,
     ) -> u32 {
-        let scope_c = self.const_u32(scope);
+        let scope_c = self.const_u32(scope.word());
         let rows_c = self.const_u32(rows);
         let cols_c = self.const_u32(cols);
-        let use_c = self.const_u32(use_kind);
+        let use_c = self.const_u32(use_kind.word());
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_COOPERATIVE_MATRIX_KHR,
+            spirv::Op::TypeCooperativeMatrixKHR,
             &[id, elem_t, scope_c, rows_c, cols_c, use_c],
         );
         id
     }
 
     fn coop_matrix_load(&mut self, mat_t: u32, ptr: u32, stride_elems: u32) -> u32 {
-        let layout_c = self.const_u32(COOP_MATRIX_LAYOUT_ROW_MAJOR);
+        let layout_c = self.const_u32(spirv::CooperativeMatrixLayout::RowMajorKHR.word());
         let id = self.alloc_id();
-        if self.memory_model_kind == MEMORY_MODEL_VULKAN {
+        if self.memory_model_kind == spirv::MemoryModel::Vulkan {
             push_inst(
                 &mut self.fn_body,
-                OP_COOPERATIVE_MATRIX_LOAD_KHR,
+                spirv::Op::CooperativeMatrixLoadKHR,
                 &[
                     mat_t,
                     id,
                     ptr,
                     layout_c,
                     stride_elems,
-                    MEMORY_OPERAND_NON_PRIVATE_POINTER,
+                    spirv::MemoryAccess::NON_PRIVATE_POINTER.bits(),
                 ],
             );
         } else {
             push_inst(
                 &mut self.fn_body,
-                OP_COOPERATIVE_MATRIX_LOAD_KHR,
+                spirv::Op::CooperativeMatrixLoadKHR,
                 &[mat_t, id, ptr, layout_c, stride_elems],
             );
         }
@@ -1248,23 +1292,23 @@ impl ShaderBuilder {
     }
 
     fn coop_matrix_store(&mut self, ptr: u32, mat_val: u32, stride_elems: u32) {
-        let layout_c = self.const_u32(COOP_MATRIX_LAYOUT_ROW_MAJOR);
-        if self.memory_model_kind == MEMORY_MODEL_VULKAN {
+        let layout_c = self.const_u32(spirv::CooperativeMatrixLayout::RowMajorKHR.word());
+        if self.memory_model_kind == spirv::MemoryModel::Vulkan {
             push_inst(
                 &mut self.fn_body,
-                OP_COOPERATIVE_MATRIX_STORE_KHR,
+                spirv::Op::CooperativeMatrixStoreKHR,
                 &[
                     ptr,
                     mat_val,
                     layout_c,
                     stride_elems,
-                    MEMORY_OPERAND_NON_PRIVATE_POINTER,
+                    spirv::MemoryAccess::NON_PRIVATE_POINTER.bits(),
                 ],
             );
         } else {
             push_inst(
                 &mut self.fn_body,
-                OP_COOPERATIVE_MATRIX_STORE_KHR,
+                spirv::Op::CooperativeMatrixStoreKHR,
                 &[ptr, mat_val, layout_c, stride_elems],
             );
         }
@@ -1274,7 +1318,7 @@ impl ShaderBuilder {
         let id = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_COOPERATIVE_MATRIX_MUL_ADD_KHR,
+            spirv::Op::CooperativeMatrixMulAddKHR,
             &[acc_t, id, mat_a, mat_b, mat_c],
         );
         id
@@ -1284,21 +1328,21 @@ impl ShaderBuilder {
         let ptr_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[ptr_t, STORAGE_FUNCTION, mat_t],
+            spirv::Op::TypePointer,
+            &[ptr_t, spirv::StorageClass::Function.word(), mat_t],
         );
         let var = self.alloc_id();
         push_inst(
             &mut self.fn_header,
-            OP_VARIABLE,
-            &[ptr_t, var, STORAGE_FUNCTION],
+            spirv::Op::Variable,
+            &[ptr_t, var, spirv::StorageClass::Function.word()],
         );
         var
     }
 
     fn load_var(&mut self, res_t: u32, var: u32) -> u32 {
         let id = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[res_t, id, var]);
+        push_inst(&mut self.fn_body, spirv::Op::Load, &[res_t, id, var]);
         id
     }
 
@@ -1307,20 +1351,20 @@ impl ShaderBuilder {
         let arr_t = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_ARRAY,
+            spirv::Op::TypeArray,
             &[arr_t, self.u32_t, len_c],
         );
         let ptr_arr = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[ptr_arr, STORAGE_WORKGROUP, arr_t],
+            spirv::Op::TypePointer,
+            &[ptr_arr, spirv::StorageClass::Workgroup.word(), arr_t],
         );
         let var = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_VARIABLE,
-            &[ptr_arr, var, STORAGE_WORKGROUP],
+            spirv::Op::Variable,
+            &[ptr_arr, var, spirv::StorageClass::Workgroup.word()],
         );
         self.record_entry_interface(var);
         var
@@ -1333,8 +1377,8 @@ impl ShaderBuilder {
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_WORKGROUP, self.u32_t],
+            spirv::Op::TypePointer,
+            &[id, spirv::StorageClass::Workgroup.word(), self.u32_t],
         );
         self.ptr_wg_u32_t = Some(id);
         id
@@ -1345,7 +1389,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, arr_var, idx],
         );
         self.emit_non_private_load(self.u32_t, ptr)
@@ -1356,7 +1400,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, arr_var, idx],
         );
         self.emit_non_private_store(ptr, val);
@@ -1368,7 +1412,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
         self.emit_non_private_store(ptr, val);
@@ -1381,8 +1425,8 @@ impl ShaderBuilder {
             let id = self.alloc_id();
             push_inst(
                 &mut self.types_consts_globals,
-                OP_TYPE_POINTER,
-                &[id, STORAGE_FUNCTION, self.u32_t],
+                spirv::Op::TypePointer,
+                &[id, spirv::StorageClass::Function.word(), self.u32_t],
             );
             self.ptr_fn_u32_t = Some(id);
             id
@@ -1390,15 +1434,15 @@ impl ShaderBuilder {
         let var = self.alloc_id();
         push_inst(
             &mut self.fn_header,
-            OP_VARIABLE,
-            &[ptr_t, var, STORAGE_FUNCTION],
+            spirv::Op::Variable,
+            &[ptr_t, var, spirv::StorageClass::Function.word()],
         );
         var
     }
 
     fn load_var_u32(&mut self, var: u32) -> u32 {
         let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.u32_t, val, var]);
+        push_inst(&mut self.fn_body, spirv::Op::Load, &[self.u32_t, val, var]);
         val
     }
 
@@ -1409,8 +1453,8 @@ impl ShaderBuilder {
             let id = self.alloc_id();
             push_inst(
                 &mut self.types_consts_globals,
-                OP_TYPE_POINTER,
-                &[id, STORAGE_FUNCTION, self.i32_t],
+                spirv::Op::TypePointer,
+                &[id, spirv::StorageClass::Function.word(), self.i32_t],
             );
             self.ptr_fn_i32_t = Some(id);
             id
@@ -1418,15 +1462,15 @@ impl ShaderBuilder {
         let var = self.alloc_id();
         push_inst(
             &mut self.fn_header,
-            OP_VARIABLE,
-            &[ptr_t, var, STORAGE_FUNCTION],
+            spirv::Op::Variable,
+            &[ptr_t, var, spirv::StorageClass::Function.word()],
         );
         var
     }
 
     fn load_var_i32(&mut self, var: u32) -> u32 {
         let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.i32_t, val, var]);
+        push_inst(&mut self.fn_body, spirv::Op::Load, &[self.i32_t, val, var]);
         val
     }
 
@@ -1437,8 +1481,8 @@ impl ShaderBuilder {
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_WORKGROUP, self.f32_t],
+            spirv::Op::TypePointer,
+            &[id, spirv::StorageClass::Workgroup.word(), self.f32_t],
         );
         self.ptr_wg_f32_t = Some(id);
         id
@@ -1451,8 +1495,8 @@ impl ShaderBuilder {
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_WORKGROUP, self.uvec4_t],
+            spirv::Op::TypePointer,
+            &[id, spirv::StorageClass::Workgroup.word(), self.uvec4_t],
         );
         self.ptr_wg_uvec4_t = Some(id);
         id
@@ -1465,8 +1509,8 @@ impl ShaderBuilder {
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_WORKGROUP, self.vec4f32_t],
+            spirv::Op::TypePointer,
+            &[id, spirv::StorageClass::Workgroup.word(), self.vec4f32_t],
         );
         self.ptr_wg_vec4f32_t = Some(id);
         id
@@ -1479,8 +1523,8 @@ impl ShaderBuilder {
             let id = self.alloc_id();
             push_inst(
                 &mut self.types_consts_globals,
-                OP_TYPE_POINTER,
-                &[id, STORAGE_FUNCTION, self.f32_t],
+                spirv::Op::TypePointer,
+                &[id, spirv::StorageClass::Function.word(), self.f32_t],
             );
             self.ptr_fn_f32_t = Some(id);
             id
@@ -1488,15 +1532,15 @@ impl ShaderBuilder {
         let var = self.alloc_id();
         push_inst(
             &mut self.fn_header,
-            OP_VARIABLE,
-            &[ptr_t, var, STORAGE_FUNCTION],
+            spirv::Op::Variable,
+            &[ptr_t, var, spirv::StorageClass::Function.word()],
         );
         var
     }
 
     fn load_var_f32(&mut self, var: u32) -> u32 {
         let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.f32_t, val, var]);
+        push_inst(&mut self.fn_body, spirv::Op::Load, &[self.f32_t, val, var]);
         val
     }
 
@@ -1507,8 +1551,8 @@ impl ShaderBuilder {
             let id = self.alloc_id();
             push_inst(
                 &mut self.types_consts_globals,
-                OP_TYPE_POINTER,
-                &[id, STORAGE_FUNCTION, self.uvec4_t],
+                spirv::Op::TypePointer,
+                &[id, spirv::StorageClass::Function.word(), self.uvec4_t],
             );
             self.ptr_fn_uvec4_t = Some(id);
             id
@@ -1516,15 +1560,19 @@ impl ShaderBuilder {
         let var = self.alloc_id();
         push_inst(
             &mut self.fn_header,
-            OP_VARIABLE,
-            &[ptr_t, var, STORAGE_FUNCTION],
+            spirv::Op::Variable,
+            &[ptr_t, var, spirv::StorageClass::Function.word()],
         );
         var
     }
 
     fn load_var_uvec4(&mut self, var: u32) -> u32 {
         let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.uvec4_t, val, var]);
+        push_inst(
+            &mut self.fn_body,
+            spirv::Op::Load,
+            &[self.uvec4_t, val, var],
+        );
         val
     }
 
@@ -1535,8 +1583,8 @@ impl ShaderBuilder {
             let id = self.alloc_id();
             push_inst(
                 &mut self.types_consts_globals,
-                OP_TYPE_POINTER,
-                &[id, STORAGE_FUNCTION, self.vec4f32_t],
+                spirv::Op::TypePointer,
+                &[id, spirv::StorageClass::Function.word(), self.vec4f32_t],
             );
             self.ptr_fn_vec4f32_t = Some(id);
             id
@@ -1544,20 +1592,24 @@ impl ShaderBuilder {
         let var = self.alloc_id();
         push_inst(
             &mut self.fn_header,
-            OP_VARIABLE,
-            &[ptr_t, var, STORAGE_FUNCTION],
+            spirv::Op::Variable,
+            &[ptr_t, var, spirv::StorageClass::Function.word()],
         );
         var
     }
 
     fn load_var_vec4(&mut self, var: u32) -> u32 {
         let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.vec4f32_t, val, var]);
+        push_inst(
+            &mut self.fn_body,
+            spirv::Op::Load,
+            &[self.vec4f32_t, val, var],
+        );
         val
     }
 
     fn store_var(&mut self, var: u32, val: u32) {
-        push_inst(&mut self.fn_body, OP_STORE, &[var, val]);
+        push_inst(&mut self.fn_body, spirv::Op::Store, &[var, val]);
     }
 
     fn load_push(&mut self, push_var: u32, member_idx: u32) -> u32 {
@@ -1566,11 +1618,11 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, push_var, idx_c],
         );
         let val = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_LOAD, &[self.u32_t, val, ptr]);
+        push_inst(&mut self.fn_body, spirv::Op::Load, &[self.u32_t, val, ptr]);
         val
     }
 
@@ -1580,7 +1632,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
         self.emit_non_private_load(self.u32_t, ptr)
@@ -1592,7 +1644,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
         self.emit_non_private_load(self.f32_t, ptr)
@@ -1604,7 +1656,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
         self.emit_non_private_store(ptr, val);
@@ -1616,7 +1668,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
         self.emit_non_private_load(self.uvec4_t, ptr)
@@ -1628,7 +1680,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
         self.emit_non_private_load(self.vec4f32_t, ptr)
@@ -1640,7 +1692,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, buf_var, zero, idx],
         );
         self.emit_non_private_store(ptr, val);
@@ -1650,7 +1702,7 @@ impl ShaderBuilder {
         let id = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_COMPOSITE_EXTRACT,
+            spirv::Op::CompositeExtract,
             &[res_t, id, composite, index],
         );
         id
@@ -1662,7 +1714,7 @@ impl ShaderBuilder {
         ops.push(res_t);
         ops.push(id);
         ops.extend_from_slice(components);
-        push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+        push_inst(&mut self.fn_body, spirv::Op::CompositeConstruct, &ops);
         id
     }
 
@@ -1671,7 +1723,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, arr_var, idx],
         );
         self.emit_non_private_load(self.f32_t, ptr)
@@ -1682,7 +1734,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, arr_var, idx],
         );
         self.emit_non_private_store(ptr, val);
@@ -1693,7 +1745,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, arr_var, idx],
         );
         self.emit_non_private_load(self.uvec4_t, ptr)
@@ -1704,7 +1756,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, arr_var, idx],
         );
         self.emit_non_private_store(ptr, val);
@@ -1715,7 +1767,7 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, arr_var, idx],
         );
         self.emit_non_private_load(self.vec4f32_t, ptr)
@@ -1726,214 +1778,226 @@ impl ShaderBuilder {
         let ptr = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_ACCESS_CHAIN,
+            spirv::Op::AccessChain,
             &[ptr_t, ptr, arr_var, idx],
         );
         self.emit_non_private_store(ptr, val);
     }
 
-    fn binop(&mut self, opcode: u16, res_t: u32, lhs: u32, rhs: u32) -> u32 {
+    fn binop(&mut self, op: spirv::Op, res_t: u32, lhs: u32, rhs: u32) -> u32 {
         let id = self.alloc_id();
-        push_inst(&mut self.fn_body, opcode, &[res_t, id, lhs, rhs]);
+        push_inst(&mut self.fn_body, op, &[res_t, id, lhs, rhs]);
         id
     }
 
     fn uadd(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_I_ADD, self.u32_t, a, b)
+        self.binop(spirv::Op::IAdd, self.u32_t, a, b)
     }
 
     fn umul(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_I_MUL, self.u32_t, a, b)
+        self.binop(spirv::Op::IMul, self.u32_t, a, b)
     }
 
     fn udiv(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_U_DIV, self.u32_t, a, b)
+        self.binop(spirv::Op::UDiv, self.u32_t, a, b)
     }
 
     fn iadd(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_I_ADD, self.i32_t, a, b)
+        self.binop(spirv::Op::IAdd, self.i32_t, a, b)
     }
 
     fn isub(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_I_SUB, self.i32_t, a, b)
+        self.binop(spirv::Op::ISub, self.i32_t, a, b)
     }
 
     fn imul(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_I_MUL, self.i32_t, a, b)
+        self.binop(spirv::Op::IMul, self.i32_t, a, b)
     }
 
     fn uand(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_BITWISE_AND, self.u32_t, a, b)
+        self.binop(spirv::Op::BitwiseAnd, self.u32_t, a, b)
     }
 
     fn uor(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_BITWISE_OR, self.u32_t, a, b)
+        self.binop(spirv::Op::BitwiseOr, self.u32_t, a, b)
     }
 
     fn uxor(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_BITWISE_XOR, self.u32_t, a, b)
+        self.binop(spirv::Op::BitwiseXor, self.u32_t, a, b)
     }
 
     fn ushl(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_SHIFT_LEFT_LOGICAL, self.u32_t, a, b)
+        self.binop(spirv::Op::ShiftLeftLogical, self.u32_t, a, b)
     }
 
     fn usub(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_I_SUB, self.u32_t, a, b)
+        self.binop(spirv::Op::ISub, self.u32_t, a, b)
     }
 
     fn ushr(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_SHIFT_RIGHT_LOGICAL, self.u32_t, a, b)
+        self.binop(spirv::Op::ShiftRightLogical, self.u32_t, a, b)
     }
 
     fn ishl(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_SHIFT_LEFT_LOGICAL, self.i32_t, a, b)
+        self.binop(spirv::Op::ShiftLeftLogical, self.i32_t, a, b)
     }
 
     fn ishr_arith(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_SHIFT_RIGHT_ARITHMETIC, self.i32_t, a, b)
+        self.binop(spirv::Op::ShiftRightArithmetic, self.i32_t, a, b)
     }
 
     fn u_lt(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_U_LESS_THAN, self.bool_t, a, b)
+        self.binop(spirv::Op::ULessThan, self.bool_t, a, b)
     }
 
     fn u_ge(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_U_GREATER_THAN_EQUAL, self.bool_t, a, b)
+        self.binop(spirv::Op::UGreaterThanEqual, self.bool_t, a, b)
     }
 
     fn u_eq(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_I_EQUAL, self.bool_t, a, b)
+        self.binop(spirv::Op::IEqual, self.bool_t, a, b)
     }
 
     fn f_eq(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_F_ORD_EQUAL, self.bool_t, a, b)
+        self.binop(spirv::Op::FOrdEqual, self.bool_t, a, b)
     }
 
     fn f_lt(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_F_ORD_LESS_THAN, self.bool_t, a, b)
+        self.binop(spirv::Op::FOrdLessThan, self.bool_t, a, b)
     }
 
     fn f_gt(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_F_ORD_GREATER_THAN, self.bool_t, a, b)
+        self.binop(spirv::Op::FOrdGreaterThan, self.bool_t, a, b)
     }
 
     fn f_ge(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_F_ORD_GREATER_THAN_EQUAL, self.bool_t, a, b)
+        self.binop(spirv::Op::FOrdGreaterThanEqual, self.bool_t, a, b)
     }
 
     fn u_ne(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_I_NOT_EQUAL, self.bool_t, a, b)
+        self.binop(spirv::Op::INotEqual, self.bool_t, a, b)
     }
 
     fn logical_and(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_LOGICAL_AND, self.bool_t, a, b)
+        self.binop(spirv::Op::LogicalAnd, self.bool_t, a, b)
     }
 
     fn logical_or(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_LOGICAL_OR, self.bool_t, a, b)
+        self.binop(spirv::Op::LogicalOr, self.bool_t, a, b)
     }
 
     fn select(&mut self, ty: u32, cond: u32, t: u32, f: u32) -> u32 {
         let id = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_SELECT, &[ty, id, cond, t, f]);
+        push_inst(&mut self.fn_body, spirv::Op::Select, &[ty, id, cond, t, f]);
         id
     }
 
     fn bitcast(&mut self, dst_t: u32, src: u32) -> u32 {
         let id = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_BITCAST, &[dst_t, id, src]);
+        push_inst(&mut self.fn_body, spirv::Op::Bitcast, &[dst_t, id, src]);
         id
     }
 
     fn i32_to_f32(&mut self, val: u32) -> u32 {
         let id = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_CONVERT_S_TO_F, &[self.f32_t, id, val]);
+        push_inst(
+            &mut self.fn_body,
+            spirv::Op::ConvertSToF,
+            &[self.f32_t, id, val],
+        );
         id
     }
 
     fn u32_to_f32(&mut self, val: u32) -> u32 {
         let id = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_CONVERT_U_TO_F, &[self.f32_t, id, val]);
+        push_inst(
+            &mut self.fn_body,
+            spirv::Op::ConvertUToF,
+            &[self.f32_t, id, val],
+        );
         id
     }
 
     fn f32_to_i32(&mut self, val: u32) -> u32 {
         let id = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_CONVERT_F_TO_S, &[self.i32_t, id, val]);
+        push_inst(
+            &mut self.fn_body,
+            spirv::Op::ConvertFToS,
+            &[self.i32_t, id, val],
+        );
         id
     }
 
     fn fadd_nc(&mut self, a: u32, b: u32) -> u32 {
-        let id = self.binop(OP_F_ADD, self.f32_t, a, b);
+        let id = self.binop(spirv::Op::FAdd, self.f32_t, a, b);
         push_inst(
             &mut self.annotations,
-            OP_DECORATE,
-            &[id, DECORATION_NO_CONTRACTION],
+            spirv::Op::Decorate,
+            &[id, spirv::Decoration::NoContraction.word()],
         );
         id
     }
 
     fn fsub_nc(&mut self, a: u32, b: u32) -> u32 {
-        let id = self.binop(OP_F_SUB, self.f32_t, a, b);
+        let id = self.binop(spirv::Op::FSub, self.f32_t, a, b);
         push_inst(
             &mut self.annotations,
-            OP_DECORATE,
-            &[id, DECORATION_NO_CONTRACTION],
+            spirv::Op::Decorate,
+            &[id, spirv::Decoration::NoContraction.word()],
         );
         id
     }
 
     fn fmul_nc(&mut self, a: u32, b: u32) -> u32 {
-        let id = self.binop(OP_F_MUL, self.f32_t, a, b);
+        let id = self.binop(spirv::Op::FMul, self.f32_t, a, b);
         push_inst(
             &mut self.annotations,
-            OP_DECORATE,
-            &[id, DECORATION_NO_CONTRACTION],
+            spirv::Op::Decorate,
+            &[id, spirv::Decoration::NoContraction.word()],
         );
         id
     }
 
     fn fadd_vec4_nc(&mut self, a: u32, b: u32) -> u32 {
-        let id = self.binop(OP_F_ADD, self.vec4f32_t, a, b);
+        let id = self.binop(spirv::Op::FAdd, self.vec4f32_t, a, b);
         push_inst(
             &mut self.annotations,
-            OP_DECORATE,
-            &[id, DECORATION_NO_CONTRACTION],
+            spirv::Op::Decorate,
+            &[id, spirv::Decoration::NoContraction.word()],
         );
         id
     }
 
     fn fmul_vec4_nc(&mut self, a: u32, b: u32) -> u32 {
-        let id = self.binop(OP_F_MUL, self.vec4f32_t, a, b);
+        let id = self.binop(spirv::Op::FMul, self.vec4f32_t, a, b);
         push_inst(
             &mut self.annotations,
-            OP_DECORATE,
-            &[id, DECORATION_NO_CONTRACTION],
+            spirv::Op::Decorate,
+            &[id, spirv::Decoration::NoContraction.word()],
         );
         id
     }
 
     fn fdiv(&mut self, a: u32, b: u32) -> u32 {
-        self.binop(OP_F_DIV, self.f32_t, a, b)
+        self.binop(spirv::Op::FDiv, self.f32_t, a, b)
     }
 
-    fn glsl1(&mut self, res_t: u32, glsl_op: u32, a: u32) -> u32 {
+    fn glsl1(&mut self, res_t: u32, glsl_op: spirv::GlslStd450Op, a: u32) -> u32 {
         let id = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_EXT_INST,
-            &[res_t, id, self.glsl_id, glsl_op, a],
+            spirv::Op::ExtInst,
+            &[res_t, id, self.glsl_id, glsl_op.word(), a],
         );
         id
     }
 
-    fn glsl2(&mut self, res_t: u32, glsl_op: u32, a: u32, b: u32) -> u32 {
+    fn glsl2(&mut self, res_t: u32, glsl_op: spirv::GlslStd450Op, a: u32, b: u32) -> u32 {
         let id = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_EXT_INST,
-            &[res_t, id, self.glsl_id, glsl_op, a, b],
+            spirv::Op::ExtInst,
+            &[res_t, id, self.glsl_id, glsl_op.word(), a, b],
         );
         id
     }
@@ -1942,61 +2006,69 @@ impl ShaderBuilder {
         let id = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_EXT_INST,
-            &[self.f32_t, id, self.glsl_id, GLSL_FMA, a, b, c],
+            spirv::Op::ExtInst,
+            &[
+                self.f32_t,
+                id,
+                self.glsl_id,
+                spirv::GlslStd450Op::Fma.word(),
+                a,
+                b,
+                c,
+            ],
         );
         push_inst(
             &mut self.annotations,
-            OP_DECORATE,
-            &[id, DECORATION_NO_CONTRACTION],
+            spirv::Op::Decorate,
+            &[id, spirv::Decoration::NoContraction.word()],
         );
         id
     }
 
     fn f_abs(&mut self, a: u32) -> u32 {
-        self.glsl1(self.f32_t, GLSL_FABS, a)
+        self.glsl1(self.f32_t, spirv::GlslStd450Op::FAbs, a)
     }
 
     fn f_floor(&mut self, a: u32) -> u32 {
-        self.glsl1(self.f32_t, GLSL_FLOOR, a)
+        self.glsl1(self.f32_t, spirv::GlslStd450Op::Floor, a)
     }
 
     fn f_exp(&mut self, a: u32) -> u32 {
-        self.glsl1(self.f32_t, GLSL_EXP, a)
+        self.glsl1(self.f32_t, spirv::GlslStd450Op::Exp, a)
     }
 
     fn f_log(&mut self, a: u32) -> u32 {
-        self.glsl1(self.f32_t, GLSL_LOG, a)
+        self.glsl1(self.f32_t, spirv::GlslStd450Op::Log, a)
     }
 
     fn f_sqrt(&mut self, a: u32) -> u32 {
-        self.glsl1(self.f32_t, GLSL_SQRT, a)
+        self.glsl1(self.f32_t, spirv::GlslStd450Op::Sqrt, a)
     }
 
     fn f_max(&mut self, a: u32, b: u32) -> u32 {
-        self.glsl2(self.f32_t, GLSL_FMAX, a, b)
+        self.glsl2(self.f32_t, spirv::GlslStd450Op::FMax, a, b)
     }
 
     fn s_min(&mut self, a: u32, b: u32) -> u32 {
-        self.glsl2(self.i32_t, GLSL_SMIN, a, b)
+        self.glsl2(self.i32_t, spirv::GlslStd450Op::SMin, a, b)
     }
 
     fn s_max(&mut self, a: u32, b: u32) -> u32 {
-        self.glsl2(self.i32_t, GLSL_SMAX, a, b)
+        self.glsl2(self.i32_t, spirv::GlslStd450Op::SMax, a, b)
     }
 
     fn unpack_half_pair(&mut self, u32_val: u32) -> (u32, u32) {
-        let vec2 = self.glsl1(self.vec2f32_t, GLSL_UNPACK_HALF_2X16, u32_val);
+        let vec2 = self.glsl1(self.vec2f32_t, spirv::GlslStd450Op::UnpackHalf2x16, u32_val);
         let lo = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_COMPOSITE_EXTRACT,
+            spirv::Op::CompositeExtract,
             &[self.f32_t, lo, vec2, 0],
         );
         let hi = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_COMPOSITE_EXTRACT,
+            spirv::Op::CompositeExtract,
             &[self.f32_t, hi, vec2, 1],
         );
         (lo, hi)
@@ -2073,8 +2145,14 @@ impl ShaderBuilder {
         let id = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_S_DOT,
-            &[self.i32_t, id, a_i, b_i, PACKED_FORMAT_4X8_BIT],
+            spirv::Op::SDot,
+            &[
+                self.i32_t,
+                id,
+                a_i,
+                b_i,
+                spirv::PackedVectorFormat::PackedVectorFormat4x8Bit.word(),
+            ],
         );
         id
     }
@@ -2084,32 +2162,39 @@ impl ShaderBuilder {
     }
 
     fn subgroup_shuffle(&mut self, res_t: u32, val: u32, lane_id: u32) -> u32 {
-        let scope = self.const_u32(SCOPE_SUBGROUP);
+        let scope = self.const_u32(spirv::Scope::Subgroup.word());
         let id = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_GROUP_NON_UNIFORM_SHUFFLE,
+            spirv::Op::GroupNonUniformShuffle,
             &[res_t, id, scope, val, lane_id],
         );
         id
     }
 
     fn subgroup_shuffle_xor(&mut self, res_t: u32, val: u32, mask: u32) -> u32 {
-        let scope = self.const_u32(SCOPE_SUBGROUP);
+        let scope = self.const_u32(spirv::Scope::Subgroup.word());
         let mask_c = self.const_u32(mask);
         let id = self.alloc_id();
         push_inst(
             &mut self.fn_body,
-            OP_GROUP_NON_UNIFORM_SHUFFLE_XOR,
+            spirv::Op::GroupNonUniformShuffleXor,
             &[res_t, id, scope, val, mask_c],
         );
         id
     }
 
     fn workgroup_barrier(&mut self) {
-        let scope = self.const_u32(SCOPE_WORKGROUP);
-        let sem = self.const_u32(SEMANTICS_ACQUIRE_RELEASE_WORKGROUP);
-        push_inst(&mut self.fn_body, OP_CONTROL_BARRIER, &[scope, scope, sem]);
+        let scope = self.const_u32(spirv::Scope::Workgroup.word());
+        let sem = self.const_u32(
+            (spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY)
+                .bits(),
+        );
+        push_inst(
+            &mut self.fn_body,
+            spirv::Op::ControlBarrier,
+            &[scope, scope, sem],
+        );
     }
 
     fn emit_if<F>(&mut self, cond: u32, then_fn: F)
@@ -2118,17 +2203,21 @@ impl ShaderBuilder {
     {
         let then_lbl = self.alloc_id();
         let merge_lbl = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
         push_inst(
             &mut self.fn_body,
-            OP_BRANCH_CONDITIONAL,
+            spirv::Op::SelectionMerge,
+            &[merge_lbl, spirv::SelectionControl::NONE.bits()],
+        );
+        push_inst(
+            &mut self.fn_body,
+            spirv::Op::BranchConditional,
             &[cond, then_lbl, merge_lbl],
         );
-        push_inst(&mut self.fn_body, OP_LABEL, &[then_lbl]);
+        push_inst(&mut self.fn_body, spirv::Op::Label, &[then_lbl]);
         self.current_label = then_lbl;
         then_fn(self);
-        push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
-        push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
+        push_inst(&mut self.fn_body, spirv::Op::Branch, &[merge_lbl]);
+        push_inst(&mut self.fn_body, spirv::Op::Label, &[merge_lbl]);
         self.current_label = merge_lbl;
     }
 
@@ -2140,21 +2229,25 @@ impl ShaderBuilder {
         let then_lbl = self.alloc_id();
         let else_lbl = self.alloc_id();
         let merge_lbl = self.alloc_id();
-        push_inst(&mut self.fn_body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
         push_inst(
             &mut self.fn_body,
-            OP_BRANCH_CONDITIONAL,
+            spirv::Op::SelectionMerge,
+            &[merge_lbl, spirv::SelectionControl::NONE.bits()],
+        );
+        push_inst(
+            &mut self.fn_body,
+            spirv::Op::BranchConditional,
             &[cond, then_lbl, else_lbl],
         );
-        push_inst(&mut self.fn_body, OP_LABEL, &[then_lbl]);
+        push_inst(&mut self.fn_body, spirv::Op::Label, &[then_lbl]);
         self.current_label = then_lbl;
         then_fn(self);
-        push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
-        push_inst(&mut self.fn_body, OP_LABEL, &[else_lbl]);
+        push_inst(&mut self.fn_body, spirv::Op::Branch, &[merge_lbl]);
+        push_inst(&mut self.fn_body, spirv::Op::Label, &[else_lbl]);
         self.current_label = else_lbl;
         else_fn(self);
-        push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
-        push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
+        push_inst(&mut self.fn_body, spirv::Op::Branch, &[merge_lbl]);
+        push_inst(&mut self.fn_body, spirv::Op::Label, &[merge_lbl]);
         self.current_label = merge_lbl;
     }
 
@@ -2170,32 +2263,36 @@ impl ShaderBuilder {
         let idx = self.alloc_id();
         let next_idx = self.alloc_id();
 
-        push_inst(&mut self.fn_body, OP_BRANCH, &[header]);
-        push_inst(&mut self.fn_body, OP_LABEL, &[header]);
+        push_inst(&mut self.fn_body, spirv::Op::Branch, &[header]);
+        push_inst(&mut self.fn_body, spirv::Op::Label, &[header]);
         push_inst(
             &mut self.fn_body,
-            OP_PHI,
+            spirv::Op::Phi,
             &[self.u32_t, idx, init, preheader, next_idx, cont_lbl],
         );
         let loop_cond = self.u_lt(idx, limit);
-        push_inst(&mut self.fn_body, OP_LOOP_MERGE, &[merge, cont_lbl, 0]);
         push_inst(
             &mut self.fn_body,
-            OP_BRANCH_CONDITIONAL,
+            spirv::Op::LoopMerge,
+            &[merge, cont_lbl, spirv::LoopControl::NONE.bits()],
+        );
+        push_inst(
+            &mut self.fn_body,
+            spirv::Op::BranchConditional,
             &[loop_cond, body, merge],
         );
-        push_inst(&mut self.fn_body, OP_LABEL, &[body]);
+        push_inst(&mut self.fn_body, spirv::Op::Label, &[body]);
         self.current_label = body;
         body_fn(self, idx);
-        push_inst(&mut self.fn_body, OP_BRANCH, &[cont_lbl]);
-        push_inst(&mut self.fn_body, OP_LABEL, &[cont_lbl]);
+        push_inst(&mut self.fn_body, spirv::Op::Branch, &[cont_lbl]);
+        push_inst(&mut self.fn_body, spirv::Op::Label, &[cont_lbl]);
         push_inst(
             &mut self.fn_body,
-            OP_I_ADD,
+            spirv::Op::IAdd,
             &[self.u32_t, next_idx, idx, step],
         );
-        push_inst(&mut self.fn_body, OP_BRANCH, &[header]);
-        push_inst(&mut self.fn_body, OP_LABEL, &[merge]);
+        push_inst(&mut self.fn_body, spirv::Op::Branch, &[header]);
+        push_inst(&mut self.fn_body, spirv::Op::Label, &[merge]);
         self.current_label = merge;
     }
 
@@ -2209,23 +2306,27 @@ impl ShaderBuilder {
         let cont_lbl = self.alloc_id();
         let merge = self.alloc_id();
 
-        push_inst(&mut self.fn_body, OP_BRANCH, &[header]);
-        push_inst(&mut self.fn_body, OP_LABEL, &[header]);
+        push_inst(&mut self.fn_body, spirv::Op::Branch, &[header]);
+        push_inst(&mut self.fn_body, spirv::Op::Label, &[header]);
         self.current_label = header;
         let cond = cond_fn(self);
-        push_inst(&mut self.fn_body, OP_LOOP_MERGE, &[merge, cont_lbl, 0]);
         push_inst(
             &mut self.fn_body,
-            OP_BRANCH_CONDITIONAL,
+            spirv::Op::LoopMerge,
+            &[merge, cont_lbl, spirv::LoopControl::NONE.bits()],
+        );
+        push_inst(
+            &mut self.fn_body,
+            spirv::Op::BranchConditional,
             &[cond, body, merge],
         );
-        push_inst(&mut self.fn_body, OP_LABEL, &[body]);
+        push_inst(&mut self.fn_body, spirv::Op::Label, &[body]);
         self.current_label = body;
         body_fn(self);
-        push_inst(&mut self.fn_body, OP_BRANCH, &[cont_lbl]);
-        push_inst(&mut self.fn_body, OP_LABEL, &[cont_lbl]);
-        push_inst(&mut self.fn_body, OP_BRANCH, &[header]);
-        push_inst(&mut self.fn_body, OP_LABEL, &[merge]);
+        push_inst(&mut self.fn_body, spirv::Op::Branch, &[cont_lbl]);
+        push_inst(&mut self.fn_body, spirv::Op::Label, &[cont_lbl]);
+        push_inst(&mut self.fn_body, spirv::Op::Branch, &[header]);
+        push_inst(&mut self.fn_body, spirv::Op::Label, &[merge]);
         self.current_label = merge;
     }
 }
@@ -3399,7 +3500,7 @@ fn clamp_four_token_act_bases(
     act_words_per_token: u32,
 ) -> ([u32; 4], [u32; 4]) {
     let c1 = b.const_u32(1);
-    let last_tok = b.binop(OP_I_SUB, b.u32_t, tokens, c1);
+    let last_tok = b.usub(tokens, c1);
     let mut tok_clamped = [0_u32; 4];
     let mut tok_act_bases = [0_u32; 4];
     for k in 0_u32..4 {
@@ -7612,11 +7713,11 @@ fn emit_hadamard1024_smem_stages(
         },
         |b| {
             let half = b.load_var_u32(half_var);
-            let mask = b.binop(OP_I_SUB, b.u32_t, half, c1);
+            let mask = b.usub(half, c1);
             let p1 = b.uadd(lid, c256);
             for p_idx in [lid, p1] {
                 let lo = b.uand(p_idx, mask);
-                let bp = b.binop(OP_I_SUB, b.u32_t, p_idx, lo);
+                let bp = b.usub(p_idx, lo);
                 let hi = b.ushl(bp, c1);
                 let left = b.uor(hi, lo);
                 let right = b.uor(left, half);
@@ -8470,7 +8571,7 @@ fn vector_exp_spirv(b: &mut ShaderBuilder, value: u32) -> u32 {
     let s1_bits = b.uadd(shift, c_7f);
     let s1 = b.bitcast(b.f32_t, s1_bits);
     let s1_sq = b.fmul_nc(s1, s1);
-    let s2_bits = b.binop(OP_I_SUB, b.u32_t, exponent, shift);
+    let s2_bits = b.usub(exponent, shift);
     let s2 = b.bitcast(b.f32_t, s2_bits);
     let s2_poly = b.fma(s2, poly, s2);
     let scaled = b.fmul_nc(s2_poly, s1);
@@ -8485,7 +8586,7 @@ fn emit_silu_mul(b: &mut ShaderBuilder, g: u32, u: u32, pinned: bool) -> u32 {
     let exp_neg_g = if pinned {
         vector_exp_spirv(b, neg_g)
     } else {
-        b.glsl1(b.f32_t, GLSL_EXP, neg_g)
+        b.f_exp(neg_g)
     };
     let denom = b.fadd_nc(f_one, exp_neg_g);
     if pinned {
@@ -9802,10 +9903,10 @@ fn emit_hadamard_workgroup_body(
         },
         |b| {
             let half = b.load_var_u32(half_var);
-            let mask = b.binop(OP_I_SUB, b.u32_t, half, c1);
+            let mask = b.usub(half, c1);
             b.emit_for_range(lid, pairs, c64, |b, p| {
                 let lo = b.uand(p, mask);
-                let base_p = b.binop(OP_I_SUB, b.u32_t, p, lo);
+                let base_p = b.usub(p, lo);
                 let hi = b.ushl(base_p, c1);
                 let left = b.uor(hi, lo);
                 let right = b.uor(left, half);
@@ -10077,7 +10178,7 @@ pub fn attn_softmax_f16_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
         let s_idx = b.uadd(row_base, k);
         let s = b.load_sb_f32(scores_buf, s_idx);
         let prev = b.load_var_f32(max_var);
-        let next = b.glsl2(b.f32_t, GLSL_FMAX, prev, s);
+        let next = b.f_max(prev, s);
         b.store_var(max_var, next);
     });
     let my_max = b.load_var_f32(max_var);
@@ -10093,7 +10194,7 @@ pub fn attn_softmax_f16_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
         let s_idx = b.uadd(row_base, k);
         let s = b.load_sb_f32(scores_buf, s_idx);
         let shifted = b.fsub_nc(s, row_max);
-        let e = b.glsl1(b.f32_t, GLSL_EXP, shifted);
+        let e = b.f_exp(shifted);
         b.store_sb_f32(probs_buf, s_idx, e);
         let prev = b.load_var_f32(sum_var);
         let next = b.fadd_nc(prev, e);
@@ -10220,7 +10321,7 @@ fn emit_wg_reduce_64_val(
         for mask in [32_u32, 16, 8, 4, 2, 1] {
             let other = b.subgroup_shuffle_xor(b.f32_t, cur, mask);
             cur = if is_max {
-                b.glsl2(b.f32_t, GLSL_FMAX, cur, other)
+                b.f_max(cur, other)
             } else {
                 b.fadd_nc(cur, other)
             };
@@ -10242,7 +10343,7 @@ fn emit_wg_reduce_64(b: &mut ShaderBuilder, wg_reduce: u32, lid: u32, is_max: bo
             let other = b.load_wg_f32(wg_reduce, other_idx);
             let cur = b.load_wg_f32(wg_reduce, lid);
             let reduced = if is_max {
-                b.glsl2(b.f32_t, GLSL_FMAX, cur, other)
+                b.f_max(cur, other)
             } else {
                 b.fadd_nc(cur, other)
             };
@@ -10344,7 +10445,7 @@ fn emit_attn_fused_f16prob(f16_kv: bool, use_subgroup_shuffle: bool) -> Vec<u32>
     b.emit_for_range(lid, valid_len, c64, |b, k| {
         let s = b.load_wg_f32(wg_scores, k);
         let prev = b.load_var_f32(max_var);
-        let next = b.glsl2(b.f32_t, GLSL_FMAX, prev, s);
+        let next = b.f_max(prev, s);
         b.store_var(max_var, next);
     });
     let my_max = b.load_var_f32(max_var);
@@ -10358,7 +10459,7 @@ fn emit_attn_fused_f16prob(f16_kv: bool, use_subgroup_shuffle: bool) -> Vec<u32>
     b.emit_for_range(lid, valid_len, c64, |b, k| {
         let s = b.load_wg_f32(wg_scores, k);
         let shifted = b.fsub_nc(s, row_max);
-        let e = b.glsl1(b.f32_t, GLSL_EXP, shifted);
+        let e = b.f_exp(shifted);
         b.store_wg_f32(wg_scores, k, e);
         let prev = b.load_var_f32(sum_var);
         let next = b.fadd_nc(prev, e);
@@ -10450,7 +10551,7 @@ fn emit_gqa_reduce_n_vals<const N: usize>(
             for mask in [32_u32, 16, 8, 4, 2, 1] {
                 let other = b.subgroup_shuffle_xor(b.f32_t, cur, mask);
                 cur = if is_max {
-                    b.glsl2(b.f32_t, GLSL_FMAX, cur, other)
+                    b.f_max(cur, other)
                 } else {
                     b.fadd_nc(cur, other)
                 };
@@ -10487,7 +10588,7 @@ fn emit_gqa_wg_reduce_n<const N: usize>(
                 let other = b.load_wg_f32(wg_reduce, other_idx);
                 let cur = b.load_wg_f32(wg_reduce, cur_idx);
                 let reduced = if is_max {
-                    b.glsl2(b.f32_t, GLSL_FMAX, cur, other)
+                    b.f_max(cur, other)
                 } else {
                     b.fadd_nc(cur, other)
                 };
@@ -10603,7 +10704,7 @@ fn emit_gqa6_softmax_phase(b: &mut ShaderBuilder, ctx: &Gqa6Context) {
             let ws_idx = b.uadd(s_base, k);
             let s = b.load_wg_f32(ctx.wg_scores, ws_idx);
             let prev = b.load_var_f32(acc_var);
-            let next = b.glsl2(b.f32_t, GLSL_FMAX, prev, s);
+            let next = b.f_max(prev, s);
             b.store_var(acc_var, next);
         }
     });
@@ -10624,7 +10725,7 @@ fn emit_gqa6_softmax_phase(b: &mut ShaderBuilder, ctx: &Gqa6Context) {
             let ws_idx = b.uadd(s_base, k);
             let s = b.load_wg_f32(ctx.wg_scores, ws_idx);
             let shifted = b.fsub_nc(s, head_max);
-            let e = b.glsl1(b.f32_t, GLSL_EXP, shifted);
+            let e = b.f_exp(shifted);
             b.store_wg_f32(ctx.wg_scores, ws_idx, e);
             let prev = b.load_var_f32(acc_var);
             let next = b.fadd_nc(prev, e);
@@ -10955,16 +11056,16 @@ fn emit_flash_gqa6_tile_range(
         let mut exps = [f_zero; 6];
         for g in 0_usize..6 {
             let m_old = b.load_var_f32(ctx.m_vars[g]);
-            let max_cand = b.glsl2(b.f32_t, GLSL_FMAX, m_old, tile_max[g]);
+            let max_cand = b.f_max(m_old, tile_max[g]);
             let m_new = b.select(b.f32_t, is_first_tile, tile_max[g], max_cand);
             new_maxs[g] = m_new;
             let diff_m = b.fsub_nc(m_old, m_new);
-            let alpha_raw = b.glsl1(b.f32_t, GLSL_EXP, diff_m);
+            let alpha_raw = b.f_exp(diff_m);
             let alpha = b.select(b.f32_t, is_first_tile, f_zero, alpha_raw);
             alphas[g] = alpha;
 
             let shifted = b.fsub_nc(raw_scores[g], m_new);
-            let e_raw = b.glsl1(b.f32_t, GLSL_EXP, shifted);
+            let e_raw = b.f_exp(shifted);
             let e = b.select(b.f32_t, active_tk, e_raw, f_zero);
             exps[g] = e;
             let dst = b.uadd(score_bases[g], ctx.lid);
@@ -11398,15 +11499,15 @@ fn emit_flash_gqa6_bq4_tile_loop(b: &mut ShaderBuilder, ctx: &FlashGqa6Bq4Contex
             )[0];
 
             let m_old = b.load_var_f32(ctx.m_vars[g]);
-            let max_cand = b.glsl2(b.f32_t, GLSL_FMAX, m_old, tile_max);
+            let max_cand = b.f_max(m_old, tile_max);
             let m_new = b.select(b.f32_t, is_first_tile, tile_max, max_cand);
             let diff_m = b.fsub_nc(m_old, m_new);
-            let alpha_raw = b.glsl1(b.f32_t, GLSL_EXP, diff_m);
+            let alpha_raw = b.f_exp(diff_m);
             let alpha = b.select(b.f32_t, is_first_tile, f_zero, alpha_raw);
             b.store_var(ctx.m_vars[g], m_new);
 
             let shifted = b.fsub_nc(raw_score, m_new);
-            let e_raw = b.glsl1(b.f32_t, GLSL_EXP, shifted);
+            let e_raw = b.f_exp(shifted);
             let e = b.select(b.f32_t, active_tk, e_raw, f_zero);
             if let Some(smem_p) = ctx.smem_probs {
                 b.emit_if(in_bk, |b| {
@@ -12000,15 +12101,15 @@ fn emit_attn_flash_gqa6_decode_splitk(
                     )[0];
 
                     let m_old = b.load_var_f32(m_vars[g]);
-                    let max_cand = b.glsl2(b.f32_t, GLSL_FMAX, m_old, tile_max);
+                    let max_cand = b.f_max(m_old, tile_max);
                     let m_new = b.select(b.f32_t, is_first_tile, tile_max, max_cand);
                     let diff_m = b.fsub_nc(m_old, m_new);
-                    let alpha_raw = b.glsl1(b.f32_t, GLSL_EXP, diff_m);
+                    let alpha_raw = b.f_exp(diff_m);
                     let alpha = b.select(b.f32_t, is_first_tile, f_zero, alpha_raw);
                     b.store_var(m_vars[g], m_new);
 
                     let shifted = b.fsub_nc(raw_score, m_new);
-                    let e_raw = b.glsl1(b.f32_t, GLSL_EXP, shifted);
+                    let e_raw = b.f_exp(shifted);
                     let e = b.select(b.f32_t, active_tk, e_raw, f_zero);
                     if let Some(smem_p) = smem_probs {
                         let dst = b.uadd(score_bases[g], lid);
@@ -12318,7 +12419,7 @@ fn emit_attn_flash_combine_f32(multi_token: bool) -> Vec<u32> {
             let l_s = b.load_sb_f32(partial_buf, l_idx);
             let l_pos = b.f_gt(l_s, f_zero);
             let m_cur = b.load_var_f32(m_global_var);
-            let m_max = b.glsl2(b.f32_t, GLSL_FMAX, m_cur, m_s);
+            let m_max = b.f_max(m_cur, m_s);
             let m_next = b.select(b.f32_t, l_pos, m_max, m_cur);
             b.store_var(m_global_var, m_next);
         });
@@ -12336,7 +12437,7 @@ fn emit_attn_flash_combine_f32(multi_token: bool) -> Vec<u32> {
             let l_s = b.load_sb_f32(partial_buf, l_idx);
             let l_pos = b.f_gt(l_s, f_zero);
             let diff_m = b.fsub_nc(m_s, m_global);
-            let scale_raw = b.glsl1(b.f32_t, GLSL_EXP, diff_m);
+            let scale_raw = b.f_exp(diff_m);
             let scale_s = b.select(b.f32_t, l_pos, scale_raw, f_zero);
             let w_raw = b.fmul_nc(l_s, scale_s);
             let w_s = b.select(b.f32_t, l_pos, w_raw, f_zero);
@@ -19068,7 +19169,7 @@ pub fn pq2_q8k_verify_mcr_gemv(
         .collect();
 
     b.emit_if(in_bounds, |b| {
-        let last_tok = b.binop(OP_I_SUB, b.u32_t, tokens, c1);
+        let last_tok = b.usub(tokens, c1);
         let act_vecs_per_token = b.ushr(act_words_per_token, c2);
         let tok_act_vec_bases: Vec<u32> = (0..max_tokens)
             .map(|t| {
@@ -19243,7 +19344,7 @@ pub fn soft_max_short_f32(use_subgroup_shuffle: bool) -> Vec<u32> {
             b.workgroup_barrier();
         }
         let shifted = b.fsub_nc(lane_val, row_max);
-        let exp_raw = b.glsl1(b.f32_t, GLSL_EXP, shifted);
+        let exp_raw = b.f_exp(shifted);
         let exp_val = b.select(b.f32_t, lane_active, exp_raw, f_zero);
         let row_sum = emit_wg_reduce_64_val(b, wg_reduce, lid, exp_val, false);
         let sum_pos = b.f_gt(row_sum, f_zero);
@@ -19383,14 +19484,26 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
     b.enable_coopmat_khr();
     let f16_t = b.f16_type();
     let acc_elem_t = if acc_f32 { b.f32_t } else { f16_t };
-    let a_coop_t = b.type_coop_matrix(f16_t, SCOPE_SUBGROUP, m_tile, k_tile, COOP_MATRIX_USE_A);
-    let b_coop_t = b.type_coop_matrix(f16_t, SCOPE_SUBGROUP, k_tile, n_tile, COOP_MATRIX_USE_B);
+    let a_coop_t = b.type_coop_matrix(
+        f16_t,
+        spirv::Scope::Subgroup,
+        m_tile,
+        k_tile,
+        spirv::CooperativeMatrixUse::MatrixAKHR,
+    );
+    let b_coop_t = b.type_coop_matrix(
+        f16_t,
+        spirv::Scope::Subgroup,
+        k_tile,
+        n_tile,
+        spirv::CooperativeMatrixUse::MatrixBKHR,
+    );
     let c_coop_t = b.type_coop_matrix(
         acc_elem_t,
-        SCOPE_SUBGROUP,
+        spirv::Scope::Subgroup,
         m_tile,
         n_tile,
-        COOP_MATRIX_USE_ACCUMULATOR,
+        spirv::CooperativeMatrixUse::MatrixAccumulatorKHR,
     );
 
     let push_var = push_var.unwrap_or(0);
@@ -19437,9 +19550,7 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
     let zero_scalar = if acc_f32 {
         b.const_f32(0.0)
     } else {
-        let z = b.alloc_id();
-        push_inst(&mut b.types_consts_globals, OP_CONSTANT, &[f16_t, z, 0]);
-        z
+        b.const_f16_zero()
     };
     let acc_var = b.local_coop_matrix_var(c_coop_t);
     let w_scale_slot = b.local_f32_var();
@@ -19629,7 +19740,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
             "SPIR-V module shorter than 5-word header".to_owned(),
         ));
     }
-    if words[0] != SPIRV_MAGIC {
+    if words[0] != spirv::MAGIC_NUMBER {
         return Err(Error::InvalidInput(format!(
             "invalid SPIR-V magic 0x{:08x}",
             words[0]
@@ -19675,8 +19786,8 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
     let mut result_ids = BTreeSet::new();
     let mut capabilities = BTreeSet::new();
     let mut extensions = BTreeSet::new();
-    let mut type_ptr_storage_classes = BTreeMap::new();
-    let mut ptr_storage_classes = BTreeMap::new();
+    let mut type_ptr_storage_classes: BTreeMap<u32, Option<spirv::StorageClass>> = BTreeMap::new();
+    let mut ptr_storage_classes: BTreeMap<u32, Option<spirv::StorageClass>> = BTreeMap::new();
     let mut entry_interface = Vec::new();
     let mut global_vars = Vec::new();
     let mut function_vars = Vec::new();
@@ -19684,41 +19795,63 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
     let mut func_branch_targets = Vec::new();
     let mut func_phi_preds = Vec::new();
     let mut has_memory_model = false;
-    let mut memory_model_kind = 0_u32;
+    let mut memory_model_kind: Option<spirv::MemoryModel> = None;
     let mut has_entry_point = false;
     let mut has_exec_mode = false;
     let mut has_sdot = false;
     let mut has_group_shuffle = false;
     let mut has_coopmat = false;
-    let mut last_opcode = 0_u16;
+    let mut last_opcode: Option<spirv::Op> = None;
+    let non_private_mask = spirv::MemoryAccess::NON_PRIVATE_POINTER.bits();
 
     while offset < words.len() {
         let header = words[offset];
         let wc = usize::try_from(header >> 16).unwrap_or(0);
-        let op = u16::try_from(header & 0xFFFF).unwrap_or(0);
         if wc == 0 || offset + wc > words.len() {
             return Err(Error::InvalidInput(format!(
                 "invalid SPIR-V instruction word count {wc} at offset {offset}"
             )));
         }
+        let op_word = header & 0xFFFF;
+        let op = spirv::Op::from_u32(op_word).ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "unknown SPIR-V opcode {op_word} at offset {offset}"
+            ))
+        })?;
         let ops = &words[offset + 1..offset + wc];
-        last_opcode = op;
+        last_opcode = Some(op);
 
         let section = match op {
-            OP_CAPABILITY => 1,
-            OP_EXTENSION => 2,
-            OP_EXT_INST_IMPORT => 3,
-            OP_MEMORY_MODEL => 4,
-            OP_ENTRY_POINT => 5,
-            OP_EXECUTION_MODE => 6,
-            OP_DECORATE | OP_MEMBER_DECORATE => 7,
-            OP_TYPE_VOID..=OP_TYPE_FUNCTION | OP_TYPE_COOPERATIVE_MATRIX_KHR | OP_CONSTANT => 8,
-            OP_VARIABLE if !in_function => 8,
+            spirv::Op::Capability => 1,
+            spirv::Op::Extension => 2,
+            spirv::Op::ExtInstImport => 3,
+            spirv::Op::MemoryModel => 4,
+            spirv::Op::EntryPoint => 5,
+            spirv::Op::ExecutionMode => 6,
+            spirv::Op::Decorate | spirv::Op::MemberDecorate => 7,
+            spirv::Op::TypeVoid
+            | spirv::Op::TypeBool
+            | spirv::Op::TypeInt
+            | spirv::Op::TypeFloat
+            | spirv::Op::TypeVector
+            | spirv::Op::TypeMatrix
+            | spirv::Op::TypeImage
+            | spirv::Op::TypeSampler
+            | spirv::Op::TypeSampledImage
+            | spirv::Op::TypeArray
+            | spirv::Op::TypeRuntimeArray
+            | spirv::Op::TypeStruct
+            | spirv::Op::TypeOpaque
+            | spirv::Op::TypePointer
+            | spirv::Op::TypeFunction
+            | spirv::Op::TypeCooperativeMatrixKHR
+            | spirv::Op::Constant => 8,
+            spirv::Op::Variable if !in_function => 8,
             _ => 9,
         };
         if section < max_section {
             return Err(Error::InvalidInput(format!(
-                "SPIR-V section order violation: opcode {op} (section {section}) after section {max_section}"
+                "SPIR-V section order violation: opcode {op_word} (section {section}) after section {max_section}"
             )));
         }
         max_section = section;
@@ -19734,7 +19867,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
         };
 
         if in_function {
-            if op == OP_FUNCTION_END {
+            if op == spirv::Op::FunctionEnd {
                 if in_block {
                     return Err(Error::InvalidInput(
                         "unterminated SPIR-V basic block before OpFunctionEnd".to_owned(),
@@ -19762,7 +19895,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 offset += wc;
                 continue;
             }
-            if op == OP_LABEL {
+            if op == spirv::Op::Label {
                 if in_block || seen_merge {
                     return Err(Error::InvalidInput(
                         "SPIR-V OpLabel encountered inside unterminated block".to_owned(),
@@ -19779,15 +19912,15 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
             }
             if !in_block {
                 return Err(Error::InvalidInput(format!(
-                    "SPIR-V instruction {op} outside basic block inside function"
+                    "SPIR-V instruction {op_word} outside basic block inside function"
                 )));
             }
-            if seen_merge && !matches!(op, OP_BRANCH_CONDITIONAL | OP_BRANCH) {
+            if seen_merge && !matches!(op, spirv::Op::BranchConditional | spirv::Op::Branch) {
                 return Err(Error::InvalidInput(format!(
-                    "SPIR-V merge instruction must immediately precede branch, got {op}"
+                    "SPIR-V merge instruction must immediately precede branch, got {op_word}"
                 )));
             }
-            if op != OP_VARIABLE {
+            if op != spirv::Op::Variable {
                 seen_first_block_non_var = true;
             } else if seen_first_block_non_var {
                 return Err(Error::InvalidInput(
@@ -19798,18 +19931,21 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
         }
 
         match op {
-            OP_CAPABILITY => {
-                let cap = *ops.first().ok_or_else(|| {
+            spirv::Op::Capability => {
+                let cap_word = *ops.first().ok_or_else(|| {
                     Error::InvalidInput("OpCapability missing operand".to_owned())
                 })?;
-                if cap == CAPABILITY_FLOAT64 || cap == CAPABILITY_INT64 {
+                let cap = spirv::Capability::from_u32(cap_word).ok_or_else(|| {
+                    Error::InvalidInput(format!("unknown SPIR-V capability {cap_word}"))
+                })?;
+                if matches!(cap, spirv::Capability::Float64 | spirv::Capability::Int64) {
                     return Err(Error::InvalidInput(format!(
-                        "forbidden non-portable SPIR-V capability {cap}"
+                        "forbidden non-portable SPIR-V capability {cap_word}"
                     )));
                 }
                 capabilities.insert(cap);
             }
-            OP_EXTENSION => {
+            spirv::Op::Extension => {
                 let name = decode_spirv_string(ops)?;
                 if name != "SPV_KHR_cooperative_matrix" {
                     return Err(Error::InvalidInput(format!(
@@ -19818,26 +19954,38 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 }
                 extensions.insert(name);
             }
-            OP_EXT_INST_IMPORT => {
+            spirv::Op::ExtInstImport => {
                 let res = *ops.first().ok_or_else(|| {
                     Error::InvalidInput("OpExtInstImport missing result".to_owned())
                 })?;
                 register_result(res, "OpExtInstImport")?;
             }
-            OP_MEMORY_MODEL => {
+            spirv::Op::MemoryModel => {
                 has_memory_model = true;
-                if ops != [ADDRESSING_LOGICAL, MEMORY_MODEL_GLSL450]
-                    && ops != [ADDRESSING_LOGICAL, MEMORY_MODEL_VULKAN]
+                let addressing = ops
+                    .first()
+                    .copied()
+                    .and_then(spirv::AddressingModel::from_u32);
+                let model = ops.get(1).copied().and_then(spirv::MemoryModel::from_u32);
+                if ops.len() != 2
+                    || addressing != Some(spirv::AddressingModel::Logical)
+                    || !matches!(
+                        model,
+                        Some(spirv::MemoryModel::GLSL450 | spirv::MemoryModel::Vulkan)
+                    )
                 {
                     return Err(Error::InvalidInput(
                         "unexpected SPIR-V OpMemoryModel addressing/memory model".to_owned(),
                     ));
                 }
-                memory_model_kind = ops[1];
+                memory_model_kind = model;
             }
-            OP_ENTRY_POINT => {
+            spirv::Op::EntryPoint => {
                 has_entry_point = true;
-                if ops.len() < 3 || ops[0] != EXEC_MODEL_GL_COMPUTE {
+                if ops.len() < 3
+                    || spirv::ExecutionModel::from_u32(ops[0])
+                        != Some(spirv::ExecutionModel::GLCompute)
+                {
                     return Err(Error::InvalidInput(
                         "invalid OpEntryPoint execution model or operands".to_owned(),
                     ));
@@ -19856,13 +20004,15 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                     entry_interface.push(iface_id);
                 }
             }
-            OP_EXECUTION_MODE => {
+            spirv::Op::ExecutionMode => {
                 has_exec_mode = true;
                 let fn_id = *ops
                     .first()
                     .ok_or_else(|| Error::InvalidInput("OpExecutionMode missing fn".to_owned()))?;
                 check_id(fn_id, "OpExecutionMode")?;
-                if ops.get(1) == Some(&EXEC_MODE_LOCAL_SIZE) {
+                if ops.get(1).copied().and_then(spirv::ExecutionMode::from_u32)
+                    == Some(spirv::ExecutionMode::LocalSize)
+                {
                     if ops.len() < 5 || ops[2] == 0 || ops[3] == 0 || ops[4] == 0 {
                         return Err(Error::InvalidInput(
                             "invalid LocalSize execution mode extents".to_owned(),
@@ -19876,26 +20026,32 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                     }
                 }
             }
-            OP_DECORATE | OP_MEMBER_DECORATE => {
+            spirv::Op::Decorate | spirv::Op::MemberDecorate => {
                 let target = *ops
                     .first()
                     .ok_or_else(|| Error::InvalidInput("OpDecorate missing target".to_owned()))?;
                 check_id(target, "OpDecorate")?;
             }
-            OP_TYPE_VOID | OP_TYPE_BOOL | OP_TYPE_INT | OP_TYPE_FLOAT => {
+            spirv::Op::TypeVoid
+            | spirv::Op::TypeBool
+            | spirv::Op::TypeInt
+            | spirv::Op::TypeFloat => {
                 let res = *ops
                     .first()
                     .ok_or_else(|| Error::InvalidInput("type opcode missing result".to_owned()))?;
                 register_result(res, "primitive type")?;
             }
-            OP_TYPE_VECTOR => {
+            spirv::Op::TypeVector => {
                 if ops.len() < 3 {
                     return Err(Error::InvalidInput("OpTypeVector truncated".to_owned()));
                 }
                 register_result(ops[0], "OpTypeVector")?;
                 check_id(ops[1], "OpTypeVector element")?;
             }
-            OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY | OP_TYPE_STRUCT | OP_TYPE_FUNCTION => {
+            spirv::Op::TypeArray
+            | spirv::Op::TypeRuntimeArray
+            | spirv::Op::TypeStruct
+            | spirv::Op::TypeFunction => {
                 let res = *ops
                     .first()
                     .ok_or_else(|| Error::InvalidInput("composite type missing id".to_owned()))?;
@@ -19904,7 +20060,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                     check_id(id, "composite type operand")?;
                 }
             }
-            OP_TYPE_COOPERATIVE_MATRIX_KHR => {
+            spirv::Op::TypeCooperativeMatrixKHR => {
                 if ops.len() != 6 {
                     return Err(Error::InvalidInput(
                         "OpTypeCooperativeMatrixKHR arity invalid".to_owned(),
@@ -19916,7 +20072,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                     check_id(id, "OpTypeCooperativeMatrixKHR operand")?;
                 }
             }
-            OP_COOPERATIVE_MATRIX_LOAD_KHR => {
+            spirv::Op::CooperativeMatrixLoadKHR => {
                 if ops.len() < 4 || ops.len() > 6 {
                     return Err(Error::InvalidInput(
                         "OpCooperativeMatrixLoadKHR arity invalid".to_owned(),
@@ -19930,10 +20086,10 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 if let Some(&stride_id) = ops.get(4) {
                     check_id(stride_id, "OpCooperativeMatrixLoadKHR stride")?;
                 }
-                if memory_model_kind == MEMORY_MODEL_VULKAN
+                if memory_model_kind == Some(spirv::MemoryModel::Vulkan)
                     && ops
                         .get(5)
-                        .is_none_or(|&mask| (mask & MEMORY_OPERAND_NON_PRIVATE_POINTER) == 0)
+                        .is_none_or(|&mask| (mask & non_private_mask) == 0)
                 {
                     return Err(Error::InvalidInput(
                         "OpCooperativeMatrixLoadKHR under VulkanMemoryModel missing NonPrivatePointer"
@@ -19941,7 +20097,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                     ));
                 }
             }
-            OP_COOPERATIVE_MATRIX_STORE_KHR => {
+            spirv::Op::CooperativeMatrixStoreKHR => {
                 if ops.len() < 3 || ops.len() > 5 {
                     return Err(Error::InvalidInput(
                         "OpCooperativeMatrixStoreKHR arity invalid".to_owned(),
@@ -19954,10 +20110,10 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 if let Some(&stride_id) = ops.get(3) {
                     check_id(stride_id, "OpCooperativeMatrixStoreKHR stride")?;
                 }
-                if memory_model_kind == MEMORY_MODEL_VULKAN
+                if memory_model_kind == Some(spirv::MemoryModel::Vulkan)
                     && ops
                         .get(4)
-                        .is_none_or(|&mask| (mask & MEMORY_OPERAND_NON_PRIVATE_POINTER) == 0)
+                        .is_none_or(|&mask| (mask & non_private_mask) == 0)
                 {
                     return Err(Error::InvalidInput(
                         "OpCooperativeMatrixStoreKHR under VulkanMemoryModel missing NonPrivatePointer"
@@ -19965,7 +20121,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                     ));
                 }
             }
-            OP_COOPERATIVE_MATRIX_MUL_ADD_KHR => {
+            spirv::Op::CooperativeMatrixMulAddKHR => {
                 if ops.len() < 5 || ops.len() > 6 {
                     return Err(Error::InvalidInput(
                         "OpCooperativeMatrixMulAddKHR arity invalid".to_owned(),
@@ -19978,7 +20134,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 check_id(ops[3], "OpCooperativeMatrixMulAddKHR b")?;
                 check_id(ops[4], "OpCooperativeMatrixMulAddKHR c")?;
             }
-            OP_COOPERATIVE_MATRIX_LENGTH_KHR => {
+            spirv::Op::CooperativeMatrixLengthKHR => {
                 if ops.len() != 3 {
                     return Err(Error::InvalidInput(
                         "OpCooperativeMatrixLengthKHR arity invalid".to_owned(),
@@ -19989,29 +20145,30 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 register_result(ops[1], "OpCooperativeMatrixLengthKHR")?;
                 check_id(ops[2], "OpCooperativeMatrixLengthKHR mat_t")?;
             }
-            OP_TYPE_POINTER => {
+            spirv::Op::TypePointer => {
                 if ops.len() < 3 {
                     return Err(Error::InvalidInput("OpTypePointer truncated".to_owned()));
                 }
                 register_result(ops[0], "OpTypePointer")?;
-                type_ptr_storage_classes.insert(ops[0], ops[1]);
+                type_ptr_storage_classes.insert(ops[0], spirv::StorageClass::from_u32(ops[1]));
                 check_id(ops[2], "OpTypePointer pointee")?;
             }
-            OP_CONSTANT => {
+            spirv::Op::Constant => {
                 if ops.len() < 3 {
                     return Err(Error::InvalidInput("OpConstant truncated".to_owned()));
                 }
                 check_id(ops[0], "OpConstant type")?;
                 register_result(ops[1], "OpConstant")?;
             }
-            OP_VARIABLE => {
+            spirv::Op::Variable => {
                 if ops.len() < 3 {
                     return Err(Error::InvalidInput("OpVariable truncated".to_owned()));
                 }
                 check_id(ops[0], "OpVariable type")?;
                 register_result(ops[1], "OpVariable")?;
-                ptr_storage_classes.insert(ops[1], ops[2]);
-                if ops[2] == STORAGE_FUNCTION {
+                let sc = spirv::StorageClass::from_u32(ops[2]);
+                ptr_storage_classes.insert(ops[1], sc);
+                if sc == Some(spirv::StorageClass::Function) {
                     if !in_function {
                         return Err(Error::InvalidInput(
                             "Function-scoped OpVariable outside function".to_owned(),
@@ -20030,7 +20187,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                     check_id(init_id, "OpVariable initializer")?;
                 }
             }
-            OP_FUNCTION => {
+            spirv::Op::Function => {
                 if in_function || ops.len() < 4 {
                     return Err(Error::InvalidInput("malformed OpFunction".to_owned()));
                 }
@@ -20042,7 +20199,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 seen_first_block_non_var = false;
                 seen_merge = false;
             }
-            OP_EXT_INST => {
+            spirv::Op::ExtInst => {
                 if ops.len() < 4 {
                     return Err(Error::InvalidInput("OpExtInst truncated".to_owned()));
                 }
@@ -20053,7 +20210,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                     check_id(arg_id, "OpExtInst arg")?;
                 }
             }
-            OP_COMPOSITE_EXTRACT => {
+            spirv::Op::CompositeExtract => {
                 if ops.len() < 4 {
                     return Err(Error::InvalidInput(
                         "OpCompositeExtract truncated".to_owned(),
@@ -20063,7 +20220,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 register_result(ops[1], "OpCompositeExtract")?;
                 check_id(ops[2], "OpCompositeExtract composite")?;
             }
-            OP_S_DOT => {
+            spirv::Op::SDot => {
                 if ops.len() < 5 {
                     return Err(Error::InvalidInput("OpSDot truncated".to_owned()));
                 }
@@ -20073,7 +20230,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 check_id(ops[2], "OpSDot vec1")?;
                 check_id(ops[3], "OpSDot vec2")?;
             }
-            OP_GROUP_NON_UNIFORM_SHUFFLE | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR => {
+            spirv::Op::GroupNonUniformShuffle | spirv::Op::GroupNonUniformShuffleXor => {
                 if ops.len() != 5 {
                     return Err(Error::InvalidInput(
                         "OpGroupNonUniformShuffle* arity invalid".to_owned(),
@@ -20086,7 +20243,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 check_id(ops[3], "OpGroupNonUniformShuffle* value")?;
                 check_id(ops[4], "OpGroupNonUniformShuffle* lane_or_mask")?;
             }
-            OP_ACCESS_CHAIN => {
+            spirv::Op::AccessChain => {
                 if ops.len() < 3 {
                     return Err(Error::InvalidInput("OpAccessChain truncated".to_owned()));
                 }
@@ -20099,21 +20256,21 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                     ptr_storage_classes.insert(ops[1], sc);
                 }
             }
-            OP_LOAD => {
+            spirv::Op::Load => {
                 if ops.len() < 3 || ops.len() > 4 {
                     return Err(Error::InvalidInput("OpLoad arity invalid".to_owned()));
                 }
                 check_id(ops[0], "OpLoad type")?;
                 register_result(ops[1], "OpLoad")?;
                 check_id(ops[2], "OpLoad ptr")?;
-                if memory_model_kind == MEMORY_MODEL_VULKAN
+                if memory_model_kind == Some(spirv::MemoryModel::Vulkan)
                     && matches!(
-                        ptr_storage_classes.get(&ops[2]).copied(),
-                        Some(STORAGE_WORKGROUP | STORAGE_STORAGE_BUFFER)
+                        ptr_storage_classes.get(&ops[2]).copied().flatten(),
+                        Some(spirv::StorageClass::Workgroup | spirv::StorageClass::StorageBuffer)
                     )
                     && ops
                         .get(3)
-                        .is_none_or(|&mask| (mask & MEMORY_OPERAND_NON_PRIVATE_POINTER) == 0)
+                        .is_none_or(|&mask| (mask & non_private_mask) == 0)
                 {
                     return Err(Error::InvalidInput(
                         "OpLoad on Workgroup/StorageBuffer under VulkanMemoryModel missing NonPrivatePointer"
@@ -20121,20 +20278,20 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                     ));
                 }
             }
-            OP_STORE => {
+            spirv::Op::Store => {
                 if ops.len() < 2 || ops.len() > 3 {
                     return Err(Error::InvalidInput("OpStore arity invalid".to_owned()));
                 }
                 check_id(ops[0], "OpStore ptr")?;
                 check_id(ops[1], "OpStore val")?;
-                if memory_model_kind == MEMORY_MODEL_VULKAN
+                if memory_model_kind == Some(spirv::MemoryModel::Vulkan)
                     && matches!(
-                        ptr_storage_classes.get(&ops[0]).copied(),
-                        Some(STORAGE_WORKGROUP | STORAGE_STORAGE_BUFFER)
+                        ptr_storage_classes.get(&ops[0]).copied().flatten(),
+                        Some(spirv::StorageClass::Workgroup | spirv::StorageClass::StorageBuffer)
                     )
                     && ops
                         .get(2)
-                        .is_none_or(|&mask| (mask & MEMORY_OPERAND_NON_PRIVATE_POINTER) == 0)
+                        .is_none_or(|&mask| (mask & non_private_mask) == 0)
                 {
                     return Err(Error::InvalidInput(
                         "OpStore on Workgroup/StorageBuffer under VulkanMemoryModel missing NonPrivatePointer"
@@ -20142,7 +20299,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                     ));
                 }
             }
-            OP_CONTROL_BARRIER => {
+            spirv::Op::ControlBarrier => {
                 if ops.len() != 3 {
                     return Err(Error::InvalidInput("OpControlBarrier arity".to_owned()));
                 }
@@ -20150,7 +20307,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                     check_id(id, "OpControlBarrier")?;
                 }
             }
-            OP_SELECTION_MERGE => {
+            spirv::Op::SelectionMerge => {
                 if ops.len() < 2 {
                     return Err(Error::InvalidInput("OpSelectionMerge truncated".to_owned()));
                 }
@@ -20158,7 +20315,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 func_branch_targets.push(ops[0]);
                 seen_merge = true;
             }
-            OP_LOOP_MERGE => {
+            spirv::Op::LoopMerge => {
                 if ops.len() < 3 {
                     return Err(Error::InvalidInput("OpLoopMerge truncated".to_owned()));
                 }
@@ -20168,7 +20325,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 func_branch_targets.push(ops[1]);
                 seen_merge = true;
             }
-            OP_BRANCH => {
+            spirv::Op::Branch => {
                 if ops.len() != 1 {
                     return Err(Error::InvalidInput("OpBranch arity".to_owned()));
                 }
@@ -20177,7 +20334,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 in_block = false;
                 seen_merge = false;
             }
-            OP_BRANCH_CONDITIONAL => {
+            spirv::Op::BranchConditional => {
                 if ops.len() < 3 {
                     return Err(Error::InvalidInput(
                         "OpBranchConditional truncated".to_owned(),
@@ -20191,7 +20348,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 in_block = false;
                 seen_merge = false;
             }
-            OP_RETURN => {
+            spirv::Op::Return => {
                 if !ops.is_empty() {
                     return Err(Error::InvalidInput(
                         "OpReturn must have no operands".to_owned(),
@@ -20200,7 +20357,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
                 in_block = false;
                 seen_merge = false;
             }
-            OP_PHI => {
+            spirv::Op::Phi => {
                 if ops.len() < 4 || !ops.len().is_multiple_of(2) {
                     return Err(Error::InvalidInput("OpPhi arity invalid".to_owned()));
                 }
@@ -20215,7 +20372,7 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
             _ => {
                 if ops.len() < 2 {
                     return Err(Error::InvalidInput(format!(
-                        "unexpected SPIR-V instruction opcode {op} with {} operands",
+                        "unexpected SPIR-V instruction opcode {op_word} with {} operands",
                         ops.len()
                     )));
                 }
@@ -20230,7 +20387,8 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
         offset += wc;
     }
 
-    if in_function || in_block || function_depth == 0 || last_opcode != OP_FUNCTION_END {
+    if in_function || in_block || function_depth == 0 || last_opcode != Some(spirv::Op::FunctionEnd)
+    {
         return Err(Error::InvalidInput(
             "SPIR-V module has unbalanced function/block termination".to_owned(),
         ));
@@ -20240,16 +20398,16 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
             "SPIR-V module missing required MemoryModel, EntryPoint, or ExecutionMode".to_owned(),
         ));
     }
-    if !capabilities.contains(&CAPABILITY_SHADER) {
+    if !capabilities.contains(&spirv::Capability::Shader) {
         return Err(Error::InvalidInput(
             "SPIR-V module missing Shader capability".to_owned(),
         ));
     }
 
-    let has_sdot_caps = capabilities.contains(&CAPABILITY_DOT_PRODUCT)
-        && capabilities.contains(&CAPABILITY_DOT_PRODUCT_INPUT_4X8_BIT_PACKED);
-    let any_sdot_cap = capabilities.contains(&CAPABILITY_DOT_PRODUCT)
-        || capabilities.contains(&CAPABILITY_DOT_PRODUCT_INPUT_4X8_BIT_PACKED);
+    let has_sdot_caps = capabilities.contains(&spirv::Capability::DotProduct)
+        && capabilities.contains(&spirv::Capability::DotProductInput4x8BitPacked);
+    let any_sdot_cap = capabilities.contains(&spirv::Capability::DotProduct)
+        || capabilities.contains(&spirv::Capability::DotProductInput4x8BitPacked);
     if has_sdot && !has_sdot_caps {
         return Err(Error::InvalidInput(
             "SPIR-V module emits OpSDot without required DotProduct capabilities".to_owned(),
@@ -20260,20 +20418,20 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
             "SPIR-V module declares incomplete DotProduct capabilities".to_owned(),
         ));
     }
-    if memory_model_kind == MEMORY_MODEL_VULKAN
-        && !capabilities.contains(&CAPABILITY_VULKAN_MEMORY_MODEL)
+    if memory_model_kind == Some(spirv::MemoryModel::Vulkan)
+        && !capabilities.contains(&spirv::Capability::VulkanMemoryModel)
     {
         return Err(Error::InvalidInput(
             "SPIR-V module selects Vulkan memory model without VulkanMemoryModel capability"
                 .to_owned(),
         ));
     }
-    if (has_coopmat || capabilities.contains(&CAPABILITY_COOPERATIVE_MATRIX_KHR))
-        && !(capabilities.contains(&CAPABILITY_COOPERATIVE_MATRIX_KHR)
-            && capabilities.contains(&CAPABILITY_VULKAN_MEMORY_MODEL)
-            && capabilities.contains(&CAPABILITY_FLOAT16)
-            && capabilities.contains(&CAPABILITY_STORAGE_BUFFER_16BIT_ACCESS)
-            && memory_model_kind == MEMORY_MODEL_VULKAN
+    if (has_coopmat || capabilities.contains(&spirv::Capability::CooperativeMatrixKHR))
+        && !(capabilities.contains(&spirv::Capability::CooperativeMatrixKHR)
+            && capabilities.contains(&spirv::Capability::VulkanMemoryModel)
+            && capabilities.contains(&spirv::Capability::Float16)
+            && capabilities.contains(&spirv::Capability::StorageBuffer16BitAccess)
+            && memory_model_kind == Some(spirv::MemoryModel::Vulkan)
             && extensions.contains("SPV_KHR_cooperative_matrix"))
     {
         return Err(Error::InvalidInput(
@@ -20281,8 +20439,8 @@ pub fn validate_spirv_module(words: &[u32], expected_sdot: Option<bool>) -> Resu
         ));
     }
     if has_group_shuffle
-        && !(capabilities.contains(&CAPABILITY_GROUP_NON_UNIFORM)
-            && capabilities.contains(&CAPABILITY_GROUP_NON_UNIFORM_SHUFFLE))
+        && !(capabilities.contains(&spirv::Capability::GroupNonUniform)
+            && capabilities.contains(&spirv::Capability::GroupNonUniformShuffle))
     {
         return Err(Error::InvalidInput(
             "SPIR-V module emits OpGroupNonUniformShuffle* without GroupNonUniformShuffle capabilities"
@@ -20336,9 +20494,12 @@ pub fn extract_local_size(words: &[u32]) -> Result<[u32; 3], Error> {
     while offset < words.len() {
         let header = words[offset];
         let wc = usize::try_from(header >> 16).unwrap_or(0);
-        let op = header & 0xffff;
+        let op = spirv::Op::from_u32(header & 0xffff);
         let ops = &words[offset + 1..offset + wc];
-        if op == u32::from(OP_EXECUTION_MODE) && ops.get(1) == Some(&EXEC_MODE_LOCAL_SIZE) {
+        if op == Some(spirv::Op::ExecutionMode)
+            && ops.get(1).copied().and_then(spirv::ExecutionMode::from_u32)
+                == Some(spirv::ExecutionMode::LocalSize)
+        {
             return Ok([ops[2], ops[3], ops[4]]);
         }
         offset += wc;
@@ -20576,8 +20737,7 @@ mod tests {
         while offset < gqa6.len() {
             let header = gqa6[offset];
             let wc = usize::try_from(header >> 16).unwrap_or(0);
-            let op = u16::try_from(header & 0xFFFF).unwrap_or(0);
-            if op == OP_CONTROL_BARRIER {
+            if spirv::Op::from_u32(header & 0xFFFF) == Some(spirv::Op::ControlBarrier) {
                 barrier_count += 1;
             }
             offset += wc;
@@ -20594,8 +20754,7 @@ mod tests {
             while offset < words.len() {
                 let header = words[offset];
                 let wc = usize::try_from(header >> 16).unwrap_or(0);
-                let op = u16::try_from(header & 0xFFFF).unwrap_or(0);
-                if op == OP_CONTROL_BARRIER {
+                if spirv::Op::from_u32(header & 0xFFFF) == Some(spirv::Op::ControlBarrier) {
                     barriers += 1;
                 }
                 offset += wc;
@@ -20709,8 +20868,7 @@ mod tests {
             while offset < words.len() {
                 let header = words[offset];
                 let wc = usize::try_from(header >> 16).unwrap_or(0);
-                let op = u16::try_from(header & 0xFFFF).unwrap_or(0);
-                if op == OP_CONTROL_BARRIER {
+                if spirv::Op::from_u32(header & 0xFFFF) == Some(spirv::Op::ControlBarrier) {
                     barriers += 1;
                 }
                 offset += wc;
@@ -20730,8 +20888,7 @@ mod tests {
             while offset < words.len() {
                 let header = words[offset];
                 let wc = usize::try_from(header >> 16).unwrap_or(0);
-                let op = u16::try_from(header & 0xFFFF).unwrap_or(0);
-                if op == OP_CONTROL_BARRIER {
+                if spirv::Op::from_u32(header & 0xFFFF) == Some(spirv::Op::ControlBarrier) {
                     barriers += 1;
                 }
                 offset += wc;
@@ -20796,8 +20953,7 @@ mod tests {
         while offset < words.len() {
             let header = words[offset];
             let wc = usize::try_from(header >> 16).unwrap_or(0);
-            let op = u16::try_from(header & 0xFFFF).unwrap_or(0);
-            if op == OP_CONTROL_BARRIER {
+            if spirv::Op::from_u32(header & 0xFFFF) == Some(spirv::Op::ControlBarrier) {
                 barriers += 1;
             }
             offset += wc;
@@ -20995,21 +21151,25 @@ mod tests {
         while offset < words.len() {
             let header = words[offset];
             let wc = usize::try_from(header >> 16).unwrap_or(0);
-            let op = u16::try_from(header & 0xFFFF).unwrap_or(0);
+            let op = spirv::Op::from_u32(header & 0xFFFF);
             let ops = &words[offset + 1..offset + wc];
             match op {
-                OP_DECORATE if ops.len() >= 3 && ops[1] == DECORATION_BINDING => {
+                Some(spirv::Op::Decorate)
+                    if ops.len() >= 3 && ops[1] == spirv::Decoration::Binding.word() =>
+                {
                     bindings.insert(ops[0], ops[2]);
                 }
-                OP_VARIABLE if ops.len() >= 3 && ops[2] == STORAGE_STORAGE_BUFFER => {
+                Some(spirv::Op::Variable)
+                    if ops.len() >= 3 && ops[2] == spirv::StorageClass::StorageBuffer.word() =>
+                {
                     storage_vars.push(ops[1]);
                 }
-                OP_ACCESS_CHAIN if ops.len() >= 3 => {
+                Some(spirv::Op::AccessChain) if ops.len() >= 3 => {
                     if let Some(&binding) = bindings.get(&ops[2]) {
                         ptr_origin.insert(ops[1], binding);
                     }
                 }
-                OP_LOAD if ops.len() >= 3 => {
+                Some(spirv::Op::Load) if ops.len() >= 3 => {
                     if let Some(&binding) = ptr_origin.get(&ops[2])
                         && (binding == 0 || binding == 1)
                     {
@@ -21024,7 +21184,7 @@ mod tests {
                         }
                     }
                 }
-                OP_STORE if ops.len() >= 2 => {
+                Some(spirv::Op::Store) if ops.len() >= 2 => {
                     if let Some(&binding) = ptr_origin.get(&ops[0])
                         && binding == 0
                     {
@@ -21052,19 +21212,19 @@ mod tests {
         while offset < words.len() {
             let header = words[offset];
             let wc = usize::try_from(header >> 16).unwrap_or(0);
-            let op = u16::try_from(header & 0xFFFF).unwrap_or(0);
+            let op = spirv::Op::from_u32(header & 0xFFFF);
             let ops = &words[offset + 1..offset + wc];
             match op {
-                OP_TYPE_FLOAT if ops.len() >= 2 && ops[1] == 32 => {
+                Some(spirv::Op::TypeFloat) if ops.len() >= 2 && ops[1] == 32 => {
                     // f32_t captured by OP_TYPE_VECTOR check below
                 }
-                OP_TYPE_VECTOR if ops.len() >= 3 && ops[2] == 4 => {
+                Some(spirv::Op::TypeVector) if ops.len() >= 3 && ops[2] == 4 => {
                     vec4_t = Some(ops[0]);
                 }
-                OP_CONSTANT if ops.len() >= 3 => {
+                Some(spirv::Op::Constant) if ops.len() >= 3 => {
                     consts.insert(ops[1], ops[2]);
                 }
-                OP_TYPE_ARRAY if ops.len() >= 3 && Some(ops[1]) == vec4_t => {
+                Some(spirv::Op::TypeArray) if ops.len() >= 3 && Some(ops[1]) == vec4_t => {
                     return consts.get(&ops[2]).copied();
                 }
                 _ => {}
@@ -21092,14 +21252,13 @@ mod tests {
         );
     }
 
-    fn count_opcode(words: &[u32], target_op: u16) -> usize {
+    fn count_opcode(words: &[u32], target_op: spirv::Op) -> usize {
         let mut count = 0_usize;
         let mut offset = 5_usize;
         while offset < words.len() {
             let header = words[offset];
             let wc = usize::try_from(header >> 16).unwrap_or(0);
-            let op = u16::try_from(header & 0xFFFF).unwrap_or(0);
-            if op == target_op {
+            if spirv::Op::from_u32(header & 0xFFFF) == Some(target_op) {
                 count += 1;
             }
             offset += wc;
@@ -21148,7 +21307,7 @@ mod tests {
         assert!(
             count_opcode(
                 &pq2_q8k_gate_up_swiglu_4tok_coalesced(true, true, true),
-                OP_TYPE_VECTOR,
+                spirv::Op::TypeVector,
             ) >= 1
         );
         Ok(())
@@ -21187,7 +21346,7 @@ mod tests {
         assert!(
             count_opcode(
                 &ptq1_q8_0_gate_up_swiglu_4tok_coalesced(true, true, true),
-                OP_TYPE_VECTOR,
+                spirv::Op::TypeVector,
             ) >= 1
         );
         Ok(())
@@ -21202,10 +21361,10 @@ mod tests {
             assert_valid_spirv_structure(&q8k_sub, Some(false));
             assert_ne!(shader_digest(&q8k_no_sub)?, shader_digest(&q8k_sub)?);
             assert_eq!(
-                count_opcode(&q8k_no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR),
+                count_opcode(&q8k_no_sub, spirv::Op::GroupNonUniformShuffleXor),
                 0
             );
-            assert!(count_opcode(&q8k_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
+            assert!(count_opcode(&q8k_sub, spirv::Op::GroupNonUniformShuffleXor) > 0);
             assert!(count_spirv_barriers(&q8k_sub) < count_spirv_barriers(&q8k_no_sub));
 
             for &native_scale in &[false, true] {
@@ -21217,10 +21376,10 @@ mod tests {
                 assert_valid_spirv_structure(&q8_0_sub, Some(false));
                 assert_ne!(shader_digest(&q8_0_no_sub)?, shader_digest(&q8_0_sub)?);
                 assert_eq!(
-                    count_opcode(&q8_0_no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR),
+                    count_opcode(&q8_0_no_sub, spirv::Op::GroupNonUniformShuffleXor),
                     0
                 );
-                assert!(count_opcode(&q8_0_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
+                assert!(count_opcode(&q8_0_sub, spirv::Op::GroupNonUniformShuffleXor) > 0);
                 assert!(count_spirv_barriers(&q8_0_sub) < count_spirv_barriers(&q8_0_no_sub));
             }
         }
@@ -21258,16 +21417,16 @@ mod tests {
                 shader_digest(&swiglu_hadamard1024_q8k_4plane_with_subgroup(pinned, true))?
             );
             assert_eq!(
-                count_opcode(&gated_q8k_no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR),
+                count_opcode(&gated_q8k_no_sub, spirv::Op::GroupNonUniformShuffleXor),
                 0
             );
-            assert!(count_opcode(&gated_q8k_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
+            assert!(count_opcode(&gated_q8k_sub, spirv::Op::GroupNonUniformShuffleXor) > 0);
             assert!(count_spirv_barriers(&gated_q8k_sub) < count_spirv_barriers(&gated_q8k_no_sub));
             assert_eq!(
-                count_opcode(&ms_q8k_no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR),
+                count_opcode(&ms_q8k_no_sub, spirv::Op::GroupNonUniformShuffleXor),
                 0
             );
-            assert!(count_opcode(&ms_q8k_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
+            assert!(count_opcode(&ms_q8k_sub, spirv::Op::GroupNonUniformShuffleXor) > 0);
             assert!(count_spirv_barriers(&ms_q8k_sub) < count_spirv_barriers(&ms_q8k_no_sub));
             assert_eq!(count_spirv_barriers(&ms_q8k_sub), 2);
 
@@ -21290,16 +21449,16 @@ mod tests {
                 assert_ne!(shader_digest(&g_q8_no_sub)?, shader_digest(&g_q8_sub)?);
                 assert_ne!(shader_digest(&m_q8_no_sub)?, shader_digest(&m_q8_sub)?);
                 assert_eq!(
-                    count_opcode(&g_q8_no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR),
+                    count_opcode(&g_q8_no_sub, spirv::Op::GroupNonUniformShuffleXor),
                     0
                 );
-                assert!(count_opcode(&g_q8_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
+                assert!(count_opcode(&g_q8_sub, spirv::Op::GroupNonUniformShuffleXor) > 0);
                 assert!(count_spirv_barriers(&g_q8_sub) < count_spirv_barriers(&g_q8_no_sub));
                 assert_eq!(
-                    count_opcode(&m_q8_no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR),
+                    count_opcode(&m_q8_no_sub, spirv::Op::GroupNonUniformShuffleXor),
                     0
                 );
-                assert!(count_opcode(&m_q8_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
+                assert!(count_opcode(&m_q8_sub, spirv::Op::GroupNonUniformShuffleXor) > 0);
                 assert!(count_spirv_barriers(&m_q8_sub) < count_spirv_barriers(&m_q8_no_sub));
             }
         }
@@ -21330,26 +21489,26 @@ mod tests {
         while offset < words.len() {
             let header = words[offset];
             let wc = usize::try_from(header >> 16).unwrap_or(0);
-            let op = u16::try_from(header & 0xFFFF).unwrap_or(0);
+            let op = spirv::Op::from_u32(header & 0xFFFF);
             let ops = &words[offset + 1..offset + wc];
             match op {
-                OP_TYPE_INT if ops.len() >= 3 && ops[1] == 32 && ops[2] == 0 => {
+                Some(spirv::Op::TypeInt) if ops.len() >= 3 && ops[1] == 32 && ops[2] == 0 => {
                     uint32_t = Some(ops[0]);
                 }
-                OP_TYPE_FLOAT if ops.len() >= 2 && ops[1] == 32 => {
+                Some(spirv::Op::TypeFloat) if ops.len() >= 2 && ops[1] == 32 => {
                     float32_t = Some(ops[0]);
                 }
-                OP_TYPE_VECTOR if ops.len() >= 3 && ops[2] == 4 => {
+                Some(spirv::Op::TypeVector) if ops.len() >= 3 && ops[2] == 4 => {
                     if Some(ops[1]) == uint32_t {
                         uint4_t = Some(ops[0]);
                     } else if Some(ops[1]) == float32_t {
                         float4_t = Some(ops[0]);
                     }
                 }
-                OP_CONSTANT if ops.len() >= 3 => {
+                Some(spirv::Op::Constant) if ops.len() >= 3 => {
                     consts.insert(ops[1], ops[2]);
                 }
-                OP_TYPE_ARRAY if ops.len() >= 3 => {
+                Some(spirv::Op::TypeArray) if ops.len() >= 3 => {
                     if let Some(&len) = consts.get(&ops[2]) {
                         if Some(ops[1]) == float32_t {
                             f32_lens.push(len);
@@ -21540,11 +21699,14 @@ mod tests {
         assert_eq!(extract_local_size(&no_sub)?, [WORKGROUP_X, 1, 1]);
         assert_eq!(extract_local_size(&with_sub)?, [WORKGROUP_X, 1, 1]);
         assert_ne!(shader_digest(&no_sub)?, shader_digest(&with_sub)?);
-        assert_eq!(count_opcode(&no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR), 0);
-        assert!(count_opcode(&with_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
-        assert!(count_opcode(&no_sub, OP_SELECT) > 0);
-        assert!(count_opcode(&no_sub, OP_F_ORD_GREATER_THAN) > 0);
-        assert!(count_opcode(&no_sub, OP_EXT_INST) > 0);
+        assert_eq!(
+            count_opcode(&no_sub, spirv::Op::GroupNonUniformShuffleXor),
+            0
+        );
+        assert!(count_opcode(&with_sub, spirv::Op::GroupNonUniformShuffleXor) > 0);
+        assert!(count_opcode(&no_sub, spirv::Op::Select) > 0);
+        assert!(count_opcode(&no_sub, spirv::Op::FOrdGreaterThan) > 0);
+        assert!(count_opcode(&no_sub, spirv::Op::ExtInst) > 0);
         Ok(())
     }
 
@@ -21557,8 +21719,11 @@ mod tests {
         assert_eq!(extract_local_size(&no_sub)?, [WORKGROUP_X, 1, 1]);
         assert_eq!(extract_local_size(&with_sub)?, [WORKGROUP_X, 1, 1]);
         assert_ne!(shader_digest(&no_sub)?, shader_digest(&with_sub)?);
-        assert_eq!(count_opcode(&no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR), 0);
-        assert!(count_opcode(&with_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
+        assert_eq!(
+            count_opcode(&no_sub, spirv::Op::GroupNonUniformShuffleXor),
+            0
+        );
+        assert!(count_opcode(&with_sub, spirv::Op::GroupNonUniformShuffleXor) > 0);
         let (f32_lens_no_sub, _, _, _) = workgroup_array_lens_by_elem(&no_sub);
         let (f32_lens_with_sub, _, _, _) = workgroup_array_lens_by_elem(&with_sub);
         assert_eq!(f32_lens_no_sub, vec![WORKGROUP_X; 7]);
@@ -21746,6 +21911,29 @@ mod tests {
         Ok(())
     }
 
+    fn strip_non_private_operand(
+        words: &[u32],
+        match_op: impl Fn(Option<spirv::Op>, usize) -> bool,
+    ) -> Vec<u32> {
+        let non_private_mask = spirv::MemoryAccess::NON_PRIVATE_POINTER.bits();
+        let mut stripped = words.to_vec();
+        let mut off = 5_usize;
+        let mut stripped_any = false;
+        while off < stripped.len() {
+            let hdr = stripped[off];
+            let wc = usize::try_from(hdr >> 16).unwrap_or(0);
+            let op = spirv::Op::from_u32(hdr & 0xFFFF);
+            if match_op(op, wc) && stripped[off + wc - 1] == non_private_mask {
+                stripped[off + wc - 1] = 0;
+                stripped_any = true;
+                break;
+            }
+            off += wc;
+        }
+        assert!(stripped_any);
+        stripped
+    }
+
     #[test]
     fn snapdragon_gpu_ports_spirv_validation_and_coopmat_rules() -> Result<(), Error> {
         for use_subgroup in [false, true] {
@@ -21801,65 +21989,59 @@ mod tests {
             // Verify CoopMat only calls load_pq2_weight_block once per row per blk (never inside k_sub)
             // by checking that all Workgroup/StorageBuffer loads/stores carry NonPrivatePointer and
             // that stripping NonPrivatePointer from any OpLoad/OpStore/OpCooperativeMatrix* fails validation.
-            let mut stripped_non_private = cm.clone();
-            let mut off = 5_usize;
-            let mut stripped_any = false;
-            while off < stripped_non_private.len() {
-                let hdr = stripped_non_private[off];
-                let wc = usize::try_from(hdr >> 16).unwrap_or(0);
-                let op = u16::try_from(hdr & 0xFFFF).unwrap_or(0);
-                if (op == OP_COOPERATIVE_MATRIX_LOAD_KHR || op == OP_COOPERATIVE_MATRIX_STORE_KHR)
-                    && stripped_non_private[off + wc - 1] == MEMORY_OPERAND_NON_PRIVATE_POINTER
-                {
-                    stripped_non_private[off + wc - 1] = 0;
-                    stripped_any = true;
-                    break;
-                }
-                off += wc;
-            }
-            assert!(stripped_any);
+            let stripped_non_private = strip_non_private_operand(&cm, |op, _| {
+                matches!(
+                    op,
+                    Some(
+                        spirv::Op::CooperativeMatrixLoadKHR | spirv::Op::CooperativeMatrixStoreKHR
+                    )
+                )
+            });
             assert!(validate_spirv_module(&stripped_non_private, None).is_err());
 
-            let mut stripped_store = cm;
-            let mut off = 5_usize;
-            let mut stripped_store_any = false;
-            while off < stripped_store.len() {
-                let hdr = stripped_store[off];
-                let wc = usize::try_from(hdr >> 16).unwrap_or(0);
-                let op = u16::try_from(hdr & 0xFFFF).unwrap_or(0);
-                if op == OP_STORE
-                    && wc == 4
-                    && stripped_store[off + 3] == MEMORY_OPERAND_NON_PRIVATE_POINTER
-                {
-                    stripped_store[off + 3] = 0;
-                    stripped_store_any = true;
-                    break;
-                }
-                off += wc;
-            }
-            assert!(stripped_store_any);
+            let stripped_store =
+                strip_non_private_operand(&cm, |op, wc| op == Some(spirv::Op::Store) && wc == 4);
             assert!(validate_spirv_module(&stripped_store, None).is_err());
         }
 
         // Negative validation: reject unknown OpExtension strings and Vulkan memory model
-        // without CAPABILITY_VULKAN_MEMORY_MODEL.
+        // without Capability::VulkanMemoryModel.
         let mut bad_ext = pack_b_f16_coopmat();
         let insert_at = 5 + 3 * 2;
-        let mut ext_words = vec![0_u32];
+        let mut ext_words = Vec::new();
         let bogus = encode_string("SPV_BOGUS_unknown");
-        ext_words[0] =
-            (u32::try_from(bogus.len() + 1).unwrap_or(1) << 16) | u32::from(OP_EXTENSION);
-        ext_words.extend(bogus);
+        push_inst(&mut ext_words, spirv::Op::Extension, &bogus);
         bad_ext.splice(insert_at..insert_at, ext_words);
         assert!(validate_spirv_module(&bad_ext, None).is_err());
 
         let mut bad_vmm = pq2_q8k_gemm_coopmat_f16(16, 16, 16, false);
         for word in &mut bad_vmm {
-            if *word == CAPABILITY_VULKAN_MEMORY_MODEL {
-                *word = CAPABILITY_SHADER;
+            if *word == spirv::Capability::VulkanMemoryModel.word() {
+                *word = spirv::Capability::Shader.word();
             }
         }
         assert!(validate_spirv_module(&bad_vmm, None).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn push_inst_rejects_word_count_overflow_without_silent_truncation() {
+        let mut out = Vec::new();
+        let max_operands = vec![1_u32; usize::from(u16::MAX) - 1];
+        assert!(try_push_inst(&mut out, spirv::Op::TypeStruct, &max_operands).is_ok());
+        assert_eq!(out.len(), usize::from(u16::MAX));
+        assert_eq!(out[0] >> 16, u32::from(u16::MAX));
+
+        let overflow_operands = vec![1_u32; usize::from(u16::MAX)];
+        let mut err_out = Vec::new();
+        assert!(try_push_inst(&mut err_out, spirv::Op::TypeStruct, &overflow_operands).is_err());
+        assert_eq!(err_out, Vec::<u32>::new());
+
+        push_inst(&mut err_out, spirv::Op::TypeStruct, &overflow_operands);
+        assert_eq!(err_out, vec![0]);
+
+        let mut invalid_mod = pq2_q8k_gemv(false, false);
+        invalid_mod.extend_from_slice(&err_out);
+        assert!(validate_spirv_module(&invalid_mod, None).is_err());
     }
 }

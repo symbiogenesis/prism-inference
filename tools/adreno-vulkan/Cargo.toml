@@ -16,6 +16,7 @@ bonsai-ternary.workspace = true
 bonsai-native-hash.workspace = true
 const-hex.workspace = true
 ash.workspace = true
+spirv.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

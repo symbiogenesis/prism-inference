@@ -4076,17 +4076,21 @@ fn create_compute_device(
     ))
 }
 
-fn spirv_has_capability(words: &[u32], target_cap: u32) -> bool {
-    const OP_CAPABILITY: u32 = 17;
+fn spirv_has_capability(words: &[u32], target_cap: spirv::Capability) -> bool {
     let mut offset = 5_usize;
     while offset < words.len() {
         let header = words[offset];
         let wc = usize::try_from(header >> 16).unwrap_or(0);
-        let op = header & 0xFFFF;
-        if wc == 0 || offset + wc > words.len() || op != OP_CAPABILITY {
+        let op = spirv::Op::from_u32(header & 0xFFFF);
+        if wc == 0 || offset + wc > words.len() || op != Some(spirv::Op::Capability) {
             break;
         }
-        if words.get(offset + 1) == Some(&target_cap) {
+        if words
+            .get(offset + 1)
+            .copied()
+            .and_then(spirv::Capability::from_u32)
+            == Some(target_cap)
+        {
             return true;
         }
         offset += wc;
@@ -4095,10 +4099,8 @@ fn spirv_has_capability(words: &[u32], target_cap: u32) -> bool {
 }
 
 fn spirv_requires_subgroup_size_64(words: &[u32]) -> bool {
-    const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
-    const CAP_COOPERATIVE_MATRIX_KHR: u32 = 6022;
-    spirv_has_capability(words, CAP_GROUP_NON_UNIFORM_SHUFFLE)
-        || spirv_has_capability(words, CAP_COOPERATIVE_MATRIX_KHR)
+    spirv_has_capability(words, spirv::Capability::GroupNonUniformShuffle)
+        || spirv_has_capability(words, spirv::Capability::CooperativeMatrixKHR)
 }
 
 fn validate_spirv_device_capabilities(
@@ -4106,16 +4108,13 @@ fn validate_spirv_device_capabilities(
     enabled: EnabledDeviceFeatures,
     wave64_subgroup_shuffle: bool,
 ) -> Result<bool, Error> {
-    const CAP_FLOAT16: u32 = 9;
-    const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
-    const CAP_VULKAN_MEMORY_MODEL: u32 = 5345;
-    const CAP_COOPERATIVE_MATRIX_KHR: u32 = 6022;
-
-    if (spirv_has_capability(spirv_words, CAP_COOPERATIVE_MATRIX_KHR) && !enabled.coopmat_enabled)
-        || (spirv_has_capability(spirv_words, CAP_VULKAN_MEMORY_MODEL)
+    if (spirv_has_capability(spirv_words, spirv::Capability::CooperativeMatrixKHR)
+        && !enabled.coopmat_enabled)
+        || (spirv_has_capability(spirv_words, spirv::Capability::VulkanMemoryModel)
             && !enabled.vulkan_memory_model_enabled)
-        || (spirv_has_capability(spirv_words, CAP_FLOAT16) && !enabled.shader_float16_enabled)
-        || (spirv_has_capability(spirv_words, CAP_STORAGE_BUFFER_16BIT_ACCESS)
+        || (spirv_has_capability(spirv_words, spirv::Capability::Float16)
+            && !enabled.shader_float16_enabled)
+        || (spirv_has_capability(spirv_words, spirv::Capability::StorageBuffer16BitAccess)
             && !enabled.storage_buffer_16bit_enabled)
     {
         return Err(Error::Unsupported);

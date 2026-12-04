@@ -2696,45 +2696,38 @@ impl SwiftSession {
     }
 
     fn configure_request_sampler(&mut self, prompt: &PreparedChat) -> Result<()> {
-        let saved_sampler = self.sampler.clone();
-        let setup = (|| -> Result<()> {
-            let budget_sequences = if prompt.sampler.reasoning_budget.is_some() {
-                let (start, end, forced) = self.chat.reasoning_budget_delimiters()?;
-                Some(ReasoningBudgetSequences {
-                    start: if start.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![start]
-                    },
-                    end: if end.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![end]
-                    },
-                    forced,
-                    initial_thinking: prompt.enable_thinking,
-                })
-            } else {
-                None
-            };
-            let dry_breakers =
-                if prompt.sampler.dry_multiplier > 0.0 && prompt.sampler.dry_penalty_last_n > 0 {
-                    self.chat.dry_sequence_breakers()?
-                } else {
+        let budget_sequences = if prompt.sampler.reasoning_budget.is_some() {
+            let (start, end, forced) = self.chat.reasoning_budget_delimiters()?;
+            Some(ReasoningBudgetSequences {
+                start: if start.is_empty() {
                     Vec::new()
-                };
-            self.sampler.apply_request_config(
-                prompt.sampler.clone(),
-                budget_sequences,
-                &dry_breakers,
-            )?;
-            self.sampler.seed_history(&prompt.tokens);
-            Ok(())
-        })();
-        if setup.is_err() {
-            self.sampler = saved_sampler;
-        }
-        setup
+                } else {
+                    vec![start]
+                },
+                end: if end.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![end]
+                },
+                forced,
+                initial_thinking: prompt.enable_thinking,
+            })
+        } else {
+            None
+        };
+        let dry_breakers =
+            if prompt.sampler.dry_multiplier > 0.0 && prompt.sampler.dry_penalty_last_n > 0 {
+                self.chat.dry_sequence_breakers()?
+            } else {
+                Vec::new()
+            };
+        self.sampler.apply_request_config(
+            prompt.sampler.clone(),
+            budget_sequences,
+            &dry_breakers,
+        )?;
+        self.sampler.seed_history(&prompt.tokens);
+        Ok(())
     }
 
     #[expect(

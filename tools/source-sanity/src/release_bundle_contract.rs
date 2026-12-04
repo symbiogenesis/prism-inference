@@ -117,12 +117,31 @@ pub(super) fn verify(workflow: &str, manifest: &str) -> Result<(), String> {
         }
     }
     let job_section = workflow.split_once("jobs:\n").map_or("", |(_, jobs)| jobs);
-    let jobs = job_section.lines().filter(|line| {
-        line.strip_prefix("  ")
-            .is_some_and(|job| !job.starts_with(' ') && job.ends_with(':'))
-    });
-    if jobs.collect::<Vec<_>>() != ["  bundle:"] {
-        return Err("Workflow must have exactly one bundle job.".into());
+    let jobs: Vec<_> = job_section
+        .lines()
+        .filter(|line| {
+            line.strip_prefix("  ")
+                .is_some_and(|job| !job.starts_with(' ') && job.ends_with(':'))
+        })
+        .collect();
+    if jobs != ["  checks:", "  bundle:", "  publish:"] {
+        return Err("Workflow must define only the checks, bundle, and publish jobs.".into());
+    }
+    if !workflow.contains("permissions:\n  contents: read\n") {
+        return Err("Workflow top-level permissions must restrict contents to read.".into());
+    }
+    let write_count = workflow.matches("contents: write").count();
+    let publish_section = job_section
+        .split_once("\n  publish:\n")
+        .map_or("", |(_, tail)| tail);
+    if write_count != 1
+        || !publish_section.contains("needs: [checks, bundle]")
+        || !publish_section.contains("contents: write")
+    {
+        return Err(
+            "Workflow publish job must require checks and bundle and uniquely own contents: write."
+                .into(),
+        );
     }
     let actual: Vec<_> = commands()
         .filter_map(|command| {

@@ -11,6 +11,11 @@ on:
         description: Unique short operation nonce for exact release-run identification
         type: string
         required: true
+      publish_release:
+        description: Publish the release bundle and lock receipt as a GitHub prerelease
+        type: boolean
+        required: false
+        default: true
 permissions:
   contents: read
 concurrency:
@@ -24,9 +29,120 @@ env:
   PRISM_CI_TOOLCHAIN: nightly-2026-11-09-aarch64-pc-windows-msvc
   PRISM_CI_SCOPE: 'Foundation bundle only; full Foundation, model acceptance and performance remain separate gates'
 jobs:
+  checks:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-11-arm
+    steps:
+      - name: Bind the operation and exact dispatched source
+        shell: pwsh
+        env:
+          EXPECTED_REVISION: ${{ inputs.expected_revision }}
+          OPERATION_ID: ${{ inputs.operation_id }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if ($env:EXPECTED_REVISION -cnotmatch '^[a-f0-9]{40}$' -or $env:GITHUB_SHA -cne $env:EXPECTED_REVISION) {
+            throw 'Dispatched source differs from the exact declared revision.'
+          }
+          if ($env:OPERATION_ID -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$') {
+            throw 'Operation ID must contain one to 48 safe letters, digits, underscores or hyphens.'
+          }
+          "PRISM_OPERATION_ID=$env:OPERATION_ID" >> $env:GITHUB_ENV
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Bind the external checks lane
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          "PRISM_CACHE_HOST=$env:ImageOS-$env:ImageVersion-$([Environment]::OSVersion.Version)" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'PrismInference-ChecksTarget')" >> $env:GITHUB_ENV
+          "PRISM_CHECK_EVIDENCE=$(Join-Path $env:RUNNER_TEMP ('PrismBundle-FastChecks-' + [guid]::NewGuid().ToString('N')))" >> $env:GITHUB_ENV
+      - name: Reuse the exact native Rust compiler
+        uses: ./.github/actions/rust-toolchain
+        with:
+          toolchain: nightly-2026-11-09-aarch64-pc-windows-msvc
+      - name: Reuse locked Cargo downloads
+        id: downloads-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Reuse this lane's checks compiler artifacts
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: ${{ env.CARGO_TARGET_DIR }}
+          key: prism-runtime-v3-aarch64-pc-windows-msvc-bundle-checks-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'src/**', 'server/**', 'tools/**', 'tests/**', 'examples/**', 'scripts/**', 'tools/source-sanity/src/bin/prism-foundation-shards.rs', 'clippy.toml', 'rustfmt.toml', 'rust-toolchain.toml') }}-${{ env.PRISM_CACHE_HOST }}-content-v1
+          restore-keys: |
+            prism-runtime-v3-aarch64-pc-windows-msvc-bundle-checks-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'src/**', 'server/**', 'tools/**', 'tests/**', 'examples/**', 'scripts/**', 'tools/source-sanity/src/bin/prism-foundation-shards.rs', 'clippy.toml', 'rustfmt.toml', 'rust-toolchain.toml') }}-
+            prism-runtime-v3-aarch64-pc-windows-msvc-bundle-checks-nightly-2026-11-09-
+            prism-runtime-v2-aarch64-pc-windows-msvc-bundle-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-
+      - name: Build check helpers for the exact source revision
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
+          cargo +nightly-2026-11-09 build --manifest-path $manifest --locked -p prism-source-sanity --bin prism-ci-command --bin prism-release-check
+          $tools = Join-Path $env:CARGO_TARGET_DIR "$env:CARGO_BUILD_TARGET/debug"
+          "PRISM_CI_COMMAND=$(Join-Path $tools 'prism-ci-command.exe')" >> $env:GITHUB_ENV
+      - name: Fetch locked Cargo downloads
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
+          $command = $env:PRISM_CI_COMMAND
+          & $command --label bundle-locked-fetch -- cargo +nightly-2026-11-09 fetch --manifest-path $manifest --locked
+      - name: Check final source policies and analyzers without the full correctness suite
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
+          $command = $env:PRISM_CI_COMMAND
+          & $command --label bundle-efficiency-receipt-controls --expect-rust-test-count 6 -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline -p prism-source-sanity --features inference-efficiency --bin prism-inference-efficiency
+          & $command --label bundle-release-check-controls --expect-rust-test-count 8 -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline -p prism-source-sanity --bin prism-release-check
+          & $command --label bundle-source-format -- cargo +nightly-2026-11-09 fmt --manifest-path $manifest --all -- --check
+          & $command --label bundle-parallel-rows-clippy -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest --locked --offline --release -p prism-inference -p prism-inference-server -p bonsai-hexagon-native -p bonsai-hexagon-runtime --all-targets --features prism-inference/parallel-rows,prism-inference-server/parallel-rows -- -D warnings
+          & $command --label bundle-no-default-features-check -- cargo +nightly-2026-11-09 check --manifest-path $manifest --locked --offline --release -p prism-inference --lib --no-default-features
+      - name: Retain check failure logs
+        if: failure() && env.PRISM_CHECK_EVIDENCE != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prism-bundle-checks-failures-${{ env.PRISM_OPERATION_ID }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.PRISM_CHECK_EVIDENCE }}/command-results.json
+            ${{ env.PRISM_CHECK_EVIDENCE }}/*.failure.log
+          if-no-files-found: ignore
+      - name: Save this lane's checks compiler artifacts
+        if: ${{ success() && steps.target-cache.outcome == 'success' && steps.target-cache.outputs.cache-primary-key != '' && steps.target-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: ${{ env.CARGO_TARGET_DIR }}
+          key: ${{ steps.target-cache.outputs.cache-primary-key }}
+
   bundle:
     if: github.ref == 'refs/heads/main'
     runs-on: windows-11-arm
+    outputs:
+      version: ${{ steps.tools.outputs.version }}
     steps:
       - name: Bind the operation and exact dispatched source
         shell: pwsh
@@ -68,18 +184,23 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
+            ~/.cargo/git/db
           key: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-      - name: Reuse only the matching ARM64 release-build shard artifacts
+      - name: Reuse this lane's bundle compiler artifacts
         id: target-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
-          key: prism-runtime-v2-aarch64-pc-windows-msvc-bundle-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'src/**', 'server/**', 'tools/**', 'tests/**', 'examples/**', 'scripts/**', 'tools/source-sanity/src/bin/prism-foundation-shards.rs', 'clippy.toml', 'rustfmt.toml', 'rust-toolchain.toml') }}-content-v1
+          key: prism-runtime-v3-aarch64-pc-windows-msvc-bundle-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'src/**', 'server/**', 'tools/**', 'tests/**', 'examples/**', 'scripts/**', 'tools/source-sanity/src/bin/prism-foundation-shards.rs', 'clippy.toml', 'rustfmt.toml', 'rust-toolchain.toml') }}-${{ env.PRISM_CACHE_HOST }}-content-v1
           restore-keys: |
+            prism-runtime-v3-aarch64-pc-windows-msvc-bundle-nightly-2026-11-09-${{ hashFiles('Cargo.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'src/**', 'server/**', 'tools/**', 'tests/**', 'examples/**', 'scripts/**', 'tools/source-sanity/src/bin/prism-foundation-shards.rs', 'clippy.toml', 'rustfmt.toml', 'rust-toolchain.toml') }}-
+            prism-runtime-v3-aarch64-pc-windows-msvc-bundle-nightly-2026-11-09-
             prism-runtime-v2-aarch64-pc-windows-msvc-bundle-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-
             prism-runtime-v2-aarch64-pc-windows-msvc-build-${{ env.PRISM_CACHE_HOST }}-nightly-2026-11-09-
-      - name: Build the source-bound checks and bind the release version
+            prism-runtime-v2-aarch64-pc-windows-msvc-build-
+      - name: Build release checks and identity helpers for the exact source revision
+        id: tools
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
@@ -91,6 +212,7 @@ jobs:
           $tools = Join-Path $env:CARGO_TARGET_DIR "$env:CARGO_BUILD_TARGET/debug"
           $releaseCheck = Join-Path $tools 'prism-release-check.exe'
           $version = (& $releaseCheck version $env:GITHUB_WORKSPACE | Out-String).Trim()
+          "version=$version" >> $env:GITHUB_OUTPUT
           "PRISM_VERSION=$version" >> $env:GITHUB_ENV
           "PRISM_RELEASE_CHECK=$releaseCheck" >> $env:GITHUB_ENV
           "PRISM_CI_COMMAND=$(Join-Path $tools 'prism-ci-command.exe')" >> $env:GITHUB_ENV
@@ -112,21 +234,8 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
+            ~/.cargo/git/db
           key: ${{ steps.downloads-cache.outputs.cache-primary-key }}
-      - name: Check final source policies and analyzers without the full correctness suite
-        shell: pwsh
-        working-directory: ${{ runner.temp }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
-          $command = $env:PRISM_CI_COMMAND
-          & $command --label bundle-efficiency-receipt-controls --expect-rust-test-count 6 -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline -p prism-source-sanity --features inference-efficiency --bin prism-inference-efficiency
-          & $command --label bundle-release-check-controls --expect-rust-test-count 8 -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline -p prism-source-sanity --bin prism-release-check
-          & $command --label bundle-source-format -- cargo +nightly-2026-11-09 fmt --manifest-path $manifest --all -- --check
-          & $command --label bundle-parallel-rows-clippy -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest --locked --offline --release -p prism-inference -p prism-inference-server -p bonsai-hexagon-native -p bonsai-hexagon-runtime --all-targets --features prism-inference/parallel-rows,prism-inference-server/parallel-rows -- -D warnings
-          & $command --label bundle-no-default-features-check -- cargo +nightly-2026-11-09 check --manifest-path $manifest --locked --offline --release -p prism-inference --lib --no-default-features
       - name: Verify only named unwind, drain and scoped context controls
         shell: pwsh
         working-directory: ${{ runner.temp }}
@@ -192,19 +301,138 @@ jobs:
             ${{ env.PRISM_BUNDLE_DIRECTORY }}/*.receipt.json
             ${{ env.PRISM_BUNDLE_DIRECTORY }}/bundle-scope.json
           if-no-files-found: error
-      - name: Retain failed-command diagnostics without publishing a bundle
+      - name: Retain compact bundle failure logs
         if: failure() && env.PRISM_CHECK_EVIDENCE != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: prism-bundle-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          name: prism-bundle-failures-${{ env.PRISM_OPERATION_ID }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ env.PRISM_CHECK_EVIDENCE }}/command-results.json
             ${{ env.PRISM_CHECK_EVIDENCE }}/*.failure.log
-          if-no-files-found: warn
-      - name: Save ARM64 release-bundle target artifacts
+          if-no-files-found: ignore
+      - name: Save this lane's bundle compiler artifacts
         if: ${{ success() && steps.target-cache.outcome == 'success' && steps.target-cache.outputs.cache-primary-key != '' && steps.target-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
           key: ${{ steps.target-cache.outputs.cache-primary-key }}
+
+  publish:
+    needs: [checks, bundle]
+    if: github.ref == 'refs/heads/main' && inputs.publish_release != false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download the verified foundation bundle artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: prism-inference-${{ needs.bundle.outputs.version }}-aarch64-pc-windows-msvc
+          path: ${{ runner.temp }}/bundle-artifact
+      - name: Verify bundle integrity, generate lock receipt, and publish prerelease
+        shell: pwsh
+        env:
+          EXPECTED_REVISION: ${{ inputs.expected_revision }}
+          PRISM_VERSION: ${{ needs.bundle.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE_DIR: ${{ runner.temp }}/bundle-artifact
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if ($env:EXPECTED_REVISION -cnotmatch '^[a-f0-9]{40}$' -or $env:GITHUB_SHA -cne $env:EXPECTED_REVISION) {
+            throw 'Published revision differs from exact dispatched source.'
+          }
+          $version = $env:PRISM_VERSION
+          if (-not $version -or $version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Invalid Prism bundle version: $version"
+          }
+          $tag = "v$version"
+          $target = 'aarch64-pc-windows-msvc'
+          $stem = "prism-inference-$version-$target"
+          $zipPath = Join-Path $env:BUNDLE_DIR "$stem.zip"
+          $receiptPath = Join-Path $env:BUNDLE_DIR "$stem.receipt.json"
+          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf) -or -not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) {
+            throw "Missing bundle archive or receipt in $($env:BUNDLE_DIR)."
+          }
+          $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+          if ($receipt.SourceRevision -cne $env:EXPECTED_REVISION -or $receipt.Version -cne $version -or $receipt.Target -cne $target) {
+            throw 'Bundle receipt metadata does not match the checked revision or version.'
+          }
+          $zipItem = Get-Item -LiteralPath $zipPath
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($zipItem.Length -ne [int64]$receipt.Archive.Bytes -or $zipHash -cne [string]$receipt.Archive.Sha256) {
+            throw 'Downloaded bundle zip checksum or size differs from receipt.'
+          }
+
+          $repoUrl = "https://github.com/$($env:GITHUB_REPOSITORY)"
+          $sourceUrl = "$repoUrl/archive/$($env:EXPECTED_REVISION).zip"
+          $sourceZip = Join-Path $env:RUNNER_TEMP "$($env:EXPECTED_REVISION).zip"
+          & curl --disable --fail --location --silent --show-error --retry 3 --max-filesize 67108864 --output $sourceZip $sourceUrl
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to fetch GitHub source archive $sourceUrl (exit $LASTEXITCODE)."
+          }
+          $sourceItem = Get-Item -LiteralPath $sourceZip
+          if ($sourceItem.Length -le 0) {
+            throw 'Downloaded GitHub source archive is empty.'
+          }
+          $sourceHash = (Get-FileHash -LiteralPath $sourceZip -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $lockFiles = @($receipt.Files | ForEach-Object {
+            [ordered]@{
+              name = [string]$_.Name
+              bytes = [int64]$_.Bytes
+              sha256 = [string]$_.Sha256
+            }
+          })
+          $lock = [ordered]@{
+            schemaVersion = 1
+            package = 'prism-inference'
+            version = $version
+            target = $target
+            repository = $repoUrl
+            release = $tag
+            commit = $env:EXPECTED_REVISION
+            asset = [ordered]@{
+              filename = "$stem.zip"
+              url = "$repoUrl/releases/download/$tag/$stem.zip"
+              bytes = [int64]$zipItem.Length
+              sha256 = $zipHash
+            }
+            files = $lockFiles
+            Source = [ordered]@{
+              Repository = $repoUrl
+              Commit = $env:EXPECTED_REVISION
+              Url = $sourceUrl
+              Bytes = [int64]$sourceItem.Length
+              Sha256 = $sourceHash
+            }
+          }
+          $lockPath = Join-Path $env:BUNDLE_DIR "$stem.lock.json"
+          $lock | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $lockPath -Encoding utf8NoBOM
+
+          $existingTag = $null
+          $tagOutput = (& gh api "repos/$($env:GITHUB_REPOSITORY)/git/ref/tags/$tag" --jq '.object.sha' 2>$null)
+          if ($LASTEXITCODE -eq 0 -and $tagOutput) {
+            $existingTag = ($tagOutput | Out-String).Trim()
+            if ($existingTag -cne $env:EXPECTED_REVISION) {
+              throw "Existing GitHub tag $tag points to $existingTag instead of $($env:EXPECTED_REVISION)."
+            }
+          }
+
+          $releaseJson = (& gh release view $tag --repo $env:GITHUB_REPOSITORY --json isPrerelease 2>$null)
+          if ($LASTEXITCODE -eq 0 -and $releaseJson) {
+            $releaseInfo = $releaseJson | ConvertFrom-Json
+            if (-not $releaseInfo.isPrerelease) {
+              throw "Refusing to modify existing finalized release $tag."
+            }
+            & gh release upload $tag $zipPath $receiptPath $lockPath --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to upload assets to existing prerelease $tag."
+            }
+          } else {
+            & gh release create $tag $zipPath $receiptPath $lockPath --repo $env:GITHUB_REPOSITORY --prerelease --target $env:EXPECTED_REVISION --title "Prism inference $tag" --notes "Hosted foundation bundle release for Prism inference $tag ($($env:EXPECTED_REVISION))."
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to create prerelease $tag."
+            }
+          }

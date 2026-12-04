@@ -252,25 +252,25 @@ fn verify_git_unchanged_since(
             "Registry source for {spec} ({published_sha}) does not match Prism {revision}."
         ));
     }
-    let ancestor = capture_command(
-        unauthenticated_command("git", root)
-            .args(["merge-base", "--is-ancestor", published_sha, revision]),
-    )?;
+    let ancestor = capture_command(unauthenticated_command("git", root).args([
+        "merge-base",
+        "--is-ancestor",
+        published_sha,
+        revision,
+    ]))?;
     if !ancestor.status.success() {
         return Err(format!(
             "Published {spec} ({published_sha}) is not an ancestor of Prism {revision}."
         ));
     }
-    let diff = capture_command(
-        unauthenticated_command("git", root).args([
-            "diff",
-            "--quiet",
-            published_sha,
-            revision,
-            "--",
-            &package.source_path,
-        ]),
-    )?;
+    let diff = capture_command(unauthenticated_command("git", root).args([
+        "diff",
+        "--quiet",
+        published_sha,
+        revision,
+        "--",
+        &package.source_path,
+    ]))?;
     match diff.status.code() {
         Some(0) => Ok(()),
         Some(1) => Err(format!(
@@ -308,7 +308,13 @@ fn validate_provenance_metadata(
             "Registry source for {spec} does not match clean VCS path for Prism {revision}."
         ));
     }
-    verify_git_unchanged_since(root, package, published_sha, revision, require_exact_revision)
+    verify_git_unchanged_since(
+        root,
+        package,
+        published_sha,
+        revision,
+        require_exact_revision,
+    )
 }
 
 fn verify_registry_source(
@@ -431,8 +437,8 @@ fn verify_registry_and_find_pending<'a>(
                 .iter()
                 .map(|&package| {
                     scope.spawn(move || {
-                        let poll_new = just_published_names
-                            .is_some_and(|names| names.contains(&package.name));
+                        let poll_new =
+                            just_published_names.is_some_and(|names| names.contains(&package.name));
                         let mut visible = registry_index_has_version(package, cargo_home)?;
                         if poll_new {
                             for delay in [2, 4] {
@@ -661,17 +667,13 @@ mod tests {
 
     #[test]
     fn provenance_allows_unchanged_ancestor_helper_and_rejects_modified() -> Result<()> {
-        let temp = env::temp_dir().join(format!(
-            "prism-publish-crates-test-{}",
-            std::process::id()
-        ));
+        let temp =
+            env::temp_dir().join(format!("prism-publish-crates-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp);
         fs::create_dir_all(temp.join("tools/ternary")).map_err(|e| e.to_string())?;
         fs::create_dir_all(temp.join("other")).map_err(|e| e.to_string())?;
 
-        let git = |args: &[&str]| -> Result<String> {
-            capture_stdout("git", args, &temp)
-        };
+        let git = |args: &[&str]| -> Result<String> { capture_stdout("git", args, &temp) };
         git(&["init"])?;
         git(&["config", "user.name", "Test"])?;
         git(&["config", "user.email", "test@example.com"])?;

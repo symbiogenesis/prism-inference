@@ -129,21 +129,12 @@ fn reconstruction_error_unpacked(
         target_feature = "neon"
     ))]
     if !scalar_only {
-        let mut deltas = [0.0_f64; HEAD_DIM];
-        if !bonsai_neon_dot::kv_quant::reconstruction_deltas(
+        return bonsai_neon_dot::kv_quant::ordered_reconstruction_error(
             targets,
             unpacked_codes,
             centroids,
             scale,
-            &mut deltas,
-        ) {
-            return None;
-        }
-        let mut error = 0.0_f64;
-        for &delta in &deltas {
-            error = delta.mul_add(delta, error);
-        }
-        return error.is_finite().then_some(error);
+        );
     }
     let mut error = 0.0_f64;
     for (&target, &code) in targets.iter().zip(unpacked_codes) {

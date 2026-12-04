@@ -1607,6 +1607,28 @@ pub fn reconstruction_deltas(
     portable_reconstruction_deltas(targets, unpacked_codes, centroids, scale, deltas)
 }
 
+/// Sums squared reconstruction deltas in coordinate order with a binary64 FMA per coordinate.
+///
+/// Reconstruction rounds `scale * centroid` to binary32 before subtraction. Returns `None`
+/// for an invalid scale, nonfinite centroid, out-of-range code or nonfinite accumulated error.
+#[must_use]
+pub fn ordered_reconstruction_error(
+    targets: &[f64; DIMENSION],
+    unpacked_codes: &[u8; DIMENSION],
+    centroids: &[f32; 16],
+    scale: f32,
+) -> Option<f64> {
+    if !scale.is_finite() || scale <= 0.0 || !centroids.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let reconstructed = centroids.map(|centroid| scale * centroid);
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        return native::ordered_reconstruction_error(targets, unpacked_codes, &reconstructed);
+    }
+    portable_ordered_reconstruction_error(targets, unpacked_codes, &reconstructed)
+}
+
 /// Rescales binary64 targets by `scale` (`vdivq_f64` + round to binary32) and quantizes to
 /// nearest centroids using lowest-code plateau tie-breaking.
 ///
@@ -2507,6 +2529,19 @@ fn portable_reconstruction_deltas(
     }
     *deltas = staged;
     true
+}
+
+fn portable_ordered_reconstruction_error(
+    targets: &[f64; DIMENSION],
+    unpacked_codes: &[u8; DIMENSION],
+    reconstructed: &[f32; 16],
+) -> Option<f64> {
+    let mut error = 0.0;
+    for (&target, &code) in targets.iter().zip(unpacked_codes) {
+        let delta = target - f64::from(*reconstructed.get(usize::from(code))?);
+        error = delta.mul_add(delta, error);
+    }
+    error.is_finite().then_some(error)
 }
 
 #[expect(
@@ -7004,6 +7039,60 @@ mod native {
         unsafe { reconstruction_deltas_neon(targets, unpacked_codes, centroids, scale, deltas) }
     }
 
+    pub(super) fn ordered_reconstruction_error(
+        targets: &[f64; DIMENSION],
+        unpacked_codes: &[u8; DIMENSION],
+        reconstructed: &[f32; 16],
+    ) -> Option<f64> {
+        // SAFETY: caller detects NEON and the inputs have fixed extents.
+        unsafe { ordered_reconstruction_error_neon(targets, unpacked_codes, reconstructed) }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn ordered_reconstruction_error_neon(
+        targets: &[f64; DIMENSION],
+        unpacked_codes: &[u8; DIMENSION],
+        reconstructed: &[f32; 16],
+    ) -> Option<f64> {
+        let table = codebook_bytes(reconstructed);
+        let offsets = tile_offsets();
+        let mask = vdupq_n_u8(0x3c);
+        let mut max_code = vdupq_n_u8(0);
+        let mut error = 0.0;
+        for (codes, targets) in unpacked_codes
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(targets.as_chunks::<16>().0)
+        {
+            // SAFETY: `codes` holds exactly 16 initialized bytes.
+            let codes = unsafe { vld1q_u8(codes.as_ptr()) };
+            max_code = vmaxq_u8(max_code, codes);
+            let indices = vandq_u8(vshlq_n_u8::<2>(codes), mask);
+            for (rec, target) in expand_4bit_16(indices, table, offsets)
+                .into_iter()
+                .zip(targets.as_chunks::<4>().0)
+            {
+                // SAFETY: `target` holds exactly four initialized binary64 values.
+                let lo = unsafe { vld1q_f64(target.as_ptr()) };
+                // SAFETY: the slice holds the final two initialized binary64 values.
+                let hi = unsafe { vld1q_f64(target[2..].as_ptr()) };
+                let delta_lo = vsubq_f64(lo, vcvt_f64_f32(vget_low_f32(rec)));
+                let delta_hi = vsubq_f64(hi, vcvt_high_f64_f32(rec));
+                let d0 = vgetq_lane_f64::<0>(delta_lo);
+                let d1 = vgetq_lane_f64::<1>(delta_lo);
+                let d2 = vgetq_lane_f64::<0>(delta_hi);
+                let d3 = vgetq_lane_f64::<1>(delta_hi);
+                error = d0.mul_add(d0, error);
+                error = d1.mul_add(d1, error);
+                error = d2.mul_add(d2, error);
+                error = d3.mul_add(d3, error);
+            }
+        }
+        // A selected nonfinite product or target makes the ordered sum nonfinite.
+        (vmaxvq_u8(max_code) < 16 && error.is_finite()).then_some(error)
+    }
+
     #[target_feature(enable = "neon")]
     fn reconstruction_deltas_neon(
         targets: &[f64; DIMENSION],
@@ -9490,6 +9579,28 @@ mod tests {
             actual_deltas.map(f64::to_bits),
             expected_deltas.map(f64::to_bits)
         );
+        let expected_error = expected_deltas
+            .into_iter()
+            .fold(0.0, |error, delta| delta.mul_add(delta, error));
+        assert_eq!(
+            super::ordered_reconstruction_error(
+                actual_targets,
+                &unpacked_actual,
+                centroids,
+                0.8125
+            )
+            .map(f64::to_bits),
+            Some(expected_error.to_bits())
+        );
+        assert_eq!(
+            super::portable_ordered_reconstruction_error(
+                actual_targets,
+                &unpacked_actual,
+                &centroids.map(|centroid| 0.8125 * centroid),
+            )
+            .map(f64::to_bits),
+            Some(expected_error.to_bits())
+        );
 
         let mut overflow_deltas = [9.0_f64; DIMENSION];
         assert!(!super::reconstruction_deltas(
@@ -9534,6 +9645,35 @@ mod tests {
             &mut untouched_codes,
         ));
         assert_eq!(untouched_codes, sentinel_codes);
+    }
+
+    #[test]
+    fn ordered_reconstruction_error_checks_selected_products_and_late_failures() {
+        let mut targets = [0.0_f64; DIMENSION];
+        let mut codes = [0_u8; DIMENSION];
+        let mut centroids = [1.0_f32; 16];
+        centroids[15] = f32::MAX;
+        let error = |targets, codes, centroids, scale| {
+            super::ordered_reconstruction_error(targets, codes, centroids, scale).map(f64::to_bits)
+        };
+        // An unused overflow in the table does not invalidate the selected products.
+        assert_eq!(
+            error(&targets, &codes, &centroids, 2.0),
+            Some(1024.0_f64.to_bits())
+        );
+        codes[DIMENSION - 1] = 15;
+        assert_eq!(error(&targets, &codes, &centroids, 2.0), None);
+        codes[DIMENSION - 1] = 16;
+        assert_eq!(error(&targets, &codes, &centroids, 2.0), None);
+        codes[DIMENSION - 1] = 0;
+        targets[DIMENSION - 1] = f64::NAN;
+        assert_eq!(error(&targets, &codes, &centroids, 2.0), None);
+        targets[DIMENSION - 1] = f64::MAX;
+        assert_eq!(error(&targets, &codes, &centroids, 2.0), None);
+        targets[DIMENSION - 1] = 0.0;
+        assert_eq!(error(&targets, &codes, &centroids, 0.0), None);
+        centroids[15] = f32::NAN;
+        assert_eq!(error(&targets, &codes, &centroids, 2.0), None);
     }
 
     #[test]

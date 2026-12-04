@@ -8,6 +8,7 @@ use crate::{
     jinja::{PathSegment, Template},
 };
 use serde_json::{Value, json};
+use std::{borrow::Cow, collections::BTreeMap};
 #[path = "chat_legacy.rs"]
 mod legacy;
 #[path = "chat_message.rs"]
@@ -90,60 +91,127 @@ impl ChatTemplate {
     /// Returns an error for invalid message shapes, a template exception or bounds.
     pub fn render_json(
         &self,
-        mut messages: Value,
+        messages: Value,
+        add_generation: bool,
+        extra: &Value,
+    ) -> Result<String> {
+        self.render_json_inner(Cow::Owned(messages), add_generation, extra)
+    }
+
+    pub(crate) fn render_json_borrowed(
+        &self,
+        messages: &Value,
+        add_generation: bool,
+        extra: &Value,
+    ) -> Result<String> {
+        self.render_json_inner(Cow::Borrowed(messages), add_generation, extra)
+    }
+
+    fn render_json_inner(
+        &self,
+        mut messages: Cow<'_, Value>,
         add_generation: bool,
         extra: &Value,
     ) -> Result<String> {
         let values = messages
-            .as_array_mut()
+            .as_array()
             .ok_or_else(|| invalid("chat messages must be an array"))?;
         if values.len() > 1024 {
             return Err(invalid("chat message count bound exceeded"));
         }
-        if self.map_developer {
-            for message in &mut *values {
-                if message.get("role").and_then(Value::as_str) == Some("developer") {
-                    message["role"] = json!("system");
+        let is_developer =
+            |message: &Value| message.get("role").and_then(Value::as_str) == Some("developer");
+        let map_developer = self.map_developer && values.iter().any(is_developer);
+        let first_role = values
+            .first()
+            .and_then(|message| message.get("role"))
+            .and_then(Value::as_str);
+        let merge_system = !self.supports_system
+            && (first_role == Some("system")
+                || self.map_developer && first_role == Some("developer"));
+        if map_developer || merge_system {
+            let values = messages
+                .to_mut()
+                .as_array_mut()
+                .ok_or_else(|| invalid("chat messages must be an array"))?;
+            if map_developer {
+                for message in &mut *values {
+                    if is_developer(message) {
+                        message["role"] = json!("system");
+                    }
+                }
+            }
+            if merge_system {
+                let system = values.remove(0);
+                if let Some(next) = values.first_mut() {
+                    let before = system
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| invalid("chat system content must be a string"))?;
+                    let after = next
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| invalid("chat content must be a string"))?;
+                    next["content"] = json!(format!("{before}\n{after}"));
                 }
             }
         }
-        if !self.supports_system
-            && values
-                .first()
-                .and_then(|message| message.get("role"))
-                .and_then(Value::as_str)
-                == Some("system")
-        {
-            let system = values.remove(0);
-            if let Some(next) = values.first_mut() {
-                let before = system
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| invalid("chat system content must be a string"))?;
-                let after = next
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| invalid("chat content must be a string"))?;
-                next["content"] = json!(format!("{before}\n{after}"));
-            }
-        }
-        let mut variables = json!({"messages":messages,"bos_token":self.bos,"eos_token":self.eos,"add_generation_prompt":add_generation,"enable_thinking":true});
-        if !add_generation {
-            variables
-                .as_object_mut()
-                .ok_or_else(|| invalid("chat variable object missing"))?
-                .remove("add_generation_prompt");
+        let bos = json!(self.bos);
+        let eos = json!(self.eos);
+        let enabled = Value::Bool(true);
+        let mut variables = BTreeMap::from([
+            ("messages", messages.as_ref()),
+            ("bos_token", &bos),
+            ("eos_token", &eos),
+            ("enable_thinking", &enabled),
+        ]);
+        if add_generation {
+            variables.insert("add_generation_prompt", &enabled);
         }
         let extra = extra
             .as_object()
             .ok_or_else(|| invalid("chat extra variables must be an object"))?;
-        for (key, value) in extra {
-            variables[key] = value.clone();
-        }
+        variables.extend(extra.iter().map(|(key, value)| (key.as_str(), value)));
         let result = self.program.execute(&serde_json::to_string(&variables)?)?;
         if let Some(error) = result.error {
             return Err(invalid(error));
         }
         String::from_utf8(result.bytes()).map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChatTemplate, Result, json};
+
+    #[test]
+    fn borrowed_rendering_preserves_role_rewrites_and_overrides() -> Result<()> {
+        let template = ChatTemplate::new(
+            concat!(
+                "{% for m in messages %}{% if m.role != 'system' %}",
+                "{{ m.role }}:{{ m.content }}{% endif %}{% endfor %}",
+                "{{ bos_token }}{% if add_generation_prompt is defined %}gen{% endif %}",
+            ),
+            "original",
+            "",
+        )?;
+        let extra = json!({"bos_token":"!", "add_generation_prompt":false});
+        for (messages, expected) in [
+            (
+                json!([{"role":"user", "content":"שלום\n\"hi\""}]),
+                "user:שלום\n\"hi\"!gen",
+            ),
+            (
+                json!([{"role":"developer", "content":"policy"},{"role":"user", "content":"prompt"}]),
+                "user:policy\nprompt!gen",
+            ),
+        ] {
+            assert_eq!(
+                template.render_json_borrowed(&messages, false, &extra)?,
+                expected
+            );
+            assert_eq!(template.render_json(messages, false, &extra)?, expected);
+        }
+        Ok(())
     }
 }

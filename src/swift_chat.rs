@@ -485,8 +485,8 @@ impl SwiftChatSession {
     ) -> Result<SwiftPrompt> {
         let budget = output_budget(reserved_output_tokens, self.context_tokens)?;
         validate_messages(messages)?;
-        let rendered = self.template.render_json(
-            messages.clone(),
+        let rendered = self.template.render_json_borrowed(
+            messages,
             true,
             &json!({
                 "enable_thinking": enable_thinking,

@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "bonsai-gguf"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "bonsai-native-hash",
  "bonsai-ternary",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "bonsai-native-hash"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "sha2",
  "windows-sys",
@@ -135,14 +135,14 @@ dependencies = [
 
 [[package]]
 name = "bonsai-neon-dot"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "bonsai-ternary",
 ]
 
 [[package]]
 name = "bonsai-prism"
-version = "0.1.20"
+version = "0.1.21"
 
 [[package]]
 name = "bonsai-rust-trial"
@@ -150,13 +150,13 @@ version = "0.1.0"
 
 [[package]]
 name = "bonsai-ternary"
-version = "0.1.17"
+version = "0.1.18"
 
 [[package]]
 name = "bonsai-windows-credentials"
-version = "0.1.13"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a901d51ca040a0eed3ab00d9d5dbe5c660a50ab8113bae89ccb630508280bed3"
+checksum = "7e84bddcbfe5fb1c1cc2f7816cc00895fcf9b4178f501b1c53c55668f10674c9"
 dependencies = [
  "bonsai-native-hash",
  "hex",
@@ -167,9 +167,9 @@ dependencies = [
 
 [[package]]
 name = "bonsai-windows-process"
-version = "0.1.11"
+version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54db0096b360aa12f88dd6bcc352829b676611951d4f87b0744b32fe780e83ad"
+checksum = "adc638749ee0695dda3bc6e1d69954d19b4fe8997211ea86fa1844c1b481c621"
 dependencies = [
  "hex",
  "tracelogging",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "prism-inference"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "aho-corasick",
  "base64ct",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "prism-inference-server"
-version = "0.1.49"
+version = "0.1.50"
 dependencies = [
  "bonsai-adreno-vulkan",
  "bonsai-hexagon-native",

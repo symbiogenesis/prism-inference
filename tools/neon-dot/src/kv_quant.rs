@@ -9748,7 +9748,10 @@ mod tests {
         let mut codes = [0_u8; DIMENSION];
         let mut centroids = [1.0_f32; 16];
         centroids[15] = f32::MAX;
-        let error = |targets, codes, centroids, scale| {
+        let error = |targets: &[f64; DIMENSION],
+                     codes: &[u8; DIMENSION],
+                     centroids: &[f32; 16],
+                     scale: f32| {
             super::ordered_reconstruction_error(targets, codes, centroids, scale).map(f64::to_bits)
         };
         // An unused overflow in the table does not invalidate the selected products.

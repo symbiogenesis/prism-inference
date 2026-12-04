@@ -21,6 +21,8 @@ mod jinja_capabilities;
 mod pretokenizer;
 #[path = "tokenizer/prompt_input.rs"]
 mod prompt_input;
+#[path = "tokenizer/qwen4_reference.rs"]
+mod qwen4_reference;
 #[path = "tokenizer/special_input.rs"]
 mod special_input;
 #[path = "tokenizer/special_tokens.rs"]

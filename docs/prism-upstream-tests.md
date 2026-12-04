@@ -165,6 +165,16 @@ floor automatically. Review upstream pin changes and exceptions explicitly.
 
 ## Focused local checks
 
+The [Qwen 4 text chat fixture](../tests/fixtures/qwen4-text-chat.json) preserves
+both complete token-ID sequences from the publisher's
+[chat encoding example](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/README-tokenizer.md#chat-encoding)
+and the four boundary IDs from its
+[tokenizer configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/tokenizer_config.json).
+The `qwen4_reference` integration tests replay those IDs through a vocabulary
+containing just their published pieces and exercise Prism's literal and parsed
+special-input handling. Both ID sequences decode to the same bytes. A future
+native encoder must produce `reference_ids` from the fixture's chat input.
+
 Full catalogs and benchmarks remain CI-only. A focused policy check is:
 
 ```powershell

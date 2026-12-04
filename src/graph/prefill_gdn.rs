@@ -1294,6 +1294,7 @@ pub(super) fn recurrent_tile<'a>(
     check: &dyn Fn() -> Result<()>,
     tile: &mut TiledPrefill,
     executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
+    allow_chunkwise_gdn: bool,
 ) -> Result<()> {
     recurrent_tile_with_tape(
         layer,
@@ -1312,6 +1313,7 @@ pub(super) fn recurrent_tile<'a>(
         executor,
         None,
         true,
+        allow_chunkwise_gdn,
     )
 }
 
@@ -1353,6 +1355,7 @@ pub(super) fn recurrent_tile_folded<'a>(
         executor,
         Some(folded),
         true,
+        false,
     )
 }
 
@@ -1738,6 +1741,7 @@ fn recurrent_tile_with_tape<'a>(
     mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
     mut folded: Option<&mut FoldedRecurrentLayerTape>,
     allow_fused: bool,
+    allow_chunkwise_gdn: bool,
 ) -> Result<()> {
     let (
         LayerState::Recurrent {
@@ -1799,7 +1803,7 @@ fn recurrent_tile_with_tape<'a>(
     let parallelize_conv = conv_aligned && tile.projector.row_parallelism().workers() > 1;
     let parallelize_post_conv = tile.projector.row_parallelism().workers() > 1 && count > 1;
     let conv_head_major = conv_aligned && count > 1;
-    let chunkwise = tile.chunkwise_gdn && folded.is_none();
+    let chunkwise = allow_chunkwise_gdn && tile.chunkwise_gdn && folded.is_none();
     let wy_chunks = if chunkwise {
         count.div_ceil(WY_CHUNK_TOKENS)
     } else {
@@ -3910,6 +3914,7 @@ mod tests {
                             None,
                             None,
                             allow_fused,
+                            true,
                         )?;
 
                         let LayerState::Recurrent {
@@ -4033,6 +4038,7 @@ mod tests {
             },
             &mut tile,
             None,
+            true,
         );
         assert_eq!(
             cancel_err.map_err(|e| e.to_string()),
@@ -4070,6 +4076,7 @@ mod tests {
             &|| Ok(()),
             &mut tile,
             None,
+            true,
         );
         assert!(nan_err.is_err());
         if let LayerState::Recurrent {
@@ -4104,6 +4111,7 @@ mod tests {
             &|| Ok(()),
             &mut tile,
             None,
+            true,
         )?;
         if let LayerState::Recurrent {
             convolution,
@@ -4205,6 +4213,7 @@ mod tests {
                 None,
                 None,
                 false,
+                true,
             )?;
 
             let mut tile_fused = setup_tile(workers)?;
@@ -4234,6 +4243,7 @@ mod tests {
                 &mut tile_fused,
                 None,
                 None,
+                true,
                 true,
             )?;
 
@@ -4305,6 +4315,7 @@ mod tests {
                 &mut tile_fused,
                 None,
                 None,
+                true,
                 true,
             );
             assert!(err.is_err());

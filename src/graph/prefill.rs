@@ -379,8 +379,10 @@ impl Qwen35 {
     ///
     /// Requires explicit tiled prefill selection on an empty graph. Recurrent
     /// GDN layers carry no KV cache, so this is valid on both FP16 and rotated
-    /// KV cache policies. This changes floating evaluation order; it does not
-    /// promise bit-identical recurrence.
+    /// KV cache policies and composes with [`Self::with_tiled_verification`] in
+    /// either order (verification and correction passes always retain exact
+    /// sequential GDN arithmetic). This changes floating evaluation order during
+    /// prompt prefill; it does not promise bit-identical recurrence.
     /// The initial qualification tolerance is `1e-3 + 1e-3 * abs(reference)` for
     /// complete logits and state, including long-prefix continuation and restore.
     /// This source API establishes no actual-model acceptance or speed benefit.
@@ -392,12 +394,21 @@ impl Qwen35 {
         let Some(tile) = self.tiled_prefill.as_mut() else {
             return Err(invalid("chunkwise GDN requires explicit tiled prefill"));
         };
-        if self.position != 0 || tile.chunkwise_gdn || tile.verification {
+        if self.position != 0 || tile.chunkwise_gdn {
             return Err(invalid("chunkwise GDN requires an empty, unselected graph"));
         }
         let suffix = ":gdn-wy-f32-v1";
         self.identity.try_reserve_exact(suffix.len())?;
-        self.identity.push_str(suffix);
+        if tile.verification
+            && let Some(insert_pos) = self
+                .identity
+                .strip_suffix(":cpu-tiled-verify-v1")
+                .map(str::len)
+        {
+            self.identity.insert_str(insert_pos, suffix);
+        } else {
+            self.identity.push_str(suffix);
+        }
         self.provenance = std::sync::Arc::new(());
         tile.chunkwise_gdn = true;
         Ok(self)
@@ -452,17 +463,12 @@ impl Qwen35 {
     /// rows are charged even when allocation reuse later makes them cheaper.
     ///
     /// # Errors
-    /// Rejects absent tiles, triangular GDN and arithmetic overflow.
+    /// Rejects absent tiles and arithmetic overflow.
     pub fn tiled_verification_scratch_bytes(&self) -> Result<usize> {
         let tile = self
             .tiled_prefill
             .as_ref()
             .ok_or_else(|| invalid("verification requires CPU tiled prefill"))?;
-        if tile.chunkwise_gdn {
-            return Err(invalid(
-                "verification requires exact sequential GDN arithmetic",
-            ));
-        }
         let rows = tile
             .tokens
             .min(crate::speculative::MAX_SPECULATIVE_DRAFT_TOKENS);
@@ -514,8 +520,8 @@ impl Qwen35 {
     /// recovery still requires a complete checkpoint and accepted-prefix replay.
     ///
     /// # Errors
-    /// Rejects nonempty/already selected graphs, triangular GDN, insufficient
-    /// additional reservation and identity-allocation failure.
+    /// Rejects nonempty/already selected graphs, insufficient additional
+    /// reservation and identity-allocation failure.
     pub fn with_tiled_verification(mut self, additional_bytes: usize) -> Result<Self> {
         if self.lacks_tile_weights_for_cpu_fallback() {
             return Err(invalid(
@@ -687,6 +693,7 @@ impl Qwen35 {
                 None,
                 prefill_executor,
                 Some(output.as_mut_slice()),
+                false,
             )?;
             check()
         })();
@@ -821,7 +828,7 @@ impl Qwen35 {
                 output.clear();
                 return Err(invalid("folded verification exceeds remaining context"));
             }
-            self.ingest_prefill_block(carried_tokens, check)?;
+            self.ingest_prefill_block_sequential(carried_tokens, check)?;
         } else if self
             .position
             .checked_add(tokens.len())
@@ -857,6 +864,7 @@ impl Qwen35 {
                 Some(&mut folded),
                 prefill_executor,
                 Some(output.as_mut_slice()),
+                false,
             )?;
             check()?;
             folded.carried_tokens.clear();
@@ -1160,6 +1168,23 @@ impl Qwen35 {
         tokens: &[u32],
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
+        self.ingest_prefill_block_with_policy(tokens, check, true)
+    }
+
+    fn ingest_prefill_block_sequential(
+        &mut self,
+        tokens: &[u32],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.ingest_prefill_block_with_policy(tokens, check, false)
+    }
+
+    fn ingest_prefill_block_with_policy(
+        &mut self,
+        tokens: &[u32],
+        check: &dyn Fn() -> Result<()>,
+        allow_chunkwise_gdn: bool,
+    ) -> Result<()> {
         let mut executor = self.projection_executor.take();
         let prefill_executor = if self.tiled_prefill.is_some() {
             executor
@@ -1169,8 +1194,12 @@ impl Qwen35 {
         } else {
             executor.as_mut().map(Self::coerce_executor)
         };
-        let result =
-            self.ingest_prefill_block_with_executor_erased(tokens, check, prefill_executor);
+        let result = self.ingest_prefill_block_with_executor_erased(
+            tokens,
+            check,
+            prefill_executor,
+            allow_chunkwise_gdn,
+        );
         self.projection_executor = executor;
         result
     }
@@ -1294,6 +1323,7 @@ impl Qwen35 {
                         None,
                         tile_executor,
                         None,
+                        true,
                     )?;
                     tile.statistics.completed_tiles =
                         tile.statistics.completed_tiles.saturating_add(1);
@@ -1341,7 +1371,7 @@ impl Qwen35 {
         executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
     ) -> Result<()> {
         let erased = || check();
-        self.ingest_prefill_block_with_executor_erased(tokens, &erased, executor)
+        self.ingest_prefill_block_with_executor_erased(tokens, &erased, executor, true)
     }
 
     fn ingest_prefill_block_with_executor_erased(
@@ -1349,6 +1379,7 @@ impl Qwen35 {
         tokens: &[u32],
         check: &dyn Fn() -> Result<()>,
         mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
+        allow_chunkwise_gdn: bool,
     ) -> Result<()> {
         self.validate_prefill_block_bounds(tokens)?;
         let Some(mut tile) = self.tiled_prefill.take() else {
@@ -1369,6 +1400,7 @@ impl Qwen35 {
                     None,
                     executor.as_deref_mut(),
                     None,
+                    allow_chunkwise_gdn,
                 )?;
                 tile.statistics.completed_tiles = tile.statistics.completed_tiles.saturating_add(1);
                 tile.statistics.completed_tokens = tile
@@ -1634,6 +1666,7 @@ impl Qwen35 {
         folded_tape: Option<&mut gdn::FoldedRecurrentLayerTape>,
         mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
         check: &dyn Fn() -> Result<()>,
+        allow_chunkwise_gdn: bool,
     ) -> Result<()> {
         let first_attn_target = match &layer.attention {
             Attention::Recurrent(weights) => &weights.qkv,
@@ -1697,6 +1730,7 @@ impl Qwen35 {
                         check,
                         tile,
                         executor,
+                        allow_chunkwise_gdn,
                     )?;
                 }
                 adapters.apply_residual_layer_rows(
@@ -1798,6 +1832,7 @@ impl Qwen35 {
         folded_tape: Option<&mut gdn::FoldedRecurrentLayerTape>,
         mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
         check: &dyn Fn() -> Result<()>,
+        allow_chunkwise_gdn: bool,
     ) -> Result<()> {
         Self::run_full_tile_attention(
             geometry,
@@ -1820,6 +1855,7 @@ impl Qwen35 {
             folded_tape,
             executor.as_deref_mut(),
             check,
+            allow_chunkwise_gdn,
         )?;
         for _ in 0..count {
             check()?;
@@ -2517,6 +2553,7 @@ impl Qwen35 {
                 None,
                 tile_executor,
                 check,
+                true,
             )?;
         }
         Self::run_last_layer_and_evaluate_last(
@@ -2568,8 +2605,9 @@ impl Qwen35 {
     }
 
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "Keep tiled prefill with folded verification and logits capture in one pass."
+        reason = "Keep tiled prefill with folded verification, logits capture, and chunkwise policy in one pass."
     )]
     fn ingest_cpu_tile_with_folded(
         &mut self,
@@ -2579,6 +2617,7 @@ impl Qwen35 {
         mut folded: Option<&mut FoldedVerificationState>,
         mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
         logits: Option<&mut [Vec<f32>]>,
+        allow_chunkwise_gdn: bool,
     ) -> Result<()> {
         let count = tokens.len();
         let base = self.position;
@@ -2662,6 +2701,7 @@ impl Qwen35 {
                 folded_tape,
                 executor.as_deref_mut(),
                 check,
+                allow_chunkwise_gdn,
             )?;
         }
         if let Some(logits) = logits {
@@ -5934,20 +5974,113 @@ mod chunkwise_kv_tests {
                     "policy={policy:?} |{a} - {e}| > {tol}"
                 );
             }
+        }
+        Ok(())
+    }
 
-            let verify_base = Qwen35::with_adapters_and_kv(
-                hybrid_gdn_rotated_kv_fixture(),
-                16,
-                MAX_STATE_BYTES,
-                MatvecBackend::Scalar,
-                None,
-                policy,
+    fn build_wy_verify_decoder(
+        policy: KvCachePolicy,
+        wy_first: bool,
+        with_verify: bool,
+    ) -> Result<Qwen35> {
+        let base = Qwen35::with_adapters_and_kv(
+            hybrid_gdn_rotated_kv_fixture(),
+            16,
+            MAX_STATE_BYTES,
+            MatvecBackend::Scalar,
+            None,
+            policy,
+        )?;
+        let prefill_scratch = base.tiled_prefill_scratch_bytes(8)?;
+        let tiled = base.with_tiled_prefill(8, prefill_scratch)?;
+        if !with_verify {
+            return tiled.with_chunkwise_gdn_prefill();
+        }
+        if wy_first {
+            let wy = tiled.with_chunkwise_gdn_prefill()?;
+            let verify_scratch = wy.tiled_verification_scratch_bytes()?;
+            wy.with_tiled_verification(verify_scratch)
+        } else {
+            let verify_scratch = tiled.tiled_verification_scratch_bytes()?;
+            tiled
+                .with_tiled_verification(verify_scratch)?
+                .with_chunkwise_gdn_prefill()
+        }
+    }
+
+    #[test]
+    fn chunkwise_gdn_composes_with_tiled_verification_in_either_order() -> Result<()> {
+        let prompt = [0_u32, 1, 2, 3, 1, 2];
+        for policy in [
+            KvCachePolicy::F16,
+            KvCachePolicy::Rotated4,
+            KvCachePolicy::Rotated4FittedValues,
+            KvCachePolicy::Rotated4Keys3Values,
+        ] {
+            let mut wy_then_verify = build_wy_verify_decoder(policy, true, true)?;
+            let mut verify_then_wy = build_wy_verify_decoder(policy, false, true)?;
+            let mut wy_verify_seq = build_wy_verify_decoder(policy, true, false)?;
+
+            assert_eq!(wy_then_verify.identity(), verify_then_wy.identity());
+            assert!(
+                wy_then_verify
+                    .identity()
+                    .ends_with(":cpu-tiled-ffn-v1:8:gdn-wy-f32-v1:cpu-tiled-verify-v1")
+            );
+
+            wy_then_verify.ingest_block(&prompt, &|| Ok(()))?;
+            wy_verify_seq.ingest_block(&prompt, &|| Ok(()))?;
+            let pre_verify_heads = wy_then_verify
+                .tiled_prefill_statistics()
+                .chunkwise_gdn_heads;
+            assert!(pre_verify_heads > 0);
+            let mut verify_rows = Vec::new();
+            wy_then_verify.evaluate_verification_block(&[4, 5], &mut verify_rows, &|| Ok(()))?;
+            // Verification must never use chunkwise WY-F32 arithmetic.
+            assert_eq!(
+                wy_then_verify
+                    .tiled_prefill_statistics()
+                    .chunkwise_gdn_heads,
+                pre_verify_heads
+            );
+            let (mut seq_row0, mut seq_row1) = (Vec::new(), Vec::new());
+            wy_verify_seq.evaluate_into(4, &mut seq_row0)?;
+            wy_verify_seq.evaluate_into(5, &mut seq_row1)?;
+            for (actual, expected) in [(&verify_rows[0], &seq_row0), (&verify_rows[1], &seq_row1)] {
+                assert_eq!(
+                    actual.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                    expected
+                        .iter()
+                        .copied()
+                        .map(f32::to_bits)
+                        .collect::<Vec<_>>()
+                );
+            }
+
+            // Folded verification and carry replay must also stay bit-identical to sequential decode.
+            let pre_folded_heads = verify_then_wy
+                .tiled_prefill_statistics()
+                .chunkwise_gdn_heads;
+            verify_then_wy.evaluate_verification_block_folded(
+                &[],
+                &[1, 2, 3],
+                &mut verify_rows,
+                &|| Ok(()),
             )?;
-            let scratch_v = verify_base.tiled_prefill_scratch_bytes(8)?;
-            let wy_for_verify = verify_base
-                .with_tiled_prefill(8, scratch_v)?
-                .with_chunkwise_gdn_prefill()?;
-            assert!(wy_for_verify.tiled_verification_scratch_bytes().is_err());
+            verify_then_wy.commit_folded_verification(1)?;
+            verify_then_wy.evaluate_verification_block_folded(
+                &[1],
+                &[4, 5],
+                &mut verify_rows,
+                &|| Ok(()),
+            )?;
+            verify_then_wy.commit_full_folded_verification(2)?;
+            assert_eq!(
+                verify_then_wy
+                    .tiled_prefill_statistics()
+                    .chunkwise_gdn_heads,
+                pre_folded_heads
+            );
         }
         Ok(())
     }

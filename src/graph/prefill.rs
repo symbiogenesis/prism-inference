@@ -100,8 +100,6 @@ pub(super) struct TiledPrefill {
     gdn_conv_outputs: Vec<f32>,
     gdn_head_outputs: Vec<f32>,
     gdn_key_dots: Vec<f32>,
-    packed_encoded_keys: Vec<u8>,
-    packed_encoded_values: Vec<u8>,
     packed_kv: super::quantized_kv::PackedTileScratch,
     six_head: super::attention_six::SixHeadTileScratch,
     chunkwise_gdn: bool,
@@ -233,8 +231,6 @@ impl TiledPrefill {
             gdn_conv_outputs: Vec::new(),
             gdn_head_outputs: Vec::new(),
             gdn_key_dots: Vec::new(),
-            packed_encoded_keys: Vec::new(),
-            packed_encoded_values: Vec::new(),
             packed_kv: super::quantized_kv::PackedTileScratch::default(),
             six_head: super::attention_six::SixHeadTileScratch::default(),
             chunkwise_gdn: false,
@@ -3282,8 +3278,9 @@ fn full_attention_kv_only_tile(
     }
     let frequencies_ref: &[Vec<(f32, f32)>] = &tile.frequencies[..count];
     let key_norm: &[f32] = &weights.key_norm;
-    if count > 1 && tile.projector.row_parallelism().workers() > 1 {
-        tile.projector.row_parallelism().update_paired_chunks(
+    let parallelism = tile.projector.row_parallelism();
+    if count > 1 && parallelism.workers() > 1 {
+        parallelism.update_paired_chunks(
             &mut tile.recurrent_gate[..count],
             1,
             &mut tile.beta[..count],
@@ -3315,6 +3312,19 @@ fn full_attention_kv_only_tile(
                 Ok(())
             },
         )?;
+        if keys.packed.is_some() && values.packed.is_some() {
+            check()?;
+            super::quantized_kv::prepare_tile_append_parallel_with_scratch(
+                keys,
+                values,
+                &tile.recurrent_gate[..count],
+                &tile.beta[..count],
+                &mut tile.packed_kv,
+                parallelism,
+                check,
+            )?;
+            return check();
+        }
     } else {
         for tok in 0..count {
             let frequencies = &frequencies_ref[tok];
@@ -3968,14 +3978,6 @@ fn attend_generic_head_range(
     Ok(())
 }
 
-fn resize_u8_into(count: usize, output: &mut Vec<u8>) -> Result<()> {
-    if output.capacity() < count {
-        output.try_reserve_exact(count - output.len())?;
-    }
-    output.resize(count, 0);
-    Ok(())
-}
-
 struct FusedPackedPrep {
     key_quantizer: crate::kv_quant::Quantizer,
     value_quantizer: crate::kv_quant::Quantizer,
@@ -4214,8 +4216,8 @@ fn full_attention_tile_erased(
         }
         let total_key_bytes = checked_product(&[count, key_row_bytes])?;
         let total_val_bytes = checked_product(&[count, val_row_bytes])?;
-        resize_u8_into(total_key_bytes, &mut tile.packed_encoded_keys)?;
-        resize_u8_into(total_val_bytes, &mut tile.packed_encoded_values)?;
+        super::quantized_kv::resize_bytes(total_key_bytes, &mut tile.packed_kv.encoded_keys)?;
+        super::quantized_kv::resize_bytes(total_val_bytes, &mut tile.packed_kv.encoded_values)?;
         let key_res = keys
             .packed
             .as_mut()
@@ -4251,9 +4253,9 @@ fn full_attention_tile_erased(
             1,
             &mut tile.beta[..count],
             1,
-            &mut tile.packed_encoded_keys[..prep.total_key_bytes],
+            &mut tile.packed_kv.encoded_keys[..prep.total_key_bytes],
             prep.key_row_bytes,
-            &mut tile.packed_encoded_values[..prep.total_val_bytes],
+            &mut tile.packed_kv.encoded_values[..prep.total_val_bytes],
             prep.val_row_bytes,
             |base_tok, query_chunk, key_chunk, value_chunk, key_out_chunk, value_out_chunk| {
                 normalize_queries(base_tok, query_chunk)?;
@@ -4302,7 +4304,7 @@ fn full_attention_tile_erased(
             .as_mut()
             .ok_or_else(|| invalid("missing packed tile keys"))?
             .commit_batch(
-                &tile.packed_encoded_keys[..prep.total_key_bytes],
+                &tile.packed_kv.encoded_keys[..prep.total_key_bytes],
                 prep.key_res,
             );
         values
@@ -4310,7 +4312,7 @@ fn full_attention_tile_erased(
             .as_mut()
             .ok_or_else(|| invalid("missing packed tile values"))?
             .commit_batch(
-                &tile.packed_encoded_values[..prep.total_val_bytes],
+                &tile.packed_kv.encoded_values[..prep.total_val_bytes],
                 prep.val_res,
             );
         keys.len += prep.add_width;
@@ -4358,6 +4360,7 @@ fn full_attention_tile_erased(
                 &tile.beta[..count],
                 &mut tile.packed_kv,
                 tile.projector.row_parallelism(),
+                check,
             )?;
             check()?;
         }
@@ -7393,6 +7396,38 @@ mod fused_last_token_tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "parallel-rows")]
+    #[test]
+    fn last_layer_packed_kv_workers_match_serial_state_and_logits() -> Result<()> {
+        for policy in [
+            KvCachePolicy::Rotated4FittedKv,
+            KvCachePolicy::Rotated4Keys3Values,
+        ] {
+            let mut serial = build_tiled(false, policy, 8, false, true)?;
+            let mut parallel = build_tiled(false, policy, 8, false, true)?;
+            parallel.set_prefill_row_parallelism(RowParallelism::new(4)?);
+
+            let tokens = [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4];
+            serial.ingest_block(&tokens, &|| Ok(()))?;
+            parallel.ingest_block(&tokens, &|| Ok(()))?;
+            assert_eq!(state_bits(&serial)?, state_bits(&parallel)?);
+
+            let mut serial_logits = Vec::new();
+            let mut parallel_logits = Vec::new();
+            serial.ingest_block_and_evaluate_last_into(&tokens, &mut serial_logits, &|| Ok(()))?;
+            parallel
+                .ingest_block_and_evaluate_last_into(&tokens, &mut parallel_logits, &|| Ok(()))?;
+            assert_eq!(state_bits(&serial)?, state_bits(&parallel)?);
+            assert!(
+                serial_logits
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .eq(parallel_logits.iter().map(|value| value.to_bits()))
+            );
         }
         Ok(())
     }

@@ -3192,6 +3192,50 @@ impl Qwen35 {
         Ok(())
     }
 
+    /// Validates an optional replacement multi-rank adapter, resets all live KV/recurrent
+    /// state, and swaps the attached multi-rank adapter while updating graph identity and
+    /// renewing checkpoint provenance.
+    ///
+    /// On validation failure, leaves any existing adapter, scale, identity, provenance,
+    /// and decoder state unmodified.
+    ///
+    /// # Errors
+    /// Rejects invalid scales, mismatched base identities, out-of-graph targets,
+    /// compacted FFN plan mismatches, malformed graph identity, or reset failures.
+    pub fn replace_multi_rank_adapter(
+        &mut self,
+        adapter: Option<(MultiRankAdapter, f32)>,
+    ) -> Result<()> {
+        let prepared = match adapter {
+            Some((mr, scale)) => {
+                MultiRankAdapter::validate_scale(scale)?;
+                let normalized = MultiRankAdapter::normalize_scale(scale);
+                let mr = self.prepare_multi_rank_adapter(mr)?;
+                Some((mr, normalized))
+            }
+            None => None,
+        };
+        let identity = self.build_extended_identity(
+            prepared.as_ref().map(|(mr, scale)| (mr, *scale)),
+            self.residual_projection
+                .as_ref()
+                .map(|proj| (proj, self.residual_projection_config)),
+            self.transforms.compacted_ffn.identity_suffix.as_deref(),
+        )?;
+        let provenance = Arc::new(());
+        self.reset()?;
+        self.identity = identity;
+        if let Some((mr, normalized)) = prepared {
+            self.multi_rank_adapter = Some(mr);
+            self.multi_rank_adapter_scale = normalized;
+        } else {
+            self.multi_rank_adapter = None;
+            self.multi_rank_adapter_scale = 0.0;
+        }
+        self.provenance = provenance;
+        Ok(())
+    }
+
     fn with_adapters_and_kv_scope(
         model: Model,
         context_limit: usize,
@@ -9339,6 +9383,134 @@ mod compacted_plan_binding_tests {
         .with_compacted_ffn(plan_a)?;
         graph_a.attach_multi_rank_adapter(adapter_a, 1.0)?;
         assert!(graph_a.multi_rank_adapter.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn replace_multi_rank_adapter_matches_fresh_graph_state_and_rejects_bad_adapter_atomically()
+    -> Result<()> {
+        use crate::Decoder;
+
+        let base = swift_one_layer_model()?;
+        let adapter_a = swift_down_adapter(&base)?;
+        let plan_a = CompactedFfnPlan::new(vec![LayerFfnCompaction {
+            layer: 0,
+            omitted_groups: vec![0, 2],
+            compensation: None,
+        }])?;
+        let plan_b = CompactedFfnPlan::new(vec![LayerFfnCompaction {
+            layer: 0,
+            omitted_groups: vec![1, 3],
+            compensation: None,
+        }])?;
+        let compacted_a = adapter_a.compact_ffn_down_for_plan(&plan_a)?;
+        let compacted_b = adapter_a.compact_ffn_down_for_plan(&plan_b)?;
+
+        let mut reused = Qwen35::with_adapters_and_kv(
+            base,
+            8,
+            super::MAX_STATE_BYTES,
+            MatvecBackend::Scalar,
+            Some((adapter_a.clone(), 1.25)),
+            KvCachePolicy::F16,
+        )?
+        .with_compacted_ffn(plan_a.clone())?;
+
+        let mut logits = Vec::new();
+        reused.evaluate_into(0, &mut logits)?;
+        reused.evaluate_into(1, &mut logits)?;
+        let ckpt_before = reused.checkpoint()?;
+        let identity_before = reused.identity().to_owned();
+
+        // Failing replacement (wrong compacted plan or invalid scale) leaves adapter,
+        // identity, and live state untouched.
+        assert!(
+            reused
+                .replace_multi_rank_adapter(Some((compacted_b, 0.75)))
+                .is_err()
+        );
+        assert!(
+            reused
+                .replace_multi_rank_adapter(Some((compacted_a.clone(), 2.5)))
+                .is_err()
+        );
+        assert_eq!(reused.identity(), identity_before);
+        assert_eq!(reused.multi_rank_adapter_scale(), Some(1.25));
+        assert_eq!(reused.position, 2);
+        reused.restore(&ckpt_before)?;
+
+        // Valid replacement with a new adapter+scale resets state and matches a fresh Qwen35.
+        reused.replace_multi_rank_adapter(Some((compacted_a.clone(), 0.75)))?;
+        assert_eq!(reused.position, 0);
+        assert_eq!(reused.multi_rank_adapter_scale(), Some(0.75));
+        assert!(reused.restore(&ckpt_before).is_err());
+
+        let mut fresh_with_adapter = Qwen35::with_adapters_and_kv(
+            swift_one_layer_model()?,
+            8,
+            super::MAX_STATE_BYTES,
+            MatvecBackend::Scalar,
+            Some((adapter_a, 0.75)),
+            KvCachePolicy::F16,
+        )?
+        .with_compacted_ffn(plan_a.clone())?;
+        assert_eq!(reused.identity(), fresh_with_adapter.identity());
+
+        for token in [0_u32, 1_u32] {
+            let mut got = Vec::new();
+            let mut expected = Vec::new();
+            reused.evaluate_into(token, &mut got)?;
+            fresh_with_adapter.evaluate_into(token, &mut expected)?;
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+        }
+        let mut got_state = Vec::new();
+        let mut expected_state = Vec::new();
+        reused.visit_state(&mut |layer, component, values| {
+            got_state.push((
+                layer,
+                format!("{component:?}"),
+                values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ));
+            Ok(())
+        })?;
+        fresh_with_adapter.visit_state(&mut |layer, component, values| {
+            expected_state.push((
+                layer,
+                format!("{component:?}"),
+                values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ));
+            Ok(())
+        })?;
+        assert_eq!(got_state, expected_state);
+
+        // Replacement with None removes adapter, resets state, and matches a fresh adapterless graph.
+        reused.replace_multi_rank_adapter(None)?;
+        assert_eq!(reused.multi_rank_adapter_scale(), None);
+        let mut fresh_none = Qwen35::with_adapters_and_kv(
+            swift_one_layer_model()?,
+            8,
+            super::MAX_STATE_BYTES,
+            MatvecBackend::Scalar,
+            None,
+            KvCachePolicy::F16,
+        )?
+        .with_compacted_ffn(plan_a)?;
+        assert_eq!(reused.identity(), fresh_none.identity());
+
+        let mut got_none = Vec::new();
+        let mut expected_none = Vec::new();
+        reused.evaluate_into(2, &mut got_none)?;
+        fresh_none.evaluate_into(2, &mut expected_none)?;
+        assert_eq!(
+            got_none.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected_none
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
         Ok(())
     }
 }

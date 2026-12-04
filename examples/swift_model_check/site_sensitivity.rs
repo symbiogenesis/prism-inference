@@ -179,6 +179,11 @@ pub(super) fn weighted_mean_kl_divergence(kl_values: &[f64], weights: &[f64]) ->
     Ok(weighted_sum / weight_sum)
 }
 
+fn effective_mean_fisher(weights: &[f64]) -> Result<f64> {
+    let mean_fisher = weights.iter().sum::<f64>() / count_as_f64(weights.len())?;
+    Ok(if mean_fisher == 0.0 { 1.0 } else { mean_fisher })
+}
+
 #[cfg(test)]
 fn compute_site_sensitivity_entry(
     target: &str,
@@ -202,7 +207,7 @@ fn compute_site_sensitivity_entry(
         kls.push(kl_divergence_from_log_p_and_logits(lp, abl)?);
     }
     let reasoning_kl_gap = weighted_mean_kl_divergence(&kls, &weights)?;
-    let softmax_fisher_weight = weights.iter().sum::<f64>() / count_as_f64(weights.len())?;
+    let softmax_fisher_weight = effective_mean_fisher(&weights)?;
     Ok(SiteSensitivityEntry {
         target: target.to_owned(),
         reasoning_kl_gap,
@@ -249,20 +254,12 @@ fn write_create_new_atomic(output_path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
-fn clone_model(model: &Model) -> Model {
-    Model {
-        metadata: model.metadata.clone(),
-        tensors: model.tensors.clone(),
-        identity: model.identity.clone(),
-    }
-}
-
 fn load_residual_if_selected(
     selection: Option<&ResidualDirectionSelection>,
     representation: Representation,
     embedding_dim: usize,
     layer_count: usize,
-) -> Result<Option<(ResidualProjection, ResidualDirectionSelection)>> {
+) -> Result<Option<(ResidualProjection, super::ResidualProjectionConfig)>> {
     let Some(sel) = selection else {
         return Ok(None);
     };
@@ -275,71 +272,7 @@ fn load_residual_if_selected(
         embedding_dim,
         layer_count,
     )?;
-    Ok(Some((
-        loaded,
-        ResidualDirectionSelection {
-            path: sel.path.clone(),
-            config: sel.config,
-        },
-    )))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Graph builder for leave-one-out sensitivity passes keeps all verified runtime inputs explicit."
-)]
-fn build_graph_for_pass(
-    model_path: &Path,
-    cached_base_model: Option<&Model>,
-    backend: MatvecBackend,
-    representation: Representation,
-    adapter: Option<(MultiRankAdapter, f32)>,
-    residual: Option<(&ResidualProjection, super::ResidualProjectionConfig)>,
-    compacted_ffn: Option<&CompactedFfnSelection>,
-    parallelism: RowParallelism,
-) -> Result<Qwen35> {
-    let mut graph = if let Some(comp_sel) = compacted_ffn {
-        let plan = build_compacted_ffn_plan(comp_sel, representation)?;
-        let compacted = Model::load_verified_compacted_ffn(
-            model_path,
-            representation.model_bytes(),
-            representation.model_sha256(),
-            model_budget_for(representation),
-            plan,
-        )?;
-        Qwen35::from_compacted_ffn(
-            compacted,
-            swift::CONTEXT_TOKENS,
-            1024 * 1024 * 1024,
-            backend,
-            adapter,
-            KvCachePolicy::F16,
-        )?
-    } else {
-        let base = if let Some(model) = cached_base_model {
-            clone_model(model)
-        } else {
-            let (model, _) = swift::load_representation(
-                model_path,
-                model_budget_for(representation),
-                representation,
-            )?;
-            model
-        };
-        Qwen35::with_adapters_and_kv(
-            base,
-            swift::CONTEXT_TOKENS,
-            1024 * 1024 * 1024,
-            backend,
-            adapter,
-            KvCachePolicy::F16,
-        )?
-    };
-    if let Some((proj, cfg)) = residual {
-        graph = graph.with_residual_projection(proj.clone(), cfg)?;
-    }
-    graph.set_row_parallelism(parallelism);
-    Ok(graph)
+    Ok(Some((loaded, sel.config)))
 }
 
 fn evaluate_tokens_log_p_and_fisher(
@@ -403,6 +336,11 @@ pub(super) fn run(
     let parallelism = RowParallelism::new(row_workers)?;
     let mr_sel = multi_rank_adapter
         .ok_or_else(|| reject("site-sensitivity requires --multi-rank-adapter"))?;
+    if !mr_sel.scale.is_finite() || mr_sel.scale <= 0.0 {
+        return Err(reject(
+            "site-sensitivity requires a positive multi-rank adapter scale",
+        ));
+    }
     let (backend, output_path, tokens_arg): (MatvecBackend, Option<PathBuf>, &str) = match arguments
     {
         [backend_arg, tokens_arg] => (parse_backend_label(backend_arg)?, None, tokens_arg),
@@ -434,55 +372,74 @@ pub(super) fn run(
     }
 
     let (adapter_bytes, adapter_sha256) = hash_adapter_file(&mr_sel.path)?;
-    let (cached_base_model, mut baseline_adapter, compacted_meta) =
-        if let Some(comp_sel) = compacted_ffn {
-            let plan = build_compacted_ffn_plan(comp_sel, representation)?;
-            let compacted = Model::load_verified_compacted_ffn(
-                path,
-                representation.model_bytes(),
-                representation.model_sha256(),
-                model_budget_for(representation),
-                plan,
-            )?;
-            let selective_loading_identity = compacted.loading_identity().to_owned();
-            let saved_bytes = compacted.omitted_payload_bytes();
-            let loaded = MultiRankAdapter::load_verified_for_compacted_ffn(
-                &compacted,
-                &mr_sel.path,
-                adapter_bytes,
-                &adapter_sha256,
-                512 * 1024 * 1024,
-                MultiRankPolicy::NpuFriendly,
-                mr_sel.execution_mode,
-            )?;
-            (
-                None,
-                loaded,
-                Some(super::CompactedFfnMetadata {
-                    saved_bytes,
-                    selective_loading_identity,
-                }),
-            )
-        } else {
-            let (model, receipt) =
-                swift::load_representation(path, model_budget_for(representation), representation)?;
-            super::report("weights-loaded", receipt, representation)?;
-            let loaded = MultiRankAdapter::load_verified_with_mode(
-                &model,
-                &mr_sel.path,
-                adapter_bytes,
-                &adapter_sha256,
-                512 * 1024 * 1024,
-                MultiRankPolicy::NpuFriendly,
-                mr_sel.execution_mode,
-            )?;
-            (Some(model), loaded, None)
-        };
+    let (baseline_adapter, compacted_meta, mut graph) = if let Some(comp_sel) = compacted_ffn {
+        let plan = build_compacted_ffn_plan(comp_sel, representation)?;
+        let compacted = Model::load_verified_compacted_ffn(
+            path,
+            representation.model_bytes(),
+            representation.model_sha256(),
+            model_budget_for(representation),
+            plan,
+        )?;
+        let selective_loading_identity = compacted.loading_identity().to_owned();
+        let saved_bytes = compacted.omitted_payload_bytes();
+        let mut loaded = MultiRankAdapter::load_verified_for_compacted_ffn(
+            &compacted,
+            &mr_sel.path,
+            adapter_bytes,
+            &adapter_sha256,
+            512 * 1024 * 1024,
+            MultiRankPolicy::NpuFriendly,
+            mr_sel.execution_mode,
+        )?;
+        if !mr_sel.excluded_sites.is_empty() {
+            let refs: Vec<&str> = mr_sel.excluded_sites.iter().map(String::as_str).collect();
+            loaded = loaded.without_sites(&refs)?;
+        }
+        let graph = Qwen35::from_compacted_ffn(
+            compacted,
+            swift::CONTEXT_TOKENS,
+            1024 * 1024 * 1024,
+            backend,
+            Some((loaded.clone(), mr_sel.scale)),
+            KvCachePolicy::F16,
+        )?;
+        (
+            loaded,
+            Some(super::CompactedFfnMetadata {
+                saved_bytes,
+                selective_loading_identity,
+            }),
+            graph,
+        )
+    } else {
+        let (model, receipt) =
+            swift::load_representation(path, model_budget_for(representation), representation)?;
+        super::report("weights-loaded", receipt, representation)?;
+        let mut loaded = MultiRankAdapter::load_verified_with_mode(
+            &model,
+            &mr_sel.path,
+            adapter_bytes,
+            &adapter_sha256,
+            512 * 1024 * 1024,
+            MultiRankPolicy::NpuFriendly,
+            mr_sel.execution_mode,
+        )?;
+        if !mr_sel.excluded_sites.is_empty() {
+            let refs: Vec<&str> = mr_sel.excluded_sites.iter().map(String::as_str).collect();
+            loaded = loaded.without_sites(&refs)?;
+        }
+        let graph = Qwen35::with_adapters_and_kv(
+            model,
+            swift::CONTEXT_TOKENS,
+            1024 * 1024 * 1024,
+            backend,
+            Some((loaded.clone(), mr_sel.scale)),
+            KvCachePolicy::F16,
+        )?;
+        (loaded, None, graph)
+    };
 
-    if !mr_sel.excluded_sites.is_empty() {
-        let refs: Vec<&str> = mr_sel.excluded_sites.iter().map(String::as_str).collect();
-        baseline_adapter = baseline_adapter.without_sites(&refs)?;
-    }
     let multi_metadata = emit_multi_rank_loaded(
         representation,
         &baseline_adapter,
@@ -490,34 +447,19 @@ pub(super) fn run(
         mr_sel.scale,
     )?;
 
-    let mut baseline_graph = build_graph_for_pass(
-        path,
-        cached_base_model.as_ref(),
-        backend,
-        representation,
-        Some((baseline_adapter.clone(), mr_sel.scale)),
-        None,
-        compacted_ffn,
-        parallelism.clone(),
-    )?;
-    let residual_loaded = load_residual_if_selected(
+    if let Some((proj, cfg)) = load_residual_if_selected(
         residual_direction,
         representation,
-        baseline_graph.embedding_dim(),
-        baseline_graph.layer_count(),
-    )?;
-    if let Some((ref proj, ref cfg_sel)) = residual_loaded {
-        baseline_graph = baseline_graph.with_residual_projection(proj.clone(), cfg_sel.config)?;
+        graph.embedding_dim(),
+        graph.layer_count(),
+    )? {
+        graph = graph.with_residual_projection(proj, cfg)?;
     }
-    let residual_ref = residual_loaded
-        .as_ref()
-        .map(|(proj, sel)| (proj, sel.config));
-    let compacted_saved_bytes = baseline_graph.compacted_ffn_saved_bytes();
-    let (baseline_log_ps, fisher_weights) =
-        evaluate_tokens_log_p_and_fisher(&mut baseline_graph, &tokens)?;
-    drop(baseline_graph);
+    graph.set_row_parallelism(parallelism);
+    let compacted_saved_bytes = graph.compacted_ffn_saved_bytes();
+    let (baseline_log_ps, fisher_weights) = evaluate_tokens_log_p_and_fisher(&mut graph, &tokens)?;
 
-    let mean_fisher = fisher_weights.iter().sum::<f64>() / count_as_f64(fisher_weights.len())?;
+    let mean_fisher = effective_mean_fisher(&fisher_weights)?;
     let targets: Vec<String> = baseline_adapter.targets().map(str::to_owned).collect();
     let mut sensitivities = Vec::with_capacity(targets.len());
 
@@ -530,18 +472,8 @@ pub(super) fn run(
                 mr_sel.scale,
             ))
         };
-        let mut ablated_graph = build_graph_for_pass(
-            path,
-            cached_base_model.as_ref(),
-            backend,
-            representation,
-            ablated_adapter,
-            residual_ref,
-            compacted_ffn,
-            parallelism.clone(),
-        )?;
-        let site_kls = evaluate_tokens_kl(&mut ablated_graph, &tokens, &baseline_log_ps)?;
-        drop(ablated_graph);
+        graph.replace_multi_rank_adapter(ablated_adapter)?;
+        let site_kls = evaluate_tokens_kl(&mut graph, &tokens, &baseline_log_ps)?;
         let kl_gap = weighted_mean_kl_divergence(&site_kls, &fisher_weights)?;
         sensitivities.push(SiteSensitivityEntry {
             target: target.clone(),
@@ -646,6 +578,14 @@ mod tests {
         assert!(log_softmax_f64(&[f64::NAN]).is_err());
         assert!(kl_divergence_from_log_p_and_logits(&lp_uniform, &[0.0]).is_err());
         assert!(weighted_mean_kl_divergence(&[-0.1], &[1.0]).is_err());
+
+        // Zero mean Fisher falls back to 1.0 so downstream reallocate preserves unweighted KL scores.
+        let det_entry = compute_site_sensitivity_entry(
+            "blk.0.attn_q.weight",
+            &[det.clone(), det.clone()],
+            &[det, uniform],
+        )?;
+        assert!((det_entry.softmax_fisher_weight - 1.0).abs() < 1e-12);
         Ok(())
     }
 }

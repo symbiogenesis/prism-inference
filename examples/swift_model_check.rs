@@ -57,7 +57,8 @@ const USAGE: &str = concat!(
     "       swift_model_check site-sensitivity <absolute-model> <scalar|auto|neon> [<output-abs-path>] <id,id,...>\n",
     "Prefix any mode with --bonsai-2-5 <pq2|ptq1> (Ternary Bonsai 2.5 27B; pq2 is default) or --nariq <2.5bpw|3.0bpw|2.0bpw> (opt-in NariQ trellis artifact; mutually exclusive prefixes).\n",
     "For load/forward/trajectory/rollback/request-timing/ffn-timing, --row-workers <1..18> follows any representation prefix and precedes any adapter prefix. Default: 1; larger counts require a parallel-rows build.\n",
-    "For load/forward/trajectory/rollback/residual-capture/request-timing/ffn-timing/site-sensitivity, optionally prefix --multi-rank-adapter <absolute-gguf>[:<scale-0..2>] (default scale 0.0; NpuFriendly policy), --multi-rank-adapter-sparse-a, repeatable --multi-rank-adapter-exclude-site <target>, --residual-direction <absolute-bin>[:<alpha-0..2>[:np[:<min>-<max>][:tau=<0..1000>]]], and/or --compacted-ffn-plan <absolute-plan-json> [--ffn-compensation <absolute-compensation-json>].\n",
+    "For load/forward/trajectory/rollback/residual-capture/request-timing/ffn-timing/site-sensitivity, optionally prefix --multi-rank-adapter <absolute-gguf>[:<scale-0..2>] (default scale 0.0; NpuFriendly policy), --multi-rank-adapter-sparse-a, repeatable --multi-rank-adapter-exclude-site <target>, and/or --compacted-ffn-plan <absolute-plan-json> [--ffn-compensation <absolute-compensation-json>].\n",
+    "For load/forward/trajectory/rollback/residual-capture/site-sensitivity, optionally prefix --residual-direction <absolute-bin>[:<alpha-0..2>[:np[:<min>-<max>][:tau=<0..1000>]]].\n",
     "forward permits 1..16 exact supplied token IDs and retains its per-token snapshots.\n",
     "trajectory reads a bounded JSON u32 array, reserving all 1..16 greedy steps in the 8192-token context.\n",
     "It snapshots the final prompt token and each fed-back greedy token, including special IDs; model stops do not end this fixed-step diagnostic.\n",
@@ -242,6 +243,37 @@ fn run() -> Result<()> {
     }
 }
 
+fn run_load_mode(
+    path: &Path,
+    tail: &[String],
+    representation: Representation,
+    multi_rank_adapter: Option<&MultiRankAdapterSelection>,
+    residual_direction: Option<&ResidualDirectionSelection>,
+    compacted_ffn: Option<&CompactedFfnSelection>,
+    row_workers: usize,
+) -> Result<()> {
+    if !tail.is_empty() {
+        return Err(reject("load takes only the model path"));
+    }
+    let (graph, multi_metadata, compacted_metadata) = load_graph_with_all_adapters(
+        path,
+        MatvecBackend::Auto,
+        representation,
+        multi_rank_adapter,
+        residual_direction,
+        compacted_ffn,
+        row_workers,
+    )?;
+    let mut ready = json!({"event":"graph-ready","identity":graph.identity(),"vocabulary":graph.vocab_size(),"initial_checkpoint_bytes":graph.checkpoint_bytes(),"maximum_live_state_payload_bytes":swift::STATE_PAYLOAD_BYTES,"full_attention_blocks":16,"recurrent_blocks":48,"row_workers":graph.row_workers(),"parallel_row_operations":graph.backend_statistics().parallel_row_operations});
+    attach_multi_rank_json_fields(&mut ready, multi_metadata.as_ref());
+    attach_compacted_ffn_json_fields(
+        &mut ready,
+        graph.compacted_ffn_saved_bytes(),
+        compacted_metadata.as_ref(),
+    );
+    emit(&ready)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "CLI mode dispatcher forwards validated prefix options to the selected subcommand."
@@ -256,29 +288,23 @@ fn dispatch_mode(
     compacted_ffn: Option<&CompactedFfnSelection>,
     row_workers: usize,
 ) -> Result<()> {
-    if mode == "load" {
-        if !tail.is_empty() {
-            return Err(reject("load takes only the model path"));
-        }
-        let (graph, multi_metadata, compacted_metadata) = load_graph_with_all_adapters(
+    if residual_direction.is_some()
+        && matches!(mode, "direction-probe" | "request-timing" | "ffn-timing")
+    {
+        return Err(reject(&format!(
+            "--residual-direction is not supported for {mode}"
+        )));
+    }
+    match mode {
+        "load" => run_load_mode(
             path,
-            MatvecBackend::Auto,
+            tail,
             representation,
             multi_rank_adapter,
             residual_direction,
             compacted_ffn,
             row_workers,
-        )?;
-        let mut ready = json!({"event":"graph-ready","identity":graph.identity(),"vocabulary":graph.vocab_size(),"initial_checkpoint_bytes":graph.checkpoint_bytes(),"maximum_live_state_payload_bytes":swift::STATE_PAYLOAD_BYTES,"full_attention_blocks":16,"recurrent_blocks":48,"row_workers":graph.row_workers(),"parallel_row_operations":graph.backend_statistics().parallel_row_operations});
-        attach_multi_rank_json_fields(&mut ready, multi_metadata.as_ref());
-        attach_compacted_ffn_json_fields(
-            &mut ready,
-            graph.compacted_ffn_saved_bytes(),
-            compacted_metadata.as_ref(),
-        );
-        return emit(&ready);
-    }
-    match mode {
+        ),
         "forward" => forward(
             path,
             tail,
@@ -1332,6 +1358,7 @@ fn trajectory(
     for &token in intermediate {
         graph.ingest(token)?;
     }
+    graph.set_decode_step(None);
     let mut logits = Vec::new();
     let mut remaining = MAX_TRAJECTORY_EVIDENCE_BYTES;
     let mut generated = Vec::with_capacity(steps);
@@ -1351,6 +1378,9 @@ fn trajectory(
             compacted_metadata.as_ref(),
         );
         emit(&step_record)?;
+        if step == 0 {
+            graph.set_decode_step(Some(0));
+        }
         if step < steps {
             generated.push(next);
             token = next;
@@ -2403,13 +2433,64 @@ mod tests {
         assert!(
             parse_cli(vec![
                 "--multi-rank-adapter".into(),
-                mr,
+                mr.clone(),
                 "site-sensitivity".into(),
-                model,
+                model.clone(),
                 "scalar".into(),
             ])
             .is_err()
         );
+
+        // Zero-scale multi-rank adapter is rejected by site-sensitivity before loading.
+        let zero_mr = super::MultiRankAdapterSelection {
+            path: std::path::PathBuf::from(mr),
+            scale: 0.0,
+            execution_mode: bonsai_prism_runtime::model::lora::MultiRankExecutionMode::Dense,
+            excluded_sites: Vec::new(),
+        };
+        let ss_err = super::site_sensitivity::run(
+            std::path::Path::new(&model),
+            &["scalar".into(), "1,2".into()],
+            Representation::Bonsai25Pq2,
+            Some(&zero_mr),
+            None,
+            None,
+            1,
+        )
+        .unwrap_err();
+        assert!(
+            ss_err
+                .to_string()
+                .contains("positive multi-rank adapter scale")
+        );
+
+        // Unsupported modes fail closed when --residual-direction is provided.
+        let rd = super::ResidualDirectionSelection {
+            path: std::path::PathBuf::from(
+                std::env::temp_dir()
+                    .join("dir.bin")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            config: ResidualProjectionConfig::default(),
+        };
+        for mode in ["direction-probe", "request-timing", "ffn-timing"] {
+            let err = super::dispatch_mode(
+                mode,
+                std::path::Path::new(&model),
+                &[],
+                Representation::Bonsai25Pq2,
+                None,
+                Some(&rd),
+                None,
+                1,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("--residual-direction is not supported")
+            );
+        }
         Ok(())
     }
 }

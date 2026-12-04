@@ -357,43 +357,48 @@ impl State {
             .as_mut()
             .ok_or_else(|| invalid("missing sampler random state"))?;
         let maximum = candidates.data()[0].logit;
-        let mut sum = 0.0_f32;
+        let weights = &mut weights[..candidates.size];
+        let mut top_p_sum = 0.0_f32;
         if maximum.is_finite() {
-            for (entry, weight) in candidates.data_mut().iter_mut().zip(weights.iter_mut()) {
+            for (entry, weight) in candidates.data().iter().zip(weights.iter_mut()) {
                 *weight = (entry.logit - maximum).exp();
-                entry.probability = *weight;
-                sum += *weight;
+                top_p_sum += *weight;
             }
         } else {
-            for (entry, weight) in candidates.data_mut().iter_mut().zip(weights.iter_mut()) {
+            for (entry, weight) in candidates.data().iter().zip(weights.iter_mut()) {
                 *weight = if entry.logit.to_bits() == maximum.to_bits() {
                     1.0
                 } else {
                     0.0
                 };
-                entry.probability = *weight;
-                sum += *weight;
+                top_p_sum += *weight;
             }
-            if sum <= 0.0 || !sum.is_finite() {
-                sum = 0.0;
-                for (entry, weight) in candidates.data_mut().iter_mut().zip(weights.iter_mut()) {
+            if top_p_sum <= 0.0 || !top_p_sum.is_finite() {
+                top_p_sum = 0.0;
+                for weight in weights.iter_mut() {
                     *weight = 1.0;
-                    entry.probability = 1.0;
-                    sum += 1.0;
+                    top_p_sum += 1.0;
                 }
             }
         }
-        for entry in candidates.data_mut() {
-            entry.probability /= sum;
-        }
         let mut cumulative = 0.0_f32;
+        let mut distribution_sum = 0.0_f64;
         let mut size = candidates.size;
-        for (index, entry) in candidates.data().iter().enumerate() {
-            cumulative += entry.probability;
+        for (index, &weight) in weights.iter().enumerate() {
+            cumulative += weight / top_p_sum;
+            distribution_sum += f64::from(weight);
             if cumulative >= probability && index + 1 >= min_keep {
                 size = index + 1;
                 break;
             }
+        }
+        // Distribution replaces retained probabilities. Only the discarded
+        // candidates keep their TopP probabilities in the backing storage.
+        for (entry, &weight) in candidates.data_mut()[size..]
+            .iter_mut()
+            .zip(&weights[size..])
+        {
+            entry.probability = weight / top_p_sum;
         }
         candidates.size = size;
         candidates.selected = 0;
@@ -402,12 +407,8 @@ impl State {
             candidates.data_mut()[0].probability = 1.0;
             return Ok(());
         }
-        let weights = &weights[..candidates.size];
-        let mut sum = 0.0_f64;
-        for &weight in weights {
-            sum += f64::from(weight);
-        }
-        let target = sum * draw;
+        let weights = &weights[..size];
+        let target = distribution_sum * draw;
         let mut cumulative = 0.0_f64;
         let mut selected = None;
         for (index, (entry, &weight)) in candidates.data_mut().iter_mut().zip(weights).enumerate() {
@@ -417,7 +418,7 @@ impl State {
                     selected = Some(index);
                 }
             }
-            entry.probability = (f64::from(weight) / sum) as f32;
+            entry.probability = (f64::from(weight) / distribution_sum) as f32;
         }
         candidates.selected = i64::try_from(selected.unwrap_or(candidates.size - 1))?;
         Ok(())

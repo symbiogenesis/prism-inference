@@ -1428,8 +1428,8 @@ fn step_eight_rows_from_blocks<const BLOCKS: usize>(
     Some(outputs)
 }
 
-/// Selects baseline NEON once for an admitted complete head, retaining the
-/// existing eight-row arithmetic, group output boundary and defensive replay.
+/// Processes an admitted complete head, replaying from the first unpublished
+/// group if the native step rejects a result.
 pub(super) fn try_step_head_provisional(
     previous: &[f32],
     state: &mut [f32],
@@ -1438,50 +1438,50 @@ pub(super) fn try_step_head_provisional(
     output: &mut [f32],
 ) -> Option<Result<()>> {
     fearless_simd::Level::baseline().as_neon()?;
+    let completed = bonsai_neon_dot::gdn_step_head_provisional(
+        previous,
+        state,
+        input.key,
+        input.query,
+        input.decay,
+        input.value,
+        input.beta,
+        scale,
+        output,
+    )?;
+    if completed == output.len() {
+        return Some(Ok(()));
+    }
     let width = input.key.len();
-    for (((previous, state), values), output) in previous
+    // Defensive replay begins at the first unpublished group. It uses the
+    // immutable source even if the speculative native stores dirtied state.
+    for (((previous, state), values), output) in previous[completed * width..]
         .chunks_exact(width * 8)
-        .zip(state.chunks_exact_mut(width * 8))
-        .zip(input.value.as_chunks::<8>().0)
-        .zip(output.as_chunks_mut::<8>().0)
+        .zip(state[completed * width..].chunks_exact_mut(width * 8))
+        .zip(input.value[completed..].as_chunks::<8>().0)
+        .zip(output[completed..].as_chunks_mut::<8>().0)
     {
-        let values = if let Some(values) = bonsai_neon_dot::gdn_step_eight_rows_provisional(
+        let previous = std::array::from_fn(|row| &previous[row * width..(row + 1) * width]);
+        let (h0, h1) = state.split_at_mut(4 * width);
+        let (s01, s23) = h0.split_at_mut(2 * width);
+        let (s45, s67) = h1.split_at_mut(2 * width);
+        let (s0, s1) = s01.split_at_mut(width);
+        let (s2, s3) = s23.split_at_mut(width);
+        let (s4, s5) = s45.split_at_mut(width);
+        let (s6, s7) = s67.split_at_mut(width);
+        let values = match super::step_eight_rows_from(
             previous,
-            state,
+            [s0, s1, s2, s3, s4, s5, s6, s7],
             input.key,
             input.query,
             input.decay,
             *values,
             input.beta,
         ) {
-            values
-        } else {
-            // Construct the individually borrowed rows only for defensive
-            // replay. Native failure may have dirtied the unpublished state.
-            let previous = std::array::from_fn(|row| &previous[row * width..(row + 1) * width]);
-            let (h0, h1) = state.split_at_mut(4 * width);
-            let (s01, s23) = h0.split_at_mut(2 * width);
-            let (s45, s67) = h1.split_at_mut(2 * width);
-            let (s0, s1) = s01.split_at_mut(width);
-            let (s2, s3) = s23.split_at_mut(width);
-            let (s4, s5) = s45.split_at_mut(width);
-            let (s6, s7) = s67.split_at_mut(width);
-            match super::step_eight_rows_from(
-                previous,
-                [s0, s1, s2, s3, s4, s5, s6, s7],
-                input.key,
-                input.query,
-                input.decay,
-                *values,
-                input.beta,
-            ) {
-                Ok(values) => values,
-                Err(error) => return Some(Err(error)),
-            }
+            Ok(values) => values,
+            Err(error) => return Some(Err(error)),
         };
-        for (output, value) in output.iter_mut().zip(values) {
-            *output = value * scale;
-        }
+        *output = values.map(|value| value * scale);
     }
     Some(Ok(()))
 }

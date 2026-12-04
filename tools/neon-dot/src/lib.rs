@@ -3480,6 +3480,83 @@ pub fn gdn_step_eight_rows_provisional(
     }
 }
 
+/// Steps contiguous groups of eight unpublished GDN state rows after one
+/// geometry check. Successful groups publish their scaled outputs in order.
+///
+/// Returns `None` before writing for invalid geometry. Otherwise, returns the
+/// number of rows completed before the first nonfinite group (or all rows on
+/// success). The failed group's state may have changed. Its output and later
+/// groups remain untouched, allowing a caller to replay from `previous`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep immutable source, provisional state and output, and step operands explicit."
+)]
+#[must_use]
+pub fn gdn_step_head_provisional(
+    previous: &[f32],
+    states: &mut [f32],
+    key: &[f32],
+    query: &[f32],
+    decay: f32,
+    values: &[f32],
+    beta: f32,
+    scale: f32,
+    output: &mut [f32],
+) -> Option<usize> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64::gdn_step_head_provisional(
+            previous, states, key, query, decay, values, beta, scale, output,
+        )
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let width = key.len();
+        if !gdn_head_geometry(
+            previous,
+            states,
+            width,
+            query.len(),
+            values.len(),
+            output.len(),
+        ) {
+            return None;
+        }
+        let mut completed = 0;
+        for (((previous, states), values), output) in previous
+            .chunks_exact(width * 8)
+            .zip(states.chunks_exact_mut(width * 8))
+            .zip(values.as_chunks::<8>().0)
+            .zip(output.as_chunks_mut::<8>().0)
+        {
+            let Some(group) =
+                gdn_step_eight_rows_provisional(previous, states, key, query, decay, *values, beta)
+            else {
+                break;
+            };
+            *output = group.map(|value| value * scale);
+            completed += 8;
+        }
+        Some(completed)
+    }
+}
+
+fn gdn_head_geometry(
+    previous: &[f32],
+    states: &[f32],
+    width: usize,
+    query_width: usize,
+    rows: usize,
+    output_rows: usize,
+) -> bool {
+    matches!(width, 128 | 256)
+        && query_width == width
+        && rows.is_multiple_of(8)
+        && rows.checked_mul(width) == Some(previous.len())
+        && states.len() == previous.len()
+        && output_rows == rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3528,6 +3605,52 @@ mod tests {
             .is_none()
         );
         assert!(states.iter().all(|value| value.is_nan()));
+    }
+
+    #[test]
+    fn provisional_gdn_head_rejects_nonfinite_dot_and_scale_before_group_output() {
+        for width in [128, 256] {
+            let mut previous = vec![0.0_f32; width * 24];
+            let mut states = vec![-5.0_f32; previous.len()];
+            let mut key = vec![0.0; width];
+            let query = vec![-0.0; width];
+            let mut values = [0.0; 24];
+            let mut output = [-7.0_f32; 24];
+            for (prior, key_value, value, beta) in
+                [(f32::MAX, 2.0, 0.0, 0.0), (0.0, 0.0, f32::MAX, 2.0)]
+            {
+                previous[15 * width + width - 1] = prior;
+                key[width - 1] = key_value;
+                values[15] = value;
+                states.fill(-5.0);
+                output.fill(-7.0);
+                assert_eq!(
+                    gdn_step_head_provisional(
+                        &previous,
+                        &mut states,
+                        &key,
+                        &query,
+                        1.0,
+                        &values,
+                        beta,
+                        0.5,
+                        &mut output,
+                    ),
+                    Some(8)
+                );
+                assert!(output[..8].iter().all(|value| value.to_bits() == 0));
+                assert!(
+                    output[8..]
+                        .iter()
+                        .all(|value| value.to_bits() == (-7.0_f32).to_bits())
+                );
+                assert!(
+                    states[16 * width..]
+                        .iter()
+                        .all(|value| value.to_bits() == (-5.0_f32).to_bits())
+                );
+            }
+        }
     }
 
     #[test]

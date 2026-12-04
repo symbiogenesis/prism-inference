@@ -120,12 +120,14 @@ impl Engine for SwiftSession {
             extra_lora_adapters: self
                 .extra_adapter_identities()
                 .into_iter()
-                .map(|(id, identity, max_rank, sparse_a_active)| ExtraLoraProfile {
-                    id,
-                    sha256_prefix: Arc::from(identity.get(..16).unwrap_or(identity)),
-                    max_rank,
-                    sparse_a_active,
-                })
+                .map(
+                    |(id, identity, max_rank, sparse_a_active)| ExtraLoraProfile {
+                        id,
+                        sha256_prefix: Arc::from(identity.get(..16).unwrap_or(identity)),
+                        max_rank,
+                        sparse_a_active,
+                    },
+                )
                 .collect(),
             compacted_ffn_active: self.compacted_ffn_active(),
             residual_projection: self.residual_projection_sha256().is_some(),

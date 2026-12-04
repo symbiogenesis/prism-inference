@@ -3368,7 +3368,9 @@ impl Qwen35 {
         extras: &[(usize, f32)],
     ) -> Result<()> {
         if self.multi_rank_adapter.is_none() && self.extra_multi_rank_adapters.is_empty() {
-            return Err(invalid("adapter scale requires a loaded multi-rank adapter"));
+            return Err(invalid(
+                "adapter scale requires a loaded multi-rank adapter",
+            ));
         }
         MultiRankAdapter::validate_scale(primary)?;
         let normalized_primary = MultiRankAdapter::normalize_scale(primary);
@@ -3410,11 +3412,7 @@ impl Qwen35 {
         if self.multi_rank_adapter.is_some() {
             self.multi_rank_adapter_scale = normalized_primary;
         }
-        for (dst, scale) in self
-            .extra_multi_rank_adapters
-            .iter_mut()
-            .zip(next_scales)
-        {
+        for (dst, scale) in self.extra_multi_rank_adapters.iter_mut().zip(next_scales) {
             dst.1 = scale;
         }
         self.provenance = provenance;
@@ -4157,11 +4155,7 @@ impl Qwen35 {
         if let Some(scale) = resolved_mr {
             self.multi_rank_adapter_scale = scale;
         }
-        for (dst, scale) in self
-            .extra_multi_rank_adapters
-            .iter_mut()
-            .zip(next_scales)
-        {
+        for (dst, scale) in self.extra_multi_rank_adapters.iter_mut().zip(next_scales) {
             dst.1 = scale;
         }
         if let Some(cfg) = resolved_rp {

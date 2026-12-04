@@ -850,11 +850,7 @@ mod tests {
             Ok((Some(0.5), vec![(1, 0.0), (2, 1.25), (3, 0.0)]))
         );
         assert_eq!(
-            parse_stacked_adapter_scales(
-                &json!({"lora": [{"id": 1, "scale": 0.75}]}),
-                false,
-                1
-            ),
+            parse_stacked_adapter_scales(&json!({"lora": [{"id": 1, "scale": 0.75}]}), false, 1),
             Ok((None, vec![(1, 0.75)]))
         );
 
@@ -868,7 +864,11 @@ mod tests {
             (json!({"lora": [{"id": 0, "scale": 0.5}]}), false, 2),
             (json!({"lora": [{"id": 3, "scale": 0.5}]}), true, 2),
             (json!({"lora": [{"id": 4, "scale": 0.5}]}), true, 3),
-            (json!({"lora": [{"id": 1, "scale": 0.5, "extra": true}]}), true, 2),
+            (
+                json!({"lora": [{"id": 1, "scale": 0.5, "extra": true}]}),
+                true,
+                2,
+            ),
             (json!({"lora": []}), true, 2),
         ] {
             assert_eq!(

@@ -87,7 +87,9 @@ fn parse_omitted_groups_array(value: &Value, allow_empty: bool) -> Result<Vec<us
 
 fn validate_plan_representation(root: &Value, representation: Representation) -> Result<()> {
     if representation.is_nariq() {
-        return Err(invalid("compacted FFN supports Bonsai 2.5 PQ2 or PTQ1 only"));
+        return Err(invalid(
+            "compacted FFN supports Bonsai 2.5 PQ2 or PTQ1 only",
+        ));
     }
     if let Some(rep_val) = root.get("weightRepresentation") {
         let rep = rep_val.as_str().ok_or_else(|| {

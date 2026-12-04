@@ -175,11 +175,7 @@ fn dot_row_pinned_rank16<W: FastLoraWeight>(
     target_feature = "neon"
 ))]
 #[inline]
-fn dot_row_pinned_rank32<W: FastLoraWeight>(
-    neon: Neon,
-    b_row: &[W],
-    r: [f32x4<Neon>; 8],
-) -> f32 {
+fn dot_row_pinned_rank32<W: FastLoraWeight>(neon: Neon, b_row: &[W], r: [f32x4<Neon>; 8]) -> f32 {
     let zero = f32x4::splat(neon, 0.0);
     let (chunks, _) = b_row.as_chunks::<8>();
     let (w0, w1) = W::load_x8(neon, &chunks[0]);
@@ -1014,8 +1010,10 @@ mod tests {
 
                         let mut exp_tok_f16 = initial_outputs.clone();
                         let mut exp_tok_f32 = initial_outputs.clone();
-                        for (t, (out16, out32)) in
-                            exp_tok_f16.iter_mut().zip(exp_tok_f32.iter_mut()).enumerate()
+                        for (t, (out16, out32)) in exp_tok_f16
+                            .iter_mut()
+                            .zip(exp_tok_f32.iter_mut())
+                            .enumerate()
                         {
                             let r_slice = &ranks_tok[t * rank..(t + 1) * rank];
                             for row in 0..out_features {
@@ -1045,8 +1043,14 @@ mod tests {
                         );
                         for t in 0..n_tokens {
                             assert_eq!(
-                                act_tok_f16[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                                exp_tok_f16[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                act_tok_f16[t]
+                                    .iter()
+                                    .map(|v| v.to_bits())
+                                    .collect::<Vec<_>>(),
+                                exp_tok_f16[t]
+                                    .iter()
+                                    .map(|v| v.to_bits())
+                                    .collect::<Vec<_>>(),
                                 "multi-token f16 mismatch rank={rank} out_features={out_features} n_tokens={n_tokens} tok={t}"
                             );
                         }
@@ -1064,8 +1068,14 @@ mod tests {
                         );
                         for t in 0..n_tokens {
                             assert_eq!(
-                                act_tok_f32[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                                exp_tok_f32[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                act_tok_f32[t]
+                                    .iter()
+                                    .map(|v| v.to_bits())
+                                    .collect::<Vec<_>>(),
+                                exp_tok_f32[t]
+                                    .iter()
+                                    .map(|v| v.to_bits())
+                                    .collect::<Vec<_>>(),
                                 "multi-token f32 mismatch rank={rank} out_features={out_features} n_tokens={n_tokens} tok={t}"
                             );
                         }

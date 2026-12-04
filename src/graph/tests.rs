@@ -5521,7 +5521,10 @@ fn qwen35_multi_adapter_stack_superposition_parity_and_zero_bypass_bit_exact() -
 
     let make_meta = |alpha: f32| -> Metadata {
         let mut m = Metadata::new();
-        m.insert("general.architecture".to_owned(), MetadataValue::from("qwen35"));
+        m.insert(
+            "general.architecture".to_owned(),
+            MetadataValue::from("qwen35"),
+        );
         m.insert("general.type".to_owned(), MetadataValue::from("adapter"));
         m.insert("adapter.type".to_owned(), MetadataValue::from("lora"));
         m.insert("adapter.lora.alpha".to_owned(), MetadataValue::from(alpha));
@@ -5566,10 +5569,26 @@ fn qwen35_multi_adapter_stack_superposition_parity_and_zero_bypass_bit_exact() -
     for slot in 0..4_usize {
         let mut tensors = BTreeMap::new();
         for (name, dims, vals) in [
-            ("blk.0.ffn_down.weight.lora_a", vec![ffn, 2], a_down[slot].as_slice()),
-            ("blk.0.ffn_down.weight.lora_b", vec![2, emb], b_down[slot].as_slice()),
-            ("blk.3.attn_q.weight.lora_a", vec![emb, 2], a_q[slot].as_slice()),
-            ("blk.3.attn_q.weight.lora_b", vec![2, q_out], b_q[slot].as_slice()),
+            (
+                "blk.0.ffn_down.weight.lora_a",
+                vec![ffn, 2],
+                a_down[slot].as_slice(),
+            ),
+            (
+                "blk.0.ffn_down.weight.lora_b",
+                vec![2, emb],
+                b_down[slot].as_slice(),
+            ),
+            (
+                "blk.3.attn_q.weight.lora_a",
+                vec![emb, 2],
+                a_q[slot].as_slice(),
+            ),
+            (
+                "blk.3.attn_q.weight.lora_b",
+                vec![2, q_out],
+                b_q[slot].as_slice(),
+            ),
         ] {
             let t = trellis_test_f32_tensor(name, dims, vals);
             tensors.insert(name.to_owned(), t);
@@ -5628,7 +5647,11 @@ fn qwen35_multi_adapter_stack_superposition_parity_and_zero_bypass_bit_exact() -
                 ),
                 (
                     "blk.3.attn_q.weight.lora_a".to_owned(),
-                    trellis_test_f32_tensor("blk.3.attn_q.weight.lora_a", vec![emb, 8], &oracle_q_in),
+                    trellis_test_f32_tensor(
+                        "blk.3.attn_q.weight.lora_a",
+                        vec![emb, 8],
+                        &oracle_q_in,
+                    ),
                 ),
                 (
                     "blk.3.attn_q.weight.lora_b".to_owned(),
@@ -5681,7 +5704,11 @@ fn qwen35_multi_adapter_stack_superposition_parity_and_zero_bypass_bit_exact() -
 
     // 4th extra adapter is rejected atomically without mutating state or count.
     let id_before_err = stacked.identity().to_owned();
-    assert!(stacked.attach_extra_multi_rank_adapter(adapters[1].clone(), 0.5).is_err());
+    assert!(
+        stacked
+            .attach_extra_multi_rank_adapter(adapters[1].clone(), 0.5)
+            .is_err()
+    );
     assert_eq!(stacked.extra_multi_rank_adapter_count(), 3);
     assert_eq!(stacked.identity(), id_before_err);
 

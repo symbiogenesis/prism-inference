@@ -4015,7 +4015,8 @@ fn models_readiness_includes_extra_lora_adapters_and_compacted_ffn_and_validates
 
     let base_bytes = pending(true, 128).map_err(|e| format!("{e:?}"))?.body;
     let mut value: Value = serde_json::from_slice(&base_bytes)?;
-    value["lora"] = json!([{"id": 0, "scale": 0.5}, {"id": 1, "scale": 1.25}, {"id": 2, "scale": 0.0}]);
+    value["lora"] =
+        json!([{"id": 0, "scale": 0.5}, {"id": 1, "scale": 1.25}, {"id": 2, "scale": 0.0}]);
     assert!(parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile).is_ok());
 
     for invalid in [
@@ -4024,9 +4025,7 @@ fn models_readiness_includes_extra_lora_adapters_and_compacted_ffn_and_validates
         json!([{"id": 4, "scale": 0.5}]),
     ] {
         value["lora"] = invalid;
-        assert!(
-            parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile).is_err()
-        );
+        assert!(parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile).is_err());
     }
     Ok(())
 }

@@ -1556,9 +1556,7 @@ impl SwiftSession {
         branch_checkpoints: BranchCheckpoints,
     ) -> Result<Self> {
         if extra_multi_rank_adapters.len() > MAX_EXTRA_MULTI_RANK_ADAPTERS {
-            return Err(invalid(
-                "extra multi-rank adapter count exceeds limit of 3",
-            ));
+            return Err(invalid("extra multi-rank adapter count exceeds limit of 3"));
         }
         if !extra_adapter_mappings.is_empty()
             && extra_adapter_mappings.len() != extra_multi_rank_adapters.len()
@@ -1918,9 +1916,9 @@ impl SwiftSession {
     /// Total retained host payload bytes across all attached extra stacked multi-rank adapters.
     #[must_use]
     pub fn extra_adapter_storage_bytes(&self) -> usize {
-        self.extra_adapters
-            .iter()
-            .fold(0_usize, |acc, entry| acc.saturating_add(entry.storage_bytes))
+        self.extra_adapters.iter().fold(0_usize, |acc, entry| {
+            acc.saturating_add(entry.storage_bytes)
+        })
     }
 
     /// Exact verified raw SHA-256 hex digest of the loaded residual direction vector, when present.
@@ -2318,10 +2316,8 @@ impl SwiftSession {
             self.secondary_adapter_identity.is_some(),
             options.multi_rank_scale,
         )?;
-        let extra_multi_rank_scales = normalize_session_extra_scales(
-            &self.extra_adapters,
-            &options.extra_multi_rank_scales,
-        )?;
+        let extra_multi_rank_scales =
+            normalize_session_extra_scales(&self.extra_adapters, &options.extra_multi_rank_scales)?;
         let residual_projection = validate_residual_projection_option(
             self.residual_projection_sha256.is_some(),
             self.residual_projection_is_v2,
@@ -2398,10 +2394,8 @@ impl SwiftSession {
             self.secondary_adapter_identity.is_some(),
             options.multi_rank_scale,
         )?;
-        let extra_multi_rank_scales = normalize_session_extra_scales(
-            &self.extra_adapters,
-            &options.extra_multi_rank_scales,
-        )?;
+        let extra_multi_rank_scales =
+            normalize_session_extra_scales(&self.extra_adapters, &options.extra_multi_rank_scales)?;
         let residual_projection = validate_residual_projection_option(
             self.residual_projection_sha256.is_some(),
             self.residual_projection_is_v2,
@@ -2656,10 +2650,8 @@ impl SwiftSession {
             self.secondary_adapter_identity.is_some(),
             prompt.multi_rank_scale,
         )?;
-        let extra_multi_rank_scales = normalize_session_extra_scales(
-            &self.extra_adapters,
-            &prompt.extra_multi_rank_scales,
-        )?;
+        let extra_multi_rank_scales =
+            normalize_session_extra_scales(&self.extra_adapters, &prompt.extra_multi_rank_scales)?;
         let residual_projection = validate_residual_projection_option(
             self.residual_projection_sha256.is_some(),
             self.residual_projection_is_v2,

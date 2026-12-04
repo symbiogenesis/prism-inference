@@ -2505,7 +2505,10 @@ mod tests {
         // Removing the sparse target reverts Auto execution_identity back to Dense.
         let pruned_to_dense = auto_mixed.without_sites(&[t_sparse])?;
         assert!(!pruned_to_dense.has_sparse_targets());
-        assert_eq!(pruned_to_dense.execution_identity(), dense.execution_identity());
+        assert_eq!(
+            pruned_to_dense.execution_identity(),
+            dense.execution_identity()
+        );
         Ok(())
     }
 }

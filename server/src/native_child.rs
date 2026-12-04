@@ -1243,10 +1243,9 @@ fn map_attested_sections(
         .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
     let mut extras = Vec::with_capacity(sections.extra_loras.len());
     for extra in &mut sections.extra_loras {
-        extras.push(Some(
-            map_section_descriptor(extra)
-                .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?,
-        ));
+        extras.push(Some(map_section_descriptor(extra).map_err(|error| {
+            startup::classify_at_stage(Stage::Model, &error)
+        })?));
     }
     let mmproj = sections
         .mmproj
@@ -2165,7 +2164,10 @@ mod tests {
             "--seed".into(),
             "42".into(),
         ];
-        assert_eq!(parse(base.clone())?.kv_cache, KvCachePolicy::Rotated4FittedKv);
+        assert_eq!(
+            parse(base.clone())?.kv_cache,
+            KvCachePolicy::Rotated4FittedKv
+        );
         for (name, expected) in [
             ("f16", KvCachePolicy::F16),
             ("rsq4", KvCachePolicy::Rotated4),

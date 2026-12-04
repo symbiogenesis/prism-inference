@@ -2556,7 +2556,7 @@ fn causal_balanced_scratch_reserves_before_refilling_growing_tiles() -> Result<(
 
     let needed = scratch.ordered.capacity() + 1;
     clear_and_reserve(&mut scratch.ordered, needed)?;
-    assert_eq!(scratch.ordered, [] as [ScheduledWorkItem; 0]);
+    assert_eq!(scratch.ordered, Vec::<ScheduledWorkItem>::new());
     assert!(scratch.ordered.capacity() >= needed);
     Ok(())
 }
@@ -2586,7 +2586,7 @@ fn causal_balanced_schedule_reuses_only_exact_geometry() -> Result<()> {
         scratch.order.clear();
         let reused =
             prepare_causal_balanced_schedule(&mut scratch, count, base, heads, stride, workers)?;
-        assert_eq!(scratch.order, [] as [usize; 0]);
+        assert_eq!(scratch.order, Vec::<usize>::new());
         assert_eq!(reused, expected);
         assert_eq!(scratch.ordered, fresh.ordered);
         assert_eq!(scratch.item_offsets, fresh.item_offsets);
@@ -2595,6 +2595,6 @@ fn causal_balanced_schedule_reuses_only_exact_geometry() -> Result<()> {
     assert!(prepare_causal_balanced_schedule(&mut scratch, 3, 0, usize::MAX, 768, 5).is_err());
     let (count, base, heads, stride, workers) = cases[cases.len() - 1];
     prepare_causal_balanced_schedule(&mut scratch, count, base, heads, stride, workers)?;
-    assert_ne!(scratch.order, [] as [usize; 0]);
+    assert_ne!(scratch.order, Vec::<usize>::new());
     Ok(())
 }

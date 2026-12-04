@@ -9709,7 +9709,14 @@ mod tests {
             overflow_deltas.map(f64::to_bits),
             [9.0_f64.to_bits(); DIMENSION]
         );
+    }
 
+    fn verify_rescale_and_quantize_for_bits(
+        bits: u8,
+        centroids: &[f32; 16],
+        actual_targets: &[f64; DIMENSION],
+        expected_targets: &[f64; DIMENSION],
+    ) {
         let mut actual_codes = [0_u8; DIMENSION];
         let mut expected_codes = [0_u8; DIMENSION];
         assert!(super::rescale_and_quantize_ordered(
@@ -9832,6 +9839,12 @@ mod tests {
 
         for bits in [3_u8, 4_u8] {
             verify_fitted_scale_helpers_for_bits(
+                bits,
+                &centroids,
+                &actual_targets,
+                &expected_targets,
+            );
+            verify_rescale_and_quantize_for_bits(
                 bits,
                 &centroids,
                 &actual_targets,

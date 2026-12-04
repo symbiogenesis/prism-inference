@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "bonsai-gguf"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "bonsai-native-hash",
  "bonsai-ternary",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "bonsai-native-hash"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "sha2",
  "windows-sys",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "bonsai-neon-dot"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "bonsai-ternary",
 ]
@@ -168,10 +168,10 @@ version = "0.1.18"
 [[package]]
 name = "bonsai-windows-credentials"
 version = "0.1.14"
-source = "git+https://github.com/symbiogenesis/SnapdragonBonsaiRunner?rev=4d5a962f5d2d933ee01742df727474378e8fb4a6#4d5a962f5d2d933ee01742df727474378e8fb4a6"
+source = "git+https://github.com/symbiogenesis/SnapdragonBonsaiRunner?rev=a1f2331edd7135cba2b2574428dc1b7c5dce39e7#a1f2331edd7135cba2b2574428dc1b7c5dce39e7"
 dependencies = [
  "bonsai-native-hash",
- "hex",
+ "const-hex",
  "subtle",
  "windows-sys",
  "zeroize",
@@ -180,10 +180,9 @@ dependencies = [
 [[package]]
 name = "bonsai-windows-process"
 version = "0.1.12"
-source = "git+https://github.com/symbiogenesis/SnapdragonBonsaiRunner?rev=4d5a962f5d2d933ee01742df727474378e8fb4a6#4d5a962f5d2d933ee01742df727474378e8fb4a6"
+source = "git+https://github.com/symbiogenesis/SnapdragonBonsaiRunner?rev=a1f2331edd7135cba2b2574428dc1b7c5dce39e7#a1f2331edd7135cba2b2574428dc1b7c5dce39e7"
 dependencies = [
- "hex",
- "tracelogging",
+ "const-hex",
  "windows-sys",
 ]
 
@@ -513,12 +512,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
-name = "hex"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -720,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "prism-inference"
-version = "0.1.51"
+version = "0.1.52"
 dependencies = [
  "aho-corasick",
  "base64ct",
@@ -743,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "prism-inference-server"
-version = "0.1.51"
+version = "0.1.52"
 dependencies = [
  "bonsai-adreno-vulkan",
  "bonsai-hexagon-native",
@@ -1217,21 +1210,6 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
-
-[[package]]
-name = "tracelogging"
-version = "1.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0015caf14cad7613b7bbbb9ee44399ad9a694307be545d8af4e2711178e547e"
-dependencies = [
- "tracelogging_macros",
-]
-
-[[package]]
-name = "tracelogging_macros"
-version = "1.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95e2d891464ff33bc1814c4cbbb251bae7800458b1efdb6ac8b7c01ee6382563"
 
 [[package]]
 name = "typenum"

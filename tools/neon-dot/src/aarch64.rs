@@ -13099,7 +13099,7 @@ macro_rules! gdn_pass2_asm {
 )]
 #[inline]
 #[target_feature(enable = "neon")]
-unsafe fn gdn_step_two_rows_pinned_neon_impl(
+unsafe fn gdn_step_two_rows_pinned_neon_impl<const PROVISIONAL_HEAD: bool>(
     previous: [&[f32]; 2],
     states: [&mut [f32]; 2],
     key: &[f32],
@@ -13200,14 +13200,19 @@ unsafe fn gdn_step_two_rows_pinned_neon_impl(
 
     let dot_k0 = vaddvq_f32(vaddq_f32(vaddq_f32(s0_r0, s2_r0), vaddq_f32(s1_r0, s3_r0)));
     let dot_k1 = vaddvq_f32(vaddq_f32(vaddq_f32(s0_r1, s2_r1), vaddq_f32(s1_r1, s3_r1)));
-    if !dot_k0.is_finite() || !dot_k1.is_finite() {
+    if !PROVISIONAL_HEAD && (!dot_k0.is_finite() || !dot_k1.is_finite()) {
         return false;
     }
     let scale0 = (values[0] - dot_k0) * beta;
     let scale1 = (values[1] - dot_k1) * beta;
-    if !scale0.is_finite() || !scale1.is_finite() {
+    if !PROVISIONAL_HEAD && (!scale0.is_finite() || !scale1.is_finite()) {
         return false;
     }
+
+    // A nonfinite key dot produces a nonfinite scale. A nonfinite scale
+    // makes every updated cell in its row nonfinite, including with a zero
+    // key. The complete query sum below must reject that row. Only a head
+    // with disposable state may defer these checks until after its stores.
 
     let sc0 = vdupq_n_f32(scale0);
     let sc1 = vdupq_n_f32(scale1);
@@ -13341,7 +13346,7 @@ pub(super) fn gdn_step_two_rows_pinned_neon(
     // SAFETY: ARMv8-A supplies baseline NEON, and all input and output rows
     // have the admitted width. The mutable slices cannot alias each other.
     unsafe {
-        gdn_step_two_rows_pinned_neon_impl(
+        gdn_step_two_rows_pinned_neon_impl::<false>(
             previous, states, key, query, decay, values, beta, outputs,
         )
     }
@@ -13365,6 +13370,20 @@ pub(super) fn gdn_step_eight_rows_provisional(
     {
         return None;
     }
+    gdn_step_eight_rows_impl::<false>(previous, states, key, query, decay, values, beta)
+}
+
+#[inline]
+fn gdn_step_eight_rows_impl<const PROVISIONAL_HEAD: bool>(
+    previous: &[f32],
+    states: &mut [f32],
+    key: &[f32],
+    query: &[f32],
+    decay: f32,
+    values: [f32; 8],
+    beta: f32,
+) -> Option<[f32; 8]> {
+    let width = key.len();
     let mut outputs = [0.0_f32; 8];
     for (((previous, states), values), output) in previous
         .chunks_exact(width * 2)
@@ -13377,7 +13396,7 @@ pub(super) fn gdn_step_eight_rows_provisional(
         // SAFETY: ARMv8-A supplies baseline NEON. Each pair contains two
         // exact-width rows and splitting the state pair keeps stores disjoint.
         if !unsafe {
-            gdn_step_two_rows_pinned_neon_impl(
+            gdn_step_two_rows_pinned_neon_impl::<PROVISIONAL_HEAD>(
                 previous, states, key, query, decay, *values, beta, output,
             )
         } {
@@ -13385,6 +13404,50 @@ pub(super) fn gdn_step_eight_rows_provisional(
         }
     }
     Some(outputs)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep immutable source, provisional state and output, and step operands explicit."
+)]
+pub(super) fn gdn_step_head_provisional(
+    previous: &[f32],
+    states: &mut [f32],
+    key: &[f32],
+    query: &[f32],
+    decay: f32,
+    values: &[f32],
+    beta: f32,
+    scale: f32,
+    output: &mut [f32],
+) -> Option<usize> {
+    let width = key.len();
+    if !super::gdn_head_geometry(
+        previous,
+        states,
+        width,
+        query.len(),
+        values.len(),
+        output.len(),
+    ) {
+        return None;
+    }
+    let mut completed = 0;
+    for (((previous, states), values), output) in previous
+        .chunks_exact(width * 8)
+        .zip(states.chunks_exact_mut(width * 8))
+        .zip(values.as_chunks::<8>().0)
+        .zip(output.as_chunks_mut::<8>().0)
+    {
+        let Some(group) =
+            gdn_step_eight_rows_impl::<true>(previous, states, key, query, decay, *values, beta)
+        else {
+            break;
+        };
+        *output = group.map(|value| value * scale);
+        completed += 8;
+    }
+    Some(completed)
 }
 
 const fn build_q1_sign_table() -> [u64; 256] {

@@ -108,6 +108,7 @@ Assert-ContainsText (Get-WorkflowStep $windows 'Check the row-parallel feature a
     "'native_child::tests::'", '--lib --no-fail-fast -- @libraryFilters',
     '--example swift_model_check tests::row_worker_prefix_is_bounded_and_composes_with_exact_profile_selection -- --exact',
     '--test backend parallel_rows::', '--test graph graph_parallel_rows_preserve_logits_checkpoints_and_recovery -- --exact',
+    '-p prism-inference --locked --offline --release --features parallel-rows --test bundle_controls tiled_parallel_rows_worker_panic_cannot_strand_caller -- --exact',
     '--lib native_backend::tests::private_readiness_reports_engine_worker_budget_and_rejects_invalid_counts -- --exact'
 )
 Assert-ContainsText $mutations @(

@@ -148,6 +148,36 @@ fn reconstruction_error_unpacked(
     error.is_finite().then_some(error)
 }
 
+fn reconstruction_errors_unpacked(
+    targets: &[f64; HEAD_DIM],
+    unpacked_codes: &[u8; HEAD_DIM],
+    centroids: &[f32; 16],
+    scale: f32,
+    other: Option<f32>,
+    scalar_only: bool,
+) -> [Option<f64>; 2] {
+    let other = other.filter(|other| other.to_bits() != scale.to_bits());
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    if !scalar_only && let Some(other) = other {
+        return bonsai_neon_dot::kv_quant::ordered_reconstruction_errors(
+            targets,
+            unpacked_codes,
+            centroids,
+            [scale, other],
+        );
+    }
+    let error = |scale| {
+        reconstruction_error_unpacked(targets, unpacked_codes, centroids, scale, scalar_only)
+    };
+    [error(scale), other.and_then(error)]
+}
+
 #[cfg_attr(
     not(all(
         feature = "experimental-neon",
@@ -204,6 +234,7 @@ fn least_squares_scale_unpacked(
     (candidate.is_finite() && candidate > 0.0).then_some(candidate)
 }
 
+#[cfg(test)]
 fn select_from_baseline(
     row: &[f32; HEAD_DIM],
     targets: &[f64; HEAD_DIM],
@@ -271,18 +302,14 @@ pub(super) fn select_with_mode(
         return norm_scale;
     }
     let targets = precompute_targets(row, norm_scale, scalar_only);
-    let Some(baseline_error) = reconstruction_error_unpacked(
+    let [Some(baseline_error), Some(candidate_error)] = reconstruction_errors_unpacked(
         &targets,
         &unpacked_codes,
         centroids,
         norm_scale,
+        Some(candidate),
         scalar_only,
     ) else {
-        return norm_scale;
-    };
-    let Some(candidate_error) =
-        reconstruction_error_unpacked(&targets, &unpacked_codes, centroids, candidate, scalar_only)
-    else {
         return norm_scale;
     };
     if candidate_error < baseline_error {
@@ -351,20 +378,22 @@ pub(super) fn cooptimize(
     let initial_codes = unpack_codes(codes, bit_width, scalar_only);
     let targets = precompute_targets(row, norm_scale, scalar_only);
 
-    let Some(baseline_error) =
-        reconstruction_error_unpacked(&targets, &initial_codes, centroids, norm_scale, scalar_only)
-    else {
-        return norm_scale;
-    };
-    let (mut best_scale, mut best_error) = select_from_baseline(
-        row,
+    let candidate =
+        least_squares_scale_unpacked(row, &initial_codes, centroids, norm_scale, scalar_only);
+    let [Some(baseline_error), candidate_error] = reconstruction_errors_unpacked(
         &targets,
         &initial_codes,
         centroids,
         norm_scale,
-        baseline_error,
+        candidate,
         scalar_only,
-    );
+    ) else {
+        return norm_scale;
+    };
+    let (mut best_scale, mut best_error) = match candidate.zip(candidate_error) {
+        Some((scale, error)) if error < baseline_error => (scale, error),
+        _ => (norm_scale, baseline_error),
+    };
     let mut best_codes = initial_codes;
     let mut codes_changed = false;
 
@@ -386,28 +415,25 @@ pub(super) fn cooptimize(
             break;
         }
         last_evaluated_codes = candidate_codes;
-        if let Some(error) = reconstruction_error_unpacked(
+        let refit_scale =
+            least_squares_scale_unpacked(row, &candidate_codes, centroids, norm_scale, scalar_only);
+        let [current_error, refit_error] = reconstruction_errors_unpacked(
             &targets,
             &candidate_codes,
             centroids,
             current_scale,
+            refit_scale,
             scalar_only,
-        ) && error < best_error
+        );
+        if let Some(error) = current_error
+            && error < best_error
         {
             best_error = error;
             best_scale = current_scale;
             best_codes = candidate_codes;
             codes_changed = true;
         }
-        if let Some(refit_scale) =
-            least_squares_scale_unpacked(row, &candidate_codes, centroids, norm_scale, scalar_only)
-            && let Some(error) = reconstruction_error_unpacked(
-                &targets,
-                &candidate_codes,
-                centroids,
-                refit_scale,
-                scalar_only,
-            )
+        if let Some((refit_scale, error)) = refit_scale.zip(refit_error)
             && error < best_error
         {
             best_error = error;

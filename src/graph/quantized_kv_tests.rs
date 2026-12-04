@@ -2196,6 +2196,7 @@ fn prepare_tile_append_parallel_matches_serial_bytes_across_policies_tokens_and_
                         &tile_values[..count],
                         &mut scratch,
                         pool,
+                        &|| Ok(()),
                     )?;
                 }
                 assert_eq!(
@@ -2275,6 +2276,58 @@ fn prepare_tile_append_parallel_preserves_cache_on_error() -> Result<()> {
         assert_eq!(packed_bytes(&k), expected_k_bytes);
         assert_eq!(packed_bytes(&v), expected_v_bytes);
     }
+    Ok(())
+}
+
+#[test]
+fn prepare_tile_append_parallel_checks_cancellation_before_publication() -> Result<()> {
+    let policy = KvCachePolicy::Rotated4FittedKv;
+    let (mut keys, mut values) = seeded_kv_pair(policy, 2, 63, 66)?;
+    let mut expected_keys = clone_packed_kv(&keys, None)?;
+    let mut expected_values = clone_packed_kv(&values, None)?;
+    let width = 2 * HEAD_DIM;
+    let key_rows = [input(width, 9)?, input(width, 13)?];
+    let value_rows = [input(width, 5)?, input(width, 7)?];
+    let mut scratch = PackedTileScratch::default();
+    let parallelism = RowParallelism::new(if cfg!(feature = "parallel-rows") {
+        2
+    } else {
+        1
+    })?;
+
+    let error = prepare_tile_append_parallel_with_scratch(
+        &mut keys,
+        &mut values,
+        &key_rows,
+        &value_rows,
+        &mut scratch,
+        &parallelism,
+        &|| Err(invalid("cancel packed append")),
+    )
+    .err()
+    .ok_or_else(|| invalid("append unexpectedly passed the publication check"))?;
+    assert!(error.to_string().contains("cancel packed append"));
+    assert_eq!(keys.len, expected_keys.len);
+    assert_eq!(values.len, expected_values.len);
+    assert_eq!(packed_bytes(&keys), packed_bytes(&expected_keys));
+    assert_eq!(packed_bytes(&values), packed_bytes(&expected_values));
+
+    for (key, value) in key_rows.iter().zip(&value_rows) {
+        prepare_tile_append(&mut expected_keys, &mut expected_values, key, value)?;
+        expected_keys.append(key);
+        expected_values.append(value);
+    }
+    prepare_tile_append_parallel_with_scratch(
+        &mut keys,
+        &mut values,
+        &key_rows,
+        &value_rows,
+        &mut scratch,
+        &parallelism,
+        &|| Ok(()),
+    )?;
+    assert_eq!(packed_bytes(&keys), packed_bytes(&expected_keys));
+    assert_eq!(packed_bytes(&values), packed_bytes(&expected_values));
     Ok(())
 }
 

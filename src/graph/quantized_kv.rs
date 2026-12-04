@@ -134,8 +134,8 @@ pub(super) struct CausalScheduleScratch {
 /// Reusable scratch buffers for parallel rotated-KV tile encoding and 2D causal-balanced attention.
 #[derive(Default)]
 pub(super) struct PackedTileScratch {
-    encoded_keys: Vec<u8>,
-    encoded_values: Vec<u8>,
+    pub(super) encoded_keys: Vec<u8>,
+    pub(super) encoded_values: Vec<u8>,
     kv_major_outputs: Vec<f32>,
     worker_scores: Vec<f32>,
     schedule: CausalScheduleScratch,
@@ -1092,6 +1092,7 @@ pub(super) fn prepare_tile_append_parallel(
         current_values,
         &mut scratch,
         parallelism,
+        &|| Ok(()),
     )
 }
 
@@ -1102,6 +1103,7 @@ pub(super) fn prepare_tile_append_parallel_with_scratch(
     current_values: &[Vec<f32>],
     scratch: &mut PackedTileScratch,
     parallelism: &RowParallelism,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     let key_cache = keys
         .packed
@@ -1155,6 +1157,7 @@ pub(super) fn prepare_tile_append_parallel_with_scratch(
         parallelism,
     )?;
 
+    check()?;
     key_cache.commit_batch(&scratch.encoded_keys[..total_key_bytes], key_res);
     value_cache.commit_batch(&scratch.encoded_values[..total_val_bytes], val_res);
     keys.len += add_width;
@@ -2628,7 +2631,7 @@ fn attend_group_pair<const G: usize>(
     Ok(())
 }
 
-fn resize_bytes(count: usize, output: &mut Vec<u8>) -> Result<()> {
+pub(super) fn resize_bytes(count: usize, output: &mut Vec<u8>) -> Result<()> {
     if count > output.len() {
         output.try_reserve_exact(count - output.len())?;
     }

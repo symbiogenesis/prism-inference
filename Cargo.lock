@@ -155,8 +155,7 @@ version = "0.1.18"
 [[package]]
 name = "bonsai-windows-credentials"
 version = "0.1.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e84bddcbfe5fb1c1cc2f7816cc00895fcf9b4178f501b1c53c55668f10674c9"
+source = "git+https://github.com/symbiogenesis/SnapdragonBonsaiRunner?rev=cc5fa85a30e8d351e1d1f6a2cc24ad69dec3c7e3#cc5fa85a30e8d351e1d1f6a2cc24ad69dec3c7e3"
 dependencies = [
  "bonsai-native-hash",
  "hex",
@@ -168,8 +167,7 @@ dependencies = [
 [[package]]
 name = "bonsai-windows-process"
 version = "0.1.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adc638749ee0695dda3bc6e1d69954d19b4fe8997211ea86fa1844c1b481c621"
+source = "git+https://github.com/symbiogenesis/SnapdragonBonsaiRunner?rev=cc5fa85a30e8d351e1d1f6a2cc24ad69dec3c7e3#cc5fa85a30e8d351e1d1f6a2cc24ad69dec3c7e3"
 dependencies = [
  "hex",
  "tracelogging",

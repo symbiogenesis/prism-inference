@@ -757,9 +757,17 @@ fn x1_compact_rotation_preserves_scalar_bits_and_failure_publication() -> Result
             automatic.rotate(&input, &mut actual)?;
             scalar.rotate(&input, &mut expected)?;
             assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+            let mut scratch = [f32::NAN; HEAD_DIM];
+            automatic.rotate_attention_scratch(&input, &mut scratch)?;
+            assert_eq!(scratch.map(f32::to_bits), expected.map(f32::to_bits));
             automatic.inverse(&mut actual)?;
             scalar.inverse(&mut expected)?;
             assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+            automatic.inverse_attention_scratch(&mut scratch)?;
+            assert_eq!(scratch.map(f32::to_bits), expected.map(f32::to_bits));
+            scalar.rotate_attention_scratch(&input, &mut scratch)?;
+            scalar.inverse_attention_scratch(&mut scratch)?;
+            assert_eq!(scratch.map(f32::to_bits), expected.map(f32::to_bits));
         }
         for input in [
             [f32::MAX; HEAD_DIM],
@@ -773,7 +781,23 @@ fn x1_compact_rotation_preserves_scalar_bits_and_failure_publication() -> Result
             let mut inverse = input;
             assert!(automatic.inverse(&mut inverse).is_err());
             assert_eq!(inverse.map(f32::to_bits), input.map(f32::to_bits));
+            for quantizer in [&automatic, &scalar] {
+                let mut scratch = [0.0; HEAD_DIM];
+                assert!(
+                    quantizer
+                        .rotate_attention_scratch(&input, &mut scratch)
+                        .is_err()
+                );
+                let mut scratch = input;
+                assert!(quantizer.inverse_attention_scratch(&mut scratch).is_err());
+            }
         }
+        let mut scratch = [0.0; HEAD_DIM];
+        assert!(
+            automatic
+                .rotate_attention_scratch(&[], &mut scratch)
+                .is_err()
+        );
     }
     Ok(())
 }

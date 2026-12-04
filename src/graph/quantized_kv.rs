@@ -2264,7 +2264,7 @@ impl PackedAttention<'_> {
         let mut rotated_queries = [[0.0; HEAD_DIM]; G];
         for (offset, rotated) in rotated_queries.iter_mut().enumerate() {
             let head = base_head + offset;
-            self.keys.quantizer.rotate(
+            self.keys.quantizer.rotate_attention_scratch(
                 &self.queries[head * HEAD_DIM..(head + 1) * HEAD_DIM],
                 rotated,
             )?;
@@ -2348,7 +2348,7 @@ impl PackedAttention<'_> {
         let mut outputs = accumulator.finish()?;
         for (offset, (output, result)) in outputs.iter_mut().zip(results.iter_mut()).enumerate() {
             let head = base_head + offset;
-            self.values.quantizer.inverse(output)?;
+            self.values.quantizer.inverse_attention_scratch(output)?;
             super::mul_sigmoid_in_place(
                 output,
                 super::attention_gate(self.projected, head, HEAD_DIM),
@@ -2367,7 +2367,7 @@ impl PackedAttention<'_> {
     ) -> Result<()> {
         let kv_head = head / self.heads_per_kv;
         let mut query = [0.0; HEAD_DIM];
-        self.keys.quantizer.rotate(
+        self.keys.quantizer.rotate_attention_scratch(
             &self.queries[head * HEAD_DIM..(head + 1) * HEAD_DIM],
             &mut query,
         )?;
@@ -2415,7 +2415,9 @@ impl PackedAttention<'_> {
             accumulator.accumulate(self.values.record(row, kv_head), weight)?;
         }
         let mut output = accumulator.finish()?;
-        self.values.quantizer.inverse(&mut output)?;
+        self.values
+            .quantizer
+            .inverse_attention_scratch(&mut output)?;
         super::mul_sigmoid_in_place(
             &mut output,
             super::attention_gate(self.projected, head, HEAD_DIM),
@@ -2442,11 +2444,11 @@ fn score_pair_group<const G: usize>(
         pair[0]
             .keys
             .quantizer
-            .rotate(&pair[0].queries[range.clone()], &mut rotated0[offset])?;
+            .rotate_attention_scratch(&pair[0].queries[range.clone()], &mut rotated0[offset])?;
         pair[1]
             .keys
             .quantizer
-            .rotate(&pair[1].queries[range], &mut rotated1[offset])?;
+            .rotate_attention_scratch(&pair[1].queries[range], &mut rotated1[offset])?;
     }
     let refs0: [&[f32; HEAD_DIM]; G] = std::array::from_fn(|offset| &rotated0[offset]);
     let refs1: [&[f32; HEAD_DIM]; G] = std::array::from_fn(|offset| &rotated1[offset]);
@@ -2567,7 +2569,10 @@ fn attend_group_pair<const G: usize>(
             .enumerate()
         {
             let head = base_head + offset;
-            pair[token].values.quantizer.inverse(output)?;
+            pair[token]
+                .values
+                .quantizer
+                .inverse_attention_scratch(output)?;
             super::mul_sigmoid_in_place(
                 output,
                 super::attention_gate(pair[token].projected, head, HEAD_DIM),

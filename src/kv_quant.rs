@@ -1311,6 +1311,20 @@ impl Quantizer {
         Ok(())
     }
 
+    /// Rotate a query directly in attention scratch that is discarded on failure.
+    pub(crate) fn rotate_attention_scratch(
+        &self,
+        input: &[f32],
+        scratch: &mut [f32; HEAD_DIM],
+    ) -> Result<()> {
+        let row: &[f32; HEAD_DIM] = input
+            .try_into()
+            .map_err(|_| invalid("KV codec requires exactly 256 channels"))?;
+        finite_values(row)?;
+        *scratch = *row;
+        self.forward(scratch)
+    }
+
     /// Restore the original basis of one finite rotated row in place.
     ///
     /// # Errors
@@ -1320,6 +1334,12 @@ impl Quantizer {
         self.inverse_row(&mut row)?;
         *inout = row;
         Ok(())
+    }
+
+    /// Transform a provisional attention value before the caller publishes its output.
+    pub(crate) fn inverse_attention_scratch(&self, scratch: &mut [f32; HEAD_DIM]) -> Result<()> {
+        finite_values(scratch)?;
+        self.inverse_row(scratch)
     }
 
     fn inverse_row(&self, row: &mut [f32; HEAD_DIM]) -> Result<()> {

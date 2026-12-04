@@ -211,11 +211,28 @@ fn narrow_f64_to_f32(value: f64) -> Result<f32> {
 
 #[expect(
     clippy::suboptimal_flops,
-    reason = "Contract specifies accumulating selected products f64::from(value) * f64::from(input[index]) in ascending index order."
+    reason = "Contract specifies accumulating selected products f64::from(value) * f64::from(input[index]) in strict ascending index order."
 )]
 fn sparse_dot_f64_to_f32(indices: &[u16], values: &[f32], input: &[f32]) -> Result<f32> {
+    if indices.len() != values.len() {
+        return Err(invalid(
+            "sparse multi-rank LoRA A index/value length mismatch",
+        ));
+    }
     let mut acc = 0.0_f64;
-    for (&index, &value) in indices.iter().zip(values.iter()) {
+    let (idx_chunks, idx_rem) = indices.as_chunks::<4>();
+    let (val_chunks, val_rem) = values.as_chunks::<4>();
+    for (&[i0, i1, i2, i3], &[v0, v1, v2, v3]) in idx_chunks.iter().zip(val_chunks.iter()) {
+        let x0 = input[usize::from(i0)];
+        let x1 = input[usize::from(i1)];
+        let x2 = input[usize::from(i2)];
+        let x3 = input[usize::from(i3)];
+        acc += f64::from(v0) * f64::from(x0);
+        acc += f64::from(v1) * f64::from(x1);
+        acc += f64::from(v2) * f64::from(x2);
+        acc += f64::from(v3) * f64::from(x3);
+    }
+    for (&index, &value) in idx_rem.iter().zip(val_rem.iter()) {
         acc += f64::from(value) * f64::from(input[usize::from(index)]);
     }
     narrow_f64_to_f32(acc)
@@ -298,4 +315,62 @@ pub(super) fn compact_sparse_a_rows(
         });
     }
     Ok(compacted.into_boxed_slice())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sparse_dot_f64_to_f32;
+    use crate::Result;
+
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "Reference scalar binary64 dot accumulates in strict ascending index order."
+    )]
+    fn scalar_reference_dot(indices: &[u16], values: &[f32], input: &[f32]) -> f32 {
+        let mut acc = 0.0_f64;
+        for (&index, &value) in indices.iter().zip(values.iter()) {
+            acc += f64::from(value) * f64::from(input[usize::from(index)]);
+        }
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "Reference rounding matches sparse_dot_f64_to_f32."
+        )]
+        let out = acc as f32;
+        out
+    }
+
+    #[test]
+    fn sparse_dot_unrolled_is_bit_exact_with_scalar_across_lengths_and_cancellation() -> Result<()>
+    {
+        let input: Vec<f32> = (0..64_u8)
+            .map(|i| match i {
+                0 | 5 | 9 => 1.0,
+                1 => -0.333_333_34,
+                2 => 0.125_781_25,
+                _ => f32::mul_add(f32::from(i), 0.173_1, -3.5),
+            })
+            .collect();
+
+        for len in 0..=21_usize {
+            let mut values = Vec::with_capacity(len);
+            for k in 0..len {
+                let val = match k % 5 {
+                    0 => 100_000_000.0_f32,
+                    1 => 0.000_000_125,
+                    2 => -100_000_000.0_f32,
+                    3 => 1.375,
+                    _ => -0.625,
+                };
+                values.push(val);
+            }
+            let ascending_indices: Vec<u16> = (0..len)
+                .map(|k| u16::try_from(k * 2))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let actual = sparse_dot_f64_to_f32(&ascending_indices, &values, &input)?;
+            let expected = scalar_reference_dot(&ascending_indices, &values, &input);
+            assert_eq!(actual.to_bits(), expected.to_bits(), "len={len}");
+        }
+        Ok(())
+    }
 }

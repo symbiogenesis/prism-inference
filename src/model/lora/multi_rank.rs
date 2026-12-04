@@ -71,13 +71,18 @@ pub enum MultiRankExecutionMode {
     /// pairs when `in_features <= 65_536` and sparse storage reduces retained bytes,
     /// accumulating `A` dot products in `f64` before rounding to `f32`.
     SparseA,
+    /// Opportunistically compacts individual targets into `SparseA` whenever
+    /// sparse storage reduces retained bytes (`sparse_bytes < dense_bytes`),
+    /// retaining `Dense` execution identity if zero targets compact and `SparseA`
+    /// execution identity if at least one target compacts.
+    Auto,
 }
 
 impl MultiRankExecutionMode {
     const fn identity_tag(self) -> &'static [u8] {
         match self {
             Self::Dense => b"dense-v1",
-            Self::SparseA => b"sparse-a-f64-v1",
+            Self::SparseA | Self::Auto => b"sparse-a-f64-v1",
         }
     }
 }
@@ -471,7 +476,7 @@ impl MultiRankAdapter {
 
     /// Equivalent dense factor bytes across all loaded target matrices.
     #[must_use]
-    pub fn dense_equivalent_storage_bytes(&self) -> usize {
+    pub fn dense_equivalent_bytes(&self) -> usize {
         self.targets.iter().fold(0_usize, |acc, (_, target)| {
             acc.saturating_add(
                 target
@@ -479,6 +484,20 @@ impl MultiRankAdapter {
                     .dense_equivalent_bytes(target.in_features, target.rank),
             )
         })
+    }
+
+    /// Equivalent dense factor bytes across all loaded target matrices.
+    #[must_use]
+    pub fn dense_equivalent_storage_bytes(&self) -> usize {
+        self.dense_equivalent_bytes()
+    }
+
+    /// Returns `true` when at least one target matrix uses coefficient-sparse `A` storage.
+    #[must_use]
+    pub fn has_sparse_targets(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|(_, target)| matches!(target.storage, MultiRankStorage::SparseA { .. }))
     }
 
     #[inline]
@@ -1073,8 +1092,10 @@ fn parse_target_pair(
         1 => {
             let a = decode_f16_slice(a_tensor, a_elems, target_name)?;
             let b = decode_f16_slice(b_tensor, b_elems, target_name)?;
-            if execution_mode == MultiRankExecutionMode::SparseA
-                && let Some(a_rows) = try_build_sparse_a_f16(&a, in_features, rank)?
+            if matches!(
+                execution_mode,
+                MultiRankExecutionMode::SparseA | MultiRankExecutionMode::Auto
+            ) && let Some(a_rows) = try_build_sparse_a_f16(&a, in_features, rank)?
             {
                 MultiRankStorage::SparseA {
                     a_rows,
@@ -1087,8 +1108,10 @@ fn parse_target_pair(
         0 => {
             let a = decode_f32_slice(a_tensor, a_elems, target_name)?;
             let b = decode_f32_slice(b_tensor, b_elems, target_name)?;
-            if execution_mode == MultiRankExecutionMode::SparseA
-                && let Some(a_rows) = try_build_sparse_a_f32(&a, in_features, rank)?
+            if matches!(
+                execution_mode,
+                MultiRankExecutionMode::SparseA | MultiRankExecutionMode::Auto
+            ) && let Some(a_rows) = try_build_sparse_a_f32(&a, in_features, rank)?
             {
                 MultiRankStorage::SparseA {
                     a_rows,
@@ -1291,11 +1314,24 @@ fn compute_execution_identity(
     targets: &[(String, MultiRankTarget)],
     compacted_plan_identity: Option<&str>,
 ) -> Result<String> {
+    let effective_mode = match execution_mode {
+        MultiRankExecutionMode::Auto => {
+            if targets
+                .iter()
+                .any(|(_, target)| matches!(target.storage, MultiRankStorage::SparseA { .. }))
+            {
+                MultiRankExecutionMode::SparseA
+            } else {
+                MultiRankExecutionMode::Dense
+            }
+        }
+        other => other,
+    };
     let mut hasher = bonsai_native_hash::Hasher::new()?;
     hash_len_bytes(&mut hasher, IDENTITY_DOMAIN)?;
     hash_len_bytes(&mut hasher, base_identity.as_bytes())?;
     hash_len_bytes(&mut hasher, policy.identity_tag())?;
-    hash_len_bytes(&mut hasher, execution_mode.identity_tag())?;
+    hash_len_bytes(&mut hasher, effective_mode.identity_tag())?;
     hasher.update(&alpha.to_bits().to_le_bytes())?;
     hasher.update(&u64::try_from(targets.len())?.to_le_bytes())?;
     for (name, target) in targets {
@@ -2370,6 +2406,106 @@ mod tests {
             pruned.compacted_plan_identity(),
             Some(expected_id_a.as_str())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn auto_mode_retains_dense_identity_when_zero_targets_compact_and_sparse_when_mixed()
+    -> Result<()> {
+        use super::{MultiRankExecutionMode, MultiRankStorage};
+
+        let t_dense = "blk.0.attn_q.weight";
+        let t_sparse = "blk.0.attn_k.weight";
+        let base = base_model(&[(t_dense, [8, 2]), (t_sparse, [16, 2])]);
+
+        let dense_only_model = Model {
+            identity: "auto-dense-only".into(),
+            metadata: adapter_metadata(2.0),
+            tensors: BTreeMap::from([
+                (
+                    format!("{t_dense}.lora_a"),
+                    f16_tensor(&format!("{t_dense}.lora_a"), &[8, 2], &[0.5; 16]),
+                ),
+                (
+                    format!("{t_dense}.lora_b"),
+                    f16_tensor(&format!("{t_dense}.lora_b"), &[2, 2], &[0.25; 4]),
+                ),
+            ]),
+        };
+        let dense =
+            MultiRankAdapter::from_model(&base, &dense_only_model, MultiRankPolicy::NpuFriendly)?;
+        let auto_dense = MultiRankAdapter::from_model_with_mode(
+            &base,
+            &dense_only_model,
+            MultiRankPolicy::NpuFriendly,
+            MultiRankExecutionMode::Auto,
+        )?;
+        assert_eq!(auto_dense.execution_mode(), MultiRankExecutionMode::Auto);
+        assert!(!auto_dense.has_sparse_targets());
+        assert_eq!(auto_dense.storage_bytes(), dense.storage_bytes());
+        assert_eq!(
+            auto_dense.dense_equivalent_bytes(),
+            dense.dense_equivalent_bytes()
+        );
+        assert_eq!(auto_dense.execution_identity(), dense.execution_identity());
+
+        // Mixed adapter: dense target stays F16, sparse target compacts to SparseA.
+        let mut a_sparse = vec![0.0_f32; 16 * 2];
+        a_sparse[1] = 0.5;
+        a_sparse[16 + 7] = -0.25;
+        let mixed_model = Model {
+            identity: "auto-mixed".into(),
+            metadata: adapter_metadata(2.0),
+            tensors: BTreeMap::from([
+                (
+                    format!("{t_dense}.lora_a"),
+                    f16_tensor(&format!("{t_dense}.lora_a"), &[8, 2], &[0.5; 16]),
+                ),
+                (
+                    format!("{t_dense}.lora_b"),
+                    f16_tensor(&format!("{t_dense}.lora_b"), &[2, 2], &[0.25; 4]),
+                ),
+                (
+                    format!("{t_sparse}.lora_a"),
+                    f32_tensor(&format!("{t_sparse}.lora_a"), &[16, 2], &a_sparse),
+                ),
+                (
+                    format!("{t_sparse}.lora_b"),
+                    f32_tensor(&format!("{t_sparse}.lora_b"), &[2, 2], &[0.25; 4]),
+                ),
+            ]),
+        };
+        let auto_mixed = MultiRankAdapter::from_model_with_mode(
+            &base,
+            &mixed_model,
+            MultiRankPolicy::NpuFriendly,
+            MultiRankExecutionMode::Auto,
+        )?;
+        let explicit_sparse = MultiRankAdapter::from_model_with_mode(
+            &base,
+            &mixed_model,
+            MultiRankPolicy::NpuFriendly,
+            MultiRankExecutionMode::SparseA,
+        )?;
+        assert!(auto_mixed.has_sparse_targets());
+        assert!(auto_mixed.storage_bytes() < auto_mixed.dense_equivalent_bytes());
+        assert_eq!(
+            auto_mixed.execution_identity(),
+            explicit_sparse.execution_identity()
+        );
+        assert!(matches!(
+            auto_mixed.lookup_target(t_dense).map(|t| &t.storage),
+            Some(MultiRankStorage::F16 { .. })
+        ));
+        assert!(matches!(
+            auto_mixed.lookup_target(t_sparse).map(|t| &t.storage),
+            Some(MultiRankStorage::SparseA { .. })
+        ));
+
+        // Removing the sparse target reverts Auto execution_identity back to Dense.
+        let pruned_to_dense = auto_mixed.without_sites(&[t_sparse])?;
+        assert!(!pruned_to_dense.has_sparse_targets());
+        assert_eq!(pruned_to_dense.execution_identity(), dense.execution_identity());
         Ok(())
     }
 }

@@ -3041,7 +3041,7 @@ mod tests {
     }
 
     #[test]
-    fn chunkwise_gdn_rejects_truncated_shared_dots_before_writes() {
+    fn chunkwise_gdn_rejects_truncated_shared_dots_before_writes() -> Result<()> {
         let input = ChunkTokenInput {
             query: &[0.125],
             key: &[0.25],
@@ -3055,7 +3055,7 @@ mod tests {
             let mut state = [0.5];
             let mut output = vec![0.25; count];
             let mut carry_state = Vec::new();
-            let error = chunkwise_head_subchunks_into(
+            let Err(error) = chunkwise_head_subchunks_into(
                 Arithmetic::PinnedSwift,
                 &[0.125],
                 &inputs,
@@ -3064,8 +3064,9 @@ mod tests {
                 &mut carry_state,
                 &mut state,
                 &mut output,
-            )
-            .expect_err("truncated shared key dots must be rejected");
+            ) else {
+                return Err(invalid("truncated shared key dots must be rejected"));
+            };
             assert!(error.to_string().contains("shared key dot geometry"));
             assert_eq!(state.map(f32::to_bits), [0.5_f32.to_bits()]);
             assert!(
@@ -3073,8 +3074,9 @@ mod tests {
                     .iter()
                     .all(|value| value.to_bits() == 0.25_f32.to_bits())
             );
-            assert!(carry_state.is_empty());
+            assert_eq!(carry_state, [] as [f32; 0]);
         }
+        Ok(())
     }
 
     #[test]
@@ -3350,10 +3352,6 @@ mod tests {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Chunkwise subchunk verification helper compares multiple state steps."
-    )]
     fn check_chunkwise_subchunks_case(count: usize, arithmetic: Arithmetic) -> Result<()> {
         let width = 16_usize;
         let state_len = width * width;

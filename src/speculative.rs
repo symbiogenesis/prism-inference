@@ -1506,15 +1506,16 @@ impl SuffixTree {
     /// Create an empty incremental suffix radix tree with no upfront heap allocation.
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            track_continuations: true,
-            ..Self::new_recency_only()
-        }
+        Self::with_continuation_tracking(true)
     }
 
     // Runtime's exact suffix and cursor proposals use only the most recent
     // span. The public tree also serves empirical confidence queries.
     pub(crate) const fn new_recency_only() -> Self {
+        Self::with_continuation_tracking(false)
+    }
+
+    const fn with_continuation_tracking(track_continuations: bool) -> Self {
         Self {
             history: Vec::new(),
             nodes: Vec::new(),
@@ -1522,7 +1523,7 @@ impl SuffixTree {
             cont_entries: Vec::new(),
             root_edge_index: Vec::new(),
             root_edge_count: 0,
-            track_continuations: false,
+            track_continuations,
         }
     }
 

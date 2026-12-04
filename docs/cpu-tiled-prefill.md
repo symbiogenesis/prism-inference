@@ -32,18 +32,17 @@ Trusted server startup requires paired `--cpu-prefill-tokens` and
 Readiness binds `cpu_prefill_tokens`, `cpu_prefill_scratch_bytes` and
 `startup_graph_identity`; requests cannot alter them.
 
-FP16/K4/V4/K4/V3 retain their selected causal attention arithmetic, without
-expanded packed history. FP16 tiled prefill supports both sequential GDN and
-opt-in chunkwise `CpuPrefill::with_chunkwise_gdn` (`--cpu-prefill-gdn wy-f32`,
-using the `:gdn-wy-f32-v1` graph profile when CPU speculation is off); other
-profiles remain sequential GDN. Under mixed-phase handoff (`--cpu-prefill-tokens`
+FP16 and packed KV profiles retain their selected causal attention arithmetic,
+without expanded packed history. Both support sequential GDN and opt-in
+chunkwise `CpuPrefill::with_chunkwise_gdn` (`--cpu-prefill-gdn wy-f32`,
+identified by `:gdn-wy-f32-v1`). Under mixed-phase handoff (`--cpu-prefill-tokens`
 without CPU speculation), `install_default_hexagon_executor` keeps the resident
 Hexagon decode executor active while tile projections stay CPU-side
 (`supports_tile_tokens() == false`). Explicit prompt-reuse policies
 (`latest` and bounded `prompt-end-and-latest` checkpoints) remain supported, and
-reset/scale changes retain tile policy. Triangular GDN remains a separate FP16
-selection. In packed-KV tiled attention, consumer-layout `[token][head]` packed
-probabilities and KV-group-aligned balanced `partition_heads` / `TileTask`
+reset/scale changes retain tile policy. In packed-KV tiled attention,
+consumer-layout `[token][head]` packed probabilities and KV-group-aligned
+balanced `partition_heads` / `TileTask`
 partitioning eliminate tail scatter/transpose work across workers.
 
 ## Explicit target-verification consumer
@@ -56,7 +55,9 @@ checkpoint storage.
 `Decoder::evaluate_batch_into` returns every position's target logits while
 sharing decoded packed blocks across candidates. Causal attention, convolution
 and sequential GDN remain complete; final-layer state-only narrowing is disabled.
-Triangular GDN and external executors reject verification.
+Chunkwise GDN may be selected for prompt ingestion in either order with
+verification. Verification and correction still use sequential GDN. Executors
+without tile support require retained host weights for CPU verification.
 
 `Runtime::verify_draft_block` uses prefix logits for candidate zero and the
 preceding returned row for later candidates. `Runtime::verify_draft_block_bounded`

@@ -212,7 +212,12 @@ fn tiled_verification_rejects_unadmitted_modes_and_clears_failed_output() -> Res
     let graph = graph.with_tiled_prefill(8, tile_bytes)?;
     let logits_bytes = graph.tiled_verification_scratch_bytes()?;
     assert!(graph.with_tiled_verification(logits_bytes - 1).is_err());
-    let graph = verified(paged_hybrid_fixture())?;
+    let graph = verified(paged_hybrid_fixture())?.with_chunkwise_gdn_prefill()?;
+    assert!(
+        graph
+            .identity()
+            .ends_with(":gdn-wy-f32-v1:cpu-tiled-verify-v1")
+    );
     assert!(graph.with_chunkwise_gdn_prefill().is_err());
     let mut graph = Qwen35::new(paged_hybrid_fixture(), 192)?;
     let tile_bytes = graph.tiled_prefill_scratch_bytes(8)?;

@@ -2207,6 +2207,15 @@ mod grammar_speculation {
             case.name
         );
         assert_rng_continuation_matches(spec_sampler.inner_mut(), seq_sampler.inner_mut())?;
+        assert_parity_stats(case, &speculative, &stats);
+        Ok(())
+    }
+
+    fn assert_parity_stats(
+        case: &ParityCase<'_>,
+        speculative: &Runtime<GrammarBatchDecoder>,
+        stats: &bonsai_prism_runtime::speculative::SpeculativeStats,
+    ) {
         assert!(stats.draft_rounds > 0, "case {}", case.name);
         if case.expect_batches {
             assert!(speculative.decoder().batches > 0, "case {}", case.name);
@@ -2236,7 +2245,6 @@ mod grammar_speculation {
         } else {
             assert_eq!(stats.rollback_restores, 0, "case {}", case.name);
         }
-        Ok(())
     }
 
     fn assert_retry_matches_sequential(

@@ -9490,16 +9490,16 @@ mod compacted_plan_binding_tests {
         })
     }
 
-    fn swift_one_layer_model() -> Result<Model> {
-        let hidden = COMPACTED_FFN_HIDDEN_WIDTH;
-        let ffn = COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH;
-        let head = 64_usize;
-        let vocab = 4_usize;
+    fn swift_one_layer_metadata(
+        hidden: usize,
+        ffn: usize,
+        head: usize,
+    ) -> Result<BTreeMap<String, MetadataValue>> {
         let sign_values: Vec<i32> = [hidden, 6_144, ffn]
             .into_iter()
             .flat_map(|w| (0..w).map(|i| if i % 5 == 0 { -1 } else { 1 }))
             .collect();
-        let metadata = BTreeMap::from([
+        Ok(BTreeMap::from([
             ("general.architecture".into(), MetadataValue::from("qwen35")),
             ("qwen35.block_count".into(), MetadataValue::from(1_u32)),
             ("qwen35.context_length".into(), MetadataValue::from(16_u32)),
@@ -9588,7 +9588,15 @@ mod compacted_plan_binding_tests {
                 "prism.hadamard.sign_values".into(),
                 MetadataValue::from(sign_values),
             ),
-        ]);
+        ]))
+    }
+
+    fn swift_one_layer_tensors(
+        hidden: usize,
+        ffn: usize,
+        head: usize,
+        vocab: usize,
+    ) -> Result<BTreeMap<String, Tensor>> {
         let ones_norm = vec![1.0_f32; hidden];
         let ones_head = vec![1.0_f32; head];
         let mut tensors = BTreeMap::from([
@@ -9673,9 +9681,17 @@ mod compacted_plan_binding_tests {
             "blk.0.ffn_down.weight".into(),
             packed_pq2_tensor("blk.0.ffn_down.weight", ffn, hidden, 3)?,
         );
+        Ok(tensors)
+    }
+
+    fn swift_one_layer_model() -> Result<Model> {
+        let hidden = COMPACTED_FFN_HIDDEN_WIDTH;
+        let ffn = COMPACTED_FFN_ORIGINAL_INTERMEDIATE_WIDTH;
+        let head = 64_usize;
+        let vocab = 4_usize;
         Ok(Model {
-            metadata,
-            tensors,
+            metadata: swift_one_layer_metadata(hidden, ffn, head)?,
+            tensors: swift_one_layer_tensors(hidden, ffn, head, vocab)?,
             identity: "swift-plan-binding-base".into(),
         })
     }
@@ -9773,6 +9789,48 @@ mod compacted_plan_binding_tests {
         Ok(())
     }
 
+    fn assert_graphs_match_logits_and_state(
+        got: &mut Qwen35,
+        expected: &mut Qwen35,
+        tokens: &[u32],
+    ) -> Result<()> {
+        use crate::Decoder;
+
+        for &token in tokens {
+            let mut got_logits = Vec::new();
+            let mut expected_logits = Vec::new();
+            got.evaluate_into(token, &mut got_logits)?;
+            expected.evaluate_into(token, &mut expected_logits)?;
+            assert_eq!(
+                got_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected_logits
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut got_state = Vec::new();
+        let mut expected_state = Vec::new();
+        got.visit_state(&mut |layer, component, values| {
+            got_state.push((
+                layer,
+                format!("{component:?}"),
+                values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ));
+            Ok(())
+        })?;
+        expected.visit_state(&mut |layer, component, values| {
+            expected_state.push((
+                layer,
+                format!("{component:?}"),
+                values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ));
+            Ok(())
+        })?;
+        assert_eq!(got_state, expected_state);
+        Ok(())
+    }
+
     #[test]
     fn replace_multi_rank_adapter_matches_fresh_graph_state_and_rejects_bad_adapter_atomically()
     -> Result<()> {
@@ -9827,7 +9885,7 @@ mod compacted_plan_binding_tests {
         reused.restore(&ckpt_before)?;
 
         // Valid replacement with a new adapter+scale resets state and matches a fresh Qwen35.
-        reused.replace_multi_rank_adapter(Some((compacted_a.clone(), 0.75)))?;
+        reused.replace_multi_rank_adapter(Some((compacted_a, 0.75)))?;
         assert_eq!(reused.position, 0);
         assert_eq!(reused.multi_rank_adapter_scale(), Some(0.75));
         assert!(reused.restore(&ckpt_before).is_err());
@@ -9842,36 +9900,11 @@ mod compacted_plan_binding_tests {
         )?
         .with_compacted_ffn(plan_a.clone())?;
         assert_eq!(reused.identity(), fresh_with_adapter.identity());
-
-        for token in [0_u32, 1_u32] {
-            let mut got = Vec::new();
-            let mut expected = Vec::new();
-            reused.evaluate_into(token, &mut got)?;
-            fresh_with_adapter.evaluate_into(token, &mut expected)?;
-            assert_eq!(
-                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-            );
-        }
-        let mut got_state = Vec::new();
-        let mut expected_state = Vec::new();
-        reused.visit_state(&mut |layer, component, values| {
-            got_state.push((
-                layer,
-                format!("{component:?}"),
-                values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            ));
-            Ok(())
-        })?;
-        fresh_with_adapter.visit_state(&mut |layer, component, values| {
-            expected_state.push((
-                layer,
-                format!("{component:?}"),
-                values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            ));
-            Ok(())
-        })?;
-        assert_eq!(got_state, expected_state);
+        assert_graphs_match_logits_and_state(
+            &mut reused,
+            &mut fresh_with_adapter,
+            &[0_u32, 1_u32],
+        )?;
 
         // Replacement with None removes adapter, resets state, and matches a fresh adapterless graph.
         reused.replace_multi_rank_adapter(None)?;

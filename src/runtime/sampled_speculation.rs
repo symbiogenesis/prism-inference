@@ -2238,6 +2238,78 @@ mod tests {
         Ok(())
     }
 
+    fn assert_fresh_folded_round1_case(
+        limits: Limits,
+        script: Vec<u32>,
+        gate_cfg: AdaptiveGateConfig,
+        expect_zero_blocks: bool,
+        expect_burst: bool,
+    ) -> Result<()> {
+        let options = Generation {
+            max_tokens: script.len(),
+            stop_tokens: Vec::new(),
+        };
+        let mut ordinary = Runtime::new(FoldedBatchControl::new(0), limits)?;
+        let mut folded = Runtime::new(FoldedBatchControl::new(8), limits)?;
+        assert_eq!(folded.batch_logits, Vec::<Vec<f32>>::new());
+
+        let mut exp_sampler = ScriptSampler {
+            script,
+            ..ScriptSampler::default()
+        };
+        let mut act_sampler = exp_sampler.clone();
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        let exp_comp = ordinary.generate_sampled_until(
+            &PROMPT,
+            &options,
+            Prefill::default(),
+            &Cancellation::default(),
+            None,
+            &mut exp_sampler,
+            |token| {
+                expected.push(token);
+                Ok(())
+            },
+        )?;
+        let (act_comp, stats) = folded.generate_sampled_speculative_with_gate_until(
+            &PROMPT,
+            &options,
+            Prefill::default(),
+            suffix()?,
+            gate_cfg,
+            &Cancellation::default(),
+            None,
+            &mut act_sampler,
+            |token| {
+                actual.push(token);
+                Ok(())
+            },
+        )?;
+        assert_eq!(act_comp, exp_comp);
+        assert_eq!(actual, expected);
+        assert_eq!(act_sampler.draws, exp_sampler.draws);
+        assert_eq!(act_sampler.observed, exp_sampler.observed);
+        assert_eq!(folded.logits, ordinary.logits);
+        assert_eq!(folded.decoder.kv_state, ordinary.decoder.kv_state);
+        assert_eq!(
+            folded.decoder.recurrent_state,
+            ordinary.decoder.recurrent_state
+        );
+        assert!(!folded.decoder.has_pending_folded_verification());
+        if expect_zero_blocks {
+            assert_eq!(folded.decoder.folded_blocks, 0);
+        }
+        if expect_burst {
+            assert!(stats.adaptive_gate_skips > 0);
+            assert!(stats.serial_burst_tokens > 0);
+        } else {
+            assert_eq!(stats.adaptive_gate_skips, 0);
+            assert_eq!(stats.serial_burst_tokens, 0);
+        }
+        Ok(())
+    }
+
     #[test]
     fn fresh_folded_round1_leading_rejection_flushes_anchor_via_unmatched_and_serial_burst()
     -> Result<()> {
@@ -2285,94 +2357,22 @@ mod tests {
                 false,
             ),
         ] {
-            let options = Generation {
-                max_tokens: script.len(),
-                stop_tokens: Vec::new(),
-            };
-            let mut ordinary = Runtime::new(FoldedBatchControl::new(0), limits)?;
-            let mut folded = Runtime::new(FoldedBatchControl::new(8), limits)?;
-            assert!(folded.batch_logits.is_empty());
-
-            let mut exp_sampler = ScriptSampler {
-                script: script.clone(),
-                ..ScriptSampler::default()
-            };
-            let mut act_sampler = exp_sampler.clone();
-            let mut expected = Vec::new();
-            let mut actual = Vec::new();
-            let exp_comp = ordinary.generate_sampled_until(
-                &PROMPT,
-                &options,
-                Prefill::default(),
-                &Cancellation::default(),
-                None,
-                &mut exp_sampler,
-                |token| {
-                    expected.push(token);
-                    Ok(())
-                },
-            )?;
-            let (act_comp, stats) = folded.generate_sampled_speculative_with_gate_until(
-                &PROMPT,
-                &options,
-                Prefill::default(),
-                suffix()?,
+            assert_fresh_folded_round1_case(
+                limits,
+                script,
                 gate_cfg,
-                &Cancellation::default(),
-                None,
-                &mut act_sampler,
-                |token| {
-                    actual.push(token);
-                    Ok(())
-                },
+                expect_zero_blocks,
+                expect_burst,
             )?;
-            assert_eq!(act_comp, exp_comp);
-            assert_eq!(actual, expected);
-            assert_eq!(act_sampler.draws, exp_sampler.draws);
-            assert_eq!(act_sampler.observed, exp_sampler.observed);
-            assert_eq!(folded.logits, ordinary.logits);
-            assert_eq!(folded.decoder.kv_state, ordinary.decoder.kv_state);
-            assert_eq!(
-                folded.decoder.recurrent_state,
-                ordinary.decoder.recurrent_state
-            );
-            assert!(!folded.decoder.has_pending_folded_verification());
-            if expect_zero_blocks {
-                assert_eq!(folded.decoder.folded_blocks, 0);
-            }
-            if expect_burst {
-                assert!(stats.adaptive_gate_skips > 0);
-                assert!(stats.serial_burst_tokens > 0);
-            } else {
-                assert_eq!(stats.adaptive_gate_skips, 0);
-                assert_eq!(stats.serial_burst_tokens, 0);
-            }
         }
         Ok(())
     }
 
-    #[test]
-    fn skipped_leading_rejection_does_not_collapse_verify_to_serial_ratio_to_one() -> Result<()> {
-        let limits = Limits {
-            context_tokens: 64,
-            checkpoints: 0,
-            checkpoint_bytes: 1024,
-        };
-        let gate_cfg = AdaptiveGateConfig {
-            enabled: true,
-            warmup_rounds: 1,
-            smoothing: 0.5,
-            initial_verify_to_serial_ratio: 4.5,
-            break_even_margin: 1.0,
-            min_burst_tokens: 2,
-            max_burst_tokens: 4,
-        };
-        let options = Generation {
-            max_tokens: 8,
-            stop_tokens: Vec::new(),
-        };
-
-        // Folded path: leading rejection skips tile and preserves ratio.
+    fn assert_folded_leading_rejection_preserves_ratio(
+        limits: Limits,
+        gate_cfg: AdaptiveGateConfig,
+        options: &Generation,
+    ) -> Result<()> {
         let mut folded = Runtime::new(FoldedBatchControl::new(8), limits)?;
         folded.prefill_slice(
             &PROMPT,
@@ -2406,7 +2406,7 @@ mod tests {
             &mut pending_anchor,
             &MATCHED[..4],
             0,
-            &options,
+            options,
             &|| Ok(()),
             &mut effects,
             &mut stats,
@@ -2414,6 +2414,7 @@ mod tests {
         )?;
         assert_eq!(accepted, 0);
         assert_eq!(round.emitted, 1);
+        assert_eq!(emitted, vec![3]);
         assert!(!round.batched);
         assert!(
             (gate.verify_to_serial_ratio() - 4.5).abs() < 1e-9,
@@ -2421,8 +2422,14 @@ mod tests {
             gate.verify_to_serial_ratio()
         );
         assert_eq!(gate.decide(), AdaptiveGateDecision::SerialBurst);
+        Ok(())
+    }
 
-        // Eager path: leading rejection sets batched = false and preserves ratio.
+    fn assert_eager_leading_rejection_preserves_ratio(
+        limits: Limits,
+        gate_cfg: AdaptiveGateConfig,
+        options: &Generation,
+    ) -> Result<()> {
         let mut eager = Runtime::new(
             BatchControl {
                 capacity: 8,
@@ -2457,13 +2464,14 @@ mod tests {
         let mut eager_stats = SpeculativeStats::default();
         let (eager_round, eager_accepted) = eager.sampled_suffix_round_with_outcome(
             &MATCHED[..4],
-            &options,
+            options,
             &|| Ok(()),
             &mut eager_effects,
             &mut eager_stats,
             0,
         )?;
         assert_eq!(eager_accepted, 0);
+        assert_eq!(eager_emitted, vec![3]);
         assert!(!eager_round.batched);
         assert_eq!(eager.decoder.batches, 0);
         if !eager_round.stopped {
@@ -2486,6 +2494,32 @@ mod tests {
     }
 
     #[test]
+    fn skipped_leading_rejection_does_not_collapse_verify_to_serial_ratio_to_one() -> Result<()> {
+        let limits = Limits {
+            context_tokens: 64,
+            checkpoints: 0,
+            checkpoint_bytes: 1024,
+        };
+        let gate_cfg = AdaptiveGateConfig {
+            enabled: true,
+            warmup_rounds: 1,
+            smoothing: 0.5,
+            initial_verify_to_serial_ratio: 4.5,
+            break_even_margin: 1.0,
+            min_burst_tokens: 2,
+            max_burst_tokens: 4,
+        };
+        let options = Generation {
+            max_tokens: 8,
+            stop_tokens: Vec::new(),
+        };
+
+        assert_folded_leading_rejection_preserves_ratio(limits, gate_cfg, &options)?;
+        assert_eager_leading_rejection_preserves_ratio(limits, gate_cfg, &options)?;
+        Ok(())
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "Constructs an inline hybrid SB2STR02 model and checks fresh and multi-turn speculative parity."
@@ -2503,6 +2537,22 @@ mod tests {
         use crate::sampling::{ReferenceSampler, Sampling};
         use bonsai_gguf::MetadataValue;
         use std::collections::BTreeMap;
+
+        #[derive(Clone)]
+        struct ObservedSampler {
+            inner: ReferenceSampler,
+            observed: Vec<Vec<u32>>,
+        }
+        impl Sampler for ObservedSampler {
+            fn sample(&mut self, logits: &[f32]) -> Result<u32> {
+                self.sample_finite(FiniteLogits::new(logits)?)
+            }
+            fn sample_finite(&mut self, logits: FiniteLogits<'_>) -> Result<u32> {
+                self.observed
+                    .push(logits.as_slice().iter().map(|v| v.to_bits()).collect());
+                self.inner.sample_finite(logits)
+            }
+        }
 
         let f32_tensor = |name: &str, dims: &[usize], vals: &[f32]| -> Tensor {
             Tensor {
@@ -2713,22 +2763,6 @@ mod tests {
         };
         let mut ordinary = Runtime::new(make_decoder(false)?, limits)?;
         let mut speculative = Runtime::new(make_decoder(true)?, limits)?;
-
-        #[derive(Clone)]
-        struct ObservedSampler {
-            inner: ReferenceSampler,
-            observed: Vec<Vec<u32>>,
-        }
-        impl Sampler for ObservedSampler {
-            fn sample(&mut self, logits: &[f32]) -> Result<u32> {
-                self.sample_finite(FiniteLogits::new(logits)?)
-            }
-            fn sample_finite(&mut self, logits: FiniteLogits<'_>) -> Result<u32> {
-                self.observed
-                    .push(logits.as_slice().iter().map(|v| v.to_bits()).collect());
-                self.inner.sample_finite(logits)
-            }
-        }
 
         let sampling = Sampling {
             temperature: 0.9,

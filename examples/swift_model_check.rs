@@ -2449,7 +2449,7 @@ mod tests {
             execution_mode: bonsai_prism_runtime::model::lora::MultiRankExecutionMode::Dense,
             excluded_sites: Vec::new(),
         };
-        let ss_err = super::site_sensitivity::run(
+        let Err(ss_err) = super::site_sensitivity::run(
             std::path::Path::new(&model),
             &["scalar".into(), "1,2".into()],
             Representation::Bonsai25Pq2,
@@ -2457,8 +2457,11 @@ mod tests {
             None,
             None,
             1,
-        )
-        .unwrap_err();
+        ) else {
+            return Err(super::reject(
+                "expected zero-scale multi-rank adapter rejection",
+            ));
+        };
         assert!(
             ss_err
                 .to_string()
@@ -2476,7 +2479,7 @@ mod tests {
             config: ResidualProjectionConfig::default(),
         };
         for mode in ["direction-probe", "request-timing", "ffn-timing"] {
-            let err = super::dispatch_mode(
+            let Err(err) = super::dispatch_mode(
                 mode,
                 std::path::Path::new(&model),
                 &[],
@@ -2485,8 +2488,11 @@ mod tests {
                 Some(&rd),
                 None,
                 1,
-            )
-            .unwrap_err();
+            ) else {
+                return Err(super::reject(
+                    "expected unsupported mode to reject --residual-direction",
+                ));
+            };
             assert!(
                 err.to_string()
                     .contains("--residual-direction is not supported")

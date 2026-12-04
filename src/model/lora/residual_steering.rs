@@ -845,12 +845,12 @@ fn encode_bundle_bytes(
 fn compute_digests(bytes: &[u8]) -> Result<(String, String)> {
     let mut raw_hasher = bonsai_native_hash::Hasher::new()?;
     raw_hasher.update(bytes)?;
-    let raw_sha256 = hex::encode(raw_hasher.finish()?);
+    let raw_sha256 = const_hex::encode(raw_hasher.finish()?);
 
     let mut id_hasher = bonsai_native_hash::Hasher::new()?;
     hash_len_bytes(&mut id_hasher, IDENTITY_DOMAIN)?;
     hash_len_bytes(&mut id_hasher, bytes)?;
-    let execution_identity = hex::encode(id_hasher.finish()?);
+    let execution_identity = const_hex::encode(id_hasher.finish()?);
 
     Ok((raw_sha256, execution_identity))
 }

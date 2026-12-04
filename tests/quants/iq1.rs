@@ -7,7 +7,7 @@ use std::sync::Arc;
 const SCALES: [u16; 8] = [0, 0x8000, 1, 0x8001, 0x3c00, 0xbc00, 0x7bff, 0xfbff];
 
 fn bytes(value: &Value) -> Result<Vec<u8>> {
-    Ok(hex::decode(value.as_str().ok_or_else(|| {
+    Ok(const_hex::decode(value.as_str().ok_or_else(|| {
         std::io::Error::other("IQ1 fixture hex missing")
     })?)?)
 }

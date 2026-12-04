@@ -8,7 +8,7 @@ fn bytes(value: &Value) -> Result<Vec<u8>> {
     let text = value
         .as_str()
         .ok_or_else(|| std::io::Error::other("sign-quant fixture hex missing"))?;
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 
 fn floats(value: &Value) -> Result<Vec<f32>> {

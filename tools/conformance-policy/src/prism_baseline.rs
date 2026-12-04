@@ -182,7 +182,7 @@ impl<'a> Catalog<'a> {
         // Field order matches PowerShell's ordered ConvertTo-Json contract. Every
         // canonical string is validated ASCII, with no escapable characters.
         let canonical = serde_json::to_vec(self).map_err(|error| error.to_string())?;
-        Ok(hex::encode(
+        Ok(const_hex::encode(
             hash_bytes(&canonical).map_err(|error| error.to_string())?,
         ))
     }

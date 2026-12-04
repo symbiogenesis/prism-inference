@@ -167,7 +167,7 @@ fn bytes(value: &Value) -> Result<Vec<u8>> {
     {
         return Err(invalid("invalid hex digit"));
     }
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 #[derive(PartialEq, Debug)]
 struct Diff {

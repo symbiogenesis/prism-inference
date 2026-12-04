@@ -269,13 +269,13 @@ impl<'a, 'b> BackendHost<'a, 'b> {
 }
 
 pub(super) fn encode_hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 fn decode_hex(text: &str) -> Result<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return Err(invalid("production hex byte count differs"));
     }
-    hex::decode(text).map_err(|_| invalid("production hex digit differs"))
+    const_hex::decode(text).map_err(|_| invalid("production hex digit differs"))
 }
 
 impl Host for BackendHost<'_, '_> {

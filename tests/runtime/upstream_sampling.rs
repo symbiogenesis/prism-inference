@@ -94,7 +94,7 @@ fn assert_native_candidates(data: &Candidates, expected: &[Value]) -> TestResult
 fn swift_chain_matches_verified_pinned_arm64_candidates_and_seeded_draws() -> TestResult {
     // Canonical LF bytes retain their capture digest on CRLF Git checkouts.
     let bytes = include_str!("../fixtures/swift-sampler.json").replace("\r\n", "\n");
-    let digest = hex::encode(bonsai_native_hash::hash_bytes(bytes.as_bytes())?);
+    let digest = const_hex::encode(bonsai_native_hash::hash_bytes(bytes.as_bytes())?);
     assert_eq!(
         digest,
         "662e81fdd618b304b2bcc4933dc0fa6ec6a7808251253437b1d2a59bf3404242"
@@ -114,7 +114,7 @@ fn swift_chain_matches_verified_pinned_arm64_candidates_and_seeded_draws() -> Te
         for logit in &logits {
             input.extend_from_slice(&logit.to_le_bytes());
         }
-        let input_digest = hex::encode(bonsai_native_hash::hash_bytes(&input)?);
+        let input_digest = const_hex::encode(bonsai_native_hash::hash_bytes(&input)?);
         assert_eq!(input_digest, case["LogitsSha256"]);
         let seed = u32::try_from(case["Seed"].as_u64().ok_or("missing seed")?)?;
         let mut distribution = State::new(Config::Distribution(seed))?;
@@ -180,7 +180,7 @@ fn swift_chain_matches_verified_pinned_arm64_candidates_and_seeded_draws() -> Te
 #[test]
 fn distribution_and_xtc_match_real_native_msvc_draws_and_reset() -> TestResult {
     let bytes = include_bytes!("../fixtures/sampler-rng.json");
-    let digest = hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
+    let digest = const_hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
     assert_eq!(
         digest,
         "5e728e604357e474898180cfb866bdba62102d95048ff8bf79a8fcea12938310"

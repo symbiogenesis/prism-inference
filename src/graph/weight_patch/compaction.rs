@@ -1325,7 +1325,7 @@ mod tests {
                     .copy_from_slice(&tensor.data);
             }
 
-            let sha256 = hex::encode(bonsai_native_hash::hash_bytes(&out)?);
+            let sha256 = const_hex::encode(bonsai_native_hash::hash_bytes(&out)?);
             let bytes = u64::try_from(out.len())?;
             std::fs::write(&path, &out)?;
             Ok(Self {

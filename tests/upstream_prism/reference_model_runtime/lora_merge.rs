@@ -45,7 +45,7 @@ pub(super) fn export_lora_in_process(
     if !(24..=256 * 1024 * 1024).contains(&length) {
         return Err(invalid("merged production GGUF extent differs"));
     }
-    let sha = hex::encode(bonsai_native_hash::hash_bytes(&bytes)?);
+    let sha = const_hex::encode(bonsai_native_hash::hash_bytes(&bytes)?);
     Ok(json!({
         "Tool": "in-process-reference-lora-merge",
         "Status": 0,

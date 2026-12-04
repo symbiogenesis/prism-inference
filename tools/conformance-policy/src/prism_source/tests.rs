@@ -151,7 +151,7 @@ fn fan_in_keeps_failures_order_extensions_and_exact_receipt_hashes() -> Result<(
     {
         let bytes = fs::read(root.join(format!("prism-ordinary-results-{index}/receipt.json")))
             .map_err(|error| error.to_string())?;
-        let digest = hex::encode(hash_bytes(&bytes).map_err(|error| error.to_string())?);
+        let digest = const_hex::encode(hash_bytes(&bytes).map_err(|error| error.to_string())?);
         assert_eq!(partition["ReceiptSha256"], digest);
     }
     Ok(())

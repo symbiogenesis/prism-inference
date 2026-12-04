@@ -270,7 +270,7 @@ fn text<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or_else(|| invalid(format!("quantization {name} must be text")))
 }
 fn digest(bytes: &[u8]) -> Result<String> {
-    Ok(hex::encode(bonsai_native_hash::hash_bytes(bytes)?))
+    Ok(const_hex::encode(bonsai_native_hash::hash_bytes(bytes)?))
 }
 fn input_summary(model: &Model) -> Result<Value> {
     let mut raw = Vec::new();

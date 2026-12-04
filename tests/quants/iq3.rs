@@ -15,7 +15,7 @@ fn bytes(value: &Value) -> Result<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return Err(std::io::Error::other("odd IQ3 fixture hex length").into());
     }
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 
 fn tensor(kind: u32, count: usize, bytes: Vec<u8>) -> Tensor {

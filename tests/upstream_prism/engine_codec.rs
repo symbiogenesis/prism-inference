@@ -18,11 +18,11 @@ fn bytes(value: &Value) -> Result<Vec<u8>> {
     {
         return Err(invalid("Rust codec requires lowercase hexadecimal"));
     }
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 
 fn byte_hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 
 fn header(operation: &Value) -> Result<(u32, usize)> {

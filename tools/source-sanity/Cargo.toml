@@ -13,9 +13,9 @@ categories = ["development-tools"]
 
 [features]
 ci-policy = ["dep:serde"]
-inference-efficiency = ["dep:bonsai-native-hash", "dep:hex"]
-runtime-regression = ["dep:bonsai-native-hash", "dep:hex"]
-source-package = ["dep:bonsai-native-hash", "dep:flate2", "dep:hex", "dep:tar", "dep:toml"]
+inference-efficiency = ["dep:bonsai-native-hash", "dep:const-hex"]
+runtime-regression = ["dep:bonsai-native-hash", "dep:const-hex"]
+source-package = ["dep:bonsai-native-hash", "dep:const-hex", "dep:flate2", "dep:tar", "dep:toml"]
 
 [[bin]]
 name = "prism-ci-policy"
@@ -41,8 +41,8 @@ required-features = ["source-package"]
 
 [dependencies]
 bonsai-native-hash = { workspace = true, optional = true }
+const-hex = { workspace = true, optional = true }
 flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"], optional = true }
-hex = { workspace = true, optional = true }
 serde = { workspace = true, optional = true, features = ["derive"] }
 serde_json.workspace = true
 tar = { version = "=0.4.46", default-features = false, optional = true }

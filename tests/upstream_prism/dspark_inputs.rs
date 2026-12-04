@@ -10,7 +10,7 @@ fn check(ok: bool, message: &str) -> Result<()> {
     if ok { Ok(()) } else { Err(invalid(message)) }
 }
 fn hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 fn string(bytes: &mut Vec<u8>, value: &str) -> Result<()> {
     bytes.extend_from_slice(&u64::try_from(value.len())?.to_le_bytes());

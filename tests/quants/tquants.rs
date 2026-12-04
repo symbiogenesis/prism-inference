@@ -8,7 +8,7 @@ fn bytes(value: &Value) -> Result<Vec<u8>> {
     let text = value
         .as_str()
         .ok_or_else(|| std::io::Error::other("TQ fixture hex missing"))?;
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 
 #[test]

@@ -16,7 +16,7 @@ fn hex(values: &[f32]) -> String {
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect();
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 
 fn random_values(seed: &mut u32, count: usize) -> Result<Vec<f32>> {

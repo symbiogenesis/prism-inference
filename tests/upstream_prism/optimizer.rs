@@ -45,7 +45,7 @@ fn float_hex(values: &[f32]) -> String {
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect();
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 fn floats(value: &Value) -> Result<Vec<f32>> {
     let hex = field(value, "DataHex")?
@@ -59,7 +59,7 @@ fn floats(value: &Value) -> Result<Vec<f32>> {
     {
         return Err(invalid("optimizer tensor byte encoding invalid"));
     }
-    let bytes = hex::decode(hex)?;
+    let bytes = const_hex::decode(hex)?;
     bytes
         .as_chunks::<4>()
         .0

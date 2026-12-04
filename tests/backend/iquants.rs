@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 fn bytes(value: &Value) -> Result<Vec<u8>> {
-    Ok(hex::decode(value.as_str().ok_or_else(|| {
+    Ok(const_hex::decode(value.as_str().ok_or_else(|| {
         std::io::Error::other("fixture hex missing")
     })?)?)
 }

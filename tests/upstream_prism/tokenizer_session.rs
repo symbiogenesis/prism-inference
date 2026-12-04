@@ -42,7 +42,7 @@ fn handle(value: &Value, key: &str) -> Result<u64> {
         .ok_or_else(|| invalid(format!("Tokenizer production {key} handle missing")))
 }
 fn hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 #[derive(Default)]
 struct ByteCount(usize);

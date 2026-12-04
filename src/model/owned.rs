@@ -194,7 +194,7 @@ impl Model {
         let hasher = output
             .into_inner()
             .map_err(std::io::IntoInnerError::into_error)?;
-        model.identity = hex::encode(hasher.0.finish()?);
+        model.identity = const_hex::encode(hasher.0.finish()?);
         Ok(model)
     }
 

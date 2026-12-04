@@ -1653,7 +1653,7 @@ fn execute_op(op: ValidatedOp) -> Result<Value> {
                 };
             Ok(json!({
                 "ReturnCode": return_code,
-                "BufferHex": hex::encode(buffer),
+                "BufferHex": const_hex::encode(buffer),
             }))
         }
         ValidatedOp::CommonRender {

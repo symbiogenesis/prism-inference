@@ -640,7 +640,7 @@ mod client {
         let result = (|| -> Result<()> {
             let bytes = tokenizer_fixture()?;
             fs::write(&path, &bytes)?;
-            let hash = hex::encode(bonsai_native_hash::hash_bytes(&bytes)?);
+            let hash = const_hex::encode(bonsai_native_hash::hash_bytes(&bytes)?);
             let session =
                 TokenizationSession::load(&path, u64::try_from(bytes.len())?, &hash, 16 * 1024)?;
             fs::remove_file(&path)?;

@@ -212,7 +212,7 @@ fn unhex(value: &Value, expected: usize) -> Result<Vec<u8>> {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
         "codec DataHex must use lowercase hexadecimal",
     )?;
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 
 fn decode_floats(value: &Value, count: usize) -> Result<Vec<f32>> {
@@ -237,7 +237,7 @@ fn encode_floats(values: &[f32]) -> Result<String> {
         require(value.is_finite(), "codec float output must be finite")?;
         raw.extend(value.to_le_bytes());
     }
-    Ok(hex::encode(raw))
+    Ok(const_hex::encode(raw))
 }
 
 fn extent(id: usize, count: usize) -> Result<usize> {
@@ -385,7 +385,7 @@ fn execute_operation(op: ValidatedOp) -> Result<Value> {
         ValidatedOp::Quantize { type_id, input, .. } => {
             let packed = quantize_row(type_id, &input)?;
             require(packed.len() <= MAX_BYTES, "codec output exceeds byte bound")?;
-            Ok(json!({"DataHex": hex::encode(packed)}))
+            Ok(json!({"DataHex": const_hex::encode(packed)}))
         }
         ValidatedOp::Dequantize {
             type_id,
@@ -403,7 +403,7 @@ fn execute_operation(op: ValidatedOp) -> Result<Value> {
         } => {
             let dot = vec_dot_row(type_id, count, &weights, &activations)?;
             require(dot.is_finite(), "codec dot output must be finite")?;
-            Ok(json!({"DataHex": hex::encode(dot.to_le_bytes())}))
+            Ok(json!({"DataHex": const_hex::encode(dot.to_le_bytes())}))
         }
     }
 }
@@ -7844,7 +7844,7 @@ mod tests {
     }
 
     fn floats_hex(values: &[f32]) -> String {
-        hex::encode(
+        const_hex::encode(
             values
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
@@ -8042,7 +8042,7 @@ mod tests {
                 "Kind": "codec-dequantize",
                 "TypeId": 143,
                 "Count": 128,
-                "DataHex": hex::encode(block)
+                "DataHex": const_hex::encode(block)
             })))?;
             let hex_out = decoded["Results"][0]["DataHex"]
                 .as_str()
@@ -8090,7 +8090,7 @@ mod tests {
                 "WeightsHex": q_hex,
                 "ActivationsHex": act_hex
             })))?;
-            let dot_bytes = hex::decode(
+            let dot_bytes = const_hex::decode(
                 dot["Results"][0]["DataHex"]
                     .as_str()
                     .ok_or_else(|| invalid("missing dot hex"))?,
@@ -8105,7 +8105,7 @@ mod tests {
             } else {
                 block[..2].copy_from_slice(&0x3c00_u16.to_le_bytes());
             }
-            let w_hex = hex::encode(block);
+            let w_hex = const_hex::encode(block);
             let dec = execute(&wrap(&json!({
                 "Kind": "codec-dequantize",
                 "TypeId": id,

@@ -1259,7 +1259,7 @@ fn execute_remote_operation(operation: &Value) -> Result<Value> {
     match fetch_http(url, &headers, timeout_seconds, max_size) {
         Ok((status_code, body)) => Ok(json!({
             "HttpCode": status_code,
-            "BodyHex": hex::encode(body),
+            "BodyHex": const_hex::encode(body),
             "Exception": Value::Null,
         })),
         Err(message) => Ok(json!({
@@ -1402,15 +1402,18 @@ mod tests {
         }
         let results = array(&response["Results"])?;
         assert_eq!(results[0]["HttpCode"], 200);
-        assert_eq!(results[0]["BodyHex"], hex::encode(b"hello llama.cpp!"));
+        assert_eq!(
+            results[0]["BodyHex"],
+            const_hex::encode(b"hello llama.cpp!")
+        );
         assert!(results[0]["Exception"].is_null());
 
         assert_eq!(results[1]["HttpCode"], 404);
-        assert_eq!(results[1]["BodyHex"], hex::encode(b"missing"));
+        assert_eq!(results[1]["BodyHex"], const_hex::encode(b"missing"));
         assert!(results[1]["Exception"].is_null());
 
         assert_eq!(results[2]["HttpCode"], 200);
-        assert_eq!(results[2]["BodyHex"], hex::encode(b"llama.cpp"));
+        assert_eq!(results[2]["BodyHex"], const_hex::encode(b"llama.cpp"));
         assert!(results[2]["Exception"].is_null());
 
         assert!(results[3]["HttpCode"].is_null());
@@ -1441,7 +1444,7 @@ mod tests {
         assert_eq!(redir_response["Results"][0]["HttpCode"], 200);
         assert_eq!(
             redir_response["Results"][0]["BodyHex"],
-            hex::encode(b"redirected")
+            const_hex::encode(b"redirected")
         );
         Ok(())
     }

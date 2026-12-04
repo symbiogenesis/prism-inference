@@ -136,7 +136,7 @@ fn string_metadata(bytes: &mut Vec<u8>, key: &str, value: &str) -> Result<()> {
     text(bytes, value)
 }
 fn sha(bytes: &[u8]) -> Result<String> {
-    Ok(hex::encode(bonsai_native_hash::hash_bytes(bytes)?))
+    Ok(const_hex::encode(bonsai_native_hash::hash_bytes(bytes)?))
 }
 
 #[test]

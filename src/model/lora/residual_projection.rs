@@ -406,13 +406,13 @@ impl ResidualProjection {
 
         let mut raw_hasher = bonsai_native_hash::Hasher::new()?;
         raw_hasher.update(bytes)?;
-        let raw_sha256 = hex::encode(raw_hasher.finish()?);
+        let raw_sha256 = const_hex::encode(raw_hasher.finish()?);
 
         let mut id_hasher = bonsai_native_hash::Hasher::new()?;
         hash_len_bytes(&mut id_hasher, IDENTITY_DOMAIN)?;
         id_hasher.update(&u64::try_from(expected_dim)?.to_le_bytes())?;
         hash_len_bytes(&mut id_hasher, bytes)?;
-        let execution_identity = hex::encode(id_hasher.finish()?);
+        let execution_identity = const_hex::encode(id_hasher.finish()?);
 
         Ok(Self {
             payload: Payload::SingleV1 {

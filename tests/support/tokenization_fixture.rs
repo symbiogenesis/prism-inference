@@ -87,7 +87,7 @@ pub(crate) fn model_bytes(vocab_size: u64, eos: u32, pre: &str) -> Result<Vec<u8
 }
 
 pub(crate) fn sha256(bytes: &[u8]) -> Result<String> {
-    Ok(hex::encode(bonsai_native_hash::hash_bytes(bytes)?))
+    Ok(const_hex::encode(bonsai_native_hash::hash_bytes(bytes)?))
 }
 
 fn u32_bytes(bytes: &mut Vec<u8>, value: u32) {

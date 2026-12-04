@@ -13,7 +13,7 @@ categories = ["command-line-utilities", "development-tools::testing"]
 
 [dependencies]
 bonsai-native-hash.workspace = true
-hex.workspace = true
+const-hex.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 

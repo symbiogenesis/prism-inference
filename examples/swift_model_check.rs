@@ -723,7 +723,7 @@ fn hash_adapter_file(path: &Path) -> Result<(u64, String)> {
             "multi-rank adapter byte length changed during hashing",
         ));
     }
-    Ok((read_bytes, hex::encode(hasher.finish()?)))
+    Ok((read_bytes, const_hex::encode(hasher.finish()?)))
 }
 
 fn select_representation(arguments: &mut Vec<String>) -> Result<Representation> {
@@ -1269,7 +1269,7 @@ fn residual_capture(
     let bytes = capture.to_bytes()?;
     let mut hasher = Hasher::new()?;
     hasher.update(&bytes)?;
-    let sha256 = hex::encode(hasher.finish()?);
+    let sha256 = const_hex::encode(hasher.finish()?);
     write_bytes_atomic(&output_path, &bytes)?;
 
     let mut layer_l2_norms = Vec::with_capacity(layer_indices.len());
@@ -1406,7 +1406,7 @@ fn hash_f32_le(values: &[f32]) -> Result<(usize, String)> {
     for value in values {
         hash.update(&value.to_le_bytes())?;
     }
-    let sha256 = hex::encode(hash.finish()?);
+    let sha256 = const_hex::encode(hash.finish()?);
     Ok((bytes, sha256))
 }
 
@@ -1626,7 +1626,7 @@ mod tests {
         assert_eq!(metadata["name"], "logits-7.f32le");
         assert_eq!(metadata["bytes"], 8);
         let expected_bytes = [0_u8, 0, 128, 63, 0, 0, 0, 191];
-        let expected_sha256 = hex::encode(bonsai_native_hash::hash_bytes(&expected_bytes)?);
+        let expected_sha256 = const_hex::encode(bonsai_native_hash::hash_bytes(&expected_bytes)?);
         assert_eq!(metadata["sha256"], expected_sha256);
         let serialized = serde_json::to_string(&metadata)?;
         assert!(!serialized.contains('\\'));

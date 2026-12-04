@@ -30,10 +30,10 @@ fn decode_hex(value: &Value) -> Result<Vec<u8>> {
                     .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
         })
         .ok_or_else(|| invalid("LoRA token-piece extent differs"))?;
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 fn encoded_bytes(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 fn merged(
     engine: &Engine,

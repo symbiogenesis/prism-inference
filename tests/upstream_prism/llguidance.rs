@@ -21,7 +21,7 @@ fn text<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or_else(|| invalid(format!("LLG {name} must be text")))
 }
 fn hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 fn call(client: &Client, value: Value) -> Result<Value> {
     let reply = client.call(0, value, None)?;

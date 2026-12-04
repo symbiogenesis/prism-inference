@@ -399,7 +399,7 @@ pub fn attention_cache_key(
     let digest = hasher
         .finish()
         .map_err(|err| Error::InvalidInput(err.to_string()))?;
-    Ok(hex::encode(digest))
+    Ok(const_hex::encode(digest))
 }
 
 /// Safe CPU reference implementation following Prism's `softmax_round_f16` contract.

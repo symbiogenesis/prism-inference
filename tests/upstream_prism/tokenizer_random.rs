@@ -80,7 +80,7 @@ const fn generator_name(kind: Kind) -> &'static str {
     }
 }
 fn hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 fn unhex(value: &Value) -> Result<Vec<u8>> {
     let text = value
@@ -89,7 +89,7 @@ fn unhex(value: &Value) -> Result<Vec<u8>> {
     if text.len() % 2 != 0 || text.len() > 2 * 1024 * 1024 {
         return Err(invalid("Tokenizer native text extent malformed"));
     }
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 fn observations(value: &Value, count: usize) -> Result<Vec<Result<&Value>>> {
     let object = value

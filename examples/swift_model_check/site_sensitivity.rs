@@ -222,7 +222,7 @@ fn prompt_tokens_sha256(tokens: &[u32]) -> Result<String> {
     for &token in tokens {
         hasher.update(&token.to_le_bytes())?;
     }
-    Ok(hex::encode(hasher.finish()?))
+    Ok(const_hex::encode(hasher.finish()?))
 }
 
 fn write_create_new_atomic(output_path: &Path, bytes: &[u8]) -> Result<()> {

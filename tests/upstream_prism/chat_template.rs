@@ -29,7 +29,7 @@ fn decoded(value: &Value) -> Result<Vec<u8>> {
     {
         return Err(invalid("chat buffer must be lowercase hex"));
     }
-    Ok(hex::decode(raw)?)
+    Ok(const_hex::decode(raw)?)
 }
 fn legacy(value: &Value, capacity: usize) -> Result<Option<Vec<u8>>> {
     let count = value["ReturnCode"]
@@ -125,7 +125,7 @@ pub(super) fn execute(request: &Value) -> Result<Option<Value>> {
                 }
                 Err(_) => -1,
             };
-            let buffer_hex = hex::encode(&bytes);
+            let buffer_hex = const_hex::encode(&bytes);
             results.push(json!({"ReturnCode":code,"BufferHex":buffer_hex}));
             continue;
         }

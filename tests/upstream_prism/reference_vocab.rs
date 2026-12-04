@@ -185,7 +185,7 @@ fn run_worker(
             if bytes.len() > MAX_DETOKENIZED_BYTES {
                 return Err(invalid("vocabulary detokenized bytes exceed bound"));
             }
-            Some(hex::encode(bytes))
+            Some(const_hex::encode(bytes))
         } else {
             None
         };
@@ -543,7 +543,7 @@ mod tests {
         assert_eq!(r["Workers"][0]["Results"][1]["Tokens"], json!([7]));
         assert_eq!(
             r["Workers"][0]["Results"][1]["TextHex"],
-            hex::encode(b"foobar")
+            const_hex::encode(b"foobar")
         );
         assert_eq!(r["Workers"][1]["Results"][0], json!({}));
 

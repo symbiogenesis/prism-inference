@@ -106,7 +106,7 @@ fn array(value: &Value) -> Result<&[Value]> {
         .ok_or_else(|| invalid("graph response must be an array"))
 }
 fn hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 fn unhex(value: &str) -> Result<Vec<u8>> {
     if value.len() > 16 * 1024 * 1024
@@ -115,7 +115,7 @@ fn unhex(value: &str) -> Result<Vec<u8>> {
     {
         return Err(invalid("invalid graph output hex extent/digits"));
     }
-    Ok(hex::decode(value)?)
+    Ok(const_hex::decode(value)?)
 }
 fn half(bits: u16) -> f32 {
     let exponent = i32::from((bits >> 10) & 31);

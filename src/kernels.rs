@@ -6184,7 +6184,7 @@ mod tests {
         let fixture = include_bytes!("../tests/fixtures/swift-q8-parity.bin");
         let provenance: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/swift-q8-parity.json"))?;
-        let hash = hex::encode(bonsai_native_hash::hash_bytes(fixture)?);
+        let hash = const_hex::encode(bonsai_native_hash::hash_bytes(fixture)?);
         assert_eq!(Some(hash.as_str()), provenance["fixture_sha256"].as_str());
         assert_eq!(fixture.len(), 420);
         assert_eq!(
@@ -6260,7 +6260,7 @@ mod tests {
         let fixture = include_bytes!("../tests/fixtures/swift-q8k-parity.bin");
         let provenance: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/swift-q8k-parity.json"))?;
-        let hash = hex::encode(bonsai_native_hash::hash_bytes(fixture)?);
+        let hash = const_hex::encode(bonsai_native_hash::hash_bytes(fixture)?);
         assert_eq!(Some(hash.as_str()), provenance["fixture_sha256"].as_str());
         assert_eq!(fixture.len(), 584);
         assert_eq!(
@@ -6359,7 +6359,7 @@ mod tests {
         let fixture = include_bytes!("../tests/fixtures/swift-ptq1-dot-parity.bin");
         let provenance: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/swift-ptq1-dot-parity.json"))?;
-        let hash = hex::encode(bonsai_native_hash::hash_bytes(fixture)?);
+        let hash = const_hex::encode(bonsai_native_hash::hash_bytes(fixture)?);
         assert_eq!(Some(hash.as_str()), provenance["fixture_sha256"].as_str());
         assert_eq!(fixture.len(), 508);
         assert_eq!(

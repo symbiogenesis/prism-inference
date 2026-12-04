@@ -67,7 +67,7 @@ fn verify_artifact(path: &Path, length: u64, sha256: &str) -> Result<()> {
         verify(total <= length, "model artifact grew while hashing")?;
         hash.update(&buffer[..count])?;
     }
-    let actual = hex::encode(hash.finish()?);
+    let actual = const_hex::encode(hash.finish()?);
     verify(
         total == length && actual == sha256,
         "model artifact SHA-256 differs from its lock",

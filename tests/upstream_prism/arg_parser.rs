@@ -318,7 +318,7 @@ fn body(value: &Value) -> Result<Option<Vec<u8>>> {
     {
         return Err(invalid("invalid remote content hex digit"));
     }
-    let bytes = hex::decode(hex)?;
+    let bytes = const_hex::decode(hex)?;
     Ok(Some(bytes))
 }
 fn download_checks(results: &[Value], checks: &mut Checks) -> Result<()> {

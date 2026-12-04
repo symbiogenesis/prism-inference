@@ -113,7 +113,7 @@ pub(super) fn metadata(path: &Path) -> Result<Metadata> {
         }
         hash.update(&buffer[..count])?;
     }
-    let digest = hex::encode(hash.finish()?);
+    let digest = const_hex::encode(hash.finish()?);
     bonsai_gguf::read_vocabulary(path, bytes, &digest, 128 * 1024 * 1024)
 }
 
@@ -155,7 +155,7 @@ fn encode(objects: &Objects, input: &Value) -> Result<Vec<u32>> {
 
 fn detokenize(objects: &Objects, tokens: &[u32]) -> Result<String> {
     let bytes = objects.tokenizer.decode(tokens, false, true)?;
-    Ok(hex::encode(bytes))
+    Ok(const_hex::encode(bytes))
 }
 fn worker(
     objects: &Objects,

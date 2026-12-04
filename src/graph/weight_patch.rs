@@ -36,7 +36,7 @@ pub use compacted_json::{
 
 pub(super) fn push_sha256_hex(hash: Hasher, target: &mut String) -> Result<()> {
     let mut hex_bytes = [0_u8; 64];
-    hex::encode_to_slice(hash.finish()?, &mut hex_bytes)
+    const_hex::encode_to_slice(hash.finish()?, &mut hex_bytes)
         .map_err(|_| invalid("sha256 hex digest length mismatch"))?;
     target.try_reserve_exact(hex_bytes.len())?;
     for byte in hex_bytes {

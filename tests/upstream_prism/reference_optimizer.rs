@@ -149,7 +149,7 @@ fn unhex_bytes(value: &Value) -> Result<Vec<u8>> {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "optimizer hex payload is invalid",
     )?;
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 
 fn unhex_f32(value: &Value) -> Result<Vec<f32>> {
@@ -176,7 +176,7 @@ fn hex_f32(values: &[f32]) -> Result<String> {
     for &value in values {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
-    Ok(hex::encode(bytes))
+    Ok(const_hex::encode(bytes))
 }
 
 #[derive(Clone)]
@@ -2325,7 +2325,7 @@ mod tests {
         for &val in values {
             bytes.extend_from_slice(&val.to_le_bytes());
         }
-        hex::encode(bytes)
+        const_hex::encode(bytes)
     }
 
     #[test]

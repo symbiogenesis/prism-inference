@@ -14,7 +14,7 @@ pub(super) fn hash_bytes(data: &[u8]) -> Result<String> {
     Ok(encoded_hash(&bonsai_native_hash::hash_bytes(data)?))
 }
 fn encoded_hash(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 pub(super) fn digest(path: &Path) -> Result<(u64, String)> {
     let mut input = File::open(path)?;

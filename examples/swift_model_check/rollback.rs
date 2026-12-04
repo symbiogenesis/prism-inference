@@ -116,7 +116,7 @@ fn recorded_file(path: &Path, values: usize) -> Result<CaptureFile> {
             .to_owned(),
         values,
         bytes,
-        sha256: hex::encode(digest.finish()?),
+        sha256: const_hex::encode(digest.finish()?),
     })
 }
 

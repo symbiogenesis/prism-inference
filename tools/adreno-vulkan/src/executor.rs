@@ -797,7 +797,7 @@ impl ProjectionPipelines {
             .map_err(|err| Error::InvalidInput(err.to_string()))?;
 
         Ok(PreparedProjectionShaders {
-            digest_sha256: hex::encode(digest_bytes),
+            digest_sha256: const_hex::encode(digest_bytes),
             modules,
         })
     }

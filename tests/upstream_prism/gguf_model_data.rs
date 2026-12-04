@@ -653,7 +653,7 @@ impl<'a> Frozen<'a> {
             return Err(invalid("metadata artifact length mismatch"));
         }
         let hash = bonsai_native_hash::hash_bytes(&bytes)?;
-        let actual = hex::encode(hash);
+        let actual = const_hex::encode(hash);
         if actual != digest.to_ascii_lowercase() {
             return Err(invalid("metadata artifact SHA256 mismatch"));
         }

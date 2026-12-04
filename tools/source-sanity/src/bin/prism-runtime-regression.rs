@@ -99,7 +99,7 @@ fn sha256(path: &Path) -> Result<String> {
     let length = file.metadata()?.len();
     let mut scratch = vec![0; 64 * 1024];
     let digest = bonsai_native_hash::hash_reader(&mut file, length, &mut scratch, &mut || Ok(()))?;
-    Ok(hex::encode(digest))
+    Ok(const_hex::encode(digest))
 }
 
 type CaseOutcome = (usize, std::result::Result<Value, String>);

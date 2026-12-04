@@ -453,7 +453,7 @@ impl MultiRankAdapter {
                 hasher.update(&u64::try_from(group)?.to_le_bytes())?;
             }
         }
-        Ok(hex::encode(hasher.finish()?))
+        Ok(const_hex::encode(hasher.finish()?))
     }
 
     /// Configured global `adapter.lora.alpha` value.
@@ -1368,7 +1368,7 @@ fn compute_execution_identity(
         hash_len_bytes(&mut hasher, b"compacted-ffn-plan-v1")?;
         hash_len_bytes(&mut hasher, plan_identity.as_bytes())?;
     }
-    Ok(hex::encode(hasher.finish()?))
+    Ok(const_hex::encode(hasher.finish()?))
 }
 
 #[cfg(test)]

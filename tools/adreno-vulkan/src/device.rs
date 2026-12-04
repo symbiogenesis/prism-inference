@@ -447,7 +447,7 @@ impl CommandBatchRecorder {
         let digest = hasher
             .finish()
             .map_err(|err| Error::InvalidInput(err.to_string()))?;
-        Ok(hex::encode(digest))
+        Ok(const_hex::encode(digest))
     }
 }
 

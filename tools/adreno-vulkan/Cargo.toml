@@ -14,7 +14,7 @@ categories = ["hardware-support"]
 prism-inference = { path = "../..", default-features = false }
 bonsai-ternary.workspace = true
 bonsai-native-hash.workspace = true
-hex.workspace = true
+const-hex.workspace = true
 ash.workspace = true
 
 [target.'cfg(windows)'.dependencies]

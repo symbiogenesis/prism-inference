@@ -60,7 +60,7 @@ fn flag(v: &Value, k: &str) -> Result<bool> {
         .ok_or_else(|| invalid(format!("backend sampler {k} boolean required")))
 }
 fn hex(v: &[u8]) -> String {
-    hex::encode(v)
+    const_hex::encode(v)
 }
 fn f32s(bytes: &[u8]) -> Result<Vec<f32>> {
     verify(

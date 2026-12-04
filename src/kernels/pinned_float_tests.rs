@@ -95,7 +95,7 @@ fn aligned_pinned_float_projections_match_native_without_changing_generic_or_bf1
         "701b354a38b25e5c6dc57a1559f71cd26b2d0f8d69c1576a0e77a59a4273d2ab"
     );
     assert_eq!(bytes.len(), capture.fixture_bytes);
-    let hash = hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
+    let hash = const_hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
     assert_eq!(hash, capture.fixture_sha256);
     assert_eq!(
         hash,

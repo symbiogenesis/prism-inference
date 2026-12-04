@@ -28,7 +28,7 @@ fn bytes(value: &Value) -> Result<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return Err(std::io::Error::other("IQ encoder fixture hex is truncated").into());
     }
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 
 fn floats(value: &Value) -> Result<Vec<f32>> {

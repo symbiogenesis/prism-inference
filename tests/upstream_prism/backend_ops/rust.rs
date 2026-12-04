@@ -39,14 +39,14 @@ fn real(value: &Value) -> Result<f32> {
     Ok(value)
 }
 fn hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 fn unhex(value: &Value) -> Result<Vec<u8>> {
     let text = text(value)?;
     if text.len() > 128 * 1024 * 1024 || !text.len().is_multiple_of(2) {
         return Err(invalid("Rust graph hexadecimal extent differs"));
     }
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 fn kind(value: &Value) -> Result<i32> {
     match text(value)? {

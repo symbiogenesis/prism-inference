@@ -91,7 +91,9 @@ impl Artifact {
     }
 
     fn hash(&self) -> Result<String> {
-        Ok(hex::encode(bonsai_native_hash::hash_bytes(&self.bytes)?))
+        Ok(const_hex::encode(bonsai_native_hash::hash_bytes(
+            &self.bytes,
+        )?))
     }
 
     fn load(&self) -> Result<TextOutputSession> {

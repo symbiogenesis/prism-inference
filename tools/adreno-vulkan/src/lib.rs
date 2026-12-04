@@ -330,7 +330,7 @@ impl VulkanDeviceCapabilities {
         let digest = hasher
             .finish()
             .map_err(|err| Error::InvalidInput(err.to_string()))?;
-        self.identity_sha256 = hex::encode(digest);
+        self.identity_sha256 = const_hex::encode(digest);
         Ok(())
     }
 }

@@ -400,7 +400,7 @@ fn merge_partition_reports(request: &Value) -> Result<Value> {
         let bytes = inputs.read_artifact(&directory.join("receipt.json"), RECEIPT_LIMIT)?;
         let receipt = parse_json_artifact(&bytes)?;
         validate_receipt(&receipt, request, index)?;
-        let digest = hex::encode(hash_bytes(&bytes).map_err(|error| error.to_string())?);
+        let digest = const_hex::encode(hash_bytes(&bytes).map_err(|error| error.to_string())?);
         let expected: BTreeSet<_> = ids
             .iter()
             .copied()

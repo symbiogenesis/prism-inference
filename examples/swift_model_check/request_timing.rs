@@ -101,7 +101,7 @@ pub(super) fn check_deadline(deadline: Instant) -> Result<()> {
 }
 
 fn encode_digest(digest: impl AsRef<[u8]>) -> String {
-    hex::encode(digest)
+    const_hex::encode(digest)
 }
 
 #[expect(

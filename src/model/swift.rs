@@ -1100,7 +1100,7 @@ fn check_integers(metadata: &Metadata, key: &str, expected: &[u64]) -> Result<()
 
 fn digest_matches(digest: [u8; 32], expected_hex: &str) -> bool {
     let mut actual = [0_u8; 64];
-    hex::encode_to_slice(digest, &mut actual).is_ok() && actual == expected_hex.as_bytes()
+    const_hex::encode_to_slice(digest, &mut actual).is_ok() && actual == expected_hex.as_bytes()
 }
 
 fn expected_tensor_spec(
@@ -1956,7 +1956,7 @@ mod tests {
         std::fs::write(&path, &bytes)?;
 
         let expected_bytes = u64::try_from(bytes.len())?;
-        let expected_sha = hex::encode(hash_bytes(&bytes)?);
+        let expected_sha = const_hex::encode(hash_bytes(&bytes)?);
 
         let file = std::fs::File::open(&path)?;
         let mapping = MappedReadOnlyFile::try_map(&file, expected_bytes)?
@@ -2010,7 +2010,7 @@ mod tests {
         dirty[data_offset - 1] = 0xff;
         let dirty_path = dir.join("dirty.gguf");
         std::fs::write(&dirty_path, &dirty)?;
-        let dirty_sha = hex::encode(hash_bytes(&dirty)?);
+        let dirty_sha = const_hex::encode(hash_bytes(&dirty)?);
         let dirty_file = std::fs::File::open(&dirty_path)?;
         let dirty_map = MappedReadOnlyFile::try_map(&dirty_file, expected_bytes)?
             .ok_or_else(|| invalid("expected Windows file mapping"))?;

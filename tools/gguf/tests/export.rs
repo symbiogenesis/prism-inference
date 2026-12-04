@@ -116,7 +116,7 @@ fn scratch() -> Result<ScratchDirectory> {
 }
 
 fn sha(bytes: &[u8]) -> Result<String> {
-    Ok(hex::encode(bonsai_native_hash::hash_bytes(bytes)?))
+    Ok(const_hex::encode(bonsai_native_hash::hash_bytes(bytes)?))
 }
 
 fn convert(source: &Path, output: &Path, bytes: &[u8]) -> Result<serde_json::Value> {

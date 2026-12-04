@@ -81,7 +81,7 @@ fn unhex(text: &str) -> Result<Vec<u8>> {
     {
         return Err(invalid("DSpark log hex digit invalid"));
     }
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 fn verdict(variant: Variant, observed: &Value) -> Result<bool> {
     let loaded = observed["Loaded"]

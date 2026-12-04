@@ -148,7 +148,7 @@ fn parse_selection(arguments: &[String], started: Instant, now: SystemTime) -> R
 }
 
 fn encode_digest(digest: impl AsRef<[u8]>) -> String {
-    hex::encode(digest)
+    const_hex::encode(digest)
 }
 
 fn read_input(path: &Path, deadline: Instant) -> Result<(Vec<u8>, String)> {

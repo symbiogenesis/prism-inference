@@ -46,7 +46,7 @@ impl Artifact {
             bytes.extend(value);
         }
         fs::write(&path, &bytes)?;
-        let hash = hex::encode(bonsai_native_hash::hash_bytes(&bytes)?);
+        let hash = const_hex::encode(bonsai_native_hash::hash_bytes(&bytes)?);
         Ok(Self {
             directory: Some(directory),
             path,
@@ -382,7 +382,7 @@ fn verified_model_rejects_trailing_bytes_gaps_and_dirty_padding() -> Result<()> 
         let path = dir.path().join(name);
         fs::write(&path, bytes)?;
         let len = u64::try_from(bytes.len())?;
-        let hash = hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
+        let hash = const_hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
         assert!(
             VerifiedModel::open(&path, "Stock", len, &hash, 16_384).is_err(),
             "expected VerifiedModel::open to reject {name}"
@@ -399,7 +399,7 @@ fn verified_model_rejects_trailing_bytes_gaps_and_dirty_padding() -> Result<()> 
     let exact = build(&[("w", &[1], 0, 0)], &[], false)?;
     let exact_path = dir.path().join("exact.gguf");
     fs::write(&exact_path, &exact)?;
-    let exact_hash = hex::encode(bonsai_native_hash::hash_bytes(&exact)?);
+    let exact_hash = const_hex::encode(bonsai_native_hash::hash_bytes(&exact)?);
     let _ = VerifiedModel::open(
         &exact_path,
         "Stock",
@@ -411,7 +411,7 @@ fn verified_model_rejects_trailing_bytes_gaps_and_dirty_padding() -> Result<()> 
     let zero_padded = build(&[("w", &[1], 0, 0)], &[0_u8; 28], false)?;
     let padded_path = dir.path().join("padded.gguf");
     fs::write(&padded_path, &zero_padded)?;
-    let padded_hash = hex::encode(bonsai_native_hash::hash_bytes(&zero_padded)?);
+    let padded_hash = const_hex::encode(bonsai_native_hash::hash_bytes(&zero_padded)?);
     let _ = VerifiedModel::open(
         &padded_path,
         "Stock",
@@ -495,7 +495,7 @@ fn verified_model_tight_layout_covers_empty_tensors_first_offset_mid_pad_and_mul
         let path = dir.path().join(name);
         fs::write(&path, bytes)?;
         let len = u64::try_from(bytes.len())?;
-        let hash = hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
+        let hash = const_hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
         let _ = VerifiedModel::open(&path, "Stock", len, &hash, 16_384)?;
         Ok(())
     };
@@ -503,7 +503,7 @@ fn verified_model_tight_layout_covers_empty_tensors_first_offset_mid_pad_and_mul
         let path = dir.path().join(name);
         fs::write(&path, bytes)?;
         let len = u64::try_from(bytes.len())?;
-        let hash = hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
+        let hash = const_hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
         assert!(
             VerifiedModel::open(&path, "Stock", len, &hash, 16_384).is_err(),
             "expected VerifiedModel::open to reject {name}"

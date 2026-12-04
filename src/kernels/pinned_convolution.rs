@@ -1538,7 +1538,7 @@ mod tests {
         let capture: Capture = serde_json::from_str(include_str!(
             "../../tests/fixtures/swift-convolution-native.json"
         ))?;
-        let hash = hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
+        let hash = const_hex::encode(bonsai_native_hash::hash_bytes(bytes)?);
         assert_eq!(bytes.len(), capture.fixture_bytes);
         assert_eq!(hash, capture.fixture_sha256);
         assert_eq!(

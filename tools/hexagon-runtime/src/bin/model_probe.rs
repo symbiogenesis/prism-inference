@@ -425,7 +425,7 @@ fn emit(value: &Value) -> Result<()> {
 }
 
 fn digest(bytes: &[u8]) -> Result<String> {
-    Ok(hex::encode(hash_bytes(bytes)?))
+    Ok(const_hex::encode(hash_bytes(bytes)?))
 }
 
 fn hash_values(hash: &mut Hasher, values: &[f32]) -> Result<()> {
@@ -456,7 +456,7 @@ fn state_digest(graph: &Qwen35) -> Result<String> {
 }
 
 fn hex_digest(hash: Hasher) -> Result<String> {
-    Ok(hex::encode(hash.finish()?))
+    Ok(const_hex::encode(hash.finish()?))
 }
 
 fn logits_digest(logits: &[f32]) -> Result<String> {

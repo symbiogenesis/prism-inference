@@ -2521,7 +2521,7 @@ impl DriverArtifact {
             path: directory.join("fixture.gguf"),
             directory,
             bytes: u64::try_from(bytes.len())?,
-            digest: hex::encode(bonsai_native_hash::hash_bytes(&bytes)?),
+            digest: const_hex::encode(bonsai_native_hash::hash_bytes(&bytes)?),
         };
         std::fs::write(&artifact.path, bytes)?;
         Ok(artifact)

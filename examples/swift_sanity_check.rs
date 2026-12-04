@@ -75,7 +75,7 @@ fn hash_file(path: &Path) -> Result<String> {
         }
         hash.update(&buffer[..count])?;
     }
-    Ok(hex::encode(hash.finish()?))
+    Ok(const_hex::encode(hash.finish()?))
 }
 
 fn normalized(text: &str) -> String {

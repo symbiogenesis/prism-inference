@@ -234,7 +234,7 @@ fn exec_dspark_meta(req: &Value, models: &BTreeMap<u64, Arc<ModelData>>) -> Resu
 }
 
 fn decode_f32_hex(hex_str: &str) -> Result<Vec<f32>> {
-    let bytes = hex::decode(hex_str)?;
+    let bytes = const_hex::decode(hex_str)?;
     if bytes.len() > MAX_CAPTURE_BYTES || !bytes.len().is_multiple_of(4) {
         return Err(invalid("float buffer size invalid"));
     }
@@ -251,7 +251,7 @@ fn encode_f32_hex(values: &[f32]) -> String {
     for &v in values {
         bytes.extend_from_slice(&v.to_le_bytes());
     }
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 
 fn parse_staged(req: &Value) -> Result<DsparkStaged> {

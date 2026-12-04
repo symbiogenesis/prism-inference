@@ -56,7 +56,7 @@ fn runtime_unhex(value: &Value) -> Result<Vec<u8>> {
     {
         return Err(invalid("GGUF hex requires lowercase digits"));
     }
-    Ok(hex::decode(source)?)
+    Ok(const_hex::decode(source)?)
 }
 
 fn runtime_read(bytes: &[u8], mode: &str, load: bool) -> Result<RuntimeContext> {
@@ -978,7 +978,7 @@ fn random_context(seed: u32) -> Result<ContextInput> {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 
 fn fields(value: &Value, names: &[&str]) -> Result<()> {
@@ -1019,7 +1019,7 @@ fn unhex(value: &Value) -> Result<Vec<u8>> {
     {
         return Err(invalid("GGUF byte extent/digits invalid"));
     }
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 fn entry(value: &Value, index: usize) -> Result<Entry> {
     fields(

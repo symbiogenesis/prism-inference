@@ -99,7 +99,7 @@ pub(super) fn metadata(path: &Path, entries: &[Entry], hints: &[(String, u32)]) 
     Ok(())
 }
 pub(super) fn hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 pub(super) fn floats(value: &Value) -> Result<Vec<f32>> {
     let text = value
@@ -113,7 +113,7 @@ pub(super) fn floats(value: &Value) -> Result<Vec<f32>> {
     {
         return Err(invalid("invalid float byte digit"));
     }
-    let raw = hex::decode(text)?;
+    let raw = const_hex::decode(text)?;
     Ok(raw
         .as_chunks::<4>()
         .0

@@ -121,7 +121,7 @@ fn verify_asset(engine: &Engine, asset: &Value) -> Result<std::path::PathBuf> {
         }
         hash.update(&buffer[..count])?;
     }
-    let digest = hex::encode(hash.finish()?);
+    let digest = const_hex::encode(hash.finish()?);
     if digest != text(asset, "Sha256")? {
         return Err(invalid("roundtrip vocabulary digest mismatch"));
     }
@@ -286,7 +286,7 @@ fn restore_utf8_piece_skips(rows: &mut [Row]) -> Result<()> {
             .as_ref()
             .ok_or_else(|| invalid("BPE initial piece missing"))?;
         let encoded = hex(&json!(encoded))?;
-        let bytes = ::hex::decode(&encoded)?;
+        let bytes = const_hex::decode(&encoded)?;
         if std::str::from_utf8(&bytes).is_err() {
             row.skipped = true;
             row.restored_utf8_skip = true;

@@ -23,7 +23,7 @@ fn digest(path: &Path) -> Result<String> {
         }
         hash.update(&block[..n])?;
     }
-    Ok(hex::encode(hash.finish()?))
+    Ok(const_hex::encode(hash.finish()?))
 }
 struct Cursor<'a> {
     bytes: &'a [u8],

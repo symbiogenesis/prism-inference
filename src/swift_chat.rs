@@ -314,7 +314,7 @@ impl SwiftChatSession {
             .get("tokenizer.chat_template")
             .and_then(|value| value.as_str())
             .ok_or_else(|| invalid("Swift chat requires its embedded template"))?;
-        let template_digest = hex::encode(hash_bytes(source.as_bytes())?);
+        let template_digest = const_hex::encode(hash_bytes(source.as_bytes())?);
         if template_digest != TEMPLATE_SHA256 {
             return Err(invalid("Swift embedded chat template identity mismatch"));
         }

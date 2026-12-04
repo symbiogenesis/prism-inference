@@ -56,7 +56,7 @@ fn boolean(value: &Value, key: &str) -> Result<bool> {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 
 fn unhex(value: &Value) -> Result<Vec<u8>> {
@@ -71,7 +71,7 @@ fn unhex(value: &Value) -> Result<Vec<u8>> {
     {
         return Err(invalid("vocabulary hex outside bounds"));
     }
-    Ok(hex::decode(input)?)
+    Ok(const_hex::decode(input)?)
 }
 
 impl ModelSession {

@@ -14,7 +14,7 @@ fn text(output: &mut Vec<u8>, value: &str) -> Result<()> {
 }
 
 fn digest(bytes: &[u8]) -> Result<String> {
-    Ok(hex::encode(bonsai_native_hash::hash_bytes(bytes)?))
+    Ok(const_hex::encode(bonsai_native_hash::hash_bytes(bytes)?))
 }
 
 #[test]

@@ -1078,7 +1078,7 @@ impl VulkanLayerPipelines {
         let digest_bytes = hasher
             .finish()
             .map_err(|err| Error::InvalidInput(err.to_string()))?;
-        let shader_digests_sha256 = hex::encode(digest_bytes);
+        let shader_digests_sha256 = const_hex::encode(digest_bytes);
 
         Ok(PreparedLayerShaders {
             use_sdot,
@@ -1683,7 +1683,7 @@ impl VulkanBatchedCheckpoint {
         let digest = hasher
             .finish()
             .map_err(|err| Error::InvalidInput(err.to_string()))?;
-        Ok(hex::encode(digest))
+        Ok(const_hex::encode(digest))
     }
 }
 
@@ -9245,7 +9245,7 @@ fn prepare_adapters_upload(
     let digest = hasher
         .finish()
         .map_err(|err| Error::InvalidInput(err.to_string()))?;
-    prepared.content_sha256 = hex::encode(digest);
+    prepared.content_sha256 = const_hex::encode(digest);
     Ok(prepared)
 }
 
@@ -10166,7 +10166,7 @@ fn compute_base_provenance(
     let digest = hasher
         .finish()
         .map_err(|err| Error::InvalidInput(err.to_string()))?;
-    Ok(hex::encode(digest))
+    Ok(const_hex::encode(digest))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -10264,7 +10264,7 @@ fn compute_executor_identity(
     let digest = hasher
         .finish()
         .map_err(|err| Error::InvalidInput(err.to_string()))?;
-    Ok(hex::encode(digest))
+    Ok(const_hex::encode(digest))
 }
 
 fn f64_to_f32_ieee(value: f64) -> f32 {

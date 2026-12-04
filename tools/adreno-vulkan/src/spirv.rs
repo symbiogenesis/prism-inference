@@ -2250,7 +2250,7 @@ pub fn shader_digest(words: &[u32]) -> Result<String, Error> {
     let digest = hasher
         .finish()
         .map_err(|err| Error::InvalidInput(err.to_string()))?;
-    Ok(hex::encode(digest))
+    Ok(const_hex::encode(digest))
 }
 
 fn load_u32_at_hw(b: &mut ShaderBuilder, weights_buf: u32, hw_idx: u32) -> u32 {

@@ -14,7 +14,7 @@ fn unhex(value: &Value) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sy
     if !value.len().is_multiple_of(2) {
         return Err("hex fixture length must be even".into());
     }
-    Ok(hex::decode(value)?)
+    Ok(const_hex::decode(value)?)
 }
 
 #[test]

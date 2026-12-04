@@ -140,7 +140,7 @@ fn verify_file(path: &Path, identity: &Value) -> Result<()> {
         }
         hash.update(&buffer[..count])?;
     }
-    let digest = hex::encode(hash.finish()?);
+    let digest = const_hex::encode(hash.finish()?);
     if digest != text(identity, "Sha256")? {
         return Err(invalid(format!(
             "tokenizer asset digest mismatch: {}",

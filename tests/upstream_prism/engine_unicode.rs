@@ -17,7 +17,7 @@ fn bytes(value: &Value) -> Result<Vec<u8>> {
     {
         return Err(invalid("invalid bounded Unicode byte input"));
     }
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 
 fn operation(operation: &Value) -> Result<Value> {

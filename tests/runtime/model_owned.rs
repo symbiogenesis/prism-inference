@@ -53,7 +53,7 @@ impl Drop for Artifact {
 }
 
 fn hash(bytes: &[u8]) -> Result<String> {
-    Ok(hex::encode(bonsai_native_hash::hash_bytes(bytes)?))
+    Ok(const_hex::encode(bonsai_native_hash::hash_bytes(bytes)?))
 }
 
 fn metadata() -> Metadata {

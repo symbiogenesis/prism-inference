@@ -708,7 +708,7 @@ mod tests {
         {
             return Err(invalid("expected lowercase hexadecimal log"));
         }
-        let bytes = hex::decode(hex_str)?;
+        let bytes = const_hex::decode(hex_str)?;
         Ok(String::from_utf8(bytes)?)
     }
 

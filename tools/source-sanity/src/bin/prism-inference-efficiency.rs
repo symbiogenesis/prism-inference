@@ -237,7 +237,7 @@ fn file_sha256(path: &Path, buffer: &mut [u8]) -> Result<String> {
     }
     let digest =
         bonsai_native_hash::hash_reader(&mut file, metadata.len(), buffer, &mut || Ok(()))?;
-    Ok(hex::encode(digest))
+    Ok(const_hex::encode(digest))
 }
 
 fn source_hashes(root: &Path) -> Result<BTreeMap<String, String>> {

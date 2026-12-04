@@ -94,7 +94,7 @@ fn boolean(value: &Value) -> Result<bool> {
         .ok_or_else(|| invalid("codec capability must be boolean"))
 }
 fn hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+    const_hex::encode(bytes)
 }
 fn unhex(value: &Value, expected: usize) -> Result<Vec<u8>> {
     let text = value
@@ -108,7 +108,7 @@ fn unhex(value: &Value, expected: usize) -> Result<Vec<u8>> {
     {
         return Err(invalid("codec DataHex extent or digits mismatch"));
     }
-    Ok(hex::decode(text)?)
+    Ok(const_hex::decode(text)?)
 }
 fn raw(value: &Value, expected: usize) -> Result<Vec<u8>> {
     fields(value, &["DataHex"])?;

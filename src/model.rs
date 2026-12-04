@@ -1438,7 +1438,7 @@ mod tests {
 
         fn sha256_hex(&self) -> Result<String> {
             let digest = bonsai_native_hash::hash_bytes(&self.bytes)?;
-            Ok(hex::encode(digest))
+            Ok(const_hex::encode(digest))
         }
     }
 

@@ -44,7 +44,7 @@ pub(crate) fn finish_sha256_prefixed_hex(
     prefix: &str,
 ) -> Result<String> {
     let mut hex_bytes = [0_u8; 64];
-    hex::encode_to_slice(digest.finish()?, &mut hex_bytes)
+    const_hex::encode_to_slice(digest.finish()?, &mut hex_bytes)
         .map_err(|_| invalid("sha256 hex digest length mismatch"))?;
     let mut identity = String::new();
     identity.try_reserve_exact(prefix.len() + hex_bytes.len())?;

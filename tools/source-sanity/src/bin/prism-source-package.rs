@@ -351,7 +351,7 @@ fn extract_archive(path: &Path, output: &Path, package: &str) -> Result<(u64, St
     if stream.limit() == 0 || seen.is_empty() {
         return Err("Cargo source archive is empty or larger than its stream bound.".into());
     }
-    Ok((length, hex::encode(digest)))
+    Ok((length, const_hex::encode(digest)))
 }
 
 fn normalized_manifest(text: &str, name: &str, version: &str) -> Result<()> {
@@ -554,7 +554,7 @@ mod tests {
             extract_archive(&archive, &output, package)?,
             (
                 u64::try_from(bytes.len())?,
-                hex::encode(bonsai_native_hash::hash_bytes(&bytes)?)
+                const_hex::encode(bonsai_native_hash::hash_bytes(&bytes)?)
             )
         );
         let extracted = fs::read_to_string(output.join(package).join("Cargo.toml"))?;

@@ -98,7 +98,7 @@ fn words(value: &Value) -> Result<Vec<i32>> {
     {
         return Err(invalid("invalid op parameter hex"));
     }
-    let raw = hex::decode(hex)?;
+    let raw = const_hex::decode(hex)?;
     Ok(raw
         .as_chunks::<4>()
         .0

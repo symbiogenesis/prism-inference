@@ -116,7 +116,7 @@ fn decode_hex_bounded(val: &Value) -> Result<Vec<u8>> {
     {
         return Err(invalid("vocab hex must be lowercase hex"));
     }
-    Ok(hex::decode(s)?)
+    Ok(const_hex::decode(s)?)
 }
 
 fn exec_unicode_encode(operation: &Value) -> Result<Value> {
@@ -142,7 +142,7 @@ fn exec_unicode_encode(operation: &Value) -> Result<Value> {
             if returned > MAX_RETURNED_BYTES {
                 return Err(invalid("unicode-encode payload exceeds 4 MiB"));
             }
-            values.push(Value::String(hex::encode(bytes)));
+            values.push(Value::String(const_hex::encode(bytes)));
             errors.push(Value::Null);
         } else {
             values.push(Value::Null);
@@ -314,7 +314,7 @@ fn exec_vocab_detokenize(
                 if returned > MAX_RETURNED_BYTES {
                     return Err(invalid("vocab detokenizer payload exceeds 4 MiB"));
                 }
-                values.push(Value::String(hex::encode(&bytes)));
+                values.push(Value::String(const_hex::encode(&bytes)));
                 errors.push(Value::Null);
             }
             Err(err) => {

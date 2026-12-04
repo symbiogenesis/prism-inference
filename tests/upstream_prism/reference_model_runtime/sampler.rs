@@ -1007,7 +1007,7 @@ pub(super) fn bs_tokenize(operation: &Value, model: &ModelData) -> Result<Value>
     let hex_str = operation["InputHex"]
         .as_str()
         .ok_or_else(|| invalid("bs-tokenize InputHex invalid"))?;
-    let input_bytes = hex::decode(hex_str)?;
+    let input_bytes = const_hex::decode(hex_str)?;
     let capacity = operation["Capacity"]
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
@@ -1060,6 +1060,6 @@ pub(super) fn bs_piece(operation: &Value, model: &ModelData) -> Result<Value> {
     };
     Ok(json!({
         "ReturnCode": ret,
-        "BackingHex": hex::encode(&backing),
+        "BackingHex": const_hex::encode(&backing),
     }))
 }

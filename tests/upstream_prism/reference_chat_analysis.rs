@@ -474,7 +474,7 @@ fn encode_bounded_hex(bytes: &[u8]) -> std::result::Result<String, String> {
     if bytes.len() > MAX_OUTPUT_BYTES {
         return Err("chat observation output exceeds 1MiB".to_owned());
     }
-    Ok(hex::encode(bytes))
+    Ok(const_hex::encode(bytes))
 }
 
 fn caps_json(caps: TemplateCaps) -> Value {
@@ -804,7 +804,10 @@ mod tests {
         assert_eq!(trace[0]["Caps"]["supports_system_role"], true);
         assert_eq!(trace[3]["Diff"]["PrefixHex"], trace[1]["RenderedHex"]);
         assert_eq!(trace[3]["Diff"]["LeftHex"], "");
-        assert_eq!(trace[3]["Diff"]["RightHex"], hex::encode("<|assistant|>"));
+        assert_eq!(
+            trace[3]["Diff"]["RightHex"],
+            const_hex::encode("<|assistant|>")
+        );
         // Probe checks enable_thinking & reasoning_content were used while unused_var stayed unused.
         let vars = trace[4]["Variables"]
             .as_array()

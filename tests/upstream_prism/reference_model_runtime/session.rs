@@ -771,7 +771,7 @@ fn exec_token_info(contexts: &BTreeMap<u64, ContextState>, op_val: &Value) -> Re
     let piece = ctx.model.vocab.token_to_piece(tok, 0, special)?;
     let eog = ctx.model.vocab.is_eog(tok);
     Ok(json!({
-        "PieceHex": hex::encode(&piece),
+        "PieceHex": const_hex::encode(&piece),
         "Eog": eog,
         "Piece": String::from_utf8_lossy(&piece),
     }))
@@ -997,7 +997,7 @@ fn exec_state_get(guard: &mut SessionTables, op_val: &Value) -> Result<Value> {
     let bid = guard.alloc_id();
     let size = bytes.len();
     let hex_str = if ret_data {
-        Value::String(hex::encode(&bytes))
+        Value::String(const_hex::encode(&bytes))
     } else {
         Value::Null
     };
@@ -1101,7 +1101,7 @@ fn exec_kv_center_write(op_val: &Value, session_dir: &Path) -> Result<Value> {
         let idx = layer["Index"]
             .as_u64()
             .ok_or_else(|| invalid("layer index"))?;
-        let bytes = hex::decode(
+        let bytes = const_hex::decode(
             layer["BiasHex"]
                 .as_str()
                 .ok_or_else(|| invalid("BiasHex missing"))?,

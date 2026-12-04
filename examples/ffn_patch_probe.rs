@@ -186,7 +186,8 @@ fn hash_file(path: &Path, deadline: &Deadline) -> Result<String> {
 
 fn encode_digest(bytes: [u8; 32]) -> Result<String> {
     let mut hex_bytes = [0_u8; 64];
-    hex::encode_to_slice(bytes, &mut hex_bytes).map_err(|_| reject("sha256 digest length"))?;
+    const_hex::encode_to_slice(bytes, &mut hex_bytes)
+        .map_err(|_| reject("sha256 digest length"))?;
     let mut result = String::new();
     result.try_reserve_exact(hex_bytes.len())?;
     for byte in hex_bytes {

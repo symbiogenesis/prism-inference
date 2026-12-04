@@ -5,7 +5,10 @@
 //! layered drivers, queries full Adreno compute capabilities, inserts explicit pipeline
 //! barriers, and latches unrecoverable faults with uncertain-buffer retention until teardown.
 
-use std::collections::{BTreeSet, HashMap};
+#[cfg(windows)]
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+#[cfg(windows)]
 use std::ffi::CStr;
 use std::ops::Range;
 use std::ptr::{NonNull, null_mut};
@@ -23,6 +26,7 @@ use crate::{
 static QGLC_PIPELINE_COMPILE_LOCK: Mutex<()> = Mutex::new(());
 
 const FENCE_TIMEOUT_NS: u64 = 5_000_000_000;
+#[cfg(any(windows, test))]
 const QUALCOMM_VENDOR_ID: u32 = 0x5143;
 const PIPELINE_CACHE_ENVELOPE_MAGIC: &[u8; 8] = b"BSVKPC01";
 const PIPELINE_CACHE_HASH_DOMAIN: &[u8] = b"bonsai-vk-pipeline-cache-envelope-v1:";
@@ -3709,6 +3713,7 @@ fn find_memory_type(
     None
 }
 
+#[cfg(windows)]
 fn cstr_to_string_lossy(raw: &[std::ffi::c_char]) -> Result<String, Error> {
     // SAFETY: Physical device fixed-size char arrays are NUL-terminated ASCII/UTF-8 by spec; slice bounds match `raw`.
     let bytes: &[u8] = unsafe { slice::from_raw_parts(raw.as_ptr().cast::<u8>(), raw.len()) };
@@ -3756,10 +3761,12 @@ type SelectedAdapter = (
     u64,
 );
 
+#[cfg(any(windows, test))]
 fn is_adreno_6xx_device_name(name: &str) -> bool {
     name.contains("Adreno (TM) 6") || name.contains("Adreno(TM) 6") || name.contains("Adreno 6")
 }
 
+#[cfg(any(windows, test))]
 const fn effective_integer_dot_product(is_adreno_6xx: bool, reported: bool) -> bool {
     reported && !is_adreno_6xx
 }

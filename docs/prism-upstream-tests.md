@@ -170,10 +170,15 @@ both complete token-ID sequences from the publisher's
 [chat encoding example](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/README-tokenizer.md#chat-encoding)
 and the four boundary IDs from its
 [tokenizer configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/tokenizer_config.json).
-The `qwen4_reference` integration tests replay those IDs through a vocabulary
-containing just their published pieces and exercise Prism's literal and parsed
-special-input handling. Both ID sequences decode to the same bytes. A future
-native encoder must produce `reference_ids` from the fixture's chat input.
+The `qwen4_reference` integration tests replay both sequences through the
+published pieces and encode the fixture's input turn through
+`tokenizer::gguf::qwen4::Qwen4ChatTokenizer`. The encoder validates the `qwen4`
+GGUF tokenizer metadata and assembles the plain-text protocol directly as IDs.
+It emits the fixture's `reference_ids` with literal user content and a separate
+assistant reasoning delimiter. The reduced vocabulary uses the published
+output IDs, single-byte tokens and synthetic intermediate ranks for `Reasoning`.
+Full-vocabulary, release-artifact and model execution acceptance require their
+own exact inputs.
 
 Full catalogs and benchmarks remain CI-only. A focused policy check is:
 

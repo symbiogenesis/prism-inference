@@ -19,6 +19,8 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 #[path = "gguf_normalizer.rs"]
 mod normalizer;
 use normalizer::NormalizationMap;
+#[path = "qwen4.rs"]
+pub mod qwen4;
 
 use crate::pretokenizer::Qwen35PreTokenizer;
 use crate::vocabulary::{
@@ -317,6 +319,10 @@ impl GgufTokenizer {
         } else {
             text(metadata, "pre").unwrap_or("default")
         };
+        let qwen4 = pretokenizer_name == "qwen4";
+        if qwen4 && (tokenizer_model != "gpt2" || count != qwen4::VOCAB_SIZE) {
+            return Err(invalid("Qwen 4 requires a GPT-2 vocabulary of 248320 IDs"));
+        }
         if count == 0 || count > MAX_VOCABULARY_TOKENS {
             return Err(invalid("tokenizer vocabulary count exceeds bound"));
         }
@@ -367,8 +373,16 @@ impl GgufTokenizer {
             raw.try_reserve_exact(count)?;
         }
         for (index, token) in tokens.iter().enumerate() {
+            if qwen4 {
+                qwen4::validate_token(index, token, types[index])?;
+                if types[index] != 1 {
+                    continue;
+                }
+            }
             let token_id = u32::try_from(index)?;
-            lookup.insert(token.clone(), token_id);
+            if lookup.insert(token.clone(), token_id).is_some() && qwen4 {
+                return Err(invalid("Qwen 4 has duplicate ordinary token bytes"));
+            }
             if indexed {
                 raw.push(if family == Family::Rwkv {
                     unescape_rwkv(token)?
@@ -404,7 +418,7 @@ impl GgufTokenizer {
             Vec::new()
         };
         let mut ranks = HashMap::new();
-        if family == Family::Bpe {
+        if family == Family::Bpe && !qwen4 {
             let Some(MetadataArray::String(merges)) = metadata
                 .get("tokenizer.ggml.merges")
                 .and_then(MetadataValue::as_array)
@@ -423,6 +437,7 @@ impl GgufTokenizer {
             }
         }
         let regexes = match family {
+            Family::Bpe if qwen4 => Vec::new(),
             Family::Bpe => pretokenizer_patterns(pretokenizer_name)?,
             Family::WordPiece => vec![r"\p{P}|[!-/:-@\[-`{-~]|[^\s\p{P}!-/:-@\[-`{-~]+"],
             _ => Vec::new(),
@@ -457,6 +472,10 @@ impl GgufTokenizer {
         let user_defined_tokens = SpecialTokenIndex::new(tokens, &types, false);
         let nfc = flag(metadata, "normalizer.nfc", false)?;
         let eog_tokens = crate::special_tokens::explicit_eog_token_ids(metadata, count)?;
+        let byte_alphabet = byte_alphabet()?;
+        if qwen4 {
+            qwen4::validate_bytes(&lookup, &byte_alphabet)?;
+        }
         Ok(Self {
             family,
             tokenizer_model: tokenizer_model.to_owned(),
@@ -471,7 +490,7 @@ impl GgufTokenizer {
             ranks,
             prefixes,
             raw,
-            byte_alphabet: byte_alphabet()?,
+            byte_alphabet,
             byte_tokens,
             minimum_score,
             regexes,
@@ -798,6 +817,16 @@ impl GgufTokenizer {
     }
 
     fn bpe(&self, input: &str, output: &mut Vec<u32>) -> Result<()> {
+        if self.pretokenizer_name == "qwen4" {
+            let mut pieces = 0;
+            return self.encode_qwen4_text(
+                input,
+                262_144,
+                output,
+                &mut MergeScratch::default(),
+                &mut pieces,
+            );
+        }
         if self.tokenizer_model == "hybriddna" && input.contains("<dna>") {
             return self.dna(input, output);
         }
@@ -958,7 +987,12 @@ impl GgufTokenizer {
         let Some(right) = nodes[left].next else {
             return Ok(());
         };
-        let priority = if ranked {
+        let priority = if self.pretokenizer_name == "qwen4" {
+            let Some(&rank) = self.lookup.get(&text[nodes[left].start..nodes[right].end]) else {
+                return Ok(());
+            };
+            -f64::from(rank)
+        } else if ranked {
             rank_key.clear();
             rank_key.push_str(&text[nodes[left].start..nodes[left].end]);
             rank_key.push(' ');

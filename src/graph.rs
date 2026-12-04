@@ -97,6 +97,8 @@ pub use timing::{LayerTimings, MAX_TIMED_LAYERS, OperationTiming, TokenTimings};
 /// and allocator overhead. The verified Swift session has a separate,
 /// geometry-derived aggregate K4/V4 scope; generic constructors retain this cap.
 pub const MAX_STATE_BYTES: usize = 4 * 1024 * 1024 * 1024;
+/// Maximum number of additional stackable multi-rank `LoRA` adapters alongside slot 0.
+pub const MAX_EXTRA_MULTI_RANK_ADAPTERS: usize = 3;
 /// Graph identity suffix for the generic source-order Qwen35 text decoder.
 ///
 /// This identifies numerical/state layout, without portable checkpoint support
@@ -1637,6 +1639,7 @@ struct Workspace {
 pub(super) struct ActiveAdapters<'a> {
     pub(super) multi_rank: Option<&'a MultiRankAdapter>,
     pub(super) multi_rank_scale: f32,
+    pub(super) extra_multi_rank: &'a [(MultiRankAdapter, f32)],
     pub(super) residual_projection: Option<&'a ResidualProjection>,
     pub(super) residual_projection_config: ResidualProjectionConfig,
     pub(super) decode_step: Option<usize>,
@@ -1644,12 +1647,16 @@ pub(super) struct ActiveAdapters<'a> {
 
 impl ActiveAdapters<'_> {
     pub(super) const fn is_any_loaded(self) -> bool {
-        self.multi_rank.is_some()
+        self.multi_rank.is_some() || !self.extra_multi_rank.is_empty()
     }
 
     pub(super) fn has_target(self, target: &str) -> bool {
         self.multi_rank
             .is_some_and(|adapter| adapter.has_target(target))
+            || self
+                .extra_multi_rank
+                .iter()
+                .any(|(adapter, _)| adapter.has_target(target))
     }
 
     pub(super) fn affects_multi_rank_any(self, tensors: &[&Tensor]) -> bool {
@@ -1657,6 +1664,10 @@ impl ActiveAdapters<'_> {
             tensors
                 .iter()
                 .any(|tensor| adapter.affects_linear(&tensor.name, self.multi_rank_scale))
+        }) || self.extra_multi_rank.iter().any(|(adapter, scale)| {
+            tensors
+                .iter()
+                .any(|tensor| adapter.affects_linear(&tensor.name, *scale))
         })
     }
 
@@ -1727,8 +1738,15 @@ impl ActiveAdapters<'_> {
         output: &mut [f32],
         scratch: &mut AdapterScratch,
     ) -> Result<()> {
-        if let Some(adapter) = self.multi_rank {
+        if let Some(adapter) = self.multi_rank
+            && self.multi_rank_scale != 0.0
+        {
             adapter.linear(target, input, self.multi_rank_scale, output, scratch)?;
+        }
+        for (adapter, scale) in self.extra_multi_rank {
+            if *scale != 0.0 {
+                adapter.linear(target, input, *scale, output, scratch)?;
+            }
         }
         Ok(())
     }
@@ -1740,8 +1758,15 @@ impl ActiveAdapters<'_> {
         outputs: &mut [Vec<f32>],
         scratch: &mut AdapterScratch,
     ) -> Result<()> {
-        if let Some(adapter) = self.multi_rank {
+        if let Some(adapter) = self.multi_rank
+            && self.multi_rank_scale != 0.0
+        {
             adapter.linear_tokens(target, inputs, self.multi_rank_scale, outputs, scratch)?;
+        }
+        for (adapter, scale) in self.extra_multi_rank {
+            if *scale != 0.0 {
+                adapter.linear_tokens(target, inputs, *scale, outputs, scratch)?;
+            }
         }
         Ok(())
     }
@@ -2901,6 +2926,7 @@ pub struct Qwen35 {
     transforms: Transforms,
     multi_rank_adapter: Option<MultiRankAdapter>,
     multi_rank_adapter_scale: f32,
+    extra_multi_rank_adapters: Vec<(MultiRankAdapter, f32)>,
     residual_projection: Option<ResidualProjection>,
     residual_projection_config: ResidualProjectionConfig,
     layers: Vec<Layer>,
@@ -3058,6 +3084,33 @@ impl Qwen35 {
         )
     }
 
+    /// Release-bundle control constructor exposing the scoped Swift state budget check
+    /// for selectively compacted FFN models.
+    ///
+    /// # Errors
+    /// Rejects non-Swift FFN geometry/transforms, invalid scales, mismatched
+    /// adapter base identities, gate/up adapters on compacted layers, invalid
+    /// KV policies, and model/allocation errors.
+    #[doc(hidden)]
+    pub fn from_compacted_ffn_with_state_scope(
+        compacted: crate::model::CompactedFfnModel,
+        context_limit: usize,
+        state_budget_bytes: usize,
+        backend: MatvecBackend,
+        multi_rank_adapter: Option<(MultiRankAdapter, f32)>,
+        kv_cache_policy: KvCachePolicy,
+    ) -> Result<Self> {
+        Self::from_compacted_ffn_scope(
+            compacted,
+            context_limit,
+            state_budget_bytes,
+            backend,
+            multi_rank_adapter,
+            kv_cache_policy,
+            true,
+        )
+    }
+
     fn from_compacted_ffn_scope(
         compacted: crate::model::CompactedFfnModel,
         context_limit: usize,
@@ -3179,8 +3232,10 @@ impl Qwen35 {
     fn attach_multi_rank_adapter(&mut self, adapter: MultiRankAdapter, scale: f32) -> Result<()> {
         let normalized = MultiRankAdapter::normalize_scale(scale);
         let adapter = self.prepare_multi_rank_adapter(adapter)?;
+        let extras = self.extra_adapter_refs();
         let identity = self.build_extended_identity(
             Some((&adapter, normalized)),
+            &extras,
             self.residual_projection
                 .as_ref()
                 .map(|proj| (proj, self.residual_projection_config)),
@@ -3190,6 +3245,215 @@ impl Qwen35 {
         self.multi_rank_adapter = Some(adapter);
         self.multi_rank_adapter_scale = normalized;
         Ok(())
+    }
+
+    fn extra_adapter_refs(&self) -> Vec<(&MultiRankAdapter, f32)> {
+        self.extra_multi_rank_adapters
+            .iter()
+            .map(|(adapter, scale)| (adapter, *scale))
+            .collect()
+    }
+
+    /// Validates and attaches an additional stackable multi-rank `LoRA` adapter
+    /// into the next available extra slot (`1..=MAX_EXTRA_MULTI_RANK_ADAPTERS`),
+    /// returning its assigned 1-based slot ID.
+    ///
+    /// Resets live state and renews checkpoint provenance so prior checkpoints
+    /// cannot be restored across adapter attachment.
+    ///
+    /// # Errors
+    /// Rejects when [`MAX_EXTRA_MULTI_RANK_ADAPTERS`] is already attached, on
+    /// invalid scales, mismatched base identities, out-of-graph targets,
+    /// compacted FFN plan mismatches, malformed graph identity, or reset failures.
+    pub fn attach_extra_multi_rank_adapter(
+        &mut self,
+        adapter: MultiRankAdapter,
+        scale: f32,
+    ) -> Result<usize> {
+        if self.extra_multi_rank_adapters.len() >= MAX_EXTRA_MULTI_RANK_ADAPTERS {
+            return Err(invalid(
+                "extra multi-rank adapter capacity exceeded (max 3)",
+            ));
+        }
+        MultiRankAdapter::validate_scale(scale)?;
+        let normalized = MultiRankAdapter::normalize_scale(scale);
+        let prepared = self.prepare_multi_rank_adapter(adapter)?;
+        let mut extras = self.extra_adapter_refs();
+        extras.push((&prepared, normalized));
+        let identity = self.build_extended_identity(
+            self.multi_rank_adapter
+                .as_ref()
+                .map(|mr| (mr, self.multi_rank_adapter_scale)),
+            &extras,
+            self.residual_projection
+                .as_ref()
+                .map(|proj| (proj, self.residual_projection_config)),
+            self.transforms.compacted_ffn.identity_suffix.as_deref(),
+        )?;
+        let provenance = Arc::new(());
+        self.reset()?;
+        self.identity = identity;
+        self.extra_multi_rank_adapters.push((prepared, normalized));
+        self.provenance = provenance;
+        Ok(self.extra_multi_rank_adapters.len())
+    }
+
+    /// Attaches up to [`MAX_EXTRA_MULTI_RANK_ADAPTERS`] additional stackable
+    /// multi-rank `LoRA` adapters onto this decoder.
+    ///
+    /// # Errors
+    /// Rejects exceeding [`MAX_EXTRA_MULTI_RANK_ADAPTERS`] or any error from
+    /// [`Self::attach_extra_multi_rank_adapter`].
+    pub fn with_extra_multi_rank_adapters(
+        mut self,
+        adapters: Vec<(MultiRankAdapter, f32)>,
+    ) -> Result<Self> {
+        if self.extra_multi_rank_adapters.len() + adapters.len() > MAX_EXTRA_MULTI_RANK_ADAPTERS {
+            return Err(invalid(
+                "extra multi-rank adapter capacity exceeded (max 3)",
+            ));
+        }
+        for (adapter, scale) in adapters {
+            self.attach_extra_multi_rank_adapter(adapter, scale)?;
+        }
+        Ok(self)
+    }
+
+    /// Clears all live state and updates the scale of an attached extra multi-rank
+    /// adapter slot (`1..=extra_multi_rank_adapter_count()`), renewing checkpoint
+    /// provenance.
+    ///
+    /// # Errors
+    /// Rejects unloaded or out-of-range slot IDs, scales outside finite `0..=2`,
+    /// malformed graph identity, or reset failures.
+    pub fn set_extra_multi_rank_adapter_scale(&mut self, slot: usize, scale: f32) -> Result<()> {
+        let Some(idx) = slot.checked_sub(1) else {
+            return Err(invalid("extra multi-rank adapter slot IDs start at 1"));
+        };
+        if idx >= self.extra_multi_rank_adapters.len() {
+            return Err(invalid("extra multi-rank adapter slot is not loaded"));
+        }
+        MultiRankAdapter::validate_scale(scale)?;
+        let normalized = MultiRankAdapter::normalize_scale(scale);
+        let mut extras = self.extra_adapter_refs();
+        extras[idx].1 = normalized;
+        let identity = self.build_extended_identity(
+            self.multi_rank_adapter
+                .as_ref()
+                .map(|mr| (mr, self.multi_rank_adapter_scale)),
+            &extras,
+            self.residual_projection
+                .as_ref()
+                .map(|proj| (proj, self.residual_projection_config)),
+            self.transforms.compacted_ffn.identity_suffix.as_deref(),
+        )?;
+        let provenance = Arc::new(());
+        self.reset()?;
+        self.identity = identity;
+        self.extra_multi_rank_adapters[idx].1 = normalized;
+        self.provenance = provenance;
+        Ok(())
+    }
+
+    /// Clears all live state and atomically updates primary (slot 0) and extra
+    /// multi-rank adapter scales (`extras` as `(slot_id, scale)` with 1-based slot IDs),
+    /// renewing checkpoint provenance.
+    ///
+    /// # Errors
+    /// Rejects unloaded primary/extra slots, duplicate slot IDs, scales outside
+    /// finite `0..=2`, malformed graph identity, or reset failures.
+    pub fn set_all_multi_rank_adapter_scales(
+        &mut self,
+        primary: f32,
+        extras: &[(usize, f32)],
+    ) -> Result<()> {
+        if self.multi_rank_adapter.is_none() && self.extra_multi_rank_adapters.is_empty() {
+            return Err(invalid("adapter scale requires a loaded multi-rank adapter"));
+        }
+        MultiRankAdapter::validate_scale(primary)?;
+        let normalized_primary = MultiRankAdapter::normalize_scale(primary);
+        if self.multi_rank_adapter.is_none() && normalized_primary != 0.0 {
+            return Err(invalid(
+                "primary multi-rank scale requires a loaded primary adapter",
+            ));
+        }
+        let mut seen = [false; MAX_EXTRA_MULTI_RANK_ADAPTERS];
+        let mut next_extras = self.extra_adapter_refs();
+        for &(slot, scale) in extras {
+            let Some(idx) = slot.checked_sub(1) else {
+                return Err(invalid("extra multi-rank adapter slot IDs start at 1"));
+            };
+            if idx >= self.extra_multi_rank_adapters.len() {
+                return Err(invalid("extra multi-rank adapter slot is not loaded"));
+            }
+            if seen[idx] {
+                return Err(invalid("duplicate extra multi-rank adapter slot"));
+            }
+            seen[idx] = true;
+            MultiRankAdapter::validate_scale(scale)?;
+            next_extras[idx].1 = MultiRankAdapter::normalize_scale(scale);
+        }
+        let identity = self.build_extended_identity(
+            self.multi_rank_adapter
+                .as_ref()
+                .map(|mr| (mr, normalized_primary)),
+            &next_extras,
+            self.residual_projection
+                .as_ref()
+                .map(|proj| (proj, self.residual_projection_config)),
+            self.transforms.compacted_ffn.identity_suffix.as_deref(),
+        )?;
+        let next_scales: Vec<f32> = next_extras.into_iter().map(|(_, scale)| scale).collect();
+        let provenance = Arc::new(());
+        self.reset()?;
+        self.identity = identity;
+        if self.multi_rank_adapter.is_some() {
+            self.multi_rank_adapter_scale = normalized_primary;
+        }
+        for (dst, scale) in self
+            .extra_multi_rank_adapters
+            .iter_mut()
+            .zip(next_scales)
+        {
+            dst.1 = scale;
+        }
+        self.provenance = provenance;
+        Ok(())
+    }
+
+    /// Number of attached extra multi-rank adapters (`0..=MAX_EXTRA_MULTI_RANK_ADAPTERS`).
+    #[must_use]
+    pub const fn extra_multi_rank_adapter_count(&self) -> usize {
+        self.extra_multi_rank_adapters.len()
+    }
+
+    /// Metadata `(slot_id, sha256_identity, max_rank, sparse_a_active)` for all
+    /// attached extra multi-rank adapters in ascending slot order (`1..=3`).
+    #[must_use]
+    pub fn extra_multi_rank_adapter_identities(&self) -> Vec<(usize, &str, u16, bool)> {
+        self.extra_multi_rank_adapters
+            .iter()
+            .enumerate()
+            .map(|(idx, (adapter, _))| {
+                let max_rank = u16::try_from(adapter.max_rank()).unwrap_or(u16::MAX);
+                (
+                    idx + 1,
+                    adapter.identity(),
+                    max_rank,
+                    adapter.has_sparse_targets(),
+                )
+            })
+            .collect()
+    }
+
+    /// Active `(slot_id, scale)` pairs for all attached extra multi-rank adapters.
+    #[must_use]
+    pub fn extra_multi_rank_adapter_scales(&self) -> Vec<(usize, f32)> {
+        self.extra_multi_rank_adapters
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, scale))| (idx + 1, *scale))
+            .collect()
     }
 
     /// Validates an optional replacement multi-rank adapter, resets all live KV/recurrent
@@ -3215,8 +3479,10 @@ impl Qwen35 {
             }
             None => None,
         };
+        let extras = self.extra_adapter_refs();
         let identity = self.build_extended_identity(
             prepared.as_ref().map(|(mr, scale)| (mr, *scale)),
+            &extras,
             self.residual_projection
                 .as_ref()
                 .map(|proj| (proj, self.residual_projection_config)),
@@ -3269,6 +3535,7 @@ impl Qwen35 {
         ActiveAdapters {
             multi_rank: self.multi_rank_adapter.as_ref(),
             multi_rank_scale: self.multi_rank_adapter_scale,
+            extra_multi_rank: self.extra_multi_rank_adapters.as_slice(),
             residual_projection: self.residual_projection.as_ref(),
             residual_projection_config: self.residual_projection_config,
             decode_step: self.active_decode_step(),
@@ -3435,10 +3702,12 @@ impl Qwen35 {
                 "v2 residual steering bundle does not accept global threshold",
             ));
         }
+        let extras = self.extra_adapter_refs();
         let identity = self.build_extended_identity(
             self.multi_rank_adapter
                 .as_ref()
                 .map(|adapter| (adapter, self.multi_rank_adapter_scale)),
+            &extras,
             Some((&projection, validated)),
             self.transforms.compacted_ffn.identity_suffix.as_deref(),
         )?;
@@ -3461,6 +3730,13 @@ impl Qwen35 {
                 "multi-rank graph identity is missing its adapter contract",
             ));
         }
+        if !self.extra_multi_rank_adapters.is_empty()
+            && !self.identity.contains(":extra-multi-rank-lora-v1:")
+        {
+            return Err(invalid(
+                "extra multi-rank graph identity is missing its adapter contract",
+            ));
+        }
         if self.residual_projection.is_some()
             && !self.identity.contains(":residual-proj-v1:")
             && !self.identity.contains(":residual-proj-v2:")
@@ -3471,6 +3747,7 @@ impl Qwen35 {
         }
         let cutoff = [
             ":multi-rank-lora-v1:",
+            ":extra-multi-rank-lora-v1:",
             ":residual-proj-v1:",
             ":residual-proj-v2:",
             ":w8-compacted-ffn-v1:",
@@ -3487,16 +3764,27 @@ impl Qwen35 {
     fn build_extended_identity(
         &self,
         multi_rank: Option<(&MultiRankAdapter, f32)>,
+        extra_multi_rank: &[(&MultiRankAdapter, f32)],
         residual_projection: Option<(&ResidualProjection, ResidualProjectionConfig)>,
         compacted_suffix: Option<&str>,
     ) -> Result<String> {
         let base_identity = self.base_identity_before_extensions()?;
         let mr_extra = multi_rank.map_or(0, |(adapter, _)| adapter.execution_identity().len() + 32);
+        let extra_mr_len: usize = if extra_multi_rank.is_empty() {
+            0
+        } else {
+            28 + extra_multi_rank
+                .iter()
+                .map(|(adapter, _)| adapter.execution_identity().len() + 16)
+                .sum::<usize>()
+        };
         let rp_extra =
             residual_projection.map_or(0, |(proj, _)| proj.execution_identity().len() + 80);
         let compact_extra = compacted_suffix.map_or(0, str::len);
         let mut identity = String::new();
-        identity.try_reserve_exact(base_identity.len() + mr_extra + rp_extra + compact_extra)?;
+        identity.try_reserve_exact(
+            base_identity.len() + mr_extra + extra_mr_len + rp_extra + compact_extra,
+        )?;
         identity.push_str(base_identity);
         if let Some((adapter, scale)) = multi_rank {
             write!(
@@ -3505,6 +3793,18 @@ impl Qwen35 {
                 adapter.execution_identity(),
                 scale.to_bits()
             )?;
+        }
+        if !extra_multi_rank.is_empty() {
+            identity.push_str(":extra-multi-rank-lora-v1");
+            for (idx, (adapter, scale)) in extra_multi_rank.iter().enumerate() {
+                write!(
+                    identity,
+                    ":{}:{}:{:08x}",
+                    idx + 1,
+                    adapter.execution_identity(),
+                    scale.to_bits()
+                )?;
+            }
         }
         if let Some((proj, cfg)) = residual_projection {
             let layer_min = cfg
@@ -3655,12 +3955,21 @@ impl Qwen35 {
             .as_ref()
             .map(|adapter| adapter.compact_ffn_down_for_plan(&plan))
             .transpose()?;
+        let mut compacted_extras = Vec::with_capacity(self.extra_multi_rank_adapters.len());
+        for (adapter, scale) in &self.extra_multi_rank_adapters {
+            compacted_extras.push((adapter.compact_ffn_down_for_plan(&plan)?, *scale));
+        }
+        let extra_refs: Vec<(&MultiRankAdapter, f32)> = compacted_extras
+            .iter()
+            .map(|(adapter, scale)| (adapter, *scale))
+            .collect();
         let plan_digest = weight_patch::plan_identity_sha256(&plan, &full_signs_sha256)?;
         let compacted_suffix = format!(":{}:{plan_digest}", weight_patch::COMPACTED_FFN_PROFILE);
         let new_identity = self.build_extended_identity(
             compacted_mr
                 .as_ref()
                 .map(|adapter| (adapter, self.multi_rank_adapter_scale)),
+            &extra_refs,
             self.residual_projection
                 .as_ref()
                 .map(|proj| (proj, self.residual_projection_config)),
@@ -3684,6 +3993,9 @@ impl Qwen35 {
         };
         if let Some(adapter) = compacted_mr {
             self.multi_rank_adapter = Some(adapter);
+        }
+        if !compacted_extras.is_empty() {
+            self.extra_multi_rank_adapters = compacted_extras;
         }
         self.workspace.compacted_plan_identity = Some(compacted_plan_identity);
         self.workspace.compacted_omitted_groups = compacted_omitted_groups;
@@ -3746,7 +4058,27 @@ impl Qwen35 {
         multi_rank_scale: Option<f32>,
         residual_config: Option<ResidualProjectionConfig>,
     ) -> Result<()> {
-        if self.multi_rank_adapter.is_none() && self.residual_projection.is_none() {
+        let current_extras = self.extra_multi_rank_adapter_scales();
+        self.reset_with_stacked_adapters(multi_rank_scale, &current_extras, residual_config)
+    }
+
+    /// Clears all live state and atomically updates primary `LoRA`, extra stacked
+    /// `LoRA` slots, and residual projection settings, renewing checkpoint provenance.
+    ///
+    /// # Errors
+    /// Rejects missing loaded adapters for supplied settings, duplicate or
+    /// unloaded extra slots, out-of-range scales or layer bounds, malformed
+    /// graph identity, or reset failures.
+    pub fn reset_with_stacked_adapters(
+        &mut self,
+        multi_rank_scale: Option<f32>,
+        extra_multi_rank_scales: &[(usize, f32)],
+        residual_config: Option<ResidualProjectionConfig>,
+    ) -> Result<()> {
+        if self.multi_rank_adapter.is_none()
+            && self.extra_multi_rank_adapters.is_empty()
+            && self.residual_projection.is_none()
+        {
             return Err(invalid("adapter scale requires a loaded adapter"));
         }
         let resolved_mr = match (&self.multi_rank_adapter, multi_rank_scale) {
@@ -3764,6 +4096,31 @@ impl Qwen35 {
             }
             (None, None) => None,
         };
+        let mut seen = [false; MAX_EXTRA_MULTI_RANK_ADAPTERS];
+        let mut next_extras = self.extra_adapter_refs();
+        for &(slot, scale) in extra_multi_rank_scales {
+            let Some(idx) = slot.checked_sub(1) else {
+                return Err(invalid("extra multi-rank adapter slot IDs start at 1"));
+            };
+            if idx >= self.extra_multi_rank_adapters.len() {
+                return Err(invalid("extra multi-rank adapter slot is not loaded"));
+            }
+            if seen[idx] {
+                return Err(invalid("duplicate extra multi-rank adapter slot"));
+            }
+            seen[idx] = true;
+            MultiRankAdapter::validate_scale(scale)?;
+            next_extras[idx].1 = MultiRankAdapter::normalize_scale(scale);
+        }
+        if seen
+            .iter()
+            .take(self.extra_multi_rank_adapters.len())
+            .any(|&present| !present)
+        {
+            return Err(invalid(
+                "extra multi-rank scale list must match all loaded extra slots",
+            ));
+        }
         let resolved_rp = match (&self.residual_projection, residual_config) {
             (Some(proj), Some(cfg)) => {
                 let validated = cfg.validate(self.layers.len())?;
@@ -3789,14 +4146,23 @@ impl Qwen35 {
 
         let identity = self.build_extended_identity(
             self.multi_rank_adapter.as_ref().zip(resolved_mr),
+            &next_extras,
             self.residual_projection.as_ref().zip(resolved_rp),
             self.transforms.compacted_ffn.identity_suffix.as_deref(),
         )?;
+        let next_scales: Vec<f32> = next_extras.into_iter().map(|(_, scale)| scale).collect();
         let provenance = Arc::new(());
         self.reset()?;
         self.identity = identity;
         if let Some(scale) = resolved_mr {
             self.multi_rank_adapter_scale = scale;
+        }
+        for (dst, scale) in self
+            .extra_multi_rank_adapters
+            .iter_mut()
+            .zip(next_scales)
+        {
+            dst.1 = scale;
         }
         if let Some(cfg) = resolved_rp {
             self.residual_projection_config = cfg;
@@ -4395,6 +4761,7 @@ impl Qwen35 {
             transforms,
             multi_rank_adapter: None,
             multi_rank_adapter_scale: 0.0,
+            extra_multi_rank_adapters: Vec::new(),
             residual_projection: None,
             residual_projection_config: ResidualProjectionConfig::disabled(),
             layers,
@@ -5507,6 +5874,7 @@ impl Qwen35 {
         let adapters = ActiveAdapters {
             multi_rank: self.multi_rank_adapter.as_ref(),
             multi_rank_scale: self.multi_rank_adapter_scale,
+            extra_multi_rank: self.extra_multi_rank_adapters.as_slice(),
             residual_projection: self.residual_projection.as_ref(),
             residual_projection_config: self.residual_projection_config,
             decode_step: self.active_decode_step(),

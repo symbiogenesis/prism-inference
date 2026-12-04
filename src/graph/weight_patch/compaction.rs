@@ -1614,4 +1614,111 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn selective_compacted_ffn_supports_stacked_auto_multi_rank_adapters_and_scale_controls()
+    -> Result<()> {
+        use crate::model::lora::MultiRankExecutionMode;
+
+        let fixture_model = swift_ffn_model_fixture(PQ2, 1)?;
+        let gguf = TempSwiftGguf::from_model(&fixture_model, "stacked-compacted")?;
+        let omitted = vec![0, 2, 4, 8, 12, 16];
+        let plan_full = CompactedFfnPlan::new(vec![LayerFfnCompaction {
+            layer: 0,
+            omitted_groups: omitted.clone(),
+            compensation: Some(ffn_compensation()?),
+        }])?;
+        let plan_sel = CompactedFfnPlan::new(vec![LayerFfnCompaction {
+            layer: 0,
+            omitted_groups: omitted,
+            compensation: Some(ffn_compensation()?),
+        }])?;
+
+        let primary_gguf = down_sparse_a_adapter_model(0);
+        let extra_gguf = TempSwiftGguf::from_model(&down_sparse_a_adapter_model(0), "extra-mr")?;
+
+        let full_loaded = Model::load(&gguf.path, gguf.bytes, &gguf.sha256, 256 * 1024 * 1024)?;
+        let mr_full_primary = MultiRankAdapter::from_model_with_mode(
+            &full_loaded,
+            &primary_gguf,
+            MultiRankPolicy::NpuFriendly,
+            MultiRankExecutionMode::Auto,
+        )?;
+        let mr_full_extra = MultiRankAdapter::from_model_with_mode(
+            &full_loaded,
+            &Model::load(
+                &extra_gguf.path,
+                extra_gguf.bytes,
+                &extra_gguf.sha256,
+                64 * 1024 * 1024,
+            )?,
+            MultiRankPolicy::NpuFriendly,
+            MultiRankExecutionMode::Auto,
+        )?;
+        let mut full_compacted = Qwen35::with_adapters_and_kv(
+            full_loaded,
+            8,
+            crate::graph::MAX_STATE_BYTES,
+            MatvecBackend::Scalar,
+            Some((mr_full_primary, 0.75)),
+            KvCachePolicy::F16,
+        )?
+        .with_extra_multi_rank_adapters(vec![(mr_full_extra, 0.5)])?
+        .with_compacted_ffn(plan_full)?;
+
+        let selective_loaded = Model::load_verified_compacted_ffn(
+            &gguf.path,
+            gguf.bytes,
+            &gguf.sha256,
+            256 * 1024 * 1024,
+            plan_sel,
+        )?;
+        let mr_sel_primary = MultiRankAdapter::from_compacted_ffn_model_with_mode(
+            &selective_loaded,
+            &primary_gguf,
+            MultiRankPolicy::NpuFriendly,
+            MultiRankExecutionMode::Auto,
+        )?;
+        let mr_sel_extra = MultiRankAdapter::load_verified_for_compacted_ffn(
+            &selective_loaded,
+            &extra_gguf.path,
+            extra_gguf.bytes,
+            &extra_gguf.sha256,
+            64 * 1024 * 1024,
+            MultiRankPolicy::NpuFriendly,
+            MultiRankExecutionMode::Auto,
+        )?;
+        assert!(mr_sel_primary.has_sparse_targets());
+        assert!(mr_sel_extra.has_sparse_targets());
+
+        let mut selective_graph = Qwen35::from_compacted_ffn(
+            selective_loaded,
+            8,
+            crate::graph::MAX_STATE_BYTES,
+            MatvecBackend::Scalar,
+            Some((mr_sel_primary, 0.75)),
+            KvCachePolicy::F16,
+        )?;
+        let slot = selective_graph.attach_extra_multi_rank_adapter(mr_sel_extra, 0.5)?;
+        assert_eq!(slot, 1);
+        assert_eq!(selective_graph.extra_multi_rank_adapter_count(), 1);
+
+        for tok in [0_u32, 1, 2] {
+            let expected = full_compacted.evaluate(tok)?;
+            let actual = selective_graph.evaluate(tok)?;
+            assert_eq!(
+                actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "selective compacted + stacked LoRA zero-ULP mismatch at tok={tok}"
+            );
+        }
+
+        // Changing extra slot scale invalidates checkpoints and updates identity.
+        let cp = selective_graph.checkpoint()?;
+        let id_before = selective_graph.identity().to_owned();
+        selective_graph.set_extra_multi_rank_adapter_scale(1, 0.0)?;
+        assert_ne!(selective_graph.identity(), id_before);
+        assert!(selective_graph.restore(&cp).is_err());
+        Ok(())
+    }
 }

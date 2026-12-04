@@ -5499,3 +5499,268 @@ fn fused_decode_gdn_grouped_hadamard_matches_unfused_and_rejects_nonfinite() -> 
     }
     Ok(())
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Tests 4-slot LoRA superposition parity, 0.0 bit-exact bypass, checkpoint invalidation, and tiled prefill."
+)]
+fn qwen35_multi_adapter_stack_superposition_parity_and_zero_bypass_bit_exact() -> Result<()> {
+    use crate::Decoder as _;
+    use crate::model::{
+        Model,
+        lora::{MultiRankAdapter, MultiRankExecutionMode, MultiRankPolicy},
+    };
+    use bonsai_gguf::{Metadata, MetadataValue};
+
+    let emb = 32_usize;
+    let ffn = 64_usize;
+    let head_dim = 256_usize;
+    let heads = 1_usize;
+    let q_out = heads * head_dim * 2;
+
+    let make_meta = |alpha: f32| -> Metadata {
+        let mut m = Metadata::new();
+        m.insert("general.architecture".to_owned(), MetadataValue::from("qwen35"));
+        m.insert("general.type".to_owned(), MetadataValue::from("adapter"));
+        m.insert("adapter.type".to_owned(), MetadataValue::from("lora"));
+        m.insert("adapter.lora.alpha".to_owned(), MetadataValue::from(alpha));
+        m
+    };
+
+    // Build 4 distinct rank-2 adapters (slot 0 primary + slots 1..=3 extras) covering
+    // blk.0.ffn_down.weight and blk.3.attn_q.weight, with sparse zeros on slot 1 and slot 3
+    // so MultiRankExecutionMode::Auto mixes Dense and SparseA targets in the same stack.
+    let mut a_down = [[0.0_f32; 64 * 2]; 4];
+    let mut b_down = [[0.0_f32; 2 * 32]; 4];
+    let mut a_q = [[0.0_f32; 32 * 2]; 4];
+    let mut b_q = [[0.0_f32; 2 * 512]; 4];
+    for slot in 0..4_usize {
+        let sign = if slot % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+        let base_mag = 0.015_f32 * f32::from(u8::try_from(slot + 1)?);
+        if slot == 1 || slot == 3 {
+            // Very sparse A so Auto mode compacts into SparseA.
+            a_down[slot][slot * 3] = sign * base_mag;
+            a_down[slot][ffn + slot * 5 + 1] = -sign * base_mag * 0.5;
+            a_q[slot][slot * 2] = sign * base_mag;
+            a_q[slot][emb + slot * 3 + 1] = sign * base_mag * 0.75;
+        } else {
+            for (i, v) in a_down[slot].iter_mut().enumerate() {
+                *v = sign * base_mag * if i % 3 == 0 { 1.0 } else { -0.5 };
+            }
+            for (i, v) in a_q[slot].iter_mut().enumerate() {
+                *v = sign * base_mag * if i % 4 == 0 { 0.75 } else { -0.25 };
+            }
+        }
+        for (i, v) in b_down[slot].iter_mut().enumerate() {
+            *v = sign * 0.02 * if (i + slot) % 2 == 0 { 1.0 } else { -0.5 };
+        }
+        for (i, v) in b_q[slot].iter_mut().enumerate() {
+            *v = sign * 0.01 * if (i + slot) % 5 == 0 { 1.0 } else { 0.25 };
+        }
+    }
+
+    let scales = [1.0_f32, 0.5_f32, 1.25_f32, 0.25_f32];
+    let (_, base_model_ref) = build_four_layer_trellis_test_models(false)?;
+    let mut adapters = Vec::with_capacity(4);
+    for slot in 0..4_usize {
+        let mut tensors = BTreeMap::new();
+        for (name, dims, vals) in [
+            ("blk.0.ffn_down.weight.lora_a", vec![ffn, 2], a_down[slot].as_slice()),
+            ("blk.0.ffn_down.weight.lora_b", vec![2, emb], b_down[slot].as_slice()),
+            ("blk.3.attn_q.weight.lora_a", vec![emb, 2], a_q[slot].as_slice()),
+            ("blk.3.attn_q.weight.lora_b", vec![2, q_out], b_q[slot].as_slice()),
+        ] {
+            let t = trellis_test_f32_tensor(name, dims, vals);
+            tensors.insert(name.to_owned(), t);
+        }
+        let mr = MultiRankAdapter::from_model_with_mode(
+            &base_model_ref,
+            &Model {
+                identity: format!("stack-slot-{slot}"),
+                metadata: make_meta(2.0), // scaling = 2.0 / 2 = 1.0
+                tensors,
+            },
+            MultiRankPolicy::NpuFriendly,
+            MultiRankExecutionMode::Auto,
+        )?;
+        adapters.push(mr);
+    }
+    assert!(!adapters[0].has_sparse_targets());
+    assert!(adapters[1].has_sparse_targets());
+    assert!(!adapters[2].has_sparse_targets());
+    assert!(adapters[3].has_sparse_targets());
+
+    // Build exact single rank-8 summed LoRA where each slot's B rows are pre-multiplied by scales[slot].
+    // With alpha = 8.0 and rank = 8, scaling = 8.0 / 8 = 1.0, so sum_{s=0..4} scales[s] * (B_s * A_s x)
+    // equals the stacked application up to f32 rounding order.
+    let mut oracle_down_in = Vec::with_capacity(ffn * 8);
+    let mut oracle_down_out = Vec::with_capacity(8 * emb);
+    let mut oracle_q_in = Vec::with_capacity(emb * 8);
+    let mut oracle_q_out = Vec::with_capacity(8 * q_out);
+    for slot in 0..4_usize {
+        oracle_down_in.extend_from_slice(&a_down[slot]);
+        oracle_down_out.extend(b_down[slot].iter().map(|&v| v * scales[slot]));
+        oracle_q_in.extend_from_slice(&a_q[slot]);
+        oracle_q_out.extend(b_q[slot].iter().map(|&v| v * scales[slot]));
+    }
+    let summed_mr = MultiRankAdapter::from_model(
+        &base_model_ref,
+        &Model {
+            identity: "stack-summed-oracle".to_owned(),
+            metadata: make_meta(8.0),
+            tensors: BTreeMap::from([
+                (
+                    "blk.0.ffn_down.weight.lora_a".to_owned(),
+                    trellis_test_f32_tensor(
+                        "blk.0.ffn_down.weight.lora_a",
+                        vec![ffn, 8],
+                        &oracle_down_in,
+                    ),
+                ),
+                (
+                    "blk.0.ffn_down.weight.lora_b".to_owned(),
+                    trellis_test_f32_tensor(
+                        "blk.0.ffn_down.weight.lora_b",
+                        vec![8, emb],
+                        &oracle_down_out,
+                    ),
+                ),
+                (
+                    "blk.3.attn_q.weight.lora_a".to_owned(),
+                    trellis_test_f32_tensor("blk.3.attn_q.weight.lora_a", vec![emb, 8], &oracle_q_in),
+                ),
+                (
+                    "blk.3.attn_q.weight.lora_b".to_owned(),
+                    trellis_test_f32_tensor(
+                        "blk.3.attn_q.weight.lora_b",
+                        vec![8, q_out],
+                        &oracle_q_out,
+                    ),
+                ),
+            ]),
+        },
+        MultiRankPolicy::NpuFriendly,
+    )?;
+
+    let (m_unadapted, _) = build_four_layer_trellis_test_models(false)?;
+    let (m_stacked, _) = build_four_layer_trellis_test_models(false)?;
+    let (m_summed, _) = build_four_layer_trellis_test_models(false)?;
+    let (m_tiled, _) = build_four_layer_trellis_test_models(false)?;
+
+    let mut unadapted = super::Qwen35::with_adapters_and_kv(
+        m_unadapted,
+        32,
+        MAX_STATE_BYTES,
+        super::MatvecBackend::Scalar,
+        None,
+        super::KvCachePolicy::F16,
+    )?;
+    let mut stacked = super::Qwen35::with_adapters_and_kv(
+        m_stacked,
+        32,
+        MAX_STATE_BYTES,
+        super::MatvecBackend::Scalar,
+        Some((adapters[0].clone(), 0.0)),
+        super::KvCachePolicy::F16,
+    )?
+    .with_extra_multi_rank_adapters(vec![
+        (adapters[1].clone(), 0.0),
+        (adapters[2].clone(), 0.0),
+        (adapters[3].clone(), 0.0),
+    ])?;
+    assert_eq!(stacked.extra_multi_rank_adapter_count(), 3);
+    let extra_ids = stacked.extra_multi_rank_adapter_identities();
+    assert_eq!(extra_ids.len(), 3);
+    assert_eq!(extra_ids[0].0, 1);
+    assert!(extra_ids[0].3);
+    assert_eq!(extra_ids[1].0, 2);
+    assert!(!extra_ids[1].3);
+    assert_eq!(extra_ids[2].0, 3);
+    assert!(extra_ids[2].3);
+
+    // 4th extra adapter is rejected atomically without mutating state or count.
+    let id_before_err = stacked.identity().to_owned();
+    assert!(stacked.attach_extra_multi_rank_adapter(adapters[1].clone(), 0.5).is_err());
+    assert_eq!(stacked.extra_multi_rank_adapter_count(), 3);
+    assert_eq!(stacked.identity(), id_before_err);
+
+    // Bit-exact 0.0 bypass across all 4 slots.
+    for tok in [2_u32, 11, 29] {
+        let base_logits = unadapted.evaluate(tok)?;
+        let zero_logits = stacked.evaluate(tok)?;
+        assert_eq!(
+            zero_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            base_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "0.0 bypass failed bit-exactness on tok={tok}"
+        );
+    }
+
+    // Checkpoint captured at scale 0.0 must be rejected after changing any extra scale.
+    let cp_zero = stacked.checkpoint()?;
+    let identity_at_zero = stacked.identity().to_owned();
+    assert!(stacked.set_extra_multi_rank_adapter_scale(0, 0.5).is_err());
+    assert!(stacked.set_extra_multi_rank_adapter_scale(4, 0.5).is_err());
+    assert!(stacked.set_extra_multi_rank_adapter_scale(1, 2.5).is_err());
+    assert_eq!(stacked.identity(), identity_at_zero);
+
+    stacked.set_all_multi_rank_adapter_scales(
+        scales[0],
+        &[(1, scales[1]), (2, scales[2]), (3, scales[3])],
+    )?;
+    assert_ne!(stacked.identity(), identity_at_zero);
+    assert!(stacked.restore(&cp_zero).is_err());
+
+    let mut summed = super::Qwen35::with_adapters_and_kv(
+        m_summed,
+        32,
+        MAX_STATE_BYTES,
+        super::MatvecBackend::Scalar,
+        Some((summed_mr, 1.0)),
+        super::KvCachePolicy::F16,
+    )?;
+
+    let mut stacked_last = Vec::new();
+    for tok in [5_u32, 14, 27] {
+        stacked_last = stacked.evaluate(tok)?;
+        let summed_last = summed.evaluate(tok)?;
+        let max_diff = stacked_last
+            .iter()
+            .zip(&summed_last)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff <= 1e-3,
+            "superposition parity exceeded tolerance on tok={tok}: max_diff={max_diff}"
+        );
+    }
+
+    // Tiled prefill with 4-slot stack matches sequential decode.
+    let scratch = stacked.tiled_prefill_scratch_bytes(8)?;
+    let mut tiled = super::Qwen35::with_adapters_and_kv(
+        m_tiled,
+        32,
+        MAX_STATE_BYTES,
+        super::MatvecBackend::Scalar,
+        Some((adapters[0].clone(), scales[0])),
+        super::KvCachePolicy::F16,
+    )?
+    .with_extra_multi_rank_adapters(vec![
+        (adapters[1].clone(), scales[1]),
+        (adapters[2].clone(), scales[2]),
+        (adapters[3].clone(), scales[3]),
+    ])?
+    .with_tiled_prefill(8, scratch)?;
+    let mut tiled_last = Vec::new();
+    tiled.ingest_block_and_evaluate_last_into(&[5_u32, 14, 27], &mut tiled_last, &|| Ok(()))?;
+    let tiled_max_diff = tiled_last
+        .iter()
+        .zip(&stacked_last)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        tiled_max_diff <= 1e-4,
+        "tiled vs decode stacked LoRA parity max_diff={tiled_max_diff}"
+    );
+    Ok(())
+}

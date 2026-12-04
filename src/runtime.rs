@@ -409,7 +409,30 @@ impl Runtime<crate::graph::Qwen35> {
         residual_config: Option<crate::model::lora::ResidualProjectionConfig>,
         reuse: PromptReuse,
     ) -> Result<()> {
+        let current_extras = self.decoder.extra_multi_rank_adapter_scales();
+        self.prepare_profile_request_with_stacked_adapters(
+            multi_rank_scale,
+            &current_extras,
+            residual_config,
+            reuse,
+        )
+    }
+
+    /// Validates active primary and extra multi-rank scales and residual projection
+    /// config and reuses or resets runtime state accordingly.
+    ///
+    /// # Errors
+    /// Rejects adapter/loaded mismatches, duplicate/unloaded extra slots,
+    /// out-of-range parameters, faulted admission, and decoder reset failures.
+    pub fn prepare_profile_request_with_stacked_adapters(
+        &mut self,
+        multi_rank_scale: Option<f32>,
+        extra_multi_rank_scales: &[(usize, f32)],
+        residual_config: Option<crate::model::lora::ResidualProjectionConfig>,
+        reuse: PromptReuse,
+    ) -> Result<()> {
         let current_mr = self.decoder.multi_rank_adapter_scale();
+        let current_extras = self.decoder.extra_multi_rank_adapter_scales();
         let current_rp = self.decoder.residual_projection_config();
         let layer_count = self.decoder.layer_count();
         let normalized_mr = match (current_mr, multi_rank_scale) {
@@ -424,6 +447,8 @@ impl Runtime<crate::graph::Qwen35> {
                 ));
             }
         };
+        let normalized_extras =
+            normalize_extra_scales_against(&current_extras, extra_multi_rank_scales)?;
         let normalized_rp = match (current_rp, residual_config) {
             (None, None) => None,
             (Some(_), Some(cfg)) => Some(cfg.validate(layer_count)?),
@@ -438,8 +463,14 @@ impl Runtime<crate::graph::Qwen35> {
                 "native runtime requires reset after failed restoration",
             ));
         }
+        let extras_match = current_extras.len() == normalized_extras.len()
+            && current_extras
+                .iter()
+                .zip(&normalized_extras)
+                .all(|((cs, cv), (ns, nv))| cs == ns && cv.to_bits() == nv.to_bits());
         if matches!(reuse, PromptReuse::Latest | PromptReuse::PromptEndAndLatest)
             && current_mr.map(f32::to_bits) == normalized_mr.map(f32::to_bits)
+            && extras_match
             && current_rp == normalized_rp
         {
             if reuse == PromptReuse::PromptEndAndLatest {
@@ -450,8 +481,8 @@ impl Runtime<crate::graph::Qwen35> {
         if reuse == PromptReuse::PromptEndAndLatest {
             self.retain_prompt_end = true;
         }
-        if normalized_mr.is_some() || normalized_rp.is_some() {
-            self.reset_with_adapters(normalized_mr, normalized_rp)
+        if normalized_mr.is_some() || !normalized_extras.is_empty() || normalized_rp.is_some() {
+            self.reset_with_stacked_adapters(normalized_mr, &normalized_extras, normalized_rp)
         } else {
             self.reset()
         }
@@ -505,7 +536,25 @@ impl Runtime<crate::graph::Qwen35> {
         multi_rank_scale: Option<f32>,
         residual_config: Option<crate::model::lora::ResidualProjectionConfig>,
     ) -> Result<()> {
+        let current_extras = self.decoder.extra_multi_rank_adapter_scales();
+        self.reset_with_stacked_adapters(multi_rank_scale, &current_extras, residual_config)
+    }
+
+    /// Clear complete conversation state and update loaded primary/extra multi-rank
+    /// and residual-projection adapter settings.
+    ///
+    /// # Errors
+    /// Rejects adapter presence mismatches, duplicate/unloaded extra slots, invalid
+    /// scales/layer bounds, and decoder reset failures; closes admission on reset
+    /// failure until explicit reset.
+    pub fn reset_with_stacked_adapters(
+        &mut self,
+        multi_rank_scale: Option<f32>,
+        extra_multi_rank_scales: &[(usize, f32)],
+        residual_config: Option<crate::model::lora::ResidualProjectionConfig>,
+    ) -> Result<()> {
         let current_mr = self.decoder.multi_rank_adapter_scale();
+        let current_extras = self.decoder.extra_multi_rank_adapter_scales();
         let current_rp = self.decoder.residual_projection_config();
         let layer_count = self.decoder.layer_count();
         let normalized_mr = match (current_mr, multi_rank_scale) {
@@ -516,6 +565,8 @@ impl Runtime<crate::graph::Qwen35> {
             }
             _ => return Err(invalid("adapter scale does not match loaded adapters")),
         };
+        let normalized_extras =
+            normalize_extra_scales_against(&current_extras, extra_multi_rank_scales)?;
         let normalized_rp = match (current_rp, residual_config) {
             (None, None) => None,
             (Some(_), Some(cfg)) => Some(cfg.validate(layer_count)?),
@@ -526,8 +577,11 @@ impl Runtime<crate::graph::Qwen35> {
             }
         };
         self.faulted = true;
-        self.decoder
-            .reset_with_adapters(normalized_mr, normalized_rp)?;
+        self.decoder.reset_with_stacked_adapters(
+            normalized_mr,
+            &normalized_extras,
+            normalized_rp,
+        )?;
         self.checkpoints.clear();
         self.checkpoint_meta = [CheckpointUtility::default(); MAX_REUSABLE_CHECKPOINTS];
         self.cache_epoch = 0;
@@ -542,6 +596,39 @@ impl Runtime<crate::graph::Qwen35> {
         self.faulted = false;
         Ok(())
     }
+}
+
+fn normalize_extra_scales_against(
+    loaded: &[(usize, f32)],
+    requested: &[(usize, f32)],
+) -> Result<Vec<(usize, f32)>> {
+    if loaded.is_empty() {
+        if requested.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(invalid(
+            "extra multi-rank scale requires a loaded extra adapter",
+        ));
+    }
+    let mut normalized: Vec<(usize, f32)> = loaded.iter().map(|&(slot, _)| (slot, 0.0)).collect();
+    let mut seen = [false; crate::graph::MAX_EXTRA_MULTI_RANK_ADAPTERS];
+    for &(slot, scale) in requested {
+        let Some(pos) = normalized.iter().position(|&(s, _)| s == slot) else {
+            return Err(invalid("extra multi-rank adapter slot is not loaded"));
+        };
+        if seen[pos] {
+            return Err(invalid("duplicate extra multi-rank adapter slot"));
+        }
+        seen[pos] = true;
+        crate::model::lora::MultiRankAdapter::validate_scale(scale)?;
+        normalized[pos].1 = crate::model::lora::MultiRankAdapter::normalize_scale(scale);
+    }
+    if seen.iter().take(loaded.len()).any(|&present| !present) {
+        return Err(invalid(
+            "extra multi-rank scale list must match all loaded extra slots",
+        ));
+    }
+    Ok(normalized)
 }
 
 impl<D: Decoder> Runtime<D> {

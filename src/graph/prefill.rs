@@ -2466,6 +2466,7 @@ impl Qwen35 {
         let adapters = ActiveAdapters {
             multi_rank: self.multi_rank_adapter.as_ref(),
             multi_rank_scale: self.multi_rank_adapter_scale,
+            extra_multi_rank: self.extra_multi_rank_adapters.as_slice(),
             residual_projection: self.residual_projection.as_ref(),
             residual_projection_config: self.residual_projection_config,
             decode_step: self.active_decode_step(),
@@ -2589,6 +2590,7 @@ impl Qwen35 {
         let adapters = ActiveAdapters {
             multi_rank: self.multi_rank_adapter.as_ref(),
             multi_rank_scale: self.multi_rank_adapter_scale,
+            extra_multi_rank: self.extra_multi_rank_adapters.as_slice(),
             residual_projection: self.residual_projection.as_ref(),
             residual_projection_config: self.residual_projection_config,
             decode_step: self.active_decode_step(),

@@ -676,7 +676,7 @@ impl<D: Decoder> Runtime<D> {
             checkpoint_every_tokens: None,
             recycled_checkpoints,
             batch_logits,
-            suffix_tree: SuffixTree::new(),
+            suffix_tree: SuffixTree::new_recency_only(),
             reallocation_witness: ReallocationWitness::default(),
             faulted: false,
         })

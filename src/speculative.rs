@@ -1485,7 +1485,7 @@ pub struct AdaptiveSuffixDraft {
 /// Supports $O(\text{max\_match\_tokens})$ speculative continuation queries independent of
 /// committed context length up to [`MAX_SUFFIX_TREE_TOKENS`], while tracking per-node
 /// recency and bounded Misra-Gries empirical continuation counts for adaptive gating.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SuffixTree {
     history: Vec<u32>,
     nodes: Vec<SuffixNode>,
@@ -1493,6 +1493,13 @@ pub struct SuffixTree {
     cont_entries: Vec<ContEntry>,
     root_edge_index: Vec<u32>,
     root_edge_count: usize,
+    track_continuations: bool,
+}
+
+impl Default for SuffixTree {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SuffixTree {
@@ -1500,12 +1507,22 @@ impl SuffixTree {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            track_continuations: true,
+            ..Self::new_recency_only()
+        }
+    }
+
+    // Runtime's exact suffix and cursor proposals use only the most recent
+    // span. The public tree also serves empirical confidence queries.
+    pub(crate) const fn new_recency_only() -> Self {
+        Self {
             history: Vec::new(),
             nodes: Vec::new(),
             edges: Vec::new(),
             cont_entries: Vec::new(),
             root_edge_index: Vec::new(),
             root_edge_count: 0,
+            track_continuations: false,
         }
     }
 
@@ -1601,8 +1618,10 @@ impl SuffixTree {
         self.history.try_reserve(1)?;
         self.nodes.try_reserve(2)?;
         self.edges.try_reserve(2)?;
-        self.cont_entries
-            .try_reserve(MAX_SUFFIX_MATCH_TOKENS + 1 + MAX_TRACKED_CONT_PER_NODE)?;
+        if self.track_continuations {
+            self.cont_entries
+                .try_reserve(MAX_SUFFIX_MATCH_TOKENS + 1 + MAX_TRACKED_CONT_PER_NODE)?;
+        }
 
         if self.nodes.is_empty() {
             self.nodes.push(SuffixNode::empty());
@@ -1617,7 +1636,9 @@ impl SuffixTree {
         let end_u32 = u32::try_from(end)?;
         let max_depth_u8 = u8::try_from(max_depth)?;
         self.nodes[0].last_end = end_u32;
-        self.nodes[0].total_count = self.nodes[0].total_count.saturating_add(1);
+        if self.track_continuations {
+            self.nodes[0].total_count = self.nodes[0].total_count.saturating_add(1);
+        }
 
         let mut node_idx = 0_usize;
         let mut depth = 0_usize;
@@ -1652,7 +1673,6 @@ impl SuffixTree {
                 break;
             }
             self.nodes[child_idx].last_end = end_u32;
-            self.nodes[child_idx].total_count = self.nodes[child_idx].total_count.saturating_add(1);
             self.record_node_continuation(child_idx, token)?;
             node_idx = child_idx;
             depth = usize::from(child.depth);
@@ -1756,26 +1776,31 @@ impl SuffixTree {
         }
         let first_token = self.history[usize::try_from(end_u32)? - 1 - parent_depth];
         let leaf_u32 = u32::try_from(self.nodes.len())?;
-        let cont_idx = u32::try_from(self.cont_entries.len())?;
         let edge_u32 = u32::try_from(self.edges.len())?;
         if parent_idx == 0 {
             Self::insert_root_edge_slot(&mut self.root_edge_index, first_token, edge_u32)?;
             self.root_edge_count += 1;
         }
-        self.cont_entries.push(ContEntry {
-            token: cont_token,
-            count: 1,
-            next: NO_INDEX,
-        });
+        let first_cont = if self.track_continuations {
+            let cont_idx = u32::try_from(self.cont_entries.len())?;
+            self.cont_entries.push(ContEntry {
+                token: cont_token,
+                count: 1,
+                next: NO_INDEX,
+            });
+            cont_idx
+        } else {
+            NO_INDEX
+        };
         let parent_depth_u8 = u8::try_from(parent_depth)?;
         self.nodes.push(SuffixNode {
             edge_end: end_u32,
             parent_depth: parent_depth_u8,
             depth,
             last_end: end_u32,
-            total_count: 1,
-            cont_len: 1,
-            first_cont: cont_idx,
+            total_count: u32::from(self.track_continuations),
+            cont_len: u8::from(self.track_continuations),
+            first_cont,
             first_edge: NO_INDEX,
         });
         self.edges.push(SuffixEdge {
@@ -1814,7 +1839,7 @@ impl SuffixTree {
             parent_depth: old_child.parent_depth,
             depth: split_depth_u8,
             last_end: new_end_u32,
-            total_count: old_child.total_count.saturating_add(1),
+            total_count: old_child.total_count,
             cont_len: old_child.cont_len,
             first_cont: cloned_cont,
             first_edge: edge_to_old_u32,
@@ -1842,7 +1867,12 @@ impl SuffixTree {
     }
 
     fn record_node_continuation(&mut self, node_idx: usize, token: u32) -> Result<()> {
-        let mut cur = self.nodes[node_idx].first_cont;
+        if !self.track_continuations {
+            return Ok(());
+        }
+        let node = &mut self.nodes[node_idx];
+        node.total_count = node.total_count.saturating_add(1);
+        let mut cur = node.first_cont;
         let mut empty_slot = NO_INDEX;
         while cur != NO_INDEX {
             let idx = usize::try_from(cur)?;
@@ -2050,6 +2080,11 @@ impl SuffixTree {
         storage: &mut [u32; MAX_SPECULATIVE_DRAFT_TOKENS],
     ) -> Result<AdaptiveSuffixDraft> {
         config.validate()?;
+        if !self.track_continuations {
+            return Err(invalid(
+                "adaptive suffix drafts require continuation counts",
+            ));
+        }
         if !min_confidence.is_finite() || !(0.0..=1.0).contains(&min_confidence) {
             return Err(invalid(
                 "adaptive suffix confidence threshold must lie in [0.0, 1.0]",
@@ -2832,6 +2867,33 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn recency_only_tree_preserves_source_and_skips_count_storage() -> Result<()> {
+        let mut tree = SuffixTree::new_recency_only();
+        let mut control = SuffixTree::default();
+        let config = SuffixDraftConfig::new(2, MAX_SUFFIX_MATCH_TOKENS, 4)?;
+        let history = [10, 20, 30, 10, 20, 30, 10, 20, 90, 10, 20];
+        let branch = [10, 20, 40, 10, 20, 30, 10, 20];
+        for tokens in (0..=history.len()).map(|len| &history[..len]).chain([
+            &history[..6],
+            branch.as_slice(),
+            &history[..],
+        ]) {
+            tree.sync(tokens)?;
+            control.sync(tokens)?;
+            let mut actual = [u32::MAX; MAX_SPECULATIVE_DRAFT_TOKENS];
+            let mut expected = actual;
+            assert_eq!(
+                tree.propose_into_with_start(config, 4, &mut actual)?,
+                control.propose_into_with_start(config, 4, &mut expected)?,
+            );
+            assert_eq!(actual, expected);
+            assert_eq!(tree.cont_entries.capacity(), 0);
+        }
+        assert!(!control.cont_entries.is_empty());
         Ok(())
     }
 

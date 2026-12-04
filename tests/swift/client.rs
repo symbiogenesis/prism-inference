@@ -33,8 +33,8 @@ fn ready() -> Value {
         "temperature":1,"top_p":0.95,"top_k":20,"min_p":0,"repeat_penalty":1,"presence_penalty":0,
         "frequency_penalty":0,"thinking":true,"reasoning_effort":"xhigh","preserve_thinking":true,
         "cache_reuse":false,"speculation":false,"adapters":false,"qualification":"pending-full-model-parity-and-device-evidence",
-        "kv_cache":"rsq4","startup_graph_identity":format!("{}:{}",swift::BONSAI_2_5_PQ2_SHA256,
-            SWIFT_GRAPH_CONTRACT.replace("kv-f16","kv-rsq4-d256-rht3-v1"))
+        "kv_cache":"rsq4kvf","startup_graph_identity":format!("{}:{}",swift::BONSAI_2_5_PQ2_SHA256,
+            SWIFT_GRAPH_CONTRACT.replace("kv-f16","kv-rsq4kvf-d256-rht3-v1"))
     })
 }
 fn messages() -> Value {
@@ -144,6 +144,7 @@ fn kv_cache_readiness_rejects_foreign_identity_settings_and_duplicate_fields() -
         ("vocab_size", json!(131_072)),
         ("max_frame_bytes", json!(42)),
         ("kv_cache", json!("f16")),
+        ("kv_cache", json!("rsq4")),
         ("kv_cache", json!("rsq4k3v")),
         ("kv_cache", json!("rsq4vf")),
         ("kv_cache", json!(null)),

@@ -55,7 +55,7 @@ The memory budget covers retained metadata only in tokenize mode; tokenizer\n\
 storage and input/output obey their separate fixed resource bounds.\n\
 State budget defaults to 4 GiB for live KV/recurrent element payload only;\n\
 model storage, graph scratch, checkpoints and allocator overhead are separate.\n\
-KV cache defaults to rsq4 (K4/V4) for verified Swift PQ2/PTQ1, f16 for other models.\n\
+KV cache defaults to rsq4kvf (K4/V4) for verified Swift PQ2/PTQ1, f16 for other models.\n\
 Use --kv-cache f16 for explicit comparison/recovery. Rotated profiles require\n\
 256-channel heads; rsq4k3v remains experimental. Output records identify the graph.\n\
 Timeout covers generation after loading. Checks are cooperative between operations;\n\
@@ -1098,7 +1098,7 @@ mod tests {
         for identity in [BONSAI_2_5_PQ2_SHA256, BONSAI_2_5_PTQ1_SHA256] {
             assert_eq!(
                 super::resolve_generation_kv_cache(None, identity),
-                KvCachePolicy::Rotated4
+                KvCachePolicy::Rotated4FittedKv
             );
             assert_eq!(
                 super::resolve_generation_kv_cache(Some(KvCachePolicy::F16), identity),

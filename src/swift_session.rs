@@ -46,11 +46,11 @@ pub const MAX_IMAGE_TOKENS: usize = 4_096;
 /// Maximum number of images permitted in a single conversation prompt.
 pub const MAX_PROMPT_IMAGES: usize = 24;
 const MAX_CONTENT_PARTS: usize = 128;
-/// Development-default Swift attention cache; explicit FP16 remains available.
+/// Development-default Swift attention cache; explicit FP16 and `rsq4` remain available.
 ///
-/// This approximate K4/V4 policy does not establish full-model quality or device
+/// This approximate K4/V4 co-optimized fitted-scale policy does not establish full-model quality or device
 /// qualification. Generic graph constructors retain the FP16 reference policy.
-pub const DEFAULT_KV_CACHE: KvCachePolicy = KvCachePolicy::Rotated4;
+pub const DEFAULT_KV_CACHE: KvCachePolicy = KvCachePolicy::Rotated4FittedKv;
 /// Maximum live selected-profile KV and F32 recurrent/convolution payload.
 pub const STATE_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
 /// Maximum complete transactional rollback snapshot storage.

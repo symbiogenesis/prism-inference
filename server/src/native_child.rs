@@ -1348,7 +1348,7 @@ mod tests {
             let expected_kv_cache = if expected == Placement::Vulkan {
                 KvCachePolicy::F16
             } else {
-                KvCachePolicy::Rotated4
+                KvCachePolicy::Rotated4FittedKv
             };
             assert_eq!(config.kv_cache, expected_kv_cache);
             selected.extend(["--placement".into(), name.into()]);
@@ -2027,7 +2027,7 @@ mod tests {
             "--seed".into(),
             "42".into(),
         ];
-        assert_eq!(parse(base.clone())?.kv_cache, KvCachePolicy::Rotated4);
+        assert_eq!(parse(base.clone())?.kv_cache, KvCachePolicy::Rotated4FittedKv);
         for (name, expected) in [
             ("f16", KvCachePolicy::F16),
             ("rsq4", KvCachePolicy::Rotated4),

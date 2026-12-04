@@ -377,6 +377,9 @@ impl<E: Pq2ProjectionExecutor + ?Sized> Decoder for ProjectedQwen35<'_, E> {
         }
         Ok(())
     }
+    fn reserve_request(&mut self, prompt_tokens: usize, max_tokens: usize) {
+        self.decoder.reserve_request(prompt_tokens, max_tokens);
+    }
     fn checkpoint(&self) -> Result<Self::Checkpoint> {
         self.available()?;
         let mut checkpoint = self.decoder.checkpoint()?;
@@ -896,6 +899,26 @@ mod tests {
         );
         assert_eq!(output, Vec::<f32>::new());
         assert!(!projected.is_faulted());
+        Ok(())
+    }
+
+    #[test]
+    fn projected_qwen35_forwards_reserve_request_to_inner_decoder() -> Result<()> {
+        let provenance = Arc::new(());
+        let mut decoder = tiny_decoder(provenance)?;
+        decoder.position = 5;
+        let mut exec = PlanTestExecutor {
+            id: "reserve-request-forward",
+            supports_f32: false,
+            supports_ffn_fusion: false,
+            bounded: false,
+        };
+        let mut projected = decoder.with_projection_executor(&mut exec)?;
+        assert_eq!(projected.decoder.decode_step(), None);
+        projected.reserve_request(5, 4);
+        assert_eq!(projected.decoder.decode_step(), Some(0));
+        projected.reserve_request(3, 0);
+        assert_eq!(projected.decoder.decode_step(), Some(0));
         Ok(())
     }
 }

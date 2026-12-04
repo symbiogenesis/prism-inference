@@ -2,8 +2,9 @@
 
 use super::{
     Arc, Cancellation, Completion, Decoder, Finish, FiniteLogits, Generation, Instant,
-    MAX_SPECULATIVE_DRAFT_TOKENS, Prefill, PromptEndCapture, Result, Runtime, Sampler, Snapshot,
-    SpeculativeStats, SuffixDraftConfig, VerifiedRound, check_deadline, invalid,
+    MAX_RECYCLED_BATCH_LOGITS, MAX_SPECULATIVE_DRAFT_TOKENS, Prefill, PromptEndCapture, Result,
+    Runtime, Sampler, Snapshot, SpeculativeStats, SuffixDraftConfig, VerifiedRound, check_deadline,
+    invalid,
 };
 use crate::speculative::{
     AdaptiveGateConfig, AdaptiveGateDecision, AdaptiveSpeculationGate, MovingSourceCursor,
@@ -19,6 +20,7 @@ struct SampledRound {
     emitted: usize,
     stopped: bool,
     eager_replay: Duration,
+    batched: bool,
 }
 
 type PreparedSuffixBatch<C> = Option<(Snapshot<C>, Vec<Vec<f32>>)>;
@@ -283,6 +285,8 @@ impl<D: Decoder> Runtime<D> {
             .ok_or_else(|| invalid("sampled speculative forward work overflow"))?;
         self.decoder
             .admit_work(remaining.saturating_sub(1), evaluations)?;
+        self.decoder
+            .reserve_request(prompt.len(), options.max_tokens);
         check()?;
         self.prefill_slice(
             prompt,
@@ -447,11 +451,19 @@ impl<D: Decoder> Runtime<D> {
                 reserved,
             )?;
             let verify = verify_start.elapsed();
+            let verify_duration = if round.batched {
+                verify
+            } else {
+                if !round.stopped {
+                    gate.record_serial_step(verify);
+                }
+                Duration::ZERO
+            };
             gate.record_verify_round(
                 cursor_draft.len,
                 accepted_draft,
                 round.emitted,
-                verify,
+                verify_duration,
                 Duration::ZERO,
             );
             stats.sampled_suffix_costs.by_draft_width[cursor_draft.len - 1].record_round(
@@ -487,12 +499,18 @@ impl<D: Decoder> Runtime<D> {
         check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
         check()?;
-        let mut rows = self.take_batch_rows(1)?;
-        let Some(mut row) = rows.pop() else {
-            return Err(invalid("missing batch logit row for committed anchor"));
-        };
+        let mut row = self.batch_logits.pop().unwrap_or_default();
         row.clear();
-        check()?;
+        let recycle_row = |runtime: &mut Self, mut row: Vec<f32>| {
+            if row.capacity() > 0 && runtime.batch_logits.len() < MAX_RECYCLED_BATCH_LOGITS {
+                row.clear();
+                runtime.batch_logits.push(row);
+            }
+        };
+        if let Err(error) = check() {
+            recycle_row(self, row);
+            return Err(error);
+        }
         let evaluation = self
             .decoder
             .evaluate_finite_into(token, &mut row)
@@ -503,19 +521,19 @@ impl<D: Decoder> Runtime<D> {
                     || length != row.len()
                     || !std::ptr::eq(pointer, row.as_ptr())
                 {
-                    rows.push(row);
-                    self.recycle_batch_rows(rows);
+                    recycle_row(self, row);
                     return Err(invalid("native decoder returned invalid anchor logits"));
                 }
-                check()?;
+                if let Err(error) = check() {
+                    recycle_row(self, row);
+                    return Err(error);
+                }
                 let previous_logits = std::mem::replace(&mut self.logits, Arc::new(row));
                 self.recycle_logits(previous_logits);
-                self.recycle_batch_rows(rows);
                 Ok(())
             }
             Err(error) => {
-                rows.push(row);
-                self.recycle_batch_rows(rows);
+                recycle_row(self, row);
                 Err(error)
             }
         }
@@ -535,11 +553,25 @@ impl<D: Decoder> Runtime<D> {
         {
             let start = Instant::now();
             let mut rows = self.evaluate_folded_rows(carried_tokens, &[anchor], check)?;
-            self.decoder.commit_full_folded_verification(1)?;
-            check()?;
-            let row = rows
-                .pop()
-                .ok_or_else(|| invalid("missing folded correction logits"))?;
+            if let Err(error) = self
+                .decoder
+                .commit_full_folded_verification(1)
+                .and_then(|()| {
+                    if self.decoder.has_pending_folded_verification() {
+                        Err(invalid("folded correction left pending verification state"))
+                    } else {
+                        check()
+                    }
+                })
+            {
+                self.recycle_batch_rows(rows);
+                return Err(error);
+            }
+            let Some(row) = rows.pop() else {
+                self.recycle_batch_rows(rows);
+                return Err(invalid("missing folded correction logits"));
+            };
+            self.recycle_batch_rows(rows);
             let previous_logits = std::mem::replace(&mut self.logits, Arc::new(row));
             self.recycle_logits(previous_logits);
             *pending_anchor = None;
@@ -659,18 +691,13 @@ impl<D: Decoder> Runtime<D> {
                     fallback_tokens: 0,
                     replay_tokens: 0,
                 });
-                gate.record_verify_round(
-                    draft.len(),
-                    0,
-                    emitted,
-                    verify_start.elapsed(),
-                    Duration::ZERO,
-                );
+                gate.record_verify_round(draft.len(), 0, emitted, Duration::ZERO, Duration::ZERO);
                 return Ok((
                     SampledRound {
                         emitted,
                         stopped,
                         eager_replay: Duration::ZERO,
+                        batched: false,
                     },
                     0,
                 ));
@@ -730,6 +757,7 @@ impl<D: Decoder> Runtime<D> {
                         emitted,
                         stopped,
                         eager_replay: Duration::ZERO,
+                        batched: true,
                     },
                     accepted,
                 ));
@@ -774,6 +802,7 @@ impl<D: Decoder> Runtime<D> {
                 emitted: draft.len(),
                 stopped: false,
                 eager_replay: Duration::ZERO,
+                batched: true,
             },
             accepted,
         ))
@@ -896,7 +925,8 @@ impl<D: Decoder> Runtime<D> {
         } else {
             None
         };
-        let batch_evals = usize::from(batch.is_some()) * draft.len();
+        let batched = batch.is_some();
+        let batch_evals = usize::from(batched) * draft.len();
         let mut sequential_evals = 0_usize;
         let mut accepted = 0_usize;
         for (index, &candidate) in draft.iter().enumerate() {
@@ -947,6 +977,7 @@ impl<D: Decoder> Runtime<D> {
                         emitted: index + usize::from(!stopped),
                         stopped,
                         eager_replay,
+                        batched,
                     },
                     accepted,
                 ));
@@ -983,6 +1014,7 @@ impl<D: Decoder> Runtime<D> {
                 emitted: draft.len(),
                 stopped: false,
                 eager_replay: Duration::ZERO,
+                batched,
             },
             accepted,
         ))
@@ -2147,6 +2179,559 @@ mod tests {
         );
         assert!(stats.adaptive_gate_skips > 0);
         assert!(stats.serial_burst_tokens > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_folded_round1_leading_rejection_flushes_anchor_via_unmatched_and_serial_burst()
+    -> Result<()> {
+        let limits = Limits {
+            context_tokens: 64,
+            checkpoints: 0,
+            checkpoint_bytes: 1024,
+        };
+        // Round 1 proposes [0, 1, 2, 0] from PROMPT, rejects with 3 (unmatched in PROMPT),
+        // triggering immediate flush_folded_and_anchor while batch_logits is still empty via:
+        // - loop-exit flush (max_tokens = 1, gate disabled),
+        // - SerialBurst on Round 2 (max_tokens = 2, gate enabled with warmup_rounds = 1), and
+        // - cursor_draft.len == 0 after cursor reset (max_tokens = 6, gate disabled).
+        for (script, gate_cfg, expect_zero_blocks, expect_burst) in [
+            (
+                vec![3],
+                AdaptiveGateConfig {
+                    enabled: false,
+                    ..AdaptiveGateConfig::default()
+                },
+                true,
+                false,
+            ),
+            (
+                vec![3, 1],
+                AdaptiveGateConfig {
+                    enabled: true,
+                    warmup_rounds: 1,
+                    initial_verify_to_serial_ratio: 2.5,
+                    break_even_margin: 1.0,
+                    min_burst_tokens: 2,
+                    max_burst_tokens: 4,
+                    ..AdaptiveGateConfig::default()
+                },
+                true,
+                true,
+            ),
+            (
+                vec![3, 3, 3, 2, 0, 1],
+                AdaptiveGateConfig {
+                    enabled: false,
+                    ..AdaptiveGateConfig::default()
+                },
+                false,
+                false,
+            ),
+        ] {
+            let options = Generation {
+                max_tokens: script.len(),
+                stop_tokens: Vec::new(),
+            };
+            let mut ordinary = Runtime::new(FoldedBatchControl::new(0), limits)?;
+            let mut folded = Runtime::new(FoldedBatchControl::new(8), limits)?;
+            assert!(folded.batch_logits.is_empty());
+
+            let mut exp_sampler = ScriptSampler {
+                script: script.clone(),
+                ..ScriptSampler::default()
+            };
+            let mut act_sampler = exp_sampler.clone();
+            let mut expected = Vec::new();
+            let mut actual = Vec::new();
+            let exp_comp = ordinary.generate_sampled_until(
+                &PROMPT,
+                &options,
+                Prefill::default(),
+                &Cancellation::default(),
+                None,
+                &mut exp_sampler,
+                |token| {
+                    expected.push(token);
+                    Ok(())
+                },
+            )?;
+            let (act_comp, stats) = folded.generate_sampled_speculative_with_gate_until(
+                &PROMPT,
+                &options,
+                Prefill::default(),
+                suffix()?,
+                gate_cfg,
+                &Cancellation::default(),
+                None,
+                &mut act_sampler,
+                |token| {
+                    actual.push(token);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(act_comp, exp_comp);
+            assert_eq!(actual, expected);
+            assert_eq!(act_sampler.draws, exp_sampler.draws);
+            assert_eq!(act_sampler.observed, exp_sampler.observed);
+            assert_eq!(folded.logits, ordinary.logits);
+            assert_eq!(folded.decoder.kv_state, ordinary.decoder.kv_state);
+            assert_eq!(
+                folded.decoder.recurrent_state,
+                ordinary.decoder.recurrent_state
+            );
+            assert!(!folded.decoder.has_pending_folded_verification());
+            if expect_zero_blocks {
+                assert_eq!(folded.decoder.folded_blocks, 0);
+            }
+            if expect_burst {
+                assert!(stats.adaptive_gate_skips > 0);
+                assert!(stats.serial_burst_tokens > 0);
+            } else {
+                assert_eq!(stats.adaptive_gate_skips, 0);
+                assert_eq!(stats.serial_burst_tokens, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn skipped_leading_rejection_does_not_collapse_verify_to_serial_ratio_to_one() -> Result<()> {
+        let limits = Limits {
+            context_tokens: 64,
+            checkpoints: 0,
+            checkpoint_bytes: 1024,
+        };
+        let gate_cfg = AdaptiveGateConfig {
+            enabled: true,
+            warmup_rounds: 1,
+            smoothing: 0.5,
+            initial_verify_to_serial_ratio: 4.5,
+            break_even_margin: 1.0,
+            min_burst_tokens: 2,
+            max_burst_tokens: 4,
+        };
+        let options = Generation {
+            max_tokens: 8,
+            stop_tokens: Vec::new(),
+        };
+
+        // Folded path: leading rejection skips tile and preserves ratio.
+        let mut folded = Runtime::new(FoldedBatchControl::new(8), limits)?;
+        folded.prefill_slice(
+            &PROMPT,
+            0,
+            PROMPT.len(),
+            true,
+            &[],
+            Prefill::default(),
+            &mut None,
+            &|| Ok(()),
+        )?;
+        let mut gate = AdaptiveSpeculationGate::new(gate_cfg)?;
+        gate.record_serial_step(Duration::from_micros(200));
+        let mut carried = Vec::new();
+        let mut pending_anchor = None;
+        let mut sampler = ScriptSampler {
+            script: vec![3],
+            ..ScriptSampler::default()
+        };
+        let mut emitted = Vec::new();
+        let mut effects = SampledSuffixEffects {
+            sampler: &mut sampler,
+            emit: |t| {
+                emitted.push(t);
+                Ok(())
+            },
+        };
+        let mut stats = SpeculativeStats::default();
+        let (round, accepted) = folded.sampled_folded_round(
+            &mut carried,
+            &mut pending_anchor,
+            &MATCHED[..4],
+            0,
+            &options,
+            &|| Ok(()),
+            &mut effects,
+            &mut stats,
+            &mut gate,
+        )?;
+        assert_eq!(accepted, 0);
+        assert_eq!(round.emitted, 1);
+        assert!(!round.batched);
+        assert!(
+            (gate.verify_to_serial_ratio() - 4.5).abs() < 1e-9,
+            "folded leading rejection collapsed ratio to {}",
+            gate.verify_to_serial_ratio()
+        );
+        assert_eq!(gate.decide(), AdaptiveGateDecision::SerialBurst);
+
+        // Eager path: leading rejection sets batched = false and preserves ratio.
+        let mut eager = Runtime::new(
+            BatchControl {
+                capacity: 8,
+                ..BatchControl::default()
+            },
+            limits,
+        )?;
+        eager.prefill_slice(
+            &PROMPT,
+            0,
+            PROMPT.len(),
+            true,
+            &[],
+            Prefill::default(),
+            &mut None,
+            &|| Ok(()),
+        )?;
+        let mut eager_gate = AdaptiveSpeculationGate::new(gate_cfg)?;
+        eager_gate.record_serial_step(Duration::from_micros(200));
+        let mut eager_sampler = ScriptSampler {
+            script: vec![3],
+            ..ScriptSampler::default()
+        };
+        let mut eager_emitted = Vec::new();
+        let mut eager_effects = SampledSuffixEffects {
+            sampler: &mut eager_sampler,
+            emit: |t| {
+                eager_emitted.push(t);
+                Ok(())
+            },
+        };
+        let mut eager_stats = SpeculativeStats::default();
+        let (eager_round, eager_accepted) = eager.sampled_suffix_round_with_outcome(
+            &MATCHED[..4],
+            &options,
+            &|| Ok(()),
+            &mut eager_effects,
+            &mut eager_stats,
+            0,
+        )?;
+        assert_eq!(eager_accepted, 0);
+        assert!(!eager_round.batched);
+        assert_eq!(eager.decoder.batches, 0);
+        if !eager_round.stopped {
+            eager_gate.record_serial_step(Duration::from_micros(200));
+        }
+        eager_gate.record_verify_round(
+            MATCHED[..4].len(),
+            eager_accepted,
+            eager_round.emitted,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert!(
+            (eager_gate.verify_to_serial_ratio() - 4.5).abs() < 1e-9,
+            "eager leading rejection collapsed ratio to {}",
+            eager_gate.verify_to_serial_ratio()
+        );
+        assert_eq!(eager_gate.decide(), AdaptiveGateDecision::SerialBurst);
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Constructs an inline hybrid SB2STR02 model and checks fresh and multi-turn speculative parity."
+    )]
+    fn fresh_and_multiturn_speculative_parity_with_sb2str02_adaptive_withdrawal() -> Result<()> {
+        use crate::graph::{KvCachePolicy, Qwen35};
+        use crate::kernels::MatvecBackend;
+        use crate::model::{
+            Model, Tensor,
+            lora::{
+                ResidualProjection, ResidualProjectionConfig, ResidualProjectionSites,
+                ResidualSteeringBundle, ResidualSteeringEntry,
+            },
+        };
+        use crate::sampling::{ReferenceSampler, Sampling};
+        use bonsai_gguf::MetadataValue;
+        use std::collections::BTreeMap;
+
+        let f32_tensor = |name: &str, dims: &[usize], vals: &[f32]| -> Tensor {
+            Tensor {
+                name: name.to_owned(),
+                dimensions: dims.to_vec(),
+                kind: 0,
+                data: Arc::<[u8]>::from(
+                    vals.iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .into(),
+            }
+        };
+
+        let emb = 4_usize;
+        let vocab = 4_usize;
+        let make_model = || -> Model {
+            let mut tensors = BTreeMap::new();
+            let mut insert = |name: &str, dims: &[usize], vals: &[f32]| {
+                tensors.insert(name.to_owned(), f32_tensor(name, dims, vals));
+            };
+            insert(
+                "token_embd.weight",
+                &[emb, vocab],
+                &[
+                    1.0, 0.2, -0.3, 0.1, 0.1, 1.0, 0.2, -0.2, -0.2, 0.1, 1.0, 0.3, 0.2, -0.3, 0.1,
+                    1.0,
+                ],
+            );
+            insert(
+                "output.weight",
+                &[emb, vocab],
+                &[
+                    1.2, -0.4, 0.3, -0.1, -0.2, 1.1, -0.3, 0.4, 0.3, -0.2, 1.0, -0.5, -0.1, 0.3,
+                    -0.4, 1.3,
+                ],
+            );
+            insert("output_norm.weight", &[emb], &[1.0; 4]);
+            // Layer 0: recurrent GDN
+            insert("blk.0.attn_norm.weight", &[emb], &[1.0; 4]);
+            insert("blk.0.post_attention_norm.weight", &[emb], &[1.0; 4]);
+            insert("blk.0.ffn_up.weight", &[emb, emb], &[0.1; 16]);
+            insert("blk.0.ffn_gate.weight", &[emb, emb], &[0.2; 16]);
+            insert("blk.0.ffn_down.weight", &[emb, emb], &[0.05; 16]);
+            insert("blk.0.attn_qkv.weight", &[emb, 12], &[0.125; 48]);
+            insert("blk.0.attn_gate.weight", &[emb, emb], &[0.25; 16]);
+            insert("blk.0.ssm_conv1d.weight", &[2, 12], &[0.25; 24]);
+            insert("blk.0.ssm_dt.bias", &[1], &[0.0]);
+            insert("blk.0.ssm_a", &[1], &[-1.0]);
+            insert("blk.0.ssm_beta.weight", &[emb, 1], &[0.1; 4]);
+            insert("blk.0.ssm_alpha.weight", &[emb, 1], &[0.1; 4]);
+            insert("blk.0.ssm_norm.weight", &[emb], &[1.0; 4]);
+            insert("blk.0.ssm_out.weight", &[emb, emb], &[0.25; 16]);
+            // Layer 1: full attention
+            insert("blk.1.attn_norm.weight", &[emb], &[1.0; 4]);
+            insert("blk.1.post_attention_norm.weight", &[emb], &[1.0; 4]);
+            insert("blk.1.ffn_up.weight", &[emb, emb], &[0.1; 16]);
+            insert("blk.1.ffn_gate.weight", &[emb, emb], &[0.2; 16]);
+            insert("blk.1.ffn_down.weight", &[emb, emb], &[0.05; 16]);
+            insert("blk.1.attn_q.weight", &[emb, 8], &[0.1; 32]);
+            insert("blk.1.attn_k.weight", &[emb, 4], &[0.1; 16]);
+            insert("blk.1.attn_v.weight", &[emb, 4], &[0.2; 16]);
+            insert("blk.1.attn_output.weight", &[emb, emb], &[0.2; 16]);
+            insert("blk.1.attn_q_norm.weight", &[emb], &[1.0; 4]);
+            insert("blk.1.attn_k_norm.weight", &[emb], &[1.0; 4]);
+
+            Model {
+                identity: "sb2str02-sampled-spec-parity".to_owned(),
+                metadata: BTreeMap::from([
+                    (
+                        "general.architecture".to_owned(),
+                        MetadataValue::from("qwen35"),
+                    ),
+                    ("qwen35.block_count".to_owned(), MetadataValue::from(2_u64)),
+                    (
+                        "qwen35.context_length".to_owned(),
+                        MetadataValue::from(64_u64),
+                    ),
+                    (
+                        "qwen35.embedding_length".to_owned(),
+                        MetadataValue::from(4_u64),
+                    ),
+                    (
+                        "qwen35.feed_forward_length".to_owned(),
+                        MetadataValue::from(4_u64),
+                    ),
+                    (
+                        "qwen35.attention.head_count".to_owned(),
+                        MetadataValue::from(1_u64),
+                    ),
+                    (
+                        "qwen35.attention.head_count_kv".to_owned(),
+                        MetadataValue::from(1_u64),
+                    ),
+                    (
+                        "qwen35.attention.key_length".to_owned(),
+                        MetadataValue::from(4_u64),
+                    ),
+                    (
+                        "qwen35.attention.value_length".to_owned(),
+                        MetadataValue::from(4_u64),
+                    ),
+                    (
+                        "qwen35.attention.layer_norm_rms_epsilon".to_owned(),
+                        MetadataValue::from(1e-6_f32),
+                    ),
+                    (
+                        "qwen35.rope.dimension_count".to_owned(),
+                        MetadataValue::from(4_u64),
+                    ),
+                    (
+                        "qwen35.rope.dimension_sections".to_owned(),
+                        MetadataValue::from(vec![2_i64, 0, 0, 0]),
+                    ),
+                    (
+                        "qwen35.rope.freq_base".to_owned(),
+                        MetadataValue::from(10_000.0_f32),
+                    ),
+                    (
+                        "qwen35.ssm.state_size".to_owned(),
+                        MetadataValue::from(4_u64),
+                    ),
+                    (
+                        "qwen35.ssm.group_count".to_owned(),
+                        MetadataValue::from(1_u64),
+                    ),
+                    (
+                        "qwen35.ssm.time_step_rank".to_owned(),
+                        MetadataValue::from(1_u64),
+                    ),
+                    (
+                        "qwen35.ssm.inner_size".to_owned(),
+                        MetadataValue::from(4_u64),
+                    ),
+                    (
+                        "qwen35.ssm.conv_kernel".to_owned(),
+                        MetadataValue::from(2_u64),
+                    ),
+                    (
+                        "qwen35.full_attention_interval".to_owned(),
+                        MetadataValue::from(2_u64),
+                    ),
+                    (
+                        "qwen35.attention.recurrent_layers".to_owned(),
+                        MetadataValue::from(vec![true, false]),
+                    ),
+                ]),
+                tensors,
+            }
+        };
+
+        let sites = ResidualProjectionSites {
+            token_embd: true,
+            attn_output: true,
+            ssm_out: true,
+            ffn_down: true,
+        };
+        let entry0 = ResidualSteeringEntry::new(
+            0,
+            sites,
+            false,
+            vec![1.5],
+            vec![0.0],
+            vec![vec![0.6, 0.8, 0.0, 0.0]],
+            None,
+        )?;
+        let entry1 = ResidualSteeringEntry::new(
+            1,
+            sites,
+            false,
+            vec![1.5],
+            vec![0.0],
+            vec![vec![0.8, -0.6, 0.0, 0.0]],
+            None,
+        )?;
+        let bundle = ResidualSteeringBundle::from_entries(emb, 2, false, 2, vec![entry0, entry1])?;
+        let proj = ResidualProjection::from_bytes_auto(&bundle.to_bytes()?, emb, 2)?;
+        let proj_cfg = ResidualProjectionConfig {
+            alpha: 1.0,
+            norm_preserving: false,
+            ..ResidualProjectionConfig::disabled()
+        };
+
+        let make_decoder = |tiled: bool| -> Result<Qwen35> {
+            let dec = Qwen35::with_adapters_and_kv(
+                make_model(),
+                64,
+                1_048_576,
+                MatvecBackend::Auto,
+                None,
+                KvCachePolicy::F16,
+            )?
+            .with_residual_projection(proj.clone(), proj_cfg)?;
+            if !tiled {
+                return Ok(dec);
+            }
+            let prefill_bytes = dec.tiled_prefill_scratch_bytes(8)?;
+            let dec = dec.with_tiled_prefill(8, prefill_bytes)?;
+            let ver_bytes = dec.tiled_verification_scratch_bytes()?;
+            dec.with_tiled_verification(ver_bytes)
+        };
+
+        let limits = Limits {
+            context_tokens: 64,
+            checkpoints: 2,
+            checkpoint_bytes: 1_048_576,
+        };
+        let mut ordinary = Runtime::new(make_decoder(false)?, limits)?;
+        let mut speculative = Runtime::new(make_decoder(true)?, limits)?;
+
+        #[derive(Clone)]
+        struct ObservedSampler {
+            inner: ReferenceSampler,
+            observed: Vec<Vec<u32>>,
+        }
+        impl Sampler for ObservedSampler {
+            fn sample(&mut self, logits: &[f32]) -> Result<u32> {
+                self.sample_finite(FiniteLogits::new(logits)?)
+            }
+            fn sample_finite(&mut self, logits: FiniteLogits<'_>) -> Result<u32> {
+                self.observed
+                    .push(logits.as_slice().iter().map(|v| v.to_bits()).collect());
+                self.inner.sample_finite(logits)
+            }
+        }
+
+        let sampling = Sampling {
+            temperature: 0.9,
+            top_k: 0,
+            top_p: 1.0,
+        };
+        let mut ord_sampler = ObservedSampler {
+            inner: ReferenceSampler::new(sampling, 99)?,
+            observed: Vec::new(),
+        };
+        let mut spec_sampler = ord_sampler.clone();
+
+        let mut prompt = vec![0_u32, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2, 0];
+        let options = Generation {
+            max_tokens: 8,
+            stop_tokens: Vec::new(),
+        };
+        let suffix_cfg = SuffixDraftConfig::new(1, 8, 4)?;
+        let cancellation = Cancellation::default();
+
+        for turn in 0..2 {
+            let mut ord_out = Vec::new();
+            let mut spec_out = Vec::new();
+            let ord_comp = ordinary.generate_sampled_until(
+                &prompt,
+                &options,
+                Prefill { block_tokens: 8 },
+                &cancellation,
+                None,
+                &mut ord_sampler,
+                |t| {
+                    ord_out.push(t);
+                    Ok(())
+                },
+            )?;
+            let (spec_comp, stats) = speculative.generate_sampled_speculative_until(
+                &prompt,
+                &options,
+                Prefill { block_tokens: 8 },
+                suffix_cfg,
+                &cancellation,
+                None,
+                &mut spec_sampler,
+                |t| {
+                    spec_out.push(t);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(spec_comp, ord_comp, "turn={turn}");
+            assert_eq!(spec_out, ord_out, "turn={turn}");
+            assert_eq!(spec_sampler.observed, ord_sampler.observed, "turn={turn}");
+            assert_eq!(speculative.tokens(), ordinary.tokens(), "turn={turn}");
+            assert!(stats.draft_rounds > 0, "turn={turn}");
+
+            // Multi-turn continuation: extend history with a new user suffix that
+            // triggers both suffix speculation and a fresh withdrawal window.
+            prompt = speculative.tokens().to_vec();
+            prompt.extend_from_slice(&[0, 1, 2, 0]);
+        }
         Ok(())
     }
 }

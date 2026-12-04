@@ -3943,3 +3943,67 @@ fn vulkan_session_load_rejects_invalid_profiles_without_gpu() {
         .is_err()
     );
 }
+
+#[test]
+fn models_readiness_includes_extra_lora_adapters_and_compacted_ffn_and_validates_multi_slot_lora()
+-> TestResult {
+    let profile = ModelProfile {
+        daisyrose_adapter: true,
+        daisyrose_adapter_sha256: Some(Arc::from("aa".repeat(32))),
+        daisyrose_adapter_max_rank: Some(16),
+        extra_lora_adapters: vec![
+            profile::ExtraLoraProfile {
+                id: 1,
+                sha256_prefix: Arc::from("1122334455667788"),
+                max_rank: 8,
+                sparse_a_active: true,
+            },
+            profile::ExtraLoraProfile {
+                id: 2,
+                sha256_prefix: Arc::from("99aabbccddeeff00"),
+                max_rank: 32,
+                sparse_a_active: false,
+            },
+        ],
+        compacted_ffn_active: true,
+        ..ModelProfile::default()
+    };
+
+    let readiness = profile.readiness(42);
+    let model = &readiness["data"][0];
+    assert_eq!(model["compacted_ffn_active"], json!(true));
+    assert_eq!(
+        model["extra_lora_adapters"],
+        json!([
+            {
+                "id": 1,
+                "sha256_prefix": "1122334455667788",
+                "max_rank": 8,
+                "sparse_a_active": true,
+            },
+            {
+                "id": 2,
+                "sha256_prefix": "99aabbccddeeff00",
+                "max_rank": 32,
+                "sparse_a_active": false,
+            }
+        ])
+    );
+
+    let base_bytes = pending(true, 128).map_err(|e| format!("{e:?}"))?.body;
+    let mut value: Value = serde_json::from_slice(&base_bytes)?;
+    value["lora"] = json!([{"id": 0, "scale": 0.5}, {"id": 1, "scale": 1.25}, {"id": 2, "scale": 0.0}]);
+    assert!(parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile).is_ok());
+
+    for invalid in [
+        json!([{"id": 1, "scale": 0.5}, {"id": 1, "scale": 1.0}]),
+        json!([{"id": 3, "scale": 0.5}]),
+        json!([{"id": 4, "scale": 0.5}]),
+    ] {
+        value["lora"] = invalid;
+        assert!(
+            parse_canonical_chat_for_profile(&serde_json::to_vec(&value)?, &profile).is_err()
+        );
+    }
+    Ok(())
+}

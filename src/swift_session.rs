@@ -9,11 +9,18 @@ use serde_json::Value;
 
 use crate::{
     Decoder, Result,
-    graph::{KvCachePolicy, Qwen35},
+    graph::{
+        KvCachePolicy, MAX_EXTRA_MULTI_RANK_ADAPTERS, Qwen35,
+        weight_patch::load_compacted_ffn_plan_from_paths,
+    },
     invalid,
     kernels::{MatvecBackend, RowParallelism},
     model::{
-        lora::{MultiRankAdapter, MultiRankPolicy, ResidualProjection, ResidualProjectionConfig},
+        CompactedFfnModel, Model,
+        lora::{
+            MultiRankAdapter, MultiRankExecutionMode, MultiRankPolicy, ResidualProjection,
+            ResidualProjectionConfig,
+        },
         swift::{self, LoadReceipt, MappedReadOnlyFile, MmprojLoadReceipt, Representation},
     },
     runtime::{
@@ -827,6 +834,15 @@ pub struct MultiRankAdapterSpec<'a> {
     pub sha256: &'a str,
 }
 
+/// Optional W8 selective FFN compaction plan and recovery factors bound to a Swift session.
+#[derive(Clone, Copy, Debug)]
+pub struct CompactedFfnSpec<'a> {
+    /// Absolute filesystem path to the compacted FFN plan JSON.
+    pub plan_path: &'a Path,
+    /// Optional absolute filesystem path to the FFN compensation JSON.
+    pub compensation_path: Option<&'a Path>,
+}
+
 /// Verified raw `float32` residual-projection direction vector attached at session load.
 #[derive(Clone, Copy, Debug)]
 pub struct ResidualProjectionSpec<'a> {
@@ -848,6 +864,8 @@ pub struct SwiftRequestOptions {
     pub reasoning_effort: ReasoningEffort,
     /// Optional secondary multi-rank `LoRA` adapter correction scale.
     pub multi_rank_scale: Option<f32>,
+    /// Optional per-request extra stacked multi-rank `LoRA` `(slot_id, scale)` pairs (`1..=3`).
+    pub extra_multi_rank_scales: Vec<(usize, f32)>,
     /// Optional per-request runtime residual-stream projection configuration.
     pub residual_projection: Option<ResidualProjectionConfig>,
     /// Optional per-request speculative draft cap (`0` disables speculation for
@@ -864,6 +882,7 @@ impl Default for SwiftRequestOptions {
             enable_thinking: true,
             reasoning_effort: ReasoningEffort::XHigh,
             multi_rank_scale: None,
+            extra_multi_rank_scales: Vec::new(),
             residual_projection: None,
             speculative_max_draft: None,
             sampler: SwiftSamplerConfig::default(),
@@ -875,6 +894,7 @@ impl Default for SwiftRequestOptions {
 pub struct PreparedChat {
     owner: Arc<()>,
     multi_rank_scale: Option<f32>,
+    extra_multi_rank_scales: Vec<(usize, f32)>,
     residual_projection: Option<ResidualProjectionConfig>,
     speculative_max_draft: Option<usize>,
     tokens: Vec<u32>,
@@ -890,6 +910,12 @@ impl PreparedChat {
     #[must_use]
     pub const fn multi_rank_scale(&self) -> Option<f32> {
         self.multi_rank_scale
+    }
+
+    /// Exact extra stacked multi-rank `(slot_id, scale)` pairs reserved by this request.
+    #[must_use]
+    pub fn extra_multi_rank_scales(&self) -> &[(usize, f32)] {
+        &self.extra_multi_rank_scales
     }
 
     /// Exact residual-projection configuration reserved by this request, when a direction is loaded.
@@ -984,6 +1010,14 @@ pub enum TextEvent<'a> {
     Complete(Completion),
 }
 
+struct ExtraAdapterInfo {
+    slot: usize,
+    identity: String,
+    max_rank: usize,
+    storage_bytes: usize,
+    sparse_a_active: bool,
+}
+
 /// Single-owner verified Swift runtime, tokenizer, output vocabulary and sampler.
 ///
 /// Mutable access serializes generation and reset. Requests start model state
@@ -991,6 +1025,10 @@ pub enum TextEvent<'a> {
 /// Sampler draws persist until reset;
 /// cancelled or failed generation restores the pre-request sampler. A failed
 /// terminal delivery closes admission until an explicit successful reset.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent session capability and delivery-fault state flags."
+)]
 pub struct SwiftSession {
     owner: Arc<()>,
     representation: Representation,
@@ -1000,6 +1038,10 @@ pub struct SwiftSession {
     secondary_adapter_identity: Option<String>,
     secondary_adapter_max_rank: Option<usize>,
     secondary_adapter_storage_bytes: Option<usize>,
+    secondary_adapter_sparse_a_active: bool,
+    extra_adapters: Vec<ExtraAdapterInfo>,
+    compacted_ffn_active: bool,
+    compacted_ffn_saved_bytes: usize,
     residual_projection_sha256: Option<String>,
     residual_projection_is_v2: bool,
     residual_projection_default_norm_preserving: bool,
@@ -1396,6 +1438,60 @@ impl SwiftSession {
         )
     }
 
+    /// Loads a model representation together with optional primary and up to 3 extra
+    /// stacked multi-rank `LoRA` adapters, optional W8 selective compacted FFN plan,
+    /// optional verified read-only mappings, residual-projection, capacity, parallelism,
+    /// KV cache, CPU prefill, and reuse policy.
+    ///
+    /// # Errors
+    /// Rejects exceeding [`MAX_EXTRA_MULTI_RANK_ADAPTERS`], invalid compaction plans,
+    /// artifact/adapter/direction digest mismatches, capacity mismatches, and graph errors.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Unified immutable Swift loader supporting stacked adapters and optional W8 compacted FFN."
+    )]
+    pub fn load_profile_with_stacked_adapters(
+        path: &Path,
+        model_mapping: Option<MappedReadOnlyFile>,
+        representation: Representation,
+        multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
+        adapter_mapping: Option<MappedReadOnlyFile>,
+        extra_multi_rank_adapters: &[MultiRankAdapterSpec<'_>],
+        extra_adapter_mappings: Vec<Option<MappedReadOnlyFile>>,
+        compacted_ffn: Option<CompactedFfnSpec<'_>>,
+        residual_projection: Option<ResidualProjectionSpec<'_>>,
+        backend: MatvecBackend,
+        seed: u32,
+        parallelism: RowParallelism,
+        kv_cache: KvCachePolicy,
+        context_tokens: usize,
+        cpu_prefill: Option<CpuPrefill>,
+        cpu_speculation: Option<CpuSpeculation>,
+        prompt_reuse: PromptReuse,
+        branch_checkpoints: BranchCheckpoints,
+    ) -> Result<Self> {
+        Self::load_selected_profile_stacked(
+            path,
+            model_mapping,
+            representation,
+            multi_rank_adapter,
+            adapter_mapping,
+            extra_multi_rank_adapters,
+            extra_adapter_mappings,
+            compacted_ffn,
+            residual_projection,
+            backend,
+            seed,
+            parallelism,
+            kv_cache,
+            context_tokens,
+            cpu_prefill,
+            cpu_speculation,
+            prompt_reuse,
+            branch_checkpoints,
+        )
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "All profile selections share one immutable execution loader."
@@ -1417,6 +1513,65 @@ impl SwiftSession {
         prompt_reuse: PromptReuse,
         branch_checkpoints: BranchCheckpoints,
     ) -> Result<Self> {
+        Self::load_selected_profile_stacked(
+            path,
+            model_mapping,
+            representation,
+            multi_rank_adapter,
+            adapter_mapping,
+            &[],
+            Vec::new(),
+            None,
+            residual_projection,
+            backend,
+            seed,
+            parallelism,
+            kv_cache,
+            context_tokens,
+            cpu_prefill,
+            cpu_speculation,
+            prompt_reuse,
+            branch_checkpoints,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "All profile selections share one immutable execution loader."
+    )]
+    fn load_selected_profile_stacked(
+        path: &Path,
+        model_mapping: Option<MappedReadOnlyFile>,
+        representation: Representation,
+        multi_rank_adapter: Option<MultiRankAdapterSpec<'_>>,
+        adapter_mapping: Option<MappedReadOnlyFile>,
+        extra_multi_rank_adapters: &[MultiRankAdapterSpec<'_>],
+        extra_adapter_mappings: Vec<Option<MappedReadOnlyFile>>,
+        compacted_ffn: Option<CompactedFfnSpec<'_>>,
+        residual_projection: Option<ResidualProjectionSpec<'_>>,
+        backend: MatvecBackend,
+        seed: u32,
+        parallelism: RowParallelism,
+        kv_cache: KvCachePolicy,
+        context_tokens: usize,
+        cpu_prefill: Option<CpuPrefill>,
+        cpu_speculation: Option<CpuSpeculation>,
+        prompt_reuse: PromptReuse,
+        branch_checkpoints: BranchCheckpoints,
+    ) -> Result<Self> {
+        if extra_multi_rank_adapters.len() > MAX_EXTRA_MULTI_RANK_ADAPTERS {
+            return Err(invalid(
+                "extra multi-rank adapter count exceeds limit of 3",
+            ));
+        }
+        if !extra_adapter_mappings.is_empty()
+            && extra_adapter_mappings.len() != extra_multi_rank_adapters.len()
+        {
+            return Err(invalid(
+                "extra multi-rank adapter mapping count does not match adapter specs",
+            ));
+        }
         validate_execution_capacity_with_reuse(
             context_tokens,
             u64::MAX,
@@ -1435,31 +1590,157 @@ impl SwiftSession {
             .and_then(|bytes| bytes.checked_add(branch_budget))
             .ok_or_else(|| invalid("Swift checkpoint reservation overflow"))?;
         let sampler = SwiftSampler::new(seed)?;
-        let (model, receipt) = swift::load_representation_with_mapping(
-            path,
-            model_mapping,
-            representation.model_memory_limit_bytes(),
-            representation,
-        )?;
-        let chat = SwiftChatSession::from_model_representation(&model, representation)?
-            .with_context_tokens(context_tokens)?;
-        let vocabulary = Vocabulary::from_metadata(&model.metadata, swift::VOCAB_SIZE)?;
-        let secondary = load_secondary_adapter(&model, multi_rank_adapter, adapter_mapping)?;
-        let secondary_adapter = secondary.adapter;
-        let secondary_adapter_identity = secondary.identity;
-        let secondary_adapter_max_rank = secondary.max_rank;
-        let secondary_adapter_storage_bytes = secondary.storage_bytes;
-        let (mut decoder, residual_projection_sha256) = attach_session_residual_projection(
-            Qwen35::with_state_budget_and_adapters_scope(
+        let mut extra_mappings_iter = extra_adapter_mappings.into_iter();
+        let mut next_extra_mapping = || extra_mappings_iter.next().flatten();
+
+        let (
+            receipt,
+            chat,
+            vocabulary,
+            secondary,
+            loaded_extras,
+            compacted_ffn_active,
+            compacted_ffn_saved_bytes,
+            mut decoder,
+        ) = if let Some(comp_spec) = compacted_ffn {
+            let plan = load_compacted_ffn_plan_from_paths(
+                comp_spec.plan_path,
+                comp_spec.compensation_path,
+                representation,
+            )?;
+            let (compacted, receipt) = swift::load_representation_compacted_with_mapping(
+                path,
+                model_mapping,
+                representation.model_memory_limit_bytes(),
+                representation,
+                plan,
+            )?;
+            let chat =
+                SwiftChatSession::from_model_representation(compacted.model(), representation)?
+                    .with_context_tokens(context_tokens)?;
+            let vocabulary =
+                Vocabulary::from_metadata(&compacted.model().metadata, swift::VOCAB_SIZE)?;
+            let secondary = load_secondary_adapter(
+                AdapterLoadBase::Compacted(&compacted),
+                multi_rank_adapter,
+                adapter_mapping,
+            )?;
+            let mut loaded_extras = Vec::with_capacity(extra_multi_rank_adapters.len());
+            for (idx, &spec) in extra_multi_rank_adapters.iter().enumerate() {
+                let loaded = load_secondary_adapter(
+                    AdapterLoadBase::Compacted(&compacted),
+                    Some(spec),
+                    next_extra_mapping(),
+                )?;
+                if let Some(adapter) = loaded.adapter {
+                    loaded_extras.push((
+                        ExtraAdapterInfo {
+                            slot: idx + 1,
+                            identity: loaded.identity.unwrap_or_default(),
+                            max_rank: loaded.max_rank.unwrap_or(0),
+                            storage_bytes: loaded.storage_bytes.unwrap_or(0),
+                            sparse_a_active: loaded.sparse_a_active,
+                        },
+                        adapter,
+                    ));
+                }
+            }
+            let saved_bytes = compacted.omitted_payload_bytes();
+            let decoder = Qwen35::from_compacted_ffn_with_state_scope(
+                compacted,
+                context_tokens,
+                state_budget,
+                backend,
+                secondary.adapter.map(|item| (item, 0.0)),
+                kv_cache,
+            )?;
+            (
+                receipt,
+                chat,
+                vocabulary,
+                LoadedSecondaryMeta {
+                    identity: secondary.identity,
+                    max_rank: secondary.max_rank,
+                    storage_bytes: secondary.storage_bytes,
+                    sparse_a_active: secondary.sparse_a_active,
+                },
+                loaded_extras,
+                true,
+                saved_bytes,
+                decoder,
+            )
+        } else {
+            let (model, receipt) = swift::load_representation_with_mapping(
+                path,
+                model_mapping,
+                representation.model_memory_limit_bytes(),
+                representation,
+            )?;
+            let chat = SwiftChatSession::from_model_representation(&model, representation)?
+                .with_context_tokens(context_tokens)?;
+            let vocabulary = Vocabulary::from_metadata(&model.metadata, swift::VOCAB_SIZE)?;
+            let secondary = load_secondary_adapter(
+                AdapterLoadBase::Full(&model),
+                multi_rank_adapter,
+                adapter_mapping,
+            )?;
+            let mut loaded_extras = Vec::with_capacity(extra_multi_rank_adapters.len());
+            for (idx, &spec) in extra_multi_rank_adapters.iter().enumerate() {
+                let loaded = load_secondary_adapter(
+                    AdapterLoadBase::Full(&model),
+                    Some(spec),
+                    next_extra_mapping(),
+                )?;
+                if let Some(adapter) = loaded.adapter {
+                    loaded_extras.push((
+                        ExtraAdapterInfo {
+                            slot: idx + 1,
+                            identity: loaded.identity.unwrap_or_default(),
+                            max_rank: loaded.max_rank.unwrap_or(0),
+                            storage_bytes: loaded.storage_bytes.unwrap_or(0),
+                            sparse_a_active: loaded.sparse_a_active,
+                        },
+                        adapter,
+                    ));
+                }
+            }
+            let decoder = Qwen35::with_state_budget_and_adapters_scope(
                 model,
                 context_tokens,
                 state_budget,
                 backend,
                 kv_cache,
-                secondary_adapter.map(|item| (item, 0.0)),
-            )?,
-            residual_projection,
-        )?;
+                secondary.adapter.map(|item| (item, 0.0)),
+            )?;
+            (
+                receipt,
+                chat,
+                vocabulary,
+                LoadedSecondaryMeta {
+                    identity: secondary.identity,
+                    max_rank: secondary.max_rank,
+                    storage_bytes: secondary.storage_bytes,
+                    sparse_a_active: secondary.sparse_a_active,
+                },
+                loaded_extras,
+                false,
+                0,
+                decoder,
+            )
+        };
+
+        let mut extra_adapters = Vec::with_capacity(loaded_extras.len());
+        for (info, adapter) in loaded_extras {
+            decoder.attach_extra_multi_rank_adapter(adapter, 0.0)?;
+            extra_adapters.push(info);
+        }
+
+        let secondary_adapter_identity = secondary.identity;
+        let secondary_adapter_max_rank = secondary.max_rank;
+        let secondary_adapter_storage_bytes = secondary.storage_bytes;
+        let secondary_adapter_sparse_a_active = secondary.sparse_a_active;
+        let (mut decoder, residual_projection_sha256) =
+            attach_session_residual_projection(decoder, residual_projection)?;
         let residual_projection_is_v2 = decoder.residual_projection_is_v2();
         let residual_projection_default_norm_preserving =
             decoder.residual_projection_default_norm_preserving();
@@ -1496,6 +1777,10 @@ impl SwiftSession {
             secondary_adapter_identity,
             secondary_adapter_max_rank,
             secondary_adapter_storage_bytes,
+            secondary_adapter_sparse_a_active,
+            extra_adapters,
+            compacted_ffn_active,
+            compacted_ffn_saved_bytes,
             residual_projection_sha256,
             residual_projection_is_v2,
             residual_projection_default_norm_preserving,
@@ -1591,6 +1876,56 @@ impl SwiftSession {
     #[must_use]
     pub const fn secondary_adapter_storage_bytes(&self) -> Option<usize> {
         self.secondary_adapter_storage_bytes
+    }
+
+    /// Whether the secondary multi-rank adapter compacted at least one target into `SparseA`.
+    #[must_use]
+    pub const fn secondary_adapter_sparse_a_active(&self) -> bool {
+        self.secondary_adapter_sparse_a_active
+    }
+
+    /// Number of attached extra stacked multi-rank adapters (`0..=3`).
+    #[must_use]
+    pub const fn extra_adapter_count(&self) -> usize {
+        self.extra_adapters.len()
+    }
+
+    /// Metadata `(slot_id, sha256_identity, max_rank, sparse_a_active)` for all
+    /// attached extra stacked multi-rank adapters (`1..=3`).
+    #[must_use]
+    pub fn extra_adapter_identities(&self) -> Vec<(usize, &str, u16, bool)> {
+        self.extra_adapters
+            .iter()
+            .map(|entry| {
+                let max_rank = u16::try_from(entry.max_rank).unwrap_or(u16::MAX);
+                (
+                    entry.slot,
+                    entry.identity.as_str(),
+                    max_rank,
+                    entry.sparse_a_active,
+                )
+            })
+            .collect()
+    }
+
+    /// Whether W8 selective FFN compaction was applied to this session.
+    #[must_use]
+    pub const fn compacted_ffn_active(&self) -> bool {
+        self.compacted_ffn_active
+    }
+
+    /// Reclaimed FFN weight bytes when W8 selective FFN compaction is active.
+    #[must_use]
+    pub const fn compacted_ffn_saved_bytes(&self) -> usize {
+        self.compacted_ffn_saved_bytes
+    }
+
+    /// Total retained host payload bytes across all attached extra stacked multi-rank adapters.
+    #[must_use]
+    pub fn extra_adapter_storage_bytes(&self) -> usize {
+        self.extra_adapters
+            .iter()
+            .fold(0_usize, |acc, entry| acc.saturating_add(entry.storage_bytes))
     }
 
     /// Exact verified raw SHA-256 hex digest of the loaded residual direction vector, when present.
@@ -1956,6 +2291,11 @@ impl SwiftSession {
             enable_thinking,
             reasoning_effort: ReasoningEffort::XHigh,
             multi_rank_scale,
+            extra_multi_rank_scales: self
+                .extra_adapters
+                .iter()
+                .map(|entry| (entry.slot, 0.0))
+                .collect(),
             residual_projection,
             speculative_max_draft: None,
             sampler: SwiftSamplerConfig::default(),
@@ -1984,6 +2324,10 @@ impl SwiftSession {
             self.secondary_adapter_identity.is_some(),
             options.multi_rank_scale,
         )?;
+        let extra_multi_rank_scales = normalize_session_extra_scales(
+            &self.extra_adapters,
+            &options.extra_multi_rank_scales,
+        )?;
         let residual_projection = validate_residual_projection_option(
             self.residual_projection_sha256.is_some(),
             self.residual_projection_is_v2,
@@ -2004,6 +2348,7 @@ impl SwiftSession {
             multi_rank_scale: options
                 .multi_rank_scale
                 .map(MultiRankAdapter::normalize_scale),
+            extra_multi_rank_scales,
             residual_projection,
             speculative_max_draft: options.speculative_max_draft,
             tokens: prompt.tokenization.token_ids,
@@ -2035,6 +2380,11 @@ impl SwiftSession {
             enable_thinking,
             reasoning_effort: ReasoningEffort::XHigh,
             multi_rank_scale,
+            extra_multi_rank_scales: self
+                .extra_adapters
+                .iter()
+                .map(|entry| (entry.slot, 0.0))
+                .collect(),
             residual_projection,
             speculative_max_draft: None,
             sampler: SwiftSamplerConfig::default(),
@@ -2053,6 +2403,10 @@ impl SwiftSession {
         validate_multi_rank_scale(
             self.secondary_adapter_identity.is_some(),
             options.multi_rank_scale,
+        )?;
+        let extra_multi_rank_scales = normalize_session_extra_scales(
+            &self.extra_adapters,
+            &options.extra_multi_rank_scales,
         )?;
         let residual_projection = validate_residual_projection_option(
             self.residual_projection_sha256.is_some(),
@@ -2129,6 +2483,7 @@ impl SwiftSession {
             multi_rank_scale: options
                 .multi_rank_scale
                 .map(MultiRankAdapter::normalize_scale),
+            extra_multi_rank_scales,
             residual_projection,
             speculative_max_draft: options.speculative_max_draft,
             tokens: prepared.tokenization.token_ids,
@@ -2303,6 +2658,10 @@ impl SwiftSession {
             self.secondary_adapter_identity.is_some(),
             prompt.multi_rank_scale,
         )?;
+        let extra_multi_rank_scales = normalize_session_extra_scales(
+            &self.extra_adapters,
+            &prompt.extra_multi_rank_scales,
+        )?;
         let residual_projection = validate_residual_projection_option(
             self.residual_projection_sha256.is_some(),
             self.residual_projection_is_v2,
@@ -2312,8 +2671,9 @@ impl SwiftSession {
         check_request(cancellation, deadline)?;
         // Exact reuse is opt-in and never crosses a bitwise scale or projection change.
         // The runtime recomputes unmatched histories under whole-request rollback.
-        self.runtime.prepare_profile_request_with_all_adapters(
+        self.runtime.prepare_profile_request_with_stacked_adapters(
             prompt.multi_rank_scale,
+            &extra_multi_rank_scales,
             residual_projection,
             self.prompt_reuse,
         )
@@ -2866,15 +3226,29 @@ fn validate_prompt_owner(owner: &Arc<()>, prompt: &PreparedChat) -> Result<()> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AdapterLoadBase<'a> {
+    Full(&'a Model),
+    Compacted(&'a CompactedFfnModel),
+}
+
+struct LoadedSecondaryMeta {
+    identity: Option<String>,
+    max_rank: Option<usize>,
+    storage_bytes: Option<usize>,
+    sparse_a_active: bool,
+}
+
 struct LoadedSecondaryAdapter {
     adapter: Option<MultiRankAdapter>,
     identity: Option<String>,
     max_rank: Option<usize>,
     storage_bytes: Option<usize>,
+    sparse_a_active: bool,
 }
 
 fn load_secondary_adapter(
-    model: &crate::model::Model,
+    base: AdapterLoadBase<'_>,
     spec: Option<MultiRankAdapterSpec<'_>>,
     adapter_mapping: Option<MappedReadOnlyFile>,
 ) -> Result<LoadedSecondaryAdapter> {
@@ -2895,31 +3269,94 @@ fn load_secondary_adapter(
                 entry.sha256,
                 MultiRankAdapter::DEFAULT_MEMORY_LIMIT,
             )?;
-            Some(MultiRankAdapter::from_model(
-                model,
-                &loaded,
-                MultiRankPolicy::NpuFriendly,
-            )?)
+            let built = match base {
+                AdapterLoadBase::Full(model) => MultiRankAdapter::from_model_with_mode(
+                    model,
+                    &loaded,
+                    MultiRankPolicy::NpuFriendly,
+                    MultiRankExecutionMode::Auto,
+                )?,
+                AdapterLoadBase::Compacted(compacted) => {
+                    MultiRankAdapter::from_compacted_ffn_model_with_mode(
+                        compacted,
+                        &loaded,
+                        MultiRankPolicy::NpuFriendly,
+                        MultiRankExecutionMode::Auto,
+                    )?
+                }
+            };
+            Some(built)
         }
-        (Some(entry), None) => Some(MultiRankAdapter::load_verified(
-            model,
-            entry.path,
-            entry.bytes,
-            entry.sha256,
-            MultiRankAdapter::DEFAULT_MEMORY_LIMIT,
-            MultiRankPolicy::NpuFriendly,
-        )?),
+        (Some(entry), None) => {
+            let built = match base {
+                AdapterLoadBase::Full(model) => MultiRankAdapter::load_verified_with_mode(
+                    model,
+                    entry.path,
+                    entry.bytes,
+                    entry.sha256,
+                    MultiRankAdapter::DEFAULT_MEMORY_LIMIT,
+                    MultiRankPolicy::NpuFriendly,
+                    MultiRankExecutionMode::Auto,
+                )?,
+                AdapterLoadBase::Compacted(compacted) => {
+                    MultiRankAdapter::load_verified_for_compacted_ffn(
+                        compacted,
+                        entry.path,
+                        entry.bytes,
+                        entry.sha256,
+                        MultiRankAdapter::DEFAULT_MEMORY_LIMIT,
+                        MultiRankPolicy::NpuFriendly,
+                        MultiRankExecutionMode::Auto,
+                    )?
+                }
+            };
+            Some(built)
+        }
         (None, _) => None,
     };
     let identity = adapter.as_ref().map(|item| item.identity().to_owned());
     let max_rank = adapter.as_ref().map(MultiRankAdapter::max_rank);
     let storage_bytes = adapter.as_ref().map(MultiRankAdapter::storage_bytes);
+    let sparse_a_active = adapter
+        .as_ref()
+        .is_some_and(MultiRankAdapter::has_sparse_targets);
     Ok(LoadedSecondaryAdapter {
         adapter,
         identity,
         max_rank,
         storage_bytes,
+        sparse_a_active,
     })
+}
+
+fn normalize_session_extra_scales(
+    loaded: &[ExtraAdapterInfo],
+    requested: &[(usize, f32)],
+) -> Result<Vec<(usize, f32)>> {
+    if loaded.is_empty() {
+        if requested.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(invalid(
+            "Swift extra adapter scale does not match the loaded profile",
+        ));
+    }
+    let mut normalized: Vec<(usize, f32)> = loaded.iter().map(|entry| (entry.slot, 0.0)).collect();
+    let mut seen = [false; MAX_EXTRA_MULTI_RANK_ADAPTERS];
+    for &(slot, scale) in requested {
+        let Some(pos) = normalized.iter().position(|&(s, _)| s == slot) else {
+            return Err(invalid(
+                "Swift extra adapter slot is not loaded in this session",
+            ));
+        };
+        if seen[pos] {
+            return Err(invalid("duplicate Swift extra adapter slot in request"));
+        }
+        seen[pos] = true;
+        MultiRankAdapter::validate_scale(scale)?;
+        normalized[pos].1 = MultiRankAdapter::normalize_scale(scale);
+    }
+    Ok(normalized)
 }
 
 fn attach_session_residual_projection(
@@ -3151,6 +3588,7 @@ mod tests {
         let prompt = PreparedChat {
             owner: owner.clone(),
             multi_rank_scale: Some(0.5),
+            extra_multi_rank_scales: Vec::new(),
             residual_projection: Some(rp_cfg),
             speculative_max_draft: None,
             tokens: vec![1, 2],
@@ -4158,6 +4596,98 @@ mod tests {
             PromptReuse::Disabled,
         )?;
         assert_eq!(rt_withdraw.decoder().decode_step(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn load_profile_with_stacked_adapters_rejects_excess_extras_and_bad_mappings_before_io()
+    -> Result<()> {
+        use super::{BranchCheckpoints, CompactedFfnSpec, MultiRankAdapterSpec};
+        use crate::runtime::PromptReuse;
+
+        let dummy_path = Path::new("THIS_MUST_NOT_BE_OPENED.gguf");
+        let spec = MultiRankAdapterSpec {
+            path: dummy_path,
+            bytes: 128,
+            sha256: &"aa".repeat(32),
+        };
+        let four_extras = [spec, spec, spec, spec];
+        let err = SwiftSession::load_profile_with_stacked_adapters(
+            dummy_path,
+            None,
+            Representation::Bonsai25Pq2,
+            None,
+            None,
+            &four_extras,
+            Vec::new(),
+            None,
+            None,
+            MatvecBackend::Scalar,
+            42,
+            RowParallelism::default(),
+            KvCachePolicy::Rotated4,
+            8_192,
+            None,
+            None,
+            PromptReuse::Disabled,
+            BranchCheckpoints::default(),
+        )
+        .err()
+        .ok_or("expected rejection for >3 extra adapters")?;
+        assert!(err.to_string().contains("exceeds limit of 3"));
+
+        let two_extras = [spec, spec];
+        let err_map = SwiftSession::load_profile_with_stacked_adapters(
+            dummy_path,
+            None,
+            Representation::Bonsai25Pq2,
+            None,
+            None,
+            &two_extras,
+            vec![None],
+            None,
+            None,
+            MatvecBackend::Scalar,
+            42,
+            RowParallelism::default(),
+            KvCachePolicy::Rotated4,
+            8_192,
+            None,
+            None,
+            PromptReuse::Disabled,
+            BranchCheckpoints::default(),
+        )
+        .err()
+        .ok_or("expected rejection for mismatched extra mappings")?;
+        assert!(err_map.to_string().contains("mapping count"));
+
+        let rel_comp = CompactedFfnSpec {
+            plan_path: Path::new("relative-plan.json"),
+            compensation_path: None,
+        };
+        assert!(
+            SwiftSession::load_profile_with_stacked_adapters(
+                dummy_path,
+                None,
+                Representation::Bonsai25Pq2,
+                None,
+                None,
+                &[],
+                Vec::new(),
+                Some(rel_comp),
+                None,
+                MatvecBackend::Scalar,
+                42,
+                RowParallelism::default(),
+                KvCachePolicy::Rotated4,
+                8_192,
+                None,
+                None,
+                PromptReuse::Disabled,
+                BranchCheckpoints::default(),
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

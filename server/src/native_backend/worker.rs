@@ -3,7 +3,7 @@
 use super::{
     NativeBackendError, PendingChat, Placement, WorkerOptions,
     diagnostics::CompositeProjectionCounts,
-    profile::{ModelProfile, ProjectionStartup},
+    profile::{ExtraLoraProfile, ModelProfile, ProjectionStartup},
 };
 use bonsai_prism_runtime::{
     graph::KvCachePolicy,
@@ -117,6 +117,17 @@ impl Engine for SwiftSession {
             daisyrose_adapter_max_rank: self
                 .secondary_adapter_max_rank()
                 .and_then(|rank| u16::try_from(rank).ok()),
+            extra_lora_adapters: self
+                .extra_adapter_identities()
+                .into_iter()
+                .map(|(id, identity, max_rank, sparse_a_active)| ExtraLoraProfile {
+                    id,
+                    sha256_prefix: Arc::from(identity.get(..16).unwrap_or(identity)),
+                    max_rank,
+                    sparse_a_active,
+                })
+                .collect(),
+            compacted_ffn_active: self.compacted_ffn_active(),
             residual_projection: self.residual_projection_sha256().is_some(),
             residual_projection_is_v2: self.residual_projection_is_v2(),
             residual_projection_sha256: self.residual_projection_sha256().map(Arc::from),

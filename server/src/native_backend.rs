@@ -963,21 +963,33 @@ fn validate_canonical_lora(
 ) -> Result<Option<Vec<PinnedLora>>, NativeBackendError> {
     let entries: Option<Vec<PinnedLora>> =
         raw.map(|items| items.into_iter().map(|Object(item)| item).collect());
-    if let Some(items) = &entries {
-        if !(1..=2).contains(&items.len()) {
+    let Some(items) = entries else {
+        return Ok(None);
+    };
+    let max_slots = 1_usize + bonsai_prism_runtime::graph::MAX_EXTRA_MULTI_RANK_ADAPTERS;
+    if items.is_empty() || items.len() > max_slots {
+        return Err(NativeBackendError::Schema);
+    }
+    let mut seen = [false; 4];
+    for item in &items {
+        if !item.scale.is_finite() || !(0.0..=2.0).contains(&item.scale) {
             return Err(NativeBackendError::Schema);
         }
-        for item in items {
-            if !item.scale.is_finite() || !(0.0..=2.0).contains(&item.scale) {
-                return Err(NativeBackendError::Schema);
-            }
+        let slot = usize::from(item.id);
+        let loaded = if slot == 0 {
+            profile.daisyrose_adapter
+        } else {
+            profile
+                .extra_lora_adapters
+                .iter()
+                .any(|extra| extra.id == slot)
+        };
+        if !loaded || slot >= seen.len() || seen[slot] {
+            return Err(NativeBackendError::Schema);
         }
+        seen[slot] = true;
     }
-    match (profile.daisyrose_adapter, entries) {
-        (false | true, None) => Ok(None),
-        (true, Some(items)) if items.len() == 1 && items[0].id == 0 => Ok(Some(items)),
-        _ => Err(NativeBackendError::Schema),
-    }
+    Ok(Some(items))
 }
 
 fn validate_canonical_residual_projection(

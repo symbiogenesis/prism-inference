@@ -55,6 +55,7 @@ pub(crate) struct CanonicalRequest<'a> {
     pub(crate) enable_thinking: bool,
     pub(crate) reasoning_effort: ReasoningEffort,
     pub(crate) multi_rank_scale: Option<f32>,
+    pub(crate) extra_multi_rank_scales: Vec<(usize, f32)>,
     pub(crate) residual_projection: Option<ResidualProjectionConfig>,
     pub(crate) speculative_max_draft: Option<usize>,
     pub(crate) sampler: SwiftSamplerConfig,
@@ -132,6 +133,28 @@ pub(crate) fn parse_canonical_request_with_residual_defaults(
     default_norm_preserving: bool,
     residual_projection_is_v2: bool,
 ) -> Result<CanonicalRequest<'_>, Rejection> {
+    parse_canonical_request_with_stacked_adapters(
+        value,
+        has_multi_rank,
+        0,
+        has_residual_projection,
+        default_norm_preserving,
+        residual_projection_is_v2,
+    )
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Independent capability flags keep request-parsing call sites concise and explicit."
+)]
+pub(crate) fn parse_canonical_request_with_stacked_adapters(
+    value: &serde_json::Value,
+    has_primary_lora: bool,
+    extra_lora_count: usize,
+    has_residual_projection: bool,
+    default_norm_preserving: bool,
+    residual_projection_is_v2: bool,
+) -> Result<CanonicalRequest<'_>, Rejection> {
     let messages = value.get("messages").ok_or(Rejection::ChatSchema)?;
     let kwargs = value
         .get("chat_template_kwargs")
@@ -152,7 +175,8 @@ pub(crate) fn parse_canonical_request_with_residual_defaults(
         .and_then(serde_json::Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .ok_or(Rejection::CompletionLimit)?;
-    let multi_rank_scale = parse_adapter_scales(value, has_multi_rank)?;
+    let (multi_rank_scale, extra_multi_rank_scales) =
+        parse_stacked_adapter_scales(value, has_primary_lora, extra_lora_count)?;
     let residual_projection = parse_residual_projection(
         value,
         has_residual_projection,
@@ -225,6 +249,7 @@ pub(crate) fn parse_canonical_request_with_residual_defaults(
         enable_thinking,
         reasoning_effort,
         multi_rank_scale,
+        extra_multi_rank_scales,
         residual_projection,
         speculative_max_draft,
         sampler,
@@ -244,9 +269,10 @@ pub fn prepare(session: &SwiftSession, pending: PendingChat) -> Result<NativeCha
     let admitted = pending.admit_with_context(session.context_tokens(), |body| {
         let value: serde_json::Value =
             serde_json::from_slice(body).map_err(|_| Rejection::ChatSchema)?;
-        let request = parse_canonical_request_with_residual_defaults(
+        let request = parse_canonical_request_with_stacked_adapters(
             &value,
             session.secondary_adapter_identity().is_some(),
+            session.extra_adapter_count(),
             session.residual_projection_sha256().is_some(),
             session.residual_projection_default_norm_preserving(),
             session.residual_projection_is_v2(),
@@ -255,6 +281,7 @@ pub fn prepare(session: &SwiftSession, pending: PendingChat) -> Result<NativeCha
             enable_thinking: request.enable_thinking,
             reasoning_effort: request.reasoning_effort,
             multi_rank_scale: request.multi_rank_scale,
+            extra_multi_rank_scales: request.extra_multi_rank_scales,
             residual_projection: request.residual_projection,
             speculative_max_draft: request.speculative_max_draft,
             sampler: request.sampler,
@@ -284,27 +311,66 @@ fn parse_scale_value(raw_val: &serde_json::Value) -> Result<f32, Rejection> {
     Ok(scale)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_adapter_scales(
     value: &serde_json::Value,
     has_multi_rank: bool,
 ) -> Result<Option<f32>, Rejection> {
+    parse_stacked_adapter_scales(value, has_multi_rank, 0).map(|(primary, _)| primary)
+}
+
+pub(crate) type ParsedAdapterScales = (Option<f32>, Vec<(usize, f32)>);
+
+pub(crate) fn parse_stacked_adapter_scales(
+    value: &serde_json::Value,
+    has_primary_lora: bool,
+    extra_lora_count: usize,
+) -> Result<ParsedAdapterScales, Rejection> {
+    if extra_lora_count > bonsai_prism_runtime::graph::MAX_EXTRA_MULTI_RANK_ADAPTERS {
+        return Err(Rejection::ChatSchema);
+    }
+    let mut primary = has_primary_lora.then_some(0.0);
+    let mut extras: Vec<(usize, f32)> = (1..=extra_lora_count).map(|id| (id, 0.0)).collect();
     let Some(lora) = value.get("lora") else {
-        return Ok(has_multi_rank.then_some(0.0));
+        return Ok((primary, extras));
     };
     let Some(entries) = lora.as_array() else {
         return Err(Rejection::ChatSchema);
     };
-    if entries.len() != 1 || !has_multi_rank {
+    let loaded_slots = usize::from(has_primary_lora) + extra_lora_count;
+    if entries.is_empty() || loaded_slots == 0 || entries.len() > loaded_slots {
         return Err(Rejection::ChatSchema);
     }
-    let id = entries[0]
-        .get("id")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or(Rejection::ChatSchema)?;
-    if id != 0 {
-        return Err(Rejection::ChatSchema);
+    let mut seen = [false; 4];
+    for entry in entries {
+        let obj = entry.as_object().ok_or(Rejection::ChatSchema)?;
+        if obj.len() != 2 {
+            return Err(Rejection::ChatSchema);
+        }
+        let id_u64 = obj
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(Rejection::ChatSchema)?;
+        let slot = usize::try_from(id_u64).map_err(|_| Rejection::ChatSchema)?;
+        let scale_val = obj.get("scale").ok_or(Rejection::ChatSchema)?;
+        let scale = parse_scale_value(scale_val)?;
+        if slot == 0 {
+            if !has_primary_lora || seen[0] {
+                return Err(Rejection::ChatSchema);
+            }
+            seen[0] = true;
+            primary = Some(scale);
+        } else if (1..=extra_lora_count).contains(&slot) {
+            if seen[slot] {
+                return Err(Rejection::ChatSchema);
+            }
+            seen[slot] = true;
+            extras[slot - 1].1 = scale;
+        } else {
+            return Err(Rejection::ChatSchema);
+        }
     }
-    Ok(Some(parse_scale_value(&entries[0]["scale"])?))
+    Ok((primary, extras))
 }
 
 fn parse_residual_projection(
@@ -487,7 +553,10 @@ pub fn warm_prefix(
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_preparation_error, parse_adapter_scales, parse_canonical_request};
+    use super::{
+        classify_preparation_error, parse_adapter_scales, parse_canonical_request,
+        parse_stacked_adapter_scales,
+    };
     use crate::Rejection;
     use serde_json::json;
 
@@ -757,5 +826,56 @@ mod tests {
             ),
             Err(Rejection::ChatSchema)
         ));
+    }
+
+    #[test]
+    fn parse_stacked_adapter_scales_supports_multi_slot_and_rejects_duplicates_unloaded_and_oob() {
+        // Omitted lora defaults all loaded slots to 0.0.
+        assert_eq!(
+            parse_stacked_adapter_scales(&json!({}), true, 2),
+            Ok((Some(0.0), vec![(1, 0.0), (2, 0.0)]))
+        );
+        assert_eq!(
+            parse_stacked_adapter_scales(&json!({}), false, 2),
+            Ok((None, vec![(1, 0.0), (2, 0.0)]))
+        );
+
+        // Multi-slot selection leaves omitted loaded slots at 0.0.
+        assert_eq!(
+            parse_stacked_adapter_scales(
+                &json!({"lora": [{"id": 2, "scale": 1.25}, {"id": 0, "scale": 0.5}]}),
+                true,
+                3
+            ),
+            Ok((Some(0.5), vec![(1, 0.0), (2, 1.25), (3, 0.0)]))
+        );
+        assert_eq!(
+            parse_stacked_adapter_scales(
+                &json!({"lora": [{"id": 1, "scale": 0.75}]}),
+                false,
+                1
+            ),
+            Ok((None, vec![(1, 0.75)]))
+        );
+
+        // Rejects duplicates, unloaded slots, out-of-range IDs, and extra fields.
+        for (body, has_primary, extra_count) in [
+            (
+                json!({"lora": [{"id": 1, "scale": 0.5}, {"id": 1, "scale": 0.75}]}),
+                true,
+                2,
+            ),
+            (json!({"lora": [{"id": 0, "scale": 0.5}]}), false, 2),
+            (json!({"lora": [{"id": 3, "scale": 0.5}]}), true, 2),
+            (json!({"lora": [{"id": 4, "scale": 0.5}]}), true, 3),
+            (json!({"lora": [{"id": 1, "scale": 0.5, "extra": true}]}), true, 2),
+            (json!({"lora": []}), true, 2),
+        ] {
+            assert_eq!(
+                parse_stacked_adapter_scales(&body, has_primary, extra_count),
+                Err(Rejection::ChatSchema),
+                "expected ChatSchema rejection for {body} (primary={has_primary}, extra={extra_count})"
+            );
+        }
     }
 }

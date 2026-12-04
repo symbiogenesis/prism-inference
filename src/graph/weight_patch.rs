@@ -27,6 +27,12 @@ mod compensation;
 pub use compensation::{
     FACTOR_APPLICATION_ARITHMETIC, FfnCompensation, GROUP_COMPENSATION_PROFILE,
 };
+#[cfg(feature = "cli")]
+mod compacted_json;
+#[cfg(feature = "cli")]
+pub use compacted_json::{
+    load_compacted_ffn_plan_from_paths, parse_compacted_ffn_plan_json, parse_ffn_compensation_json,
+};
 
 pub(super) fn push_sha256_hex(hash: Hasher, target: &mut String) -> Result<()> {
     let mut hex_bytes = [0_u8; 64];

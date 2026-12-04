@@ -309,6 +309,33 @@ pub fn load_representation_with_mapping(
     Ok((model, receipt))
 }
 
+/// Authenticates and selectively loads retained 1,024-element FFN groups
+/// for the selected Swift representation.
+///
+/// Optionally reuses a pre-verified read-only mapping without reopening
+/// `path` or re-hashing.
+///
+/// # Errors
+/// Rejects changed artifacts, mapping size mismatches, inventory/metadata drift,
+/// invalid compaction targets, insufficient storage budgets, and I/O errors.
+pub fn load_representation_compacted_with_mapping(
+    path: &Path,
+    mapping: Option<MappedReadOnlyFile>,
+    memory_limit: usize,
+    representation: Representation,
+    plan: crate::graph::weight_patch::CompactedFfnPlan,
+) -> Result<(crate::model::CompactedFfnModel, LoadReceipt)> {
+    let (reader, receipt) = verify_with_mapping(path, mapping, memory_limit, representation)?;
+    let compacted = Model::load_verified_compacted_from_reader(
+        reader,
+        representation.model_sha256(),
+        memory_limit,
+        plan,
+        &mut |_| Ok(true),
+    )?;
+    Ok((compacted, receipt))
+}
+
 /// Loads a `PRISM_DIALECT` GGUF artifact (such as a verified `LoRA` adapter),
 /// optionally reusing a pre-verified read-only mapping.
 ///

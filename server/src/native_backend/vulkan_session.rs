@@ -712,6 +712,8 @@ mod platform {
                 daisyrose_adapter: self.secondary_adapter_identity.is_some(),
                 daisyrose_adapter_sha256: self.secondary_adapter_identity.clone(),
                 daisyrose_adapter_max_rank: self.secondary_adapter_max_rank,
+                extra_lora_adapters: Vec::new(),
+                compacted_ffn_active: false,
                 residual_projection: self.residual_projection_sha256.is_some(),
                 residual_projection_is_v2: self.residual_projection_is_v2,
                 residual_projection_sha256: self.residual_projection_sha256.clone(),

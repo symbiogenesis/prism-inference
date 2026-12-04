@@ -537,7 +537,7 @@ impl Model {
         )
     }
 
-    fn load_verified_compacted_from_reader(
+    pub(crate) fn load_verified_compacted_from_reader(
         mut reader: VerifiedModel,
         expected_sha256: &str,
         memory_limit: usize,

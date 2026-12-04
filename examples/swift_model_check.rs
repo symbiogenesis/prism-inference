@@ -426,6 +426,7 @@ const fn execution_mode_label(mode: MultiRankExecutionMode) -> &'static str {
     match mode {
         MultiRankExecutionMode::Dense => "dense",
         MultiRankExecutionMode::SparseA => "sparse-a",
+        MultiRankExecutionMode::Auto => "auto",
     }
 }
 

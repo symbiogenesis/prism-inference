@@ -3,16 +3,16 @@
 use std::{ffi::OsString, io, path::PathBuf};
 
 use bonsai_prism_runtime::{
-    graph::KvCachePolicy,
+    graph::{KvCachePolicy, MAX_EXTRA_MULTI_RANK_ADAPTERS},
     kernels::{MAX_ROW_WORKERS, MatvecBackend, RowParallelism},
-    model::swift::{MMPROJ_BYTES, MMPROJ_SHA256, Representation},
+    model::swift::{MMPROJ_BYTES, MMPROJ_SHA256, MappedReadOnlyFile, Representation},
     runtime::PromptReuse,
     swift_session::{
-        BranchCheckpoints, CpuPrefill, CpuSpeculation, DEFAULT_MAX_IMAGE_TOKENS, MAX_IMAGE_TOKENS,
-        MIN_IMAGE_TOKENS, MMPROJ_MEMORY_BYTES, MultiRankAdapterSpec, NON_CONTEXT_MEMORY_BYTES,
-        ResidualProjectionSpec, SwiftSession, calibrated_non_context_memory_bytes,
-        validate_calibrated_cow_execution_capacity, validate_context_capacity_with_kv,
-        validate_execution_capacity_with_reuse,
+        BranchCheckpoints, CompactedFfnSpec, CpuPrefill, CpuSpeculation, DEFAULT_MAX_IMAGE_TOKENS,
+        MAX_IMAGE_TOKENS, MIN_IMAGE_TOKENS, MMPROJ_MEMORY_BYTES, MultiRankAdapterSpec,
+        NON_CONTEXT_MEMORY_BYTES, ResidualProjectionSpec, SwiftSession,
+        calibrated_non_context_memory_bytes, validate_calibrated_cow_execution_capacity,
+        validate_context_capacity_with_kv, validate_execution_capacity_with_reuse,
     },
 };
 use bonsai_windows_credentials::{validate_external_path, validate_read_path};
@@ -54,6 +54,9 @@ struct Config {
     prefill_row_workers: usize,
     representation: Representation,
     daisyrose_lora: Option<VerifiedArtifactConfig>,
+    extra_loras: Vec<VerifiedArtifactConfig>,
+    compacted_ffn_plan: Option<PathBuf>,
+    ffn_compensation: Option<PathBuf>,
     residual_direction: Option<VerifiedArtifactConfig>,
     mmproj: Option<PathBuf>,
     image_max_tokens: usize,
@@ -112,6 +115,11 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let mut nariq: Option<Representation> = None;
     let mut bonsai25: Option<Representation> = None;
     let (mut daisyrose_path, mut daisyrose_bytes, mut daisyrose_sha256) = (None, None, None);
+    let mut extra_lora_paths: Vec<PathBuf> = Vec::new();
+    let mut extra_lora_bytes: Vec<OsString> = Vec::new();
+    let mut extra_lora_sha256s: Vec<OsString> = Vec::new();
+    let mut compacted_ffn_plan = None;
+    let mut ffn_compensation = None;
     let (mut residual_path, mut residual_bytes, mut residual_sha256) = (None, None, None);
     let mut mmproj = None;
     let mut image_max_tokens = None;
@@ -162,6 +170,25 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
             }
             Some("--daisyrose-lora-sha256") if daisyrose_sha256.is_none() => {
                 daisyrose_sha256 = Some(value);
+            }
+            Some("--extra-lora") if extra_lora_paths.len() < MAX_EXTRA_MULTI_RANK_ADAPTERS => {
+                extra_lora_paths.push(PathBuf::from(value));
+            }
+            Some("--extra-lora-bytes")
+                if extra_lora_bytes.len() < MAX_EXTRA_MULTI_RANK_ADAPTERS =>
+            {
+                extra_lora_bytes.push(value);
+            }
+            Some("--extra-lora-sha256")
+                if extra_lora_sha256s.len() < MAX_EXTRA_MULTI_RANK_ADAPTERS =>
+            {
+                extra_lora_sha256s.push(value);
+            }
+            Some("--compacted-ffn-plan") if compacted_ffn_plan.is_none() => {
+                compacted_ffn_plan = Some(PathBuf::from(value));
+            }
+            Some("--ffn-compensation") if ffn_compensation.is_none() => {
+                ffn_compensation = Some(PathBuf::from(value));
             }
             Some("--residual-direction") if residual_path.is_none() => {
                 residual_path = Some(PathBuf::from(value));
@@ -358,6 +385,25 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let resolved_policy = admission_policy.unwrap_or_default();
     let daisyrose_lora =
         resolve_verified_artifact_config(daisyrose_path, daisyrose_bytes, daisyrose_sha256)?;
+    if extra_lora_paths.len() != extra_lora_bytes.len()
+        || extra_lora_paths.len() != extra_lora_sha256s.len()
+    {
+        return Err(invalid());
+    }
+    let mut extra_loras = Vec::with_capacity(extra_lora_paths.len());
+    for ((epath, ebytes), esha) in extra_lora_paths
+        .into_iter()
+        .zip(extra_lora_bytes)
+        .zip(extra_lora_sha256s)
+    {
+        if let Some(cfg) = resolve_verified_artifact_config(Some(epath), Some(ebytes), Some(esha))?
+        {
+            extra_loras.push(cfg);
+        }
+    }
+    if ffn_compensation.is_some() && compacted_ffn_plan.is_none() {
+        return Err(invalid());
+    }
     let residual_direction =
         resolve_verified_artifact_config(residual_path, residual_bytes, residual_sha256)?;
     let resolved_row_workers =
@@ -375,6 +421,9 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
         prefill_row_workers: resolved_prefill_row_workers,
         representation: nariq.or(bonsai25).unwrap_or(Representation::Bonsai25Pq2),
         daisyrose_lora,
+        extra_loras,
+        compacted_ffn_plan,
+        ffn_compensation,
         residual_direction,
         mmproj,
         image_max_tokens: resolved_image_max_tokens,
@@ -401,6 +450,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     if let Some(expected_sections) = config.verified_sections {
         let configured_sections = 1_usize
             + usize::from(config.daisyrose_lora.is_some())
+            + config.extra_loras.len()
             + usize::from(config.mmproj.is_some());
         if expected_sections != configured_sections {
             return Err(invalid());
@@ -411,6 +461,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     }
     if config.representation.is_nariq()
         && (config.mmproj.is_some()
+            || config.compacted_ffn_plan.is_some()
             || config.hexagon_arena_cache.is_some()
             || matches!(config.placement, Placement::Vulkan | Placement::Composite))
     {
@@ -477,6 +528,9 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     }
     for path in std::iter::once(&config.model)
         .chain(config.daisyrose_lora.as_ref().map(|item| &item.path))
+        .chain(config.extra_loras.iter().map(|item| &item.path))
+        .chain(config.compacted_ffn_plan.as_ref())
+        .chain(config.ffn_compensation.as_ref())
         .chain(config.residual_direction.as_ref().map(|item| &item.path))
         .chain(config.mmproj.as_ref())
     {
@@ -673,7 +727,12 @@ const fn resolve_kv_cache_for_placement(
     }
 }
 
-const fn placement_supports_config(config: &Config) -> bool {
+fn placement_supports_config(config: &Config) -> bool {
+    if config.placement == Placement::Vulkan
+        && (!config.extra_loras.is_empty() || config.compacted_ffn_plan.is_some())
+    {
+        return false;
+    }
     !matches!(
         (
             config.placement,
@@ -766,7 +825,7 @@ fn decode_sha256_hex(hex: &str) -> io::Result<[u8; 32]> {
 }
 
 fn expected_verified_sections(config: &Config) -> io::Result<Vec<(u32, u64, [u8; 32])>> {
-    let mut expected = Vec::with_capacity(4);
+    let mut expected = Vec::with_capacity(2 + config.extra_loras.len() + 1);
     expected.push((
         0_u32,
         config.representation.model_bytes(),
@@ -775,6 +834,10 @@ fn expected_verified_sections(config: &Config) -> io::Result<Vec<(u32, u64, [u8;
     if let Some(ref daisyrose) = config.daisyrose_lora {
         let slot = u32::try_from(expected.len()).map_err(|_| invalid())?;
         expected.push((slot, daisyrose.bytes, decode_sha256_hex(&daisyrose.sha256)?));
+    }
+    for extra in &config.extra_loras {
+        let slot = u32::try_from(expected.len()).map_err(|_| invalid())?;
+        expected.push((slot, extra.bytes, decode_sha256_hex(&extra.sha256)?));
     }
     if config.mmproj.is_some() {
         let slot = u32::try_from(expected.len()).map_err(|_| invalid())?;
@@ -786,6 +849,7 @@ fn expected_verified_sections(config: &Config) -> io::Result<Vec<(u32, u64, [u8;
 struct AttestedSections {
     model: crate::broker_pipe::VerifiedSectionDescriptor,
     daisyrose: Option<crate::broker_pipe::VerifiedSectionDescriptor>,
+    extra_loras: Vec<crate::broker_pipe::VerifiedSectionDescriptor>,
     mmproj: Option<crate::broker_pipe::VerifiedSectionDescriptor>,
 }
 
@@ -799,7 +863,7 @@ fn close_section_handle(handle: u64) {
 
 fn map_section_descriptor(
     descriptor: &mut crate::broker_pipe::VerifiedSectionDescriptor,
-) -> io::Result<bonsai_prism_runtime::model::swift::MappedReadOnlyFile> {
+) -> io::Result<MappedReadOnlyFile> {
     let handle = std::mem::replace(&mut descriptor.handle, 0);
     let raw_handle = usize::try_from(handle).map_err(|_| {
         io::Error::new(
@@ -815,6 +879,9 @@ impl Drop for AttestedSections {
         close_section_handle(self.model.handle);
         if let Some(ref daisyrose) = self.daisyrose {
             close_section_handle(daisyrose.handle);
+        }
+        for extra in &self.extra_loras {
+            close_section_handle(extra.handle);
         }
         if let Some(ref mmproj) = self.mmproj {
             close_section_handle(mmproj.handle);
@@ -924,6 +991,18 @@ fn verify_broker_pipe_sections_attested(
     } else {
         None
     };
+    let mut extra_loras = Vec::with_capacity(config.extra_loras.len());
+    for _ in &config.extra_loras {
+        extra_loras.push(iter.next().ok_or_else(|| {
+            startup::classify_at_stage(
+                Stage::Model,
+                &io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing broker-pipe extra lora verified section",
+                ),
+            )
+        })?);
+    }
     let mmproj = if config.mmproj.is_some() {
         Some(iter.next().ok_or_else(|| {
             startup::classify_at_stage(
@@ -940,6 +1019,7 @@ fn verify_broker_pipe_sections_attested(
     Ok(AttestedSections {
         model,
         daisyrose,
+        extra_loras,
         mmproj,
     })
 }
@@ -1001,16 +1081,25 @@ fn required_memory_bytes(config: &Config) -> io::Result<u64> {
     } else {
         0
     };
-    let daisyrose_reserve_bytes = match config.daisyrose_lora.as_ref() {
+    let mut lora_reserve_bytes = match config.daisyrose_lora.as_ref() {
         Some(item) => item
             .bytes
             .checked_add(DAISYROSE_SCRATCH_HEADROOM_BYTES)
             .ok_or_else(memory_limit_overflow)?,
         None => 0,
     };
+    for extra in &config.extra_loras {
+        let extra_bytes = extra
+            .bytes
+            .checked_add(DAISYROSE_SCRATCH_HEADROOM_BYTES)
+            .ok_or_else(memory_limit_overflow)?;
+        lora_reserve_bytes = lora_reserve_bytes
+            .checked_add(extra_bytes)
+            .ok_or_else(memory_limit_overflow)?;
+    }
     base_required_bytes
         .checked_add(vision_reserve_bytes)
-        .and_then(|bytes| bytes.checked_add(daisyrose_reserve_bytes))
+        .and_then(|bytes| bytes.checked_add(lora_reserve_bytes))
         .ok_or_else(memory_limit_overflow)
 }
 
@@ -1129,30 +1218,63 @@ async fn serve_prepared_backend(
     })
 }
 
+struct MappedStartupSections {
+    model: Option<MappedReadOnlyFile>,
+    daisyrose: Option<MappedReadOnlyFile>,
+    extras: Vec<Option<MappedReadOnlyFile>>,
+    mmproj: Option<MappedReadOnlyFile>,
+}
+
+fn map_attested_sections(
+    mut attested_sections: Option<AttestedSections>,
+) -> io::Result<MappedStartupSections> {
+    let Some(sections) = attested_sections.as_mut() else {
+        return Ok(MappedStartupSections {
+            model: None,
+            daisyrose: None,
+            extras: Vec::new(),
+            mmproj: None,
+        });
+    };
+    let model = map_section_descriptor(&mut sections.model)
+        .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
+    let daisyrose = sections
+        .daisyrose
+        .as_mut()
+        .map(map_section_descriptor)
+        .transpose()
+        .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
+    let mut extras = Vec::with_capacity(sections.extra_loras.len());
+    for extra in &mut sections.extra_loras {
+        extras.push(Some(
+            map_section_descriptor(extra)
+                .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?,
+        ));
+    }
+    let mmproj = sections
+        .mmproj
+        .as_mut()
+        .map(map_section_descriptor)
+        .transpose()
+        .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
+    Ok(MappedStartupSections {
+        model: Some(model),
+        daisyrose,
+        extras,
+        mmproj,
+    })
+}
+
 fn load_prepared_backend(
     config: &Config,
-    mut attested_sections: Option<AttestedSections>,
+    attested_sections: Option<AttestedSections>,
 ) -> io::Result<PreparedBackend> {
-    let (model_mapping, daisyrose_mapping, mmproj_mapping) = match attested_sections.as_mut() {
-        Some(sections) => {
-            let model = map_section_descriptor(&mut sections.model)
-                .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
-            let daisyrose = sections
-                .daisyrose
-                .as_mut()
-                .map(map_section_descriptor)
-                .transpose()
-                .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
-            let mmproj = sections
-                .mmproj
-                .as_mut()
-                .map(map_section_descriptor)
-                .transpose()
-                .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
-            (Some(model), daisyrose, mmproj)
-        }
-        None => (None, None, None),
-    };
+    let MappedStartupSections {
+        model: model_mapping,
+        daisyrose: daisyrose_mapping,
+        extras: extra_mappings,
+        mmproj: mmproj_mapping,
+    } = map_attested_sections(attested_sections)?;
     let context_tokens = config.capacity.map_or(
         bonsai_prism_runtime::model::swift::CONTEXT_TOKENS,
         |(tokens, _)| tokens,
@@ -1164,6 +1286,22 @@ fn load_prepared_backend(
             path: &item.path,
             bytes: item.bytes,
             sha256: &item.sha256,
+        });
+    let extra_lora_specs: Vec<MultiRankAdapterSpec<'_>> = config
+        .extra_loras
+        .iter()
+        .map(|item| MultiRankAdapterSpec {
+            path: &item.path,
+            bytes: item.bytes,
+            sha256: &item.sha256,
+        })
+        .collect();
+    let compacted_ffn = config
+        .compacted_ffn_plan
+        .as_deref()
+        .map(|plan_path| CompactedFfnSpec {
+            plan_path,
+            compensation_path: config.ffn_compensation.as_deref(),
         });
     let residual_direction =
         config
@@ -1195,12 +1333,15 @@ fn load_prepared_backend(
     let (parallelism, prefill_parallelism) =
         RowParallelism::new_pair(config.row_workers, config.prefill_row_workers)
             .map_err(|error| startup::classify_at_stage(Stage::Arguments, error.as_ref()))?;
-    let mut session = SwiftSession::load_profile_with_verified_mappings(
+    let mut session = SwiftSession::load_profile_with_stacked_adapters(
         &config.model,
         model_mapping,
         config.representation,
         daisyrose,
         daisyrose_mapping,
+        &extra_lora_specs,
+        extra_mappings,
+        compacted_ffn,
         residual_direction,
         MatvecBackend::Auto,
         config.seed,
@@ -3214,6 +3355,136 @@ mod tests {
         bad_digest[1].2[0] ^= 0xff;
         let bad_endpoint = open_test_broker_endpoint(bad_digest)?;
         assert!(verify_broker_pipe_sections_attested(&bad_endpoint, &cfg, 3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_child_parses_extra_lora_and_compacted_ffn_flags_and_enforces_bounds() -> io::Result<()>
+    {
+        let directory =
+            bonsai_windows_credentials::PrivateDirectory::create(&std::env::temp_dir())?;
+        let model = directory.path().join("model.gguf");
+        let daisy = directory.path().join("daisy.gguf");
+        let extra1 = directory.path().join("extra1.gguf");
+        let extra2 = directory.path().join("extra2.gguf");
+        let extra3 = directory.path().join("extra3.gguf");
+        let plan = directory.path().join("plan.json");
+        let comp = directory.path().join("comp.json");
+        for path in [&model, &daisy, &extra1, &extra2, &extra3, &plan, &comp] {
+            std::fs::write(path, b"placeholder")?;
+        }
+
+        let mut args: Vec<OsString> = vec![
+            "--native-engine-child".into(),
+            "--broker-pipe".into(),
+            "--model".into(),
+            model.into_os_string(),
+            "--seed".into(),
+            "42".into(),
+            "--daisyrose-lora".into(),
+            daisy.into_os_string(),
+            "--daisyrose-lora-bytes".into(),
+            "1024".into(),
+            "--daisyrose-lora-sha256".into(),
+            "aa".repeat(32).into(),
+        ];
+        for (idx, path) in [&extra1, &extra2, &extra3].into_iter().enumerate() {
+            args.extend([
+                "--extra-lora".into(),
+                path.clone().into_os_string(),
+                "--extra-lora-bytes".into(),
+                format!("{}", (idx + 1) * 2048).into(),
+                "--extra-lora-sha256".into(),
+                format!("{:02x}", 0x10 + idx).repeat(32).into(),
+            ]);
+        }
+        args.extend([
+            "--compacted-ffn-plan".into(),
+            plan.clone().into_os_string(),
+            "--ffn-compensation".into(),
+            comp.clone().into_os_string(),
+            "--verified-sections".into(),
+            "5".into(),
+        ]);
+
+        let cfg = parse(args.clone())?;
+        assert_eq!(cfg.extra_loras.len(), 3);
+        assert_eq!(cfg.compacted_ffn_plan.as_deref(), Some(plan.as_path()));
+        assert_eq!(cfg.ffn_compensation.as_deref(), Some(comp.as_path()));
+        assert_eq!(expected_verified_sections(&cfg)?.len(), 5);
+
+        let mut four_extras = args;
+        four_extras.extend([
+            "--extra-lora".into(),
+            extra1.into_os_string(),
+            "--extra-lora-bytes".into(),
+            "1024".into(),
+            "--extra-lora-sha256".into(),
+            "bb".repeat(32).into(),
+        ]);
+        assert!(parse(four_extras).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_child_rejects_extra_lora_and_compacted_ffn_invalid_combinations() -> io::Result<()> {
+        let directory =
+            bonsai_windows_credentials::PrivateDirectory::create(&std::env::temp_dir())?;
+        let model = directory.path().join("model.gguf");
+        let extra1 = directory.path().join("extra1.gguf");
+        let plan = directory.path().join("plan.json");
+        let comp = directory.path().join("comp.json");
+        for path in [&model, &extra1, &plan, &comp] {
+            std::fs::write(path, b"placeholder")?;
+        }
+
+        assert!(
+            parse(vec![
+                "--native-engine-child".into(),
+                "--broker-pipe".into(),
+                "--model".into(),
+                model.clone().into_os_string(),
+                "--seed".into(),
+                "42".into(),
+                "--ffn-compensation".into(),
+                comp.into_os_string(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(vec![
+                "--native-engine-child".into(),
+                "--broker-pipe".into(),
+                "--placement".into(),
+                "vulkan".into(),
+                "--model".into(),
+                model.clone().into_os_string(),
+                "--seed".into(),
+                "42".into(),
+                "--extra-lora".into(),
+                extra1.into_os_string(),
+                "--extra-lora-bytes".into(),
+                "1024".into(),
+                "--extra-lora-sha256".into(),
+                "cc".repeat(32).into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(vec![
+                "--native-engine-child".into(),
+                "--broker-pipe".into(),
+                "--placement".into(),
+                "vulkan".into(),
+                "--model".into(),
+                model.into_os_string(),
+                "--seed".into(),
+                "42".into(),
+                "--compacted-ffn-plan".into(),
+                plan.into_os_string(),
+            ])
+            .is_err()
+        );
         Ok(())
     }
 }

@@ -241,6 +241,14 @@ impl ProjectionStartup {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExtraLoraProfile {
+    pub id: usize,
+    pub sha256_prefix: Arc<str>,
+    pub max_rank: u16,
+    pub sparse_a_active: bool,
+}
+
 #[derive(Clone)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -253,6 +261,8 @@ pub(super) struct ModelProfile {
     pub daisyrose_adapter: bool,
     pub daisyrose_adapter_sha256: Option<Arc<str>>,
     pub daisyrose_adapter_max_rank: Option<u16>,
+    pub extra_lora_adapters: Vec<ExtraLoraProfile>,
+    pub compacted_ffn_active: bool,
     pub residual_projection: bool,
     pub residual_projection_is_v2: bool,
     pub residual_projection_sha256: Option<Arc<str>>,
@@ -277,6 +287,8 @@ impl Default for ModelProfile {
             daisyrose_adapter: false,
             daisyrose_adapter_sha256: None,
             daisyrose_adapter_max_rank: None,
+            extra_lora_adapters: Vec::new(),
+            compacted_ffn_active: false,
             residual_projection: false,
             residual_projection_is_v2: false,
             residual_projection_sha256: None,
@@ -366,6 +378,24 @@ impl ModelProfile {
             model["daisyrose_scale_range"] = json!([0, 2]);
             model["daisyrose_adapter_sha256"] = json!(self.daisyrose_adapter_sha256.as_deref());
             model["daisyrose_adapter_max_rank"] = json!(self.daisyrose_adapter_max_rank);
+        }
+        if !self.extra_lora_adapters.is_empty() {
+            model["extra_lora_adapters"] = Value::Array(
+                self.extra_lora_adapters
+                    .iter()
+                    .map(|entry| {
+                        json!({
+                            "id": entry.id,
+                            "sha256_prefix": entry.sha256_prefix.as_ref(),
+                            "max_rank": entry.max_rank,
+                            "sparse_a_active": entry.sparse_a_active,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        if self.compacted_ffn_active {
+            model["compacted_ffn_active"] = json!(true);
         }
         if self.residual_projection {
             model["supports_residual_projection"] = json!(true);

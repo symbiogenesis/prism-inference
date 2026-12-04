@@ -1499,8 +1499,9 @@ mod tests {
     use serde::Deserialize;
 
     use super::{
-        row, step_in_place, step_into, step_silu_in_place, step_silu_into,
-        step_silu_token_rows_into, step_silu_tokens_in_place,
+        Coefficients, row, step_in_place, step_into, step_silu_clamped_l2_into_coefficients,
+        step_silu_in_place, step_silu_into, step_silu_into_coefficients, step_silu_token_rows_into,
+        step_silu_tokens_in_place,
     };
     use crate::Result;
 
@@ -1669,6 +1670,49 @@ mod tests {
         assert!(row(&[1.0], 2.0, &[3.0]).is_err());
         assert!(row(&[], f32::MAX, &[2.0]).is_err());
         assert!(row(&[f32::NAN], 1.0, &[1.0, 1.0]).is_err());
+    }
+
+    #[test]
+    fn pinned_convolution_rejects_nonfinite_copied_state_with_zero_coefficients() {
+        // Cover the eight-channel loop, four-channel remainder, scalar tail and generic width.
+        for (channels, width) in [(8, 4), (12, 4), (13, 4), (1, 2)] {
+            let history_len = channels * (width - 1);
+            let history = vec![0.0; history_len];
+            let mixed = vec![0.0; channels];
+            let coefficients = Coefficients::new(vec![-0.0; channels * width], width, true);
+            for poison in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+                let mut bad_history = history.clone();
+                let mut bad_mixed = mixed.clone();
+                bad_history[history_len - 1] = poison;
+                bad_mixed[channels - 1] = poison;
+                for (prior, projected) in [(&bad_history, &mixed), (&history, &bad_mixed)] {
+                    let mut next = vec![0.0; history_len];
+                    assert!(
+                        step_silu_into_coefficients(
+                            prior,
+                            &mut projected.clone(),
+                            coefficients.view(),
+                            width,
+                            &mut next,
+                        )
+                        .is_err()
+                    );
+                    assert!(
+                        step_silu_clamped_l2_into_coefficients(
+                            prior,
+                            &mut projected.clone(),
+                            coefficients.view(),
+                            width,
+                            channels,
+                            channels,
+                            1e-6,
+                            &mut next,
+                        )
+                        .is_err()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

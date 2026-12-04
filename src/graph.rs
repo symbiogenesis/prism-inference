@@ -518,6 +518,16 @@ impl Arithmetic {
         }
     }
 
+    fn validate_convolution_state(self, convolution: &[f32]) -> Result<()> {
+        match self {
+            Self::Source => finite(convolution, "convolution state"),
+            // The pinned step checks the raw FMA result for each channel.
+            // Every copied state value participates in that sum, where
+            // a nonfinite operand cannot produce a finite result.
+            Self::PinnedSwift => Ok(()),
+        }
+    }
+
     fn attention_dot(self, query: &[f32], key: &[u16]) -> Result<f32> {
         match self {
             Self::Source => Ok(dot_f16(query, key)),
@@ -7271,7 +7281,7 @@ impl Evaluation<'_, '_, '_> {
                 layer, mixed, beta_ref, alpha_ref, previous, matrix,
             )?;
         }
-        finite(convolution, "convolution state")
+        self.arithmetic.validate_convolution_state(convolution)
     }
 
     #[expect(
@@ -7326,7 +7336,7 @@ impl Evaluation<'_, '_, '_> {
         )?;
         self.projection.pre_transformed_len = pre_transformed;
         self.projection.pre_transformed_grouped = pre_transformed_grouped;
-        finite(convolution, "convolution state")
+        self.arithmetic.validate_convolution_state(convolution)
     }
 
     #[expect(

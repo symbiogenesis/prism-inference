@@ -1879,7 +1879,7 @@ mod tests {
                     .cycle()
                     .take(channels * width)
                     .collect();
-                let coefficients = super::Coefficients::new(raw.clone(), width, true);
+                let coefficients = Coefficients::new(raw.clone(), width, true);
                 for count in [0, 1, 3, 8] {
                     let rows: Vec<Vec<_>> = (0..count)
                         .map(|token| {
@@ -1938,7 +1938,7 @@ mod tests {
                             1 => raw[channels * width - 2] = f32::NAN,
                             _ => previous[channels * (width - 1) - 1] = f32::INFINITY,
                         }
-                        let coefficients = super::Coefficients::new(raw, width, true);
+                        let coefficients = Coefficients::new(raw, width, true);
                         let original_previous = bits(&previous);
                         let original_rows: Vec<_> = rows.iter().map(|row| bits(row)).collect();
                         let mut expected_history = previous.clone();
@@ -2006,7 +2006,7 @@ mod tests {
                 let oracle =
                     scalar_projected_rows(&mut oracle_history, &rows, 2, channels, &raw, width);
                 for prepare in [false, true] {
-                    let coefficients = super::Coefficients::new(raw.clone(), width, prepare);
+                    let coefficients = Coefficients::new(raw.clone(), width, prepare);
                     let mut next = vec![f32::NAN; previous.len()];
                     let mut output = vec![f32::NAN; channels];
                     let mut bad_rows = rows.clone();
@@ -2045,7 +2045,7 @@ mod tests {
 
     #[test]
     fn x1_convolution_history_rejects_geometry_before_mutation() {
-        let coefficients = super::Coefficients::new(vec![0.125; 16], 4, true);
+        let coefficients = Coefficients::new(vec![0.125; 16], 4, true);
         let previous = vec![0.25; 12];
         for fault in 0..4 {
             let mut next = vec![-999.0; 12];
@@ -2092,7 +2092,7 @@ mod tests {
                     let original = bits(&values);
                     let address = values.as_ptr();
                     let capacity = values.capacity();
-                    let coefficients = super::Coefficients::new(values, width, pinned);
+                    let coefficients = Coefficients::new(values, width, pinned);
                     assert_eq!(coefficients.values.as_ptr(), address);
                     assert_eq!(coefficients.values.capacity(), capacity);
                     assert_eq!(coefficients.values.len(), channels * width);
@@ -2132,7 +2132,7 @@ mod tests {
                 .cycle()
                 .take(channels * 4)
                 .collect();
-            let prepared = super::Coefficients::new(coefficients.clone(), 4, true);
+            let prepared = Coefficients::new(coefficients.clone(), 4, true);
             for count in [1, 2, 7, 32] {
                 let history: Vec<_> = samples.into_iter().cycle().take(channels * 3).collect();
                 let rows: Vec<Vec<_>> = (0..count)
@@ -2167,7 +2167,7 @@ mod tests {
                 for (token, row) in rows.iter().enumerate() {
                     let mut mixed = row[3..].to_vec();
                     let mut next = vec![f32::NAN; channels * 3];
-                    super::step_silu_into_coefficients(
+                    step_silu_into_coefficients(
                         &previous,
                         &mut mixed,
                         prepared.view(),
@@ -2207,7 +2207,7 @@ mod tests {
                         1 => raw[channels * 4 - 2] = f32::NAN,
                         _ => history[channels * 3 - 1] = f32::INFINITY,
                     }
-                    let prepared = super::Coefficients::new(raw.clone(), 4, true);
+                    let prepared = Coefficients::new(raw.clone(), 4, true);
                     let mut expected_history = history.clone();
                     let mut actual = vec![f32::NAN; count * channels];
                     let mut expected = actual.clone();
@@ -2234,7 +2234,7 @@ mod tests {
                 }
             }
         }
-        let prepared = super::Coefficients::new(vec![0.125; 16], 4, true);
+        let prepared = Coefficients::new(vec![0.125; 16], 4, true);
         for width in [0, 1, 3, 5] {
             let mut history = vec![0.25; 12];
             let mut output = vec![0.5; 4];
@@ -2452,7 +2452,7 @@ mod tests {
                 let raw_coefficients: Vec<f32> = (0..channels * width)
                     .map(|index| Ok(f32::from(u8::try_from((index % 5) + 1)?) * 0.125))
                     .collect::<Result<_>>()?;
-                let packed = super::Coefficients::new(raw_coefficients.clone(), width, prepared);
+                let packed = Coefficients::new(raw_coefficients.clone(), width, prepared);
                 for fault in [f32::NAN, f32::INFINITY, f32::MAX] {
                     let mut history = vec![0.25; channels * (width - 1)];
                     let mut mixed = vec![0.5; channels];
@@ -2545,10 +2545,10 @@ mod tests {
                 &[false]
             };
             for &prepared in prepared_modes {
-                let coeff = super::Coefficients::new(coefficients_raw.clone(), width, prepared);
+                let coeff = Coefficients::new(coefficients_raw.clone(), width, prepared);
                 let mut ref_mixed = mixed_init.clone();
                 let mut ref_next_history = vec![0.0_f32; history_init.len()];
-                super::step_silu_into_coefficients(
+                step_silu_into_coefficients(
                     &history_init,
                     &mut ref_mixed,
                     coeff.view(),
@@ -2561,7 +2561,7 @@ mod tests {
 
                 let mut fused_mixed = mixed_init.clone();
                 let mut fused_next_history = vec![0.0_f32; history_init.len()];
-                super::step_silu_clamped_l2_into_coefficients(
+                step_silu_clamped_l2_into_coefficients(
                     &history_init,
                     &mut fused_mixed,
                     coeff.view(),
@@ -2581,7 +2581,7 @@ mod tests {
 
                 // Fault rejections: invalid norm geometry, invalid epsilon, and non-finite inputs.
                 assert!(
-                    super::step_silu_clamped_l2_into_coefficients(
+                    step_silu_clamped_l2_into_coefficients(
                         &history_init,
                         &mut fused_mixed,
                         coeff.view(),
@@ -2595,7 +2595,7 @@ mod tests {
                 );
                 for bad_eps in [0.0_f32, -1e-6, f32::NAN, f32::INFINITY] {
                     assert!(
-                        super::step_silu_clamped_l2_into_coefficients(
+                        step_silu_clamped_l2_into_coefficients(
                             &history_init,
                             &mut fused_mixed,
                             coeff.view(),
@@ -2613,7 +2613,7 @@ mod tests {
                     bad_mixed[norm_channels.saturating_sub(1)] = fault;
                     let mut bad_next = vec![0.0_f32; history_init.len()];
                     assert!(
-                        super::step_silu_clamped_l2_into_coefficients(
+                        step_silu_clamped_l2_into_coefficients(
                             &history_init,
                             &mut bad_mixed,
                             coeff.view(),
@@ -2629,7 +2629,7 @@ mod tests {
                     bad_hist[0] = fault;
                     let mut clean_mixed = mixed_init.clone();
                     assert!(
-                        super::step_silu_clamped_l2_into_coefficients(
+                        step_silu_clamped_l2_into_coefficients(
                             &bad_hist,
                             &mut clean_mixed,
                             coeff.view(),
@@ -2682,7 +2682,7 @@ mod tests {
                 &[false]
             };
             for &prepared in prepared_modes {
-                let coeff = super::Coefficients::new(coefficients_raw.clone(), width, prepared);
+                let coeff = Coefficients::new(coefficients_raw.clone(), width, prepared);
                 for count in [1_usize, 3, 8, 17, 33] {
                     let rows: Vec<Vec<f32>> = (0..count)
                         .map(|tok| {

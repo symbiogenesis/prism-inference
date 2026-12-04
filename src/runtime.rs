@@ -3081,7 +3081,7 @@ impl<D: Decoder> Runtime<D> {
         Ok((committed, stats))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cli"))]
     pub(crate) fn suffix_tree_history(&self) -> &[u32] {
         self.suffix_tree.history()
     }

@@ -2,14 +2,16 @@
 //!
 //! Formulas are from the pinned [Qwen text model] and checked against the
 //! [llama.cpp graph]. The fixed inputs and expected outputs use synthetic
-//! geometry with hand-derived values. There are no model weights or production
-//! Prism calls here. A future implementation needs to run the same cases through
-//! its own graph and state APIs before these cases can establish parity.
+//! geometry with hand-derived values. The final test uses those independent
+//! scalar operations to check the reduced Prism decoder across its state APIs.
 //!
 //! [Qwen text model]: https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py
 //! [llama.cpp graph]: https://github.com/ggml-org/llama.cpp/blob/74e7f44650e264c311e777cd894e24f9847dc050/src/models/qwen4exp.cpp
 
 use std::f64::consts::LN_2;
+
+use bonsai_prism_runtime::graph::qwen4_reduced::{CONTEXT_TOKENS, ReducedQwen4};
+use bonsai_prism_runtime::{Decoder, Result};
 
 type Pair = [f64; 2];
 const RMS_EPSILON: f64 = 1e-6;
@@ -309,4 +311,187 @@ fn qwen4_reference_ngram_lookup_respects_history_offsets_and_eos() {
         assert_eq!(&ngram_rows(&mut restored, *token), rows);
     }
     assert_eq!(history, restored);
+}
+
+// This oracle takes hand-resolved PLE inputs to keep n-gram indexing independent
+// of the decoder under test. The two streams start with the same enriched input.
+fn synthetic_hidden(inputs: &[Pair]) -> Pair {
+    let normalize_and_mix = |input: Pair| {
+        let [horizontal, vertical] = rms_norm(input);
+        let rank = horizontal * sigmoid(horizontal);
+        [
+            horizontal * f64::midpoint(sigmoid(rank), 0.5),
+            vertical * f64::midpoint(sigmoid(-rank), sigmoid(2.0 * rank)),
+        ]
+    };
+    let last = inputs[inputs.len() - 1];
+    let [attn_x, attn_y] = normalize_and_mix(last);
+    let query = rms_norm([attn_x, attn_y]);
+    let rows: Vec<AttentionRow> = inputs
+        .iter()
+        .map(|&input| {
+            let index_key = normalize_and_mix(input);
+            AttentionRow {
+                index_key,
+                logit: dot(query, rms_norm(index_key)) / 2.0_f64.sqrt(),
+                value: [index_key[1], -index_key[0]],
+            }
+        })
+        .collect();
+    let (_, attention) = sparse_attention(
+        &rows,
+        [rms_norm([attn_x, -attn_y]), rms_norm([attn_y, attn_x])],
+    );
+    let delta = [
+        attention[0] * sigmoid(attn_y),
+        attention[1] * sigmoid(attn_x),
+    ];
+    let [norm_x, norm_y] = rms_norm(last);
+    let post_attention = [2.0 * sigmoid(norm_x), 2.0 * sigmoid(-norm_y)]
+        .map(|scale| std::array::from_fn(|i| last[i] + scale * delta[i]));
+
+    let [first, second] = post_attention.map(rms_norm);
+    let rank = first[1] * sigmoid(first[1]);
+    let expert_x = f64::midpoint(first[0] * sigmoid(-rank), second[0] * sigmoid(rank));
+    let expert_y = f64::midpoint(first[1] * sigmoid(rank / 2.0), second[1] * sigmoid(-rank));
+    let router = softmax([
+        expert_x / 2.0 - expert_y,
+        expert_x + expert_y,
+        expert_y / 2.0 - expert_x,
+    ]);
+    let mut routed = [
+        (
+            router[0],
+            Expert {
+                gate: expert_x,
+                up: expert_y,
+                down: [-1.0, 2.0],
+            }
+            .output(),
+        ),
+        (
+            router[1],
+            Expert {
+                gate: expert_y,
+                up: expert_x - expert_y,
+                down: [1.0, -1.0],
+            }
+            .output(),
+        ),
+        (
+            router[2],
+            Expert {
+                gate: expert_y - expert_x,
+                up: 2.0 * expert_x,
+                down: [2.0, 1.0],
+            }
+            .output(),
+        ),
+    ];
+    routed.sort_by(|left, right| right.0.total_cmp(&left.0));
+    let [(major_weight, major), (minor_weight, minor), _] = routed;
+    let shared = Expert {
+        gate: expert_x + expert_y,
+        up: expert_y,
+        down: [-2.0, 1.0],
+    }
+    .output();
+    let expert: Pair = std::array::from_fn(|i| {
+        (major_weight * major[i] + minor_weight * minor[i]) / (major_weight + minor_weight)
+            + sigmoid(expert_y) * shared[i]
+    });
+
+    let mix_in = [2.0 * sigmoid(-first[1]), 2.0 * sigmoid(second[0])];
+    let [first, second] = std::array::from_fn(|stream| {
+        rms_norm(std::array::from_fn(|i| {
+            post_attention[stream][i] + mix_in[stream] * expert[i]
+        }))
+    });
+    let rank = f64::midpoint(first[0], second[1]);
+    let rank = rank * sigmoid(rank);
+    [
+        f64::midpoint(first[0] * sigmoid(rank), second[0] / 2.0),
+        f64::midpoint(first[1] / 2.0, second[1] * sigmoid(-rank)),
+    ]
+}
+
+#[test]
+fn qwen4_reduced_decoder_prefills_decodes_and_restores_a_short_causal_prefix() -> Result<()> {
+    let tokens = [2, 4, 9, 6, 8, 3];
+    // Token embeddings plus half-gated PLE values from the audited n-gram rows
+    // above. In particular token 6 starts with two EOS history entries.
+    let inputs = [
+        [1.125, -0.75],
+        [0.9375, 0.6875],
+        [0.375, 0.375],
+        [-0.5625, 1.0625],
+        [-1.0625, 0.6875],
+        [-0.5625, -1.0625],
+    ];
+    let output_weights = [
+        [1.0, 0.0],
+        [0.0, 1.0],
+        [1.0, -0.5],
+        [-0.5, -1.0],
+        [1.0, 0.5],
+        [-1.0, -0.5],
+        [-0.5, 1.0],
+        [0.5, -1.0],
+        [-1.0, 0.5],
+        [0.25, 0.5],
+    ];
+    let check_logits = |logits: &[f32], prefix: usize| {
+        let expected =
+            output_weights.map(|weight| dot(synthetic_hidden(&inputs[..prefix]), weight));
+        assert_eq!(logits.len(), expected.len());
+        for (&actual, expected) in logits.iter().zip(expected) {
+            assert!(
+                (f64::from(actual) - expected).abs() < 1e-6,
+                "prefix {prefix}: expected {expected}, got {actual}"
+            );
+        }
+    };
+
+    let mut decoder = ReducedQwen4::default();
+    let mut output = Vec::new();
+    decoder.ingest_block_and_evaluate_last_into(&tokens[..2], &mut output, &|| Ok(()))?;
+    check_logits(&output, 2);
+    let checkpoint = decoder.checkpoint()?;
+    let mut trajectory = Vec::new();
+    for (index, &token) in tokens.iter().enumerate().skip(2) {
+        decoder.evaluate_into(token, &mut output)?;
+        check_logits(&output, index + 1);
+        trajectory.push(
+            output
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    decoder.restore(&checkpoint)?;
+    let provisional = decoder.evaluate(7)?;
+    assert_ne!(
+        provisional
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>(),
+        trajectory[0]
+    );
+    decoder.restore(&checkpoint)?;
+    for (&token, expected) in tokens[2..].iter().zip(trajectory) {
+        decoder.evaluate_into(token, &mut output)?;
+        assert!(output.iter().map(|value| value.to_bits()).eq(expected));
+    }
+    for _ in tokens.len()..CONTEXT_TOKENS {
+        decoder.ingest(0)?;
+    }
+    assert!(decoder.evaluate_into(0, &mut output).is_err());
+    assert!(output.is_empty());
+
+    decoder.reset()?;
+    assert!(decoder.evaluate_into(u32::MAX, &mut output).is_err());
+    decoder.ingest_block_and_evaluate_last_into(&tokens, &mut output, &|| Ok(()))?;
+    check_logits(&output, tokens.len());
+    Ok(())
 }

@@ -77,6 +77,7 @@ mod quantized_kv;
 pub use quantized_kv::KvCachePolicy;
 mod ffn_preparation;
 mod fusion;
+pub mod qwen4_reduced;
 pub use fusion::{FusionCount, FusionStatistics};
 #[cfg(test)]
 #[path = "graph/fusion_tests.rs"]

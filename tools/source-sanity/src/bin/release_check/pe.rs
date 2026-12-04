@@ -2,6 +2,16 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
+use object::LittleEndian as LE;
+use object::pe::{
+    IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DOS_SIGNATURE,
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+    IMAGE_NT_SIGNATURE, IMAGE_NUMBEROF_DIRECTORY_ENTRIES, ImageDataDirectory,
+    ImageDelayloadDescriptor, ImageDosHeader, ImageImportDescriptor, ImageNtHeaders64,
+    ImageSectionHeader,
+};
+use object::pod::from_bytes;
+
 use super::Result;
 
 const BAD_PE: &str = "Invalid or unsupported release PE import metadata";
@@ -27,22 +37,6 @@ impl<R: Read + Seek> Image<R> {
             .read_exact(bytes)
             .map_err(|error| error.to_string())
     }
-}
-
-fn field<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N]> {
-    bytes
-        .get(offset..offset + N)
-        .ok_or(BAD_PE)?
-        .try_into()
-        .map_err(|_| BAD_PE.into())
-}
-
-fn u16_at(bytes: &[u8], offset: usize) -> Result<u16> {
-    Ok(u16::from_le_bytes(field(bytes, offset)?))
-}
-
-fn u32_at(bytes: &[u8], offset: usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(field(bytes, offset)?))
 }
 
 struct Section {
@@ -73,51 +67,72 @@ impl Section {
 struct Layout {
     base: u64,
     headers: u64,
-    directories: [(u32, u32); 16],
+    directories: [(u32, u32); IMAGE_NUMBEROF_DIRECTORY_ENTRIES],
     sections: Vec<Section>,
 }
 
 impl Layout {
-    fn read(image: &mut Image<impl Read + Seek>, offset: u64, coff: &[u8]) -> Result<Self> {
-        let section_count = usize::from(u16_at(coff, 6)?);
-        let optional_size = usize::from(u16_at(coff, 20)?);
-        if section_count > MAX_SECTIONS || !(112..=4096).contains(&optional_size) {
+    fn read(
+        image: &mut Image<impl Read + Seek>,
+        pe_offset: u64,
+        nt: &ImageNtHeaders64,
+    ) -> Result<Self> {
+        let section_count = usize::from(nt.file_header.number_of_sections.get(LE));
+        let optional_size = usize::from(nt.file_header.size_of_optional_header.get(LE));
+        let optional_min = size_of_val(&nt.optional_header);
+        if section_count > MAX_SECTIONS || !(optional_min..=4096).contains(&optional_size) {
             return Err(BAD_PE.into());
         }
-        let mut optional = [0; 4096];
-        image.read(offset, &mut optional[..optional_size])?;
-        if u16_at(&optional, 0)? != 0x020b {
+        if nt.optional_header.magic.get(LE) != IMAGE_NT_OPTIONAL_HDR64_MAGIC {
             return Err(BAD_PE.into());
         }
-        let base = u64::from_le_bytes(field(&optional, 24)?);
-        let headers = u64::from(u32_at(&optional, 60)?);
-        let directory_count = usize::try_from(u32_at(&optional, 108)?).map_err(|_| BAD_PE)?;
-        let mut directories = [(0, 0); 16];
-        if directory_count > directories.len() || directory_count > (optional_size - 112) / 8 {
+        let base = nt.optional_header.image_base.get(LE);
+        let headers = u64::from(nt.optional_header.size_of_headers.get(LE));
+        let directory_count = usize::try_from(nt.optional_header.number_of_rva_and_sizes.get(LE))
+            .map_err(|_| BAD_PE)?;
+        let mut directories = [(0_u32, 0_u32); IMAGE_NUMBEROF_DIRECTORY_ENTRIES];
+        let dir_size = size_of::<ImageDataDirectory>();
+        if directory_count > directories.len()
+            || directory_count > (optional_size - optional_min) / dir_size
+        {
             return Err(BAD_PE.into());
         }
-        for (index, directory) in directories.iter_mut().take(directory_count).enumerate() {
-            *directory = (
-                u32_at(&optional, 112 + index * 8)?,
-                u32_at(&optional, 116 + index * 8)?,
-            );
+        let dir_offset = pe_offset
+            .checked_add(u64::try_from(size_of::<ImageNtHeaders64>()).map_err(|_| BAD_PE)?)
+            .ok_or(BAD_PE)?;
+        let dir_bytes = directory_count * dir_size;
+        let mut dir_data =
+            [0_u8; IMAGE_NUMBEROF_DIRECTORY_ENTRIES * size_of::<ImageDataDirectory>()];
+        image.read(dir_offset, &mut dir_data[..dir_bytes])?;
+        let mut dir_tail = &dir_data[..dir_bytes];
+        for directory in &mut directories[..directory_count] {
+            let (entry, tail) = from_bytes::<ImageDataDirectory>(dir_tail).map_err(|()| BAD_PE)?;
+            *directory = (entry.virtual_address.get(LE), entry.size.get(LE));
+            dir_tail = tail;
         }
 
-        let section_table = offset + u64::try_from(optional_size).map_err(|_| BAD_PE)?;
-        let section_bytes = section_count * 40;
+        let nt_prefix = size_of::<ImageNtHeaders64>() - optional_min;
+        let section_table =
+            pe_offset + u64::try_from(nt_prefix + optional_size).map_err(|_| BAD_PE)?;
+        let section_size = size_of::<ImageSectionHeader>();
+        let section_bytes = section_count * section_size;
         let section_end = section_table + u64::try_from(section_bytes).map_err(|_| BAD_PE)?;
         if !(section_end..=image.size).contains(&headers) {
             return Err(BAD_PE.into());
         }
-        let mut section_data = [0; MAX_SECTIONS * 40];
+        let mut section_data = [0_u8; MAX_SECTIONS * size_of::<ImageSectionHeader>()];
         image.read(section_table, &mut section_data[..section_bytes])?;
         let mut sections = Vec::with_capacity(section_count);
-        for source in section_data[..section_bytes].as_chunks::<40>().0 {
-            let raw_size = u64::from(u32_at(source, 16)?);
+        let mut section_tail = &section_data[..section_bytes];
+        for _ in 0..section_count {
+            let (header, tail) =
+                from_bytes::<ImageSectionHeader>(section_tail).map_err(|()| BAD_PE)?;
+            section_tail = tail;
+            let raw_size = u64::from(header.size_of_raw_data.get(LE));
             let section = Section {
-                rva: u64::from(u32_at(source, 12)?),
-                mapped: u64::from(u32_at(source, 8)?).max(raw_size),
-                raw_start: u64::from(u32_at(source, 20)?),
+                rva: u64::from(header.virtual_address.get(LE)),
+                mapped: u64::from(header.virtual_size.get(LE)).max(raw_size),
+                raw_start: u64::from(header.pointer_to_raw_data.get(LE)),
                 raw_size,
             };
             if section.raw_start + section.raw_size > image.size
@@ -192,36 +207,54 @@ impl Layout {
     }
 
     fn imports(&self, image: &mut Image<impl Read + Seek>, delay: bool) -> Result<()> {
-        let (rva, size) = self.directories[if delay { 13 } else { 1 }];
+        let (rva, size) = self.directories[if delay {
+            IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT
+        } else {
+            IMAGE_DIRECTORY_ENTRY_IMPORT
+        }];
         if rva == 0 && size == 0 {
             return Ok(());
         }
-        let width = if delay { 32 } else { 20 };
+        let width = if delay {
+            size_of::<ImageDelayloadDescriptor>()
+        } else {
+            size_of::<ImageImportDescriptor>()
+        };
         let size = usize::try_from(size).map_err(|_| BAD_PE)?;
         if rva == 0 || !(width..=MAX_IMPORT_BYTES).contains(&size) {
             return Err(BAD_PE.into());
         }
         let (offset, _) =
             self.location(u64::from(rva), u64::try_from(size).map_err(|_| BAD_PE)?)?;
-        let mut descriptor = [0; 32];
+        let mut descriptor = [0_u8; size_of::<ImageDelayloadDescriptor>()];
         for index in 0..(size / width).min(MAX_DESCRIPTORS) {
             image.read(
                 offset + u64::try_from(index * width).map_err(|_| BAD_PE)?,
                 &mut descriptor[..width],
             )?;
-            if descriptor[..width].iter().all(|&byte| byte == 0) {
-                return Ok(());
-            }
             let name = if delay {
-                let attributes = u32_at(&descriptor, 0)?;
-                let name = u64::from(u32_at(&descriptor, 4)?);
-                match attributes {
-                    0 => name.checked_sub(self.base).ok_or(BAD_PE)?,
-                    1 => name,
-                    _ => return Err(BAD_PE.into()),
+                let (entry, _) = from_bytes::<ImageDelayloadDescriptor>(&descriptor[..width])
+                    .map_err(|()| BAD_PE)?;
+                if entry.is_null() {
+                    return Ok(());
+                }
+                let attributes = entry.attributes.get(LE);
+                if attributes & !1 != 0 {
+                    return Err(BAD_PE.into());
+                }
+                let name = u64::from(entry.dll_name_rva.get(LE));
+                if attributes == 0 {
+                    name.checked_sub(self.base).ok_or(BAD_PE)?
+                } else {
+                    name
                 }
             } else {
-                u64::from(u32_at(&descriptor, 12)?)
+                let (entry, _) = from_bytes::<ImageImportDescriptor>(&descriptor[..width])
+                    .map_err(|()| BAD_PE)?;
+                if entry.is_null() {
+                    return Ok(());
+                }
+                u64::from(entry.name.get(LE))
             };
             self.import_name(image, name)?;
         }
@@ -238,23 +271,28 @@ pub(super) fn verify(
     machine: u16,
     check_imports: bool,
 ) -> Result<()> {
+    if machine != IMAGE_FILE_MACHINE_ARM64.0 && machine != IMAGE_FILE_MACHINE_AMD64.0 {
+        return Err("Executable target differs from bundle target.".into());
+    }
     let size = reader
         .seek(SeekFrom::End(0))
         .map_err(|error| error.to_string())?;
     let mut image = Image { reader, size };
-    let mut dos = [0; 64];
-    image.read(0, &mut dos)?;
-    let pe_offset = u64::from(u32_at(&dos, 60)?);
-    if dos[..2] != *b"MZ" || pe_offset < 64 {
+    let mut dos_bytes = [0_u8; size_of::<ImageDosHeader>()];
+    image.read(0, &mut dos_bytes)?;
+    let (dos, _) = from_bytes::<ImageDosHeader>(&dos_bytes).map_err(|()| BAD_PE)?;
+    let pe_offset = u64::from(dos.e_lfanew.get(LE));
+    if dos.e_magic.get(LE) != IMAGE_DOS_SIGNATURE || pe_offset < 64 {
         return Err(BAD_PE.into());
     }
-    let mut coff = [0; 24];
-    image.read(pe_offset, &mut coff)?;
-    if coff[..4] != *b"PE\0\0" || u16_at(&coff, 4)? != machine {
+    let mut nt_bytes = [0_u8; size_of::<ImageNtHeaders64>()];
+    image.read(pe_offset, &mut nt_bytes)?;
+    let (nt, _) = from_bytes::<ImageNtHeaders64>(&nt_bytes).map_err(|()| BAD_PE)?;
+    if nt.signature.get(LE) != IMAGE_NT_SIGNATURE || nt.file_header.machine.get(LE).0 != machine {
         return Err("Executable target differs from bundle target.".into());
     }
     if check_imports {
-        let layout = Layout::read(&mut image, pe_offset + 24, &coff)?;
+        let layout = Layout::read(&mut image, pe_offset, nt)?;
         layout.imports(&mut image, false)?;
         layout.imports(&mut image, true)?;
     }
@@ -279,10 +317,10 @@ mod tests {
         data[..2].copy_from_slice(b"MZ");
         put32(&mut data, 60, 64);
         data[64..68].copy_from_slice(b"PE\0\0");
-        put16(&mut data, 68, 0xaa64);
+        put16(&mut data, 68, IMAGE_FILE_MACHINE_ARM64.0);
         put16(&mut data, 70, 1);
         put16(&mut data, 84, 240);
-        put16(&mut data, 88, 0x020b);
+        put16(&mut data, 88, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
         data[112..120].copy_from_slice(&0x0040_0000_u64.to_le_bytes());
         put32(&mut data, 148, 512);
         put32(&mut data, 196, 16);
@@ -290,7 +328,11 @@ mod tests {
             put32(&mut data, 336 + index * 4, value);
         }
         if let Some((name, delay, address)) = import {
-            let directory = if delay { 13 } else { 1 };
+            let directory = if delay {
+                IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT
+            } else {
+                IMAGE_DIRECTORY_ENTRY_IMPORT
+            };
             put32(&mut data, 200 + directory * 8, 0x1000);
             put32(&mut data, 204 + directory * 8, if delay { 64 } else { 40 });
             if delay {
@@ -305,7 +347,7 @@ mod tests {
     }
 
     fn check(data: &[u8]) -> Result<()> {
-        verify(&mut Cursor::new(data), 0xaa64, true)
+        verify(&mut Cursor::new(data), IMAGE_FILE_MACHINE_ARM64.0, true)
     }
 
     #[test]
@@ -359,8 +401,11 @@ mod tests {
     fn wrong_machine_truncated_and_unmapped_tables_fail() -> Result<()> {
         let mut data = image(Some(("kernel32.dll", false, false)));
         assert!(check(&data[..100]).is_err());
-        assert!(verify(&mut Cursor::new(&data), 0x8664, false).is_err());
-        verify(&mut Cursor::new(&data), 0xaa64, false)?;
+        assert!(verify(&mut Cursor::new(&data), IMAGE_FILE_MACHINE_AMD64.0, false).is_err());
+        verify(&mut Cursor::new(&data), IMAGE_FILE_MACHINE_ARM64.0, false)?;
+        let mut amd64 = image(Some(("kernel32.dll", false, false)));
+        put16(&mut amd64, 68, IMAGE_FILE_MACHINE_AMD64.0);
+        verify(&mut Cursor::new(&amd64), IMAGE_FILE_MACHINE_AMD64.0, true)?;
         put32(&mut data, 208, 0x1300);
         assert!(check(&data).is_err());
         put32(&mut data, 208, 0x1000);

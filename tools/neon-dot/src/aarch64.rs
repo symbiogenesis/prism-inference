@@ -13475,34 +13475,18 @@ fn unpack_q2_16bytes(chunk16: &[u8; 16], lut: int8x16_t) -> [[int8x16_t; 2]; 2] 
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn unpack_sign_quant_block(
-    kind: super::scaled::SignQuantKind,
-    blk: &[u8],
-    lut: int8x16_t,
-) -> [[int8x16_t; 2]; 4] {
-    match kind {
-        super::scaled::SignQuantKind::Q1_0 => [
-            unpack_q1_group([blk[2], blk[3], blk[4], blk[5]]),
-            unpack_q1_group([blk[6], blk[7], blk[8], blk[9]]),
-            unpack_q1_group([blk[10], blk[11], blk[12], blk[13]]),
-            unpack_q1_group([blk[14], blk[15], blk[16], blk[17]]),
-        ],
-        super::scaled::SignQuantKind::Q2_0 => {
-            let mut arr = [0_u8; 16];
-            arr.copy_from_slice(&blk[2..18]);
-            let [g0, g1] = unpack_q2_16bytes(&arr, lut);
-            [g0, g1, g0, g1]
-        }
-        super::scaled::SignQuantKind::Pq2Odd => {
-            let mut a0 = [0_u8; 16];
-            let mut a1 = [0_u8; 16];
-            a0.copy_from_slice(&blk[2..18]);
-            a1.copy_from_slice(&blk[18..34]);
-            let [g0, g1] = unpack_q2_16bytes(&a0, lut);
-            let [g2, g3] = unpack_q2_16bytes(&a1, lut);
-            [g0, g1, g2, g3]
-        }
-    }
+fn unpack_q1_group_at(blk: &[u8], g: usize) -> [int8x16_t; 2] {
+    let base = 2 + g * 4;
+    unpack_q1_group([blk[base], blk[base + 1], blk[base + 2], blk[base + 3]])
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn unpack_q2_half_at(blk: &[u8], half: usize, lut: int8x16_t) -> [[int8x16_t; 2]; 2] {
+    let base = 2 + half * 16;
+    let mut arr = [0_u8; 16];
+    arr.copy_from_slice(&blk[base..base + 16]);
+    unpack_q2_16bytes(&arr, lut)
 }
 
 #[inline]
@@ -13592,17 +13576,73 @@ fn sign_quant_1row_sdot<A: super::Q8ActivationView>(
         if !row_scale.is_finite() {
             return None;
         }
-        let group_vecs = unpack_sign_quant_block(kind, blk, lut);
         let mut local = 0.0_f32;
-        for (g, act) in act_slice.iter().enumerate() {
-            let ah = act.values().as_chunks::<16>().0;
-            let [w0, w1] = group_vecs[g];
-            let int_dot = vaddvq_s32(sdot32_vec(w0, w1, load_s8x16(&ah[0]), load_s8x16(&ah[1])));
-            local += act.scale() * (int_dot as f32);
+        match kind {
+            super::scaled::SignQuantKind::Q1_0 => {
+                for (g, act) in act_slice.iter().enumerate() {
+                    let ah = act.values().as_chunks::<16>().0;
+                    let [w0, w1] = unpack_q1_group_at(blk, g);
+                    let int_dot =
+                        vaddvq_s32(sdot32_vec(w0, w1, load_s8x16(&ah[0]), load_s8x16(&ah[1])));
+                    local += act.scale() * (int_dot as f32);
+                }
+            }
+            super::scaled::SignQuantKind::Q2_0 | super::scaled::SignQuantKind::Pq2Odd => {
+                for half in 0..groups / 2 {
+                    let pair = unpack_q2_half_at(blk, half, lut);
+                    for (sub, act) in act_slice[half * 2..half * 2 + 2].iter().enumerate() {
+                        let ah = act.values().as_chunks::<16>().0;
+                        let [w0, w1] = pair[sub];
+                        let int_dot =
+                            vaddvq_s32(sdot32_vec(w0, w1, load_s8x16(&ah[0]), load_s8x16(&ah[1])));
+                        local += act.scale() * (int_dot as f32);
+                    }
+                }
+            }
         }
         sum += row_scale * local;
     }
     sum.is_finite().then_some([sum])
+}
+
+#[inline]
+#[target_feature(enable = "neon,dotprod")]
+fn sign_quant_4rows_block_sdot<A: super::Q8ActivationView>(
+    kind: super::scaled::SignQuantKind,
+    blocks: [&[u8]; 4],
+    act_slice: &[A],
+    lut: int8x16_t,
+) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::vdupq_n_f32;
+    let mut local = vdupq_n_f32(0.0);
+    match kind {
+        super::scaled::SignQuantKind::Q1_0 => {
+            for (g, act) in act_slice.iter().enumerate() {
+                local = sign_quant_quad_group_sdot(
+                    unpack_q1_group_at(blocks[0], g),
+                    unpack_q1_group_at(blocks[1], g),
+                    unpack_q1_group_at(blocks[2], g),
+                    unpack_q1_group_at(blocks[3], g),
+                    act,
+                    local,
+                );
+            }
+        }
+        super::scaled::SignQuantKind::Q2_0 | super::scaled::SignQuantKind::Pq2Odd => {
+            let halves = act_slice.len() / 2;
+            for half in 0..halves {
+                let u0 = unpack_q2_half_at(blocks[0], half, lut);
+                let u1 = unpack_q2_half_at(blocks[1], half, lut);
+                let u2 = unpack_q2_half_at(blocks[2], half, lut);
+                let u3 = unpack_q2_half_at(blocks[3], half, lut);
+                for (sub, act) in act_slice[half * 2..half * 2 + 2].iter().enumerate() {
+                    local =
+                        sign_quant_quad_group_sdot(u0[sub], u1[sub], u2[sub], u3[sub], act, local);
+                }
+            }
+        }
+    }
+    local
 }
 
 #[target_feature(enable = "neon,dotprod")]
@@ -13626,14 +13666,7 @@ fn sign_quant_4rows_sdot<A: super::Q8ActivationView>(
         ];
         let row_scales = widen_sign_quant_scales_x4(blocks)?;
         let act_slice = &activation[blk_idx * groups..(blk_idx + 1) * groups];
-        let u0 = unpack_sign_quant_block(kind, blocks[0], lut);
-        let u1 = unpack_sign_quant_block(kind, blocks[1], lut);
-        let u2 = unpack_sign_quant_block(kind, blocks[2], lut);
-        let u3 = unpack_sign_quant_block(kind, blocks[3], lut);
-        let mut local = vdupq_n_f32(0.0);
-        for (g, act) in act_slice.iter().enumerate() {
-            local = sign_quant_quad_group_sdot(u0[g], u1[g], u2[g], u3[g], act, local);
-        }
+        let local = sign_quant_4rows_block_sdot(kind, blocks, act_slice, lut);
         sum = f32x4_scale_step::<false>(sum, row_scales, local);
     }
     let mut out = [0.0_f32; 4];
@@ -13670,20 +13703,8 @@ fn sign_quant_8rows_sdot<A: super::Q8ActivationView>(
         let rs_lo = widen_sign_quant_scales_x4(blocks_lo)?;
         let rs_hi = widen_sign_quant_scales_x4(blocks_hi)?;
         let act_slice = &activation[blk_idx * groups..(blk_idx + 1) * groups];
-        let u0 = unpack_sign_quant_block(kind, blocks_lo[0], lut);
-        let u1 = unpack_sign_quant_block(kind, blocks_lo[1], lut);
-        let u2 = unpack_sign_quant_block(kind, blocks_lo[2], lut);
-        let u3 = unpack_sign_quant_block(kind, blocks_lo[3], lut);
-        let u4 = unpack_sign_quant_block(kind, blocks_hi[0], lut);
-        let u5 = unpack_sign_quant_block(kind, blocks_hi[1], lut);
-        let u6 = unpack_sign_quant_block(kind, blocks_hi[2], lut);
-        let u7 = unpack_sign_quant_block(kind, blocks_hi[3], lut);
-        let mut local_lo = vdupq_n_f32(0.0);
-        let mut local_hi = vdupq_n_f32(0.0);
-        for (g, act) in act_slice.iter().enumerate() {
-            local_lo = sign_quant_quad_group_sdot(u0[g], u1[g], u2[g], u3[g], act, local_lo);
-            local_hi = sign_quant_quad_group_sdot(u4[g], u5[g], u6[g], u7[g], act, local_hi);
-        }
+        let local_lo = sign_quant_4rows_block_sdot(kind, blocks_lo, act_slice, lut);
+        let local_hi = sign_quant_4rows_block_sdot(kind, blocks_hi, act_slice, lut);
         sum_lo = f32x4_scale_step::<false>(sum_lo, rs_lo, local_lo);
         sum_hi = f32x4_scale_step::<false>(sum_hi, rs_hi, local_hi);
     }
@@ -13723,22 +13744,10 @@ fn sign_quant_scaled_8x_n_sdot<const TOKENS: usize, A: super::Q8ActivationView>(
         ];
         let rs_lo = widen_sign_quant_scales_x4(blocks_lo)?;
         let rs_hi = widen_sign_quant_scales_x4(blocks_hi)?;
-        let u0 = unpack_sign_quant_block(kind, blocks_lo[0], lut);
-        let u1 = unpack_sign_quant_block(kind, blocks_lo[1], lut);
-        let u2 = unpack_sign_quant_block(kind, blocks_lo[2], lut);
-        let u3 = unpack_sign_quant_block(kind, blocks_lo[3], lut);
-        let u4 = unpack_sign_quant_block(kind, blocks_hi[0], lut);
-        let u5 = unpack_sign_quant_block(kind, blocks_hi[1], lut);
-        let u6 = unpack_sign_quant_block(kind, blocks_hi[2], lut);
-        let u7 = unpack_sign_quant_block(kind, blocks_hi[3], lut);
         for t in 0..TOKENS {
             let act_slice = &tokens[t][blk_idx * groups..(blk_idx + 1) * groups];
-            let mut local_lo = vdupq_n_f32(0.0);
-            let mut local_hi = vdupq_n_f32(0.0);
-            for (g, act) in act_slice.iter().enumerate() {
-                local_lo = sign_quant_quad_group_sdot(u0[g], u1[g], u2[g], u3[g], act, local_lo);
-                local_hi = sign_quant_quad_group_sdot(u4[g], u5[g], u6[g], u7[g], act, local_hi);
-            }
+            let local_lo = sign_quant_4rows_block_sdot(kind, blocks_lo, act_slice, lut);
+            let local_hi = sign_quant_4rows_block_sdot(kind, blocks_hi, act_slice, lut);
             acc_lo[t] = f32x4_scale_step::<false>(acc_lo[t], rs_lo, local_lo);
             acc_hi[t] = f32x4_scale_step::<false>(acc_hi[t], rs_hi, local_hi);
         }
@@ -13794,6 +13803,44 @@ fn store_sign_quant_i8mm_outputs<const PAIRS: usize, const HAS_ODD: bool>(
     Some(())
 }
 
+#[inline]
+#[target_feature(enable = "neon,i8mm")]
+fn sign_quant_i8mm_row_pair_step<
+    const PAIRS: usize,
+    const HAS_ODD: bool,
+    A: super::Q8ActivationView,
+>(
+    wp: [int8x16_t; 4],
+    q8_idx: usize,
+    rp: usize,
+    tokens: &[&[A]],
+    panels: Option<&[&[super::Q8I8mmPairBlock]]>,
+    local: &mut [[core::arch::aarch64::float32x4_t; 4]; PAIRS],
+    local_odd: &mut [core::arch::aarch64::float32x4_t; 4],
+) {
+    use core::arch::aarch64::vdupq_n_s8;
+    let zero_s32 = vdupq_n_s32(0);
+    let zero_s8 = vdupq_n_s8(0);
+    for p in 0..PAIRS {
+        let (a_planes, as_vec) = panels.map_or_else(
+            || q8_0_pair_load_token_planes(&tokens[2 * p][q8_idx], &tokens[2 * p + 1][q8_idx]),
+            |panel_slices| q8_0_pair_load_panel_planes(&panel_slices[p][q8_idx]),
+        );
+        local[p][rp] =
+            sign_quant_pair_smmla_local_step(wp, a_planes, as_vec, zero_s32, local[p][rp]);
+    }
+    if HAS_ODD {
+        let odd_act = &tokens[tokens.len() - 1][q8_idx];
+        let ah = odd_act.values().as_chunks::<16>().0;
+        let (a0, a1) = pair_s8_lo_hi(load_s8x16(&ah[0]), zero_s8);
+        let (a2, a3) = pair_s8_lo_hi(load_s8x16(&ah[1]), zero_s8);
+        let odd_planes = [a0, a1, a2, a3];
+        let scale_odd = load_f32x2_dup_neon(&[odd_act.scale(), 0.0]);
+        local_odd[rp] =
+            sign_quant_pair_smmla_local_step(wp, odd_planes, scale_odd, zero_s32, local_odd[rp]);
+    }
+}
+
 #[target_feature(enable = "neon,i8mm")]
 fn sign_quant_scaled_8x_n_i8mm<
     const PAIRS: usize,
@@ -13806,12 +13853,10 @@ fn sign_quant_scaled_8x_n_i8mm<
     panels: Option<&[&[super::Q8I8mmPairBlock]]>,
     out: &mut [[f32; 8]; 8],
 ) -> Option<()> {
-    use core::arch::aarch64::{vdupq_n_f32, vdupq_n_s8, vzip1q_f32, vzip2q_f32};
+    use core::arch::aarch64::{vdupq_n_f32, vzip1q_f32, vzip2q_f32};
     let (block_bytes, groups) = kind.layout();
     let weight_blocks = tokens[0].len() / groups;
     let lut = q2_sign_lut();
-    let zero_s32 = vdupq_n_s32(0);
-    let zero_s8 = vdupq_n_s8(0);
     let mut acc = [[vdupq_n_f32(0.0); 4]; PAIRS];
     let mut acc_odd = [vdupq_n_f32(0.0); 4];
 
@@ -13827,56 +13872,53 @@ fn sign_quant_scaled_8x_n_i8mm<
             vzip1q_f32(rs_hi, rs_hi),
             vzip2q_f32(rs_hi, rs_hi),
         ];
-        let unpacked: [[[int8x16_t; 2]; 4]; 8] = std::array::from_fn(|r| {
-            let blk = &rows[r][off..off + block_bytes];
-            unpack_sign_quant_block(kind, blk, lut)
-        });
         let mut local = [[vdupq_n_f32(0.0); 4]; PAIRS];
         let mut local_odd = [vdupq_n_f32(0.0); 4];
 
-        for g in 0..groups {
-            let q8_idx = blk_idx * groups + g;
-            let wp = [
-                pack_sign_quant_row_pair(unpacked[0][g], unpacked[1][g]),
-                pack_sign_quant_row_pair(unpacked[2][g], unpacked[3][g]),
-                pack_sign_quant_row_pair(unpacked[4][g], unpacked[5][g]),
-                pack_sign_quant_row_pair(unpacked[6][g], unpacked[7][g]),
-            ];
-            for p in 0..PAIRS {
-                let (a_planes, as_vec) = panels.map_or_else(
-                    || {
-                        q8_0_pair_load_token_planes(
-                            &tokens[2 * p][q8_idx],
-                            &tokens[2 * p + 1][q8_idx],
-                        )
-                    },
-                    |panel_slices| q8_0_pair_load_panel_planes(&panel_slices[p][q8_idx]),
-                );
-                for rp in 0..4 {
-                    local[p][rp] = sign_quant_pair_smmla_local_step(
-                        wp[rp],
-                        a_planes,
-                        as_vec,
-                        zero_s32,
-                        local[p][rp],
-                    );
+        match kind {
+            super::scaled::SignQuantKind::Q1_0 => {
+                for g in 0..groups {
+                    let q8_idx = blk_idx * groups + g;
+                    for rp in 0..4 {
+                        let r0 = &rows[2 * rp][off..off + block_bytes];
+                        let r1 = &rows[2 * rp + 1][off..off + block_bytes];
+                        let wp = pack_sign_quant_row_pair(
+                            unpack_q1_group_at(r0, g),
+                            unpack_q1_group_at(r1, g),
+                        );
+                        sign_quant_i8mm_row_pair_step::<PAIRS, HAS_ODD, A>(
+                            wp,
+                            q8_idx,
+                            rp,
+                            tokens,
+                            panels,
+                            &mut local,
+                            &mut local_odd,
+                        );
+                    }
                 }
             }
-            if HAS_ODD {
-                let odd_act = &tokens[tokens.len() - 1][q8_idx];
-                let ah = odd_act.values().as_chunks::<16>().0;
-                let (a0, a1) = pair_s8_lo_hi(load_s8x16(&ah[0]), zero_s8);
-                let (a2, a3) = pair_s8_lo_hi(load_s8x16(&ah[1]), zero_s8);
-                let odd_planes = [a0, a1, a2, a3];
-                let scale_odd = load_f32x2_dup_neon(&[odd_act.scale(), 0.0]);
-                for rp in 0..4 {
-                    local_odd[rp] = sign_quant_pair_smmla_local_step(
-                        wp[rp],
-                        odd_planes,
-                        scale_odd,
-                        zero_s32,
-                        local_odd[rp],
-                    );
+            super::scaled::SignQuantKind::Q2_0 | super::scaled::SignQuantKind::Pq2Odd => {
+                for half in 0..groups / 2 {
+                    for rp in 0..4 {
+                        let r0 = &rows[2 * rp][off..off + block_bytes];
+                        let r1 = &rows[2 * rp + 1][off..off + block_bytes];
+                        let u0 = unpack_q2_half_at(r0, half, lut);
+                        let u1 = unpack_q2_half_at(r1, half, lut);
+                        for sub in 0..2 {
+                            let q8_idx = blk_idx * groups + half * 2 + sub;
+                            let wp = pack_sign_quant_row_pair(u0[sub], u1[sub]);
+                            sign_quant_i8mm_row_pair_step::<PAIRS, HAS_ODD, A>(
+                                wp,
+                                q8_idx,
+                                rp,
+                                tokens,
+                                panels,
+                                &mut local,
+                                &mut local_odd,
+                            );
+                        }
+                    }
                 }
             }
         }

@@ -18022,13 +18022,16 @@ pub fn lora_b_accum_batched_f32() -> Vec<u32> {
 
 /// Emits GPU in-place unit-direction residual output projection SPIR-V 1.6 words.
 ///
-/// Computes `y[row, :] -= alpha * dot(y[row, :], d) * d`, with optional exact L2 norm preservation.
+/// Computes `y[row, :] -= alpha * excess * d`, where `excess = max(0.0, (y . d) - threshold)`
+/// when `threshold_enabled != 0` (leaving `y` bit-exact untouched when `y . d <= threshold`),
+/// or `excess = y . d` when `threshold_enabled == 0`, with optional exact L2 norm preservation.
 /// Bindings: `0` read-write `y` (`f32`, `[rows, dim]`), `1` read-only `d` (`f32`, `[dim]`).
-/// Push constants (`4 × u32`): `[dim, alpha_bits, norm_preserving_flag, d_norm_sq_bits]`.
+/// Push constants (`6 × u32`):
+/// `[dim, alpha_bits, norm_preserving_flag, d_norm_sq_bits, threshold_bits, threshold_enabled]`.
 /// Dispatch: `(1, rows, 1)`.
 #[must_use]
 pub fn residual_project_f32_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
-    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 4);
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 6);
     let push_var = push_var.unwrap_or(0);
     let y_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadWrite);
     let d_buf = b.storage_buffer(1, ElemType::F32, AccessMode::ReadOnly);
@@ -18044,8 +18047,11 @@ pub fn residual_project_f32_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32
     let alpha_bits = b.load_push(push_var, 1);
     let np_flag = b.load_push(push_var, 2);
     let d_norm_sq_bits = b.load_push(push_var, 3);
+    let threshold_bits = b.load_push(push_var, 4);
+    let threshold_enabled = b.load_push(push_var, 5);
     let alpha = b.bitcast(b.f32_t, alpha_bits);
     let d_norm_sq = b.bitcast(b.f32_t, d_norm_sq_bits);
+    let threshold = b.bitcast(b.f32_t, threshold_bits);
 
     let c0 = b.const_u32(0);
     let c64 = b.const_u32(WORKGROUP_X);
@@ -18081,39 +18087,320 @@ pub fn residual_project_f32_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32
         let dot_yd = emit_wg_reduce_64_val(b, wg_dot, lid, dot_partial, false);
         let norm_sq_before = emit_wg_reduce_64_val(b, wg_nsq, lid, nsq_partial, false);
 
-        let coeff = b.fmul_nc(alpha, dot_yd);
-        let rescale_var = b.local_f32_var();
-        b.store_var(rescale_var, f_one);
+        let want_thresh = b.u_ne(threshold_enabled, c0);
+        let want_unthresh = b.u_eq(threshold_enabled, c0);
+        let diff_tau = b.fsub_nc(dot_yd, threshold);
+        let clamped_excess = b.f_max(f_zero, diff_tau);
+        let excess = b.select(b.f32_t, want_thresh, clamped_excess, dot_yd);
+        let above_tau = b.f_gt(dot_yd, threshold);
+        let should_apply = b.logical_or(want_unthresh, above_tau);
 
-        let want_np = b.u_ne(np_flag, c0);
-        b.emit_if(want_np, |b| {
-            let dot_sq = b.fmul_nc(dot_yd, dot_yd);
-            let two_a = b.fmul_nc(f_two, alpha);
-            let sub_term = b.fmul_nc(two_a, dot_sq);
-            let aa = b.fmul_nc(alpha, alpha);
-            let aa_dot_sq = b.fmul_nc(aa, dot_sq);
-            let add_term = b.fmul_nc(aa_dot_sq, d_norm_sq);
-            let rem = b.fsub_nc(norm_sq_before, sub_term);
-            let norm_sq_after = b.fadd_nc(rem, add_term);
-            let after_ok = b.f_gt(norm_sq_after, f_floor);
-            let before_ok = b.f_gt(norm_sq_before, f_zero);
-            let both_ok = b.logical_and(after_ok, before_ok);
-            b.emit_if(both_ok, |b| {
-                let ratio = b.fdiv(norm_sq_before, norm_sq_after);
-                let rs = b.f_sqrt(ratio);
-                b.store_var(rescale_var, rs);
+        b.emit_if(should_apply, |b| {
+            let coeff = b.fmul_nc(alpha, excess);
+            let rescale_var = b.local_f32_var();
+            b.store_var(rescale_var, f_one);
+
+            let want_np = b.u_ne(np_flag, c0);
+            b.emit_if(want_np, |b| {
+                let two_c = b.fmul_nc(f_two, coeff);
+                let sub_term = b.fmul_nc(two_c, dot_yd);
+                let cc = b.fmul_nc(coeff, coeff);
+                let add_term = b.fmul_nc(cc, d_norm_sq);
+                let rem = b.fsub_nc(norm_sq_before, sub_term);
+                let norm_sq_after = b.fadd_nc(rem, add_term);
+                let after_ok = b.f_gt(norm_sq_after, f_floor);
+                let before_ok = b.f_gt(norm_sq_before, f_zero);
+                let both_ok = b.logical_and(after_ok, before_ok);
+                b.emit_if(both_ok, |b| {
+                    let ratio = b.fdiv(norm_sq_before, norm_sq_after);
+                    let rs = b.f_sqrt(ratio);
+                    b.store_var(rescale_var, rs);
+                });
+            });
+
+            let rescale = b.load_var_f32(rescale_var);
+            b.emit_for_range(lid, dim, c64, |b, i| {
+                let idx = b.uadd(base, i);
+                let yv = b.load_sb_f32(y_buf, idx);
+                let dv = b.load_sb_f32(d_buf, i);
+                let sub = b.fmul_nc(coeff, dv);
+                let diff = b.fsub_nc(yv, sub);
+                let updated = b.fmul_nc(diff, rescale);
+                b.store_sb_f32(y_buf, idx, updated);
             });
         });
+    });
 
-        let rescale = b.load_var_f32(rescale_var);
-        b.emit_for_range(lid, dim, c64, |b, i| {
-            let idx = b.uadd(base, i);
-            let yv = b.load_sb_f32(y_buf, idx);
-            let dv = b.load_sb_f32(d_buf, i);
-            let sub = b.fmul_nc(coeff, dv);
-            let diff = b.fsub_nc(yv, sub);
-            let updated = b.fmul_nc(diff, rescale);
-            b.store_sb_f32(y_buf, idx, updated);
+    b.finish()
+}
+
+/// Emits GPU in-place `SB2STR02` v2 multi-direction CAST-gated half-space residual steering SPIR-V 1.6 words.
+///
+/// Mirrors `ResidualSteeringBundle::apply_layer_in_place`:
+/// - Optional CAST gate (`flags & 4`): computes `g = y . cast_buf`; skips write if `g <= cast_threshold`.
+/// - Simultaneous multi-direction steering (`rank in 1..=4`): computes `dot_j = y . basis[j, :]`
+///   and `coeff_j = global_alpha * alpha_j * excess_j`, where `excess_j = max(0.0, dot_j - tau_j)`
+///   when `flags & 1 != 0` (`rectified_half_space`) or `dot_j` otherwise.
+/// - Skips touching `y` when all coefficients evaluate to `0.0`.
+/// - Applies `y[row, i] -= sum_j coeff_j * basis[j, i]`, and when `flags & 2 != 0` (`norm_preserving`),
+///   rescales `y[row, :]` by `sqrt(norm_sq_before / norm_sq_after)` if `norm_sq_after > 1e-24 && norm_sq_before > 0.0`.
+///
+/// Bindings: `0` read-write `y_buf` (`f32`, `[rows, dim]`), `1` read-only `basis_buf` (`f32`, `[rank, dim]`),
+/// `2` read-only `cast_buf` (`f32`, `[dim]`).
+/// Push constants (`13 × u32`): `[dim, rank, flags, cast_threshold_bits, global_alpha_bits, alpha_0..3_bits, threshold_0..3_bits]`.
+/// Dispatch: `(1, rows, 1)`.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Single self-contained v2 multi-direction CAST-gated half-space steering SPIR-V kernel."
+)]
+pub fn residual_steer_v2_f32_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 13);
+    let push_var = push_var.unwrap_or(0);
+    let y_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadWrite);
+    let basis_buf = b.storage_buffer(1, ElemType::F32, AccessMode::ReadOnly);
+    let cast_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadOnly);
+
+    let wg_cast = (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(WORKGROUP_X));
+    let wg_dots = [
+        (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(WORKGROUP_X)),
+        (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(WORKGROUP_X)),
+        (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(WORKGROUP_X)),
+        (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(WORKGROUP_X)),
+    ];
+    let wg_nsq_before = (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(WORKGROUP_X));
+    let wg_nsq_after = (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(WORKGROUP_X));
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lid = b.load_input_component(lid_vec, 0);
+    let row = b.load_input_component(wid_vec, 1);
+
+    let dim = b.load_push(push_var, 0);
+    let rank = b.load_push(push_var, 1);
+    let flags = b.load_push(push_var, 2);
+    let cast_threshold_bits = b.load_push(push_var, 3);
+    let global_alpha_bits = b.load_push(push_var, 4);
+    let alpha_bits = [
+        b.load_push(push_var, 5),
+        b.load_push(push_var, 6),
+        b.load_push(push_var, 7),
+        b.load_push(push_var, 8),
+    ];
+    let tau_bits = [
+        b.load_push(push_var, 9),
+        b.load_push(push_var, 10),
+        b.load_push(push_var, 11),
+        b.load_push(push_var, 12),
+    ];
+    let f32_t = b.f32_t;
+    let u32_t = b.u32_t;
+    let alphas = [
+        b.bitcast(f32_t, alpha_bits[0]),
+        b.bitcast(f32_t, alpha_bits[1]),
+        b.bitcast(f32_t, alpha_bits[2]),
+        b.bitcast(f32_t, alpha_bits[3]),
+    ];
+    let taus = [
+        b.bitcast(f32_t, tau_bits[0]),
+        b.bitcast(f32_t, tau_bits[1]),
+        b.bitcast(f32_t, tau_bits[2]),
+        b.bitcast(f32_t, tau_bits[3]),
+    ];
+    let cast_threshold = b.bitcast(f32_t, cast_threshold_bits);
+    let global_alpha = b.bitcast(f32_t, global_alpha_bits);
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c4 = b.const_u32(4);
+    let c5 = b.const_u32(5);
+    let c64 = b.const_u32(WORKGROUP_X);
+    let f_zero = b.const_f32(0.0);
+    let f_floor = b.const_f32(1e-24);
+
+    let dim_ok = b.u_ne(dim, c0);
+    let rank_at_least_1 = b.u_ge(rank, c1);
+    let rank_at_most_4 = b.u_lt(rank, c5);
+    let rank_ok = b.logical_and(rank_at_least_1, rank_at_most_4);
+    let alpha_pos = b.f_gt(global_alpha, f_zero);
+    let dim_rank_ok = b.logical_and(dim_ok, rank_ok);
+    let run_ok = b.logical_and(dim_rank_ok, alpha_pos);
+
+    b.emit_if(run_ok, |b| {
+        let base = b.umul(row, dim);
+        let cast_pass_var = b.local_u32_var();
+        let cast_acc_var = b.local_f32_var();
+        b.store_var(cast_pass_var, c1);
+
+        let cast_flag_bits = b.uand(flags, c4);
+        let has_cast = b.u_ne(cast_flag_bits, c0);
+        b.emit_if(has_cast, |b| {
+            b.store_var(cast_acc_var, f_zero);
+            b.emit_for_range(lid, dim, c64, |b, i| {
+                let idx = b.uadd(base, i);
+                let yv = b.load_sb_f32(y_buf, idx);
+                let cv = b.load_sb_f32(cast_buf, i);
+                let prod = b.fmul_nc(yv, cv);
+                let prev = b.load_var_f32(cast_acc_var);
+                let next = b.fadd_nc(prev, prod);
+                b.store_var(cast_acc_var, next);
+            });
+            let cast_partial = b.load_var_f32(cast_acc_var);
+            let cast_dot = emit_wg_reduce_64_val(b, wg_cast, lid, cast_partial, false);
+            let cast_ok = b.f_gt(cast_dot, cast_threshold);
+            let cast_flag = b.select(u32_t, cast_ok, c1, c0);
+            b.store_var(cast_pass_var, cast_flag);
+        });
+
+        let cast_gate_open = b.load_var_u32(cast_pass_var);
+        let cast_passed = b.u_ne(cast_gate_open, c0);
+        b.emit_if(cast_passed, |b| {
+            let rect_bits = b.uand(flags, c1);
+            let is_rectified = b.u_ne(rect_bits, c0);
+            let np_bits = b.uand(flags, c2);
+            let want_np = b.u_ne(np_bits, c0);
+
+            let dot_vars = [
+                b.local_f32_var(),
+                b.local_f32_var(),
+                b.local_f32_var(),
+                b.local_f32_var(),
+            ];
+            let coeff_vars = [
+                b.local_f32_var(),
+                b.local_f32_var(),
+                b.local_f32_var(),
+                b.local_f32_var(),
+            ];
+            let nsq_before_var = b.local_f32_var();
+            let nsq_before_reduced_var = b.local_f32_var();
+            let nsq_after_var = b.local_f32_var();
+            let delta_var = b.local_f32_var();
+
+            for j in 0..4 {
+                b.store_var(dot_vars[j], f_zero);
+                b.store_var(coeff_vars[j], f_zero);
+            }
+            b.store_var(nsq_before_var, f_zero);
+            b.store_var(nsq_before_reduced_var, f_zero);
+
+            b.emit_for_range(lid, dim, c64, |b, i| {
+                let idx = b.uadd(base, i);
+                let yv = b.load_sb_f32(y_buf, idx);
+                b.emit_if(want_np, |b| {
+                    let yy = b.fmul_nc(yv, yv);
+                    let prev_n = b.load_var_f32(nsq_before_var);
+                    let next_n = b.fadd_nc(prev_n, yy);
+                    b.store_var(nsq_before_var, next_n);
+                });
+                for (j, &dot_var) in dot_vars.iter().enumerate() {
+                    let j_const = b.const_u32(u32::try_from(j).unwrap_or(0));
+                    let j_active = b.u_lt(j_const, rank);
+                    b.emit_if(j_active, |b| {
+                        let basis_row = b.umul(j_const, dim);
+                        let b_idx = b.uadd(basis_row, i);
+                        let dv = b.load_sb_f32(basis_buf, b_idx);
+                        let yd = b.fmul_nc(yv, dv);
+                        let prev_d = b.load_var_f32(dot_var);
+                        let next_d = b.fadd_nc(prev_d, yd);
+                        b.store_var(dot_var, next_d);
+                    });
+                }
+            });
+
+            for j in 0..4 {
+                let j_const = b.const_u32(u32::try_from(j).unwrap_or(0));
+                let j_active = b.u_lt(j_const, rank);
+                b.emit_if(j_active, |b| {
+                    let dot_partial = b.load_var_f32(dot_vars[j]);
+                    let dot_j = emit_wg_reduce_64_val(b, wg_dots[j], lid, dot_partial, false);
+                    let scaled_alpha_j = b.fmul_nc(global_alpha, alphas[j]);
+                    let gt_tau = b.f_gt(dot_j, taus[j]);
+                    let diff_tau = b.fsub_nc(dot_j, taus[j]);
+                    let excess_j = b.f_max(f_zero, diff_tau);
+                    let rect_coeff = b.fmul_nc(scaled_alpha_j, excess_j);
+                    let rect_gated = b.select(f32_t, gt_tau, rect_coeff, f_zero);
+                    let lin_coeff = b.fmul_nc(scaled_alpha_j, dot_j);
+                    let coeff_j = b.select(f32_t, is_rectified, rect_gated, lin_coeff);
+                    b.store_var(coeff_vars[j], coeff_j);
+                });
+            }
+
+            b.emit_if(want_np, |b| {
+                let nsq_partial = b.load_var_f32(nsq_before_var);
+                let nsq_before = emit_wg_reduce_64_val(b, wg_nsq_before, lid, nsq_partial, false);
+                b.store_var(nsq_before_reduced_var, nsq_before);
+            });
+
+            let c0_loaded = b.load_var_f32(coeff_vars[0]);
+            let c1_loaded = b.load_var_f32(coeff_vars[1]);
+            let c2_loaded = b.load_var_f32(coeff_vars[2]);
+            let c3_loaded = b.load_var_f32(coeff_vars[3]);
+            let abs0 = b.f_abs(c0_loaded);
+            let abs1 = b.f_abs(c1_loaded);
+            let abs2 = b.f_abs(c2_loaded);
+            let abs3 = b.f_abs(c3_loaded);
+            let nz0 = b.f_gt(abs0, f_zero);
+            let nz1 = b.f_gt(abs1, f_zero);
+            let nz2 = b.f_gt(abs2, f_zero);
+            let nz3 = b.f_gt(abs3, f_zero);
+            let low_pair_nonzero = b.logical_or(nz0, nz1);
+            let high_pair_nonzero = b.logical_or(nz2, nz3);
+            let any_nonzero = b.logical_or(low_pair_nonzero, high_pair_nonzero);
+
+            b.emit_if(any_nonzero, |b| {
+                let active_coeffs = [c0_loaded, c1_loaded, c2_loaded, c3_loaded];
+                b.store_var(nsq_after_var, f_zero);
+
+                b.emit_for_range(lid, dim, c64, |b, i| {
+                    b.store_var(delta_var, f_zero);
+                    for (j, &c_val) in active_coeffs.iter().enumerate() {
+                        let j_const = b.const_u32(u32::try_from(j).unwrap_or(0));
+                        let j_active = b.u_lt(j_const, rank);
+                        b.emit_if(j_active, |b| {
+                            let basis_row = b.umul(j_const, dim);
+                            let b_idx = b.uadd(basis_row, i);
+                            let dv = b.load_sb_f32(basis_buf, b_idx);
+                            let term = b.fmul_nc(c_val, dv);
+                            let prev_delta = b.load_var_f32(delta_var);
+                            let next_delta = b.fadd_nc(prev_delta, term);
+                            b.store_var(delta_var, next_delta);
+                        });
+                    }
+                    let idx = b.uadd(base, i);
+                    let yv = b.load_sb_f32(y_buf, idx);
+                    let delta = b.load_var_f32(delta_var);
+                    let updated = b.fsub_nc(yv, delta);
+                    b.store_sb_f32(y_buf, idx, updated);
+                    b.emit_if(want_np, |b| {
+                        let uu = b.fmul_nc(updated, updated);
+                        let prev_a = b.load_var_f32(nsq_after_var);
+                        let next_a = b.fadd_nc(prev_a, uu);
+                        b.store_var(nsq_after_var, next_a);
+                    });
+                });
+
+                b.emit_if(want_np, |b| {
+                    let nsq_after_partial = b.load_var_f32(nsq_after_var);
+                    let nsq_after =
+                        emit_wg_reduce_64_val(b, wg_nsq_after, lid, nsq_after_partial, false);
+                    let nsq_before = b.load_var_f32(nsq_before_reduced_var);
+                    let after_ok = b.f_gt(nsq_after, f_floor);
+                    let before_ok = b.f_gt(nsq_before, f_zero);
+                    let do_rescale = b.logical_and(after_ok, before_ok);
+                    b.emit_if(do_rescale, |b| {
+                        let ratio = b.fdiv(nsq_before, nsq_after);
+                        let rescale = b.f_sqrt(ratio);
+                        b.emit_for_range(lid, dim, c64, |b, i| {
+                            let idx = b.uadd(base, i);
+                            let yv = b.load_sb_f32(y_buf, idx);
+                            let rescaled = b.fmul_nc(yv, rescale);
+                            b.store_sb_f32(y_buf, idx, rescaled);
+                        });
+                    });
+                });
+            });
         });
     });
 
@@ -21255,6 +21542,27 @@ mod tests {
         assert_ne!(shader_digest(&no_sub)?, shader_digest(&with_sub)?);
         assert_eq!(count_opcode(&no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR), 0);
         assert!(count_opcode(&with_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
+        assert!(count_opcode(&no_sub, OP_SELECT) > 0);
+        assert!(count_opcode(&no_sub, OP_F_ORD_GREATER_THAN) > 0);
+        assert!(count_opcode(&no_sub, OP_EXT_INST) > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn residual_steer_v2_f32_emits_valid_spirv_variants() -> Result<(), Error> {
+        let no_sub = residual_steer_v2_f32_with_subgroup(false);
+        let with_sub = residual_steer_v2_f32_with_subgroup(true);
+        assert_valid_spirv_structure(&no_sub, Some(false));
+        assert_valid_spirv_structure(&with_sub, Some(false));
+        assert_eq!(extract_local_size(&no_sub)?, [WORKGROUP_X, 1, 1]);
+        assert_eq!(extract_local_size(&with_sub)?, [WORKGROUP_X, 1, 1]);
+        assert_ne!(shader_digest(&no_sub)?, shader_digest(&with_sub)?);
+        assert_eq!(count_opcode(&no_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR), 0);
+        assert!(count_opcode(&with_sub, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR) > 0);
+        let (f32_lens_no_sub, _, _, _) = workgroup_array_lens_by_elem(&no_sub);
+        let (f32_lens_with_sub, _, _, _) = workgroup_array_lens_by_elem(&with_sub);
+        assert_eq!(f32_lens_no_sub, vec![WORKGROUP_X; 7]);
+        assert_eq!(f32_lens_with_sub, Vec::<u32>::new());
         Ok(())
     }
 

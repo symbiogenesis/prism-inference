@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "bonsai-gguf"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "bonsai-native-hash",
  "bonsai-ternary",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "bonsai-native-hash"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "sha2",
  "windows-sys",
@@ -155,7 +155,7 @@ version = "0.1.18"
 [[package]]
 name = "bonsai-windows-credentials"
 version = "0.1.14"
-source = "git+https://github.com/symbiogenesis/SnapdragonBonsaiRunner?rev=cc5fa85a30e8d351e1d1f6a2cc24ad69dec3c7e3#cc5fa85a30e8d351e1d1f6a2cc24ad69dec3c7e3"
+source = "git+https://github.com/symbiogenesis/SnapdragonBonsaiRunner?rev=4d5a962f5d2d933ee01742df727474378e8fb4a6#4d5a962f5d2d933ee01742df727474378e8fb4a6"
 dependencies = [
  "bonsai-native-hash",
  "hex",
@@ -167,7 +167,7 @@ dependencies = [
 [[package]]
 name = "bonsai-windows-process"
 version = "0.1.12"
-source = "git+https://github.com/symbiogenesis/SnapdragonBonsaiRunner?rev=cc5fa85a30e8d351e1d1f6a2cc24ad69dec3c7e3#cc5fa85a30e8d351e1d1f6a2cc24ad69dec3c7e3"
+source = "git+https://github.com/symbiogenesis/SnapdragonBonsaiRunner?rev=4d5a962f5d2d933ee01742df727474378e8fb4a6#4d5a962f5d2d933ee01742df727474378e8fb4a6"
 dependencies = [
  "hex",
  "tracelogging",
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "prism-inference"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "aho-corasick",
  "base64ct",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "prism-inference-server"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "bonsai-adreno-vulkan",
  "bonsai-hexagon-native",

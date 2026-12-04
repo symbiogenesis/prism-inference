@@ -229,7 +229,95 @@ fn registry_index_has_version(package: &Package, cargo_home: &Path) -> Result<bo
     Ok(existing)
 }
 
-fn verify_registry_source(package: &Package, cargo_home: &Path, revision: &str) -> Result<()> {
+fn is_valid_sha(sha: &str) -> bool {
+    sha.len() == 40
+        && sha
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn verify_git_unchanged_since(
+    root: &Path,
+    package: &Package,
+    published_sha: &str,
+    revision: &str,
+    require_exact_revision: bool,
+) -> Result<()> {
+    let spec = format!("{}@{}", package.name, package.version);
+    if published_sha == revision {
+        return Ok(());
+    }
+    if require_exact_revision || package.source_path.is_empty() || !is_valid_sha(published_sha) {
+        return Err(format!(
+            "Registry source for {spec} ({published_sha}) does not match Prism {revision}."
+        ));
+    }
+    let ancestor = capture_command(
+        unauthenticated_command("git", root)
+            .args(["merge-base", "--is-ancestor", published_sha, revision]),
+    )?;
+    if !ancestor.status.success() {
+        return Err(format!(
+            "Published {spec} ({published_sha}) is not an ancestor of Prism {revision}."
+        ));
+    }
+    let diff = capture_command(
+        unauthenticated_command("git", root).args([
+            "diff",
+            "--quiet",
+            published_sha,
+            revision,
+            "--",
+            &package.source_path,
+        ]),
+    )?;
+    match diff.status.code() {
+        Some(0) => Ok(()),
+        Some(1) => Err(format!(
+            "{spec} changed in {} between {published_sha} and {revision}; bump its version before publishing.",
+            package.source_path
+        )),
+        _ => Err(format!(
+            "Could not diff {} between {published_sha} and {revision}: {}",
+            package.source_path,
+            String::from_utf8_lossy(&diff.stderr).trim_end(),
+        )),
+    }
+}
+
+fn validate_provenance_metadata(
+    root: &Path,
+    package: &Package,
+    metadata: &Value,
+    revision: &str,
+    require_exact_revision: bool,
+) -> Result<()> {
+    let spec = format!("{}@{}", package.name, package.version);
+    let git = &metadata["git"];
+    let Some(published_sha) = git["sha1"].as_str() else {
+        return Err(format!(
+            "Registry source for {spec} is missing git.sha1 provenance."
+        ));
+    };
+    if git
+        .get("dirty")
+        .is_some_and(|dirty| dirty.as_bool() != Some(false))
+        || metadata["path_in_vcs"].as_str() != Some(&package.source_path)
+    {
+        return Err(format!(
+            "Registry source for {spec} does not match clean VCS path for Prism {revision}."
+        ));
+    }
+    verify_git_unchanged_since(root, package, published_sha, revision, require_exact_revision)
+}
+
+fn verify_registry_source(
+    root: &Path,
+    package: &Package,
+    cargo_home: &Path,
+    revision: &str,
+    require_exact_revision: bool,
+) -> Result<()> {
     let spec = format!("{}@{}", package.name, package.version);
     let readback = cargo_home.join("prism-readback").join(&package.name);
     fs::create_dir_all(&readback).map_err(|error| format!("{}: {error}", readback.display()))?;
@@ -268,20 +356,14 @@ fn verify_registry_source(package: &Package, cargo_home: &Path, revision: &str) 
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(format!("Could not read {}: {error}", path.display())),
         };
-        let metadata: Value =
-            serde_json::from_slice(&provenance).map_err(|error| error.to_string())?;
-        let git = &metadata["git"];
-        if found
-            || git["sha1"].as_str() != Some(revision)
-            || git
-                .get("dirty")
-                .is_some_and(|dirty| dirty.as_bool() != Some(false))
-            || metadata["path_in_vcs"].as_str() != Some(&package.source_path)
-        {
+        if found {
             return Err(format!(
-                "Registry source for {spec} does not uniquely match clean Prism {revision}."
+                "Registry source for {spec} unpacked multiple .cargo_vcs_info.json receipts."
             ));
         }
+        let metadata: Value =
+            serde_json::from_slice(&provenance).map_err(|error| error.to_string())?;
+        validate_provenance_metadata(root, package, &metadata, revision, require_exact_revision)?;
         found = true;
     }
     if !found {
@@ -336,10 +418,11 @@ fn publish(root: &Path, packages: &[&Package]) -> Result<()> {
 }
 
 fn verify_registry_and_find_pending<'a>(
+    root: &Path,
     packages: &[&'a Package],
     cargo_home: &Path,
     revision: &str,
-    just_published: bool,
+    just_published_names: Option<&BTreeSet<String>>,
 ) -> Result<Vec<&'a Package>> {
     let mut missing = Vec::new();
     for batch in packages.chunks(READBACK_PARALLELISM) {
@@ -348,8 +431,10 @@ fn verify_registry_and_find_pending<'a>(
                 .iter()
                 .map(|&package| {
                     scope.spawn(move || {
+                        let poll_new = just_published_names
+                            .is_some_and(|names| names.contains(&package.name));
                         let mut visible = registry_index_has_version(package, cargo_home)?;
-                        if just_published {
+                        if poll_new {
                             for delay in [2, 4] {
                                 if visible {
                                     break;
@@ -365,7 +450,14 @@ fn verify_registry_and_find_pending<'a>(
                             }
                         }
                         if visible {
-                            verify_registry_source(package, cargo_home, revision)?;
+                            let require_exact = package.source_path.is_empty() || poll_new;
+                            verify_registry_source(
+                                root,
+                                package,
+                                cargo_home,
+                                revision,
+                                require_exact,
+                            )?;
                         }
                         Ok((package, visible))
                     })
@@ -467,7 +559,7 @@ fn run() -> Result<()> {
     match phase.as_str() {
         "verify" => {
             let missing =
-                verify_registry_and_find_pending(&packages, &cargo_home, &revision, false)?;
+                verify_registry_and_find_pending(&root, &packages, &cargo_home, &revision, None)?;
             verify_packages(&root, &missing)?;
             ensure_clean_release_source(&root, &revision)?;
             let bytes = serde_json::to_vec(&verification_receipt(
@@ -485,9 +577,16 @@ fn run() -> Result<()> {
             let receipt = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
             let missing =
                 read_verified_publish_selection(&receipt, &revision, &version, &packages)?;
+            let just_published_names: BTreeSet<String> =
+                missing.iter().map(|package| package.name.clone()).collect();
             let upload = publish(&root, &missing);
-            let readback =
-                verify_registry_and_find_pending(&packages, &cargo_home, &revision, true);
+            let readback = verify_registry_and_find_pending(
+                &root,
+                &packages,
+                &cargo_home,
+                &revision,
+                Some(&just_published_names),
+            );
             match (upload, readback) {
                 (Ok(()), Ok(_)) => Ok(()),
                 (Err(error), Ok(_)) => writeln!(
@@ -557,6 +656,67 @@ mod tests {
             read_verified_publish_selection(&tampered, &revision, &root.version, &packages)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn provenance_allows_unchanged_ancestor_helper_and_rejects_modified() -> Result<()> {
+        let temp = env::temp_dir().join(format!(
+            "prism-publish-crates-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(temp.join("tools/ternary")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(temp.join("other")).map_err(|e| e.to_string())?;
+
+        let git = |args: &[&str]| -> Result<String> {
+            capture_stdout("git", args, &temp)
+        };
+        git(&["init"])?;
+        git(&["config", "user.name", "Test"])?;
+        git(&["config", "user.email", "test@example.com"])?;
+        fs::write(temp.join("tools/ternary/lib.rs"), "pub fn v1() {}\n")
+            .map_err(|e| e.to_string())?;
+        fs::write(temp.join("other/lib.rs"), "pub fn o1() {}\n").map_err(|e| e.to_string())?;
+        git(&["add", "."])?;
+        git(&["commit", "-m", "init"])?;
+        let c1 = git(&["rev-parse", "HEAD"])?.trim().to_owned();
+
+        fs::write(temp.join("other/lib.rs"), "pub fn o2() {}\n").map_err(|e| e.to_string())?;
+        git(&["add", "."])?;
+        git(&["commit", "-m", "unrelated"])?;
+        let c2 = git(&["rev-parse", "HEAD"])?.trim().to_owned();
+
+        fs::write(temp.join("tools/ternary/lib.rs"), "pub fn v2() {}\n")
+            .map_err(|e| e.to_string())?;
+        git(&["add", "."])?;
+        git(&["commit", "-m", "modify ternary"])?;
+        let c3 = git(&["rev-parse", "HEAD"])?.trim().to_owned();
+
+        let helper = Package {
+            name: "bonsai-ternary".into(),
+            version: "0.1.18".into(),
+            source_path: "tools/ternary".into(),
+        };
+        let root_pkg = Package {
+            name: "prism-inference".into(),
+            version: "0.1.50".into(),
+            source_path: String::new(),
+        };
+        let c1_meta = serde_json::json!({
+            "git": { "sha1": c1, "dirty": false },
+            "path_in_vcs": "tools/ternary"
+        });
+        validate_provenance_metadata(&temp, &helper, &c1_meta, &c2, false)?;
+        assert!(validate_provenance_metadata(&temp, &helper, &c1_meta, &c2, true).is_err());
+        assert!(validate_provenance_metadata(&temp, &helper, &c1_meta, &c3, false).is_err());
+
+        let root_meta = serde_json::json!({
+            "git": { "sha1": c1, "dirty": false },
+            "path_in_vcs": ""
+        });
+        assert!(validate_provenance_metadata(&temp, &root_pkg, &root_meta, &c2, false).is_err());
+        let _ = fs::remove_dir_all(&temp);
         Ok(())
     }
 }

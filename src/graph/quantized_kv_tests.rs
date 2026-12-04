@@ -2507,3 +2507,41 @@ fn causal_balanced_scratch_reserves_before_refilling_growing_tiles() -> Result<(
     assert!(scratch.ordered.capacity() >= needed);
     Ok(())
 }
+
+#[test]
+fn causal_balanced_schedule_reuses_only_exact_geometry() -> Result<()> {
+    let mut scratch = CausalScheduleScratch::default();
+    let cases = [
+        (16, 13, 4, 1536, 8),
+        (17, 13, 4, 1536, 8),
+        (17, 14, 4, 1536, 8),
+        (17, 14, 3, 1536, 8),
+        (17, 14, 3, 768, 8),
+        (17, 14, 3, 768, 5),
+    ];
+    for (count, base, heads, stride, workers) in cases {
+        let mut fresh = CausalScheduleScratch::default();
+        let expected =
+            prepare_causal_balanced_schedule(&mut fresh, count, base, heads, stride, workers)?;
+        let rebuilt =
+            prepare_causal_balanced_schedule(&mut scratch, count, base, heads, stride, workers)?;
+        assert_eq!(rebuilt, expected);
+        assert_eq!(scratch.order, fresh.order);
+
+        // The dispatch needs the ordered items and scatter offsets. Clearing
+        // the sort workspace lets the test observe whether they were reused.
+        scratch.order.clear();
+        let reused =
+            prepare_causal_balanced_schedule(&mut scratch, count, base, heads, stride, workers)?;
+        assert!(scratch.order.is_empty());
+        assert_eq!(reused, expected);
+        assert_eq!(scratch.ordered, fresh.ordered);
+        assert_eq!(scratch.item_offsets, fresh.item_offsets);
+    }
+
+    assert!(prepare_causal_balanced_schedule(&mut scratch, 3, 0, usize::MAX, 768, 5).is_err());
+    let (count, base, heads, stride, workers) = cases[cases.len() - 1];
+    prepare_causal_balanced_schedule(&mut scratch, count, base, heads, stride, workers)?;
+    assert!(!scratch.order.is_empty());
+    Ok(())
+}

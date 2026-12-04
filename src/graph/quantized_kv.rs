@@ -101,6 +101,7 @@ pub(super) struct PackedBatchReservation {
 }
 
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
 pub(super) struct ScheduledWorkItem {
     pub(super) token_start: usize,
     pub(super) token_len: usize,
@@ -108,9 +109,19 @@ pub(super) struct ScheduledWorkItem {
     pub(super) out_len: usize,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct CausalScheduleKey {
+    count: usize,
+    first_position: usize,
+    kv_heads: usize,
+    group_out_stride: usize,
+    active_workers: usize,
+}
+
 /// Reusable scheduling buffers for 2D `(token_pair, kv_head)` causal-cost-balanced prefill.
 #[derive(Default)]
 pub(super) struct CausalScheduleScratch {
+    prepared: Option<(CausalScheduleKey, BalancedScheduleSummary)>,
     costs: Vec<usize>,
     token_starts: Vec<usize>,
     kv_heads_idx: Vec<usize>,
@@ -1704,6 +1715,8 @@ fn assign_causal_balanced_items(
     )
 }
 
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
 pub(super) struct BalancedScheduleSummary {
     pub(super) used_workers: usize,
     pub(super) counts: [usize; MAX_ROW_WORKERS],
@@ -1718,6 +1731,37 @@ pub(super) fn prepare_causal_balanced_schedule(
     group_out_stride: usize,
     active_workers: usize,
 ) -> Result<BalancedScheduleSummary> {
+    let key = CausalScheduleKey {
+        count,
+        first_position,
+        kv_heads,
+        group_out_stride,
+        active_workers,
+    };
+    // Full attention layers in the same tile share one schedule.
+    if let Some((prepared_key, summary)) = &schedule.prepared
+        && *prepared_key == key
+    {
+        return Ok(*summary);
+    }
+    // A fallible rebuild may overwrite the previously prepared work items.
+    schedule.prepared = None;
+    let summary = rebuild_causal_balanced_schedule(schedule, key)?;
+    schedule.prepared = Some((key, summary));
+    Ok(summary)
+}
+
+fn rebuild_causal_balanced_schedule(
+    schedule: &mut CausalScheduleScratch,
+    key: CausalScheduleKey,
+) -> Result<BalancedScheduleSummary> {
+    let CausalScheduleKey {
+        count,
+        first_position,
+        kv_heads,
+        group_out_stride,
+        active_workers,
+    } = key;
     let num_token_units = count.div_ceil(2);
     let total_items = checked_product(&[num_token_units, kv_heads])?;
     clear_and_reserve(&mut schedule.costs, total_items)?;

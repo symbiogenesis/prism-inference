@@ -2666,14 +2666,15 @@ mod native {
         vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcltq_f32, vcltq_u32, vcombine_u16,
         vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f64,
         vdupq_laneq_f32, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u32, vdupq_n_u64, vfmaq_f64,
-        vget_high_u16, vget_low_f32, vget_low_u16, vld1_u8, vld1q_f32, vld1q_f64, vld1q_s32,
-        vld1q_u8, vld1q_u8_x2, vld1q_u8_x4, vld3q_u8, vld4q_f32, vmaxvq_u32, vminq_u32, vminvq_u32,
-        vmovl_u8, vmovl_u16, vmulq_f32, vmulq_f64, vmulq_u32, vorrq_u8, vorrq_u32, vqmovn_u16,
-        vqmovn_u32, vqsubq_u32, vqtbl2q_u8, vqtbl4q_u8, vreinterpretq_f32_u8, vreinterpretq_u8_u16,
-        vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_u8, vreinterpretq_u32_f32,
-        vreinterpretq_u32_u8, vshlq_n_u8, vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32,
-        vst1q_f64, vst1q_u8, vst4q_f32, vsubq_f32, vsubq_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_u8,
-        vzip1q_u16, vzip1q_u32, vzip2q_u8, vzip2q_u16, vzip2q_u32,
+        vget_high_u16, vget_low_f32, vget_low_u16, vgetq_lane_f64, vld1_u8, vld1q_f32, vld1q_f64,
+        vld1q_s32, vld1q_u8, vld1q_u8_x2, vld1q_u8_x4, vld3q_u8, vld4q_f32, vmaxq_u8, vmaxvq_u8,
+        vmaxvq_u32, vminq_u32, vminvq_u32, vmovl_u8, vmovl_u16, vmulq_f32, vmulq_f64, vmulq_u32,
+        vorrq_u8, vorrq_u32, vqmovn_u16, vqmovn_u32, vqsubq_u32, vqtbl2q_u8, vqtbl4q_u8,
+        vreinterpretq_f32_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64,
+        vreinterpretq_u16_u8, vreinterpretq_u32_f32, vreinterpretq_u32_u8, vshlq_n_u8, vshlq_u32,
+        vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64, vst1q_u8, vst4q_f32, vsubq_f32,
+        vsubq_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_u8, vzip1q_u16, vzip1q_u32, vzip2q_u8, vzip2q_u16,
+        vzip2q_u32,
     };
 
     use super::{

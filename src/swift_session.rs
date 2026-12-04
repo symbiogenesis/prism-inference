@@ -4497,6 +4497,7 @@ mod tests {
         let chat = PreparedChat {
             owner: Arc::new(()),
             multi_rank_scale: None,
+            extra_multi_rank_scales: Vec::new(),
             residual_projection: None,
             speculative_max_draft: Some(3),
             tokens: prompt,

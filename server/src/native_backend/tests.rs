@@ -1543,7 +1543,16 @@ fn private_cpu_prefill_gdn_wy_f32_and_mixed_phase_hexagon_startup_bind_readiness
             }
         }
 
-        // Chunkwise GDN requires `:gdn-wy-f32-v1` exactly at the tail without speculation (FP16 and rotated KV).
+        Ok(())
+    })
+}
+
+#[test]
+fn private_cpu_prefill_gdn_wy_f32_rejects_mismatched_identity_and_accepts_speculation() -> TestResult
+{
+    use bonsai_prism_runtime::{graph::KvCachePolicy, swift_session::CpuPrefill};
+
+    run(async {
         let chunkwise = CpuPrefill::new(8, 64 * 1024 * 1024)?.with_chunkwise_gdn();
         let rotated_ok = Observation {
             kv_cache: Some(KvCachePolicy::Rotated4),
@@ -1554,6 +1563,20 @@ fn private_cpu_prefill_gdn_wy_f32_and_mixed_phase_hexagon_startup_bind_readiness
             ..Observation::default()
         };
         assert!(Worker::new(FakeEngine(rotated_ok), 42).is_ok());
+        let wy_spec_ok = Observation {
+            kv_cache: Some(KvCachePolicy::Rotated4),
+            cpu_prefill: Some(chunkwise),
+            cpu_speculation: Some(bonsai_prism_runtime::swift_session::CpuSpeculation::new(
+                4,
+                16 * 1024 * 1024,
+                bonsai_prism_runtime::swift_session::STATE_MEMORY_BYTES,
+            )?),
+            startup_graph_identity: Some(Arc::from(
+                "verified-model:kv-rsq4-d256-rht3-v1:cpu-tiled-ffn-v1:8:gdn-wy-f32-v1:cpu-tiled-verify-v1",
+            )),
+            ..Observation::default()
+        };
+        assert!(Worker::new(FakeEngine(wy_spec_ok), 42).is_ok());
         for (cache, identity) in [
             (
                 KvCachePolicy::F16,

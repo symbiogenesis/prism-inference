@@ -1618,9 +1618,6 @@ fn valid_graph_profile(profile: &ModelProfile) -> bool {
                 && !identity.contains(":gdn-wy-f32-v1")
         },
         |prefill| {
-            if prefill.chunkwise_gdn() && profile.cpu_speculation.is_some() {
-                return false;
-            }
             let mut suffix = format!(":cpu-tiled-ffn-v1:{}", prefill.tokens());
             if prefill.chunkwise_gdn() {
                 suffix.push_str(":gdn-wy-f32-v1");

@@ -456,9 +456,6 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
             return Err(invalid());
         }
     }
-    if config.mmproj.is_some() && config.cpu_speculation.is_some() {
-        return Err(invalid());
-    }
     if config.representation.is_nariq()
         && (config.mmproj.is_some()
             || config.compacted_ffn_plan.is_some()
@@ -2320,11 +2317,11 @@ mod tests {
         duplicate.extend(["--mmproj".into(), mmproj.into_os_string()]);
         assert!(parse(duplicate).is_err());
 
-        let (_dir2, spec_base, _memory) = speculation_arguments()?;
-        let mut conflict = spec_base;
+        let (_dir2, spec_base, spec_memory) = speculation_arguments()?;
+        let mut combined = spec_base;
         let spec_mmproj = directory.path().join("spec-mmproj.gguf");
         std::fs::write(&spec_mmproj, [])?;
-        conflict.extend([
+        combined.extend([
             "--spec-type".into(),
             "suffix".into(),
             "--cpu-verification-scratch-bytes".into(),
@@ -2333,10 +2330,22 @@ mod tests {
             bonsai_prism_runtime::swift_session::STATE_MEMORY_BYTES
                 .to_string()
                 .into(),
+            "--cpu-prefill-gdn".into(),
+            "wy-f32".into(),
             "--mmproj".into(),
-            spec_mmproj.into_os_string(),
+            spec_mmproj.clone().into_os_string(),
         ]);
-        assert!(parse(conflict).is_err());
+        let combined_cfg = parse(combined)?;
+        assert_eq!(combined_cfg.mmproj.as_deref(), Some(spec_mmproj.as_path()));
+        assert_eq!(
+            combined_cfg.cpu_prefill.map(CpuPrefill::chunkwise_gdn),
+            Some(true)
+        );
+        assert_eq!(
+            combined_cfg.cpu_speculation.map(CpuSpeculation::tokens),
+            Some(4)
+        );
+        assert_eq!(combined_cfg.capacity, Some((8_192, spec_memory)));
         drop(base);
         Ok(())
     }
@@ -2384,9 +2393,9 @@ mod tests {
     }
 
     #[test]
-    fn native_child_cpu_prefill_gdn_allows_f16_and_rotated_and_enforces_non_speculative_pairing()
+    fn native_child_cpu_prefill_gdn_allows_f16_and_rotated_and_speculative_pairing()
     -> io::Result<()> {
-        use bonsai_prism_runtime::swift_session::{CONTEXT_TOKEN_MEMORY_BYTES, STATE_MEMORY_BYTES};
+        use bonsai_prism_runtime::swift_session::CONTEXT_TOKEN_MEMORY_BYTES;
         let (_directory, [model, key, _adapter]) = files()?;
         let reserve = 64 * 1024 * 1024_u64;
         let prefill_mem = NON_CONTEXT_MEMORY_BYTES + 8_192 * CONTEXT_TOKEN_MEMORY_BYTES + reserve;
@@ -2454,14 +2463,22 @@ mod tests {
             args.extend(bad.into_iter().map(OsString::from));
             assert!(parse(args).is_err());
         }
-        let (_dir2, spec_base, _spec_mem) = speculation_arguments()?;
+        Ok(())
+    }
+
+    #[test]
+    fn native_child_wy_f32_suffix_and_mmproj_pass_conservative_and_calibrated_cow_admission()
+    -> io::Result<()> {
+        use bonsai_prism_runtime::swift_session::STATE_MEMORY_BYTES;
+        let (directory, _files) = files()?;
+        let (_dir2, spec_base, spec_mem) = speculation_arguments()?;
         let mut spec_gdn = spec_base;
         spec_gdn.extend(
             [
                 "--cpu-prefill-gdn",
                 "wy-f32",
-                "--cpu-speculative-tokens",
-                "4",
+                "--spec-type",
+                "suffix",
                 "--cpu-verification-scratch-bytes",
                 "16777216",
                 "--cpu-speculative-checkpoint-bytes",
@@ -2469,7 +2486,53 @@ mod tests {
             ]
             .map(OsString::from),
         );
-        assert!(parse(spec_gdn).is_err());
+        let parsed_spec_gdn = parse(spec_gdn.clone())?;
+        assert_eq!(
+            parsed_spec_gdn.cpu_prefill.map(CpuPrefill::chunkwise_gdn),
+            Some(true)
+        );
+        assert_eq!(
+            parsed_spec_gdn.cpu_speculation.map(CpuSpeculation::tokens),
+            Some(4)
+        );
+        assert_eq!(parsed_spec_gdn.capacity, Some((8_192, spec_mem)));
+
+        let mmproj_file = directory.path().join("mmproj-calibrated.gguf");
+        std::fs::write(&mmproj_file, [])?;
+        let prefill_cfg = parsed_spec_gdn.cpu_prefill.ok_or_else(invalid)?;
+        let spec_cfg = parsed_spec_gdn.cpu_speculation.ok_or_else(invalid)?;
+        let cow_bytes = bonsai_prism_runtime::swift_session::calibrated_cow_execution_memory_bytes(
+            8_192,
+            Representation::Bonsai25Pq2,
+            Some(prefill_cfg),
+            Some(spec_cfg),
+            KvCachePolicy::F16,
+            PromptReuse::Latest,
+            BranchCheckpoints::default(),
+        )
+        .map_err(|_| invalid())?;
+        let mut calibrated_args = spec_gdn;
+        calibrated_args.extend([
+            OsString::from("--admission-policy"),
+            OsString::from("calibrated-cow"),
+            OsString::from("--prompt-reuse"),
+            OsString::from("latest"),
+            OsString::from("--mmproj"),
+            mmproj_file.into_os_string(),
+        ]);
+        if let Some(pos) = calibrated_args
+            .iter()
+            .position(|arg| arg == "--memory-limit-bytes")
+        {
+            calibrated_args[pos + 1] = cow_bytes.to_string().into();
+        }
+        let parsed_cow = parse(calibrated_args)?;
+        assert!(parsed_cow.mmproj.is_some());
+        assert_eq!(
+            parsed_cow.cpu_prefill.map(CpuPrefill::chunkwise_gdn),
+            Some(true)
+        );
+        assert!(parsed_cow.cpu_speculation.is_some());
         Ok(())
     }
 

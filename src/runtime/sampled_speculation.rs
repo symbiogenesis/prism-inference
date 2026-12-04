@@ -2,9 +2,9 @@
 
 use super::{
     Arc, Cancellation, Completion, Decoder, Finish, FiniteLogits, Generation, Instant,
-    MAX_RECYCLED_BATCH_LOGITS, MAX_SPECULATIVE_DRAFT_TOKENS, Prefill, PromptEndCapture, Result,
-    Runtime, Sampler, Snapshot, SpeculativeStats, SuffixDraftConfig, VerifiedRound, check_deadline,
-    invalid,
+    MAX_RECYCLED_BATCH_LOGITS, MAX_SPECULATIVE_DRAFT_TOKENS, MediaSpan, MultimodalChunk, Prefill,
+    PromptEndCapture, Result, Runtime, Sampler, Snapshot, SpeculativeStats, SuffixDraftConfig,
+    VerifiedRound, check_deadline, invalid,
 };
 use crate::speculative::{
     AdaptiveGateConfig, AdaptiveGateDecision, AdaptiveSpeculationGate, MovingSourceCursor,
@@ -103,9 +103,41 @@ impl<D: Decoder> Runtime<D> {
         sampler: &mut S,
         emit: impl FnMut(u32) -> Result<()>,
     ) -> Result<(Completion, SpeculativeStats)> {
+        self.generate_sampled_speculative_with_chunks_until(
+            prompt,
+            &[],
+            options,
+            prefill,
+            suffix_config,
+            gate_config,
+            cancellation,
+            deadline,
+            sampler,
+            emit,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Multimodal sampled speculation adds chunk payloads to the explicit deadline API."
+    )]
+    pub(crate) fn generate_sampled_speculative_with_chunks_until<S: Sampler + Clone>(
+        &mut self,
+        prompt: &[u32],
+        chunks: &[MultimodalChunk<'_>],
+        options: &Generation,
+        prefill: Prefill,
+        suffix_config: SuffixDraftConfig,
+        gate_config: AdaptiveGateConfig,
+        cancellation: &Cancellation,
+        deadline: impl Into<Option<Instant>>,
+        sampler: &mut S,
+        emit: impl FnMut(u32) -> Result<()>,
+    ) -> Result<(Completion, SpeculativeStats)> {
         let deadline = deadline.into();
         self.generate_sampled_speculative_checked(
             prompt,
+            chunks,
             options,
             prefill,
             suffix_config,
@@ -123,6 +155,7 @@ impl<D: Decoder> Runtime<D> {
     fn generate_sampled_speculative_checked<S: Sampler + Clone>(
         &mut self,
         prompt: &[u32],
+        chunks: &[MultimodalChunk<'_>],
         options: &Generation,
         prefill: Prefill,
         suffix_config: SuffixDraftConfig,
@@ -134,6 +167,7 @@ impl<D: Decoder> Runtime<D> {
         let sampler_rollback = sampler.clone();
         let result = self.sampled_suffix_transaction(
             prompt,
+            chunks,
             options,
             prefill,
             suffix_config,
@@ -154,6 +188,7 @@ impl<D: Decoder> Runtime<D> {
     fn sampled_suffix_transaction(
         &mut self,
         prompt: &[u32],
+        chunks: &[MultimodalChunk<'_>],
         options: &Generation,
         prefill: Prefill,
         suffix_config: SuffixDraftConfig,
@@ -174,6 +209,7 @@ impl<D: Decoder> Runtime<D> {
         gate_config.validate()?;
         check()?;
         self.validate_request(prompt, options, prefill)?;
+        super::validate_multimodal_chunks(prompt, chunks)?;
         check()?;
         let rollback = self.capture_transient(0, check)?;
         let mut prompt_end = None;
@@ -184,6 +220,7 @@ impl<D: Decoder> Runtime<D> {
             };
             let (completion, stats) = self.generate_sampled_suffix_from_prompt(
                 prompt,
+                chunks,
                 options,
                 prefill,
                 suffix_config,
@@ -253,6 +290,7 @@ impl<D: Decoder> Runtime<D> {
     fn generate_sampled_suffix_from_prompt(
         &mut self,
         prompt: &[u32],
+        chunks: &[MultimodalChunk<'_>],
         options: &Generation,
         prefill: Prefill,
         suffix_config: SuffixDraftConfig,
@@ -266,7 +304,9 @@ impl<D: Decoder> Runtime<D> {
         prompt_end: &mut PromptEndCapture<'_, D::Checkpoint>,
     ) -> Result<(Completion, SpeculativeStats)> {
         check()?;
-        let reused = self.prepare_prompt_prefix(prompt, check)?;
+        let incoming_spans: Vec<MediaSpan> = chunks.iter().map(|chunk| chunk.span).collect();
+        let (reused, _) =
+            self.prepare_prompt_prefix_with_media(prompt, &incoming_spans, true, None, check)?;
         check()?;
         let remaining = prompt.len() - reused;
         let capacity = self
@@ -293,12 +333,18 @@ impl<D: Decoder> Runtime<D> {
             reused,
             prompt.len(),
             true,
-            &[],
+            chunks,
             prefill,
             &mut None,
             check,
         )?;
-        self.maybe_capture_prompt_end(prompt, prompt_end, check)?;
+        self.maybe_capture_prompt_end_with_spans(
+            prompt,
+            &incoming_spans,
+            prompt_end,
+            &mut None,
+            check,
+        )?;
         let reserved = prompt_end
             .reserved
             .saturating_add(prompt_end.slot.as_ref().map_or(0, |s| s.bytes));
@@ -335,7 +381,8 @@ impl<D: Decoder> Runtime<D> {
                 gate.record_serial_step(elapsed);
                 stats.sampled_suffix_costs.record_serial_step(elapsed);
                 stats.record_adaptive_serial_burst(true);
-                cursor.observe_round(&self.tokens, 0, 0, false);
+                self.sync_suffix_tree_text_tokens(&mut suffix_tree_synced)?;
+                cursor.observe_round(self.suffix_tree.history(), 0, 0, false);
                 if stopped {
                     completion.finish = Finish::Stop;
                     break;
@@ -346,12 +393,7 @@ impl<D: Decoder> Runtime<D> {
 
             let proposal_start = Instant::now();
             // A rejected tile restores at most to its already indexed round start.
-            if suffix_tree_synced {
-                self.suffix_tree.extend_committed_prefix(&self.tokens)?;
-            } else {
-                self.suffix_tree.sync(&self.tokens)?;
-                suffix_tree_synced = true;
-            }
+            self.sync_suffix_tree_text_tokens(&mut suffix_tree_synced)?;
             let anchor_len = usize::from(pending_anchor.is_some());
             let draft_limit = if folded_enabled {
                 remaining.min(capacity.saturating_sub(anchor_len))
@@ -399,7 +441,13 @@ impl<D: Decoder> Runtime<D> {
                     verify_start.elapsed(),
                     round.eager_replay,
                 );
-                cursor.observe_round(&self.tokens, cursor_draft.len, accepted_draft, false);
+                self.sync_suffix_tree_text_tokens(&mut suffix_tree_synced)?;
+                cursor.observe_round(
+                    self.suffix_tree.history(),
+                    cursor_draft.len,
+                    accepted_draft,
+                    false,
+                );
                 completion.generated_tokens += round.emitted;
                 if round.stopped {
                     self.flush_folded_and_anchor(
@@ -431,7 +479,8 @@ impl<D: Decoder> Runtime<D> {
                 let elapsed = serial_start.elapsed();
                 gate.record_serial_step(elapsed);
                 stats.sampled_suffix_costs.record_serial_step(elapsed);
-                cursor.observe_round(&self.tokens, 0, 0, false);
+                self.sync_suffix_tree_text_tokens(&mut suffix_tree_synced)?;
+                cursor.observe_round(self.suffix_tree.history(), 0, 0, false);
                 if stopped {
                     completion.finish = Finish::Stop;
                     break;
@@ -473,7 +522,13 @@ impl<D: Decoder> Runtime<D> {
                 verify,
                 round.eager_replay,
             );
-            cursor.observe_round(&self.tokens, cursor_draft.len, accepted_draft, false);
+            self.sync_suffix_tree_text_tokens(&mut suffix_tree_synced)?;
+            cursor.observe_round(
+                self.suffix_tree.history(),
+                cursor_draft.len,
+                accepted_draft,
+                false,
+            );
             completion.generated_tokens += round.emitted;
             if round.stopped {
                 completion.finish = Finish::Stop;
@@ -1623,6 +1678,7 @@ mod tests {
         let mut delivered = 0;
         let result = speculative.generate_sampled_speculative_checked(
             &PROMPT,
+            &[],
             &Generation {
                 max_tokens: 4,
                 stop_tokens: Vec::new(),

@@ -1880,15 +1880,6 @@ impl<D: Decoder> Runtime<D> {
         self.capture_reusable(reserved, check)
     }
 
-    fn maybe_capture_prompt_end(
-        &mut self,
-        prompt: &[u32],
-        capture: &mut PromptEndCapture<'_, D::Checkpoint>,
-        check: &(impl Fn() -> Result<()> + ?Sized),
-    ) -> Result<()> {
-        self.maybe_capture_prompt_end_with_spans(prompt, &[], capture, &mut None, check)
-    }
-
     fn maybe_capture_prompt_end_with_spans(
         &mut self,
         prompt: &[u32],
@@ -2021,6 +2012,7 @@ impl<D: Decoder> Runtime<D> {
         }
     }
 
+    #[cfg(test)]
     fn prepare_prompt_prefix(
         &mut self,
         prompt: &[u32],
@@ -2814,6 +2806,7 @@ impl<D: Decoder> Runtime<D> {
     ) -> Result<(Completion, SpeculativeStats)> {
         self.generate_speculative_checked(
             prompt,
+            &[],
             options,
             prefill,
             suffix_config,
@@ -2841,9 +2834,37 @@ impl<D: Decoder> Runtime<D> {
         deadline: impl Into<Option<Instant>>,
         emit: impl FnMut(u32) -> Result<()>,
     ) -> Result<(Completion, SpeculativeStats)> {
+        self.generate_speculative_with_chunks_until(
+            prompt,
+            &[],
+            options,
+            prefill,
+            suffix_config,
+            cancellation,
+            deadline,
+            emit,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Multimodal greedy suffix speculation adds chunk payloads to the bounded deadline API."
+    )]
+    pub(crate) fn generate_speculative_with_chunks_until(
+        &mut self,
+        prompt: &[u32],
+        chunks: &[MultimodalChunk<'_>],
+        options: &Generation,
+        prefill: Prefill,
+        suffix_config: SuffixDraftConfig,
+        cancellation: &Cancellation,
+        deadline: impl Into<Option<Instant>>,
+        emit: impl FnMut(u32) -> Result<()>,
+    ) -> Result<(Completion, SpeculativeStats)> {
         let deadline = deadline.into();
         self.generate_speculative_checked(
             prompt,
+            chunks,
             options,
             prefill,
             suffix_config,
@@ -3060,9 +3081,73 @@ impl<D: Decoder> Runtime<D> {
         Ok((committed, stats))
     }
 
+    #[cfg(test)]
+    pub(crate) fn suffix_tree_history(&self) -> &[u32] {
+        self.suffix_tree.history()
+    }
+
+    pub(crate) fn sync_suffix_tree_text_tokens(&mut self, synced: &mut bool) -> Result<()> {
+        if self.media_spans.is_empty() {
+            if *synced {
+                return self.suffix_tree.extend_committed_prefix(&self.tokens);
+            }
+            self.suffix_tree.sync(&self.tokens)?;
+            *synced = true;
+            return Ok(());
+        }
+        let media_len = self
+            .media_spans
+            .iter()
+            .try_fold(0_usize, |acc, span| acc.checked_add(span.len))
+            .ok_or_else(|| invalid("media span length overflow"))?;
+        let last_media_end = self
+            .media_spans
+            .iter()
+            .map(|span| span.offset.saturating_add(span.len))
+            .max()
+            .unwrap_or(0);
+        if *synced {
+            let synced_runtime_len = self
+                .suffix_tree
+                .len()
+                .checked_add(media_len)
+                .ok_or_else(|| invalid("suffix tree media offset overflow"))?;
+            if synced_runtime_len >= last_media_end && synced_runtime_len <= self.tokens.len() {
+                for &token in &self.tokens[synced_runtime_len..] {
+                    self.suffix_tree.push(token)?;
+                }
+                return Ok(());
+            }
+        }
+        let mut text_tokens = Vec::new();
+        let expected_len = self.tokens.len().saturating_sub(media_len);
+        text_tokens.try_reserve_exact(expected_len)?;
+        let mut cursor = 0_usize;
+        for span in &self.media_spans {
+            let end = span
+                .offset
+                .checked_add(span.len)
+                .ok_or_else(|| invalid("media span offset overflow"))?;
+            if span.offset < cursor || end > self.tokens.len() {
+                return Err(invalid("invalid or unsorted media span during suffix sync"));
+            }
+            text_tokens.extend_from_slice(&self.tokens[cursor..span.offset]);
+            cursor = end;
+        }
+        text_tokens.extend_from_slice(&self.tokens[cursor..]);
+        self.suffix_tree.sync(&text_tokens)?;
+        *synced = true;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Multimodal greedy suffix speculation adds chunk payloads to the checked entry."
+    )]
     fn generate_speculative_checked(
         &mut self,
         prompt: &[u32],
+        chunks: &[MultimodalChunk<'_>],
         options: &Generation,
         prefill: Prefill,
         suffix_config: SuffixDraftConfig,
@@ -3077,6 +3162,7 @@ impl<D: Decoder> Runtime<D> {
         suffix_config.validate()?;
         check()?;
         self.validate_request(prompt, options, prefill)?;
+        validate_multimodal_chunks(prompt, chunks)?;
         check()?;
         let rollback = self.capture_transient(0, check)?;
         let mut prompt_end = None;
@@ -3098,6 +3184,7 @@ impl<D: Decoder> Runtime<D> {
             };
             let (completion, stats) = self.generate_speculative_from_prompt(
                 prompt,
+                chunks,
                 options,
                 prefill,
                 suffix_config,
@@ -3153,6 +3240,7 @@ impl<D: Decoder> Runtime<D> {
     fn generate_speculative_from_prompt(
         &mut self,
         prompt: &[u32],
+        chunks: &[MultimodalChunk<'_>],
         options: &Generation,
         prefill: Prefill,
         suffix_config: SuffixDraftConfig,
@@ -3162,8 +3250,9 @@ impl<D: Decoder> Runtime<D> {
         boundary_capture: &mut BoundaryCapture<'_, D::Checkpoint>,
     ) -> Result<(Completion, SpeculativeStats)> {
         check()?;
+        let incoming_spans: Vec<MediaSpan> = chunks.iter().map(|chunk| chunk.span).collect();
         let (reused, boundary) =
-            self.prepare_prompt_prefix_with_media(prompt, &[], true, None, check)?;
+            self.prepare_prompt_prefix_with_media(prompt, &incoming_spans, true, None, check)?;
         check()?;
         let remaining = prompt.len() - reused;
         let evaluations = options
@@ -3176,12 +3265,12 @@ impl<D: Decoder> Runtime<D> {
             .reserve_request(prompt.len(), options.max_tokens);
         check()?;
         boundary_capture.boundary = boundary;
-        let stops = self.collect_mid_prompt_boundaries(prompt, &[], reused, boundary);
+        let stops = self.collect_mid_prompt_boundaries(prompt, &incoming_spans, reused, boundary);
         let mut eval_start = reused;
         for stop in stops {
-            for block in prompt[eval_start..stop].chunks(prefill.block_tokens) {
-                self.ingest_block(block, check)?;
-            }
+            self.prefill_slice(
+                prompt, eval_start, stop, false, chunks, prefill, &mut None, check,
+            )?;
             let reserved = boundary_capture
                 .reserved
                 .saturating_add(boundary_capture.pending_bytes());
@@ -3201,7 +3290,7 @@ impl<D: Decoder> Runtime<D> {
             eval_start,
             prompt.len(),
             true,
-            &[],
+            chunks,
             prefill,
             &mut None,
             check,
@@ -3213,7 +3302,13 @@ impl<D: Decoder> Runtime<D> {
             reserved: prompt_end_reserved,
             slot: prompt_end.slot,
         };
-        self.maybe_capture_prompt_end(prompt, &mut adjusted_prompt_end, check)?;
+        self.maybe_capture_prompt_end_with_spans(
+            prompt,
+            &incoming_spans,
+            &mut adjusted_prompt_end,
+            &mut None,
+            check,
+        )?;
         let mut completion = Completion {
             prompt_tokens: prompt.len(),
             reused_tokens: reused,
@@ -3226,12 +3321,7 @@ impl<D: Decoder> Runtime<D> {
         while completion.generated_tokens < options.max_tokens {
             check()?;
             let remaining_budget = options.max_tokens - completion.generated_tokens;
-            if suffix_tree_synced {
-                self.suffix_tree.extend_committed_prefix(&self.tokens)?;
-            } else {
-                self.suffix_tree.sync(&self.tokens)?;
-                suffix_tree_synced = true;
-            }
+            self.sync_suffix_tree_text_tokens(&mut suffix_tree_synced)?;
             let draft_len = self.suffix_tree.propose_into(
                 suffix_config,
                 remaining_budget,
@@ -4189,6 +4279,7 @@ mod deadline_tests {
             };
             let result = runtime.generate_speculative_checked(
                 &[1, 2, 1, 2],
+                &[],
                 &Generation {
                     max_tokens: 6,
                     stop_tokens: vec![],

@@ -29,7 +29,8 @@ use crate::{
     },
     sampling::{ReasoningBudgetSequences, SwiftSampler, SwiftSamplerConfig, TokenConfidence},
     speculative::{
-        MAX_SPECULATIVE_DRAFT_TOKENS, MAX_SUFFIX_MATCH_TOKENS, SpeculativeStats, SuffixDraftConfig,
+        AdaptiveGateConfig, MAX_SPECULATIVE_DRAFT_TOKENS, MAX_SUFFIX_MATCH_TOKENS,
+        SpeculativeStats, SuffixDraftConfig,
     },
     swift_chat::{
         ContentPart, ImageChunkPlan, MultimodalContent, MultimodalMessage, ReasoningEffort,
@@ -604,8 +605,7 @@ pub fn validate_calibrated_cow_execution_capacity(
 /// Validate selected-cache context plus complete tile and speculative reserves.
 ///
 /// # Errors
-/// Rejects context/state limits, missing tiles, incompatible chunkwise GDN,
-/// insufficient reserves or overflow.
+/// Rejects context/state limits, missing tiles, insufficient reserves or overflow.
 pub fn validate_execution_capacity_with_kv(
     context_tokens: usize,
     memory_limit_bytes: u64,
@@ -613,11 +613,6 @@ pub fn validate_execution_capacity_with_kv(
     speculation: Option<CpuSpeculation>,
     kv_cache: KvCachePolicy,
 ) -> Result<()> {
-    if prefill.is_some_and(CpuPrefill::chunkwise_gdn) && speculation.is_some() {
-        return Err(invalid(
-            "chunkwise GDN prefill is incompatible with CPU speculation",
-        ));
-    }
     let additional = if let Some(speculation) = speculation {
         if prefill.is_none()
             || speculation.checkpoint_bytes < selected_state_budget(context_tokens, kv_cache)?
@@ -1267,8 +1262,8 @@ impl SwiftSession {
     /// Load an immutable CPU/accelerator profile with explicit prompt-reuse and
     /// sparse multi-branch checkpoint retention (`1..=8` reusable slots).
     ///
-    /// Invalid combinations (including chunkwise GDN alongside speculation, and
-    /// branch checkpoints when reuse is disabled) reject before any artifact I/O.
+    /// Invalid combinations (including branch checkpoints when reuse is disabled)
+    /// reject before any artifact I/O.
     ///
     /// # Errors
     /// Returns execution/reuse admission, artifact, graph and allocation failures.
@@ -2017,7 +2012,6 @@ impl SwiftSession {
         resolve_effective_suffix_config(
             self.cpu_speculation,
             prompt.speculative_max_draft,
-            !prompt.media_chunks.is_empty(),
             prompt.sampler.top_logprobs.is_some(),
         )
     }
@@ -2601,13 +2595,16 @@ impl SwiftSession {
         let deadline = deadline.into();
         self.last_speculative_stats = None;
         suffix_config.validate()?;
-        if !prompt.media_chunks.is_empty() {
-            return Err(invalid(
-                "CPU suffix speculation does not support multimodal image prompts",
-            ));
-        }
         self.prepare_completion_prompt(prompt, cancellation, deadline)?;
         let options = self.chat.generation(prompt.output_tokens)?;
+        let chunks: Vec<MultimodalChunk<'_>> = prompt
+            .media_chunks
+            .iter()
+            .map(|chunk| MultimodalChunk {
+                span: chunk.span,
+                embeddings: &chunk.encoded.embeddings,
+            })
+            .collect();
         let mut display = Utf8Output::new();
         let mut output_bytes = 0usize;
         let consume = |token| {
@@ -2620,8 +2617,9 @@ impl SwiftSession {
             )
         };
         let (completion, stats) = run_runtime_turn(&mut self.runtime, prompt.tokens.len(), |rt| {
-            rt.generate_speculative_until(
+            rt.generate_speculative_with_chunks_until(
                 &prompt.tokens,
+                &chunks,
                 &options,
                 Prefill { block_tokens: 64 },
                 suffix_config,
@@ -2789,11 +2787,13 @@ impl SwiftSession {
                 };
                 let (completion, stats) =
                     run_runtime_turn(&mut self.runtime, prompt.tokens.len(), |rt| {
-                        rt.generate_sampled_speculative_until(
+                        rt.generate_sampled_speculative_with_chunks_until(
                             &prompt.tokens,
+                            &chunks,
                             options,
                             Prefill { block_tokens: 64 },
                             suffix_config,
+                            AdaptiveGateConfig::default(),
                             cancellation,
                             deadline,
                             &mut self.sampler,
@@ -2890,11 +2890,10 @@ fn validate_speculative_max_draft(max_draft: Option<usize>) -> Result<()> {
 fn resolve_effective_suffix_config(
     cpu_speculation: Option<CpuSpeculation>,
     speculative_max_draft: Option<usize>,
-    is_multimodal: bool,
     has_top_logprobs: bool,
 ) -> Result<Option<SuffixDraftConfig>> {
     validate_speculative_max_draft(speculative_max_draft)?;
-    if is_multimodal || has_top_logprobs {
+    if has_top_logprobs {
         return Ok(None);
     }
     match (cpu_speculation, speculative_max_draft) {
@@ -3448,13 +3447,15 @@ fn check_request(cancellation: &Cancellation, deadline: Option<Instant>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::{
-        CONTEXT_TOKEN_MEMORY_BYTES, CpuPrefill, CpuSpeculation, MAX_CONTEXT_TOKENS,
-        NON_CONTEXT_MEMORY_BYTES, PreparedChat, ResidualProjectionConfig, STATE_MEMORY_BYTES,
-        SwiftExecutionMemoryLedger, SwiftSession, TextEvent, context_token_memory_bytes,
+        BranchCheckpoints, CONTEXT_TOKEN_MEMORY_BYTES, CpuPrefill, CpuSpeculation,
+        MAX_CONTEXT_TOKENS, MAX_SUFFIX_MATCH_TOKENS, NON_CONTEXT_MEMORY_BYTES, PreparedChat,
+        PromptReuse, ResidualProjectionConfig, STATE_MEMORY_BYTES, SwiftExecutionMemoryLedger,
+        SwiftSession, TextEvent, calibrated_cow_execution_memory_bytes, context_token_memory_bytes,
         emit_decoded_token, kv_token_memory_bytes, selected_state_budget, state_limit_bytes,
-        validate_context_capacity, validate_execution_capacity,
-        validate_execution_capacity_with_kv, validate_multi_rank_scale, validate_prefill_capacity,
-        validate_prompt_owner, validate_residual_projection_option,
+        validate_calibrated_cow_execution_capacity, validate_context_capacity,
+        validate_execution_capacity, validate_execution_capacity_with_kv,
+        validate_execution_capacity_with_reuse, validate_multi_rank_scale,
+        validate_prefill_capacity, validate_prompt_owner, validate_residual_projection_option,
     };
     use crate::{
         Result,
@@ -3843,7 +3844,7 @@ mod tests {
     }
 
     #[test]
-    fn chunkwise_gdn_allows_fp16_and_rotated_kv_without_speculation_before_artifact_io()
+    fn chunkwise_gdn_allows_fp16_and_rotated_kv_with_and_without_speculation_before_artifact_io()
     -> Result<()> {
         let context = 8_192;
         let reserve = 64 * 1024 * 1024;
@@ -3854,6 +3855,7 @@ mod tests {
         assert_eq!(chunkwise.tokens(), 16);
         assert_eq!(chunkwise.scratch_bytes(), reserve);
 
+        let verify_scratch = 16 * 1024 * 1024;
         for policy in [
             KvCachePolicy::F16,
             KvCachePolicy::Rotated4,
@@ -3861,43 +3863,77 @@ mod tests {
             KvCachePolicy::Rotated4FittedKv,
             KvCachePolicy::Rotated4Keys3Values,
         ] {
+            let state_budget = selected_state_budget(context, policy)?;
             let required = NON_CONTEXT_MEMORY_BYTES
                 + u64::try_from(context)? * context_token_memory_bytes(policy)
                 + u64::try_from(reserve)?;
             super::validate_prefill_capacity_with_kv(context, required, Some(chunkwise), policy)?;
             validate_execution_capacity_with_kv(context, required, Some(chunkwise), None, policy)?;
-        }
 
-        let speculation = CpuSpeculation::new(4, 16 * 1024 * 1024, STATE_MEMORY_BYTES)?;
-        for policy in [KvCachePolicy::F16, KvCachePolicy::Rotated4] {
+            let speculation = CpuSpeculation::new(4, verify_scratch, state_budget)?;
+            let spec_required = required + u64::try_from(verify_scratch + state_budget)?;
+            validate_execution_capacity_with_kv(
+                context,
+                spec_required,
+                Some(chunkwise),
+                Some(speculation),
+                policy,
+            )?;
             assert!(
                 validate_execution_capacity_with_kv(
                     context,
-                    u64::MAX,
+                    spec_required - 1,
                     Some(chunkwise),
                     Some(speculation),
                     policy,
                 )
                 .is_err()
             );
-            let error = SwiftSession::load_profile_with_execution(
-                Path::new("THIS_MODEL_MUST_NOT_BE_OPENED.gguf"),
-                Representation::Bonsai25Pq2,
-                MatvecBackend::Scalar,
-                42,
-                RowParallelism::default(),
-                policy,
+            validate_execution_capacity_with_reuse(
                 context,
+                spec_required,
                 Some(chunkwise),
                 Some(speculation),
-            )
-            .err()
-            .ok_or("speculative chunkwise GDN reached artifact loading")?;
-            assert_eq!(
-                error.to_string(),
-                "chunkwise GDN prefill is incompatible with CPU speculation"
-            );
+                policy,
+                PromptReuse::Latest,
+                BranchCheckpoints::default(),
+            )?;
+            let cow_required = calibrated_cow_execution_memory_bytes(
+                context,
+                Representation::Bonsai25Pq2,
+                Some(chunkwise),
+                Some(speculation),
+                policy,
+                PromptReuse::Latest,
+                BranchCheckpoints::default(),
+            )?;
+            validate_calibrated_cow_execution_capacity(
+                context,
+                cow_required,
+                Representation::Bonsai25Pq2,
+                Some(chunkwise),
+                Some(speculation),
+                policy,
+                PromptReuse::Latest,
+                BranchCheckpoints::default(),
+            )?;
         }
+
+        let speculation = CpuSpeculation::new(4, verify_scratch, STATE_MEMORY_BYTES)?;
+        let missing_model = SwiftSession::load_profile_with_execution(
+            Path::new("THIS_MODEL_MUST_NOT_BE_OPENED.gguf"),
+            Representation::Bonsai25Pq2,
+            MatvecBackend::Scalar,
+            42,
+            RowParallelism::default(),
+            KvCachePolicy::Rotated4,
+            context,
+            Some(chunkwise),
+            Some(speculation),
+        )
+        .err()
+        .ok_or("missing model succeeded")?;
+        assert!(!missing_model.to_string().contains("incompatible"));
         Ok(())
     }
 
@@ -4345,47 +4381,235 @@ mod tests {
     fn per_request_speculative_max_draft_honors_opt_out_and_caps() -> Result<()> {
         let session_spec = CpuSpeculation::new(4, 1024, 1024)?;
         assert_eq!(
-            super::resolve_effective_suffix_config(None, None, false, false)?,
+            super::resolve_effective_suffix_config(None, None, false)?,
             None
         );
         assert_eq!(
-            super::resolve_effective_suffix_config(None, Some(0), false, false)?,
+            super::resolve_effective_suffix_config(None, Some(0), false)?,
             None
         );
         assert_eq!(
-            super::resolve_effective_suffix_config(None, Some(3), false, false)?,
+            super::resolve_effective_suffix_config(None, Some(3), false)?,
             None
         );
         assert_eq!(
-            super::resolve_effective_suffix_config(Some(session_spec), Some(0), false, false)?,
+            super::resolve_effective_suffix_config(Some(session_spec), Some(0), false)?,
             None
         );
         assert_eq!(
-            super::resolve_effective_suffix_config(Some(session_spec), Some(2), false, false)?
+            super::resolve_effective_suffix_config(Some(session_spec), Some(2), false)?
                 .map(|c| c.max_draft_tokens),
             Some(2)
         );
         assert_eq!(
-            super::resolve_effective_suffix_config(Some(session_spec), Some(8), false, false)?
+            super::resolve_effective_suffix_config(Some(session_spec), Some(8), false)?
                 .map(|c| c.max_draft_tokens),
             Some(4)
         );
         assert_eq!(
-            super::resolve_effective_suffix_config(Some(session_spec), None, false, false)?
+            super::resolve_effective_suffix_config(Some(session_spec), None, false)?
                 .map(|c| c.max_draft_tokens),
             Some(4)
         );
         assert_eq!(
-            super::resolve_effective_suffix_config(Some(session_spec), Some(2), true, false)?,
-            None
-        );
-        assert_eq!(
-            super::resolve_effective_suffix_config(Some(session_spec), Some(2), false, true)?,
+            super::resolve_effective_suffix_config(Some(session_spec), Some(2), true)?,
             None
         );
         assert!(
-            super::resolve_effective_suffix_config(Some(session_spec), Some(9), false, false)
-                .is_err()
+            super::resolve_effective_suffix_config(Some(session_spec), Some(9), false).is_err()
+        );
+        Ok(())
+    }
+
+    fn build_wy_test_runtime(
+        with_verify: bool,
+    ) -> Result<crate::runtime::Runtime<crate::graph::Qwen35>> {
+        use crate::{
+            Decoder,
+            graph::{MAX_STATE_BYTES, Qwen35, test_four_layer_trellis_models},
+            runtime::{Limits, Runtime},
+        };
+
+        let (model, _) = test_four_layer_trellis_models(false)?;
+        let base = Qwen35::with_adapters_and_kv(
+            model,
+            64,
+            MAX_STATE_BYTES,
+            MatvecBackend::Scalar,
+            None,
+            KvCachePolicy::Rotated4,
+        )?;
+        let prefill_scratch = base.tiled_prefill_scratch_bytes(8)?;
+        let mut decoder = base
+            .with_tiled_prefill(8, prefill_scratch)?
+            .with_chunkwise_gdn_prefill()?;
+        if with_verify {
+            let verify_scratch = decoder.tiled_verification_scratch_bytes()?;
+            decoder = decoder.with_tiled_verification(verify_scratch)?;
+            assert!(
+                decoder
+                    .identity()
+                    .ends_with(":cpu-tiled-ffn-v1:8:gdn-wy-f32-v1:cpu-tiled-verify-v1")
+            );
+        }
+        Runtime::new(
+            decoder,
+            Limits {
+                context_tokens: 64,
+                checkpoints: 2,
+                checkpoint_bytes: 128 * 1024 * 1024,
+            },
+        )
+    }
+
+    fn build_wy_multimodal_prompt() -> (PreparedChat, u32) {
+        use crate::{runtime::MediaSpan, vision::EncodedImage};
+
+        let emb = 32_usize;
+        let media_token_id = 31_u32;
+        let prompt = vec![
+            1_u32,
+            2,
+            3,
+            4,
+            media_token_id,
+            media_token_id,
+            media_token_id,
+            media_token_id,
+            5,
+            6,
+            1,
+            2,
+        ];
+        let span = MediaSpan {
+            offset: 4,
+            len: 4,
+            grid_width: 2,
+            grid_height: 2,
+            content_sha256: [0xAB; 32],
+        };
+        let encoded = EncodedImage {
+            grid_width: 2,
+            grid_height: 2,
+            embeddings: vec![0.125_f32; 4 * emb].into(),
+            sha256: [0xAB; 32],
+        };
+        let chat = PreparedChat {
+            owner: Arc::new(()),
+            multi_rank_scale: None,
+            residual_projection: None,
+            speculative_max_draft: Some(3),
+            tokens: prompt,
+            media_chunks: vec![super::PreparedMediaChunk { span, encoded }],
+            output_tokens: 6,
+            enable_thinking: false,
+            reasoning_effort: ReasoningEffort::XHigh,
+            sampler: SwiftSamplerConfig::default(),
+        };
+        (chat, media_token_id)
+    }
+
+    #[test]
+    fn multimodal_prompt_coexists_with_wy_f32_and_suffix_speculation_on_text_tokens_only()
+    -> Result<()> {
+        use crate::{
+            runtime::{Cancellation, Generation, MultimodalChunk, Prefill},
+            sampling::Greedy,
+            speculative::{AdaptiveGateConfig, SuffixDraftConfig},
+        };
+
+        let session_spec = CpuSpeculation::new(4, 1024, 1024)?;
+        assert_eq!(
+            super::resolve_effective_suffix_config(Some(session_spec), Some(2), false)?
+                .map(|c| c.max_draft_tokens),
+            Some(2)
+        );
+
+        let mut rt_spec = build_wy_test_runtime(true)?;
+        let mut rt_ref = build_wy_test_runtime(false)?;
+        let (prompt_chat, media_token_id) = build_wy_multimodal_prompt();
+        assert_eq!(prompt_chat.image_count(), 1);
+        let chunks: Vec<MultimodalChunk<'_>> = prompt_chat
+            .media_chunks
+            .iter()
+            .map(|c| MultimodalChunk {
+                span: c.span,
+                embeddings: &c.encoded.embeddings,
+            })
+            .collect();
+        let gen_opts = Generation {
+            max_tokens: 6,
+            stop_tokens: Vec::new(),
+        };
+        let suffix_cfg = SuffixDraftConfig::new(2, MAX_SUFFIX_MATCH_TOKENS, 3)?;
+        let cancel = Cancellation::default();
+        let (mut out_spec, mut out_ref, mut out_greedy) = (Vec::new(), Vec::new(), Vec::new());
+
+        let (comp_spec, _) = rt_spec.generate_sampled_speculative_with_chunks_until(
+            &prompt_chat.tokens,
+            &chunks,
+            &gen_opts,
+            Prefill { block_tokens: 8 },
+            suffix_cfg,
+            AdaptiveGateConfig::default(),
+            &cancel,
+            None,
+            &mut Greedy,
+            |tok| {
+                out_spec.push(tok);
+                Ok(())
+            },
+        )?;
+        let comp_ref = rt_ref.generate_multimodal_sampled_until(
+            &prompt_chat.tokens,
+            &chunks,
+            &gen_opts,
+            Prefill { block_tokens: 8 },
+            &cancel,
+            None,
+            &mut Greedy,
+            |tok| {
+                out_ref.push(tok);
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            (comp_spec.generated_tokens, comp_ref.generated_tokens),
+            (6, 6)
+        );
+        assert_eq!(out_spec, out_ref);
+
+        let mut synced = false;
+        rt_spec.sync_suffix_tree_text_tokens(&mut synced)?;
+        let mut expected_text_history = vec![1_u32, 2, 3, 4, 5, 6, 1, 2];
+        expected_text_history.extend_from_slice(&out_spec);
+        assert_eq!(
+            rt_spec.suffix_tree_history(),
+            expected_text_history.as_slice()
+        );
+        assert!(!rt_spec.suffix_tree_history().contains(&media_token_id));
+
+        rt_spec.reset()?;
+        let (comp_greedy, _) = rt_spec.generate_speculative_with_chunks_until(
+            &prompt_chat.tokens,
+            &chunks,
+            &gen_opts,
+            Prefill { block_tokens: 8 },
+            suffix_cfg,
+            &cancel,
+            None,
+            |tok| {
+                out_greedy.push(tok);
+                Ok(())
+            },
+        )?;
+        assert_eq!(comp_greedy.generated_tokens, 6);
+        assert_eq!(out_greedy, out_ref);
+        let mut greedy_synced = false;
+        rt_spec.sync_suffix_tree_text_tokens(&mut greedy_synced)?;
+        assert_eq!(
+            rt_spec.suffix_tree_history(),
+            expected_text_history.as_slice()
         );
         Ok(())
     }

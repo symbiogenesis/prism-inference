@@ -640,27 +640,33 @@ fn max_abs_with_sign_256<const FINITE_INPUT: bool>(
     neon: Neon,
     chunk: &[f32; 256],
 ) -> Result<(f32, f32)> {
-    let mut max_abs_vec = f32x4::splat(neon, 0.0);
-    let mut finite_mask = max_abs_vec.is_finite();
-    for group in chunk.as_chunks::<16>().0 {
-        let v0 = f32x4::from_slice(neon, &group[0..4]);
-        let v1 = f32x4::from_slice(neon, &group[4..8]);
-        let v2 = f32x4::from_slice(neon, &group[8..12]);
-        let v3 = f32x4::from_slice(neon, &group[12..16]);
-        if !FINITE_INPUT {
-            finite_mask &= (v0.is_finite() & v1.is_finite()) & (v2.is_finite() & v3.is_finite());
+    let zero = f32x4::splat(neon, 0.0);
+    let quarters = chunk.as_chunks::<64>().0;
+    let mut quarter_maxima = [zero; 4];
+    let mut finite_mask = zero.is_finite();
+    for (quarter, maximum) in quarters.iter().zip(&mut quarter_maxima) {
+        for group in quarter.as_chunks::<16>().0 {
+            let v0 = f32x4::from_slice(neon, &group[0..4]);
+            let v1 = f32x4::from_slice(neon, &group[4..8]);
+            let v2 = f32x4::from_slice(neon, &group[8..12]);
+            let v3 = f32x4::from_slice(neon, &group[12..16]);
+            if !FINITE_INPUT {
+                finite_mask &=
+                    (v0.is_finite() & v1.is_finite()) & (v2.is_finite() & v3.is_finite());
+            }
+            *maximum = maximum
+                .max(v0.abs())
+                .max(v1.abs())
+                .max(v2.abs())
+                .max(v3.abs());
         }
-        max_abs_vec = max_abs_vec
-            .max(v0.abs())
-            .max(v1.abs())
-            .max(v2.abs())
-            .max(v3.abs());
     }
     if !FINITE_INPUT && !finite_mask.all_true() {
         return Err(crate::invalid("nonfinite tensor or activation value"));
     }
+    let [q0, q1, q2, q3] = quarter_maxima;
     let mut max_lanes = [0.0_f32; 4];
-    max_abs_vec.store_slice(&mut max_lanes);
+    q0.max(q1).max(q2.max(q3)).store_slice(&mut max_lanes);
     let max_abs = max_lanes[0]
         .max(max_lanes[1])
         .max(max_lanes[2])
@@ -668,32 +674,32 @@ fn max_abs_with_sign_256<const FINITE_INPUT: bool>(
     if max_abs == 0.0 {
         return Ok((0.0, 0.0));
     }
-    let mut maximum = 0.0_f32;
+    // Only the earliest quarter containing the global maximum can supply the
+    // original leftmost sign. Search its lanes in source order.
     let target_abs = f32x4::splat(neon, max_abs);
-    for sub in chunk.as_chunks::<4>().0 {
-        if f32x4::from_slice(neon, sub)
-            .abs()
-            .simd_eq(target_abs)
-            .any_true()
-        {
-            for &value in sub {
-                if value.abs().to_bits() == max_abs.to_bits() {
-                    maximum = value;
-                    break;
-                }
-            }
-            break;
-        }
-    }
+    let maximum = quarter_maxima
+        .iter()
+        .zip(quarters)
+        .find(|(maxima, _)| maxima.simd_eq(target_abs).any_true())
+        .and_then(|(_, quarter)| {
+            quarter.as_chunks::<4>().0.iter().find(|group| {
+                f32x4::from_slice(neon, group.as_slice())
+                    .abs()
+                    .simd_eq(target_abs)
+                    .any_true()
+            })
+        })
+        .and_then(|group| {
+            group
+                .iter()
+                .copied()
+                .find(|value| value.abs().to_bits() == max_abs.to_bits())
+        })
+        .unwrap_or(0.0);
     Ok((max_abs, maximum))
 }
 
 #[inline]
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    reason = "Each narrowed Q8_K lane and 16-element i8 sum is bounded within i16."
-)]
 pub(super) fn q8k_block<const PINNED: bool, const FINITE_INPUT: bool>(
     chunk: &[f32; 256],
 ) -> Option<Result<bonsai_ternary::Q8KBlock>> {
@@ -721,8 +727,6 @@ pub(super) fn q8k_block<const PINNED: bool, const FINITE_INPUT: bool>(
     let bias = i32x4::splat(neon, 0x0040_0000);
     let max_code = i32x4::splat(neon, 127);
     let min_code = i32x4::splat(neon, if PINNED { -128 } else { -127 });
-    let mask16 = u32x4::splat(neon, 0xffff);
-    let mask8 = u16x8::splat(neon, 0xff);
     let mut valid_mask = iscale.is_finite();
     for ((group, dst_values), dst_sum) in chunk
         .as_chunks::<16>()
@@ -763,18 +767,12 @@ pub(super) fn q8k_block<const PINNED: bool, const FINITE_INPUT: bool>(
             & (r2.is_finite() & r3.is_finite())
             & (i0.simd_ge(min_code) & i1.simd_ge(min_code))
             & (i2.simd_ge(min_code) & i3.simd_ge(min_code));
-        let low16 = (i0.bitcast::<u32x4<Neon>>() & mask16)
-            .narrow(i1.bitcast::<u32x4<Neon>>() & mask16)
-            .bitcast::<i16x8<Neon>>();
-        let high16 = (i2.bitcast::<u32x4<Neon>>() & mask16)
-            .narrow(i3.bitcast::<u32x4<Neon>>() & mask16)
-            .bitcast::<i16x8<Neon>>();
-        let bytes = (low16.bitcast::<u16x8<Neon>>() & mask8)
-            .narrow(high16.bitcast::<u16x8<Neon>>() & mask8)
-            .bitcast::<i8x16<Neon>>();
-        bytes.store_slice(dst_values);
-        let (sum_lo, sum_hi) = (low16 + high16).widen();
-        *dst_sum = (sum_lo + sum_hi).reduce_sum() as i16;
+        // The original i32 lanes determine validity before narrowing. Every
+        // accepted sum of sixteen signed bytes fits in an i16 lane.
+        let low16 = i0.narrow(i1);
+        let high16 = i2.narrow(i3);
+        low16.narrow(high16).store_slice(dst_values);
+        *dst_sum = (low16 + high16).reduce_sum();
     }
     if !valid_mask.all_true() {
         return None;
@@ -8156,6 +8154,67 @@ mod tests {
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    #[test]
+    fn simd_neon_q8k_preserves_leftmost_ties_and_signed_block_sums() -> TestResult {
+        let Some(neon) = fearless_simd::Level::baseline().as_neon() else {
+            return Ok(());
+        };
+        for first in 0..256 {
+            let mut input = std::array::from_fn(|lane: usize| {
+                f32::from(i8::from_ne_bytes([lane.to_le_bytes()[0]])) / 2.0
+            });
+            input[first] = if first.is_multiple_of(2) {
+                -127.0
+            } else {
+                127.0
+            };
+            if first < 255 {
+                input[255] = -input[first];
+            }
+            let (_, maximum) = super::max_abs_with_sign_256::<false>(neon, &input)?;
+            assert_eq!(maximum.to_bits(), input[first].to_bits());
+
+            for pinned in [false, true] {
+                let actual = if pinned {
+                    super::q8k_block::<true, true>(&input)
+                } else {
+                    super::q8k_block::<false, false>(&input)
+                }
+                .ok_or("NEON Q8_K declined a finite block")??;
+                let inverse_scale = -127.0 / input[first];
+                assert_eq!(actual.scale.to_bits(), (1.0 / inverse_scale).to_bits());
+                for (codes, values) in actual
+                    .values
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .zip(input.as_chunks::<16>().0)
+                {
+                    for (&code, &value) in codes.iter().zip(values) {
+                        let expected = if pinned {
+                            super::super::pinned_q8k_integer(value, inverse_scale)?
+                        } else {
+                            super::super::quantized(
+                                (value * inverse_scale).round_ties_even().min(127.0),
+                            )?
+                        };
+                        assert_eq!(code, expected);
+                    }
+                }
+                for (codes, &sum) in actual.values.as_chunks::<16>().0.iter().zip(&actual.sums) {
+                    assert_eq!(sum, codes.iter().copied().map(i16::from).sum::<i16>());
+                }
+            }
+        }
+        let mut malformed = [1.0; 256];
+        malformed[255] = f32::NAN;
+        assert!(matches!(
+            super::q8k_block::<true, false>(&malformed),
+            Some(Err(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn simd_neon_half_widening_preserves_all_encoding_bits_in_consumers() {

@@ -1629,6 +1629,30 @@ pub fn ordered_reconstruction_error(
     portable_ordered_reconstruction_error(targets, unpacked_codes, &reconstructed)
 }
 
+/// Evaluates two reconstruction scales in one traversal of the same row.
+///
+/// Each result uses the coordinate order and binary32 products of
+/// [`ordered_reconstruction_error`]. Invalid scales and nonfinite errors are
+/// rejected independently.
+#[must_use]
+pub fn ordered_reconstruction_errors(
+    targets: &[f64; DIMENSION],
+    unpacked_codes: &[u8; DIMENSION],
+    centroids: &[f32; 16],
+    scales: [f32; 2],
+) -> [Option<f64>; 2] {
+    if !centroids.iter().all(|c| c.is_finite()) {
+        return [None; 2];
+    }
+    #[cfg(target_arch = "aarch64")]
+    if scales.iter().all(|&scale| scale.is_finite() && scale > 0.0)
+        && std::arch::is_aarch64_feature_detected!("neon")
+    {
+        return native::ordered_reconstruction_errors(targets, unpacked_codes, centroids, scales);
+    }
+    scales.map(|scale| ordered_reconstruction_error(targets, unpacked_codes, centroids, scale))
+}
+
 /// Rescales binary64 targets by `scale` (`vdivq_f64` + round to binary32) and quantizes to
 /// nearest centroids using lowest-code plateau tie-breaking.
 ///
@@ -2665,16 +2689,16 @@ mod native {
         uint32x4_t, vabdq_f32, vaddq_f32, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32, vbslq_f32,
         vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcltq_f32, vcltq_u32, vcombine_u16,
         vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f64,
-        vdupq_laneq_f32, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u32, vdupq_n_u64, vfmaq_f64,
-        vget_high_u16, vget_low_f32, vget_low_u16, vgetq_lane_f64, vld1_u8, vld1q_f32, vld1q_f64,
-        vld1q_s32, vld1q_u8, vld1q_u8_x2, vld1q_u8_x4, vld3q_u8, vld4q_f32, vmaxq_u8, vmaxvq_u8,
-        vmaxvq_u32, vminq_u32, vminvq_u32, vmovl_u8, vmovl_u16, vmulq_f32, vmulq_f64, vmulq_u32,
-        vorrq_u8, vorrq_u32, vqmovn_u16, vqmovn_u32, vqsubq_u32, vqtbl2q_u8, vqtbl4q_u8,
-        vreinterpretq_f32_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64,
-        vreinterpretq_u16_u8, vreinterpretq_u32_f32, vreinterpretq_u32_u8, vshlq_n_u8, vshlq_u32,
-        vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64, vst1q_u8, vst4q_f32, vsubq_f32,
-        vsubq_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_u8, vzip1q_u16, vzip1q_u32, vzip2q_u8, vzip2q_u16,
-        vzip2q_u32,
+        vdupq_laneq_f32, vdupq_laneq_f64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u32,
+        vdupq_n_u64, vfmaq_f64, vget_high_u16, vget_low_f32, vget_low_u16, vgetq_lane_f64, vld1_u8,
+        vld1q_f32, vld1q_f64, vld1q_s32, vld1q_u8, vld1q_u8_x2, vld1q_u8_x4, vld3q_u8, vld4q_f32,
+        vmaxq_u8, vmaxvq_u8, vmaxvq_u32, vminq_u32, vminvq_u32, vmovl_u8, vmovl_u16, vmulq_f32,
+        vmulq_f64, vmulq_u32, vorrq_u8, vorrq_u32, vqmovn_u16, vqmovn_u32, vqsubq_u32, vqtbl2q_u8,
+        vqtbl4q_u8, vreinterpretq_f32_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
+        vreinterpretq_u8_u64, vreinterpretq_u16_u8, vreinterpretq_u32_f32, vreinterpretq_u32_u8,
+        vshlq_n_u8, vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64, vst1q_u8,
+        vst4q_f32, vsubq_f32, vsubq_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_f32, vzip1q_u8, vzip1q_u16,
+        vzip1q_u32, vzip2q_f32, vzip2q_u8, vzip2q_u16, vzip2q_u32,
     };
 
     use super::{
@@ -7094,6 +7118,76 @@ mod native {
         (vmaxvq_u8(max_code) < 16 && error.is_finite()).then_some(error)
     }
 
+    pub(super) fn ordered_reconstruction_errors(
+        targets: &[f64; DIMENSION],
+        unpacked_codes: &[u8; DIMENSION],
+        centroids: &[f32; 16],
+        scales: [f32; 2],
+    ) -> [Option<f64>; 2] {
+        // SAFETY: the caller detects NEON and all arrays have fixed extents.
+        unsafe { ordered_reconstruction_errors_neon(targets, unpacked_codes, centroids, scales) }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn ordered_reconstruction_errors_neon(
+        targets: &[f64; DIMENSION],
+        unpacked_codes: &[u8; DIMENSION],
+        centroids: &[f32; 16],
+        [first_scale, second_scale]: [f32; 2],
+    ) -> [Option<f64>; 2] {
+        let table = codebook_bytes(centroids);
+        let offsets = tile_offsets();
+        let mask = vdupq_n_u8(0x3c);
+        let first_scale = vdupq_n_f32(first_scale);
+        let second_scale = vdupq_n_f32(second_scale);
+        let mut max_code = vdupq_n_u8(0);
+        let mut error = vdupq_n_f64(0.0);
+        for (codes, targets) in unpacked_codes
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(targets.as_chunks::<16>().0)
+        {
+            // SAFETY: each code chunk contains sixteen initialized bytes.
+            let codes = unsafe { vld1q_u8(codes.as_ptr()) };
+            max_code = vmaxq_u8(max_code, codes);
+            let indices = vandq_u8(vshlq_n_u8::<2>(codes), mask);
+            for (centroid, target) in expand_4bit_16(indices, table, offsets)
+                .into_iter()
+                .zip(targets.as_chunks::<4>().0)
+            {
+                let first = vmulq_f32(centroid, first_scale);
+                let second = vmulq_f32(centroid, second_scale);
+                let rec01 = vzip1q_f32(first, second);
+                let rec23 = vzip2q_f32(first, second);
+                // SAFETY: each target chunk contains exactly four initialized values.
+                let target01 = unsafe { vld1q_f64(target.as_ptr()) };
+                // SAFETY: the slice contains the final two initialized values.
+                let target23 = unsafe { vld1q_f64(target[2..].as_ptr()) };
+                let delta0 = vsubq_f64(
+                    vdupq_laneq_f64::<0>(target01),
+                    vcvt_f64_f32(vget_low_f32(rec01)),
+                );
+                let delta1 = vsubq_f64(vdupq_laneq_f64::<1>(target01), vcvt_high_f64_f32(rec01));
+                let delta2 = vsubq_f64(
+                    vdupq_laneq_f64::<0>(target23),
+                    vcvt_f64_f32(vget_low_f32(rec23)),
+                );
+                let delta3 = vsubq_f64(vdupq_laneq_f64::<1>(target23), vcvt_high_f64_f32(rec23));
+                // Each lane visits the coordinates in the single-scale order.
+                error = vfmaq_f64(error, delta0, delta0);
+                error = vfmaq_f64(error, delta1, delta1);
+                error = vfmaq_f64(error, delta2, delta2);
+                error = vfmaq_f64(error, delta3, delta3);
+            }
+        }
+        if vmaxvq_u8(max_code) >= 16 {
+            return [None; 2];
+        }
+        [vgetq_lane_f64::<0>(error), vgetq_lane_f64::<1>(error)]
+            .map(|error| error.is_finite().then_some(error))
+    }
+
     #[target_feature(enable = "neon")]
     fn reconstruction_deltas_neon(
         targets: &[f64; DIMENSION],
@@ -9675,6 +9769,41 @@ mod tests {
         assert_eq!(error(&targets, &codes, &centroids, 0.0), None);
         centroids[15] = f32::NAN;
         assert_eq!(error(&targets, &codes, &centroids, 2.0), None);
+    }
+
+    #[test]
+    fn ordered_reconstruction_errors_match_independent_scales() {
+        let mut targets = std::array::from_fn(|index| {
+            let offset = u16::try_from(index).unwrap_or(0);
+            f64::from(offset) * (f64::from(offset) - 128.5) / 73.0
+        });
+        let mut codes =
+            std::array::from_fn(|index| u8::try_from(index.wrapping_mul(5) % 15).unwrap_or(0));
+        let mut centroids = codebook();
+        centroids[15] = f32::MAX;
+        let check = |targets: &[f64; DIMENSION], codes: &[u8; DIMENSION], scales: [f32; 2]| {
+            let expected = scales.map(|scale| {
+                super::ordered_reconstruction_error(targets, codes, &centroids, scale)
+                    .map(f64::to_bits)
+            });
+            let actual = super::ordered_reconstruction_errors(targets, codes, &centroids, scales)
+                .map(|error| error.map(f64::to_bits));
+            assert_eq!(actual, expected);
+            actual.map(|error| error.is_some())
+        };
+        assert_eq!(check(&targets, &codes, [2.0, 0.5]), [true, true]);
+        // A finite baseline still survives overflow of the other selected product.
+        codes[DIMENSION - 1] = 15;
+        assert_eq!(check(&targets, &codes, [2.0, 0.5]), [false, true]);
+        assert_eq!(check(&targets, &codes, [0.5, 2.0]), [true, false]);
+        assert_eq!(check(&targets, &codes, [0.0, 0.5]), [false, true]);
+        codes[DIMENSION - 1] = 16;
+        assert_eq!(check(&targets, &codes, [2.0, 0.5]), [false, false]);
+        codes[DIMENSION - 1] = 0;
+        targets[DIMENSION - 1] = f64::NAN;
+        assert_eq!(check(&targets, &codes, [2.0, 0.5]), [false, false]);
+        targets[DIMENSION - 1] = f64::MAX;
+        assert_eq!(check(&targets, &codes, [2.0, 0.5]), [false, false]);
     }
 
     #[test]

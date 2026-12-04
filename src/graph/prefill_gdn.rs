@@ -41,12 +41,26 @@ fn chunkwise_head(
 }
 
 const WY_CHUNK_TOKENS: usize = 32;
-const KEY_DOT_STRIDE: usize = 2 * WY_CHUNK_TOKENS * WY_CHUNK_TOKENS;
+const KEY_DOT_CHUNK_LEN: usize = WY_CHUNK_TOKENS * WY_CHUNK_TOKENS;
 const GDN_INPUT_CAPACITY: usize = if crate::kernels::prefill::MAX_TILE_TOKENS > 64 {
     crate::kernels::prefill::MAX_TILE_TOKENS
 } else {
     64
 };
+
+const fn key_dot_len(count: usize) -> usize {
+    let tail = count % WY_CHUNK_TOKENS;
+    (count / WY_CHUNK_TOKENS) * KEY_DOT_CHUNK_LEN + tail * tail
+}
+
+fn key_dot_chunks(
+    count: usize,
+) -> impl Iterator<Item = (std::ops::Range<usize>, std::ops::Range<usize>)> {
+    (0..count).step_by(WY_CHUNK_TOKENS).map(move |start| {
+        let end = (start + WY_CHUNK_TOKENS).min(count);
+        (start..end, key_dot_len(start)..key_dot_len(end))
+    })
+}
 
 std::thread_local! {
     static WORKER_CARRY_STATE: std::cell::RefCell<Vec<f32>> =
@@ -82,17 +96,17 @@ fn chunkwise_head_subchunks_into(
     if count <= WY_CHUNK_TOKENS {
         return chunkwise_head_into(arithmetic, previous, inputs, key_dots, matrix, output);
     }
+    if key_dots.is_some_and(|dots| dots.len() != key_dot_len(count)) {
+        return Err(invalid("invalid GDN shared key dot geometry"));
+    }
     let state_len = matrix.len();
     resize_into(state_len, carry_state)?;
     let num_chunks = count.div_ceil(WY_CHUNK_TOKENS);
     let mut prev_in_matrix = false;
-    for chunk_idx in 0..num_chunks {
-        let start = chunk_idx * WY_CHUNK_TOKENS;
-        let end = (start + WY_CHUNK_TOKENS).min(count);
-        let chunk_inputs = &inputs[start..end];
-        let chunk_out = &mut output[start * width..end * width];
-        let chunk_dots = key_dots
-            .map(|dots| &dots[chunk_idx * KEY_DOT_STRIDE..(chunk_idx + 1) * KEY_DOT_STRIDE]);
+    for (chunk_idx, (tokens, dot_range)) in key_dot_chunks(count).enumerate() {
+        let chunk_out = &mut output[tokens.start * width..tokens.end * width];
+        let chunk_inputs = &inputs[tokens];
+        let chunk_dots = key_dots.map(|dots| &dots[dot_range]);
         let write_to_matrix = (num_chunks - 1 - chunk_idx).is_multiple_of(2);
         if chunk_idx == 0 {
             if write_to_matrix {
@@ -148,44 +162,13 @@ fn fill_key_dots_from_token_major(
 ) -> Result<()> {
     let q_range = key_head * width..(key_head + 1) * width;
     let k_range = key_width + key_head * width..key_width + (key_head + 1) * width;
-    for (token, token_mixed) in mixed.iter().enumerate() {
-        let row_base = token * 32;
-        let query_token = &token_mixed[q_range.clone()];
-        let key_token = &token_mixed[k_range.clone()];
-        let eight_blocks = token / 8;
-        for b in 0..eight_blocks {
-            let p = b * 8;
-            let keys: [&[f32]; 8] = std::array::from_fn(|i| &mixed[p + i][k_range.clone()]);
-            let pairs = arithmetic.gdn_dot_pair_eight_rows(keys, query_token, key_token)?;
-            for (i, &(q_dot, k_dot)) in pairs.iter().enumerate() {
-                dots[row_base + p + i] = q_dot;
-                dots[1024 + row_base + p + i] = k_dot;
-            }
-        }
-        let four_blocks = token / 4;
-        for b in (eight_blocks * 2)..four_blocks {
-            let p = b * 4;
-            let keys = [
-                &mixed[p][k_range.clone()],
-                &mixed[p + 1][k_range.clone()],
-                &mixed[p + 2][k_range.clone()],
-                &mixed[p + 3][k_range.clone()],
-            ];
-            let pairs = arithmetic.gdn_dot_pair_four_rows(keys, query_token, key_token)?;
-            for (i, &(q_dot, k_dot)) in pairs.iter().enumerate() {
-                dots[row_base + p + i] = q_dot;
-                dots[1024 + row_base + p + i] = k_dot;
-            }
-        }
-        for (prior, prior_mixed) in mixed[..token].iter().enumerate().skip(four_blocks * 4) {
-            let key_prior = &prior_mixed[k_range.clone()];
-            let (q_dot, k_dot) = arithmetic.gdn_dot_pair(key_prior, query_token, key_token)?;
-            dots[row_base + prior] = q_dot;
-            dots[1024 + row_base + prior] = k_dot;
-        }
-        dots[row_base + token] = arithmetic.gdn_dot(key_token, query_token)?;
-    }
-    Ok(())
+    fill_key_dots(
+        arithmetic,
+        mixed.len(),
+        |token| &mixed[token][q_range.clone()],
+        |token| &mixed[token][k_range.clone()],
+        dots,
+    )
 }
 
 fn fill_key_dots_from_head_major(
@@ -196,43 +179,55 @@ fn fill_key_dots_from_head_major(
     width: usize,
     dots: &mut [f32],
 ) -> Result<()> {
+    fill_key_dots(
+        arithmetic,
+        count,
+        |token| &q_head[token * width..(token + 1) * width],
+        |token| &k_head[token * width..(token + 1) * width],
+        dots,
+    )
+}
+
+// Token t owns t + 1 query dots followed by t key dots. Its row starts at t²,
+// and a chunk of n tokens occupies exactly n² floats.
+fn fill_key_dots<'a>(
+    arithmetic: Arithmetic,
+    count: usize,
+    query_at: impl Fn(usize) -> &'a [f32],
+    key_at: impl Fn(usize) -> &'a [f32],
+    dots: &mut [f32],
+) -> Result<()> {
     for token in 0..count {
-        let row_base = token * 32;
-        let query_token = &q_head[token * width..(token + 1) * width];
-        let key_token = &k_head[token * width..(token + 1) * width];
+        let (query_dots, key_dots) =
+            dots[token * token..(token + 1) * (token + 1)].split_at_mut(token + 1);
+        let query_token = query_at(token);
+        let key_token = key_at(token);
         let eight_blocks = token / 8;
         for b in 0..eight_blocks {
             let p = b * 8;
-            let keys: [&[f32]; 8] =
-                std::array::from_fn(|i| &k_head[(p + i) * width..(p + i + 1) * width]);
+            let keys = std::array::from_fn(|i| key_at(p + i));
             let pairs = arithmetic.gdn_dot_pair_eight_rows(keys, query_token, key_token)?;
             for (i, &(q_dot, k_dot)) in pairs.iter().enumerate() {
-                dots[row_base + p + i] = q_dot;
-                dots[1024 + row_base + p + i] = k_dot;
+                query_dots[p + i] = q_dot;
+                key_dots[p + i] = k_dot;
             }
         }
         let four_blocks = token / 4;
         for b in (eight_blocks * 2)..four_blocks {
             let p = b * 4;
-            let keys = [
-                &k_head[p * width..(p + 1) * width],
-                &k_head[(p + 1) * width..(p + 2) * width],
-                &k_head[(p + 2) * width..(p + 3) * width],
-                &k_head[(p + 3) * width..(p + 4) * width],
-            ];
+            let keys = std::array::from_fn(|i| key_at(p + i));
             let pairs = arithmetic.gdn_dot_pair_four_rows(keys, query_token, key_token)?;
             for (i, &(q_dot, k_dot)) in pairs.iter().enumerate() {
-                dots[row_base + p + i] = q_dot;
-                dots[1024 + row_base + p + i] = k_dot;
+                query_dots[p + i] = q_dot;
+                key_dots[p + i] = k_dot;
             }
         }
         for prior in (four_blocks * 4)..token {
-            let key_prior = &k_head[prior * width..(prior + 1) * width];
-            let (q_dot, k_dot) = arithmetic.gdn_dot_pair(key_prior, query_token, key_token)?;
-            dots[row_base + prior] = q_dot;
-            dots[1024 + row_base + prior] = k_dot;
+            let (q_dot, k_dot) = arithmetic.gdn_dot_pair(key_at(prior), query_token, key_token)?;
+            query_dots[prior] = q_dot;
+            key_dots[prior] = k_dot;
         }
-        dots[row_base + token] = arithmetic.gdn_dot(key_token, query_token)?;
+        query_dots[token] = arithmetic.gdn_dot(key_token, query_token)?;
     }
     Ok(())
 }
@@ -542,6 +537,9 @@ fn chunkwise_head_into(
     {
         return Err(invalid("invalid GDN chunk geometry or gates"));
     }
+    if key_dots.is_some_and(|dots| dots.len() != count * count) {
+        return Err(invalid("invalid GDN shared key dot geometry"));
+    }
     // products[t][j] is decay over (j,t], with an exact empty product of one.
     // This remains defined if a decay or a longer product underflows to zero.
     let mut products = [[0.0_f32; 32]; 32];
@@ -557,12 +555,12 @@ fn chunkwise_head_into(
             products[token][prior] = products[token][prior + 1] * inputs[prior + 1].decay;
         }
         if let Some(dots) = key_dots {
-            let row_base = token * 32;
+            let (query_dots, key_dots) =
+                dots[token * token..(token + 1) * (token + 1)].split_at(token + 1);
             for prior in 0..=token {
-                cross_query[token][prior] = products[token][prior] * dots[row_base + prior];
+                cross_query[token][prior] = products[token][prior] * query_dots[prior];
                 if prior < token {
-                    cross_key[token][prior] =
-                        products[token][prior] * dots[1024 + row_base + prior];
+                    cross_key[token][prior] = products[token][prior] * key_dots[prior];
                 }
             }
         } else {
@@ -1536,24 +1534,17 @@ fn dispatch_fused_conv_tasks(
                     )
                 })
                 .and_then(|()| {
-                    for (chunk_idx, dots) in key_dots
-                        .as_chunks_mut::<KEY_DOT_STRIDE>()
-                        .0
-                        .iter_mut()
-                        .enumerate()
-                    {
+                    for (tokens, dot_range) in key_dot_chunks(count) {
                         if cancelled.load(Ordering::Acquire) {
                             return Ok(());
                         }
-                        let c_start = chunk_idx * WY_CHUNK_TOKENS;
-                        let c_end = (c_start + WY_CHUNK_TOKENS).min(count);
                         fill_key_dots_from_head_major(
                             arithmetic,
-                            &q_out[c_start * width..c_end * width],
-                            &k_out[c_start * width..c_end * width],
-                            c_end - c_start,
+                            &q_out[tokens.start * width..tokens.end * width],
+                            &k_out[tokens.start * width..tokens.end * width],
+                            tokens.len(),
                             width,
-                            dots,
+                            &mut key_dots[dot_range],
                         )?;
                     }
                     Ok(())
@@ -1804,12 +1795,7 @@ fn recurrent_tile_with_tape<'a>(
     let parallelize_post_conv = tile.projector.row_parallelism().workers() > 1 && count > 1;
     let conv_head_major = conv_aligned && count > 1;
     let chunkwise = allow_chunkwise_gdn && tile.chunkwise_gdn && folded.is_none();
-    let wy_chunks = if chunkwise {
-        count.div_ceil(WY_CHUNK_TOKENS)
-    } else {
-        1
-    };
-    let head_dot_stride = wy_chunks * KEY_DOT_STRIDE;
+    let head_dot_stride = key_dot_len(count);
     let use_shared_key_dots =
         chunkwise && width > 0 && geometry.ssm_values > geometry.ssm_keys && geometry.ssm_keys > 0;
     let fuse_conv_key_dots = allow_fused
@@ -2045,28 +2031,28 @@ fn recurrent_tile_with_tape<'a>(
             |base_key, chunk| {
                 for (offset, head_dots_all) in chunk.chunks_exact_mut(head_dot_stride).enumerate() {
                     let key_head = base_key + offset;
-                    for (chunk_idx, dots) in head_dots_all
-                        .as_chunks_mut::<KEY_DOT_STRIDE>()
-                        .0
-                        .iter_mut()
-                        .enumerate()
-                    {
-                        let c_start = chunk_idx * WY_CHUNK_TOKENS;
-                        let c_end = (c_start + WY_CHUNK_TOKENS).min(count);
-                        let c_len = c_end - c_start;
+                    for (tokens, dot_range) in key_dot_chunks(count) {
+                        let dots = &mut head_dots_all[dot_range];
                         if conv_head_major {
+                            let c_start = tokens.start;
+                            let c_end = tokens.end;
                             let q_head = &conv_ref[key_head * head_out_len + c_start * width
                                 ..key_head * head_out_len + c_end * width];
                             let k_head_idx = geometry.ssm_keys + key_head;
                             let k_head = &conv_ref[k_head_idx * head_out_len + c_start * width
                                 ..k_head_idx * head_out_len + c_end * width];
                             fill_key_dots_from_head_major(
-                                arithmetic, q_head, k_head, c_len, width, dots,
+                                arithmetic,
+                                q_head,
+                                k_head,
+                                tokens.len(),
+                                width,
+                                dots,
                             )?;
                         } else {
                             fill_key_dots_from_token_major(
                                 arithmetic,
-                                &mixed_ref[c_start..c_end],
+                                &mixed_ref[tokens],
                                 key_width,
                                 width,
                                 key_head,
@@ -3027,7 +3013,7 @@ mod tests {
             beta: 0.5,
         };
         let previous = [0.0_f32; 64];
-        let shared_dots = [0.0_f32; KEY_DOT_STRIDE];
+        let shared_dots = [0.0_f32; 4];
         for second in [
             ChunkTokenInput {
                 query: &poison_row,
@@ -3051,6 +3037,43 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn chunkwise_gdn_rejects_truncated_shared_dots_before_writes() {
+        let input = ChunkTokenInput {
+            query: &[0.125],
+            key: &[0.25],
+            value: &[0.5],
+            decay: 1.0,
+            beta: 1.0,
+        };
+        for (count, dot_count) in [(2, 4), (33, 1025)] {
+            let inputs = vec![input; count];
+            let dots = vec![0.0; dot_count - 1];
+            let mut state = [0.5];
+            let mut output = vec![0.25; count];
+            let mut carry_state = Vec::new();
+            let error = chunkwise_head_subchunks_into(
+                Arithmetic::PinnedSwift,
+                &[0.125],
+                &inputs,
+                Some(&dots),
+                1,
+                &mut carry_state,
+                &mut state,
+                &mut output,
+            )
+            .expect_err("truncated shared key dots must be rejected");
+            assert!(error.to_string().contains("shared key dot geometry"));
+            assert_eq!(state.map(f32::to_bits), [0.5_f32.to_bits()]);
+            assert!(
+                output
+                    .iter()
+                    .all(|value| value.to_bits() == 0.25_f32.to_bits())
+            );
+            assert!(carry_state.is_empty());
         }
     }
 
@@ -3365,27 +3388,20 @@ mod tests {
                 beta: [0.125_f32, 0.156_25, 0.1875, 0.218_75, 0.25][t % 5],
             })
             .collect();
-        let chunks = count.div_ceil(WY_CHUNK_TOKENS);
-        let mut dots_all = vec![0.0_f32; chunks * KEY_DOT_STRIDE];
+        let mut dots_all = vec![f32::NAN; key_dot_len(count)];
         let q_flat: Vec<f32> = q.iter().flat_map(|row| row.iter().copied()).collect();
         let k_flat: Vec<f32> = k.iter().flat_map(|row| row.iter().copied()).collect();
-        for (chunk_idx, dots) in dots_all
-            .as_chunks_mut::<KEY_DOT_STRIDE>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            let c_start = chunk_idx * WY_CHUNK_TOKENS;
-            let c_end = (c_start + WY_CHUNK_TOKENS).min(count);
+        for (tokens, dot_range) in key_dot_chunks(count) {
             fill_key_dots_from_head_major(
                 arithmetic,
-                &q_flat[c_start * width..c_end * width],
-                &k_flat[c_start * width..c_end * width],
-                c_end - c_start,
+                &q_flat[tokens.start * width..tokens.end * width],
+                &k_flat[tokens.start * width..tokens.end * width],
+                tokens.len(),
                 width,
-                dots,
+                &mut dots_all[dot_range],
             )?;
         }
+        assert!(dots_all.iter().all(|dot| dot.is_finite()));
         let (mut ref_a, mut ref_b, mut ref_out) = (
             vec![0.0_f32; state_len],
             vec![0.0_f32; state_len],
@@ -3395,7 +3411,7 @@ mod tests {
             arithmetic,
             &prev,
             &inputs[..WY_CHUNK_TOKENS],
-            Some(&dots_all[..KEY_DOT_STRIDE]),
+            None,
             &mut ref_a,
             &mut ref_out[..WY_CHUNK_TOKENS * width],
         )?;
@@ -3403,7 +3419,7 @@ mod tests {
             arithmetic,
             &ref_a,
             &inputs[WY_CHUNK_TOKENS..],
-            Some(&dots_all[KEY_DOT_STRIDE..2 * KEY_DOT_STRIDE]),
+            None,
             &mut ref_b,
             &mut ref_out[WY_CHUNK_TOKENS * width..],
         )?;
@@ -3916,6 +3932,11 @@ mod tests {
                             allow_fused,
                             true,
                         )?;
+                        let expected_dots_per_head = if count == 16 { 256 } else { 1024 + 9 };
+                        assert_eq!(
+                            tile.gdn_key_dots.len(),
+                            geometry.ssm_keys * expected_dots_per_head
+                        );
 
                         let LayerState::Recurrent {
                             convolution: out_hist,

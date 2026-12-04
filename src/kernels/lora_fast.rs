@@ -100,6 +100,56 @@ fn reduce_acc_pair(acc0: f32x4<Neon>, acc1: f32x4<Neon>) -> f32 {
     target_feature = "neon"
 ))]
 #[inline]
+fn load_rank32(neon: Neon, ranks: &[f32]) -> [f32x4<Neon>; 8] {
+    std::array::from_fn(|i| f32x4::from_slice(neon, &ranks[i * 4..(i + 1) * 4]))
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[inline]
+fn dot_row_pinned_rank4<W: FastLoraWeight>(neon: Neon, b_row: &[W], r0: f32x4<Neon>) -> f32 {
+    let zero = f32x4::splat(neon, 0.0);
+    let (chunks, _) = b_row.as_chunks::<4>();
+    let w0 = W::load_x4(neon, &chunks[0]);
+    let acc0 = w0.mul_add_precise(r0, zero);
+    reduce_acc_pair(acc0, zero)
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[inline]
+fn dot_row_pinned_rank8<W: FastLoraWeight>(
+    neon: Neon,
+    b_row: &[W],
+    r0: f32x4<Neon>,
+    r1: f32x4<Neon>,
+) -> f32 {
+    let zero = f32x4::splat(neon, 0.0);
+    let (chunks, _) = b_row.as_chunks::<8>();
+    let (w0, w1) = W::load_x8(neon, &chunks[0]);
+    let acc0 = w0.mul_add_precise(r0, zero);
+    let acc1 = w1.mul_add_precise(r1, zero);
+    reduce_acc_pair(acc0, acc1)
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[inline]
 fn dot_row_pinned_rank16<W: FastLoraWeight>(
     neon: Neon,
     b_row: &[W],
@@ -114,6 +164,36 @@ fn dot_row_pinned_rank16<W: FastLoraWeight>(
     let (w2, w3) = W::load_x8(neon, &chunks[1]);
     let acc0 = w2.mul_add_precise(r2, w0.mul_add_precise(r0, zero));
     let acc1 = w3.mul_add_precise(r3, w1.mul_add_precise(r1, zero));
+    reduce_acc_pair(acc0, acc1)
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[inline]
+fn dot_row_pinned_rank32<W: FastLoraWeight>(
+    neon: Neon,
+    b_row: &[W],
+    r: [f32x4<Neon>; 8],
+) -> f32 {
+    let zero = f32x4::splat(neon, 0.0);
+    let (chunks, _) = b_row.as_chunks::<8>();
+    let (w0, w1) = W::load_x8(neon, &chunks[0]);
+    let mut acc0 = w0.mul_add_precise(r[0], zero);
+    let mut acc1 = w1.mul_add_precise(r[1], zero);
+    let (w2, w3) = W::load_x8(neon, &chunks[1]);
+    acc0 = w2.mul_add_precise(r[2], acc0);
+    acc1 = w3.mul_add_precise(r[3], acc1);
+    let (w4, w5) = W::load_x8(neon, &chunks[2]);
+    acc0 = w4.mul_add_precise(r[4], acc0);
+    acc1 = w5.mul_add_precise(r[5], acc1);
+    let (w6, w7) = W::load_x8(neon, &chunks[3]);
+    acc0 = w6.mul_add_precise(r[6], acc0);
+    acc1 = w7.mul_add_precise(r[7], acc1);
     reduce_acc_pair(acc0, acc1)
 }
 
@@ -209,6 +289,37 @@ fn dot_four_rows_general<W: FastLoraWeight>(
     target_env = "msvc",
     target_feature = "neon"
 ))]
+#[inline]
+fn lora_multi_b_pinned<W: FastLoraWeight, const R: usize>(
+    b_weights: &[W],
+    scale: f32,
+    base_output: &[f32],
+    correction: &mut [f32],
+    mut dot_row: impl FnMut(&[W]) -> f32,
+) -> bool {
+    for (b_row, (&base, dst)) in b_weights
+        .as_chunks::<R>()
+        .0
+        .iter()
+        .zip(base_output.iter().zip(correction.iter_mut()))
+    {
+        let dot = dot_row(b_row);
+        let updated = dot.mul_add(scale, base);
+        if !updated.is_finite() {
+            return false;
+        }
+        *dst = updated;
+    }
+    true
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
 fn lora_multi_b_generic<W: FastLoraWeight>(
     b_weights: &[W],
     ranks: &[f32],
@@ -224,52 +335,59 @@ fn lora_multi_b_generic<W: FastLoraWeight>(
     {
         return Some(false);
     }
+
+    match rank {
+        4 => {
+            let r0 = f32x4::from_slice(neon, ranks);
+            return Some(lora_multi_b_pinned::<_, 4>(
+                b_weights,
+                scale,
+                base_output,
+                correction,
+                |b_row| dot_row_pinned_rank4(neon, b_row, r0),
+            ));
+        }
+        8 => {
+            let r0 = f32x4::from_slice(neon, &ranks[0..4]);
+            let r1 = f32x4::from_slice(neon, &ranks[4..8]);
+            return Some(lora_multi_b_pinned::<_, 8>(
+                b_weights,
+                scale,
+                base_output,
+                correction,
+                |b_row| dot_row_pinned_rank8(neon, b_row, r0, r1),
+            ));
+        }
+        16 => {
+            let r0 = f32x4::from_slice(neon, &ranks[0..4]);
+            let r1 = f32x4::from_slice(neon, &ranks[4..8]);
+            let r2 = f32x4::from_slice(neon, &ranks[8..12]);
+            let r3 = f32x4::from_slice(neon, &ranks[12..16]);
+            return Some(lora_multi_b_pinned::<_, 16>(
+                b_weights,
+                scale,
+                base_output,
+                correction,
+                |b_row| dot_row_pinned_rank16(neon, b_row, r0, r1, r2, r3),
+            ));
+        }
+        32 => {
+            let r = load_rank32(neon, ranks);
+            return Some(lora_multi_b_pinned::<_, 32>(
+                b_weights,
+                scale,
+                base_output,
+                correction,
+                |b_row| dot_row_pinned_rank32(neon, b_row, r),
+            ));
+        }
+        _ => {}
+    }
+
     let (base_quads, base_tail) = base_output.as_chunks::<4>();
     let (corr_quads, corr_tail) = correction.as_chunks_mut::<4>();
     let quad_weights_len = base_quads.len() * 4 * rank;
     let (b_quads, b_tail) = b_weights.split_at(quad_weights_len);
-
-    if rank == 16 {
-        let r0 = f32x4::from_slice(neon, &ranks[0..4]);
-        let r1 = f32x4::from_slice(neon, &ranks[4..8]);
-        let r2 = f32x4::from_slice(neon, &ranks[8..12]);
-        let r3 = f32x4::from_slice(neon, &ranks[12..16]);
-        for ((b_quad, base4), corr4) in b_quads
-            .as_chunks::<64>()
-            .0
-            .iter()
-            .zip(base_quads)
-            .zip(corr_quads.iter_mut())
-        {
-            for (b_row, (&base, dst)) in b_quad
-                .as_chunks::<16>()
-                .0
-                .iter()
-                .zip(base4.iter().zip(corr4.iter_mut()))
-            {
-                let dot = dot_row_pinned_rank16(neon, b_row, r0, r1, r2, r3);
-                let updated = dot.mul_add(scale, base);
-                if !updated.is_finite() {
-                    return Some(false);
-                }
-                *dst = updated;
-            }
-        }
-        for (b_row, (&base, dst)) in b_tail
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .zip(base_tail.iter().zip(corr_tail.iter_mut()))
-        {
-            let dot = dot_row_pinned_rank16(neon, b_row, r0, r1, r2, r3);
-            let updated = dot.mul_add(scale, base);
-            if !updated.is_finite() {
-                return Some(false);
-            }
-            *dst = updated;
-        }
-        return Some(true);
-    }
 
     for ((b_quad, base4), corr4) in b_quads
         .chunks_exact(4 * rank)
@@ -309,6 +427,31 @@ fn lora_multi_b_generic<W: FastLoraWeight>(
     target_env = "msvc",
     target_feature = "neon"
 ))]
+#[inline]
+fn lora_multi_b_inplace_one_pinned<W: FastLoraWeight, const R: usize>(
+    b_weights: &[W],
+    scale: f32,
+    output: &mut [f32],
+    mut dot_row: impl FnMut(&[W]) -> f32,
+) -> bool {
+    for (b_row, slot) in b_weights.as_chunks::<R>().0.iter().zip(output.iter_mut()) {
+        let dot = dot_row(b_row);
+        let updated = dot.mul_add(scale, *slot);
+        if !updated.is_finite() {
+            return false;
+        }
+        *slot = updated;
+    }
+    true
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
 fn lora_multi_b_inplace_one<W: FastLoraWeight>(
     neon: Neon,
     b_weights: &[W],
@@ -317,35 +460,41 @@ fn lora_multi_b_inplace_one<W: FastLoraWeight>(
     output: &mut [f32],
 ) -> bool {
     let rank = ranks.len();
+    match rank {
+        4 => {
+            let r0 = f32x4::from_slice(neon, ranks);
+            return lora_multi_b_inplace_one_pinned::<_, 4>(b_weights, scale, output, |b_row| {
+                dot_row_pinned_rank4(neon, b_row, r0)
+            });
+        }
+        8 => {
+            let r0 = f32x4::from_slice(neon, &ranks[0..4]);
+            let r1 = f32x4::from_slice(neon, &ranks[4..8]);
+            return lora_multi_b_inplace_one_pinned::<_, 8>(b_weights, scale, output, |b_row| {
+                dot_row_pinned_rank8(neon, b_row, r0, r1)
+            });
+        }
+        16 => {
+            let r0 = f32x4::from_slice(neon, &ranks[0..4]);
+            let r1 = f32x4::from_slice(neon, &ranks[4..8]);
+            let r2 = f32x4::from_slice(neon, &ranks[8..12]);
+            let r3 = f32x4::from_slice(neon, &ranks[12..16]);
+            return lora_multi_b_inplace_one_pinned::<_, 16>(b_weights, scale, output, |b_row| {
+                dot_row_pinned_rank16(neon, b_row, r0, r1, r2, r3)
+            });
+        }
+        32 => {
+            let r = load_rank32(neon, ranks);
+            return lora_multi_b_inplace_one_pinned::<_, 32>(b_weights, scale, output, |b_row| {
+                dot_row_pinned_rank32(neon, b_row, r)
+            });
+        }
+        _ => {}
+    }
+
     let (out_quads, out_tail) = output.as_chunks_mut::<4>();
     let quad_weights_len = out_quads.len() * 4 * rank;
     let (b_quads, b_tail) = b_weights.split_at(quad_weights_len);
-
-    if rank == 16 {
-        let r0 = f32x4::from_slice(neon, &ranks[0..4]);
-        let r1 = f32x4::from_slice(neon, &ranks[4..8]);
-        let r2 = f32x4::from_slice(neon, &ranks[8..12]);
-        let r3 = f32x4::from_slice(neon, &ranks[12..16]);
-        for (b_quad, out4) in b_quads.as_chunks::<64>().0.iter().zip(out_quads.iter_mut()) {
-            for (b_row, slot) in b_quad.as_chunks::<16>().0.iter().zip(out4.iter_mut()) {
-                let dot = dot_row_pinned_rank16(neon, b_row, r0, r1, r2, r3);
-                let updated = dot.mul_add(scale, *slot);
-                if !updated.is_finite() {
-                    return false;
-                }
-                *slot = updated;
-            }
-        }
-        for (b_row, slot) in b_tail.as_chunks::<16>().0.iter().zip(out_tail.iter_mut()) {
-            let dot = dot_row_pinned_rank16(neon, b_row, r0, r1, r2, r3);
-            let updated = dot.mul_add(scale, *slot);
-            if !updated.is_finite() {
-                return false;
-            }
-            *slot = updated;
-        }
-        return true;
-    }
 
     for (b_quad, out4) in b_quads.chunks_exact(4 * rank).zip(out_quads.iter_mut()) {
         let (r0, rest) = b_quad.split_at(rank);
@@ -378,6 +527,97 @@ fn lora_multi_b_inplace_one<W: FastLoraWeight>(
     target_env = "msvc",
     target_feature = "neon"
 ))]
+#[inline]
+fn lora_multi_b_inplace_two_pinned<W: FastLoraWeight, const R: usize>(
+    b_weights: &[W],
+    scale: f32,
+    out0: &mut [f32],
+    out1: &mut [f32],
+    mut dot_pair: impl FnMut(&[W; R]) -> (f32, f32),
+) -> bool {
+    for (b_row, (slot0, slot1)) in b_weights
+        .as_chunks::<R>()
+        .0
+        .iter()
+        .zip(out0.iter_mut().zip(out1.iter_mut()))
+    {
+        let (dot0, dot1) = dot_pair(b_row);
+        let u0 = dot0.mul_add(scale, *slot0);
+        let u1 = dot1.mul_add(scale, *slot1);
+        if !u0.is_finite() || !u1.is_finite() {
+            return false;
+        }
+        *slot0 = u0;
+        *slot1 = u1;
+    }
+    true
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+fn lora_multi_b_inplace_two_rank4<W: FastLoraWeight>(
+    neon: Neon,
+    b_weights: &[W],
+    ranks0: &[f32],
+    ranks1: &[f32],
+    scale: f32,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) -> bool {
+    let r0 = f32x4::from_slice(neon, ranks0);
+    let r1 = f32x4::from_slice(neon, ranks1);
+    let zero = f32x4::splat(neon, 0.0);
+    lora_multi_b_inplace_two_pinned::<_, 4>(b_weights, scale, out0, out1, |b_row| {
+        let w = W::load_x4(neon, b_row);
+        let acc0 = w.mul_add_precise(r0, zero);
+        let acc1 = w.mul_add_precise(r1, zero);
+        (reduce_acc_pair(acc0, zero), reduce_acc_pair(acc1, zero))
+    })
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+fn lora_multi_b_inplace_two_rank8<W: FastLoraWeight>(
+    neon: Neon,
+    b_weights: &[W],
+    ranks0: &[f32],
+    ranks1: &[f32],
+    scale: f32,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) -> bool {
+    let r00 = f32x4::from_slice(neon, &ranks0[0..4]);
+    let r01 = f32x4::from_slice(neon, &ranks0[4..8]);
+    let r10 = f32x4::from_slice(neon, &ranks1[0..4]);
+    let r11 = f32x4::from_slice(neon, &ranks1[4..8]);
+    let zero = f32x4::splat(neon, 0.0);
+    lora_multi_b_inplace_two_pinned::<_, 8>(b_weights, scale, out0, out1, |b_row| {
+        let (w0, w1) = W::load_x8(neon, b_row);
+        let acc00 = w0.mul_add_precise(r00, zero);
+        let acc01 = w1.mul_add_precise(r01, zero);
+        let acc10 = w0.mul_add_precise(r10, zero);
+        let acc11 = w1.mul_add_precise(r11, zero);
+        (reduce_acc_pair(acc00, acc01), reduce_acc_pair(acc10, acc11))
+    })
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
 fn lora_multi_b_inplace_two_rank16<W: FastLoraWeight>(
     neon: Neon,
     b_weights: &[W],
@@ -397,12 +637,7 @@ fn lora_multi_b_inplace_two_rank16<W: FastLoraWeight>(
     let r13 = f32x4::from_slice(neon, &ranks1[12..16]);
     let zero = f32x4::splat(neon, 0.0);
 
-    for (b_row, (slot0, slot1)) in b_weights
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .zip(out0.iter_mut().zip(out1.iter_mut()))
-    {
+    lora_multi_b_inplace_two_pinned::<_, 16>(b_weights, scale, out0, out1, |b_row| {
         let chunks = b_row.as_chunks::<8>().0;
         let (w0, w1) = W::load_x8(neon, &chunks[0]);
         let (w2, w3) = W::load_x8(neon, &chunks[1]);
@@ -410,17 +645,58 @@ fn lora_multi_b_inplace_two_rank16<W: FastLoraWeight>(
         let acc01 = w3.mul_add_precise(r03, w1.mul_add_precise(r01, zero));
         let acc10 = w2.mul_add_precise(r12, w0.mul_add_precise(r10, zero));
         let acc11 = w3.mul_add_precise(r13, w1.mul_add_precise(r11, zero));
-        let dot0 = reduce_acc_pair(acc00, acc01);
-        let dot1 = reduce_acc_pair(acc10, acc11);
-        let u0 = dot0.mul_add(scale, *slot0);
-        let u1 = dot1.mul_add(scale, *slot1);
-        if !u0.is_finite() || !u1.is_finite() {
-            return false;
-        }
-        *slot0 = u0;
-        *slot1 = u1;
-    }
-    true
+        (reduce_acc_pair(acc00, acc01), reduce_acc_pair(acc10, acc11))
+    })
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+fn lora_multi_b_inplace_two_rank32<W: FastLoraWeight>(
+    neon: Neon,
+    b_weights: &[W],
+    ranks0: &[f32],
+    ranks1: &[f32],
+    scale: f32,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) -> bool {
+    let r0 = load_rank32(neon, ranks0);
+    let r1 = load_rank32(neon, ranks1);
+    let zero = f32x4::splat(neon, 0.0);
+
+    lora_multi_b_inplace_two_pinned::<_, 32>(b_weights, scale, out0, out1, |b_row| {
+        let chunks = b_row.as_chunks::<8>().0;
+        let (w0, w1) = W::load_x8(neon, &chunks[0]);
+        let mut acc00 = w0.mul_add_precise(r0[0], zero);
+        let mut acc01 = w1.mul_add_precise(r0[1], zero);
+        let mut acc10 = w0.mul_add_precise(r1[0], zero);
+        let mut acc11 = w1.mul_add_precise(r1[1], zero);
+
+        let (w2, w3) = W::load_x8(neon, &chunks[1]);
+        acc00 = w2.mul_add_precise(r0[2], acc00);
+        acc01 = w3.mul_add_precise(r0[3], acc01);
+        acc10 = w2.mul_add_precise(r1[2], acc10);
+        acc11 = w3.mul_add_precise(r1[3], acc11);
+
+        let (w4, w5) = W::load_x8(neon, &chunks[2]);
+        acc00 = w4.mul_add_precise(r0[4], acc00);
+        acc01 = w5.mul_add_precise(r0[5], acc01);
+        acc10 = w4.mul_add_precise(r1[4], acc10);
+        acc11 = w5.mul_add_precise(r1[5], acc11);
+
+        let (w6, w7) = W::load_x8(neon, &chunks[3]);
+        acc00 = w6.mul_add_precise(r0[6], acc00);
+        acc01 = w7.mul_add_precise(r0[7], acc01);
+        acc10 = w6.mul_add_precise(r1[6], acc10);
+        acc11 = w7.mul_add_precise(r1[7], acc11);
+
+        (reduce_acc_pair(acc00, acc01), reduce_acc_pair(acc10, acc11))
+    })
 }
 
 #[cfg(all(
@@ -516,10 +792,18 @@ fn lora_multi_b_tokens_in_place_generic<W: FastLoraWeight>(
         let base_t = pair_idx * 2;
         let ranks0 = &ranks[base_t * rank..(base_t + 1) * rank];
         let ranks1 = &ranks[(base_t + 1) * rank..(base_t + 2) * rank];
-        let ok = if rank == 16 {
-            lora_multi_b_inplace_two_rank16(neon, b_weights, ranks0, ranks1, scale, out0, out1)
-        } else {
-            lora_multi_b_inplace_two_general(neon, b_weights, ranks0, ranks1, scale, out0, out1)
+        let ok = match rank {
+            4 => lora_multi_b_inplace_two_rank4(neon, b_weights, ranks0, ranks1, scale, out0, out1),
+            8 => lora_multi_b_inplace_two_rank8(neon, b_weights, ranks0, ranks1, scale, out0, out1),
+            16 => {
+                lora_multi_b_inplace_two_rank16(neon, b_weights, ranks0, ranks1, scale, out0, out1)
+            }
+            32 => {
+                lora_multi_b_inplace_two_rank32(neon, b_weights, ranks0, ranks1, scale, out0, out1)
+            }
+            _ => {
+                lora_multi_b_inplace_two_general(neon, b_weights, ranks0, ranks1, scale, out0, out1)
+            }
         };
         if !ok {
             return Some(false);
@@ -600,4 +884,194 @@ pub(super) fn lora_multi_b_tokens_in_place_f32(
     outputs: &mut [Vec<f32>],
 ) -> Option<bool> {
     lora_multi_b_tokens_in_place_generic(b_weights, ranks, rank, scale, outputs)
+}
+
+#[cfg(all(
+    test,
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+mod tests {
+    use super::*;
+
+    fn next_u32(state: &mut u64) -> u32 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        u32::try_from(*state >> 32).unwrap_or(0)
+    }
+
+    fn sample_f32(state: &mut u64) -> f32 {
+        let bits = next_u32(state);
+        if bits.trailing_zeros() >= 5 {
+            return if bits & 0x20 == 0 { 0.0 } else { -0.0 };
+        }
+        let low = u16::try_from(bits & 0xffff).unwrap_or(0);
+        let signed = i16::from_ne_bytes(low.to_ne_bytes());
+        f32::from(signed) / 4096.0
+    }
+
+    fn sample_f16_bits(state: &mut u64) -> u16 {
+        let bits = next_u32(state);
+        let sign = u16::try_from((bits >> 31) << 15).unwrap_or(0);
+        let exp = u16::try_from(10 + (bits & 0x7)).unwrap_or(15);
+        let mant = u16::try_from((bits >> 8) & 0x03ff).unwrap_or(0);
+        match bits % 64 {
+            0 => 0x0000,
+            1 => 0x8000,
+            2 => 0x0001,
+            3 => 0x8001,
+            _ => sign | (exp << 10) | mant,
+        }
+    }
+
+    const TEST_RANKS: [usize; 9] = [1, 3, 4, 7, 8, 12, 16, 24, 32];
+    const TEST_OUT_FEATURES: [usize; 5] = [1, 3, 4, 7, 13];
+    const TEST_SCALES: [f32; 3] = [0.75_f32, -0.375_f32, 0.0_f32];
+
+    #[test]
+    fn lora_multi_b_decode_pinned_ranks_match_scalar_bit_exact() {
+        let mut rng = 0x243f_6a88_85a3_08d3_u64;
+
+        for &rank in &TEST_RANKS {
+            for &out_features in &TEST_OUT_FEATURES {
+                let b_f16: Vec<u16> = (0..out_features * rank)
+                    .map(|_| sample_f16_bits(&mut rng))
+                    .collect();
+                let b_f32: Vec<f32> = (0..out_features * rank)
+                    .map(|_| sample_f32(&mut rng))
+                    .collect();
+
+                for &scale in &TEST_SCALES {
+                    let ranks_single: Vec<f32> = (0..rank).map(|_| sample_f32(&mut rng)).collect();
+                    let base: Vec<f32> = (0..out_features).map(|_| sample_f32(&mut rng)).collect();
+
+                    let mut expected_f16 = vec![0.0_f32; out_features];
+                    let mut expected_f32 = vec![0.0_f32; out_features];
+                    for row in 0..out_features {
+                        let d16 = super::super::dot_multi_scalar(
+                            &b_f16[row * rank..(row + 1) * rank],
+                            &ranks_single,
+                        );
+                        expected_f16[row] = d16.mul_add(scale, base[row]);
+                        let d32 = super::super::dot_multi_scalar(
+                            &b_f32[row * rank..(row + 1) * rank],
+                            &ranks_single,
+                        );
+                        expected_f32[row] = d32.mul_add(scale, base[row]);
+                    }
+
+                    let mut actual_f16 = vec![0.0_f32; out_features];
+                    assert_eq!(
+                        lora_multi_b_f16(&b_f16, &ranks_single, scale, &base, &mut actual_f16),
+                        Some(true)
+                    );
+                    assert_eq!(
+                        actual_f16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        expected_f16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "single-token f16 mismatch rank={rank} out_features={out_features} scale={scale}"
+                    );
+
+                    let mut actual_f32 = vec![0.0_f32; out_features];
+                    assert_eq!(
+                        lora_multi_b_f32(&b_f32, &ranks_single, scale, &base, &mut actual_f32),
+                        Some(true)
+                    );
+                    assert_eq!(
+                        actual_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        expected_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "single-token f32 mismatch rank={rank} out_features={out_features} scale={scale}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lora_multi_b_prefill_pinned_ranks_match_scalar_bit_exact() {
+        const TOKEN_COUNTS: [usize; 4] = [1, 2, 3, 5];
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+
+        for &rank in &TEST_RANKS {
+            for &out_features in &TEST_OUT_FEATURES {
+                let b_f16: Vec<u16> = (0..out_features * rank)
+                    .map(|_| sample_f16_bits(&mut rng))
+                    .collect();
+                let b_f32: Vec<f32> = (0..out_features * rank)
+                    .map(|_| sample_f32(&mut rng))
+                    .collect();
+
+                for &scale in &TEST_SCALES {
+                    for &n_tokens in &TOKEN_COUNTS {
+                        let ranks_tok: Vec<f32> =
+                            (0..n_tokens * rank).map(|_| sample_f32(&mut rng)).collect();
+                        let initial_outputs: Vec<Vec<f32>> = (0..n_tokens)
+                            .map(|_| (0..out_features).map(|_| sample_f32(&mut rng)).collect())
+                            .collect();
+
+                        let mut exp_tok_f16 = initial_outputs.clone();
+                        let mut exp_tok_f32 = initial_outputs.clone();
+                        for (t, (out16, out32)) in
+                            exp_tok_f16.iter_mut().zip(exp_tok_f32.iter_mut()).enumerate()
+                        {
+                            let r_slice = &ranks_tok[t * rank..(t + 1) * rank];
+                            for row in 0..out_features {
+                                let d16 = super::super::dot_multi_scalar(
+                                    &b_f16[row * rank..(row + 1) * rank],
+                                    r_slice,
+                                );
+                                out16[row] = d16.mul_add(scale, out16[row]);
+                                let d32 = super::super::dot_multi_scalar(
+                                    &b_f32[row * rank..(row + 1) * rank],
+                                    r_slice,
+                                );
+                                out32[row] = d32.mul_add(scale, out32[row]);
+                            }
+                        }
+
+                        let mut act_tok_f16 = initial_outputs.clone();
+                        assert_eq!(
+                            lora_multi_b_tokens_in_place_f16(
+                                &b_f16,
+                                &ranks_tok,
+                                rank,
+                                scale,
+                                &mut act_tok_f16,
+                            ),
+                            Some(true)
+                        );
+                        for t in 0..n_tokens {
+                            assert_eq!(
+                                act_tok_f16[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                exp_tok_f16[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                "multi-token f16 mismatch rank={rank} out_features={out_features} n_tokens={n_tokens} tok={t}"
+                            );
+                        }
+
+                        let mut act_tok_f32 = initial_outputs;
+                        assert_eq!(
+                            lora_multi_b_tokens_in_place_f32(
+                                &b_f32,
+                                &ranks_tok,
+                                rank,
+                                scale,
+                                &mut act_tok_f32,
+                            ),
+                            Some(true)
+                        );
+                        for t in 0..n_tokens {
+                            assert_eq!(
+                                act_tok_f32[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                exp_tok_f32[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                "multi-token f32 mismatch rank={rank} out_features={out_features} n_tokens={n_tokens} tok={t}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

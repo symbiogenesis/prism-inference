@@ -1291,7 +1291,7 @@ pub(super) fn recurrent_tile<'a>(
     projection_scratch: &mut crate::kernels::MatvecScratch,
     previous_norm: TileReuse<'a>,
     count: usize,
-    check: &(impl Fn() -> Result<()> + ?Sized),
+    check: &dyn Fn() -> Result<()>,
     tile: &mut TiledPrefill,
     executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
 ) -> Result<()> {
@@ -1331,7 +1331,7 @@ pub(super) fn recurrent_tile_folded<'a>(
     projection_scratch: &mut crate::kernels::MatvecScratch,
     previous_norm: TileReuse<'a>,
     count: usize,
-    check: &(impl Fn() -> Result<()> + ?Sized),
+    check: &dyn Fn() -> Result<()>,
     tile: &mut TiledPrefill,
     executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
     folded: &mut FoldedRecurrentLayerTape,
@@ -1482,7 +1482,7 @@ fn dispatch_fused_conv_tasks(
     width: usize,
     hist_width: usize,
     head_coeff: usize,
-    check: &(impl Fn() -> Result<()> + ?Sized),
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1615,7 +1615,7 @@ fn run_fused_conv_and_key_dots(
     width: usize,
     hist_width: usize,
     head_dot_stride: usize,
-    check: &(impl Fn() -> Result<()> + ?Sized),
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     const FUSED_CONV_STACK_CAP: usize = 64;
 
@@ -1733,7 +1733,7 @@ fn recurrent_tile_with_tape<'a>(
     projection_scratch: &mut crate::kernels::MatvecScratch,
     previous_norm: TileReuse<'a>,
     count: usize,
-    check: &(impl Fn() -> Result<()> + ?Sized),
+    check: &dyn Fn() -> Result<()>,
     tile: &mut TiledPrefill,
     mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
     mut folded: Option<&mut FoldedRecurrentLayerTape>,

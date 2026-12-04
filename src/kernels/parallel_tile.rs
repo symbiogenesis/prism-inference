@@ -31,7 +31,7 @@ fn dispatch_tile_chunks<const TOKENS: usize>(
     row_bytes: usize,
     outputs: &mut [Vec<f32>],
     decoded_blocks: &mut u64,
-    check: &(impl Fn() -> Result<()> + ?Sized),
+    check: &dyn Fn() -> Result<()>,
     run_task: impl Fn(usize, &mut Task<'_, TOKENS>, &std::sync::atomic::AtomicBool) + Sync,
 ) -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -242,6 +242,8 @@ impl RowParallelism {
         check: &(impl Fn() -> Result<()> + ?Sized),
         dot: impl Fn(&[u8], &mut u64) -> Result<[f32; TOKENS]> + Sync,
     ) -> Result<()> {
+        let erased = || check();
+        let check: &dyn Fn() -> Result<()> = &erased;
         if outputs.is_empty()
             || outputs.len() > TOKENS
             || row_bytes == 0
@@ -334,6 +336,8 @@ impl RowParallelism {
         dot_four: impl Fn([&[u8]; 4], &mut u64) -> Result<[[f32; TOKENS]; 4]> + Sync,
         dot: impl Fn(&[u8], &mut u64) -> Result<[f32; TOKENS]> + Sync,
     ) -> Result<()> {
+        let erased = || check();
+        let check: &dyn Fn() -> Result<()> = &erased;
         if outputs.is_empty()
             || outputs.len() > TOKENS
             || row_bytes == 0

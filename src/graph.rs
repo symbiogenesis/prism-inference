@@ -5320,8 +5320,20 @@ impl Qwen35 {
         embeddings: &[f32],
         grid_width: usize,
         grid_height: usize,
-        mut logits: Option<&mut Vec<f32>>,
+        logits: Option<&mut Vec<f32>>,
         check: &(impl Fn() -> Result<()> + ?Sized),
+    ) -> Result<()> {
+        let erased = || check();
+        self.evaluate_image_chunk_erased(embeddings, grid_width, grid_height, logits, &erased)
+    }
+
+    fn evaluate_image_chunk_erased(
+        &mut self,
+        embeddings: &[f32],
+        grid_width: usize,
+        grid_height: usize,
+        mut logits: Option<&mut Vec<f32>>,
+        check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         if let Some(buffer) = logits.as_deref_mut() {
             buffer.clear();
@@ -7554,7 +7566,8 @@ impl Decoder for Qwen35 {
         tokens: &[u32],
         check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
-        self.ingest_prefill_block(tokens, check)
+        let erased = || check();
+        self.ingest_prefill_block(tokens, &erased)
     }
     fn ingest_block_and_evaluate_last_into(
         &mut self,
@@ -7562,7 +7575,8 @@ impl Decoder for Qwen35 {
         output: &mut Vec<f32>,
         check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
-        self.ingest_prefill_block_and_evaluate_last_into(tokens, output, check)
+        let erased = || check();
+        self.ingest_prefill_block_and_evaluate_last_into(tokens, output, &erased)
     }
     fn ingest_block_and_evaluate_last_finite_into<'a>(
         &mut self,
@@ -7584,7 +7598,8 @@ impl Decoder for Qwen35 {
         output: &mut Vec<Vec<f32>>,
         check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
-        self.evaluate_verification_block(tokens, output, check)
+        let erased = || check();
+        self.evaluate_verification_block(tokens, output, &erased)
     }
     fn evaluate_image_chunk(
         &mut self,
@@ -7594,7 +7609,15 @@ impl Decoder for Qwen35 {
         logits: Option<&mut Vec<f32>>,
         check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
-        Self::evaluate_image_chunk(self, embeddings, grid_width, grid_height, logits, check)
+        let erased = || check();
+        Self::evaluate_image_chunk_erased(
+            self,
+            embeddings,
+            grid_width,
+            grid_height,
+            logits,
+            &erased,
+        )
     }
     fn supports_folded_verification(&self) -> bool {
         Self::supports_folded_verification(self)
@@ -7609,7 +7632,8 @@ impl Decoder for Qwen35 {
         output: &mut Vec<Vec<f32>>,
         check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
-        Self::evaluate_verification_block_folded(self, carried_tokens, tokens, output, check)
+        let erased = || check();
+        Self::evaluate_verification_block_folded(self, carried_tokens, tokens, output, &erased)
     }
     fn commit_folded_verification(&mut self, kept: usize) -> Result<()> {
         Self::commit_folded_verification(self, kept)
@@ -7624,7 +7648,8 @@ impl Decoder for Qwen35 {
         &mut self,
         check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
-        Self::flush_folded_verification(self, check)
+        let erased = || check();
+        Self::flush_folded_verification(self, &erased)
     }
     fn discard_folded_verification(&mut self) {
         Self::discard_folded_verification(self);

@@ -50,6 +50,7 @@ const KIND_VERIFIED_SECTION: u8 = 6;
 const VERIFIED_SECTION_PAYLOAD_BYTES: usize = 52;
 const MAX_VERIFIED_SECTIONS: usize = 8;
 
+#[cfg(windows)]
 static STDIO_CLAIMED: AtomicBool = AtomicBool::new(false);
 
 struct BufferPool(Mutex<Vec<Vec<u8>>>);
@@ -342,6 +343,7 @@ impl ServerEndpoint {
     /// # Errors
     /// Rejects duplicate claiming, truncated/invalid handshake magic or key, or
     /// I/O failures before model loading begins.
+    #[cfg(windows)]
     pub(crate) fn accept_stdio() -> io::Result<(Self, ScrubbedKey)> {
         if STDIO_CLAIMED.swap(true, Ordering::AcqRel) {
             return Err(io::Error::new(

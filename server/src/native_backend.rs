@@ -372,6 +372,7 @@ fn write_nodelay_failure(
     )
 }
 
+#[cfg(windows)]
 pub(crate) async fn serve_broker_pipe_with_prefill_workers(
     endpoint: crate::broker_pipe::ServerEndpoint,
     mut session: SwiftSession,
@@ -417,6 +418,7 @@ pub(crate) async fn serve_broker_pipe_vulkan_with_prefill_workers(
     .await
 }
 
+#[cfg(windows)]
 async fn serve_broker_pipe_engine_with_options<E: worker::Engine>(
     endpoint: crate::broker_pipe::ServerEndpoint,
     engine: E,
@@ -434,6 +436,7 @@ async fn serve_broker_pipe_engine_with_options<E: worker::Engine>(
     serve_broker_pipe_with_worker(endpoint, &policy, worker).await
 }
 
+#[cfg(any(windows, test))]
 async fn serve_broker_pipe_with_worker(
     mut endpoint: crate::broker_pipe::ServerEndpoint,
     policy: &RequestPolicy,
@@ -500,6 +503,7 @@ trait ConnectionStream: AsyncRead + AsyncWrite + Unpin + 'static {
 
 impl ConnectionStream for tokio::net::TcpStream {}
 
+#[cfg(any(windows, test))]
 impl ConnectionStream for crate::broker_pipe::PipeConnection {
     fn close_read(&mut self) {
         self.close_read();

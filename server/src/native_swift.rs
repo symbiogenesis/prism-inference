@@ -122,6 +122,7 @@ pub(crate) fn parse_canonical_request(
     )
 }
 
+#[cfg(any(windows, test))]
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "Independent capability flags keep request-parsing call sites concise and explicit."

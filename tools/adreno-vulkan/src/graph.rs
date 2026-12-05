@@ -25,6 +25,7 @@ use bonsai_prism_runtime::{
         swift::{BONSAI_2_5_PQ2_SHA256, BONSAI_2_5_PTQ1_SHA256},
     },
     sampling::FiniteLogits,
+    speculative::MAX_SPECULATIVE_DRAFT_TOKENS,
 };
 use bonsai_ternary::half_to_float;
 
@@ -267,6 +268,10 @@ pub struct VulkanBatchedConfig {
     /// amortize weight reads across tokens while remaining bounded by `scratch_budget_bytes` and
     /// device `maxStorageBufferRange` limits.
     pub prefill_tile_tokens: usize,
+    /// Experimental capacity for causal tiles that publish every row's logits.
+    /// Zero disables the verification path. Nonzero `2..=8` values require
+    /// independent exact single-token parity for the selected model and device.
+    pub verification_tile_tokens: usize,
     /// Optional disk file path for persisting driver `VkPipelineCache` binaries across runs.
     ///
     /// When `Some`, [`VulkanBatchedGraphExecutor::open_with_adapters`] attempts to seed the
@@ -286,6 +291,7 @@ impl Default for VulkanBatchedConfig {
             scratch_budget_bytes: 256 * 1024 * 1024,
             pinned_arithmetic: None,
             prefill_tile_tokens: 64,
+            verification_tile_tokens: 0,
             pipeline_cache_path: None,
         }
     }
@@ -2074,12 +2080,14 @@ fn validate_state_and_scratch_isolation(
 enum LogitOutputMode {
     None,
     Logits,
+    AllLogits,
     Argmax,
 }
 
 enum TileOutputTarget<'a> {
     None,
     Logits(&'a mut Vec<f32>),
+    AllLogits(&'a mut [Vec<f32>]),
     Argmax(&'a mut (u32, f32)),
 }
 
@@ -2088,6 +2096,7 @@ impl TileOutputTarget<'_> {
         match self {
             Self::None => LogitOutputMode::None,
             Self::Logits(_) => LogitOutputMode::Logits,
+            Self::AllLogits(_) => LogitOutputMode::AllLogits,
             Self::Argmax(_) => LogitOutputMode::Argmax,
         }
     }
@@ -2328,6 +2337,7 @@ impl VulkanBatchedGraphExecutor {
                 config.prefill_tile_tokens
             )));
         }
+        validate_verification_tile_tokens(config.verification_tile_tokens)?;
         let kernel_path = resolve_projection_kernel(
             config.kernel_path,
             device.capabilities().supports_integer_dot_4x8(),
@@ -2512,8 +2522,7 @@ impl VulkanBatchedGraphExecutor {
         let scratch = allocate_scratch(
             &geometry,
             uploaded_adapters.max_rank,
-            config.prefill_tile_tokens,
-            config.scratch_budget_bytes,
+            &config,
             max_storage_range,
             max_wg,
             can_use_flash_gqa6_for(
@@ -3929,7 +3938,7 @@ impl VulkanBatchedGraphExecutor {
             let mode = if layer_idx + 1 == total_layers {
                 if !need_logits {
                     FinalLayerMode::IngestOnly
-                } else if t_len > 1 {
+                } else if t_len > 1 && output_mode != LogitOutputMode::AllLogits {
                     FinalLayerMode::LastTokenLogits
                 } else {
                     FinalLayerMode::FullAllTokens
@@ -3940,7 +3949,7 @@ impl VulkanBatchedGraphExecutor {
             self.record_layer_tokens(layer_idx, t_len, mode, min_align)?;
         }
         if is_final_chunk && need_logits {
-            self.record_final_logits(t_len, output_mode == LogitOutputMode::Argmax)?;
+            self.record_final_logits(t_len, output_mode)?;
         }
         Ok(())
     }
@@ -4067,7 +4076,7 @@ impl VulkanBatchedGraphExecutor {
                     self.batch_recorder.clear();
                     record_tile_prologue(self)?;
                     if need_logits {
-                        self.record_final_logits(t_len, output_mode == LogitOutputMode::Argmax)?;
+                        self.record_final_logits(t_len, output_mode)?;
                     }
                     if !self.batch_recorder.is_empty() {
                         mutated_gpu = true;
@@ -4247,6 +4256,17 @@ impl VulkanBatchedGraphExecutor {
                         self.geometry.vocabulary,
                         dst,
                     )?;
+                }
+                TileOutputTarget::AllLogits(rows) => {
+                    self.device.read_buffer_f32_rows_into(
+                        self.scratch.logits,
+                        self.geometry.vocabulary,
+                        rows,
+                    )?;
+                    for row in rows {
+                        ensure_finite_f32(row, "GPU verifier produced non-finite logits")?;
+                    }
+                    check()?;
                 }
                 TileOutputTarget::Argmax(out_tok) => {
                     let mut raw = [0_u8; 12];
@@ -6964,11 +6984,22 @@ impl VulkanBatchedGraphExecutor {
         Ok(())
     }
 
-    fn record_final_logits(&mut self, tile_tokens: usize, argmax: bool) -> Result<(), Error> {
+    fn record_final_logits(
+        &mut self,
+        tile_tokens: usize,
+        output_mode: LogitOutputMode,
+    ) -> Result<(), Error> {
+        let logit_rows = if output_mode == LogitOutputMode::AllLogits {
+            tile_tokens
+        } else {
+            1
+        };
+        let logit_rows_u32 = u32::try_from(logit_rows)
+            .map_err(|_| Error::ResourceLimit("logit row count exceeds u32".to_owned()))?;
         let embed_u32 = u32::try_from(self.geometry.embedding)
             .map_err(|_| Error::ResourceLimit("embedding exceeds u32".to_owned()))?;
         let final_prequantized = if self.layers.is_empty() {
-            let hidden_src = if tile_tokens > 1 {
+            let hidden_src = if tile_tokens > 1 && logit_rows == 1 {
                 let last_off =
                     u32::try_from((tile_tokens - 1) * self.geometry.embedding).map_err(|_| {
                         Error::ResourceLimit("last hidden offset exceeds u32".to_owned())
@@ -6989,7 +7020,7 @@ impl VulkanBatchedGraphExecutor {
                 BufferSpan::whole(self.output_norm_w),
                 BufferSpan::whole(self.scratch.norm),
                 self.geometry.embedding,
-                1,
+                logit_rows_u32,
                 self.geometry.epsilon.to_bits(),
             )?;
             None
@@ -6999,7 +7030,7 @@ impl VulkanBatchedGraphExecutor {
                 self.output_norm_w,
                 &[(self.output_weight, self.scratch.logits)],
                 true,
-                1,
+                logit_rows,
                 eps_bits,
             )?;
             if prequantized.is_none() {
@@ -7009,7 +7040,7 @@ impl VulkanBatchedGraphExecutor {
                     BufferSpan::whole(self.output_norm_w),
                     BufferSpan::whole(self.scratch.norm),
                     self.geometry.embedding,
-                    1,
+                    logit_rows_u32,
                     eps_bits,
                 )?;
             }
@@ -7018,10 +7049,10 @@ impl VulkanBatchedGraphExecutor {
         self.record_projection_group_tokens_with_prequantized(
             self.scratch.norm,
             &[(self.output_weight, self.scratch.logits)],
-            1,
+            logit_rows,
             final_prequantized,
         )?;
-        if argmax {
+        if output_mode == LogitOutputMode::Argmax {
             let vocab_u32 = u32::try_from(self.geometry.vocabulary)
                 .map_err(|_| Error::ResourceLimit("vocabulary exceeds u32".to_owned()))?;
             let partials_wg = vocab_u32.div_ceil(256).max(1);
@@ -8374,6 +8405,60 @@ impl Decoder for VulkanBatchedGraphExecutor {
                 .take()
                 .unwrap_or_else(|| err.into_runtime_error())
         })
+    }
+
+    fn batched_evaluation_capacity(&self) -> usize {
+        let capacity = self
+            .config
+            .verification_tile_tokens
+            .min(self.scratch.allocated_tile_tokens);
+        if capacity >= 2 { capacity } else { 0 }
+    }
+
+    fn evaluate_batch_into(
+        &mut self,
+        tokens: &[u32],
+        output: &mut Vec<Vec<f32>>,
+        check: &(impl Fn() -> RuntimeResult<()> + ?Sized),
+    ) -> RuntimeResult<()> {
+        let result = (|| {
+            if !(2..=self.batched_evaluation_capacity()).contains(&tokens.len()) {
+                return Err(Error::InvalidInput(
+                    "Vulkan verifier capacity is disabled or exceeded".to_owned(),
+                )
+                .into_runtime_error());
+            }
+            check()?;
+            self.validate_execution_ready(tokens)
+                .map_err(Error::into_runtime_error)?;
+            output.try_reserve_exact(tokens.len().saturating_sub(output.len()))?;
+            output.resize_with(tokens.len(), Vec::new);
+            let check_error = std::cell::RefCell::new(None);
+            let check_gpu = || {
+                check().map_err(|err| {
+                    *check_error.borrow_mut() = Some(err);
+                    Error::Cancelled
+                })
+            };
+            self.run_tile_gpu_target_into(
+                tokens,
+                TileOutputTarget::AllLogits(output),
+                true,
+                &check_gpu,
+            )
+            .map_err(|err| {
+                check_error
+                    .borrow_mut()
+                    .take()
+                    .unwrap_or_else(|| err.into_runtime_error())
+            })?;
+            self.commit_tile_position(tokens.len());
+            Ok(())
+        })();
+        if result.is_err() {
+            output.clear();
+        }
+        result
     }
 
     fn checkpoint(&self) -> RuntimeResult<Self::Checkpoint> {
@@ -9991,24 +10076,57 @@ fn plan_tile_scratch(
     Ok(chosen)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Allocates all graph scratch buffers sized for the resolved tile capacity and attention path."
-)]
+fn validate_verification_tile_tokens(tokens: usize) -> Result<(), Error> {
+    if tokens != 0 && !(2..=MAX_SPECULATIVE_DRAFT_TOKENS).contains(&tokens) {
+        return Err(Error::InvalidInput(format!(
+            "verification_tile_tokens must be 0 or 2..={MAX_SPECULATIVE_DRAFT_TOKENS}"
+        )));
+    }
+    Ok(())
+}
+
+fn verification_logit_bytes(
+    vocabulary: usize,
+    verification_tile_tokens: usize,
+) -> Result<u64, Error> {
+    let elements = vocabulary
+        .checked_mul(verification_tile_tokens.max(1))
+        .ok_or_else(|| Error::ResourceLimit("verification logit buffer overflow".to_owned()))?;
+    Ok(f32_slice_bytes(elements)?.max(MIN_SCRATCH_BYTES))
+}
+
 fn allocate_scratch(
     geometry: &GraphGeometry,
     max_adapter_rank: usize,
-    prefill_tile_tokens: usize,
-    scratch_budget_bytes: u64,
+    config: &VulkanBatchedConfig,
     max_storage_range: u32,
     max_wg: [u32; 3],
     use_flash_gqa6: bool,
     guard: &mut BufferCleanupGuard<'_>,
 ) -> Result<GpuGraphScratch, Error> {
+    let logits_bytes =
+        verification_logit_bytes(geometry.vocabulary, config.verification_tile_tokens)?;
+    if logits_bytes > u64::from(max_storage_range) {
+        return Err(Error::ResourceLimit(
+            "verification logits exceed maxStorageBufferRange".to_owned(),
+        ));
+    }
+    let additional_bytes = logits_bytes - verification_logit_bytes(geometry.vocabulary, 0)?;
+    let scratch_budget_bytes = if config.scratch_budget_bytes == 0 {
+        0
+    } else {
+        config
+            .scratch_budget_bytes
+            .checked_sub(additional_bytes)
+            .filter(|budget| *budget > 0)
+            .ok_or_else(|| {
+                Error::ResourceLimit("verification logits exceed scratch budget".to_owned())
+            })?
+    };
     let plan = plan_tile_scratch(
         geometry,
         max_adapter_rank,
-        prefill_tile_tokens,
+        config.prefill_tile_tokens,
         scratch_budget_bytes,
         max_storage_range,
         max_wg,
@@ -10071,7 +10189,7 @@ fn allocate_scratch(
         flash_decode_partials: guard.alloc_storage(flash_partial_bytes)?,
         attn_score_bytes: plan.score_bytes,
         allocated_tile_tokens: plan.allocated_tile_tokens,
-        logits: guard.alloc_readback_storage(sizes[19])?,
+        logits: guard.alloc_readback_storage(logits_bytes)?,
         dummy_state: guard.alloc_storage(sizes[20])?,
         decode_params: guard.alloc_storage(16_u64.max(MIN_SCRATCH_BYTES))?,
         argmax_partials: guard.alloc_storage(
@@ -10163,6 +10281,10 @@ fn compute_base_provenance(
     hash_u32(&mut hasher, u32::from(resolved_pinned_arithmetic))?;
     hash_u64(&mut hasher, config.scratch_budget_bytes)?;
     hash_usize(&mut hasher, config.prefill_tile_tokens)?;
+    if config.verification_tile_tokens != 0 {
+        hash_str(&mut hasher, b"verify-all-logits:", "v1")?;
+        hash_usize(&mut hasher, config.verification_tile_tokens)?;
+    }
     hash_str(&mut hasher, b"adapters:", adapter_content_sha256)?;
 
     // Also include sample attention cache key to tie planner geometry/limits cleanly.
@@ -11377,6 +11499,21 @@ mod tests {
         assert_eq!(flash_plan.score_bytes, MIN_SCRATCH_BYTES);
         assert_eq!(flash_plan.sizes[17], MIN_SCRATCH_BYTES);
         assert_eq!(flash_plan.sizes[18], MIN_SCRATCH_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn verification_logit_storage_is_bounded_and_opt_in() -> Result<(), Error> {
+        assert_eq!(VulkanBatchedConfig::default().verification_tile_tokens, 0);
+        for tokens in [0, 2, MAX_SPECULATIVE_DRAFT_TOKENS] {
+            validate_verification_tile_tokens(tokens)?;
+        }
+        assert!(validate_verification_tile_tokens(1).is_err());
+        assert!(validate_verification_tile_tokens(MAX_SPECULATIVE_DRAFT_TOKENS + 1).is_err());
+        assert_eq!(verification_logit_bytes(4096, 0)?, 4096 * 4);
+        assert_eq!(verification_logit_bytes(4096, 8)?, 4096 * 8 * 4);
+        assert_eq!(verification_logit_bytes(1, 8)?, 32.max(MIN_SCRATCH_BYTES));
+        assert!(verification_logit_bytes(usize::MAX, 8).is_err());
         Ok(())
     }
 

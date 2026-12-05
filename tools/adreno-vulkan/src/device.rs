@@ -2069,6 +2069,32 @@ impl AdrenoVulkanDevice {
         })
     }
 
+    /// Read token-major logit rows through one mapped range and preserve each row's allocation.
+    pub(crate) fn read_buffer_f32_rows_into(
+        &self,
+        id: BufferId,
+        width: usize,
+        rows: &mut [Vec<f32>],
+    ) -> Result<(), Error> {
+        let row_bytes = width
+            .checked_mul(size_of::<f32>())
+            .filter(|&bytes| bytes != 0)
+            .ok_or_else(|| Error::InvalidInput("invalid float row width".to_owned()))?;
+        let byte_len = row_bytes
+            .checked_mul(rows.len())
+            .ok_or_else(|| Error::InvalidInput("download float rows overflow".to_owned()))?;
+        for row in &mut *rows {
+            row.clear();
+            row.try_reserve_exact(width)
+                .map_err(|_| Error::ResourceLimit("download float allocation failed".to_owned()))?;
+        }
+        self.with_mapped_slice_mut(id, 0, byte_len, false, true, |src| {
+            for (row, bytes) in rows.iter_mut().zip(src.chunks_exact(row_bytes)) {
+                append_mapped_f32(row, bytes.as_chunks::<4>().0);
+            }
+        })
+    }
+
     /// Returns the allocated byte capacity of `id`.
     ///
     /// # Errors

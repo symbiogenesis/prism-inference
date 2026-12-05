@@ -3700,6 +3700,53 @@ fn live_gpu_vocab_argmax_matches_cpu_greedy_and_rejects_nonfinite() -> TestResul
 
 #[test]
 #[ignore = "Requires physical Qualcomm Adreno Vulkan Windows ARM64 hardware"]
+fn live_short_verifier_matches_every_serial_logit_row_and_complete_state() -> TestResult {
+    let model = synthetic_hybrid_qwen35_model("live-short-verifier")?;
+    let mut gpu = VulkanBatchedGraphExecutor::open(
+        &model,
+        VulkanBatchedConfig {
+            verification_tile_tokens: 8,
+            ..VulkanBatchedConfig::default()
+        },
+    )?;
+    assert_eq!(gpu.batched_evaluation_capacity(), 8);
+    let _ = gpu.evaluate_token(0)?;
+    let prefix = gpu.checkpoint()?;
+    let proposed = [1, 2, 0, 1, 2, 1, 0, 2];
+    let mut rows = Vec::new();
+    for width in 2..=proposed.len() {
+        let draft = &proposed[..width];
+        gpu.evaluate_batch_into(draft, &mut rows, &|| Ok(()))?;
+        assert_eq!(rows.len(), width);
+        let batched_state = gpu.checkpoint()?.identity_sha256()?;
+        gpu.restore(&prefix)?;
+        for (&token, batched) in draft.iter().zip(&rows) {
+            let serial = gpu.evaluate_token(token)?;
+            assert_eq!(serial.len(), batched.len());
+            for (&expected, &actual) in serial.iter().zip(batched) {
+                assert_eq!(expected.to_bits(), actual.to_bits(), "draft width {width}");
+            }
+        }
+        assert_eq!(batched_state, gpu.checkpoint()?.identity_sha256()?);
+        gpu.restore(&prefix)?;
+    }
+    assert!(
+        gpu.evaluate_batch_into(&proposed, &mut rows, &|| {
+            Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "verifier cancelled").into())
+        })
+        .is_err()
+    );
+    let empty: [Vec<f32>; 0] = [];
+    assert_eq!(rows, empty);
+    assert_eq!(
+        gpu.checkpoint()?.identity_sha256()?,
+        prefix.identity_sha256()?
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires physical Qualcomm Adreno Vulkan Windows ARM64 hardware"]
 fn live_add_rms_norm_hadamard1024_decode_with_lora_parity() -> TestResult {
     let base_model = synthetic_hadamard1024_hybrid_model("h1024-fused-norm-lora")?;
     let mr_model = synthetic_multi_rank_adapter(&base_model, "mr-h1024-id", 2.0, 4, 1)?;

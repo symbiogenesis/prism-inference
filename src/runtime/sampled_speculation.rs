@@ -23,7 +23,13 @@ struct SampledRound {
     batched: bool,
 }
 
-type PreparedSuffixBatch<C> = Option<(Snapshot<C>, Vec<Vec<f32>>)>;
+struct SuffixRoundSnapshot<C> {
+    state: C,
+    token_count: usize,
+    logits: Arc<Vec<f32>>,
+}
+
+type PreparedSuffixBatch<C> = Option<(SuffixRoundSnapshot<C>, Vec<Vec<f32>>)>;
 
 impl<D: Decoder> Runtime<D> {
     /// Generate sampled tokens with deterministic prompt/history suffix proposals.
@@ -942,7 +948,19 @@ impl<D: Decoder> Runtime<D> {
             return Ok(None);
         }
         self.reserve_sampled_suffix_tokens(draft.len())?;
-        let checkpoint = self.capture_transient(reserved, check)?;
+        // A verifier round only appends token IDs and cannot change media spans.
+        // The outer request checkpoint still owns the history and media copies.
+        let bytes = self
+            .logits_snapshot_bytes()?
+            .checked_add(self.decoder.checkpoint_bytes())
+            .and_then(|bytes| bytes.checked_add(size_of::<SuffixRoundSnapshot<D::Checkpoint>>()))
+            .ok_or_else(|| invalid("native checkpoint byte count overflow"))?;
+        self.check_transient_checkpoint_budget(reserved, bytes)?;
+        let checkpoint = SuffixRoundSnapshot {
+            state: self.capture_decoder_checkpoint(check)?,
+            token_count: self.tokens.len(),
+            logits: Arc::clone(&self.logits),
+        };
         let mut rows = self.take_batch_rows(draft.len())?;
         let mut row_caps_before = [0_usize; MAX_SPECULATIVE_DRAFT_TOKENS];
         for (dst, row) in row_caps_before.iter_mut().zip(&rows) {
@@ -953,7 +971,7 @@ impl<D: Decoder> Runtime<D> {
         self.record_batch_row_witness(&row_caps_before, &rows);
         check()?;
         if super::verification::has_invalid_batch_logits(&self.decoder, &rows, draft.len()) {
-            self.recycle_snapshot(checkpoint);
+            self.recycle_sampled_suffix_snapshot(checkpoint);
             self.recycle_batch_rows(rows);
             return Err(invalid("batched decoder returned invalid logits"));
         }
@@ -1050,7 +1068,7 @@ impl<D: Decoder> Runtime<D> {
             Self::sampled_suffix_emit(candidate, check, &mut effects.emit)?;
         }
         if let Some((checkpoint, rows)) = batch {
-            self.recycle_snapshot(checkpoint);
+            self.recycle_sampled_suffix_snapshot(checkpoint);
             self.recycle_batch_rows(rows);
         }
         stats.record_verified_round(VerifiedRound {
@@ -1077,21 +1095,18 @@ impl<D: Decoder> Runtime<D> {
 
     fn sampled_suffix_restore(
         &mut self,
-        checkpoint: Snapshot<D::Checkpoint>,
+        checkpoint: SuffixRoundSnapshot<D::Checkpoint>,
         accepted: &[u32],
         check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
-        let Snapshot {
+        let SuffixRoundSnapshot {
             state,
-            tokens,
-            media_spans,
+            token_count,
             logits,
-            ..
         } = checkpoint;
         self.faulted = true;
         let restored = self.decoder.restore(&state);
-        self.tokens = tokens;
-        self.media_spans = media_spans;
+        self.tokens.truncate(token_count);
         let previous_logits = std::mem::replace(&mut self.logits, logits);
         restored?;
         self.faulted = false;
@@ -1102,6 +1117,11 @@ impl<D: Decoder> Runtime<D> {
             self.evaluate(token, check)?;
         }
         Ok(())
+    }
+
+    fn recycle_sampled_suffix_snapshot(&mut self, checkpoint: SuffixRoundSnapshot<D::Checkpoint>) {
+        self.recycle_checkpoint(checkpoint.state);
+        self.recycle_logits(checkpoint.logits);
     }
 }
 

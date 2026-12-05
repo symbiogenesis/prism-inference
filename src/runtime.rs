@@ -1701,7 +1701,7 @@ impl<D: Decoder> Runtime<D> {
         Ok(())
     }
 
-    fn snapshot_bytes(&self) -> Result<usize> {
+    fn logits_snapshot_bytes(&self) -> Result<usize> {
         // Charge every shared payload in full, plus its Vec and Arc metadata.
         // Sharing removes copies without lowering the conservative cache bound.
         let logits_capacity = if self.logits.is_empty() {
@@ -1709,11 +1709,15 @@ impl<D: Decoder> Runtime<D> {
         } else {
             self.logits.capacity()
         };
-        let logits_bytes = logits_capacity
+        logits_capacity
             .checked_mul(size_of::<f32>())
             .and_then(|bytes| bytes.checked_add(size_of::<Vec<f32>>()))
             .and_then(|bytes| bytes.checked_add(2 * size_of::<usize>()))
-            .ok_or_else(|| invalid("native logits checkpoint byte count overflow"))?;
+            .ok_or_else(|| invalid("native logits checkpoint byte count overflow"))
+    }
+
+    fn snapshot_bytes(&self) -> Result<usize> {
+        let logits_bytes = self.logits_snapshot_bytes()?;
         let media_bytes = self
             .media_spans
             .len()
@@ -1756,6 +1760,20 @@ impl<D: Decoder> Runtime<D> {
         } else {
             Arc::clone(&self.logits)
         };
+        let state = self.capture_decoder_checkpoint(check)?;
+        Ok(Snapshot {
+            state,
+            tokens,
+            media_spans,
+            logits,
+            bytes,
+        })
+    }
+
+    fn capture_decoder_checkpoint(
+        &mut self,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+    ) -> Result<D::Checkpoint> {
         check()?;
         let state = if let Some(mut recycled) = self.recycled_checkpoints.pop() {
             self.decoder.checkpoint_into(&mut recycled)?;
@@ -1772,13 +1790,7 @@ impl<D: Decoder> Runtime<D> {
                 .saturating_add(1);
             state
         };
-        Ok(Snapshot {
-            state,
-            tokens,
-            media_spans,
-            logits,
-            bytes,
-        })
+        Ok(state)
     }
 
     fn capture_transient(
@@ -1787,6 +1799,11 @@ impl<D: Decoder> Runtime<D> {
         check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<Snapshot<D::Checkpoint>> {
         let bytes = self.snapshot_bytes()?;
+        self.check_transient_checkpoint_budget(reserved, bytes)?;
+        self.finish_capture(bytes, check)
+    }
+
+    fn check_transient_checkpoint_budget(&self, reserved: usize, bytes: usize) -> Result<()> {
         let retained = self.retained_reusable_bytes()?;
         if reserved
             .checked_add(retained)
@@ -1795,7 +1812,7 @@ impl<D: Decoder> Runtime<D> {
         {
             return Err(invalid("native transient checkpoint exceeds byte budget"));
         }
-        self.finish_capture(bytes, check)
+        Ok(())
     }
 
     const fn next_cache_epoch(&mut self) -> u64 {

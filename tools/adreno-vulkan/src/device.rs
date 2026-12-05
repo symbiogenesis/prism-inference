@@ -2197,6 +2197,33 @@ impl AdrenoVulkanDevice {
         self.read_buffer_bytes_at(id, 0, dst)
     }
 
+    /// Appends the requested mapped words, preserving the destination prefix.
+    pub(crate) fn append_buffer_words(
+        &self,
+        id: BufferId,
+        byte_offset: u64,
+        count: usize,
+        dst: &mut Vec<u32>,
+    ) -> Result<(), Error> {
+        if count == 0 {
+            return Ok(());
+        }
+        let byte_len = count
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| Error::InvalidInput("download word length overflow".to_owned()))?;
+        dst.try_reserve(count)
+            .map_err(|_| Error::ResourceLimit("download word allocation failed".to_owned()))?;
+        self.with_mapped_slice_mut(id, byte_offset, byte_len, MappedAccess::Read, |src| {
+            dst.extend(
+                src.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes),
+            );
+        })
+    }
+
     /// Zero-fills `byte_len` bytes in a persistently mapped storage buffer starting at `byte_offset`.
     ///
     /// # Errors
@@ -5078,6 +5105,13 @@ mod tests {
         device.submit_pipelined_batches_with_max_stages(&batch, 1, false)?;
         assert!(device.has_pending_submissions());
         assert!(device.read_buffer_bytes(output, &mut [0; 16]).is_err());
+        let mut checkpoint_words = vec![0x8000_0000];
+        assert!(
+            device
+                .append_buffer_words(output, 4, 2, &mut checkpoint_words)
+                .is_err()
+        );
+        assert_eq!(checkpoint_words, [0x8000_0000]);
         assert!(device.write_buffer_u32(input, &[5]).is_err());
         assert!(device.copy_buffer_bytes(output, 0, output, 4, 12).is_err());
         // The staging allocation is absent from the only submitted batch.
@@ -5085,6 +5119,20 @@ mod tests {
 
         device.free_buffer(input);
         device.ensure_pipelined_idle()?;
+        device.append_buffer_words(output, 4, 2, &mut checkpoint_words)?;
+        assert_eq!(
+            checkpoint_words,
+            [0x8000_0000, 2.0_f32.to_bits(), 3.0_f32.to_bits()]
+        );
+        assert!(
+            device
+                .append_buffer_words(output, 12, 2, &mut checkpoint_words)
+                .is_err()
+        );
+        assert_eq!(
+            checkpoint_words,
+            [0x8000_0000, 2.0_f32.to_bits(), 3.0_f32.to_bits()]
+        );
         let mut copied = [0.0; 4];
         device.read_buffer_f32(output, &mut copied)?;
         assert_eq!(

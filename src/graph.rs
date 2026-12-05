@@ -5436,6 +5436,7 @@ impl<'a> ResidualCaptureCollector<'a> {
 enum ResidualObserver<'a, 'b> {
     Alignment(&'a mut ResidualAlignmentCollector<'b>),
     Capture(&'a mut ResidualCaptureCollector<'b>),
+    PreHead(&'a mut Vec<f32>),
 }
 
 impl ResidualObserver<'_, '_> {
@@ -5448,11 +5449,76 @@ impl ResidualObserver<'_, '_> {
         match self {
             Self::Alignment(collector) => collector.record_residual(hidden, pending),
             Self::Capture(collector) => collector.record_residual(layer_idx, hidden, pending),
+            Self::PreHead(_) => Ok(()),
         }
     }
 }
 
 impl Qwen35 {
+    /// Evaluates and commits one text token, returning the normalized pre-head
+    /// hidden row in the original (unrotated) basis, with optional full logits.
+    ///
+    /// This is the serial target tap for the MTP graph's next-token input;
+    /// unlike raw residual capture, it includes the target output RMSNorm.
+    /// It forces the final layer to execute even when logits are not requested.
+    /// Both supplied outputs are cleared on rejection, including a late
+    /// projection or state-admission failure. No provisional verifier rows
+    /// are accepted; callers own any external capture lifetime and rollback.
+    ///
+    /// # Errors
+    /// Rejects pending verifier state, inconsistent graph state, invalid
+    /// token/context, failed evaluation, nonfinite outputs or allocation failure.
+    pub fn evaluate_with_pre_head_into(
+        &mut self,
+        token: u32,
+        pre_head: &mut Vec<f32>,
+        mut logits: Option<&mut Vec<f32>>,
+    ) -> Result<()> {
+        pre_head.clear();
+        if let Some(output) = logits.as_deref_mut() {
+            output.clear();
+        }
+        let result = (|| {
+            if self.has_pending_folded_verification() || !self.state_consistent {
+                return Err(invalid(
+                    "pre-head capture requires consistent committed target state",
+                ));
+            }
+            let token = usize::try_from(token)?;
+            if token >= self.vocabulary || self.position >= self.context_limit {
+                return Err(invalid(
+                    "token is outside the vocabulary or context is exhausted",
+                ));
+            }
+            self.embed_token_hidden(token)?;
+            let mrope = [
+                self.mrope_position,
+                self.mrope_position,
+                self.mrope_position,
+                0,
+            ];
+            let mut executor = self.projection_executor.take();
+            let result = self.evaluate_hidden_with_executor(
+                logits.as_deref_mut(),
+                executor.as_mut().map(Self::coerce_executor),
+                None,
+                None,
+                Some(ResidualObserver::PreHead(&mut *pre_head)),
+                mrope,
+                1,
+            );
+            self.projection_executor = executor;
+            result
+        })();
+        if result.is_err() {
+            pre_head.clear();
+            if let Some(output) = logits {
+                output.clear();
+            }
+        }
+        result
+    }
+
     /// Evaluates one token and records `|<h_l, d>| / ||h_l||` across embedding and every layer.
     ///
     /// # Errors
@@ -6139,7 +6205,7 @@ impl Qwen35 {
                 )?;
             }
         }
-        if let Some(logits) = logits {
+        if logits.is_some() || matches!(observer.as_ref(), Some(ResidualObserver::PreHead(_))) {
             match &self.output {
                 OutputHead::Plain(output_tensor) => {
                     evaluation.normalize_or_add_for_into(
@@ -6150,37 +6216,48 @@ impl Qwen35 {
                         normalized,
                         output_tensor,
                     )?;
-                    evaluation.project_into(output_tensor, normalized, logits)?;
                 }
-                OutputHead::Trellis(weight) => {
+                OutputHead::Trellis(_) | OutputHead::TrellisBanded(_) => {
                     if pending_residual {
                         add_finite(hidden, attention, "decoder layer output")?;
                     }
                     evaluation.normalize_plain_into(hidden, &self.output_norm, normalized)?;
-                    crate::kernels::trellis::trellis_matvec_into(
-                        weight,
-                        normalized,
-                        logits,
-                        evaluation.projection.matvec.requested_backend(),
-                        evaluation.projection.matvec.row_parallelism(),
-                        &mut evaluation.projection.trellis,
-                    )?;
-                }
-                OutputHead::TrellisBanded(head) => {
-                    if pending_residual {
-                        add_finite(hidden, attention, "decoder layer output")?;
-                    }
-                    evaluation.normalize_plain_into(hidden, &self.output_norm, normalized)?;
-                    head.matvec_into(
-                        normalized,
-                        logits,
-                        evaluation.projection.matvec.requested_backend(),
-                        evaluation.projection.matvec.row_parallelism(),
-                        &mut evaluation.projection.trellis,
-                    )?;
                 }
             }
-            finite(logits, "output logits")?;
+            // Match the pinned Qwen35 graph's h_nextn tap: after output
+            // normalization and before vocabulary projection. In the fused
+            // Hadamard path normalized remains in the original basis.
+            if let Some(ResidualObserver::PreHead(output)) = observer {
+                finite(normalized, "pre-head hidden row")?;
+                copy_into(normalized, output)?;
+            }
+            if let Some(logits) = logits {
+                match &self.output {
+                    OutputHead::Plain(output_tensor) => {
+                        evaluation.project_into(output_tensor, normalized, logits)?;
+                    }
+                    OutputHead::Trellis(weight) => {
+                        crate::kernels::trellis::trellis_matvec_into(
+                            weight,
+                            normalized,
+                            logits,
+                            evaluation.projection.matvec.requested_backend(),
+                            evaluation.projection.matvec.row_parallelism(),
+                            &mut evaluation.projection.trellis,
+                        )?;
+                    }
+                    OutputHead::TrellisBanded(head) => {
+                        head.matvec_into(
+                            normalized,
+                            logits,
+                            evaluation.projection.matvec.requested_backend(),
+                            evaluation.projection.matvec.row_parallelism(),
+                            &mut evaluation.projection.trellis,
+                        )?;
+                    }
+                }
+                finite(logits, "output logits")?;
+            }
         } else if pending_residual {
             add_finite(hidden, attention, "decoder layer output")?;
         }

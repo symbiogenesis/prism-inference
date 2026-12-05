@@ -3,6 +3,8 @@
 
 #[path = "graph/admission.rs"]
 mod admission;
+#[path = "graph/mtp.rs"]
+mod mtp;
 #[path = "graph/prefill.rs"]
 mod prefill;
 #[path = "graph/projection.rs"]

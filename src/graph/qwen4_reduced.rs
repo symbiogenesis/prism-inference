@@ -74,7 +74,7 @@ pub struct ReducedQwen4 {
 impl Decoder for ReducedQwen4 {
     type Checkpoint = ReducedQwen4Checkpoint;
 
-    fn identity(&self) -> &str {
+    fn identity(&self) -> &'static str {
         "qwen4-synthetic-indexed-text-v1"
     }
 
@@ -247,7 +247,7 @@ const OUTPUT_MIX: MixWeights = MixWeights {
     up: [[1.0, 0.0], [0.0, -1.0]],
 };
 
-fn flatten_streams([[a, b], [c, d]]: Streams) -> [f32; 4] {
+const fn flatten_streams([[a, b], [c, d]]: Streams) -> [f32; 4] {
     [a, b, c, d]
 }
 

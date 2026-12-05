@@ -191,23 +191,14 @@ impl Engine for SwiftSession {
             emit(event)
         };
         let mut timings = GenerationTimings::default();
-        let measured = self
-            .effective_suffix_config(prepared.prompt())
-            .ok()
-            .flatten()
-            .is_none();
-        let result = if measured {
-            crate::native_swift::complete_rich_with_timings(
-                self,
-                prepared,
-                cancel,
-                deadline,
-                &mut timings,
-                &mut observe,
-            )
-        } else {
-            crate::native_swift::complete_rich(self, prepared, cancel, deadline, &mut observe)
-        };
+        let result = crate::native_swift::complete_rich_with_timings(
+            self,
+            prepared,
+            cancel,
+            deadline,
+            &mut timings,
+            &mut observe,
+        );
         let projections = composite_projection_snapshot()
             .zip(projection_start)
             .and_then(|(end, start)| end.completed_since(start))
@@ -218,7 +209,7 @@ impl Engine for SwiftSession {
             started.elapsed(),
             prepared.prompt_tokens(),
             first_text,
-            measured.then_some(&timings),
+            Some(&timings),
             projections.as_ref(),
         );
         result

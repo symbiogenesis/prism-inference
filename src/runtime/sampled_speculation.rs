@@ -1,10 +1,10 @@
 //! Deterministic suffix proposals coupled to the caller's actual target draws.
 
 use super::{
-    Arc, Cancellation, Completion, Decoder, Finish, FiniteLogits, Generation, Instant,
-    MAX_RECYCLED_BATCH_LOGITS, MAX_SPECULATIVE_DRAFT_TOKENS, MediaSpan, MultimodalChunk, Prefill,
-    PromptEndCapture, Result, Runtime, Sampler, Snapshot, SpeculativeStats, SuffixDraftConfig,
-    VerifiedRound, check_deadline, invalid,
+    Arc, Cancellation, Completion, Decoder, Finish, FiniteLogits, Generation, GenerationPhase,
+    GenerationTimings, Instant, MAX_RECYCLED_BATCH_LOGITS, MAX_SPECULATIVE_DRAFT_TOKENS, MediaSpan,
+    MultimodalChunk, Prefill, PromptEndCapture, Result, Runtime, Sampler, Snapshot,
+    SpeculativeStats, SuffixDraftConfig, VerifiedRound, check_deadline, invalid, measure,
 };
 use crate::speculative::{
     AdaptiveGateConfig, AdaptiveGateDecision, AdaptiveSpeculationGate, MovingSourceCursor,
@@ -14,6 +14,17 @@ use std::time::Duration;
 struct SampledSuffixEffects<'a, S: ?Sized, E> {
     sampler: &'a mut S,
     emit: E,
+    timings: Option<&'a mut GenerationTimings>,
+}
+
+impl<S: ?Sized, E: FnMut(u32) -> Result<()>> SampledSuffixEffects<'_, S, E> {
+    fn deliver(&mut self, token: u32, check: &(impl Fn() -> Result<()> + ?Sized)) -> Result<()> {
+        check()?;
+        measure(&mut self.timings, GenerationPhase::Callback, 1, || {
+            (self.emit)(token)
+        })?;
+        check()
+    }
 }
 
 struct SampledRound {
@@ -87,6 +98,42 @@ impl<D: Decoder> Runtime<D> {
         )
     }
 
+    /// Generate with sampled suffix verification and operation attribution.
+    /// Batched evaluation counts include all submitted proposal rows, including rejects.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::generate_sampled_speculative_until`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Optional attribution preserves explicit suffix, timing and callback ownership."
+    )]
+    pub fn generate_sampled_speculative_until_with_timings<S: Sampler + Clone>(
+        &mut self,
+        prompt: &[u32],
+        options: &Generation,
+        prefill: Prefill,
+        suffix_config: SuffixDraftConfig,
+        cancellation: &Cancellation,
+        deadline: impl Into<Option<Instant>>,
+        sampler: &mut S,
+        timings: &mut GenerationTimings,
+        emit: impl FnMut(u32) -> Result<()>,
+    ) -> Result<(Completion, SpeculativeStats)> {
+        self.generate_sampled_speculative_with_chunks_until(
+            prompt,
+            &[],
+            options,
+            prefill,
+            suffix_config,
+            AdaptiveGateConfig::default(),
+            cancellation,
+            deadline,
+            sampler,
+            Some(timings),
+            emit,
+        )
+    }
+
     /// Generate sampled tokens with bounded moving-cursor suffix proposals and an explicit
     /// [`AdaptiveGateConfig`].
     ///
@@ -119,6 +166,7 @@ impl<D: Decoder> Runtime<D> {
             cancellation,
             deadline,
             sampler,
+            None,
             emit,
         )
     }
@@ -138,6 +186,7 @@ impl<D: Decoder> Runtime<D> {
         cancellation: &Cancellation,
         deadline: impl Into<Option<Instant>>,
         sampler: &mut S,
+        timings: Option<&mut GenerationTimings>,
         emit: impl FnMut(u32) -> Result<()>,
     ) -> Result<(Completion, SpeculativeStats)> {
         let deadline = deadline.into();
@@ -149,8 +198,11 @@ impl<D: Decoder> Runtime<D> {
             suffix_config,
             gate_config,
             &|| check_deadline(cancellation, deadline, Instant::now()),
-            sampler,
-            emit,
+            SampledSuffixEffects {
+                sampler,
+                emit,
+                timings,
+            },
         )
     }
 
@@ -167,10 +219,18 @@ impl<D: Decoder> Runtime<D> {
         suffix_config: SuffixDraftConfig,
         gate_config: AdaptiveGateConfig,
         check: &(impl Fn() -> Result<()> + ?Sized),
-        sampler: &mut S,
-        emit: impl FnMut(u32) -> Result<()>,
+        mut effects: SampledSuffixEffects<'_, S, impl FnMut(u32) -> Result<()>>,
     ) -> Result<(Completion, SpeculativeStats)> {
-        let sampler_rollback = sampler.clone();
+        let started = effects.timings.as_deref_mut().map(|timings| {
+            *timings = GenerationTimings::started(prompt.len());
+            Instant::now()
+        });
+        let sampler_rollback = measure(
+            &mut effects.timings,
+            GenerationPhase::SamplerSnapshot,
+            0,
+            || Ok(effects.sampler.clone()),
+        )?;
         let result = self.sampled_suffix_transaction(
             prompt,
             chunks,
@@ -179,10 +239,26 @@ impl<D: Decoder> Runtime<D> {
             suffix_config,
             gate_config,
             check,
-            &mut SampledSuffixEffects { sampler, emit },
+            &mut effects,
         );
         if result.is_err() {
-            *sampler = sampler_rollback;
+            measure(
+                &mut effects.timings,
+                GenerationPhase::SamplerRestore,
+                0,
+                || {
+                    *effects.sampler = sampler_rollback;
+                    Ok(())
+                },
+            )?;
+        }
+        if let (Some(timings), Some(started)) = (effects.timings, started) {
+            timings.total = started.elapsed();
+            timings.succeeded = result.is_ok();
+            timings.committed_generated_tokens = result
+                .as_ref()
+                .ok()
+                .map(|(completion, _)| completion.generated_tokens);
         }
         result
     }
@@ -217,7 +293,12 @@ impl<D: Decoder> Runtime<D> {
         self.validate_request(prompt, options, prefill)?;
         super::validate_multimodal_chunks(prompt, chunks)?;
         check()?;
-        let rollback = self.capture_transient(0, check)?;
+        let rollback = measure(
+            &mut effects.timings,
+            GenerationPhase::RollbackSnapshot,
+            0,
+            || self.capture_transient(0, check),
+        )?;
         let mut prompt_end = None;
         let result = (|| {
             let mut prompt_end_capture = PromptEndCapture {
@@ -242,7 +323,13 @@ impl<D: Decoder> Runtime<D> {
                 let snapshot_reserved = rollback
                     .bytes
                     .saturating_add(prompt_end.as_ref().map_or(0, |s| s.bytes));
-                let snapshot = self.capture_reusable(snapshot_reserved, check).ok();
+                let snapshot = measure(
+                    &mut effects.timings,
+                    GenerationPhase::CompletionSnapshot,
+                    0,
+                    || self.capture_reusable(snapshot_reserved, check),
+                )
+                .ok();
                 check()?;
                 snapshot
             };
@@ -271,7 +358,12 @@ impl<D: Decoder> Runtime<D> {
                     Ok(())
                 } else {
                     self.faulted = true;
-                    self.decoder.restore(&state)
+                    measure(
+                        &mut effects.timings,
+                        GenerationPhase::RollbackRestore,
+                        0,
+                        || self.decoder.restore(&state),
+                    )
                 };
                 self.tokens = tokens;
                 self.media_spans = media_spans;
@@ -311,8 +403,15 @@ impl<D: Decoder> Runtime<D> {
     ) -> Result<(Completion, SpeculativeStats)> {
         check()?;
         let incoming_spans: Vec<MediaSpan> = chunks.iter().map(|chunk| chunk.span).collect();
-        let (reused, _) =
-            self.prepare_prompt_prefix_with_media(prompt, &incoming_spans, true, None, check)?;
+        let (reused, _) = measure(
+            &mut effects.timings,
+            GenerationPhase::PrefixPreparation,
+            0,
+            || self.prepare_prompt_prefix_with_media(prompt, &incoming_spans, true, None, check),
+        )?;
+        if let Some(timings) = effects.timings.as_deref_mut() {
+            timings.reused_tokens = Some(reused);
+        }
         check()?;
         let remaining = prompt.len() - reused;
         let capacity = self
@@ -341,14 +440,14 @@ impl<D: Decoder> Runtime<D> {
             true,
             chunks,
             prefill,
-            &mut None,
+            &mut effects.timings,
             check,
         )?;
         self.maybe_capture_prompt_end_with_spans(
             prompt,
             &incoming_spans,
             prompt_end,
-            &mut None,
+            &mut effects.timings,
             check,
         )?;
         let reserved = prompt_end
@@ -380,6 +479,7 @@ impl<D: Decoder> Runtime<D> {
                     check,
                     &mut stats,
                     &mut gate,
+                    &mut effects.timings,
                 )?;
                 let serial_start = Instant::now();
                 let stopped = self.sampled_suffix_single(options, check, effects, &mut stats)?;
@@ -462,6 +562,7 @@ impl<D: Decoder> Runtime<D> {
                         check,
                         &mut stats,
                         &mut gate,
+                        &mut effects.timings,
                     )?;
                     completion.finish = Finish::Stop;
                     break;
@@ -475,6 +576,7 @@ impl<D: Decoder> Runtime<D> {
                 check,
                 &mut stats,
                 &mut gate,
+                &mut effects.timings,
             )?;
 
             if cursor_draft.len == 0 {
@@ -550,6 +652,7 @@ impl<D: Decoder> Runtime<D> {
             check,
             &mut stats,
             &mut gate,
+            &mut effects.timings,
         )?;
         Ok((completion, stats))
     }
@@ -607,13 +710,14 @@ impl<D: Decoder> Runtime<D> {
         check: &(impl Fn() -> Result<()> + ?Sized),
         stats: &mut SpeculativeStats,
         gate: &mut AdaptiveSpeculationGate,
+        timings: &mut Option<&mut GenerationTimings>,
     ) -> Result<()> {
         if let Some(anchor) = *pending_anchor
             && !carried_tokens.is_empty()
             && self.decoder.supports_folded_correction()
         {
             let start = Instant::now();
-            let mut rows = self.evaluate_folded_rows(carried_tokens, &[anchor], check)?;
+            let mut rows = self.evaluate_folded_rows(carried_tokens, &[anchor], check, timings)?;
             if let Err(error) = self
                 .decoder
                 .commit_full_folded_verification(1)
@@ -659,7 +763,9 @@ impl<D: Decoder> Runtime<D> {
         carried_tokens.clear();
         if let Some(anchor) = pending_anchor.take() {
             let serial_start = Instant::now();
-            self.evaluate_committed_anchor(anchor, check)?;
+            measure(timings, GenerationPhase::DecodeEvaluation, 1, || {
+                self.evaluate_committed_anchor(anchor, check)
+            })?;
             let elapsed = serial_start.elapsed();
             let costs = &mut stats.sampled_suffix_costs;
             costs.correction_anchor = costs.correction_anchor.saturating_add(elapsed);
@@ -674,6 +780,7 @@ impl<D: Decoder> Runtime<D> {
         carried_tokens: &[u32],
         block: &[u32],
         check: &(impl Fn() -> Result<()> + ?Sized),
+        timings: &mut Option<&mut GenerationTimings>,
     ) -> Result<Vec<Vec<f32>>> {
         check()?;
         let mut rows = self.take_batch_rows(block.len())?;
@@ -681,10 +788,17 @@ impl<D: Decoder> Runtime<D> {
         for (dst, row) in row_caps_before.iter_mut().zip(&rows) {
             *dst = row.capacity();
         }
-        let result = self
-            .decoder
-            .evaluate_verification_block_folded(carried_tokens, block, &mut rows, check)
-            .and_then(|()| {
+        let result = measure(
+            timings,
+            GenerationPhase::DecodeEvaluation,
+            block.len(),
+            || {
+                self.decoder.evaluate_verification_block_folded(
+                    carried_tokens,
+                    block,
+                    &mut rows,
+                    check,
+                )?;
                 self.record_batch_row_witness(&row_caps_before, &rows);
                 check()?;
                 if super::verification::has_invalid_batch_logits(&self.decoder, &rows, block.len())
@@ -692,7 +806,8 @@ impl<D: Decoder> Runtime<D> {
                     return Err(invalid("folded batched decoder returned invalid logits"));
                 }
                 Ok(())
-            });
+            },
+        );
         if let Err(error) = result {
             self.recycle_batch_rows(rows);
             return Err(error);
@@ -726,7 +841,7 @@ impl<D: Decoder> Runtime<D> {
         // With no unevaluated correction anchor, the first draw is already
         // available even when the recurrent state still has a carried prefix.
         let mut first_target = if anchor_len == 0 {
-            Some(self.sampled_suffix_token(check, effects.sampler)?)
+            Some(self.sampled_suffix_token(check, effects.sampler, &mut effects.timings)?)
         } else {
             None
         };
@@ -738,7 +853,7 @@ impl<D: Decoder> Runtime<D> {
                     // Leave the existing carry intact for the next tile or flush.
                     self.tokens.push(target);
                     *pending_anchor = Some(target);
-                    Self::sampled_suffix_emit(target, check, &mut effects.emit)?;
+                    effects.deliver(target, check)?;
                 }
                 let emitted = usize::from(!stopped);
                 stats.record_verified_round(VerifiedRound {
@@ -765,7 +880,8 @@ impl<D: Decoder> Runtime<D> {
             }
         }
         self.reserve_sampled_suffix_tokens(block.len())?;
-        let mut rows = self.evaluate_folded_rows(carried_tokens, block, check)?;
+        let mut rows =
+            self.evaluate_folded_rows(carried_tokens, block, check, &mut effects.timings)?;
 
         if anchor_len == 1 {
             let previous_logits =
@@ -777,7 +893,7 @@ impl<D: Decoder> Runtime<D> {
         for (index, &candidate) in draft.iter().enumerate() {
             let target = match first_target.take() {
                 Some(target) => target,
-                None => self.sampled_suffix_token(check, effects.sampler)?,
+                None => self.sampled_suffix_token(check, effects.sampler, &mut effects.timings)?,
             };
             let stopped = options.stop_tokens.contains(&target);
             if stopped || target != candidate {
@@ -792,7 +908,7 @@ impl<D: Decoder> Runtime<D> {
                 if !stopped {
                     self.tokens.push(target);
                     *pending_anchor = Some(target);
-                    Self::sampled_suffix_emit(target, check, &mut effects.emit)?;
+                    effects.deliver(target, check)?;
                 }
                 let emitted = accepted + usize::from(!stopped);
                 stats.record_verified_round(VerifiedRound {
@@ -830,7 +946,7 @@ impl<D: Decoder> Runtime<D> {
             );
             self.recycle_logits(previous_logits);
             accepted += 1;
-            Self::sampled_suffix_emit(candidate, check, &mut effects.emit)?;
+            effects.deliver(candidate, check)?;
         }
 
         let kept = block.len();
@@ -873,9 +989,12 @@ impl<D: Decoder> Runtime<D> {
         &self,
         check: &(impl Fn() -> Result<()> + ?Sized),
         sampler: &mut (impl Sampler + ?Sized),
+        timings: &mut Option<&mut GenerationTimings>,
     ) -> Result<u32> {
         check()?;
-        let token = sampler.sample_finite(FiniteLogits::from_validated(&self.logits)?)?;
+        let token = measure(timings, GenerationPhase::Sampling, 1, || {
+            sampler.sample_finite(FiniteLogits::from_validated(&self.logits)?)
+        })?;
         check()?;
         if !usize::try_from(token).is_ok_and(|value| value < self.decoder.vocab_size()) {
             return Err(invalid(
@@ -883,16 +1002,6 @@ impl<D: Decoder> Runtime<D> {
             ));
         }
         Ok(token)
-    }
-
-    fn sampled_suffix_emit(
-        token: u32,
-        check: &(impl Fn() -> Result<()> + ?Sized),
-        emit: &mut (impl FnMut(u32) -> Result<()> + ?Sized),
-    ) -> Result<()> {
-        check()?;
-        emit(token)?;
-        check()
     }
 
     fn sampled_suffix_single(
@@ -906,11 +1015,11 @@ impl<D: Decoder> Runtime<D> {
         >,
         stats: &mut SpeculativeStats,
     ) -> Result<bool> {
-        let token = self.sampled_suffix_token(check, effects.sampler)?;
+        let token = self.sampled_suffix_token(check, effects.sampler, &mut effects.timings)?;
         if options.stop_tokens.contains(&token) {
             return Ok(true);
         }
-        self.evaluate(token, check)?;
+        self.evaluate_sampled_suffix_token(token, check, &mut effects.timings)?;
         stats.record_verified_round(VerifiedRound {
             proposed: 0,
             accepted: 0,
@@ -922,8 +1031,19 @@ impl<D: Decoder> Runtime<D> {
             fallback_tokens: 1,
             replay_tokens: 0,
         });
-        Self::sampled_suffix_emit(token, check, &mut effects.emit)?;
+        effects.deliver(token, check)?;
         Ok(false)
+    }
+
+    fn evaluate_sampled_suffix_token(
+        &mut self,
+        token: u32,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+        timings: &mut Option<&mut GenerationTimings>,
+    ) -> Result<()> {
+        measure(timings, GenerationPhase::DecodeEvaluation, 1, || {
+            self.evaluate(token, check)
+        })
     }
 
     fn reserve_sampled_suffix_tokens(&mut self, count: usize) -> Result<()> {
@@ -943,6 +1063,7 @@ impl<D: Decoder> Runtime<D> {
         draft: &[u32],
         check: &(impl Fn() -> Result<()> + ?Sized),
         reserved: usize,
+        timings: &mut Option<&mut GenerationTimings>,
     ) -> Result<PreparedSuffixBatch<D::Checkpoint>> {
         if draft.len() < 2 || draft.len() > self.decoder.batched_evaluation_capacity() {
             return Ok(None);
@@ -957,7 +1078,9 @@ impl<D: Decoder> Runtime<D> {
             .ok_or_else(|| invalid("native checkpoint byte count overflow"))?;
         self.check_transient_checkpoint_budget(reserved, bytes)?;
         let checkpoint = SuffixRoundSnapshot {
-            state: self.capture_decoder_checkpoint(check)?,
+            state: measure(timings, GenerationPhase::RollbackSnapshot, 0, || {
+                self.capture_decoder_checkpoint(check)
+            })?,
             token_count: self.tokens.len(),
             logits: Arc::clone(&self.logits),
         };
@@ -966,18 +1089,34 @@ impl<D: Decoder> Runtime<D> {
         for (dst, row) in row_caps_before.iter_mut().zip(&rows) {
             *dst = row.capacity();
         }
-        check()?;
-        self.decoder.evaluate_batch_into(draft, &mut rows, check)?;
-        self.record_batch_row_witness(&row_caps_before, &rows);
-        check()?;
-        if super::verification::has_invalid_batch_logits(&self.decoder, &rows, draft.len()) {
+        let evaluation = measure(
+            timings,
+            GenerationPhase::DecodeEvaluation,
+            draft.len(),
+            || {
+                check()?;
+                self.decoder.evaluate_batch_into(draft, &mut rows, check)?;
+                self.record_batch_row_witness(&row_caps_before, &rows);
+                check()?;
+                if super::verification::has_invalid_batch_logits(&self.decoder, &rows, draft.len())
+                {
+                    return Err(invalid("batched decoder returned invalid logits"));
+                }
+                Ok(())
+            },
+        );
+        if let Err(error) = evaluation {
             self.recycle_sampled_suffix_snapshot(checkpoint);
             self.recycle_batch_rows(rows);
-            return Err(invalid("batched decoder returned invalid logits"));
+            return Err(error);
         }
         Ok(Some((checkpoint, rows)))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keeps acceptance, target replay, provisional delivery and work accounting together."
+    )]
     fn sampled_suffix_round_with_outcome(
         &mut self,
         draft: &[u32],
@@ -991,10 +1130,11 @@ impl<D: Decoder> Runtime<D> {
         stats: &mut SpeculativeStats,
         reserved: usize,
     ) -> Result<(SampledRound, usize)> {
-        let first_target = self.sampled_suffix_token(check, effects.sampler)?;
+        let first_target =
+            self.sampled_suffix_token(check, effects.sampler, &mut effects.timings)?;
         let mut batch = if first_target == draft[0] && !options.stop_tokens.contains(&first_target)
         {
-            self.prepare_sampled_suffix_batch(draft, check, reserved)?
+            self.prepare_sampled_suffix_batch(draft, check, reserved, &mut effects.timings)?
         } else {
             None
         };
@@ -1006,21 +1146,26 @@ impl<D: Decoder> Runtime<D> {
             let target = if index == 0 {
                 first_target
             } else {
-                self.sampled_suffix_token(check, effects.sampler)?
+                self.sampled_suffix_token(check, effects.sampler, &mut effects.timings)?
             };
             let stopped = options.stop_tokens.contains(&target);
             if stopped || target != candidate {
                 let replay_start = Instant::now();
                 let (rolled_back, mut replay_tokens) = if let Some((checkpoint, rows)) = batch {
                     self.recycle_batch_rows(rows);
-                    self.sampled_suffix_restore(checkpoint, &draft[..index], check)?;
+                    self.sampled_suffix_restore(
+                        checkpoint,
+                        &draft[..index],
+                        check,
+                        &mut effects.timings,
+                    )?;
                     sequential_evals += index;
                     (true, index)
                 } else {
                     (false, 0_usize)
                 };
                 if !stopped {
-                    self.evaluate(target, check)?;
+                    self.evaluate_sampled_suffix_token(target, check, &mut effects.timings)?;
                     sequential_evals += 1;
                     if rolled_back {
                         replay_tokens += 1;
@@ -1032,7 +1177,7 @@ impl<D: Decoder> Runtime<D> {
                     Duration::ZERO
                 };
                 if !stopped {
-                    Self::sampled_suffix_emit(target, check, &mut effects.emit)?;
+                    effects.deliver(target, check)?;
                 }
                 stats.record_verified_round(VerifiedRound {
                     proposed: draft.len(),
@@ -1061,11 +1206,11 @@ impl<D: Decoder> Runtime<D> {
                     std::mem::replace(&mut self.logits, Arc::new(std::mem::take(&mut rows[index])));
                 self.recycle_logits(previous_logits);
             } else {
-                self.evaluate(candidate, check)?;
+                self.evaluate_sampled_suffix_token(candidate, check, &mut effects.timings)?;
                 sequential_evals += 1;
             }
             accepted += 1;
-            Self::sampled_suffix_emit(candidate, check, &mut effects.emit)?;
+            effects.deliver(candidate, check)?;
         }
         if let Some((checkpoint, rows)) = batch {
             self.recycle_sampled_suffix_snapshot(checkpoint);
@@ -1098,6 +1243,7 @@ impl<D: Decoder> Runtime<D> {
         checkpoint: SuffixRoundSnapshot<D::Checkpoint>,
         accepted: &[u32],
         check: &(impl Fn() -> Result<()> + ?Sized),
+        timings: &mut Option<&mut GenerationTimings>,
     ) -> Result<()> {
         let SuffixRoundSnapshot {
             state,
@@ -1105,7 +1251,9 @@ impl<D: Decoder> Runtime<D> {
             logits,
         } = checkpoint;
         self.faulted = true;
-        let restored = self.decoder.restore(&state);
+        let restored = measure(timings, GenerationPhase::RollbackRestore, 0, || {
+            self.decoder.restore(&state)
+        });
         self.tokens.truncate(token_count);
         let previous_logits = std::mem::replace(&mut self.logits, logits);
         restored?;
@@ -1114,7 +1262,7 @@ impl<D: Decoder> Runtime<D> {
         self.recycle_logits(previous_logits);
         check()?;
         for &token in accepted {
-            self.evaluate(token, check)?;
+            self.evaluate_sampled_suffix_token(token, check, timings)?;
         }
         Ok(())
     }
@@ -1299,6 +1447,88 @@ mod tests {
                 .sum::<usize>();
             assert_eq!(u64::try_from(through_position), Ok(total));
         }
+    }
+
+    #[test]
+    fn timed_sampled_suffix_attributes_proposal_rows_and_failed_delivery() -> Result<()> {
+        for fail_delivery in [false, true] {
+            let mut runtime = runtime(8)?;
+            let mut script = MATCHED[..4].to_vec();
+            script[1] = 3;
+            let mut sampler = ScriptSampler {
+                script,
+                ..ScriptSampler::default()
+            };
+            let mut timings = GenerationTimings::default();
+            let result = runtime.generate_sampled_speculative_until_with_timings(
+                &PROMPT,
+                &Generation {
+                    max_tokens: 4,
+                    stop_tokens: Vec::new(),
+                },
+                Prefill::default(),
+                suffix()?,
+                &Cancellation::default(),
+                None,
+                &mut sampler,
+                &mut timings,
+                |_| {
+                    if fail_delivery {
+                        Err(invalid("injected delivery failure"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert!(timings.entered);
+            assert_eq!(timings.prompt_tokens, PROMPT.len());
+            assert_eq!(timings.reused_tokens, Some(0));
+            assert_eq!(timings.succeeded, !fail_delivery);
+            assert_eq!(
+                timings
+                    .phase(GenerationPhase::PrefillEvaluation)
+                    .completed_calls,
+                1
+            );
+            let decode = timings.phase(GenerationPhase::DecodeEvaluation);
+            if fail_delivery {
+                assert!(result.is_err());
+                assert_eq!(timings.committed_generated_tokens, None);
+                assert_eq!(decode.completed_tokens_lower_bound, 4);
+                assert!(
+                    timings
+                        .phase(GenerationPhase::Callback)
+                        .partial_progress_unknown
+                );
+                assert_eq!(
+                    timings
+                        .phase(GenerationPhase::RollbackRestore)
+                        .completed_calls,
+                    1
+                );
+                assert_eq!(
+                    timings
+                        .phase(GenerationPhase::SamplerRestore)
+                        .completed_calls,
+                    1
+                );
+                assert_eq!(sampler.draws, 0);
+                assert_eq!(runtime.decoder.state, HybridState::default());
+            } else {
+                let (completion, stats) = result?;
+                assert_eq!(
+                    timings.committed_generated_tokens,
+                    Some(completion.generated_tokens)
+                );
+                assert_eq!(
+                    decode.completed_tokens_lower_bound,
+                    stats.target_evaluations
+                );
+                assert_eq!(timings.phase(GenerationPhase::Sampling).completed_calls, 4);
+                assert_eq!(timings.phase(GenerationPhase::Callback).completed_calls, 4);
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1717,10 +1947,13 @@ mod tests {
                     .into())
                 }
             },
-            &mut sampler,
-            |_| {
-                delivered += 1;
-                Ok(())
+            SampledSuffixEffects {
+                sampler: &mut sampler,
+                emit: |_| {
+                    delivered += 1;
+                    Ok(())
+                },
+                timings: None,
             },
         );
         assert!(result.is_err());
@@ -2419,6 +2652,7 @@ mod tests {
                 emitted.push(t);
                 Ok(())
             },
+            timings: None,
         };
         let mut stats = SpeculativeStats::default();
         let (round, accepted) = folded.sampled_folded_round(
@@ -2480,6 +2714,7 @@ mod tests {
                 eager_emitted.push(t);
                 Ok(())
             },
+            timings: None,
         };
         let mut eager_stats = SpeculativeStats::default();
         let (eager_round, eager_accepted) = eager.sampled_suffix_round_with_outcome(

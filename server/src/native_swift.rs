@@ -41,12 +41,6 @@ impl NativeChat {
     pub const fn thinking_enabled(&self) -> bool {
         self.prompt.thinking_enabled()
     }
-
-    /// Validated prepared prompt bound to this admitted request.
-    #[must_use]
-    pub(crate) const fn prompt(&self) -> &PreparedChat {
-        &self.prompt
-    }
 }
 
 pub(crate) struct CanonicalRequest<'a> {
@@ -496,7 +490,7 @@ pub fn complete(
 /// Loading, request rendering and outer HTTP delivery remain outside this record.
 ///
 /// # Errors
-/// Returns the errors of [`complete`]; CPU speculation does not support attribution.
+/// Returns the errors of [`complete`].
 pub fn complete_with_timings(
     session: &mut SwiftSession,
     chat: &NativeChat,

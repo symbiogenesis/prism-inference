@@ -2782,6 +2782,7 @@ impl SwiftSession {
                             cancellation,
                             deadline,
                             &mut self.sampler,
+                            timings,
                             consume,
                         )
                     })?;
@@ -2826,11 +2827,6 @@ impl SwiftSession {
         mut emit: impl FnMut(RichTextEvent<'_>) -> Result<()>,
     ) -> Result<Completion> {
         let suffix_config = self.effective_suffix_config(prompt)?;
-        if timings.is_some() && suffix_config.is_some() {
-            return Err(invalid(
-                "runtime phase timings are unavailable for CPU speculation",
-            ));
-        }
         let options = self.chat.generation(prompt.output_tokens)?;
         self.prepare_completion_prompt(prompt, cancellation, deadline)?;
         self.last_speculative_stats = None;
@@ -4541,6 +4537,7 @@ mod tests {
             &cancel,
             None,
             &mut Greedy,
+            None,
             |tok| {
                 out_spec.push(tok);
                 Ok(())

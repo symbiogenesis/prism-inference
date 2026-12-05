@@ -13,7 +13,7 @@ use crate::Result;
 pub enum GenerationPhase {
     /// Independently clone the caller's sampler before the transaction.
     SamplerSnapshot,
-    /// Capture complete state/tokens/logits for whole-request rollback.
+    /// Capture state for whole-request or speculative-block rollback.
     RollbackSnapshot,
     /// Reuse, restore or reset the committed prefix before new model work.
     PrefixPreparation,
@@ -21,7 +21,7 @@ pub enum GenerationPhase {
     PrefillIngestion,
     /// Final prompt-token evaluation producing the first sampling logits.
     PrefillEvaluation,
-    /// Evaluate a sampled non-stop token and validate its next-token logits.
+    /// Evaluate decode tokens and validate their next-token logits, including speculative rows.
     DecodeEvaluation,
     /// Select a token, including possible stop tokens and rejected selections.
     Sampling,
@@ -29,7 +29,7 @@ pub enum GenerationPhase {
     Callback,
     /// Optional retained-prefix capture after successful generation.
     CompletionSnapshot,
-    /// Restore model state/tokens/logits following a failed transaction.
+    /// Restore earlier model state after a failed request or speculative rejection.
     RollbackRestore,
     /// Restore the caller's sampler after any returned generation error.
     SamplerRestore,

@@ -374,11 +374,6 @@ impl ProjectionTile {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         let tensor = tensors[0];
-        for group in all_outputs.iter_mut() {
-            for output in group.iter_mut() {
-                output.clear();
-            }
-        }
         let previous_preparation = self.last_preparation.take();
         let mut reused_batch = false;
         let result = (|| {
@@ -389,7 +384,7 @@ impl ProjectionTile {
                 }
                 let (_, sibling_rows, _) = dimensions(sibling)?;
                 for output in outputs.iter_mut() {
-                    output.try_reserve_exact(sibling_rows)?;
+                    output.try_reserve_exact(sibling_rows.saturating_sub(output.len()))?;
                 }
             }
             let outputs = &mut *all_outputs[0];
@@ -456,7 +451,7 @@ impl ProjectionTile {
                         scratch.prepare_pq2_consumption()?;
                     }
                 }
-                output.try_reserve_exact(rows)?;
+                output.try_reserve_exact(rows.saturating_sub(output.len()))?;
             }
             if parallel_prepare {
                 #[cfg(all(
@@ -1105,6 +1100,10 @@ impl ProjectionTile {
                         dot_four,
                         dot_kquant_one,
                     );
+                }
+                // The single-row dispatcher also serves the append-style serial control.
+                for output in all_outputs[0].iter_mut() {
+                    output.clear();
                 }
                 return self.row_parallelism.fill_tile(
                     &tensor.data,

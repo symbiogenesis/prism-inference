@@ -13092,6 +13092,21 @@ macro_rules! gdn_pass2_asm {
     };
 }
 
+/// Reduces both rows with the pinned (0 + 2) + (1 + 3) register tree followed
+/// by adjacent lane pairs. Each of the final two FADDPs serves both rows.
+#[inline]
+#[target_feature(enable = "neon")]
+fn gdn_reduce_row_pair(
+    row0: [core::arch::aarch64::float32x4_t; 4],
+    row1: [core::arch::aarch64::float32x4_t; 4],
+) -> core::arch::aarch64::float32x2_t {
+    use core::arch::aarch64::{vaddq_f32, vget_low_f32, vpaddq_f32};
+
+    let combine = |[a, b, c, d]| vaddq_f32(vaddq_f32(a, c), vaddq_f32(b, d));
+    let pairs = vpaddq_f32(combine(row0), combine(row1));
+    vget_low_f32(vpaddq_f32(pairs, pairs))
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -13109,7 +13124,10 @@ unsafe fn gdn_step_two_rows_pinned_neon_impl<const PROVISIONAL_HEAD: bool>(
     beta: f32,
     outputs: &mut [f32; 2],
 ) -> bool {
-    use core::arch::aarch64::{float32x4_t, vaddq_f32, vaddvq_f32, vdupq_n_f32};
+    use core::arch::aarch64::{
+        float32x4_t, vdupq_lane_f32, vdupq_n_f32, vget_lane_f32, vld1_f32, vmul_n_f32, vst1_f32,
+        vsub_f32,
+    };
 
     // The callers admit matching rows, query and key at widths 16..=256
     // divisible by 16, and supply disjoint mutable state rows.
@@ -13198,14 +13216,16 @@ unsafe fn gdn_step_two_rows_pinned_neon_impl<const PROVISIONAL_HEAD: bool>(
         );
     }
 
-    let dot_k0 = vaddvq_f32(vaddq_f32(vaddq_f32(s0_r0, s2_r0), vaddq_f32(s1_r0, s3_r0)));
-    let dot_k1 = vaddvq_f32(vaddq_f32(vaddq_f32(s0_r1, s2_r1), vaddq_f32(s1_r1, s3_r1)));
-    if !PROVISIONAL_HEAD && (!dot_k0.is_finite() || !dot_k1.is_finite()) {
+    let dots = gdn_reduce_row_pair([s0_r0, s1_r0, s2_r0, s3_r0], [s0_r1, s1_r1, s2_r1, s3_r1]);
+    let both_finite =
+        |pair| vget_lane_f32::<0>(pair).is_finite() && vget_lane_f32::<1>(pair).is_finite();
+    if !PROVISIONAL_HEAD && !both_finite(dots) {
         return false;
     }
-    let scale0 = (values[0] - dot_k0) * beta;
-    let scale1 = (values[1] - dot_k1) * beta;
-    if !PROVISIONAL_HEAD && (!scale0.is_finite() || !scale1.is_finite()) {
+    // SAFETY: the fixed array contains both row values for the unaligned load.
+    let values = unsafe { vld1_f32(values.as_ptr()) };
+    let scales = vmul_n_f32(vsub_f32(values, dots), beta);
+    if !PROVISIONAL_HEAD && !both_finite(scales) {
         return false;
     }
 
@@ -13214,8 +13234,8 @@ unsafe fn gdn_step_two_rows_pinned_neon_impl<const PROVISIONAL_HEAD: bool>(
     // key. The complete query sum below must reject that row. Only a head
     // with disposable state may defer these checks until after its stores.
 
-    let sc0 = vdupq_n_f32(scale0);
-    let sc1 = vdupq_n_f32(scale1);
+    let sc0 = vdupq_lane_f32::<0>(scales);
+    let sc1 = vdupq_lane_f32::<1>(scales);
     let [st0, st1] = states;
     let s0_ptr = st0.as_mut_ptr();
     let s1_ptr = st1.as_mut_ptr();
@@ -13309,13 +13329,12 @@ unsafe fn gdn_step_two_rows_pinned_neon_impl<const PROVISIONAL_HEAD: bool>(
         }
     }
 
-    let out0 = vaddvq_f32(vaddq_f32(vaddq_f32(q0_r0, q2_r0), vaddq_f32(q1_r0, q3_r0)));
-    let out1 = vaddvq_f32(vaddq_f32(vaddq_f32(q0_r1, q2_r1), vaddq_f32(q1_r1, q3_r1)));
-    if !out0.is_finite() || !out1.is_finite() {
+    let results = gdn_reduce_row_pair([q0_r0, q1_r0, q2_r0, q3_r0], [q0_r1, q1_r1, q2_r1, q3_r1]);
+    if !both_finite(results) {
         return false;
     }
-    outputs[0] = out0;
-    outputs[1] = out1;
+    // SAFETY: the exclusive two-element destination covers both lanes.
+    unsafe { vst1_f32(outputs.as_mut_ptr(), results) };
     true
 }
 

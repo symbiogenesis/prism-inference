@@ -2337,6 +2337,23 @@ impl<D: Decoder> Runtime<D> {
         Ok(())
     }
 
+    fn evaluate_top_logit(
+        &mut self,
+        token: u32,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+    ) -> Result<(u32, f32)> {
+        check()?;
+        self.tokens.try_reserve(1)?;
+        let (id, value) = self.decoder.evaluate_top_logit(token)?;
+        if !value.is_finite() || !usize::try_from(id).is_ok_and(|id| id < self.decoder.vocab_size())
+        {
+            return Err(invalid("native decoder returned an invalid compact logit"));
+        }
+        check()?;
+        self.tokens.push(token);
+        Ok((id, value))
+    }
+
     fn ingest_block_and_evaluate_last(
         &mut self,
         tokens: &[u32],
@@ -2741,12 +2758,19 @@ impl<D: Decoder> Runtime<D> {
             generated_tokens: 0,
             finish: Finish::Length,
         };
+        let mut compact = None;
+        let allow_compact =
+            self.decoder.supports_top_logit() && effects.sampler.accepts_top_logit();
         for index in 0..options.max_tokens {
             check()?;
             let token = measure(&mut effects.timings, GenerationPhase::Sampling, 1, || {
-                effects
-                    .sampler
-                    .sample_finite(FiniteLogits::from_validated(&self.logits)?)
+                if let Some((id, value)) = compact {
+                    effects.sampler.sample_top_logit(id, value)
+                } else {
+                    effects
+                        .sampler
+                        .sample_finite(FiniteLogits::from_validated(&self.logits)?)
+                }
             })?;
             let confidence = effects.sampler.take_last_confidence();
             check()?;
@@ -2756,6 +2780,15 @@ impl<D: Decoder> Runtime<D> {
                 ));
             }
             if options.stop_tokens.contains(&token) {
+                if compact.is_some() {
+                    // Checkpoints and the next request still consume full-vocabulary logits.
+                    measure(
+                        &mut effects.timings,
+                        GenerationPhase::DecodeEvaluation,
+                        0,
+                        || self.write_logits_with(0, check, Decoder::read_current_finite_logits),
+                    )?;
+                }
                 completion.finish = Finish::Stop;
                 break;
             }
@@ -2769,6 +2802,13 @@ impl<D: Decoder> Runtime<D> {
                     1,
                     || self.ingest_block(&[token], check),
                 )?;
+            } else if allow_compact && index + 1 < options.max_tokens {
+                compact = Some(measure(
+                    &mut effects.timings,
+                    GenerationPhase::DecodeEvaluation,
+                    1,
+                    || self.evaluate_top_logit(token, check),
+                )?);
             } else {
                 measure(
                     &mut effects.timings,

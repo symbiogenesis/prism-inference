@@ -130,6 +130,7 @@ impl Engine for SwiftSession {
                 )
                 .collect(),
             compacted_ffn_active: self.compacted_ffn_active(),
+            supports_compact_top_k_one: false,
             residual_projection: self.residual_projection_sha256().is_some(),
             residual_projection_is_v2: self.residual_projection_is_v2(),
             residual_projection_sha256: self.residual_projection_sha256().map(Arc::from),

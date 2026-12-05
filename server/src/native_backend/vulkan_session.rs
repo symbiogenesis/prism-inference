@@ -43,7 +43,7 @@ mod platform {
             swift,
         },
         runtime::{GenerationTimings, Limits, Prefill, Runtime},
-        sampling::SwiftSampler,
+        sampling::{SwiftSampler, SwiftSamplerConfig},
         swift_chat::SwiftChatSession,
         swift_session::{
             CHECKPOINT_MEMORY_BYTES, MAX_OUTPUT_BYTES, MODEL_MEMORY_BYTES, selected_state_budget,
@@ -149,6 +149,29 @@ mod platform {
                 .try_borrow_mut()
                 .map_err(|_| runtime_invalid("Vulkan batched executor borrow conflict"))?;
             Decoder::evaluate_finite_into(&mut inner.executor, token, output)
+        }
+
+        fn supports_top_logit(&self) -> bool {
+            true
+        }
+
+        fn evaluate_top_logit(&mut self, token: u32) -> RuntimeResult<(u32, f32)> {
+            let mut inner = self
+                .shared
+                .try_borrow_mut()
+                .map_err(|_| runtime_invalid("Vulkan batched executor borrow conflict"))?;
+            Decoder::evaluate_top_logit(&mut inner.executor, token)
+        }
+
+        fn read_current_finite_logits<'a>(
+            &mut self,
+            output: &'a mut Vec<f32>,
+        ) -> RuntimeResult<bonsai_prism_runtime::sampling::FiniteLogits<'a>> {
+            let mut inner = self
+                .shared
+                .try_borrow_mut()
+                .map_err(|_| runtime_invalid("Vulkan batched executor borrow conflict"))?;
+            Decoder::read_current_finite_logits(&mut inner.executor, output)
         }
 
         fn ingest(&mut self, token: u32) -> RuntimeResult<()> {
@@ -290,6 +313,7 @@ mod platform {
         tokens: Vec<u32>,
         output_tokens: usize,
         enable_thinking: bool,
+        sampler: SwiftSamplerConfig,
     }
 
     impl VulkanPreparedChat {
@@ -551,10 +575,11 @@ mod platform {
                     request.residual_projection,
                 )
                 .map_err(|_| Rejection::ChatSchema)?;
-                if !request.sampler.is_canonical_default_sampling()
-                    || request.sampler.reasoning_budget.is_some()
-                    || request.sampler.top_logprobs.is_some()
-                {
+                let compact_top_one = request.sampler.is_compact_top_one();
+                let canonical_sampling = request.sampler.is_canonical_default_sampling()
+                    && request.sampler.reasoning_budget.is_none()
+                    && request.sampler.top_logprobs.is_none();
+                if !canonical_sampling && !compact_top_one {
                     return Err(Rejection::ChatSchema);
                 }
                 let prompt = self
@@ -577,11 +602,18 @@ mod platform {
                         .multi_rank_scale
                         .map(MultiRankAdapter::normalize_scale),
                     residual_projection,
+                    request.sampler,
                 ));
                 Ok(count)
             })?;
-            let (tokens, output_tokens, enable_thinking, multi_rank_scale, residual_projection) =
-                prepared.ok_or(Rejection::TokenCountUnavailable)?;
+            let (
+                tokens,
+                output_tokens,
+                enable_thinking,
+                multi_rank_scale,
+                residual_projection,
+                sampler,
+            ) = prepared.ok_or(Rejection::TokenCountUnavailable)?;
             Ok(VulkanPreparedChat {
                 owner: Arc::clone(&self.owner),
                 admitted,
@@ -590,6 +622,7 @@ mod platform {
                 tokens,
                 output_tokens,
                 enable_thinking,
+                sampler,
             })
         }
 
@@ -623,6 +656,10 @@ mod platform {
             check_request(cancellation, deadline)?;
 
             let options = self.chat.generation(prepared.output_tokens)?;
+            if self.sampler.config() != &prepared.sampler {
+                self.sampler
+                    .apply_request_config(prepared.sampler.clone(), None, &[])?;
+            }
             let prompt_reuse = self.prompt_reuse;
 
             let mut display = Utf8Output::new();
@@ -714,6 +751,7 @@ mod platform {
                 daisyrose_adapter_max_rank: self.secondary_adapter_max_rank,
                 extra_lora_adapters: Vec::new(),
                 compacted_ffn_active: false,
+                supports_compact_top_k_one: true,
                 residual_projection: self.residual_projection_sha256.is_some(),
                 residual_projection_is_v2: self.residual_projection_is_v2,
                 residual_projection_sha256: self.residual_projection_sha256.clone(),

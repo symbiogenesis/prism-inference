@@ -146,9 +146,21 @@ impl SwiftSamplerConfig {
     /// bitwise (`temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, no penalties, no DRY`).
     #[must_use]
     pub const fn is_canonical_default_sampling(&self) -> bool {
+        self.top_k == SwiftSampler::TOP_K && self.has_canonical_filters_except_top_k()
+    }
+
+    /// True for the explicit single-candidate policy supported by compact Vulkan readback.
+    #[must_use]
+    pub const fn is_compact_top_one(&self) -> bool {
+        self.top_k == 1
+            && self.has_canonical_filters_except_top_k()
+            && self.reasoning_budget.is_none()
+            && self.top_logprobs.is_none()
+    }
+
+    const fn has_canonical_filters_except_top_k(&self) -> bool {
         self.temperature.to_bits() == 1.0_f32.to_bits()
             && self.top_p.to_bits() == 0.95_f32.to_bits()
-            && self.top_k == SwiftSampler::TOP_K
             && self.min_p.to_bits() == 0.0_f32.to_bits()
             && self.presence_penalty.to_bits() == 0.0_f32.to_bits()
             && self.frequency_penalty.to_bits() == 0.0_f32.to_bits()
@@ -586,6 +598,33 @@ impl Sampler for SwiftSampler {
         self.sample_with_logits::<false>(slice)
     }
 
+    fn accepts_top_logit(&self) -> bool {
+        self.config.is_compact_top_one()
+    }
+
+    fn sample_top_logit(&mut self, token: u32, logit: f32) -> Result<u32> {
+        if !self.accepts_top_logit()
+            || !logit.is_finite()
+            || !usize::try_from(token).is_ok_and(|id| id < Self::VOCABULARY)
+        {
+            return Err(invalid("Swift sampler cannot accept the compact top logit"));
+        }
+        self.last_confidence = None;
+        let mut backing = std::mem::take(&mut self.backing);
+        backing.clear();
+        backing.push(Candidate {
+            id: i32::try_from(token)?,
+            logit,
+            probability: 0.0,
+        });
+        let mut candidates = Candidates::new(backing, -1, true)?;
+        let result = self.apply_custom_filter_and_draw(&mut candidates);
+        self.backing = candidates.into_backing();
+        let selected = result?;
+        self.accept_sampled_token(selected)?;
+        Ok(selected)
+    }
+
     fn take_last_confidence(&mut self) -> Option<TokenConfidence> {
         self.last_confidence.take()
     }
@@ -911,6 +950,36 @@ mod tests {
                 original.probability.to_bits()
             );
         }
+    }
+
+    #[test]
+    fn compact_top_one_preserves_ties_and_seeded_draws_across_policy_switches() -> crate::Result<()>
+    {
+        use crate::sampling::Sampler;
+
+        let config = super::SwiftSamplerConfig {
+            top_k: 1,
+            ..super::SwiftSamplerConfig::default()
+        };
+        let mut full = SwiftSampler::with_config(1234, config, None, &[])?;
+        let mut compact = full.clone();
+        let mut logits = vec![-1.0_f32; SwiftSampler::VOCABULARY];
+        logits[64] = -0.0;
+        logits[256] = 0.0;
+        assert!(compact.accepts_top_logit());
+        for _ in 0..5 {
+            assert_eq!(full.sample(&logits)?, 64);
+            assert_eq!(compact.sample_top_logit(64, -0.0)?, 64);
+        }
+
+        for sampler in [&mut full, &mut compact] {
+            sampler.apply_request_config(super::SwiftSamplerConfig::default(), None, &[])?;
+            assert!(!sampler.accepts_top_logit());
+        }
+        for _ in 0..32 {
+            assert_eq!(full.sample(&logits)?, compact.sample(&logits)?);
+        }
+        Ok(())
     }
 
     #[test]

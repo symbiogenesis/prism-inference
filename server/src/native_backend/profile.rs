@@ -263,6 +263,7 @@ pub(super) struct ModelProfile {
     pub daisyrose_adapter_max_rank: Option<u16>,
     pub extra_lora_adapters: Vec<ExtraLoraProfile>,
     pub compacted_ffn_active: bool,
+    pub supports_compact_top_k_one: bool,
     pub residual_projection: bool,
     pub residual_projection_is_v2: bool,
     pub residual_projection_sha256: Option<Arc<str>>,
@@ -289,6 +290,7 @@ impl Default for ModelProfile {
             daisyrose_adapter_max_rank: None,
             extra_lora_adapters: Vec::new(),
             compacted_ffn_active: false,
+            supports_compact_top_k_one: false,
             residual_projection: false,
             residual_projection_is_v2: false,
             residual_projection_sha256: None,
@@ -366,6 +368,9 @@ impl ModelProfile {
             Placement::Vulkan => {
                 model["placement"] = json!("vulkan");
                 model["projection_backend"] = json!("adreno-vulkan");
+                if self.supports_compact_top_k_one {
+                    model["supports_compact_top_k_one"] = json!(true);
+                }
             }
             Placement::Composite => {
                 model["placement"] = json!("composite");
@@ -460,7 +465,27 @@ impl ModelProfile {
 
 #[cfg(test)]
 mod tests {
-    use super::ModelProfile;
+    use super::{ModelProfile, Placement};
+
+    #[test]
+    fn readiness_advertises_compact_top_one_only_for_vulkan() {
+        let mut profile = ModelProfile::default();
+        assert!(
+            profile.readiness(42)["data"][0]
+                .get("supports_compact_top_k_one")
+                .is_none()
+        );
+        profile.placement = Placement::Vulkan;
+        assert!(
+            profile.readiness(42)["data"][0]
+                .get("supports_compact_top_k_one")
+                .is_none()
+        );
+        profile.supports_compact_top_k_one = true;
+        let ready = profile.readiness(42);
+        assert_eq!(ready["data"][0]["supports_compact_top_k_one"], true);
+        assert_eq!(ready["data"][0]["supports_cognitive_controls"], false);
+    }
 
     #[test]
     fn readiness_reports_explicit_prefill_row_workers() {

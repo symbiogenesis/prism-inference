@@ -15,6 +15,10 @@ struct Reusable {
     initial_capacities: Vec<usize>,
     failure: Failure,
     restore_fails: bool,
+    compact: bool,
+    pending_logits: Vec<f32>,
+    compact_evals: usize,
+    materializations: usize,
 }
 
 impl Decoder for Reusable {
@@ -56,6 +60,27 @@ impl Decoder for Reusable {
         }
         Ok(())
     }
+    fn supports_top_logit(&self) -> bool {
+        self.compact
+    }
+
+    fn evaluate_top_logit(&mut self, token: u32) -> Result<(u32, f32)> {
+        self.pending_logits = self.evaluate(token)?;
+        let token = greedy(&self.pending_logits)?;
+        self.compact_evals += 1;
+        Ok((token, self.pending_logits[usize::try_from(token)?]))
+    }
+
+    fn read_current_finite_logits<'a>(
+        &mut self,
+        output: &'a mut Vec<f32>,
+    ) -> Result<FiniteLogits<'a>> {
+        self.materializations += 1;
+        output.clear();
+        output.append(&mut self.pending_logits);
+        FiniteLogits::new(output)
+    }
+
     fn checkpoint(&self) -> Result<Vec<u32>> {
         Ok(self.tokens.clone())
     }
@@ -75,6 +100,10 @@ fn runtime() -> Result<Runtime<Reusable>> {
             initial_capacities: Vec::new(),
             failure: Failure::None,
             restore_fails: false,
+            compact: false,
+            pending_logits: Vec::new(),
+            compact_evals: 0,
+            materializations: 0,
         },
         Limits {
             context_tokens: 64,
@@ -86,6 +115,74 @@ fn runtime() -> Result<Runtime<Reusable>> {
 
 fn bits(logits: &[f32]) -> Vec<u32> {
     logits.iter().map(|value| value.to_bits()).collect()
+}
+
+#[derive(Clone, Copy)]
+struct CompactGreedy;
+
+impl Sampler for CompactGreedy {
+    fn sample(&mut self, logits: &[f32]) -> Result<u32> {
+        greedy(logits)
+    }
+
+    fn accepts_top_logit(&self) -> bool {
+        true
+    }
+
+    fn sample_top_logit(&mut self, token: u32, _logit: f32) -> Result<u32> {
+        Ok(token)
+    }
+}
+
+#[test]
+fn compact_stop_materializes_exact_prefix_and_callback_failure_rolls_back() -> Result<()> {
+    let mut reference = runtime()?;
+    let mut compact = runtime()?;
+    compact.decoder.compact = true;
+    let options = Generation {
+        max_tokens: 4,
+        stop_tokens: vec![6],
+    };
+    let cancellation = Cancellation::default();
+    let mut sampler = CompactGreedy;
+    let mut tokens = Vec::new();
+    let completion = compact.generate_sampled(
+        &[1, 2],
+        &options,
+        Prefill::default(),
+        &cancellation,
+        &mut sampler,
+        |token| {
+            tokens.push(token);
+            Ok(())
+        },
+    )?;
+    reference.generate(&[1, 2], &options, &cancellation, |_| Ok(()))?;
+    assert_eq!(completion.finish, Finish::Stop);
+    assert_eq!(tokens, [3]);
+    assert_eq!(compact.tokens, reference.tokens);
+    assert_eq!(bits(&compact.logits), bits(&reference.logits));
+    assert_eq!(compact.decoder.compact_evals, 1);
+    assert_eq!(compact.decoder.materializations, 1);
+    let committed = compact.tokens.clone();
+
+    let error = compact.generate_sampled(
+        &[1, 2],
+        &options,
+        Prefill::default(),
+        &cancellation,
+        &mut sampler,
+        |_| Err(invalid("injected token delivery failure")),
+    );
+    assert!(error.is_err());
+    assert_eq!(compact.tokens, committed);
+    assert_eq!(compact.decoder.tokens, committed);
+    assert_eq!(bits(&compact.logits), bits(&reference.logits));
+
+    let outcome = compact.generate(&committed, &options, &cancellation, |_| Ok(()))?;
+    assert_eq!(outcome.reused_tokens, committed.len());
+    assert_eq!(outcome.generated_tokens, 0);
+    Ok(())
 }
 
 #[test]

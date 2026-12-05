@@ -2080,7 +2080,7 @@ enum LogitOutputMode {
 enum TileOutputTarget<'a> {
     None,
     Logits(&'a mut Vec<f32>),
-    Argmax(&'a mut u32),
+    Argmax(&'a mut (u32, f32)),
 }
 
 impl TileOutputTarget<'_> {
@@ -2209,6 +2209,7 @@ pub struct VulkanBatchedGraphExecutor {
     mrope_positions: [usize; 4],
     submits_completed: u64,
     state_consistent: bool,
+    compact_logit_position: Option<usize>,
     identity_sha256: String,
 }
 
@@ -2591,6 +2592,7 @@ impl VulkanBatchedGraphExecutor {
             mrope_positions: [0; 4],
             submits_completed: 0,
             state_consistent: true,
+            compact_logit_position: None,
             identity_sha256,
         })
     }
@@ -2645,6 +2647,15 @@ impl VulkanBatchedGraphExecutor {
         tokens: &[u32],
         check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
     ) -> Result<u32, Error> {
+        self.ingest_block_and_evaluate_top_logit(tokens, check)
+            .map(|(id, _)| id)
+    }
+
+    fn ingest_block_and_evaluate_top_logit(
+        &mut self,
+        tokens: &[u32],
+        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
+    ) -> Result<(u32, f32), Error> {
         if self.geometry.vocabulary == 0 || self.geometry.vocabulary > MAX_GRAPH_WIDTH {
             return Err(Error::InvalidInput(
                 "GPU returned invalid logit vocabulary extent".to_owned(),
@@ -2653,9 +2664,10 @@ impl VulkanBatchedGraphExecutor {
 
         let check_cell = std::cell::RefCell::new(check);
         let check = || (check_cell.borrow_mut())();
-        let mut best_token = 0_u32;
-        self.ingest_tokens_with_output(tokens, TileOutputTarget::Argmax(&mut best_token), &check)?;
-        Ok(best_token)
+        let mut candidate = (0, 0.0);
+        self.ingest_tokens_with_output(tokens, TileOutputTarget::Argmax(&mut candidate), &check)?;
+        self.compact_logit_position = Some(self.position);
+        Ok(candidate)
     }
 
     /// Advances model recurrent/KV state on GPU by ingesting one prompt token without reading logits.
@@ -2734,6 +2746,7 @@ impl VulkanBatchedGraphExecutor {
     /// # Errors
     /// Returns [`Error::DeviceFault`] or [`Error::Vulkan`] if GPU buffer zeroing fails.
     pub fn reset(&mut self) -> Result<(), Error> {
+        self.compact_logit_position = None;
         if self.device.is_faulted() {
             return Err(Error::DeviceFault(
                 "Vulkan batched executor faulted and cannot reset".to_owned(),
@@ -3470,6 +3483,7 @@ impl VulkanBatchedGraphExecutor {
     /// Returns [`Error::InvalidInput`], [`Error::DeviceFault`], or [`Error::Vulkan`] if the
     /// checkpoint belongs to a different model/executor configuration or fails validation.
     pub fn restore(&mut self, checkpoint: &VulkanBatchedCheckpoint) -> Result<(), Error> {
+        self.compact_logit_position = None;
         if self.device.is_faulted() {
             return Err(Error::DeviceFault(
                 "Vulkan batched executor faulted and cannot restore".to_owned(),
@@ -3989,6 +4003,7 @@ impl VulkanBatchedGraphExecutor {
         drain_at_tile_end: bool,
         check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.compact_logit_position = None;
         let t_len = tokens.len();
         let output_mode = target.mode();
         let need_logits = output_mode != LogitOutputMode::None;
@@ -4249,7 +4264,7 @@ impl VulkanBatchedGraphExecutor {
                             "GPU batched graph produced non-finite logits".to_owned(),
                         ));
                     }
-                    *out_tok = best_idx;
+                    *out_tok = (best_idx, f32::from_bits(max_bits));
                 }
             }
             Ok(())
@@ -8294,6 +8309,32 @@ impl Decoder for VulkanBatchedGraphExecutor {
         self.state_consistent = prev_consistent;
         self.commit_tile_position(1);
         Ok(finite)
+    }
+
+    fn supports_top_logit(&self) -> bool {
+        true
+    }
+
+    fn evaluate_top_logit(&mut self, token: u32) -> RuntimeResult<(u32, f32)> {
+        self.ingest_block_and_evaluate_top_logit(&[token], &mut || Ok(()))
+            .map_err(Error::into_runtime_error)
+    }
+
+    fn read_current_finite_logits<'a>(
+        &mut self,
+        output: &'a mut Vec<f32>,
+    ) -> RuntimeResult<FiniteLogits<'a>> {
+        output.clear();
+        if self.compact_logit_position.take() != Some(self.position) {
+            return Err(
+                Error::InvalidInput("GPU has no compact logits to materialize".to_owned())
+                    .into_runtime_error(),
+            );
+        }
+        self.device
+            .read_buffer_f32_into(self.scratch.logits, self.geometry.vocabulary, output)
+            .map_err(Error::into_runtime_error)?;
+        FiniteLogits::new(output)
     }
 
     fn ingest(&mut self, token: u32) -> RuntimeResult<()> {

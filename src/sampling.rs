@@ -79,6 +79,19 @@ pub trait Sampler {
         self.sample(logits.as_slice())
     }
 
+    /// Whether the active sampling policy can consume only the top finite logit.
+    fn accepts_top_logit(&self) -> bool {
+        false
+    }
+
+    /// Draw from the compact result of an admitted single-candidate policy.
+    ///
+    /// # Errors
+    /// Rejects unsupported policies and invalid compact candidates.
+    fn sample_top_logit(&mut self, _token: u32, _logit: f32) -> Result<u32> {
+        Err(invalid("native sampler requires full logits"))
+    }
+
     /// Optional per-token log-probability confidence captured on the preceding sample.
     fn take_last_confidence(&mut self) -> Option<TokenConfidence> {
         None
@@ -94,6 +107,14 @@ impl<S: Sampler + ?Sized> Sampler for &mut S {
         (**self).sample_finite(logits)
     }
 
+    fn accepts_top_logit(&self) -> bool {
+        (**self).accepts_top_logit()
+    }
+
+    fn sample_top_logit(&mut self, token: u32, logit: f32) -> Result<u32> {
+        (**self).sample_top_logit(token, logit)
+    }
+
     fn take_last_confidence(&mut self) -> Option<TokenConfidence> {
         (**self).take_last_confidence()
     }
@@ -106,6 +127,14 @@ impl<S: Sampler + ?Sized> Sampler for Box<S> {
 
     fn sample_finite(&mut self, logits: FiniteLogits<'_>) -> Result<u32> {
         (**self).sample_finite(logits)
+    }
+
+    fn accepts_top_logit(&self) -> bool {
+        (**self).accepts_top_logit()
+    }
+
+    fn sample_top_logit(&mut self, token: u32, logit: f32) -> Result<u32> {
+        (**self).sample_top_logit(token, logit)
     }
 
     fn take_last_confidence(&mut self) -> Option<TokenConfidence> {

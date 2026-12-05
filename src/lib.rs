@@ -183,6 +183,39 @@ pub trait Decoder {
         }
         sampling::FiniteLogits::from_validated(output)
     }
+    /// Whether this decoder can evaluate and retain a compact top-logit result.
+    fn supports_top_logit(&self) -> bool {
+        false
+    }
+
+    /// Advance one token and return its maximum finite logit and token ID.
+    ///
+    /// The decoder validates every logit, chooses the lowest ID on ties, and retains the
+    /// full output for [`Self::read_current_finite_logits`].
+    ///
+    /// # Errors
+    /// Rejects unsupported decoders and returns ordinary evaluation failures.
+    fn evaluate_top_logit(&mut self, _token: u32) -> Result<(u32, f32)> {
+        Err(invalid("native decoder does not support compact logits"))
+    }
+
+    /// Materialize the full finite output immediately after a compact evaluation.
+    ///
+    /// This method leaves sequence state unchanged. The returned proof covers the entire
+    /// vocabulary and borrows the caller's output buffer.
+    ///
+    /// # Errors
+    /// Rejects access when no compact evaluation is pending or the full output is invalid.
+    fn read_current_finite_logits<'a>(
+        &mut self,
+        output: &'a mut Vec<f32>,
+    ) -> Result<sampling::FiniteLogits<'a>> {
+        output.clear();
+        Err(invalid(
+            "native decoder has no compact logits to materialize",
+        ))
+    }
+
     /// Include one token in sequence state without retaining next-token logits.
     ///
     /// Success advances exactly the same recurrent/convolution/KV state and

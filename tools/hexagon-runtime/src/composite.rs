@@ -1,8 +1,10 @@
 //! Composite NPU + GPU projection executor and hybrid prefill coordinator.
 
+use std::time::{Duration as PrefillDuration, Instant};
+
 use bonsai_native_hash::Hasher;
 use bonsai_prism_runtime::{
-    kernels::{Pq2ProjectionExecutor, Q8Block},
+    kernels::{Pq2ProjectionExecutor, PrefillTileEvent, Q8Block},
     model::{Tensor, TensorBytes},
 };
 use bonsai_ternary::Q8KBlock;
@@ -165,6 +167,7 @@ pub struct OwnedCompositeProjectionExecutor<N, G> {
     core: CompositeCore,
     npu: N,
     gpu: G,
+    serial_prefill: Option<SerialPrefill>,
 }
 
 impl<N: Pq2ProjectionExecutor, G: Pq2ProjectionExecutor> OwnedCompositeProjectionExecutor<N, G> {
@@ -175,7 +178,82 @@ impl<N: Pq2ProjectionExecutor, G: Pq2ProjectionExecutor> OwnedCompositeProjectio
     /// invalid child executor identities.
     pub fn new(plan: &HeterogeneousPlacementPlan, npu: N, gpu: G) -> Result<Self> {
         let core = CompositeCore::new(plan, npu.identity(), gpu.identity())?;
-        Ok(Self { core, npu, gpu })
+        Ok(Self {
+            core,
+            npu,
+            gpu,
+            serial_prefill: None,
+        })
+    }
+
+    /// Select synchronous NPU-prefix and Adreno-suffix prompt tiles.
+    ///
+    /// This serial control uses the child executors' existing projection calls
+    /// and graph-owned activations. It does not allocate another activation bank
+    /// or select asynchronous device work.
+    ///
+    /// # Errors
+    /// Rejects invalid tile geometry, another selected schedule or an unavailable
+    /// suffix tile executor.
+    pub fn enable_serial_prefill(&mut self, tile_tokens: usize) -> Result<()> {
+        if self.serial_prefill.is_some() || !self.gpu.supports_tile_tokens() {
+            return Err(invalid("unavailable composite serial prefill"));
+        }
+        let schedule = crate::plan_hybrid_prefill_pipeline(
+            self.core.plan_total_layers,
+            self.core.plan_npu_layers,
+            tile_tokens,
+            tile_tokens,
+        )?;
+        let mut digest = Hasher::new()?;
+        digest.update(b"prism-composite-serial-prefill-v1\0")?;
+        digest.update(self.core.identity.as_bytes())?;
+        digest.update(&u64::try_from(tile_tokens)?.to_le_bytes())?;
+        self.core.identity = crate::finish_sha256_prefixed_hex(digest, "composite-projection-v1:")?;
+        self.serial_prefill = Some(SerialPrefill {
+            coordinator: HybridPrefillCoordinator::new(schedule),
+            generation: 0,
+            request: None,
+        });
+        Ok(())
+    }
+
+    /// Begin a source-selected serial prompt request, if enabled.
+    ///
+    /// # Errors
+    /// Rejects concurrent requests, a faulted executor and exhausted identities.
+    pub fn begin_prefill_request(&mut self) -> Result<()> {
+        if let Some(prefill) = self.serial_prefill.as_mut() {
+            if self.core.telemetry.faulted || prefill.request.is_some() {
+                return Err(invalid("serial prefill request unavailable"));
+            }
+            prefill.generation = prefill
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("serial prefill generation exhausted"))?;
+            prefill.request = Some(PrefillRequest {
+                telemetry: SerialPrefillTelemetry {
+                    generation: prefill.generation,
+                    ..SerialPrefillTelemetry::default()
+                },
+                ..PrefillRequest::default()
+            });
+        }
+        Ok(())
+    }
+
+    /// Finish a source-selected serial prompt request and take its work counts.
+    #[must_use]
+    pub fn finish_prefill_request(&mut self) -> Option<SerialPrefillTelemetry> {
+        let mut request = self.serial_prefill.as_mut()?.request.take()?;
+        request.abort_tile();
+        Some(request.telemetry)
+    }
+
+    /// Whether a selected serial prefill executor requires terminal teardown.
+    #[must_use]
+    pub const fn serial_prefill_requires_teardown(&self) -> bool {
+        self.serial_prefill.is_some() && self.core.telemetry.faulted
     }
 
     /// Snapshot cumulative NPU/GPU projection counts and latched fault status.
@@ -570,10 +648,31 @@ impl<N: Pq2ProjectionExecutor, G: Pq2ProjectionExecutor> Pq2ProjectionExecutor
     }
 
     fn supports_tile_tokens(&self) -> bool {
+        if self.serial_prefill.is_some() {
+            // A failed serial schedule must refuse its next request before graph
+            // work. Advertising CPU fallback here would hide a device fault.
+            return true;
+        }
         !self.core.telemetry.faulted
             && (self.core.plan_npu_layers == 0 || self.npu.supports_tile_tokens())
             && (self.core.plan_npu_layers == self.core.plan_total_layers
                 || self.gpu.supports_tile_tokens())
+    }
+
+    fn prefill_handoff_layer(&self) -> Option<usize> {
+        self.serial_prefill
+            .as_ref()
+            .map(|_| self.core.plan_npu_layers)
+    }
+
+    fn prefill_tile_event(&mut self, event: PrefillTileEvent) -> Result<()> {
+        let Some(prefill) = &mut self.serial_prefill else {
+            return Ok(());
+        };
+        if self.core.telemetry.faulted && event != PrefillTileEvent::Abort {
+            return Err(invalid("faulted composite serial prefill"));
+        }
+        prefill.record(event)
     }
 
     fn release_host_weight_binding(
@@ -741,6 +840,114 @@ impl<N: Pq2ProjectionExecutor, G: Pq2ProjectionExecutor> Pq2ProjectionExecutor
             clear_vec_slice(outputs);
         }
         self.core.finish_dispatch(target, count, result)
+    }
+}
+
+/// Work completed or abandoned by one serial composite prefill request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SerialPrefillTelemetry {
+    /// Monotonic identity of the model worker's request.
+    pub generation: u64,
+    /// Tiles that reached the checked prefix-to-suffix boundary.
+    pub handoffs: usize,
+    /// Tile stages and any final head completed before request settlement.
+    pub completed_tiles: usize,
+    /// Causal tokens covered by completed tiles.
+    pub completed_tokens: usize,
+    /// Provisional tiles abandoned by cancellation or execution failure.
+    pub aborted_tiles: usize,
+    /// Host wall time to reach handoff, including CPU work within the prefix.
+    pub prefix_elapsed: PrefillDuration,
+    /// Host wall time from handoff to tile finish, including any output head.
+    pub suffix_elapsed: PrefillDuration,
+}
+
+struct SerialPrefill {
+    coordinator: HybridPrefillCoordinator,
+    generation: u64,
+    request: Option<PrefillRequest>,
+}
+
+#[derive(Default)]
+struct PrefillRequest {
+    telemetry: SerialPrefillTelemetry,
+    tile: Option<PrefillTile>,
+    next_position: Option<usize>,
+}
+
+struct PrefillTile {
+    start: usize,
+    end: usize,
+    stage_started: Instant,
+}
+
+impl PrefillRequest {
+    const fn abort_tile(&mut self) {
+        if self.tile.take().is_some() {
+            self.telemetry.aborted_tiles += 1;
+        }
+    }
+}
+
+impl SerialPrefill {
+    fn record(&mut self, event: PrefillTileEvent) -> Result<()> {
+        let request = self
+            .request
+            .as_mut()
+            .ok_or_else(|| invalid("serial prefill requires an active request"))?;
+        let coordinator = &mut self.coordinator;
+        match event {
+            PrefillTileEvent::Begin {
+                position,
+                tokens,
+                layers,
+            } => {
+                if request.tile.is_some()
+                    || request.next_position.is_some_and(|next| position != next)
+                    || layers != coordinator.schedule.cpu_layer_range.end
+                    || tokens == 0
+                    || tokens > coordinator.schedule.microbatch_tokens
+                {
+                    return Err(invalid("invalid or noncontiguous serial prefill tile"));
+                }
+                let end = position
+                    .checked_add(tokens)
+                    .ok_or_else(|| invalid("serial prefill token range overflow"))?;
+                coordinator.completed = 0;
+                coordinator.npu_steps = 0;
+                coordinator.gpu_steps = 0;
+                request.tile = Some(PrefillTile {
+                    start: position,
+                    end,
+                    stage_started: Instant::now(),
+                });
+            }
+            PrefillTileEvent::Handoff => {
+                let tile = request
+                    .tile
+                    .as_mut()
+                    .ok_or_else(|| invalid("serial prefill handoff without tile"))?;
+                coordinator.record_next_step(0)?;
+                let now = Instant::now();
+                request.telemetry.prefix_elapsed += now.duration_since(tile.stage_started);
+                request.telemetry.handoffs += 1;
+                tile.stage_started = now;
+            }
+            PrefillTileEvent::Finish => {
+                let tile = request
+                    .tile
+                    .as_ref()
+                    .ok_or_else(|| invalid("serial prefill finish without tile"))?;
+                coordinator.record_next_step(1)?;
+                request.telemetry.suffix_elapsed += tile.stage_started.elapsed();
+                request.telemetry.completed_tiles += 1;
+                request.telemetry.completed_tokens += tile.end - tile.start;
+                request.next_position = Some(tile.end);
+                request.tile = None;
+            }
+            PrefillTileEvent::Abort => request.abort_tile(),
+        }
+        Ok(())
     }
 }
 
@@ -1393,6 +1600,87 @@ mod tests {
         assert_eq!(coordinator.npu_steps_completed(), 3);
         assert_eq!(coordinator.gpu_steps_completed(), 3);
         assert!(coordinator.record_next_step(4).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn serial_prefill_binds_contiguous_tiles_to_one_generation() -> Result<()> {
+        let plan =
+            plan_x1_v73_three_processor_placement(64, 4, AcceleratorTarget::AdrenoGpuVulkan)?;
+        let mut composite = OwnedCompositeProjectionExecutor::new(
+            &plan,
+            MockExecutor {
+                id: "hexagon",
+                capacity: None,
+                fail_on: None,
+                tile_tokens: false,
+                calls: 0,
+            },
+            MockExecutor {
+                id: "adreno",
+                capacity: None,
+                fail_on: Some("blk.40.ffn_down.weight"),
+                tile_tokens: true,
+                calls: 0,
+            },
+        )?;
+        let baseline = composite.identity().to_owned();
+        composite.enable_serial_prefill(8)?;
+        assert_ne!(composite.identity(), baseline);
+        assert!(composite.supports_tile_tokens());
+        assert_eq!(composite.prefill_handoff_layer(), Some(27));
+        let begin = |position, tokens| PrefillTileEvent::Begin {
+            position,
+            tokens,
+            layers: 64,
+        };
+        assert!(composite.prefill_tile_event(begin(5, 8)).is_err());
+        composite.begin_prefill_request()?;
+        assert!(composite.begin_prefill_request().is_err());
+        assert!(composite.prefill_tile_event(begin(5, 9)).is_err());
+        composite.prefill_tile_event(begin(5, 8))?;
+        assert!(
+            composite
+                .prefill_tile_event(PrefillTileEvent::Finish)
+                .is_err()
+        );
+        composite.prefill_tile_event(PrefillTileEvent::Handoff)?;
+        assert!(
+            composite
+                .prefill_tile_event(PrefillTileEvent::Handoff)
+                .is_err()
+        );
+        composite.prefill_tile_event(PrefillTileEvent::Finish)?;
+        assert!(composite.prefill_tile_event(begin(12, 2)).is_err());
+        composite.prefill_tile_event(begin(13, 2))?;
+        composite.prefill_tile_event(PrefillTileEvent::Handoff)?;
+        composite.prefill_tile_event(PrefillTileEvent::Abort)?;
+        let telemetry = composite
+            .finish_prefill_request()
+            .ok_or_else(|| invalid("missing serial prefill telemetry"))?;
+        assert_eq!(telemetry.generation, 1);
+        assert_eq!(telemetry.handoffs, 2);
+        assert_eq!(telemetry.completed_tiles, 1);
+        assert_eq!(telemetry.completed_tokens, 8);
+        assert_eq!(telemetry.aborted_tiles, 1);
+
+        composite.begin_prefill_request()?;
+        composite.prefill_tile_event(begin(0, 1))?;
+        let telemetry = composite
+            .finish_prefill_request()
+            .ok_or_else(|| invalid("missing serial prefill telemetry"))?;
+        assert_eq!(telemetry.generation, 2);
+        assert_eq!(telemetry.completed_tiles, 0);
+        assert_eq!(telemetry.aborted_tiles, 1);
+        assert!(composite.finish_prefill_request().is_none());
+        let faulting = tensor("blk.40.ffn_down.weight");
+        assert!(
+            composite
+                .project_f32(&faulting, &[], true, &mut Vec::new())
+                .is_err()
+        );
+        assert!(composite.serial_prefill_requires_teardown());
+        assert!(composite.begin_prefill_request().is_err());
         Ok(())
     }
 

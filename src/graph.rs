@@ -2966,11 +2966,15 @@ impl Qwen35 {
     /// This supplies no state-import or portable checkpoint contract.
     ///
     /// # Errors
-    /// Returns allocation or observer errors without modifying decoder state.
+    /// Rejects inconsistent or provisional decoder state before invoking the
+    /// observer. Allocation and observer errors leave decoder state intact.
     pub fn visit_state(
         &self,
         observer: &mut impl FnMut(usize, StateComponent, &[f32]) -> Result<()>,
     ) -> Result<()> {
+        if !self.state_consistent {
+            return Err(invalid("cannot observe inconsistent decoder state"));
+        }
         if self.has_pending_folded_verification() {
             return Err(invalid(
                 "cannot observe decoder state with pending folded verification",

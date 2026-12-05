@@ -267,6 +267,26 @@ exclude CPU work, warmup requests and partial operations in a failed child call.
 The fault flag is latched at the end of the call. Bind these diagnostics and
 the startup observation to the same owned worker for device qualification.
 
+The private child can select `--serial-hybrid-prefill` together with
+`--placement composite` and the explicit CPU tile size, scratch, KV, context
+and memory controls. It requires text input and sequential GDN, with
+speculation disabled. The composite executor identity binds the tile limit.
+For each prompt tile, the graph finishes the contiguous Hexagon prefix layers
+before consuming their activations in the Adreno suffix layers. Eligible
+projections execute on their selected child. Transforms, causal state,
+fallback projections and the shared tile storage remain graph-owned. The
+terminal one-token path uses ordinary evaluation.
+
+Private generation diagnostics include the serial prefill generation identity,
+completed handoffs, tiles, tokens and abandoned tiles, plus host wall time for
+completed prefix and suffix stages. Stage wall time includes CPU work. These
+are provisional work counts and can include tiles whose state is later rolled
+back. The source path uses a single tile bank and synchronous child calls.
+An executor fault requires worker teardown. Ordinary cancellation uses the
+runtime's request rollback.
+Whole-graph device state transfer, double buffering, device parity and matched
+complete-request benefit require separate qualification.
+
 `--state-bytes` / `Qwen35::with_state_budget` bound configured full-context
 KV/recurrent/convolution element payload before lazy KV allocation; the CLI
 reports `state_budget_bytes`. `--checkpoint-bytes` separately bounds saved/

@@ -30,7 +30,7 @@ pub use placement::{
 mod composite;
 pub use composite::{
     CompositeProjectionExecutor, CompositeTelemetry, HybridPrefillCoordinator,
-    OwnedCompositeProjectionExecutor,
+    OwnedCompositeProjectionExecutor, SerialPrefillTelemetry,
 };
 
 type Result<T> = bonsai_prism_runtime::Result<T>;

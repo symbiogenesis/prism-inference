@@ -52,6 +52,8 @@ pub(crate) struct WorkerOptions {
     pub(crate) hexagon_arena_cache: Option<PathBuf>,
     /// Optional Hexagon `FastRPC` completion poll budget in milliseconds (`0..=500`, default `50`).
     pub(crate) hexagon_poll_ms: Option<u32>,
+    /// Select serial NPU-to-Adreno prompt tiles on explicit composite placement.
+    pub(crate) serial_hybrid_prefill: bool,
 }
 
 /// Immutable projection placement requested by the trusted private child owner.

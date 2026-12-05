@@ -10,7 +10,7 @@ use super::{
     small_float,
 };
 use crate::kernels::{
-    MatvecBackend, RowParallelism,
+    MatvecBackend, PrefillTileEvent, RowParallelism,
     pinned_gdn::{StateStepInput, step_four_rows_state_only_tokens_from},
     prefill::{ProjectionTile, ROW_TASK_SCRATCH_BYTES},
     round_f16_slice,
@@ -255,6 +255,72 @@ impl TiledPrefill {
 }
 
 impl Qwen35 {
+    fn begin_prefill_tile_handoff(
+        &self,
+        executor: &mut Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
+        tokens: usize,
+    ) -> Result<Option<usize>> {
+        let Some(executor) = executor.as_deref_mut() else {
+            return Ok(None);
+        };
+        let Some(layer) = executor.prefill_handoff_layer() else {
+            return Ok(None);
+        };
+        let layers = self.layers.len();
+        if layer == 0 || layer >= layers {
+            return Err(invalid("invalid prompt tile handoff layer"));
+        }
+        executor.prefill_tile_event(PrefillTileEvent::Begin {
+            position: self.position,
+            tokens,
+            layers,
+        })?;
+        Ok(Some(layer))
+    }
+
+    fn abort_failed_prefill_tile(
+        executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
+        handoff: Option<usize>,
+        result: Result<()>,
+    ) -> Result<()> {
+        if result.is_err()
+            && handoff.is_some()
+            && let Some(executor) = executor
+        {
+            let _ = executor.prefill_tile_event(PrefillTileEvent::Abort);
+        }
+        result
+    }
+
+    fn prefill_layer_handoff(
+        executor: &mut Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
+        next_layer: usize,
+        handoff: Option<usize>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        if handoff == Some(next_layer)
+            && let Some(executor) = executor.as_deref_mut()
+        {
+            check()?;
+            executor.prefill_tile_event(PrefillTileEvent::Handoff)?;
+        }
+        Ok(())
+    }
+
+    fn finish_prefill_tile_handoff(
+        executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
+        handoff: Option<usize>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        if handoff.is_some()
+            && let Some(executor) = executor
+        {
+            check()?;
+            executor.prefill_tile_event(PrefillTileEvent::Finish)?;
+        }
+        Ok(())
+    }
+
     // Rebuild execution identity from the selected typed policy whenever an
     // adapter reset replaces its trailing scale contract. Never infer a live
     // numerical policy by parsing an old identity string.
@@ -1332,14 +1398,21 @@ impl Qwen35 {
                     check()?;
                     break;
                 } else {
-                    self.ingest_cpu_tile_and_evaluate_last(
+                    let handoff = if use_executor_on_tiles {
+                        self.begin_prefill_tile_handoff(&mut executor, chunk.len())?
+                    } else {
+                        None
+                    };
+                    let result = self.ingest_cpu_tile_and_evaluate_last(
                         chunk,
                         check,
                         &mut tile,
-                        executor,
+                        executor.as_deref_mut(),
                         use_executor_on_tiles,
                         output,
-                    )?;
+                        handoff,
+                    );
+                    Self::abort_failed_prefill_tile(executor, handoff, result)?;
                     tile.statistics.completed_tiles =
                         tile.statistics.completed_tiles.saturating_add(1);
                     tile.statistics.completed_tokens = tile
@@ -2479,6 +2552,7 @@ impl Qwen35 {
     }
 
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "Keep tiled prefill with fused last-token evaluation in a single linear pass."
     )]
@@ -2490,6 +2564,7 @@ impl Qwen35 {
         mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
         use_executor_on_tiles: bool,
         output: &mut Vec<f32>,
+        handoff: Option<usize>,
     ) -> Result<()> {
         let count = tokens.len();
         let base = self.position;
@@ -2551,6 +2626,7 @@ impl Qwen35 {
                 check,
                 true,
             )?;
+            Self::prefill_layer_handoff(&mut executor, layer_idx + 1, handoff, check)?;
         }
         Self::run_last_layer_and_evaluate_last(
             &self.geometry,
@@ -2590,9 +2666,10 @@ impl Qwen35 {
             last_tok,
             count,
             std::slice::from_mut(output),
-            executor,
+            executor.as_deref_mut(),
             check,
         )?;
+        Self::finish_prefill_tile_handoff(executor, handoff, check)?;
         self.position = base + count;
         self.mrope_position = mrope_base + count;
         self.sync_decode_step_after_advance(count);
@@ -2602,10 +2679,42 @@ impl Qwen35 {
 
     #[expect(
         clippy::too_many_arguments,
+        reason = "Use the same graph tile for ordinary prefill, correction and verification."
+    )]
+    fn ingest_cpu_tile_with_folded(
+        &mut self,
+        tokens: &[u32],
+        check: &dyn Fn() -> Result<()>,
+        tile: &mut TiledPrefill,
+        folded: Option<&mut FoldedVerificationState>,
+        mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
+        logits: Option<&mut [Vec<f32>]>,
+        allow_chunkwise_gdn: bool,
+    ) -> Result<()> {
+        let handoff = if allow_chunkwise_gdn && logits.is_none() {
+            self.begin_prefill_tile_handoff(&mut executor, tokens.len())?
+        } else {
+            None
+        };
+        let result = self.run_cpu_tile_with_folded(
+            tokens,
+            check,
+            tile,
+            folded,
+            executor.as_deref_mut(),
+            logits,
+            allow_chunkwise_gdn,
+            handoff,
+        );
+        Self::abort_failed_prefill_tile(executor, handoff, result)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "Keep tiled prefill with folded verification, logits capture, and chunkwise policy in one pass."
     )]
-    fn ingest_cpu_tile_with_folded(
+    fn run_cpu_tile_with_folded(
         &mut self,
         tokens: &[u32],
         check: &dyn Fn() -> Result<()>,
@@ -2614,6 +2723,7 @@ impl Qwen35 {
         mut executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
         logits: Option<&mut [Vec<f32>]>,
         allow_chunkwise_gdn: bool,
+        handoff: Option<usize>,
     ) -> Result<()> {
         let count = tokens.len();
         let base = self.position;
@@ -2699,6 +2809,7 @@ impl Qwen35 {
                 check,
                 allow_chunkwise_gdn,
             )?;
+            Self::prefill_layer_handoff(&mut executor, layer_idx + 1, handoff, check)?;
         }
         if let Some(logits) = logits {
             Self::evaluate_tile_output_head_range(
@@ -2716,7 +2827,7 @@ impl Qwen35 {
                 0,
                 count,
                 logits,
-                executor,
+                executor.as_deref_mut(),
                 check,
             )?;
         } else if pending_residual {
@@ -2727,6 +2838,7 @@ impl Qwen35 {
                 add_finite(hidden, branch, "CPU tiled decoder layer output")?;
             }
         }
+        Self::finish_prefill_tile_handoff(executor, handoff, check)?;
         self.position = base + count;
         self.mrope_position = mrope_base + count;
         self.sync_decode_step_after_advance(count);
@@ -7091,7 +7203,9 @@ mod fused_last_token_tests {
 
     use super::super::{Arithmetic, Geometry, KvCachePolicy, MAX_STATE_BYTES, Qwen35, Transforms};
     use super::add_normalize_for_tile_into;
-    use crate::kernels::{MatvecBackend, Pq2ProjectionExecutor, Q8KBlock, RowParallelism};
+    use crate::kernels::{
+        MatvecBackend, Pq2ProjectionExecutor, PrefillTileEvent, Q8KBlock, RowParallelism,
+    };
     use crate::model::{Model, Tensor};
     use crate::{Decoder, MAX_PREFILL_BLOCK_TOKENS, Result, invalid};
 
@@ -7533,6 +7647,123 @@ mod fused_last_token_tests {
                 .is_err()
         );
         assert_eq!(output, Vec::<f32>::new());
+        Ok(())
+    }
+
+    struct HandoffExecutor<'a> {
+        events: Vec<PrefillTileEvent>,
+        cancel_at_handoff: Option<&'a Cell<bool>>,
+    }
+
+    impl Pq2ProjectionExecutor for HandoffExecutor<'_> {
+        fn identity(&self) -> &'static str {
+            "prompt-tile-handoff-test"
+        }
+
+        fn supports(&self, _tensor: &Tensor) -> bool {
+            false
+        }
+
+        fn project(
+            &mut self,
+            _tensor: &Tensor,
+            _activation: &[Q8KBlock],
+            _fused: bool,
+            _output: &mut Vec<f32>,
+        ) -> Result<()> {
+            Err(invalid("unexpected projection in schedule test"))
+        }
+
+        fn prefill_handoff_layer(&self) -> Option<usize> {
+            Some(1)
+        }
+
+        fn prefill_tile_event(&mut self, event: PrefillTileEvent) -> Result<()> {
+            self.events.push(event);
+            if event == PrefillTileEvent::Handoff
+                && let Some(cancelled) = self.cancel_at_handoff
+            {
+                cancelled.set(true);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn serial_prefill_handoff_reaches_terminal_logits_and_recovers_from_cancellation() -> Result<()>
+    {
+        let mut baseline = build_tiled(false, KvCachePolicy::F16, 8, false, true)?;
+        let mut graph = build_tiled(false, KvCachePolicy::F16, 8, false, true)?;
+        let initial = graph.checkpoint()?;
+        let cancelled = Cell::new(false);
+        let check = || {
+            if cancelled.get() {
+                return Err(invalid("cancelled at tile handoff"));
+            }
+            Ok(())
+        };
+        let mut executor = HandoffExecutor {
+            events: Vec::new(),
+            cancel_at_handoff: Some(&cancelled),
+        };
+        let mut logits = vec![1.0];
+        let begin = PrefillTileEvent::Begin {
+            position: 0,
+            tokens: 2,
+            layers: 2,
+        };
+        assert!(
+            graph
+                .ingest_prefill_block_and_evaluate_last_with_executor(
+                    &[0, 1],
+                    &mut logits,
+                    &check,
+                    Some(&mut executor),
+                    true,
+                )
+                .is_err()
+        );
+        assert_eq!(logits, Vec::<f32>::new());
+        assert_eq!(
+            executor.events,
+            [begin, PrefillTileEvent::Handoff, PrefillTileEvent::Abort]
+        );
+        assert!(graph.checkpoint().is_err());
+        let mut observations = 0;
+        assert!(
+            graph
+                .visit_state(&mut |_, _, _| {
+                    observations += 1;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(observations, 0);
+        graph.restore(&initial)?;
+        executor.events.clear();
+        executor.cancel_at_handoff = None;
+        cancelled.set(false);
+
+        graph.ingest_prefill_block_and_evaluate_last_with_executor(
+            &[0, 1],
+            &mut logits,
+            &check,
+            Some(&mut executor),
+            true,
+        )?;
+        let mut reference = Vec::new();
+        baseline.ingest_block_and_evaluate_last_into(&[0, 1], &mut reference, &check)?;
+        assert_eq!(
+            executor.events,
+            [begin, PrefillTileEvent::Handoff, PrefillTileEvent::Finish]
+        );
+        assert!(
+            logits
+                .iter()
+                .map(|value| value.to_bits())
+                .eq(reference.iter().map(|value| value.to_bits()))
+        );
+        assert_eq!(state_bits(&graph)?, state_bits(&baseline)?);
         Ok(())
     }
 

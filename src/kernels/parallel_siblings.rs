@@ -144,7 +144,7 @@ mod tests {
 
         let policy = super::RowParallelism::new(8)?;
         for (rows, expected_slots) in [
-            ([2048, 2048], 8),
+            ([2048_usize, 2048], 8),
             ([3072, 1024], 8),
             ([2048, 2049], 16),
             ([16, 16], 2),

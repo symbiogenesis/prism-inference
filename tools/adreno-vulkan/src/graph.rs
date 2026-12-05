@@ -3880,24 +3880,24 @@ impl VulkanBatchedGraphExecutor {
         };
 
         let (hidden_dst, rope_dst) = if let Some(bank) = staged_bank {
+            // Only these separate allocations can be mapped while other work
+            // is pending. The bank was released above or has never been used.
             (
-                self.scratch.hidden_staging[bank],
-                self.scratch.rope_freqs_staging[bank],
+                TileHostBuffer::Staging(IdleStagingBuffer(self.scratch.hidden_staging[bank])),
+                TileHostBuffer::Staging(IdleStagingBuffer(self.scratch.rope_freqs_staging[bank])),
             )
         } else {
-            (self.scratch.hidden, self.scratch.rope_freqs)
+            (
+                TileHostBuffer::QueueIdle(self.scratch.hidden),
+                TileHostBuffer::QueueIdle(self.scratch.rope_freqs),
+            )
         };
 
         self.prepare_tile_embeddings(tokens)?;
         let device = &self.device;
-        let upload = |dst, values: &[f32]| {
-            if staged_bank.is_some() {
-                // SAFETY: Only this bank's separate allocations are passed below.
-                // Its last use is terminal, or it has never been submitted.
-                unsafe { device.write_disjoint_staging_f32(dst, values) }
-            } else {
-                device.write_buffer_f32(dst, values)
-            }
+        let upload = |dst, values: &[f32]| match dst {
+            TileHostBuffer::Staging(staging) => device.write_disjoint_staging_f32(staging, values),
+            TileHostBuffer::QueueIdle(id) => device.write_buffer_f32(id, values),
         };
         let embeddings = if tokens.len() == 1 {
             &self.host_embed_scratch
@@ -9934,6 +9934,20 @@ fn upload_full_attention(
 struct PreparedTileUpload {
     staged_bank: Option<usize>,
     has_full_layers: bool,
+}
+
+enum TileHostBuffer {
+    QueueIdle(BufferId),
+    Staging(IdleStagingBuffer),
+}
+
+/// A graph staging allocation admitted by the current bank ownership check.
+pub(crate) struct IdleStagingBuffer(BufferId);
+
+impl IdleStagingBuffer {
+    pub(crate) const fn id(self) -> BufferId {
+        self.0
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

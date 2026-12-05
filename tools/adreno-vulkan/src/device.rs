@@ -2031,16 +2031,13 @@ impl AdrenoVulkanDevice {
         self.write_mapped_f32(id, byte_offset, values, MappedAccess::Write)
     }
 
-    /// Uploads to a graph-owned staging allocation while other buffers are in flight.
-    ///
-    /// # Safety
-    /// The entire backing allocation must be disjoint from every pending GPU access.
-    pub(crate) unsafe fn write_disjoint_staging_f32(
+    /// Uploads to a graph staging allocation whose last submission has completed.
+    pub(crate) fn write_disjoint_staging_f32(
         &self,
-        id: BufferId,
+        staging: crate::graph::IdleStagingBuffer,
         values: &[f32],
     ) -> Result<(), Error> {
-        self.write_mapped_f32(id, 0, values, MappedAccess::DisjointStagingWrite)
+        self.write_mapped_f32(staging.id(), 0, values, MappedAccess::DisjointStagingWrite)
     }
 
     fn write_mapped_f32(
@@ -5083,8 +5080,8 @@ mod tests {
         assert!(device.read_buffer_bytes(output, &mut [0; 16]).is_err());
         assert!(device.write_buffer_u32(input, &[5]).is_err());
         assert!(device.copy_buffer_bytes(output, 0, output, 4, 12).is_err());
-        // SAFETY: The staging allocation is absent from the only submitted batch.
-        unsafe { device.write_disjoint_staging_f32(staging, &[1.0])? };
+        // The staging allocation is absent from the only submitted batch.
+        device.write_mapped_f32(staging, 0, &[1.0], MappedAccess::DisjointStagingWrite)?;
 
         device.free_buffer(input);
         device.ensure_pipelined_idle()?;

@@ -1477,6 +1477,39 @@ fn install_vulkan_executor(
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
+fn admitted_composite_prefix_layers(
+    npu: &impl bonsai_prism_runtime::kernels::Pq2ProjectionExecutor,
+    npu_tensors: &[bonsai_prism_runtime::model::Tensor],
+    admitted_layers: usize,
+    total_layers: usize,
+) -> Result<usize, NativeBackendError> {
+    let mut npu_layers = 0_usize;
+    for layer in 0..admitted_layers {
+        let prefix = format!("blk.{layer}.");
+        let mut found_any = false;
+        let mut all_supported = true;
+        for tensor in npu_tensors {
+            if tensor.name.starts_with(&prefix) {
+                found_any = true;
+                if !npu.supports_f32(tensor) {
+                    all_supported = false;
+                    break;
+                }
+            }
+        }
+        if found_any && all_supported {
+            npu_layers = layer + 1;
+        } else {
+            break;
+        }
+    }
+    if npu_layers == 0 || npu_layers >= total_layers {
+        return Err(NativeBackendError::Configuration);
+    }
+    Ok(npu_layers)
+}
+
 #[cfg_attr(
     not(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")),
     allow(
@@ -1501,29 +1534,12 @@ fn install_composite_executor(
             open_hexagon_native_q2_executor(session, arena_cache_dir, hexagon_poll_ms)
                 .ok_or(NativeBackendError::Configuration)?;
         let total_layers = vtcm_plan.total_layers;
-        let mut npu_layers = 0_usize;
-        for layer in 0..vtcm_plan.admitted_layers {
-            let prefix = format!("blk.{layer}.");
-            let mut found_any = false;
-            let mut all_supported = true;
-            for tensor in &npu_tensors {
-                if tensor.name.starts_with(&prefix) {
-                    found_any = true;
-                    if !npu.supports_f32(tensor) {
-                        all_supported = false;
-                        break;
-                    }
-                }
-            }
-            if found_any && all_supported {
-                npu_layers = layer + 1;
-            } else {
-                break;
-            }
-        }
-        if npu_layers == 0 || npu_layers >= total_layers {
-            return Err(NativeBackendError::Configuration);
-        }
+        let npu_layers = admitted_composite_prefix_layers(
+            &npu,
+            &npu_tensors,
+            vtcm_plan.admitted_layers,
+            total_layers,
+        )?;
         let plan = bonsai_hexagon_runtime::plan_three_processor_placement(
             total_layers,
             npu_layers,

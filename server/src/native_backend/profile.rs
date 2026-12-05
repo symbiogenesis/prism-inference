@@ -382,16 +382,7 @@ impl ModelProfile {
         })
     }
 
-    pub(super) fn readiness(&self, seed: u32) -> Value {
-        let mut model = json!({
-            "id": self.representation.model_id(),
-            "object": "model", "model_sha256": self.representation.model_sha256(),
-            "template_sha256": swift::TEMPLATE_SHA256, "runtime": "prism-inference",
-            "supports_cognitive_controls": self.placement != Placement::Vulkan,
-            "context_tokens": self.context_tokens, "seed": seed,
-            "row_workers": self.row_workers,
-            "startup_projection": self.projection_startup.readiness(self.placement),
-        });
+    fn apply_placement_readiness(&self, model: &mut Value) {
         match self.placement {
             Placement::Auto => {}
             Placement::Cpu => {
@@ -416,6 +407,19 @@ impl ModelProfile {
                 }
             }
         }
+    }
+
+    pub(super) fn readiness(&self, seed: u32) -> Value {
+        let mut model = json!({
+            "id": self.representation.model_id(),
+            "object": "model", "model_sha256": self.representation.model_sha256(),
+            "template_sha256": swift::TEMPLATE_SHA256, "runtime": "prism-inference",
+            "supports_cognitive_controls": self.placement != Placement::Vulkan,
+            "context_tokens": self.context_tokens, "seed": seed,
+            "row_workers": self.row_workers,
+            "startup_projection": self.projection_startup.readiness(self.placement),
+        });
+        self.apply_placement_readiness(&mut model);
         model["weight_representation"] = json!(self.representation.name());
         if self.daisyrose_adapter {
             model["supports_daisyrose_scale"] = json!(true);

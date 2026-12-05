@@ -13102,7 +13102,9 @@ fn gdn_reduce_row_pair(
 ) -> core::arch::aarch64::float32x2_t {
     use core::arch::aarch64::{vaddq_f32, vget_low_f32, vpaddq_f32};
 
-    let combine = |[a, b, c, d]| vaddq_f32(vaddq_f32(a, c), vaddq_f32(b, d));
+    let combine = |[a, b, c, d]: [core::arch::aarch64::float32x4_t; 4]| {
+        vaddq_f32(vaddq_f32(a, c), vaddq_f32(b, d))
+    };
     let pairs = vpaddq_f32(combine(row0), combine(row1));
     vget_low_f32(vpaddq_f32(pairs, pairs))
 }

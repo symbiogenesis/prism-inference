@@ -4622,10 +4622,22 @@ impl VulkanBatchedGraphExecutor {
         len: u32,
         barrier: bool,
     ) -> Result<(), Error> {
+        if src == dst || len == 0 {
+            return Err(Error::InvalidInput(
+                "graph copy requires distinct buffers and a nonempty range".to_owned(),
+            ));
+        }
+        let src_end = src_offset
+            .checked_add(len)
+            .ok_or_else(|| Error::InvalidInput("graph copy source index exceeds u32".to_owned()))?;
+        // Bind from offset zero for Vulkan alignment. The shader advances to
+        // `src_offset`, so both bindings end at the last word that it can access.
+        let src_span = BufferSpan::whole(src).subspan(0, u64::from(src_end) * 4)?;
+        let dst_span = BufferSpan::whole(dst).subspan(0, u64::from(len) * 4)?;
         let grid = checked_grid(&self.device, [len.div_ceil(WORKGROUP_X), 1, 1])?;
         self.batch_recorder.push(
             self.pipelines.copy_slice,
-            &[BufferSpan::whole(src), BufferSpan::whole(dst)],
+            &[src_span, dst_span],
             &[src_offset, len],
             grid,
             barrier,

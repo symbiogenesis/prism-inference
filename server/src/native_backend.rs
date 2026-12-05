@@ -48,6 +48,8 @@ use zeroize::Zeroizing;
 /// Optional worker initialization controls supplied by the trusted private child CLI.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct WorkerOptions {
+    /// Private Vulkan-only experiment with the existing sampler policy.
+    pub(crate) vulkan_compact_sampled_top_k: bool,
     /// Opt-in directory holding verified `"SB2HQ2C1"` Hexagon native Q2 arena caches.
     pub(crate) hexagon_arena_cache: Option<PathBuf>,
     /// Optional Hexagon `FastRPC` completion poll budget in milliseconds (`0..=500`, default `50`).

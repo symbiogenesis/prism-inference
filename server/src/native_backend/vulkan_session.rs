@@ -163,6 +163,24 @@ mod platform {
             Decoder::evaluate_top_logit(&mut inner.executor, token)
         }
 
+        fn max_compact_top_k(&self) -> usize {
+            self.shared
+                .try_borrow()
+                .map_or(0, |inner| inner.executor.max_compact_top_k())
+        }
+
+        fn evaluate_compact_top_k(
+            &mut self,
+            token: u32,
+            output: &mut [(u32, f32)],
+        ) -> RuntimeResult<()> {
+            let mut inner = self
+                .shared
+                .try_borrow_mut()
+                .map_err(|_| runtime_invalid("Vulkan batched executor borrow conflict"))?;
+            Decoder::evaluate_compact_top_k(&mut inner.executor, token, output)
+        }
+
         fn read_current_finite_logits<'a>(
             &mut self,
             output: &'a mut Vec<f32>,
@@ -852,7 +870,7 @@ mod platform {
         fn initialize_worker_thread_with_options(
             &mut self,
             placement: Placement,
-            _options: &WorkerOptions,
+            options: &WorkerOptions,
         ) -> Result<ProjectionStartup, NativeBackendError> {
             if placement != Placement::Vulkan {
                 return Err(NativeBackendError::Configuration);
@@ -873,6 +891,7 @@ mod platform {
                 tdr_policy: self.tdr_policy,
                 kv_precision: VulkanKvPrecision::Fp16,
                 context_limit: Some(self.context_tokens),
+                compact_sampled_top_k: options.vulkan_compact_sampled_top_k,
                 pipeline_cache_path: Some(default_vulkan_pipeline_cache_path()),
                 ..Default::default()
             };

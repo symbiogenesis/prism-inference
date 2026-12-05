@@ -65,6 +65,7 @@ struct Config {
     kv_cache: KvCachePolicy,
     cpu_prefill: Option<CpuPrefill>,
     cpu_speculation: Option<CpuSpeculation>,
+    serial_hybrid_prefill: bool,
     capacity: Option<(usize, u64)>,
     hexagon_arena_cache: Option<PathBuf>,
     hexagon_poll_ms: Option<u32>,
@@ -130,6 +131,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let mut hexagon_arena_cache = None;
     let mut hexagon_poll_ms = None;
     let (mut prefill_tokens, mut prefill_scratch, mut prefill_gdn) = (None, None, None);
+    let mut serial_hybrid_prefill = false;
     let (mut speculation_mode, mut draft_max) = (None, None);
     let (mut speculative_tokens, mut verification_scratch, mut speculative_checkpoint) =
         (None, None, None);
@@ -141,6 +143,10 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
         }
         if argument == "--broker-pipe" && !broker_pipe {
             broker_pipe = true;
+            continue;
+        }
+        if argument == "--serial-hybrid-prefill" && !serial_hybrid_prefill {
+            serial_hybrid_prefill = true;
             continue;
         }
         let value = arguments.next().ok_or_else(invalid)?;
@@ -431,6 +437,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
         branch_checkpoints: parse_branch_checkpoints(reuse_checkpoints, reuse_checkpoint_bytes)?,
         kv_cache: resolved_kv_cache,
         cpu_prefill,
+        serial_hybrid_prefill,
         cpu_speculation: resolve_speculation(
             speculation_mode,
             draft_max,
@@ -725,6 +732,14 @@ const fn resolve_kv_cache_for_placement(
 }
 
 fn placement_supports_config(config: &Config) -> bool {
+    if config.serial_hybrid_prefill
+        && (config.placement != Placement::Composite
+            || config.cpu_prefill.is_none_or(CpuPrefill::chunkwise_gdn)
+            || config.cpu_speculation.is_some()
+            || config.mmproj.is_some())
+    {
+        return false;
+    }
     if config.placement == Placement::Vulkan
         && (!config.extra_loras.is_empty() || config.compacted_ffn_plan.is_some())
     {
@@ -1422,6 +1437,7 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> io::Result<()> {
     let options = WorkerOptions {
         hexagon_arena_cache: config.hexagon_arena_cache,
         hexagon_poll_ms: config.hexagon_poll_ms,
+        serial_hybrid_prefill: config.serial_hybrid_prefill,
     };
     let prefill_row_workers = Some(config.prefill_row_workers);
     match backend {
@@ -1682,6 +1698,16 @@ mod tests {
             );
             assert_eq!(config.prompt_reuse, PromptReuse::Latest);
             assert_eq!(config.kv_cache, KvCachePolicy::F16);
+            let mut serial = selected.clone();
+            serial.push("--serial-hybrid-prefill".into());
+            assert!(parse(serial.clone()).is_err());
+            serial.extend(["--placement", "composite"].map(OsString::from));
+            assert!(parse(serial.clone())?.serial_hybrid_prefill);
+            let mut duplicate = serial.clone();
+            duplicate.push("--serial-hybrid-prefill".into());
+            assert!(parse(duplicate).is_err());
+            serial.extend(["--cpu-prefill-gdn", "wy-f32"].map(OsString::from));
+            assert!(parse(serial).is_err());
             for cache in ["rsq4", "rsq4k3v"] {
                 let mut rotated = selected.clone();
                 rotated[10] = cache.into();

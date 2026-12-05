@@ -11,6 +11,26 @@ use crate::{
     model::{Tensor, TensorBytes},
 };
 
+/// Progress of one synchronous, layer-major prompt tile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrefillTileEvent {
+    /// The graph is about to process the tile at this token position.
+    Begin {
+        /// First causal token position of the tile.
+        position: usize,
+        /// Number of contiguous tokens, including any short tail.
+        tokens: usize,
+        /// Number of decoder layers on each token's route.
+        layers: usize,
+    },
+    /// The prefix layer range finished and its activations may feed the suffix.
+    Handoff,
+    /// All layer state and any requested logits finished successfully.
+    Finish,
+    /// Tile processing failed and its provisional state must be discarded.
+    Abort,
+}
+
 /// Scoped executor for original PQ2 rows and already prepared `Q8_K` activations.
 ///
 /// The graph retains transforms, activation quantization, adapter application and
@@ -274,6 +294,20 @@ pub trait Pq2ProjectionExecutor {
         false
     }
 
+    /// First layer of the suffix stage for an explicitly scheduled prompt tile.
+    fn prefill_handoff_layer(&self) -> Option<usize> {
+        None
+    }
+
+    /// Account for one synchronous prompt tile event.
+    ///
+    /// # Errors
+    /// Rejects a missing, stale or inconsistent schedule. Abort must clear any
+    /// provisional schedule state, even after an executor fault.
+    fn prefill_tile_event(&mut self, _event: PrefillTileEvent) -> Result<()> {
+        Ok(())
+    }
+
     /// Execute a full intra-layer FFN chain (`[ffn_gate, ffn_up, ffn_down]` +
     /// `SwiGLU(gate(x), up(x))` + optional `Hadamard` + optional `residual` add)
     /// in a single executor submission.
@@ -524,6 +558,14 @@ macro_rules! forward_pq2_projection_executor {
 
             fn supports_tile_tokens(&self) -> bool {
                 (**self).supports_tile_tokens()
+            }
+
+            fn prefill_handoff_layer(&self) -> Option<usize> {
+                (**self).prefill_handoff_layer()
+            }
+
+            fn prefill_tile_event(&mut self, event: PrefillTileEvent) -> Result<()> {
+                (**self).prefill_tile_event(event)
             }
 
             fn project_f32_ffn_chain(

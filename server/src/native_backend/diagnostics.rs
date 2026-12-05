@@ -13,6 +13,8 @@ pub(super) struct CompositeProjectionCounts {
     pub npu: u64,
     pub gpu: u64,
     pub faulted: bool,
+    #[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
+    pub serial_prefill: Option<bonsai_hexagon_runtime::SerialPrefillTelemetry>,
 }
 
 impl CompositeProjectionCounts {
@@ -21,6 +23,8 @@ impl CompositeProjectionCounts {
             npu: self.npu.checked_sub(start.npu)?,
             gpu: self.gpu.checked_sub(start.gpu)?,
             faulted: self.faulted,
+            #[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
+            serial_prefill: self.serial_prefill,
         })
     }
 }
@@ -78,11 +82,27 @@ pub(super) fn write_generation(
         write!(writer, " runtime=unavailable-cpu-speculation")?;
     }
     match projections {
-        Some(ProjectionCounts::Composite(projections)) => write!(
-            writer,
-            " compositeNpuCompletedProjections={} compositeGpuCompletedProjections={} compositeFaulted={}",
-            projections.npu, projections.gpu, projections.faulted
-        )?,
+        Some(ProjectionCounts::Composite(projections)) => {
+            write!(
+                writer,
+                " compositeNpuCompletedProjections={} compositeGpuCompletedProjections={} compositeFaulted={}",
+                projections.npu, projections.gpu, projections.faulted
+            )?;
+            #[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
+            if let Some(prefill) = projections.serial_prefill {
+                write!(
+                    writer,
+                    " compositePrefillGeneration={} compositePrefillHandoffs={} compositePrefillCompletedTiles={} compositePrefillCompletedTokens={} compositePrefillAbortedTiles={} compositePrefillPrefixMicros={} compositePrefillSuffixMicros={}",
+                    prefill.generation,
+                    prefill.handoffs,
+                    prefill.completed_tiles,
+                    prefill.completed_tokens,
+                    prefill.aborted_tiles,
+                    prefill.prefix_elapsed.as_micros(),
+                    prefill.suffix_elapsed.as_micros()
+                )?;
+            }
+        }
         #[cfg(windows)]
         Some(ProjectionCounts::VulkanGraph {
             submissions,
@@ -196,11 +216,15 @@ mod tests {
             npu: 103,
             gpu: 201,
             faulted: false,
+            #[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
+            serial_prefill: None,
         };
         let end = CompositeProjectionCounts {
             npu: 116,
             gpu: 201,
             faulted: true,
+            #[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
+            serial_prefill: None,
         };
         let mut bytes = Vec::new();
         write_generation(

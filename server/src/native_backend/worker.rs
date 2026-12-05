@@ -191,15 +191,21 @@ impl Engine for SwiftSession {
             emit(event)
         };
         let mut timings = GenerationTimings::default();
-        let result = crate::native_swift::complete_rich_with_timings(
-            self,
-            prepared,
-            cancel,
-            deadline,
-            &mut timings,
-            &mut observe,
-        );
-        let projections = composite_projection_snapshot()
+        let (result, projection_end) = match begin_composite_prefill_request() {
+            Ok(()) => {
+                let result = crate::native_swift::complete_rich_with_timings(
+                    self,
+                    prepared,
+                    cancel,
+                    deadline,
+                    &mut timings,
+                    &mut observe,
+                );
+                (result, finish_composite_prefill_request())
+            }
+            Err(error) => (Err(error), composite_projection_snapshot()),
+        };
+        let projections = projection_end
             .zip(projection_start)
             .and_then(|(end, start)| end.completed_since(start))
             .map(super::diagnostics::ProjectionCounts::Composite);
@@ -215,6 +221,15 @@ impl Engine for SwiftSession {
         result
     }
     fn reset(&mut self) -> bonsai_prism_runtime::Result<()> {
+        #[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
+        if WORKER_COMPOSITE_EXECUTOR.with_borrow(|slot| {
+            slot.as_ref()
+                .is_some_and(WorkerCompositeExecutor::serial_prefill_requires_teardown)
+        }) {
+            return Err(
+                std::io::Error::other("faulted serial prefill requires worker teardown").into(),
+            );
+        }
         Self::reset(self)
     }
     fn prefill_row_workers(&self) -> Option<usize> {
@@ -233,7 +248,10 @@ impl Engine for SwiftSession {
         if !Self::supports_warm(self) {
             return Err(NativeBackendError::Configuration);
         }
-        crate::native_swift::warm_prefix(self, prepared, cancel, deadline).map_err(|_| {
+        begin_composite_prefill_request().map_err(|_| NativeBackendError::Engine)?;
+        let result = crate::native_swift::warm_prefix(self, prepared, cancel, deadline);
+        let _ = finish_composite_prefill_request();
+        result.map_err(|_| {
             check_deadline_or_cancel(cancel, deadline)
                 .err()
                 .unwrap_or(NativeBackendError::Engine)
@@ -260,7 +278,23 @@ impl Engine for SwiftSession {
             Placement::Auto => initialize_auto_executor(self, arena_cache_dir, hexagon_poll_ms),
             Placement::Vulkan => install_vulkan_executor(self),
             Placement::Composite => {
-                install_composite_executor(self, arena_cache_dir, hexagon_poll_ms)
+                let serial_tile_tokens = if options.serial_hybrid_prefill {
+                    let prefill = self
+                        .cpu_prefill()
+                        .filter(|prefill| {
+                            !prefill.chunkwise_gdn() && self.cpu_speculation().is_none()
+                        })
+                        .ok_or(NativeBackendError::Configuration)?;
+                    Some(prefill.tokens())
+                } else {
+                    None
+                };
+                install_composite_executor(
+                    self,
+                    arena_cache_dir,
+                    hexagon_poll_ms,
+                    serial_tile_tokens,
+                )
             }
         }
     }
@@ -324,12 +358,45 @@ fn composite_projection_snapshot() -> Option<CompositeProjectionCounts> {
             npu: telemetry.npu_projections,
             gpu: telemetry.gpu_projections,
             faulted: telemetry.faulted,
+            serial_prefill: None,
         })
     })
 }
 
 #[cfg(not(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")))]
 const fn composite_projection_snapshot() -> Option<CompositeProjectionCounts> {
+    None
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
+fn begin_composite_prefill_request() -> bonsai_prism_runtime::Result<()> {
+    WORKER_COMPOSITE_EXECUTOR.with_borrow_mut(|slot| {
+        if let Some(executor) = slot.as_mut() {
+            executor.begin_prefill_request()?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Portable builds preserve the result type of the native schedule hook."
+)]
+const fn begin_composite_prefill_request() -> bonsai_prism_runtime::Result<()> {
+    Ok(())
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
+fn finish_composite_prefill_request() -> Option<CompositeProjectionCounts> {
+    let mut counts = composite_projection_snapshot()?;
+    counts.serial_prefill =
+        WORKER_COMPOSITE_EXECUTOR.with_borrow_mut(|slot| slot.as_mut()?.finish_prefill_request());
+    Some(counts)
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")))]
+const fn finish_composite_prefill_request() -> Option<CompositeProjectionCounts> {
     None
 }
 
@@ -412,6 +479,26 @@ macro_rules! impl_tls_pq2_executor {
                 $tls.with_borrow(|slot| {
                     slot.as_ref().is_some_and(
                         bonsai_prism_runtime::kernels::Pq2ProjectionExecutor::supports_tile_tokens,
+                    )
+                })
+            }
+
+            fn prefill_handoff_layer(&self) -> Option<usize> {
+                $tls.with_borrow(|slot| {
+                    let executor = slot.as_ref()?;
+                    bonsai_prism_runtime::kernels::Pq2ProjectionExecutor::prefill_handoff_layer(executor)
+                })
+            }
+
+            fn prefill_tile_event(
+                &mut self,
+                event: bonsai_prism_runtime::kernels::PrefillTileEvent,
+            ) -> bonsai_prism_runtime::Result<()> {
+                $tls.with_borrow_mut(|slot| {
+                    let executor =
+                        slot.as_mut().ok_or_else(|| std::io::Error::other($missing))?;
+                    bonsai_prism_runtime::kernels::Pq2ProjectionExecutor::prefill_tile_event(
+                        executor, event,
                     )
                 })
             }
@@ -1401,6 +1488,7 @@ fn install_composite_executor(
     session: &mut SwiftSession,
     arena_cache_dir: Option<&Path>,
     hexagon_poll_ms: Option<u32>,
+    serial_tile_tokens: Option<usize>,
 ) -> Result<ProjectionStartup, NativeBackendError> {
     #[cfg(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc"))]
     {
@@ -1466,9 +1554,14 @@ fn install_composite_executor(
             resident_weight_bytes: u64::try_from(gpu.cached_weight_bytes())
                 .map_err(|_| NativeBackendError::Engine)?,
         };
-        let composite =
+        let mut composite =
             bonsai_hexagon_runtime::OwnedCompositeProjectionExecutor::new(&plan, npu, gpu)
                 .map_err(|_| NativeBackendError::Configuration)?;
+        if let Some(tokens) = serial_tile_tokens {
+            composite
+                .enable_serial_prefill(tokens)
+                .map_err(|_| NativeBackendError::Configuration)?;
+        }
         let identity: Arc<str> = Arc::from(composite.identity());
         let startup = ProjectionStartup::Composite {
             identity: Arc::clone(&identity),
@@ -1491,7 +1584,12 @@ fn install_composite_executor(
     }
     #[cfg(not(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")))]
     {
-        let _ = (session, arena_cache_dir, hexagon_poll_ms);
+        let _ = (
+            session,
+            arena_cache_dir,
+            hexagon_poll_ms,
+            serial_tile_tokens,
+        );
         Err(NativeBackendError::Configuration)
     }
 }

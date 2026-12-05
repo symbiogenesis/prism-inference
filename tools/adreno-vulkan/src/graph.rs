@@ -48,6 +48,8 @@ use crate::{
     hash_bytes, hash_str, hash_u32, hash_u64, hash_usize, select_attention_plan, spirv,
 };
 
+mod gdn_replay;
+
 const WORKGROUP_X: u32 = 64;
 const MAX_GRAPH_LAYERS: usize = 512;
 const MAX_GRAPH_WIDTH: usize = 1_048_576;
@@ -6060,7 +6062,7 @@ impl VulkanBatchedGraphExecutor {
                 self.geometry.ssm_head
             )));
         }
-        let plan = crate::gdn_replay::GdnReplayPlan::new(
+        let plan = gdn_replay::GdnReplayPlan::new(
             spans,
             self.geometry.ssm_values,
             self.geometry.ssm_keys,

@@ -131,7 +131,6 @@ pub(super) fn run_native_q2(
     progress: impl FnMut(&Q2ProjectionReport),
     work: impl FnOnce(&mut dyn NativeQ2Submitter) -> Result<(), Error>,
 ) -> Result<Q2ProjectionReport, Error> {
-    let abi_version = limits.abi_version();
     run_mode(
         driver,
         package,
@@ -141,10 +140,7 @@ pub(super) fn run_native_q2(
         },
         limits.resident_weight_bytes,
         progress,
-        |session| {
-            session.abi_version = abi_version;
-            work(session)
-        },
+        |session| work(session),
     )
 }
 
@@ -2409,8 +2405,7 @@ impl<P: ProgressSink> NativeQ2Submitter for Session<'_, P> {
         if self.report.operations_submitted != 0 || self.failed {
             return Err(Error::Contract);
         }
-        self.abi_version = abi_version;
-        Ok(())
+        abi_version.require_signed_native_q2()
     }
 
     fn remaining_operations(&self) -> Option<u64> {
@@ -3114,7 +3109,7 @@ pub(super) fn open_native_q2(
         limits: limits.common,
         columns: limits.columns,
         arch_profile,
-        abi_version: limits.abi_version(),
+        abi_version: crate::HtpAbiVersion::V1GenieX010,
         resident_weights,
         native_resident_weights,
         dirty_resident_weights: false,
@@ -3187,8 +3182,7 @@ impl NativeQ2Submitter for NativeQ2Session {
         if self.report.operations_submitted != 0 || self.failed {
             return Err(Error::Contract);
         }
-        self.abi_version = abi_version;
-        Ok(())
+        abi_version.require_signed_native_q2()
     }
 
     fn htp_architecture(&self) -> u32 {

@@ -711,7 +711,7 @@ impl Driver {
     ///
     /// # Errors
     /// Rejects unsupported platforms and the guarded bridge's path, identity,
-    /// deployment and lifetime prerequisites; native refusal remains observable.
+    /// deployment, signed ABI and lifetime prerequisites; native refusal remains observable.
     pub fn reference_native_q2_projection(
         self,
         package_directory: &Path,
@@ -719,6 +719,7 @@ impl Driver {
         progress: impl FnMut(&NativeQ2ProjectionReport),
         work: impl FnOnce(&mut dyn NativeQ2Submitter) -> Result<(), Error>,
     ) -> Result<NativeQ2ProjectionReport, Error> {
+        limits.abi_version().require_signed_native_q2()?;
         #[cfg(all(windows, target_arch = "aarch64"))]
         {
             windows::reference_native_q2_projection(
@@ -740,12 +741,13 @@ impl Driver {
     /// the returned [`NativeQ2Session`].
     ///
     /// # Errors
-    /// Rejects unsupported platforms and invalid package, driver or mapping state.
+    /// Rejects unsupported platforms and invalid signed ABI, package, driver or mapping state.
     pub fn open_native_q2_session(
         self,
         package_directory: &Path,
         limits: NativeQ2ProjectionLimits,
     ) -> Result<NativeQ2Session, Error> {
+        limits.abi_version().require_signed_native_q2()?;
         #[cfg(all(windows, target_arch = "aarch64"))]
         {
             windows::open_native_q2_session(self.inner, package_directory, limits)

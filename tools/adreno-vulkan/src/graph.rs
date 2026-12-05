@@ -3232,6 +3232,9 @@ impl VulkanBatchedGraphExecutor {
         } else {
             0
         };
+        // A failed transfer can leave some layers updated. Publish provenance only
+        // after every layer has been captured so the old position cannot restore them.
+        target.executor_identity_sha256.clear();
         if !reuse {
             target.layers.clear();
             target.layers.reserve(self.layers.len());
@@ -3266,9 +3269,14 @@ impl VulkanBatchedGraphExecutor {
                                 convolution,
                             );
                         }
-                        matrix.resize(*matrix_state_elems, 0.0_f32);
-                        if *matrix_state_elems > 0 {
-                            self.device.read_buffer_f32(*matrix_state, matrix)?;
+                        if *matrix_state_elems == 0 {
+                            matrix.clear();
+                        } else {
+                            self.device.read_buffer_f32_into(
+                                *matrix_state,
+                                *matrix_state_elems,
+                                matrix,
+                            )?;
                         }
                     } else {
                         let convolution = if *conv_state_elems > 0 {
@@ -3286,13 +3294,14 @@ impl VulkanBatchedGraphExecutor {
                         } else {
                             Vec::new()
                         };
-                        let matrix = if *matrix_state_elems > 0 {
-                            let mut buf = vec![0.0_f32; *matrix_state_elems];
-                            self.device.read_buffer_f32(*matrix_state, &mut buf)?;
-                            buf
-                        } else {
-                            Vec::new()
-                        };
+                        let mut matrix = Vec::new();
+                        if *matrix_state_elems > 0 {
+                            self.device.read_buffer_f32_into(
+                                *matrix_state,
+                                *matrix_state_elems,
+                                &mut matrix,
+                            )?;
+                        }
                         let snap = LayerStateCheckpoint::Recurrent {
                             convolution,
                             matrix,
@@ -3320,7 +3329,6 @@ impl VulkanBatchedGraphExecutor {
             }
         }
 
-        target.executor_identity_sha256.clear();
         target
             .executor_identity_sha256
             .push_str(&self.identity_sha256);
@@ -3374,20 +3382,6 @@ impl VulkanBatchedGraphExecutor {
         let start_words = start_tokens.saturating_mul(words_per_tok);
         let delta_words = total_words.saturating_sub(start_words);
         let start_bytes = u32_slice_bytes(start_words)?;
-        let delta_bytes = usize::try_from(u32_slice_bytes(delta_words)?)
-            .map_err(|_| Error::ResourceLimit("KV checkpoint byte length overflow".to_owned()))?;
-
-        let mut raw_k = Vec::new();
-        let mut raw_v = Vec::new();
-        if delta_bytes > 0 {
-            raw_k.resize(delta_bytes, 0_u8);
-            raw_v.resize(delta_bytes, 0_u8);
-            self.device
-                .read_buffer_bytes_at(k_cache, start_bytes, &mut raw_k)?;
-            self.device
-                .read_buffer_bytes_at(v_cache, start_bytes, &mut raw_v)?;
-        }
-
         if reuse
             && let Some(LayerStateCheckpoint::Full {
                 precision,
@@ -3398,29 +3392,19 @@ impl VulkanBatchedGraphExecutor {
         {
             *precision = self.config.kv_precision;
             *width = kv_width;
-            keys_words.resize(total_words, 0_u32);
-            values_words.resize(total_words, 0_u32);
-            for (dst, chunk) in keys_words[start_words..]
-                .iter_mut()
-                .zip(raw_k.as_chunks::<4>().0)
-            {
-                *dst = u32::from_le_bytes(*chunk);
-            }
-            for (dst, chunk) in values_words[start_words..]
-                .iter_mut()
-                .zip(raw_v.as_chunks::<4>().0)
-            {
-                *dst = u32::from_le_bytes(*chunk);
-            }
+            keys_words.truncate(start_words);
+            values_words.truncate(start_words);
+            self.device
+                .append_buffer_words(k_cache, start_bytes, delta_words, keys_words)?;
+            self.device
+                .append_buffer_words(v_cache, start_bytes, delta_words, values_words)?;
         } else {
-            let mut keys_words = vec![0_u32; total_words];
-            let mut values_words = vec![0_u32; total_words];
-            for (dst, chunk) in keys_words.iter_mut().zip(raw_k.as_chunks::<4>().0) {
-                *dst = u32::from_le_bytes(*chunk);
-            }
-            for (dst, chunk) in values_words.iter_mut().zip(raw_v.as_chunks::<4>().0) {
-                *dst = u32::from_le_bytes(*chunk);
-            }
+            let mut keys_words = Vec::new();
+            let mut values_words = Vec::new();
+            self.device
+                .append_buffer_words(k_cache, 0, total_words, &mut keys_words)?;
+            self.device
+                .append_buffer_words(v_cache, 0, total_words, &mut values_words)?;
             let snap = LayerStateCheckpoint::Full {
                 precision: self.config.kv_precision,
                 width: kv_width,
@@ -3554,6 +3538,7 @@ impl VulkanBatchedGraphExecutor {
             checkpoint.position,
         );
 
+        self.state_consistent = false;
         let conv_hist = self.geometry.convolution.saturating_sub(1);
         let mut conv_tap_scratch = Vec::new();
         for (layer, snap) in self.layers.iter().zip(&checkpoint.layers) {

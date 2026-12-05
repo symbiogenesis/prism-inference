@@ -339,7 +339,7 @@ impl NativeQ2ProjectionLimits {
         self.ddr_guard_page
     }
 
-    /// Select the HTP wire ABI generation (`V1GenieX010` or `V2Hexagon20`).
+    /// Select the HTP wire ABI generation. Signed native sessions admit `V1GenieX010`.
     #[must_use]
     pub const fn with_abi_version(mut self, abi_version: crate::HtpAbiVersion) -> Self {
         self.abi_version = abi_version;
@@ -696,9 +696,9 @@ pub trait NativeQ2Submitter {
     /// Configure the HTP wire ABI generation for subsequent descriptor writes.
     ///
     /// # Errors
-    /// Rejects ABI transitions once operations have been attempted or after failure.
-    fn set_abi_version(&mut self, _abi_version: crate::HtpAbiVersion) -> Result<(), Error> {
-        Ok(())
+    /// Rejects ABI transitions that the submitter does not explicitly support.
+    fn set_abi_version(&mut self, abi_version: crate::HtpAbiVersion) -> Result<(), Error> {
+        abi_version.require_signed_native_q2()
     }
 
     /// Remaining writes in the actual borrowed native session, when known.

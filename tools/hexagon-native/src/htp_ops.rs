@@ -66,8 +66,17 @@ pub enum HtpAbiVersion {
     /// Pinned `GenieX` `v0.10.0` (`19cce691`) wire opcodes and HVX/HMX-FP16 solvers.
     #[default]
     V1GenieX010,
-    /// Upstream `ggml-org/llama.cpp` `ggml-hexagon 2.0` (`htp-ops.h` PR `#32582`/`#33347`).
+    /// Source-only upstream `ggml-hexagon 2.0` wire definitions.
     V2Hexagon20,
+}
+
+impl HtpAbiVersion {
+    pub(crate) const fn require_signed_native_q2(self) -> Result<(), Error> {
+        match self {
+            Self::V1GenieX010 => Ok(()),
+            Self::V2Hexagon20 => Err(Error::Contract),
+        }
+    }
 }
 
 /// Matrix multiplication engine selector (`GGML_HEXAGON_MM_SELECT` + `FWHT32`).
@@ -896,6 +905,15 @@ mod tests {
 
     #[test]
     fn v1_and_v2_abi_opcodes_guards_and_vrmpy_tiles_match_upstream_spec() -> Result<(), Error> {
+        assert!(
+            HtpAbiVersion::V1GenieX010
+                .require_signed_native_q2()
+                .is_ok()
+        );
+        assert!(matches!(
+            HtpAbiVersion::V2Hexagon20.require_signed_native_q2(),
+            Err(Error::Contract)
+        ));
         assert_eq!(
             HtpOpCode::RmsNormMul.wire_id(HtpAbiVersion::V1GenieX010),
             Some(10)

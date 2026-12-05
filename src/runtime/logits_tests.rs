@@ -58,6 +58,9 @@ impl Decoder for Reusable {
         output.resize(self.vocab_size(), -0.0);
         let selected = usize::try_from(self.tokens.iter().sum::<u32>() % 257)?;
         output[selected] = 1.0;
+        if matches!(self.compact, CompactMode::MissingWitness) {
+            output[(selected + 1) % self.vocab_size()] = 0.5;
+        }
         match self.failure {
             Failure::None => {}
             Failure::Nonfinite => output[256] = f32::NAN,
@@ -97,12 +100,14 @@ impl Decoder for Reusable {
         };
         let (id, logit) = self.evaluate_top_logit(token)?;
         *first = (id, logit);
+        if matches!(self.compact, CompactMode::MissingWitness) {
+            *second = ((id + 1) % 257, 0.5);
+            return Ok(());
+        }
         // The target's other 256 entries all compare equal, including the
         // rank-2 candidate and the first discarded candidate.
         *second = (u32::from(id == 0), -0.0);
-        if !matches!(self.compact, CompactMode::MissingWitness) {
-            *witness = (if id < 2 { 2 } else { 1 }, -0.0);
-        }
+        *witness = (if id < 2 { 2 } else { 1 }, -0.0);
         Ok(())
     }
 

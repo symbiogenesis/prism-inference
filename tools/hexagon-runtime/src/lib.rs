@@ -32,6 +32,10 @@ pub use composite::{
     CompositeProjectionExecutor, CompositeTelemetry, HybridPrefillCoordinator,
     OwnedCompositeProjectionExecutor, SerialPrefillTelemetry,
 };
+mod overlap;
+pub use overlap::{
+    OverlapAdmission, OverlapStatus, OverlappedPrefill, PrefillStage, PrefillStageTicket,
+};
 
 type Result<T> = bonsai_prism_runtime::Result<T>;
 

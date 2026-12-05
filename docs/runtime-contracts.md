@@ -293,6 +293,15 @@ An executor fault requires worker teardown. Ordinary cancellation uses the
 runtime's request rollback.
 Whole-graph device state transfer, double buffering, device parity and matched
 complete-request benefit require separate qualification.
+The unpublished Hexagon integration crate's `OverlappedPrefill` model-free
+control admits two full F32 activation banks within an explicit payload
+allowance. Each stage lease binds a generation, absolute causal token range
+and alternating bank; a subsequent wave waits for both terminal receipts.
+Cancellation or stage failure stops admission without discarding outstanding
+leases, and provisional counts do not establish a model-state commit. This
+control is not connected to device dispatch. Independent state transfer,
+actual terminal fences, rollback, resource accounting and matched-power
+execution remain prerequisites for an overlap trial.
 
 `--state-bytes` / `Qwen35::with_state_budget` bound configured full-context
 KV/recurrent/convolution element payload before lazy KV allocation; the CLI

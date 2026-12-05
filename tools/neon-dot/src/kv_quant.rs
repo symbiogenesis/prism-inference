@@ -7368,6 +7368,23 @@ mod native {
         unsafe { hadamard_neon(values) }
     }
 
+    // Each lane is an independent column. Preserve both original butterfly
+    // stages and their binary32 rounding while working on four vectors.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn butterfly_four([a, b, c, d]: [float32x4_t; 4]) -> [float32x4_t; 4] {
+        let first_sum = vaddq_f32(a, b);
+        let second_sum = vaddq_f32(c, d);
+        let first_difference = vsubq_f32(a, b);
+        let second_difference = vsubq_f32(c, d);
+        [
+            vaddq_f32(first_sum, second_sum),
+            vaddq_f32(first_difference, second_difference),
+            vsubq_f32(first_sum, second_sum),
+            vsubq_f32(first_difference, second_difference),
+        ]
+    }
+
     #[target_feature(enable = "neon")]
     fn hadamard_neon(values: &mut [f32; DIMENSION]) -> bool {
         // Deinterleaving places the same coordinate from four independent
@@ -7377,44 +7394,30 @@ mod native {
             // SAFETY: the unique chunk contains sixteen initialized values;
             // the four-way unaligned load reads exactly those coordinates.
             let input = unsafe { vld4q_f32(chunk.as_ptr()) };
-            let first_sum = vaddq_f32(input.0, input.1);
-            let first_difference = vsubq_f32(input.0, input.1);
-            let second_sum = vaddq_f32(input.2, input.3);
-            let second_difference = vsubq_f32(input.2, input.3);
-            let output = float32x4x4_t(
-                vaddq_f32(first_sum, second_sum),
-                vaddq_f32(first_difference, second_difference),
-                vsubq_f32(first_sum, second_sum),
-                vsubq_f32(first_difference, second_difference),
-            );
+            let [a, b, c, d] = butterfly_four([input.0, input.1, input.2, input.3]);
             // SAFETY: the same unique sixteen-value chunk admits all four
             // interleaved result vectors, restoring the original row order.
-            unsafe { vst4q_f32(chunk.as_mut_ptr(), output) };
+            unsafe { vst4q_f32(chunk.as_mut_ptr(), float32x4x4_t(a, b, c, d)) };
         }
-        let mut half = 4;
-        while half < DIMENSION / 4 {
-            for block in values.chunks_exact_mut(half * 2) {
-                let (left, right) = block.split_at_mut(half);
-                for (left, right) in left
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(right.as_chunks_mut::<4>().0)
-                {
-                    // SAFETY: both disjoint chunks contain four initialized
-                    // values and remain valid until their corresponding stores.
-                    let a = unsafe { vld1q_f32(left.as_ptr()) };
-                    // SAFETY: right is the disjoint valid four-element chunk.
-                    let b = unsafe { vld1q_f32(right.as_ptr()) };
-                    let sum = vaddq_f32(a, b);
-                    let difference = vsubq_f32(a, b);
-                    // SAFETY: left is a unique valid four-element output chunk.
-                    unsafe { vst1q_f32(left.as_mut_ptr(), sum) };
-                    // SAFETY: right is disjoint and covers four output values.
-                    unsafe { vst1q_f32(right.as_mut_ptr(), difference) };
+        // Half-widths 4, 8, 16 and 32 are local to a 64-coordinate tile.
+        // Run the first pair along each row of four vectors, then the second
+        // pair down each column. Only the completed tile goes back to memory.
+        for tile in values.as_chunks_mut::<64>().0 {
+            let (rows, _) = tile.as_chunks_mut::<16>();
+            let intermediate: [[float32x4_t; 4]; 4] = std::array::from_fn(|row| {
+                let (vectors, _) = rows[row].as_chunks::<4>();
+                butterfly_four(std::array::from_fn(|column| {
+                    // SAFETY: the selected vector contains four initialized f32s.
+                    unsafe { vld1q_f32(vectors[column].as_ptr()) }
+                }))
+            });
+            for column in 0..4 {
+                let outputs = butterfly_four(intermediate.map(|row| row[column]));
+                for (row, output) in rows.iter_mut().zip(outputs) {
+                    // SAFETY: each of the four columns has four writable f32s.
+                    unsafe { vst1q_f32(row[column * 4..].as_mut_ptr(), output) };
                 }
             }
-            half *= 2;
         }
         // Each column of four quarters is independent in the last two stages.
         // Feed the half-width-64 sums and differences straight into half-width

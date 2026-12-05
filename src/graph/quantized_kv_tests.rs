@@ -2132,6 +2132,59 @@ fn clone_packed_kv(src: &KvCache, truncate_tokens: Option<usize>) -> Result<KvCa
     Ok(dst)
 }
 
+#[cfg(feature = "parallel-rows")]
+#[test]
+fn packed_tile_reuses_all_complete_caller_score_slices() -> Result<()> {
+    let base = 3;
+    let count = 9;
+    let end = base + count;
+    let heads = 2;
+    let width = heads * HEAD_DIM;
+    let (keys, values) = seeded_kv_pair(KvCachePolicy::Rotated4, 1, end, end)?;
+    let queries = vec![input(width, 5)?; count];
+    let projected = vec![input(2 * width, 17)?; count];
+    let mut expected = vec![vec![0.0; width]; count];
+    let mut scores = vec![f32::NAN; count * end];
+    attend_tile(
+        &keys,
+        &values,
+        &queries,
+        &projected,
+        &mut expected,
+        &mut scores,
+        base,
+        heads,
+        0.0625,
+        super::super::Arithmetic::PinnedSwift,
+        &RowParallelism::default(),
+    )?;
+    // Nine caller rows hold two complete four-row workers and one spare row.
+    for (workers, secondary_rows) in [(2, 0), (4, 8)] {
+        let mut scratch = PackedTileScratch::default();
+        let mut output = vec![vec![f32::NAN; width]; count];
+        scores.fill(f32::NAN);
+        attend_tile_with_scratch(
+            &keys,
+            &values,
+            &queries,
+            &projected,
+            &mut output,
+            &mut scores,
+            base,
+            heads,
+            0.0625,
+            super::super::Arithmetic::PinnedSwift,
+            &mut scratch,
+            &RowParallelism::new(workers)?,
+        )?;
+        assert_eq!(scratch.worker_scores.len(), secondary_rows * end);
+        for (actual, reference) in output.iter().flatten().zip(expected.iter().flatten()) {
+            assert_eq!(actual.to_bits(), reference.to_bits());
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[allow(
     clippy::too_many_lines,

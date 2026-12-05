@@ -1977,12 +1977,10 @@ pub(super) fn attend_tile_with_scratch(
         let unit = grouped_head_unit(heads_per_kv, max_unit_rows);
         let score_rows_per_worker = checked_product(&[pair_toks, unit])?;
         let worker_score_len = checked_product(&[score_rows_per_worker, end])?;
-        let reuse_caller_scores = scores.len() >= worker_score_len;
-        let scratch_workers = if reuse_caller_scores {
-            active_workers - 1
-        } else {
-            active_workers
-        };
+        // Every complete worker slice in the caller's tile buffer can serve a
+        // disjoint task. Only the remaining workers need secondary storage.
+        let caller_workers = (scores.len() / worker_score_len).min(active_workers);
+        let scratch_workers = active_workers - caller_workers;
         resize_f32s(
             checked_product(&[scratch_workers, worker_score_len])?,
             &mut tile_scratch.worker_scores,
@@ -1990,7 +1988,7 @@ pub(super) fn attend_tile_with_scratch(
 
         if active_workers == 1 {
             let mut rem_out = &mut tile_scratch.kv_major_outputs[..total_out_elems];
-            let worker_scores = if reuse_caller_scores {
+            let worker_scores = if caller_workers == 1 {
                 &mut scores[..worker_score_len]
             } else {
                 &mut tile_scratch.worker_scores[..worker_score_len]
@@ -2053,30 +2051,19 @@ pub(super) fn attend_tile_with_scratch(
                 std::array::from_fn(|_| None);
             let mut rem_ordered = &tile_scratch.schedule.ordered[..total_items];
             let mut rem_out = &mut tile_scratch.kv_major_outputs[..total_out_elems];
-            let scratch_slice_workers = if reuse_caller_scores {
-                used_workers - 1
-            } else {
-                used_workers
-            };
-            let mut rem_scores =
-                &mut tile_scratch.worker_scores[..scratch_slice_workers * worker_score_len];
-            let mut caller_scores_opt =
-                reuse_caller_scores.then(|| &mut scores[..worker_score_len]);
-            for (worker, task) in tasks[..used_workers].iter_mut().enumerate() {
+            let worker_scores = scores
+                .chunks_exact_mut(worker_score_len)
+                .chain(tile_scratch.worker_scores.chunks_exact_mut(worker_score_len));
+            for (worker, (task, score_chunk)) in tasks[..used_workers]
+                .iter_mut()
+                .zip(worker_scores)
+                .enumerate()
+            {
                 let (item_chunk, item_tail) = rem_ordered.split_at(summary.counts[worker]);
                 rem_ordered = item_tail;
                 let (out_chunk, out_tail) =
                     std::mem::take(&mut rem_out).split_at_mut(summary.worker_out_elems[worker]);
                 rem_out = out_tail;
-                let score_chunk = caller_scores_opt.take().map_or_else(
-                    || {
-                        let (chunk, score_tail) =
-                            std::mem::take(&mut rem_scores).split_at_mut(worker_score_len);
-                        rem_scores = score_tail;
-                        chunk
-                    },
-                    |caller_chunk| caller_chunk,
-                );
                 *task = Some(TileWorkerTask {
                     items: item_chunk,
                     outputs: out_chunk,

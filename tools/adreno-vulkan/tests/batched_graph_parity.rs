@@ -3644,6 +3644,27 @@ fn live_gpu_vocab_argmax_matches_cpu_greedy_and_rejects_nonfinite() -> TestResul
     assert_eq!(exec_fast.submits_completed(), 3);
     assert_eq!(exec_fast.position(), 3);
 
+    let prompt = [0, 1, 2];
+    exec_ref.reset()?;
+    exec_fast.reset()?;
+    let mut final_logits = Vec::new();
+    exec_ref.ingest_block_and_evaluate_last_into(&prompt, &mut final_logits)?;
+    assert!(matches!(
+        exec_fast.ingest_block_and_evaluate_last_argmax_with_check(&prompt, &mut || {
+            Err(bonsai_adreno_vulkan::Error::Cancelled)
+        }),
+        Err(bonsai_adreno_vulkan::Error::Cancelled)
+    ));
+    assert_eq!(exec_fast.position(), 0);
+    let compact =
+        exec_fast.ingest_block_and_evaluate_last_argmax_with_check(&prompt, &mut || Ok(()))?;
+    assert_eq!(compact, greedy(&final_logits)?);
+    assert_eq!(exec_fast.position(), prompt.len());
+    assert_eq!(
+        exec_fast.evaluate_token(compact)?,
+        exec_ref.evaluate_token(compact)?
+    );
+
     // Overflowing output_norm triggers IEEE-754 non-finite detection in evaluate_argmax and latches inconsistency.
     let mut bad_model = synthetic_hybrid_qwen35_model("live-vocab-argmax-nonfinite")?;
     let embed = bad_model.tensors["output_norm.weight"].dimensions[0];

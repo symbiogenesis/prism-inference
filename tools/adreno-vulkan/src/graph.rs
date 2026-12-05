@@ -2628,22 +2628,33 @@ impl VulkanBatchedGraphExecutor {
     /// Returns an error description if validation fails, GPU execution fails, or any output logit
     /// is non-finite (`NaN` or `+/-inf`).
     pub fn evaluate_argmax(&mut self, token: u32) -> Result<u32, String> {
-        self.validate_execution_ready(&[token])
-            .map_err(|err| err.to_string())?;
-        if self.geometry.vocabulary == 0 || self.geometry.vocabulary > 1_048_576 {
-            self.state_consistent = false;
-            self.kv_tracker.invalidate();
-            return Err("GPU returned invalid logit vocabulary extent".to_owned());
+        self.ingest_block_and_evaluate_last_argmax_with_check(&[token], &mut || Ok(()))
+            .map_err(|err| err.to_string())
+    }
+
+    /// Advances across a causal prompt block and reads only the final token's greedy result.
+    ///
+    /// Uses the ordinary prefill tiling and device state transition. The reduction validates
+    /// every vocabulary logit and selects the lowest token ID among equal maxima.
+    ///
+    /// # Errors
+    /// Rejects empty or invalid blocks, non-finite logits, cancellation and GPU errors.
+    /// An error after partial progress requires the caller to restore or reset the state.
+    pub fn ingest_block_and_evaluate_last_argmax_with_check(
+        &mut self,
+        tokens: &[u32],
+        check: &mut (impl FnMut() -> Result<(), Error> + ?Sized),
+    ) -> Result<u32, Error> {
+        if self.geometry.vocabulary == 0 || self.geometry.vocabulary > MAX_GRAPH_WIDTH {
+            return Err(Error::InvalidInput(
+                "GPU returned invalid logit vocabulary extent".to_owned(),
+            ));
         }
+
+        let check_cell = std::cell::RefCell::new(check);
+        let check = || (check_cell.borrow_mut())();
         let mut best_token = 0_u32;
-        self.run_tile_gpu_target_into(
-            &[token],
-            TileOutputTarget::Argmax(&mut best_token),
-            true,
-            &|| Ok(()),
-        )
-        .map_err(|err| err.to_string())?;
-        self.commit_tile_position(1);
+        self.ingest_tokens_with_output(tokens, TileOutputTarget::Argmax(&mut best_token), &check)?;
         Ok(best_token)
     }
 
@@ -2711,7 +2722,7 @@ impl VulkanBatchedGraphExecutor {
         let check_cell = std::cell::RefCell::new(check);
         let erased = || (check_cell.borrow_mut())();
         let check: &dyn Fn() -> Result<(), Error> = &erased;
-        let res = self.ingest_tokens_and_maybe_eval_last_with_check(tokens, Some(logits), check);
+        let res = self.ingest_tokens_with_output(tokens, TileOutputTarget::Logits(logits), check);
         if res.is_err() {
             logits.clear();
         }
@@ -3648,7 +3659,8 @@ impl VulkanBatchedGraphExecutor {
         logits_out: Option<&mut Vec<f32>>,
     ) -> Result<(), Error> {
         self.validate_execution_ready(&[token])?;
-        self.step_tile_pipelined_impl(&[token], logits_out, true, &|| Ok(()))
+        let target = logits_out.map_or(TileOutputTarget::None, TileOutputTarget::Logits);
+        self.step_tile_pipelined_impl(&[token], target, true, &|| Ok(()))
     }
 
     fn validate_execution_ready(&self, tokens: &[u32]) -> Result<(), Error> {
@@ -3713,13 +3725,13 @@ impl VulkanBatchedGraphExecutor {
         tokens: &[u32],
         check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
-        self.ingest_tokens_and_maybe_eval_last_with_check(tokens, None, check)
+        self.ingest_tokens_with_output(tokens, TileOutputTarget::None, check)
     }
 
-    fn ingest_tokens_and_maybe_eval_last_with_check(
+    fn ingest_tokens_with_output(
         &mut self,
         tokens: &[u32],
-        mut logits_out: Option<&mut Vec<f32>>,
+        mut target: TileOutputTarget<'_>,
         check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.validate_execution_ready(tokens)?;
@@ -3731,13 +3743,12 @@ impl VulkanBatchedGraphExecutor {
                 return Err(err);
             }
             let is_last_tile = tile_idx + 1 == total_tiles;
-            let tile_logits = if is_last_tile {
-                logits_out.take()
+            let tile_target = if is_last_tile {
+                std::mem::replace(&mut target, TileOutputTarget::None)
             } else {
-                None
+                TileOutputTarget::None
             };
-            let drain_at_tile_end = is_last_tile || tile_logits.is_some();
-            self.step_tile_pipelined_impl(tile, tile_logits, drain_at_tile_end, check)?;
+            self.step_tile_pipelined_impl(tile, tile_target, is_last_tile, check)?;
             if let Err(err) = check() {
                 self.drain_pipelined_session()?;
                 return Err(err);
@@ -3923,13 +3934,18 @@ impl VulkanBatchedGraphExecutor {
     fn step_tile_pipelined_impl(
         &mut self,
         tokens: &[u32],
-        logits_out: Option<&mut Vec<f32>>,
+        target: TileOutputTarget<'_>,
         drain_at_tile_end: bool,
         check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
         let t_len = tokens.len();
-        if let Some(dst) = logits_out {
-            self.run_tile_gpu_pipelined_into(tokens, Some(dst), drain_at_tile_end, check)?;
+        if let TileOutputTarget::Logits(dst) = target {
+            self.run_tile_gpu_target_into(
+                tokens,
+                TileOutputTarget::Logits(dst),
+                drain_at_tile_end,
+                check,
+            )?;
             if let Err(err) = ensure_finite_f32(dst, "GPU batched graph produced non-finite logits")
             {
                 dst.clear();
@@ -3938,7 +3954,7 @@ impl VulkanBatchedGraphExecutor {
                 return Err(err);
             }
         } else {
-            self.run_tile_gpu_pipelined_into(tokens, None, drain_at_tile_end, check)?;
+            self.run_tile_gpu_target_into(tokens, target, drain_at_tile_end, check)?;
         }
         self.commit_tile_position(t_len);
         Ok(())
@@ -3958,18 +3974,8 @@ impl VulkanBatchedGraphExecutor {
         logits_out: Option<&mut Vec<f32>>,
         check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
-        self.run_tile_gpu_pipelined_into(tokens, logits_out, true, check)
-    }
-
-    fn run_tile_gpu_pipelined_into(
-        &mut self,
-        tokens: &[u32],
-        logits_out: Option<&mut Vec<f32>>,
-        drain_at_tile_end: bool,
-        check: &dyn Fn() -> Result<(), Error>,
-    ) -> Result<(), Error> {
         let target = logits_out.map_or(TileOutputTarget::None, TileOutputTarget::Logits);
-        self.run_tile_gpu_target_into(tokens, target, drain_at_tile_end, check)
+        self.run_tile_gpu_target_into(tokens, target, true, check)
     }
 
     #[expect(

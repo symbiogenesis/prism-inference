@@ -7426,6 +7426,10 @@ mod native {
         let (left, right) = values.split_at_mut(DIMENSION / 2);
         let (a, b) = left.split_at_mut(DIMENSION / 4);
         let (c, d) = right.split_at_mut(DIMENSION / 4);
+        let load = |chunk: &[f32; 4]| {
+            // SAFETY: the array supplies four initialized f32 values for the unaligned load.
+            unsafe { vld1q_f32(chunk.as_ptr()) }
+        };
         for (((a, b), c), d) in a
             .as_chunks_mut::<4>()
             .0
@@ -7434,15 +7438,7 @@ mod native {
             .zip(c.as_chunks_mut::<4>().0)
             .zip(d.as_chunks_mut::<4>().0)
         {
-            // SAFETY: each disjoint quarter supplies four initialized f32s.
-            let (va, vb, vc, vd) = unsafe {
-                (
-                    vld1q_f32(a.as_ptr()),
-                    vld1q_f32(b.as_ptr()),
-                    vld1q_f32(c.as_ptr()),
-                    vld1q_f32(d.as_ptr()),
-                )
-            };
+            let (va, vb, vc, vd) = (load(a), load(b), load(c), load(d));
             for (low, high, left, right) in [
                 (a, c, vaddq_f32(va, vb), vaddq_f32(vc, vd)),
                 (b, d, vsubq_f32(va, vb), vsubq_f32(vc, vd)),
@@ -7453,11 +7449,10 @@ mod native {
                 let difference_magnitude = vandq_u32(vreinterpretq_u32_f32(difference), magnitude);
                 finite = vandq_u32(finite, vcltq_u32(sum_magnitude, infinity));
                 finite = vandq_u32(finite, vcltq_u32(difference_magnitude, infinity));
-                // SAFETY: low and high point to separate four-value output chunks.
-                unsafe {
-                    vst1q_f32(low.as_mut_ptr(), sum);
-                    vst1q_f32(high.as_mut_ptr(), difference);
-                }
+                // SAFETY: low is an exclusive four-value output chunk.
+                unsafe { vst1q_f32(low.as_mut_ptr(), sum) };
+                // SAFETY: high covers four values in a disjoint quarter.
+                unsafe { vst1q_f32(high.as_mut_ptr(), difference) };
             }
         }
         vminvq_u32(finite) != 0

@@ -2406,7 +2406,7 @@ pub(crate) struct FfnFullChainBatchLayout<const B: usize> {
 #[expect(
     clippy::too_many_lines,
     clippy::too_many_arguments,
-    reason = "Keep exact per-token FFN descriptors, checked offsets and index rebasing in one bounded packet builder"
+    reason = "Keep exact per-token FFN descriptors and checked offsets in one bounded packet builder"
 )]
 pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
     profile: crate::HtpArchProfile,
@@ -2562,16 +2562,59 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
         write_u32_le(working, buf_offset + 20, extra.fd);
     }
 
+    let hidden_bytes = hidden * 4;
+    let ffn_bytes = ffn_dim * 4;
+    let vtcm_chain_budget = usize::try_from(profile.vtcm_bytes / 2)
+        .unwrap_or(usize::MAX)
+        .min(1_048_576);
+    let vtcm_chain = ffn_bytes.saturating_mul(3) <= vtcm_chain_budget;
+    let keep_vtcm = if vtcm_chain {
+        crate::htp_ops::HtpOpPassFlags::KEEP_DST_IN_VTCM
+    } else {
+        crate::htp_ops::HtpOpPassFlags::NONE
+    };
+    // Both tokens in a packet have the same shape, optional stages and worker budget.
+    let glu_cols = 32_usize;
+    let glu_rows = ffn_dim / glu_cols;
+    let glu_kp = crate::htp_ops::solve_glu_kparams_for_profile(
+        profile,
+        32,
+        u32::try_from(glu_rows).map_err(|_| Error::Contract)?,
+    )?;
+    let hadamard = hadamard_block_size
+        .map(|block_size| {
+            let cols = usize::try_from(block_size).map_err(|_| Error::Contract)?;
+            let rows = ffn_dim / cols;
+            let params = crate::htp_ops::solve_unary_kparams_for_profile(
+                profile,
+                crate::htp_ops::HtpOpCode::Hadamard,
+                block_size,
+                u32::try_from(rows).map_err(|_| Error::Contract)?,
+                1,
+            )?;
+            Ok((cols, rows, params))
+        })
+        .transpose()?;
+    let residual_kp = residuals[0]
+        .map(|_| {
+            crate::htp_ops::solve_binary_kparams_for_profile(
+                profile,
+                crate::htp_ops::HtpOpCode::Add,
+                u32::try_from(hidden).map_err(|_| Error::Contract)?,
+                1,
+            )
+        })
+        .transpose()?;
+
     let mut output_offsets = [0_usize; B];
     let mut lora_out_offsets = [None; B];
     let mut next_token_offset = cmd_pad;
     for token in 0..B {
         let activation = activations[token];
         let residual = residuals[token];
-        let tensors_base = tensors_base + token * member_tensors * 56;
+        let ti = u16::try_from(token * member_tensors).map_err(|_| Error::Contract)?;
+        let first_tensor_desc = tensors_base + usize::from(ti) * 56;
         let ops_base = ops_base + token * member_ops * 232;
-        let hidden_bytes = hidden * 4;
-        let ffn_bytes = ffn_dim * 4;
         let act_offset = next_token_offset;
         let mut next_offset = (act_offset + hidden_bytes).next_multiple_of(128);
         let res_offset = if residual.is_some() {
@@ -2621,22 +2664,12 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
             return Err(Error::Contract);
         }
 
-        let vtcm_chain_budget = usize::try_from(profile.vtcm_bytes / 2)
-            .unwrap_or(usize::MAX)
-            .min(1_048_576);
-        let vtcm_chain = ffn_bytes.saturating_mul(3) <= vtcm_chain_budget;
-        let keep_vtcm = if vtcm_chain {
-            crate::htp_ops::HtpOpPassFlags::KEEP_DST_IN_VTCM
-        } else {
-            crate::htp_ops::HtpOpPassFlags::NONE
-        };
-
         // Op 0 (gate: ti 0, 1 -> 2) and Op 1 (up: ti 3, 4 -> 5).
         write_member_descriptors(
             working,
-            0,
+            ti,
             weight_bis[0],
-            tensors_base,
+            first_tensor_desc,
             ops_base,
             hidden,
             ffn_dim,
@@ -2652,9 +2685,9 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
 
         write_member_descriptors(
             working,
-            3,
+            ti + 3,
             weight_bis[1],
-            tensors_base + 3 * 56,
+            first_tensor_desc + 3 * 56,
             ops_base + 232,
             hidden,
             ffn_dim,
@@ -2669,25 +2702,15 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
         write_u32_le(working, ops_base + 232 + 4, keep_vtcm.bits());
 
         // Op 2: GluSwiglu (ti 6, 7 -> 8).
-        let (glu_cols, glu_rows) = if ffn_dim >= 64 {
-            (32_usize, ffn_dim / 32)
-        } else {
-            (ffn_dim / 2, 2_usize)
-        };
-        let glu_kp = crate::htp_ops::solve_glu_kparams_for_profile(
-            profile,
-            u32::try_from(glu_cols).map_err(|_| Error::Contract)?,
-            u32::try_from(glu_rows).map_err(|_| Error::Contract)?,
-        )?;
-        for (ti, buf_off) in [
-            (6_u16, gate_out_offset),
-            (7_u16, up_out_offset),
-            (8_u16, swiglu_out_offset),
+        for (index, buf_off) in [
+            (ti + 6, gate_out_offset),
+            (ti + 7, up_out_offset),
+            (ti + 8, swiglu_out_offset),
         ] {
             write_f32_2d_tensor_desc(
                 working,
                 tensors_base,
-                ti,
+                index,
                 buf_off,
                 ffn_bytes,
                 glu_cols,
@@ -2715,11 +2738,11 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
         write_u32_le(working, glu_op_desc + 4, glu_flags.bits());
         working[glu_op_desc + 72..glu_op_desc + 84].copy_from_slice(&glu_kp);
         working[glu_op_desc + 200..glu_op_desc + 228].fill(0xff);
-        write_u16_le(working, glu_op_desc + 200, 6);
-        write_u16_le(working, glu_op_desc + 202, 7);
-        write_u16_le(working, glu_op_desc + 220, 8);
+        write_u16_le(working, glu_op_desc + 200, ti + 6);
+        write_u16_le(working, glu_op_desc + 202, ti + 7);
+        write_u16_le(working, glu_op_desc + 220, ti + 8);
 
-        let mut next_ti = 9_u16;
+        let mut next_ti = ti + 9;
         let mut next_op = 3_usize;
 
         // Optional Op 3: F32 MUL_MAT(lora_a, swiglu_out) -> lora_out (M=32, N=1).
@@ -2788,16 +2811,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
         }
 
         // Optional Op: HTP_OP_HADAMARD (69) over [block_size, ffn_dim / block_size].
-        if let Some(block_size) = hadamard_block_size {
-            let block_cols = usize::try_from(block_size).map_err(|_| Error::Contract)?;
-            let block_rows = ffn_dim / block_cols;
-            let had_kp = crate::htp_ops::solve_unary_kparams_for_profile(
-                profile,
-                crate::htp_ops::HtpOpCode::Hadamard,
-                block_size,
-                u32::try_from(block_rows).map_err(|_| Error::Contract)?,
-                1,
-            )?;
+        if let Some((block_cols, block_rows, ref had_kp)) = hadamard {
             write_f32_2d_tensor_desc(
                 working,
                 tensors_base,
@@ -2832,7 +2846,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
                 .ok_or(Error::Contract)?;
             write_u32_le(working, had_op_desc, had_op_id);
             write_u32_le(working, had_op_desc + 4, had_flags.bits());
-            working[had_op_desc + 72..had_op_desc + 136].copy_from_slice(&had_kp);
+            working[had_op_desc + 72..had_op_desc + 136].copy_from_slice(had_kp);
             working[had_op_desc + 200..had_op_desc + 228].fill(0xff);
             write_u16_le(working, had_op_desc + 200, next_ti);
             write_u16_le(working, had_op_desc + 220, next_ti + 1);
@@ -2876,13 +2890,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
         next_op += 1;
 
         // Optional Final Op: HTP_OP_ADD(down_out, residual) -> final_out.
-        if residual.is_some() {
-            let add_kp = crate::htp_ops::solve_binary_kparams_for_profile(
-                profile,
-                crate::htp_ops::HtpOpCode::Add,
-                u32::try_from(hidden).map_err(|_| Error::Contract)?,
-                1,
-            )?;
+        if let Some(ref add_kp) = residual_kp {
             write_f32_2d_tensor_desc(
                 working,
                 tensors_base,
@@ -2921,7 +2929,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
                 .ok_or(Error::Contract)?;
             write_u32_le(working, add_op_desc, add_op_id);
             write_u32_le(working, add_op_desc + 4, add_flags.bits());
-            working[add_op_desc + 72..add_op_desc + 168].copy_from_slice(&add_kp);
+            working[add_op_desc + 72..add_op_desc + 168].copy_from_slice(add_kp);
             working[add_op_desc + 200..add_op_desc + 228].fill(0xff);
             write_u16_le(working, add_op_desc + 200, next_ti);
             write_u16_le(working, add_op_desc + 202, next_ti + 1);
@@ -2962,39 +2970,6 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
             .0
             .fill(0x7fc0_ae51_u32.to_le_bytes());
 
-        // Each member keeps the single-token packet's exact descriptor bytes,
-        // with only globally unique tensor indices rebased for this packet.
-        let tensor_start = u16::try_from(token * member_tensors).map_err(|_| Error::Contract)?;
-        for index in 0..member_tensors {
-            let offset = tensors_base + index * 56 + 22;
-            let local = u16::from_le_bytes(
-                working[offset..offset + 2]
-                    .try_into()
-                    .map_err(|_| Error::Contract)?,
-            );
-            write_u16_le(
-                working,
-                offset,
-                local.checked_add(tensor_start).ok_or(Error::Contract)?,
-            );
-        }
-        for index in 0..member_ops {
-            for field in (200..228).step_by(2) {
-                let offset = ops_base + index * 232 + field;
-                let local = u16::from_le_bytes(
-                    working[offset..offset + 2]
-                        .try_into()
-                        .map_err(|_| Error::Contract)?,
-                );
-                if local != u16::MAX {
-                    write_u16_le(
-                        working,
-                        offset,
-                        local.checked_add(tensor_start).ok_or(Error::Contract)?,
-                    );
-                }
-            }
-        }
         output_offsets[token] = final_out_offset;
         lora_out_offsets[token] = lora_a.map(|_| lora_out_offset);
         next_token_offset = output_end.next_multiple_of(128);

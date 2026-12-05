@@ -405,6 +405,10 @@ fn qwen4_reference_ngram_rejects_partial_and_inconsistent_geometry() -> Result<(
 
 // This oracle takes hand-resolved PLE inputs to keep n-gram indexing independent
 // of the decoder under test. The two streams start with the same enriched input.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "Keep the independent f64 oracle's separately rounded multiplies and additions."
+)]
 fn synthetic_hidden(inputs: &[Pair]) -> Pair {
     let normalize_and_mix = |input: Pair| {
         let [horizontal, vertical] = rms_norm(input);
@@ -444,14 +448,14 @@ fn synthetic_hidden(inputs: &[Pair]) -> Pair {
     let rank = first[1] * sigmoid(first[1]);
     let expert_x = f64::midpoint(first[0] * sigmoid(-rank), second[0] * sigmoid(rank));
     let expert_y = f64::midpoint(first[1] * sigmoid(rank / 2.0), second[1] * sigmoid(-rank));
-    let router = softmax([
+    let routing_probabilities = softmax([
         expert_x / 2.0 - expert_y,
         expert_x + expert_y,
         expert_y / 2.0 - expert_x,
     ]);
-    let mut routed = [
+    let mut weighted_experts = [
         (
-            router[0],
+            routing_probabilities[0],
             Expert {
                 gate: expert_x,
                 up: expert_y,
@@ -460,7 +464,7 @@ fn synthetic_hidden(inputs: &[Pair]) -> Pair {
             .output(),
         ),
         (
-            router[1],
+            routing_probabilities[1],
             Expert {
                 gate: expert_y,
                 up: expert_x - expert_y,
@@ -469,7 +473,7 @@ fn synthetic_hidden(inputs: &[Pair]) -> Pair {
             .output(),
         ),
         (
-            router[2],
+            routing_probabilities[2],
             Expert {
                 gate: expert_y - expert_x,
                 up: 2.0 * expert_x,
@@ -478,8 +482,8 @@ fn synthetic_hidden(inputs: &[Pair]) -> Pair {
             .output(),
         ),
     ];
-    routed.sort_by(|left, right| right.0.total_cmp(&left.0));
-    let [(major_weight, major), (minor_weight, minor), _] = routed;
+    weighted_experts.sort_by(|left, right| right.0.total_cmp(&left.0));
+    let [(major_weight, major), (minor_weight, minor), _] = weighted_experts;
     let shared = Expert {
         gate: expert_x + expert_y,
         up: expert_y,
@@ -577,7 +581,7 @@ fn qwen4_reduced_decoder_prefills_decodes_and_restores_a_short_causal_prefix() -
         decoder.ingest(0)?;
     }
     assert!(decoder.evaluate_into(0, &mut output).is_err());
-    assert!(output.is_empty());
+    assert_eq!(output, [] as [f32; 0]);
 
     decoder.reset()?;
     assert!(decoder.evaluate_into(u32::MAX, &mut output).is_err());

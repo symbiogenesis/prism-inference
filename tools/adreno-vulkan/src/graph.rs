@@ -6004,7 +6004,7 @@ impl VulkanBatchedGraphExecutor {
     /// initial state from `replay_state_buf` before running `0..tokens`.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidInput`] for non-128 `ssm_head` geometry or [`Error::ResourceLimit`] on overflow.
+    /// Returns an error for unsupported geometry, invalid buffer ranges or device limits.
     #[expect(
         clippy::too_many_arguments,
         reason = "Encapsulates GDN replay buffer bindings and checkpoint step metadata explicitly."
@@ -6021,26 +6021,8 @@ impl VulkanBatchedGraphExecutor {
         snapshot_step: u32,
         restore_from_replay: bool,
     ) -> Result<(), Error> {
-        if self.geometry.ssm_head != 128 {
-            return Err(Error::InvalidInput(format!(
-                "gdn checkpoint replay requires ssm_head == 128, got {}",
-                self.geometry.ssm_head
-            )));
-        }
-        let v_heads_u32 = u32::try_from(self.geometry.ssm_values)
-            .map_err(|_| Error::ResourceLimit("ssm_values exceed u32".to_owned()))?;
-        let k_heads_u32 = u32::try_from(self.geometry.ssm_keys)
-            .map_err(|_| Error::ResourceLimit("ssm_keys exceed u32".to_owned()))?;
-        let ssm_head_u32 = u32::try_from(self.geometry.ssm_head)
-            .map_err(|_| Error::ResourceLimit("ssm_head exceeds u32".to_owned()))?;
-        let tokens_u32 = u32::try_from(tokens)
-            .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
-        let ssm_f32 = u16::try_from(self.geometry.ssm_head).map_or(1.0_f32, f32::from);
-        let gdn_scale_bits = (1.0_f32 / ssm_f32.sqrt()).to_bits();
-        let grid = checked_grid(&self.device, [ssm_head_u32 / 4, v_heads_u32, 1])?;
-        self.batch_recorder.push_barrier(
-            self.pipelines.gdn_scan_batched_4row_d128_vec4_replay,
-            &[
+        self.record_indexed_gdn_checkpoint_replay(
+            [
                 BufferSpan::whole(matrix_state),
                 BufferSpan::whole(proj_qkv_buf),
                 BufferSpan::whole(proj_alpha_buf),
@@ -6048,15 +6030,50 @@ impl VulkanBatchedGraphExecutor {
                 BufferSpan::whole(batched_out_buf),
                 BufferSpan::whole(replay_state_buf),
             ],
-            &[
-                v_heads_u32,
-                k_heads_u32,
-                ssm_head_u32,
-                gdn_scale_bits,
-                tokens_u32,
-                snapshot_step,
-                u32::from(restore_from_replay),
-            ],
+            tokens,
+            snapshot_step,
+            restore_from_replay,
+        )
+    }
+
+    /// Records the same FP32 verifier replay scan using independent indexed arena ranges.
+    ///
+    /// Bindings are matrix state, QKV, alpha, beta, output and replay matrix, in that order.
+    /// All descriptors are narrowed to the exact shader-accessed ranges before recording;
+    /// disjoint slots may use one backing buffer. The caller retains each slot and its
+    /// generation until submission completes. This experimental recording path does not
+    /// change graph serving placement or imply full-state rollback (including convolution).
+    ///
+    /// # Errors
+    /// Rejects unsupported geometry, overlapping or undersized ranges, invalid physical
+    /// buffer handles or alignment, and workgroups above device limits before recording.
+    pub fn record_indexed_gdn_checkpoint_replay(
+        &mut self,
+        spans: [BufferSpan; 6],
+        tokens: usize,
+        snapshot_step: u32,
+        restore_from_replay: bool,
+    ) -> Result<(), Error> {
+        if self.geometry.ssm_head != 128 {
+            return Err(Error::InvalidInput(format!(
+                "gdn checkpoint replay requires ssm_head == 128, got {}",
+                self.geometry.ssm_head
+            )));
+        }
+        let plan = crate::gdn_replay::GdnReplayPlan::new(
+            spans,
+            self.geometry.ssm_values,
+            self.geometry.ssm_keys,
+            tokens,
+            snapshot_step,
+            restore_from_replay,
+        )?;
+        self.device.validate_buffer_spans(&plan.spans)?;
+        let grid = checked_grid(&self.device, plan.grid)?;
+        self.batch_recorder.push_barrier(
+            self.pipelines.gdn_scan_batched_4row_d128_vec4_replay,
+            &plan.spans,
+            &plan.push,
             grid,
         );
         Ok(())

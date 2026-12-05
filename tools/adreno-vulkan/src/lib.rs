@@ -17,6 +17,7 @@ pub mod attention;
 )]
 pub mod device;
 pub mod executor;
+mod gdn_replay;
 pub mod graph;
 pub mod spirv;
 

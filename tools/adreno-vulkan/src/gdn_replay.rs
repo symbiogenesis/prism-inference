@@ -158,6 +158,72 @@ mod tests {
         Ok(())
     }
 
+    // The actual k=4 graph stores the last three raw projected rows in
+    // tap-major order. Derive the accepted history from the original input,
+    // not the candidate's overwritten post-SiLU QKV storage.
+    fn history_after_prefix(initial: &[f32], projection: &[f32], channels: usize) -> Vec<f32> {
+        assert_eq!(initial.len(), 3 * channels);
+        assert!(projection.len().is_multiple_of(channels));
+        initial
+            .iter()
+            .chain(projection)
+            .skip(projection.len())
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn tap_major_history_tracks_every_accepted_prefix() {
+        let initial = [1.0, -1.0, 2.0, -2.0, 3.0, -3.0];
+        let projected = [4.0, -4.0, 5.0, -5.0, 6.0, -6.0, 7.0, -7.0];
+        let expected = [
+            [1.0, -1.0, 2.0, -2.0, 3.0, -3.0],
+            [2.0, -2.0, 3.0, -3.0, 4.0, -4.0],
+            [3.0, -3.0, 4.0, -4.0, 5.0, -5.0],
+            [4.0, -4.0, 5.0, -5.0, 6.0, -6.0],
+            [5.0, -5.0, 6.0, -6.0, 7.0, -7.0],
+        ];
+        for (accepted, history) in expected.iter().enumerate() {
+            assert_eq!(
+                history_after_prefix(&initial, &projected[..2 * accepted], 2)
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>(),
+                history.map(f32::to_bits),
+            );
+        }
+    }
+
+    // Admit exactly the graph's projected rows and history for this dispatch.
+    // The writes and command submission are synchronous in the physical control.
+    fn prepare_conv(
+        device: &crate::device::AdrenoVulkanDevice,
+        batch: &mut crate::device::CommandBatchRecorder,
+        pipeline: crate::device::PipelineId,
+        slots: [BufferSpan; 3],
+        raw_projection: &[f32],
+    ) -> Result<(), Error> {
+        const CHANNELS: u32 = 4 * 128;
+        let channels = usize::try_from(CHANNELS)
+            .map_err(|_| Error::InvalidInput("test channel count overflow".to_owned()))?;
+        assert!(!raw_projection.is_empty());
+        assert!(raw_projection.len().is_multiple_of(channels));
+        let tokens = u32::try_from(raw_projection.len() / channels)
+            .map_err(|_| Error::InvalidInput("test token count overflow".to_owned()))?;
+        let qkv_bytes = u64::from(tokens) * u64::from(CHANNELS) * 4;
+        let [qkv, history, weight] = slots;
+        let bindings = [qkv.subspan(0, qkv_bytes)?, history, weight];
+        device.validate_buffer_spans(&bindings)?;
+        device.write_buffer_f32_at(qkv.buffer, qkv.offset, raw_projection)?;
+        batch.push_barrier(
+            pipeline,
+            &bindings,
+            &[CHANNELS, tokens, 2, 1.0e-6_f32.to_bits()],
+            [4, 1, 1],
+        );
+        Ok(())
+    }
+
     fn read_bits(
         device: &crate::device::AdrenoVulkanDevice,
         span: BufferSpan,
@@ -185,21 +251,42 @@ mod tests {
         const TOKENS: usize = 5;
         const V_HEADS: usize = 2;
         const K_HEADS: usize = 1;
+        const CHANNELS: usize = (2 * K_HEADS + V_HEADS) * 128;
+        const CONV_WORDS: usize = 3 * CHANNELS;
+        const CONV_BYTES: u64 = 3 * 4 * 128 * 4;
         const MATRIX_WORDS: usize = V_HEADS * 128 * 128;
         const MATRIX_BYTES: u64 = 2 * 128 * 128 * 4;
 
         let mut device = AdrenoVulkanDevice::open()?;
+        let use_subgroup = device.capabilities().wave64_subgroup_shuffle;
         let candidate = device.create_compute_pipeline(
-            &spirv::gdn_scan_batched_4row_d128_vec4_replay_f32_with_subgroup(false),
+            &spirv::gdn_scan_batched_4row_d128_vec4_replay_f32_with_subgroup(use_subgroup),
             6,
             7,
         )?;
         let control = device.create_compute_pipeline(
-            &spirv::gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(false),
+            &spirv::gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(use_subgroup),
             5,
             5,
         )?;
-        let arena = BufferSpan::whole(device.create_storage_buffer(4 * MATRIX_BYTES)?);
+        let conv = device.create_compute_pipeline(
+            &spirv::conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_with_subgroup(
+                use_subgroup,
+            ),
+            3,
+            4,
+        )?;
+        // Conv and recurrent matrix state share the arena, but each descriptor
+        // owns only its exact bytes. Slot stride preserves the matrix alignment.
+        let arena = BufferSpan::whole(device.create_storage_buffer(6 * MATRIX_BYTES)?);
+        let histories = [
+            arena.subspan(4 * MATRIX_BYTES, CONV_BYTES)?,
+            arena.subspan(5 * MATRIX_BYTES, CONV_BYTES)?,
+        ];
+        let reference_history =
+            BufferSpan::whole(device.create_storage_buffer(CONV_BYTES)?).subspan(0, CONV_BYTES)?;
+        let weights = BufferSpan::whole(device.create_storage_buffer(4 * 4 * 128 * 4)?);
+        device.write_buffer_f32(weights.buffer, &[0.0625; 4 * CHANNELS])?;
         let slots = [
             arena.subspan(0, MATRIX_BYTES)?,
             arena.subspan(MATRIX_BYTES, MATRIX_BYTES)?,
@@ -220,7 +307,13 @@ mod tests {
                 Ok((f32::from(v) - 20.0) / 128.0)
             })
             .collect::<Result<_, _>>()?;
-        device.write_buffer_f32(qkv.buffer, &projection)?;
+        let branch_projection: Vec<_> = projection
+            .iter()
+            .rev()
+            .take(2 * CHANNELS)
+            .map(|&value| -value)
+            .collect();
+        let initial_history = [vec![0.03125_f32; CONV_WORDS], vec![-0.0625_f32; CONV_WORDS]];
         device.write_buffer_f32(alpha.buffer, &[0.875; TOKENS * V_HEADS])?;
         device.write_buffer_f32(beta.buffer, &[0.125; TOKENS * V_HEADS])?;
         let initial = [
@@ -233,7 +326,7 @@ mod tests {
             let other = 1 - owner;
             let active = [slots[owner], qkv, alpha, beta, output, slots[owner + 2]];
             let isolated = [reference, qkv, alpha, beta, output, slots[owner + 2]];
-            for accepted in 1..=TOKENS {
+            for accepted in 0..=TOKENS {
                 for (index, slot) in slots.into_iter().enumerate() {
                     let bytes = if index < 2 {
                         &initial[index]
@@ -242,15 +335,44 @@ mod tests {
                     };
                     device.write_buffer_f32_at(slot.buffer, slot.offset, bytes)?;
                 }
+                for (index, slot) in histories.into_iter().enumerate() {
+                    device.write_buffer_f32_at(
+                        slot.buffer,
+                        slot.offset,
+                        &initial_history[index],
+                    )?;
+                }
+                let other_history = read_bits(&device, histories[other])?;
                 let other_live = read_bits(&device, slots[other])?;
                 let other_replay = read_bits(&device, slots[other + 2])?;
                 device.write_buffer_f32(reference.buffer, &initial[owner])?;
-                let step = u32::try_from(accepted - 1)
+                device.write_buffer_f32(reference_history.buffer, &initial_history[owner])?;
+                let step = u32::try_from(accepted.saturating_sub(1))
                     .map_err(|_| Error::InvalidInput("test step overflow".to_owned()))?;
                 let trial = GdnReplayPlan::new(active, V_HEADS, K_HEADS, TOKENS, step, false)?;
                 let mut batch = CommandBatchRecorder::new();
-                batch.push_barrier(candidate, &trial.spans, &trial.push, trial.grid);
+                prepare_conv(
+                    &device,
+                    &mut batch,
+                    conv,
+                    [qkv, histories[owner], weights],
+                    &projection,
+                )?;
+                if accepted == 0 {
+                    // With no committed rows the replay matrix is just the original state.
+                    device.copy_buffer_bytes(
+                        slots[owner].buffer,
+                        slots[owner].offset,
+                        slots[owner + 2].buffer,
+                        slots[owner + 2].offset,
+                        MATRIX_BYTES,
+                    )?;
+                    batch.push_barrier(control, &trial.spans[..5], &trial.push[..5], trial.grid);
+                } else {
+                    batch.push_barrier(candidate, &trial.spans, &trial.push, trial.grid);
+                }
                 device.submit_compute_batch(&batch)?;
+                let provisional_history = read_bits(&device, histories[owner])?;
                 let provisional = read_bits(&device, slots[owner])?;
                 let captured = read_bits(&device, slots[owner + 2])?;
                 let trial_output = read_bits(&device, trial.spans[4])?;
@@ -258,35 +380,91 @@ mod tests {
                 // Compare the entire provisional tile with the ordinary isolated scan.
                 let full = GdnReplayPlan::new(isolated, V_HEADS, K_HEADS, TOKENS, 0, false)?;
                 let mut batch = CommandBatchRecorder::new();
+                prepare_conv(
+                    &device,
+                    &mut batch,
+                    conv,
+                    [qkv, reference_history, weights],
+                    &projection,
+                )?;
                 batch.push_barrier(control, &full.spans[..5], &full.push[..5], full.grid);
                 device.submit_compute_batch(&batch)?;
                 assert_eq!(read_bits(&device, reference)?, provisional);
                 assert_eq!(read_bits(&device, full.spans[4])?, trial_output);
+                assert_eq!(read_bits(&device, reference_history)?, provisional_history);
 
                 // Independently stop at the accepted prefix, without running rejected rows.
                 device.write_buffer_f32(reference.buffer, &initial[owner])?;
-                let prefix = GdnReplayPlan::new(isolated, V_HEADS, K_HEADS, accepted, 0, false)?;
-                let mut batch = CommandBatchRecorder::new();
-                batch.push_barrier(control, &prefix.spans[..5], &prefix.push[..5], prefix.grid);
-                device.submit_compute_batch(&batch)?;
+                device.write_buffer_f32(reference_history.buffer, &initial_history[owner])?;
+                let accepted_projection = &projection[..accepted * CHANNELS];
+                if accepted != 0 {
+                    let prefix =
+                        GdnReplayPlan::new(isolated, V_HEADS, K_HEADS, accepted, 0, false)?;
+                    let mut batch = CommandBatchRecorder::new();
+                    prepare_conv(
+                        &device,
+                        &mut batch,
+                        conv,
+                        [qkv, reference_history, weights],
+                        accepted_projection,
+                    )?;
+                    batch.push_barrier(control, &prefix.spans[..5], &prefix.push[..5], prefix.grid);
+                    device.submit_compute_batch(&batch)?;
+                    let prefix_output = read_bits(&device, prefix.spans[4])?;
+                    assert_eq!(prefix_output, trial_output[..prefix_output.len()]);
+                }
                 assert_eq!(read_bits(&device, reference)?, captured);
-                let prefix_output = read_bits(&device, prefix.spans[4])?;
-                assert_eq!(prefix_output, trial_output[..prefix_output.len()]);
+                let accepted_history =
+                    history_after_prefix(&initial_history[owner], accepted_projection, CHANNELS);
+                assert_eq!(
+                    read_bits(&device, reference_history)?,
+                    accepted_history
+                        .iter()
+                        .copied()
+                        .map(f32::to_bits)
+                        .collect::<Vec<_>>(),
+                );
+                // Restore that exact raw history; retaining the full tile's final
+                // convolution taps would corrupt the divergent branch.
+                device.write_buffer_f32_at(
+                    histories[owner].buffer,
+                    histories[owner].offset,
+                    &accepted_history,
+                )?;
 
-                // Reusing the beginning of the projection fixture as a new branch
-                // starts from captured state rather than the rejected full suffix.
+                // A different raw projection starts from the restored conv history
+                // and captured matrix rather than the rejected full suffix.
                 let replay = GdnReplayPlan::new(active, V_HEADS, K_HEADS, 2, 0, true)?;
                 let mut batch = CommandBatchRecorder::new();
+                prepare_conv(
+                    &device,
+                    &mut batch,
+                    conv,
+                    [qkv, histories[owner], weights],
+                    &branch_projection,
+                )?;
                 batch.push_barrier(candidate, &replay.spans, &replay.push, replay.grid);
                 device.submit_compute_batch(&batch)?;
                 let branch_output = read_bits(&device, replay.spans[4])?;
                 let branch_state = read_bits(&device, slots[owner])?;
                 let branch = GdnReplayPlan::new(isolated, V_HEADS, K_HEADS, 2, 0, false)?;
                 let mut batch = CommandBatchRecorder::new();
+                prepare_conv(
+                    &device,
+                    &mut batch,
+                    conv,
+                    [qkv, reference_history, weights],
+                    &branch_projection,
+                )?;
                 batch.push_barrier(control, &branch.spans[..5], &branch.push[..5], branch.grid);
                 device.submit_compute_batch(&batch)?;
                 assert_eq!(read_bits(&device, reference)?, branch_state);
                 assert_eq!(read_bits(&device, branch.spans[4])?, branch_output);
+                assert_eq!(
+                    read_bits(&device, histories[owner])?,
+                    read_bits(&device, reference_history)?
+                );
+                assert_eq!(read_bits(&device, histories[other])?, other_history);
                 assert_eq!(read_bits(&device, slots[owner + 2])?, captured);
                 assert_eq!(read_bits(&device, slots[other])?, other_live);
                 assert_eq!(read_bits(&device, slots[other + 2])?, other_replay);

@@ -2683,23 +2683,42 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
         )?;
         write_u32_le(working, ops_base + 4, keep_vtcm.bits());
 
-        write_member_descriptors(
-            working,
-            ti + 3,
-            weight_bis[1],
-            first_tensor_desc + 3 * 56,
-            ops_base + 232,
-            hidden,
-            ffn_dim,
-            weight_offsets[1],
-            layout(hidden, ffn_dim).weights,
-            act_offset,
-            up_out_offset,
-            up_handle.hvx_params,
-            up_handle.hvx_workers,
-            abi_version,
-        )?;
-        write_u32_le(working, ops_base + 232 + 4, keep_vtcm.bits());
+        let up_tensor_desc = first_tensor_desc + 3 * 56;
+        let up_op_desc = ops_base + 232;
+        if up_handle.hvx_params == gate_handle.hvx_params
+            && up_handle.hvx_workers == gate_handle.hvx_workers
+        {
+            copy_member_descriptors(
+                working,
+                first_tensor_desc,
+                ops_base,
+                up_tensor_desc,
+                up_op_desc,
+                ti + 3,
+                weight_bis[1],
+                weight_offsets[1],
+                act_offset,
+                up_out_offset,
+            )?;
+        } else {
+            write_member_descriptors(
+                working,
+                ti + 3,
+                weight_bis[1],
+                up_tensor_desc,
+                up_op_desc,
+                hidden,
+                ffn_dim,
+                weight_offsets[1],
+                layout(hidden, ffn_dim).weights,
+                act_offset,
+                up_out_offset,
+                up_handle.hvx_params,
+                up_handle.hvx_workers,
+                abi_version,
+            )?;
+        }
+        write_u32_le(working, up_op_desc + 4, keep_vtcm.bits());
 
         // Op 2: GluSwiglu (ti 6, 7 -> 8).
         for (index, buf_off) in [
@@ -3478,6 +3497,70 @@ mod tests {
             .is_err()
         );
         assert!(image.iter().all(|&byte| byte == 0xa5));
+        Ok(())
+    }
+
+    #[test]
+    fn full_chain_reuses_matching_up_geometry_with_its_own_arena() -> Result<(), Error> {
+        let mut registry = NativeQ2WeightRegistry::new(16_384)?;
+        let gate = registry
+            .prepare_validated(128, 128, 4608)?
+            .ok_or(Error::Contract)?;
+        let mut up = registry
+            .prepare_validated(128, 128, 4608)?
+            .ok_or(Error::Contract)?;
+        up.arena_index = 1;
+        let profile = crate::HtpArchProfile::v81();
+        let abi = crate::HtpAbiVersion::V1GenieX010;
+        let activation = [1.0_f32; 128];
+        let mut image = vec![0_u8; 32_768 + 16_384];
+        let extra = [HtpBufferDesc {
+            base: 0x2000_0000,
+            size: 16_384,
+            fd: 8,
+        }];
+        let layout = image_ffn_full_chain_resident_batch(
+            profile,
+            abi,
+            &mut image,
+            0x1000_0000,
+            7,
+            32_768,
+            &extra,
+            [&gate, &up, &gate],
+            &FfnChainInputs::new(&gate, [&activation], [None], None)?,
+            None,
+        )?;
+        assert_eq!(layout.n_bufs, 2);
+        let up_tensors = 2 * 24 + 3 * 56;
+        let up_op = 2 * 24 + 12 * 56 + 232;
+        let mut independently_written = [0_u8; 3 * 56 + 232];
+        write_member_descriptors(
+            &mut independently_written,
+            3,
+            1,
+            0,
+            3 * 56,
+            128,
+            128,
+            up.range.start,
+            4608,
+            4096,
+            4096 + 2 * 512,
+            up.hvx_params,
+            up.hvx_workers,
+            abi,
+        )?;
+        write_u32_le(
+            &mut independently_written,
+            3 * 56 + 4,
+            crate::HtpOpPassFlags::KEEP_DST_IN_VTCM.bits(),
+        );
+        assert_eq!(
+            image[up_tensors..up_tensors + 3 * 56],
+            independently_written[..3 * 56]
+        );
+        assert_eq!(image[up_op..up_op + 232], independently_written[3 * 56..]);
         Ok(())
     }
 

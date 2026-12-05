@@ -2051,9 +2051,11 @@ pub(super) fn attend_tile_with_scratch(
                 std::array::from_fn(|_| None);
             let mut rem_ordered = &tile_scratch.schedule.ordered[..total_items];
             let mut rem_out = &mut tile_scratch.kv_major_outputs[..total_out_elems];
-            let worker_scores = scores
-                .chunks_exact_mut(worker_score_len)
-                .chain(tile_scratch.worker_scores.chunks_exact_mut(worker_score_len));
+            let worker_scores = scores.chunks_exact_mut(worker_score_len).chain(
+                tile_scratch
+                    .worker_scores
+                    .chunks_exact_mut(worker_score_len),
+            );
             for (worker, (task, score_chunk)) in tasks[..used_workers]
                 .iter_mut()
                 .zip(worker_scores)

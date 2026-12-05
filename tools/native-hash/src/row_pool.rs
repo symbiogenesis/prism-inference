@@ -139,12 +139,6 @@ impl<F> Drop for ScopeGuard<'_, '_, F> {
     }
 }
 
-fn all_workers_done(shared: &Shared, background_workers: usize, generation: u64) -> bool {
-    shared.worker_done[..background_workers]
-        .iter()
-        .all(|done| done.load(Ordering::Acquire) == generation)
-}
-
 fn wait_for_workers<W: FnMut()>(
     shared: &Shared,
     background_workers: usize,
@@ -152,8 +146,20 @@ fn wait_for_workers<W: FnMut()>(
     mut on_wait: W,
     use_timeout: bool,
 ) {
+    // The dispatch lock excludes the next generation throughout this join.
+    // Each successful acquire is final, including across sleeps and callbacks.
+    let mut pending = &shared.worker_done[..background_workers];
+    let mut all_done = || {
+        while let Some((done, rest)) = pending.split_first() {
+            if done.load(Ordering::Acquire) != generation {
+                return false;
+            }
+            pending = rest;
+        }
+        true
+    };
     let mut spins = 0_u32;
-    while !all_workers_done(shared, background_workers, generation) {
+    while !all_done() {
         if spins < SPIN_ITERATIONS {
             if use_timeout && spins.trailing_zeros() >= 8 {
                 on_wait();
@@ -164,7 +170,7 @@ fn wait_for_workers<W: FnMut()>(
         }
         if use_timeout {
             on_wait();
-            if all_workers_done(shared, background_workers, generation) {
+            if all_done() {
                 break;
             }
         }
@@ -174,7 +180,7 @@ fn wait_for_workers<W: FnMut()>(
             .unwrap_or_else(PoisonError::into_inner);
         shared.caller_sleeping.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
-        if all_workers_done(shared, background_workers, generation) {
+        if all_done() {
             shared.caller_sleeping.store(false, Ordering::Release);
             drop(guard);
             break;
@@ -186,7 +192,7 @@ fn wait_for_workers<W: FnMut()>(
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         } else {
-            while !all_workers_done(shared, background_workers, generation) {
+            while !all_done() {
                 guard = shared
                     .done_cv
                     .wait(guard)

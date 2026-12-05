@@ -16983,6 +16983,17 @@ pub fn kv_append_batched_f16() -> Vec<u32> {
 
 const VOCAB_ARGMAX_WG_X: u32 = 256;
 
+fn emit_argmax_ordered_bits(b: &mut ShaderBuilder, bits: u32) -> u32 {
+    // Integer ordering preserves subnormals even when the GPU flushes FP32 operands.
+    // In this mapping both signed zeros have the same key.
+    let sign = b.const_u32(0x8000_0000);
+    let zero = b.const_u32(0);
+    let negative = b.u_ge(bits, sign);
+    let reversed = b.usub(zero, bits);
+    let positive = b.uor(bits, sign);
+    b.select(b.u32_t, negative, reversed, positive)
+}
+
 fn emit_argmax_pair_merge(
     b: &mut ShaderBuilder,
     cur_val: u32,
@@ -16992,12 +17003,14 @@ fn emit_argmax_pair_merge(
     cand_idx: u32,
     cand_nf: u32,
 ) -> (u32, u32, u32) {
-    let gt = b.f_gt(cand_val, cur_val);
-    let eq = b.f_eq(cand_val, cur_val);
+    let current = emit_argmax_ordered_bits(b, cur_val);
+    let candidate = emit_argmax_ordered_bits(b, cand_val);
+    let gt = b.u_lt(current, candidate);
+    let eq = b.u_eq(current, candidate);
     let idx_lt = b.u_lt(cand_idx, cur_idx);
     let tie_win = b.logical_and(eq, idx_lt);
     let take_cand = b.logical_or(gt, tie_win);
-    let next_val = b.select(b.f32_t, take_cand, cand_val, cur_val);
+    let next_val = b.select(b.u32_t, take_cand, cand_val, cur_val);
     let next_idx = b.select(b.u32_t, take_cand, cand_idx, cur_idx);
     let next_nf = b.uor(cur_nf, cand_nf);
     (next_val, next_idx, next_nf)
@@ -17018,7 +17031,7 @@ fn emit_argmax_wg256_store(
     let c3 = b.const_u32(3);
 
     if b.uses_subgroup_shuffle() {
-        let smem_val = b.workgroup_f32_array(4);
+        let smem_val = b.workgroup_u32_array(4);
         let smem_idx = b.workgroup_u32_array(4);
         let smem_nf = b.workgroup_u32_array(4);
         let c6 = b.const_u32(6);
@@ -17028,7 +17041,7 @@ fn emit_argmax_wg256_store(
         let mut cur_idx = init_idx;
         let mut cur_nf = init_nf;
         for mask in [32_u32, 16, 8, 4, 2, 1] {
-            let other_val = b.subgroup_shuffle_xor(b.f32_t, cur_val, mask);
+            let other_val = b.subgroup_shuffle_xor(b.u32_t, cur_val, mask);
             let other_idx = b.subgroup_shuffle_xor(b.u32_t, cur_idx, mask);
             let other_nf = b.subgroup_shuffle_xor(b.u32_t, cur_nf, mask);
             (cur_val, cur_idx, cur_nf) =
@@ -17038,7 +17051,7 @@ fn emit_argmax_wg256_store(
         let wave = b.ushr(lid, c6);
         let is_lane0 = b.u_eq(lane, c0);
         b.emit_if(is_lane0, |b| {
-            b.store_wg_f32(smem_val, wave, cur_val);
+            b.store_wg_u32(smem_val, wave, cur_val);
             b.store_wg_u32(smem_idx, wave, cur_idx);
             b.store_wg_u32(smem_nf, wave, cur_nf);
         });
@@ -17046,30 +17059,29 @@ fn emit_argmax_wg256_store(
 
         let is_t0 = b.u_eq(lid, c0);
         b.emit_if(is_t0, |b| {
-            let mut wave_val = b.load_wg_f32(smem_val, c0);
+            let mut wave_val = b.load_wg_u32(smem_val, c0);
             let mut wave_idx = b.load_wg_u32(smem_idx, c0);
             let mut wave_nf = b.load_wg_u32(smem_nf, c0);
             for w in 1_u32..4 {
                 let wc = b.const_u32(w);
-                let cv = b.load_wg_f32(smem_val, wc);
+                let cv = b.load_wg_u32(smem_val, wc);
                 let ci = b.load_wg_u32(smem_idx, wc);
                 let cn = b.load_wg_u32(smem_nf, wc);
                 (wave_val, wave_idx, wave_nf) =
                     emit_argmax_pair_merge(b, wave_val, wave_idx, wave_nf, cv, ci, cn);
             }
-            let val_bits = b.bitcast(b.u32_t, wave_val);
             let out_base = b.umul(wg_idx, c3);
             let out_i = b.uadd(out_base, c1);
             let out_n = b.uadd(out_base, c2);
-            b.store_sb_u32(out_buf, out_base, val_bits);
+            b.store_sb_u32(out_buf, out_base, wave_val);
             b.store_sb_u32(out_buf, out_i, wave_idx);
             b.store_sb_u32(out_buf, out_n, wave_nf);
         });
     } else {
-        let smem_val = b.workgroup_f32_array(VOCAB_ARGMAX_WG_X);
+        let smem_val = b.workgroup_u32_array(VOCAB_ARGMAX_WG_X);
         let smem_idx = b.workgroup_u32_array(VOCAB_ARGMAX_WG_X);
         let smem_nf = b.workgroup_u32_array(VOCAB_ARGMAX_WG_X);
-        b.store_wg_f32(smem_val, lid, init_val);
+        b.store_wg_u32(smem_val, lid, init_val);
         b.store_wg_u32(smem_idx, lid, init_idx);
         b.store_wg_u32(smem_nf, lid, init_nf);
         b.workgroup_barrier();
@@ -17079,14 +17091,14 @@ fn emit_argmax_wg256_store(
             let active = b.u_lt(lid, sc);
             b.emit_if(active, |b| {
                 let other = b.uadd(lid, sc);
-                let v0 = b.load_wg_f32(smem_val, lid);
+                let v0 = b.load_wg_u32(smem_val, lid);
                 let i0 = b.load_wg_u32(smem_idx, lid);
                 let n0 = b.load_wg_u32(smem_nf, lid);
-                let v1 = b.load_wg_f32(smem_val, other);
+                let v1 = b.load_wg_u32(smem_val, other);
                 let i1 = b.load_wg_u32(smem_idx, other);
                 let n1 = b.load_wg_u32(smem_nf, other);
                 let (nv, ni, nn) = emit_argmax_pair_merge(b, v0, i0, n0, v1, i1, n1);
-                b.store_wg_f32(smem_val, lid, nv);
+                b.store_wg_u32(smem_val, lid, nv);
                 b.store_wg_u32(smem_idx, lid, ni);
                 b.store_wg_u32(smem_nf, lid, nn);
             });
@@ -17094,14 +17106,13 @@ fn emit_argmax_wg256_store(
         }
         let is_t0 = b.u_eq(lid, c0);
         b.emit_if(is_t0, |b| {
-            let fv = b.load_wg_f32(smem_val, c0);
+            let fv = b.load_wg_u32(smem_val, c0);
             let fi = b.load_wg_u32(smem_idx, c0);
             let fnf = b.load_wg_u32(smem_nf, c0);
-            let val_bits = b.bitcast(b.u32_t, fv);
             let out_base = b.umul(wg_idx, c3);
             let out_i = b.uadd(out_base, c1);
             let out_n = b.uadd(out_base, c2);
-            b.store_sb_u32(out_buf, out_base, val_bits);
+            b.store_sb_u32(out_buf, out_base, fv);
             b.store_sb_u32(out_buf, out_i, fi);
             b.store_sb_u32(out_buf, out_n, fnf);
         });
@@ -17139,13 +17150,12 @@ pub fn vocab_argmax_stage1_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32>
     let c1 = b.const_u32(1);
     let exp_mask = b.const_u32(0x7F80_0000);
     let neg_inf_bits = b.const_u32(0xFF80_0000);
-    let neg_inf = b.bitcast(b.f32_t, neg_inf_bits);
     let sentinel_idx = b.const_u32(u32::MAX);
 
-    let val_var = b.local_f32_var();
+    let val_var = b.local_u32_var();
     let idx_var = b.local_u32_var();
     let nf_var = b.local_u32_var();
-    b.store_var(val_var, neg_inf);
+    b.store_var(val_var, neg_inf_bits);
     b.store_var(idx_var, sentinel_idx);
     b.store_var(nf_var, c0);
 
@@ -17155,13 +17165,12 @@ pub fn vocab_argmax_stage1_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32>
         let exp_bits = b.uand(raw_bits, exp_mask);
         let is_nf = b.u_eq(exp_bits, exp_mask);
         let nf_u32 = b.select(b.u32_t, is_nf, c1, c0);
-        let fval = b.bitcast(b.f32_t, raw_bits);
-        b.store_var(val_var, fval);
+        b.store_var(val_var, raw_bits);
         b.store_var(idx_var, gid);
         b.store_var(nf_var, nf_u32);
     });
 
-    let init_val = b.load_var_f32(val_var);
+    let init_val = b.load_var_u32(val_var);
     let init_idx = b.load_var_u32(idx_var);
     let init_nf = b.load_var_u32(nf_var);
     emit_argmax_wg256_store(&mut b, partials_buf, wid, lid, init_val, init_idx, init_nf);
@@ -17198,13 +17207,12 @@ pub fn vocab_argmax_stage2_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32>
     let c3 = b.const_u32(3);
     let c256 = b.const_u32(VOCAB_ARGMAX_WG_X);
     let neg_inf_bits = b.const_u32(0xFF80_0000);
-    let neg_inf = b.bitcast(b.f32_t, neg_inf_bits);
     let sentinel_idx = b.const_u32(u32::MAX);
 
-    let val_var = b.local_f32_var();
+    let val_var = b.local_u32_var();
     let idx_var = b.local_u32_var();
     let nf_var = b.local_u32_var();
-    b.store_var(val_var, neg_inf);
+    b.store_var(val_var, neg_inf_bits);
     b.store_var(idx_var, sentinel_idx);
     b.store_var(nf_var, c0);
 
@@ -17212,11 +17220,10 @@ pub fn vocab_argmax_stage2_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32>
         let p_base = b.umul(p, c3);
         let p_i = b.uadd(p_base, c1);
         let p_n = b.uadd(p_base, c2);
-        let c_bits = b.load_sb_u32(partials_buf, p_base);
-        let cv = b.bitcast(b.f32_t, c_bits);
+        let cv = b.load_sb_u32(partials_buf, p_base);
         let ci = b.load_sb_u32(partials_buf, p_i);
         let cn = b.load_sb_u32(partials_buf, p_n);
-        let pv = b.load_var_f32(val_var);
+        let pv = b.load_var_u32(val_var);
         let pi = b.load_var_u32(idx_var);
         let pn = b.load_var_u32(nf_var);
         let (nv, ni, nn) = emit_argmax_pair_merge(b, pv, pi, pn, cv, ci, cn);
@@ -17225,7 +17232,7 @@ pub fn vocab_argmax_stage2_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32>
         b.store_var(nf_var, nn);
     });
 
-    let init_val = b.load_var_f32(val_var);
+    let init_val = b.load_var_u32(val_var);
     let init_idx = b.load_var_u32(idx_var);
     let init_nf = b.load_var_u32(nf_var);
     emit_argmax_wg256_store(&mut b, out_buf, c0, lid, init_val, init_idx, init_nf);
@@ -21250,6 +21257,22 @@ mod tests {
             workgroup_vec4_array_len(&gdn_scan_batched_4row_d128_vec4_f32_with_subgroup(true)),
             Some(256)
         );
+    }
+
+    #[test]
+    fn vocab_argmax_orders_raw_float_encodings_as_integers() {
+        for module in [
+            vocab_argmax_stage1_with_subgroup(false),
+            vocab_argmax_stage1_with_subgroup(true),
+            vocab_argmax_stage2_with_subgroup(false),
+            vocab_argmax_stage2_with_subgroup(true),
+        ] {
+            assert_eq!(count_opcode(&module, spirv::Op::FOrdEqual), 0);
+            assert_eq!(count_opcode(&module, spirv::Op::FOrdGreaterThan), 0);
+            assert_eq!(count_opcode(&module, spirv::Op::Bitcast), 0);
+            assert!(count_opcode(&module, spirv::Op::ULessThan) > 0);
+            assert!(count_opcode(&module, spirv::Op::ISub) > 0);
+        }
     }
 
     fn count_opcode(words: &[u32], target_op: spirv::Op) -> usize {

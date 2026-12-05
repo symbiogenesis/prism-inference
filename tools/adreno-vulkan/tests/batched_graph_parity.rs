@@ -3560,6 +3560,24 @@ fn live_gpu_vocab_argmax_matches_cpu_greedy_and_rejects_nonfinite() -> TestResul
         assert_eq!(u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]), 0);
         assert_eq!(u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]), 73);
 
+        // Compare literal encodings across workgroups, including values a floating-point
+        // comparison could flush and tie with zero on some drivers.
+        for (first, second) in [
+            (0x8000_0000, 0x0000_0001),
+            (0x0000_0001, 0x0000_0002),
+            (0x8000_0002, 0x8000_0001),
+        ] {
+            let mut words = vec![(-5.0_f32).to_bits(); 512];
+            words[73] = first;
+            words[301] = second;
+            dev.write_buffer_u32(b_logits, &words)?;
+            dev.submit_compute_batch(&rec)?;
+            dev.read_buffer_bytes(b_out, &mut raw)?;
+            assert_eq!(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]), second);
+            assert_eq!(u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]), 301);
+            assert_eq!(u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]), 0);
+        }
+
         // Verify all-negative including -f32::MAX works cleanly.
         let mut extreme_neg = vec![f32::MIN; 257];
         extreme_neg[256] = -1e38_f32;

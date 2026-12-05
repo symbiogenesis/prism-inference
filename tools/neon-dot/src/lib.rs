@@ -3618,7 +3618,7 @@ mod tests {
         let key: [f32; 128] = std::array::from_fn(|i| sample(i + 17));
         let query: [f32; 128] = std::array::from_fn(|i| sample(i * 3 + 31));
         let values: [f32; 16] = std::array::from_fn(|i| sample(i + 49));
-        let previous: Vec<_> = (0..16 * 128 + 1).map(sample).collect();
+        let previous: Vec<_> = (0..=16 * 128).map(sample).collect();
         let previous = &previous[1..];
         let mut states = vec![f32::NAN; previous.len() + 2];
         let mut outputs = [f32::NAN; 16];

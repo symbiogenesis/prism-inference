@@ -32,6 +32,10 @@ pub struct PrefillStageTicket {
     microbatch: usize,
     start: usize,
     end: usize,
+    layer_start: usize,
+    layer_end: usize,
+    byte_start: usize,
+    byte_end: usize,
 }
 
 impl PrefillStageTicket {
@@ -53,11 +57,43 @@ impl PrefillStageTicket {
         self.start..self.end
     }
 
+    /// Exact contiguous graph-layer range this stage owns.
+    #[must_use]
+    pub const fn layer_range(self) -> std::ops::Range<usize> {
+        self.layer_start..self.layer_end
+    }
+
+    /// Exact live F32 payload within the combined two-bank arena, excluding
+    /// unused capacity in the terminal tail.
+    #[must_use]
+    pub const fn activation_byte_range(self) -> std::ops::Range<usize> {
+        self.byte_start..self.byte_end
+    }
+
     /// Alternating activation bank; adjacent microbatches cannot alias.
     #[must_use]
     pub const fn bank(self) -> usize {
         self.microbatch % 2
     }
+}
+
+/// Outcome from a separately verified terminal stage completion.
+///
+/// Counts describe the actual work and live handoff extent, not reserved bank
+/// capacity. This structure is not a device fence or evidence of completion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrefillStageOutcome {
+    /// Stage claims successful completion.
+    Completed {
+        /// Number of causal token rows processed.
+        tokens: usize,
+        /// Number of contiguous layers processed.
+        layers: usize,
+        /// Byte extent of the live activation payload transferred or consumed.
+        activation_bytes: usize,
+    },
+    /// Terminal failure (including a partial device execution).
+    Failed,
 }
 
 /// Request settlement; only the final three states have no outstanding leases.
@@ -106,6 +142,7 @@ pub struct OverlappedPrefill {
     schedule: HybridPrefillSchedule,
     generation: u64,
     bank_bytes: usize,
+    row_bytes: usize,
     next_step: usize,
     pending: [Option<PrefillStageTicket>; 2],
     terminal_failure: bool,
@@ -140,9 +177,11 @@ impl OverlappedPrefill {
         {
             return Err(invalid("invalid overlap generation or causal token range"));
         }
+        let row_bytes = hidden_width
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| invalid("activation row byte overflow"))?;
         let bank_bytes = tile_tokens
-            .checked_mul(hidden_width)
-            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .checked_mul(row_bytes)
             .filter(|&n| n != 0)
             .ok_or_else(|| invalid("activation bank byte overflow"))?;
         if bank_bytes
@@ -167,6 +206,7 @@ impl OverlappedPrefill {
             schedule,
             generation,
             bank_bytes,
+            row_bytes,
             next_step: 0,
             pending: [None; 2],
             terminal_failure: false,
@@ -218,12 +258,25 @@ impl OverlappedPrefill {
             ));
         }
         let step = &self.schedule.steps[self.next_step];
-        let make = |stage, microbatch, range: &std::ops::Range<usize>| PrefillStageTicket {
-            generation: self.generation,
-            stage,
-            microbatch,
-            start: range.start,
-            end: range.end,
+        let make = |stage: PrefillStage, microbatch: usize, range: &std::ops::Range<usize>| {
+            let layers = match stage {
+                PrefillStage::Prefix => &self.schedule.npu_layer_range,
+                PrefillStage::Suffix => &self.schedule.cpu_layer_range,
+            };
+            // Admission has checked both full banks and the schedule limits
+            // the live token range to at most one bank.
+            let byte_start = (microbatch % 2) * self.bank_bytes;
+            PrefillStageTicket {
+                generation: self.generation,
+                stage,
+                microbatch,
+                start: range.start,
+                end: range.end,
+                layer_start: layers.start,
+                layer_end: layers.end,
+                byte_start,
+                byte_end: byte_start + range.len() * self.row_bytes,
+            }
         };
         self.pending = [
             step.npu_microbatch
@@ -240,22 +293,42 @@ impl OverlappedPrefill {
         self.cancelled = true;
     }
 
-    /// Record one verified terminal device completion. `success` describes
-    /// completed provisional work, even after cancellation. On failure the
-    /// peer stage must still drain; failed work cannot authorize a handoff.
+    /// Record one verified terminal device completion. On failure or a
+    /// contradictory work count, the peer stage must still drain; failed
+    /// work cannot authorize a handoff.
     ///
     /// # Errors
-    /// Rejects stale, duplicate, unissued or mismatched receipts before mutation.
-    pub fn record_terminal(&mut self, ticket: PrefillStageTicket, success: bool) -> Result<()> {
+    /// Rejects stale, duplicate, unissued or mismatched tickets before mutation.
+    /// A verified terminal receipt with inconsistent successful-work counts
+    /// releases only that lease, latches failure and returns an error.
+    pub fn record_terminal(
+        &mut self,
+        ticket: PrefillStageTicket,
+        outcome: PrefillStageOutcome,
+    ) -> Result<()> {
         let stage = ticket.stage.index();
         if self.pending[stage] != Some(ticket) {
             return Err(invalid("unknown overlap completion ticket"));
         }
         self.pending[stage] = None;
-        if success {
-            self.completed_stages[stage] += 1;
-        } else {
-            self.terminal_failure = true;
+        match outcome {
+            PrefillStageOutcome::Completed {
+                tokens,
+                layers,
+                activation_bytes,
+            } => {
+                if tokens != ticket.token_range().len()
+                    || layers != ticket.layer_range().len()
+                    || activation_bytes != ticket.activation_byte_range().len()
+                {
+                    self.terminal_failure = true;
+                    return Err(invalid(
+                        "overlap terminal work count or payload extent mismatch",
+                    ));
+                }
+                self.completed_stages[stage] += 1;
+            }
+            PrefillStageOutcome::Failed => self.terminal_failure = true,
         }
         if self.pending.iter().all(Option::is_none) && !self.cancelled && !self.terminal_failure {
             self.next_step += 1;
@@ -286,6 +359,14 @@ mod tests {
         })
     }
 
+    fn completed(ticket: PrefillStageTicket) -> PrefillStageOutcome {
+        PrefillStageOutcome::Completed {
+            tokens: ticket.token_range().len(),
+            layers: ticket.layer_range().len(),
+            activation_bytes: ticket.activation_byte_range().len(),
+        }
+    }
+
     #[test]
     fn overlap_waves_preserve_order_distinct_banks_and_tail() -> Result<()> {
         let mut run = trial(1)?;
@@ -295,31 +376,37 @@ mod tests {
         };
         assert_eq!(prefix.token_range(), 11..19);
         assert_eq!(prefix.bank(), 0);
+        assert_eq!(prefix.layer_range(), 0..27);
+        assert_eq!(prefix.activation_byte_range(), 0..163_840);
         assert!(run.admit_step().is_err());
-        run.record_terminal(prefix, true)?;
-        assert!(run.record_terminal(prefix, true).is_err());
+        run.record_terminal(prefix, completed(prefix))?;
+        assert!(run.record_terminal(prefix, completed(prefix)).is_err());
         let [Some(prefix), Some(suffix)] = run.admit_step()? else {
             return Err(invalid("missing overlap stages"));
         };
         assert_eq!(prefix.token_range(), 19..27);
         assert_eq!(suffix.token_range(), 11..19);
+        assert_eq!(suffix.layer_range(), 27..64);
+        assert_eq!(suffix.activation_byte_range(), 0..163_840);
+        assert_eq!(prefix.activation_byte_range(), 163_840..327_680);
         assert_ne!(prefix.bank(), suffix.bank());
-        run.record_terminal(suffix, true)?;
+        run.record_terminal(suffix, completed(suffix))?;
         assert!(run.admit_step().is_err());
-        run.record_terminal(prefix, true)?;
+        run.record_terminal(prefix, completed(prefix))?;
         let [Some(prefix), Some(suffix)] = run.admit_step()? else {
             return Err(invalid("missing overlap tail"));
         };
         assert_eq!(prefix.token_range(), 27..30);
         assert_eq!(suffix.token_range(), 19..27);
         assert_ne!(prefix.bank(), suffix.bank());
-        run.record_terminal(prefix, true)?;
-        run.record_terminal(suffix, true)?;
+        run.record_terminal(prefix, completed(prefix))?;
+        run.record_terminal(suffix, completed(suffix))?;
         let [None, Some(suffix)] = run.admit_step()? else {
             return Err(invalid("missing final suffix"));
         };
         assert_eq!(suffix.token_range(), 27..30);
-        run.record_terminal(suffix, true)?;
+        assert_eq!(suffix.activation_byte_range(), 0..61_440);
+        run.record_terminal(suffix, completed(suffix))?;
         assert_eq!(run.status(), OverlapStatus::Complete);
         assert_eq!(run.completed_stages(), [3, 3]);
         assert!(run.admit_step().is_err());
@@ -333,21 +420,21 @@ mod tests {
             let stale =
                 trial(1)?.admit_step()?[0].ok_or_else(|| invalid("missing stale ticket"))?;
             let first = run.admit_step()?[0].ok_or_else(|| invalid("missing initial ticket"))?;
-            assert!(run.record_terminal(stale, true).is_err());
-            run.record_terminal(first, true)?;
+            assert!(run.record_terminal(stale, completed(stale)).is_err());
+            run.record_terminal(first, completed(first))?;
             let [Some(prefix), Some(suffix)] = run.admit_step()? else {
                 return Err(invalid("missing overlap leases"));
             };
             if failed {
-                run.record_terminal(prefix, false)?;
+                run.record_terminal(prefix, PrefillStageOutcome::Failed)?;
             } else {
                 run.cancel();
-                run.record_terminal(prefix, true)?;
+                run.record_terminal(prefix, completed(prefix))?;
             }
             assert_eq!(run.status(), OverlapStatus::Draining);
             assert!(run.admit_step().is_err());
-            assert!(run.record_terminal(prefix, true).is_err());
-            run.record_terminal(suffix, true)?;
+            assert!(run.record_terminal(prefix, completed(prefix)).is_err());
+            run.record_terminal(suffix, completed(suffix))?;
             assert_eq!(
                 run.status(),
                 if failed {
@@ -357,6 +444,49 @@ mod tests {
                 }
             );
             assert_eq!(run.completed_stages(), [if failed { 1 } else { 2 }, 1]);
+            assert!(run.admit_step().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overlap_wrong_terminal_extent_drains_without_handoff() -> Result<()> {
+        for outcome in [
+            PrefillStageOutcome::Completed {
+                tokens: 2,
+                layers: 27,
+                activation_bytes: 61_440,
+            },
+            PrefillStageOutcome::Completed {
+                tokens: 3,
+                layers: 26,
+                activation_bytes: 61_440,
+            },
+            PrefillStageOutcome::Completed {
+                tokens: 3,
+                layers: 27,
+                activation_bytes: 163_840,
+            },
+        ] {
+            let mut run = trial(2)?;
+            let first = run.admit_step()?[0].ok_or_else(|| invalid("missing initial ticket"))?;
+            run.record_terminal(first, completed(first))?;
+            let [Some(prefix), Some(suffix)] = run.admit_step()? else {
+                return Err(invalid("missing second wave"));
+            };
+            run.record_terminal(suffix, completed(suffix))?;
+            run.record_terminal(prefix, completed(prefix))?;
+            let [Some(prefix), Some(suffix)] = run.admit_step()? else {
+                return Err(invalid("missing terminal tail"));
+            };
+            assert_eq!(prefix.token_range(), 27..30);
+            assert!(run.record_terminal(prefix, outcome).is_err());
+            assert_eq!(run.status(), OverlapStatus::Draining);
+            assert!(run.admit_step().is_err());
+            assert!(run.record_terminal(prefix, completed(prefix)).is_err());
+            run.record_terminal(suffix, completed(suffix))?;
+            assert_eq!(run.status(), OverlapStatus::Failed);
+            assert_eq!(run.completed_stages(), [2, 2]);
             assert!(run.admit_step().is_err());
         }
         Ok(())

@@ -34,7 +34,8 @@ pub use composite::{
 };
 mod overlap;
 pub use overlap::{
-    OverlapAdmission, OverlapStatus, OverlappedPrefill, PrefillStage, PrefillStageTicket,
+    OverlapAdmission, OverlapStatus, OverlappedPrefill, PrefillStage, PrefillStageOutcome,
+    PrefillStageTicket,
 };
 
 type Result<T> = bonsai_prism_runtime::Result<T>;

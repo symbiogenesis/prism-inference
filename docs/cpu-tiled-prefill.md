@@ -91,6 +91,19 @@ selected state budget with a 1 GiB floor. Full-context K4/V4 at 262,144 tokens
 requires 4,644,798,464 bytes per prefix reserve. `validate_execution_capacity`
 charges both before artifact I/O; `load_profile_with_execution` selects them.
 
+MTP preparation is separate from suffix speculation. The serial
+`Qwen35::evaluate_with_pre_head_into` exposes the final output-normalized
+target hidden row (not the last block's raw residual), consistent with the
+pinned
+[Qwen35 nextn reference graph](https://github.com/PrismML-Eng/llama.cpp/blob/41c86f7d6d0ab27c5d0529958d7ee7aa3091309f/src/models/qwen35.cpp).
+It returns that row in the primal basis with optional logits, disables
+last-layer narrowing for the selected token, and clears returned buffers on
+failure. Caller-owned rows are not part of a decoder checkpoint; a future
+MTP owner must discard/replay them across rollback. This serial primitive
+does not admit an MTP artifact, load a draft layer, schedule deferred catch-up
+or modify serving. Batched/tiled capture, independent draft state, complete
+target parity and a verified artifact pair remain prerequisites.
+
 Server startup requires all three `--cpu-speculative-tokens`,
 `--cpu-verification-scratch-bytes` and `--cpu-speculative-checkpoint-bytes`,
 admitted tiles and paired context/process limits. Completion uses Swift's

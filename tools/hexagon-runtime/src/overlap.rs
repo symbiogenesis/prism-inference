@@ -178,7 +178,7 @@ impl OverlappedPrefill {
             return Err(invalid("invalid overlap generation or causal token range"));
         }
         let row_bytes = hidden_width
-            .checked_mul(std::mem::size_of::<f32>())
+            .checked_mul(size_of::<f32>())
             .ok_or_else(|| invalid("activation row byte overflow"))?;
         let bank_bytes = tile_tokens
             .checked_mul(row_bytes)

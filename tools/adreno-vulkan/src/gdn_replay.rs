@@ -9,14 +9,14 @@ use crate::{Error, device::BufferSpan};
 use bonsai_prism_runtime::MAX_PREFILL_BLOCK_TOKENS;
 
 #[derive(Debug)]
-pub(crate) struct GdnReplayPlan {
-    pub(crate) spans: [BufferSpan; 6],
-    pub(crate) push: [u32; 7],
-    pub(crate) grid: [u32; 3],
+pub(super) struct GdnReplayPlan {
+    pub(super) spans: [BufferSpan; 6],
+    pub(super) push: [u32; 7],
+    pub(super) grid: [u32; 3],
 }
 
 impl GdnReplayPlan {
-    pub(crate) fn new(
+    pub(super) fn new(
         mut spans: [BufferSpan; 6],
         v_heads: usize,
         k_heads: usize,

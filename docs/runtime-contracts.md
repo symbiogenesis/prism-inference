@@ -271,6 +271,13 @@ The private child can select `--serial-hybrid-prefill` together with
 `--placement composite` and the explicit CPU tile size, scratch, KV, context
 and memory controls. It requires text input and sequential GDN, with
 speculation disabled. The composite executor identity binds the tile limit.
+Authenticated `/v1/models` includes `serial_hybrid_prefill: true` only after
+the model thread has enabled that schedule. Similarly,
+`vulkan_compact_sampled_top_k: true` identifies initialized whole-graph
+Vulkan compact sampled candidates, not merely a requested option. Both
+fields are absent when inactive, and startup rejects discrepancies between
+requested and initialized options. These facts establish no performance or
+model parity qualification.
 For each prompt tile, the graph finishes the contiguous Hexagon prefix layers
 before consuming their activations in the Adreno suffix layers. Eligible
 projections execute on their selected child. Transforms, causal state,

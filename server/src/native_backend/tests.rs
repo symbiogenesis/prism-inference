@@ -47,6 +47,7 @@ fn composite_startup(
             resident_weight_bytes: 3_800_000_000,
         },
         host_metadata_bytes,
+        serial_hybrid_prefill: false,
     }
 }
 
@@ -2986,6 +2987,7 @@ fn explicit_vulkan_and_composite_placements_bind_readiness() -> TestResult {
             identity: Arc::from("adreno-vulkan-v2:x2_90:0123456789abcdef:dot4x8"),
             resident_tensors: 400,
             resident_weight_bytes: 5_400_000_000,
+            compact_sampled_top_k: false,
         }),
         ..Observation::default()
     };
@@ -2996,6 +2998,8 @@ fn explicit_vulkan_and_composite_placements_bind_readiness() -> TestResult {
     let vulkan_model = &vulkan_readiness["data"][0];
     assert_eq!(vulkan_model["placement"], "vulkan");
     assert_eq!(vulkan_model["projection_backend"], "adreno-vulkan");
+    assert!(vulkan_model.get("vulkan_compact_sampled_top_k").is_none());
+    assert!(vulkan_model.get("serial_hybrid_prefill").is_none());
     assert_eq!(
         vulkan_model["startup_projection"],
         json!({
@@ -3024,6 +3028,12 @@ fn explicit_vulkan_and_composite_placements_bind_readiness() -> TestResult {
     let composite_readiness = composite_worker.profile.readiness(composite_worker.seed);
     let composite_model = &composite_readiness["data"][0];
     assert_eq!(composite_model["placement"], "composite");
+    assert!(composite_model.get("serial_hybrid_prefill").is_none());
+    assert!(
+        composite_model
+            .get("vulkan_compact_sampled_top_k")
+            .is_none()
+    );
     assert_eq!(
         composite_model["projection_backend"],
         "composite-hexagon-vulkan"
@@ -3042,6 +3052,83 @@ fn explicit_vulkan_and_composite_placements_bind_readiness() -> TestResult {
     );
     drop(composite_worker);
     assert!(composite_observed.terminated.load(Ordering::Acquire));
+    Ok(())
+}
+
+#[test]
+fn accelerator_trials_require_effective_model_thread_readiness() -> TestResult {
+    use profile::ProjectionStartup;
+
+    let mut composite = composite_startup(109, 273, 262_144);
+    if let ProjectionStartup::Composite {
+        serial_hybrid_prefill,
+        ..
+    } = &mut composite
+    {
+        *serial_hybrid_prefill = true;
+    }
+    for (placement, startup, options, expected_key, other_key) in [
+        (
+            Placement::Composite,
+            composite,
+            WorkerOptions {
+                serial_hybrid_prefill: true,
+                ..WorkerOptions::default()
+            },
+            "serial_hybrid_prefill",
+            "vulkan_compact_sampled_top_k",
+        ),
+        (
+            Placement::Vulkan,
+            ProjectionStartup::AdrenoVulkan {
+                identity: Arc::from("adreno-vulkan-batched-v1:trial"),
+                resident_tensors: 400,
+                resident_weight_bytes: 5_400_000_000,
+                compact_sampled_top_k: true,
+            },
+            WorkerOptions {
+                vulkan_compact_sampled_top_k: true,
+                ..WorkerOptions::default()
+            },
+            "vulkan_compact_sampled_top_k",
+            "serial_hybrid_prefill",
+        ),
+    ] {
+        let observed = Observation {
+            startup_projection: Some(startup),
+            ..Observation::default()
+        };
+        let worker = Worker::with_options(FakeEngine(observed.clone()), 42, placement, &options)
+            .map_err(|error| format!("{error:?}"))?;
+        let readiness = worker.profile.readiness(worker.seed);
+        let model = &readiness["data"][0];
+        assert_eq!(model[expected_key], true);
+        assert!(model.get(other_key).is_none());
+        drop(worker);
+        assert!(observed.terminated.load(Ordering::Acquire));
+
+        // A feature unexpectedly active without explicit owner selection
+        // fails the same model-thread handshake as an ignored feature.
+        assert!(Worker::with_placement(FakeEngine(observed), 42, placement).is_err());
+        let inactive = match placement {
+            Placement::Composite => composite_startup(109, 273, 262_144),
+            Placement::Vulkan => ProjectionStartup::AdrenoVulkan {
+                identity: Arc::from("adreno-vulkan-batched-v1:trial"),
+                resident_tensors: 400,
+                resident_weight_bytes: 5_400_000_000,
+                compact_sampled_top_k: false,
+            },
+            _ => unreachable!("only explicit accelerator trial placements"),
+        };
+        let ignored = Observation {
+            startup_projection: Some(inactive),
+            ..Observation::default()
+        };
+        assert!(
+            Worker::with_options(FakeEngine(ignored.clone()), 42, placement, &options).is_err()
+        );
+        assert!(ignored.terminated.load(Ordering::Acquire));
+    }
     Ok(())
 }
 
@@ -3121,6 +3208,7 @@ fn explicit_vulkan_and_composite_placements_reject_cpu_fallback_and_bad_profiles
                 identity: Arc::from(""),
                 resident_tensors: 1,
                 resident_weight_bytes: 1,
+                compact_sampled_top_k: false,
             }),
         ),
         (
@@ -3129,6 +3217,7 @@ fn explicit_vulkan_and_composite_placements_reject_cpu_fallback_and_bad_profiles
                 identity: Arc::from("adreno-vulkan-v2"),
                 resident_tensors: 0,
                 resident_weight_bytes: 1,
+                compact_sampled_top_k: false,
             }),
         ),
         (Placement::Composite, Some(composite_startup(0, 273, 1))),
@@ -3140,6 +3229,7 @@ fn explicit_vulkan_and_composite_placements_reject_cpu_fallback_and_bad_profiles
                 identity: Arc::from("adreno-vulkan-v2"),
                 resident_tensors: 400,
                 resident_weight_bytes: 5_400_000_000,
+                compact_sampled_top_k: false,
             }),
         ),
         (Placement::Auto, Some(composite_startup(109, 273, 1))),
@@ -3609,6 +3699,7 @@ fn adreno_vulkan_batched_startup_validates_and_renders_readiness() {
         identity: Arc::clone(&identity),
         resident_tensors: 256,
         resident_weight_bytes: 2_147_483_648,
+        compact_sampled_top_k: false,
     };
     assert!(startup.valid(Placement::Vulkan));
     assert!(!startup.valid(Placement::Auto));
@@ -3647,26 +3738,31 @@ fn adreno_vulkan_batched_startup_validates_and_renders_readiness() {
             identity: Arc::clone(&identity),
             resident_tensors: 0,
             resident_weight_bytes: 1,
+            compact_sampled_top_k: false,
         },
         profile::ProjectionStartup::AdrenoVulkan {
             identity: Arc::clone(&identity),
             resident_tensors: 1,
             resident_weight_bytes: 0,
+            compact_sampled_top_k: false,
         },
         profile::ProjectionStartup::AdrenoVulkan {
             identity: Arc::from(""),
             resident_tensors: 1,
             resident_weight_bytes: 1,
+            compact_sampled_top_k: false,
         },
         profile::ProjectionStartup::AdrenoVulkan {
             identity: Arc::from("adreno vulkan whitespace"),
             resident_tensors: 1,
             resident_weight_bytes: 1,
+            compact_sampled_top_k: false,
         },
         profile::ProjectionStartup::AdrenoVulkan {
             identity: Arc::from("x".repeat(257)),
             resident_tensors: 1,
             resident_weight_bytes: 1,
+            compact_sampled_top_k: false,
         },
     ] {
         assert!(!invalid.valid(Placement::Vulkan));
@@ -3686,6 +3782,7 @@ fn vulkan_placement_valid_graph_profile_enforces_f16_no_cpu_prefill_speculation_
         identity: Arc::clone(&identity),
         resident_tensors: 55,
         resident_weight_bytes: 1_048_576,
+        compact_sampled_top_k: false,
     };
     let base = Observation {
         placement: Some(Placement::Vulkan),
@@ -3747,6 +3844,7 @@ fn vulkan_placement_valid_graph_profile_enforces_f16_no_cpu_prefill_speculation_
                 identity: Arc::from("bad identity"),
                 resident_tensors: 1,
                 resident_weight_bytes: 1,
+                compact_sampled_top_k: false,
             }),
             ..base.clone()
         },
@@ -3755,6 +3853,7 @@ fn vulkan_placement_valid_graph_profile_enforces_f16_no_cpu_prefill_speculation_
                 identity: Arc::from("adreno-vulkan-batched-v1:ok"),
                 resident_tensors: 0,
                 resident_weight_bytes: 1,
+                compact_sampled_top_k: false,
             }),
             ..base
         },

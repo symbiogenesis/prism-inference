@@ -16,6 +16,7 @@ struct Reusable {
     failure: Failure,
     restore_fails: bool,
     compact: bool,
+    wider_compact: bool,
     pending_logits: Vec<f32>,
     compact_evals: usize,
     materializations: usize,
@@ -71,6 +72,31 @@ impl Decoder for Reusable {
         Ok((token, self.pending_logits[usize::try_from(token)?]))
     }
 
+    fn max_compact_top_k(&self) -> usize {
+        if self.wider_compact {
+            2
+        } else {
+            usize::from(self.supports_top_logit())
+        }
+    }
+
+    fn evaluate_compact_top_k(&mut self, token: u32, output: &mut [(u32, f32)]) -> Result<()> {
+        if let [candidate] = output {
+            *candidate = self.evaluate_top_logit(token)?;
+            return Ok(());
+        }
+        let [first, second, witness] = output else {
+            return Err(invalid("unexpected compact extent"));
+        };
+        let (id, logit) = self.evaluate_top_logit(token)?;
+        *first = (id, logit);
+        // The target's other 256 entries all compare equal, including the
+        // rank-2 candidate and the first discarded candidate.
+        *second = (if id == 0 { 1 } else { 0 }, -0.0);
+        *witness = (if id < 2 { 2 } else { 1 }, -0.0);
+        Ok(())
+    }
+
     fn read_current_finite_logits<'a>(
         &mut self,
         output: &'a mut Vec<f32>,
@@ -101,6 +127,7 @@ fn runtime() -> Result<Runtime<Reusable>> {
             failure: Failure::None,
             restore_fails: false,
             compact: false,
+            wider_compact: false,
             pending_logits: Vec::new(),
             compact_evals: 0,
             materializations: 0,
@@ -132,6 +159,55 @@ impl Sampler for CompactGreedy {
     fn sample_top_logit(&mut self, token: u32, _logit: f32) -> Result<u32> {
         Ok(token)
     }
+}
+
+#[derive(Clone, Copy)]
+struct TiedCutoff;
+
+impl Sampler for TiedCutoff {
+    fn sample(&mut self, logits: &[f32]) -> Result<u32> {
+        greedy(logits)
+    }
+
+    fn compact_top_k(&self) -> Option<usize> {
+        Some(2)
+    }
+
+    fn sample_compact_top_k(&mut self, _candidates: &[(u32, f32)]) -> Result<u32> {
+        Err(invalid("tied compact candidates must be materialized"))
+    }
+}
+
+#[test]
+fn compact_top_k_boundary_tie_reads_full_logits_without_replaying_a_token() -> Result<()> {
+    let mut reference = runtime()?;
+    let mut compact = runtime()?;
+    compact.decoder.wider_compact = true;
+    let options = Generation {
+        max_tokens: 4,
+        stop_tokens: vec![6],
+    };
+    let cancellation = Cancellation::default();
+    let reference_outcome = reference.generate(&[1, 2], &options, &cancellation, |_| Ok(()))?;
+    let compact_outcome = compact.generate_sampled(
+        &[1, 2],
+        &options,
+        Prefill::default(),
+        &cancellation,
+        &mut TiedCutoff,
+        |_| Ok(()),
+    )?;
+    assert_eq!(compact_outcome.finish, reference_outcome.finish);
+    assert_eq!(
+        compact_outcome.generated_tokens,
+        reference_outcome.generated_tokens
+    );
+    assert_eq!(compact.tokens, reference.tokens);
+    assert_eq!(compact.decoder.tokens, reference.decoder.tokens);
+    assert_eq!(bits(&compact.logits), bits(&reference.logits));
+    assert_eq!(compact.decoder.compact_evals, 1);
+    assert_eq!(compact.decoder.materializations, 1);
+    Ok(())
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 use crate::{
     Decoder, MAX_PREFILL_BLOCK_TOKENS, Result, invalid,
-    sampling::{FiniteLogits, Greedy, Sampler, TokenConfidence},
+    sampling::{FiniteLogits, Greedy, MAX_COMPACT_TOP_K, Sampler, TokenConfidence},
     speculative::{
         MAX_SPECULATIVE_DRAFT_TOKENS, SpeculativeStats, SuffixDraftConfig, SuffixTree,
         VerifiedRound,
@@ -2354,21 +2354,33 @@ impl<D: Decoder> Runtime<D> {
         Ok(())
     }
 
-    fn evaluate_top_logit(
+    fn evaluate_compact_logits(
         &mut self,
         token: u32,
+        ranked: &mut [(u32, f32)],
         check: &(impl Fn() -> Result<()> + ?Sized),
-    ) -> Result<(u32, f32)> {
+    ) -> Result<bool> {
         check()?;
         self.tokens.try_reserve(1)?;
-        let (id, value) = self.decoder.evaluate_top_logit(token)?;
-        if !value.is_finite() || !usize::try_from(id).is_ok_and(|id| id < self.decoder.vocab_size())
+        self.decoder.evaluate_compact_top_k(token, ranked)?;
+        let vocabulary = self.decoder.vocab_size();
+        if ranked.iter().enumerate().any(|(index, &(id, value))| {
+            !value.is_finite()
+                || !usize::try_from(id).is_ok_and(|id| id < vocabulary)
+                || ranked[..index].iter().any(|&(previous, _)| id == previous)
+        }) || ranked.windows(2).any(|pair| pair[0].1 < pair[1].1)
         {
-            return Err(invalid("native decoder returned an invalid compact logit"));
+            return Err(invalid("native decoder returned invalid compact logits"));
         }
         check()?;
+        // The pinned partial sort preserves its own heap order on equal
+        // logits. A boundary tie can also change which token IDs survive.
+        let has_ties = ranked.windows(2).any(|pair| pair[0].1 == pair[1].1);
+        if has_ties {
+            self.write_logits_with(0, check, Decoder::read_current_finite_logits)?;
+        }
         self.tokens.push(token);
-        Ok((id, value))
+        Ok(!has_ties)
     }
 
     fn ingest_block_and_evaluate_last(
@@ -2775,14 +2787,22 @@ impl<D: Decoder> Runtime<D> {
             generated_tokens: 0,
             finish: Finish::Length,
         };
-        let mut compact = None;
-        let allow_compact =
-            self.decoder.supports_top_logit() && effects.sampler.accepts_top_logit();
+        let mut compact = false;
+        let mut ranked = [(0, 0.0); MAX_COMPACT_TOP_K + 1];
+        let cutoff = effects
+            .sampler
+            .compact_top_k()
+            .filter(|&k| {
+                (1..=MAX_COMPACT_TOP_K).contains(&k)
+                    && k <= self.decoder.max_compact_top_k()
+                    && k + usize::from(k > 1) <= self.decoder.vocab_size()
+            })
+            .unwrap_or(0);
         for index in 0..options.max_tokens {
             check()?;
             let token = measure(&mut effects.timings, GenerationPhase::Sampling, 1, || {
-                if let Some((id, value)) = compact {
-                    effects.sampler.sample_top_logit(id, value)
+                if compact {
+                    effects.sampler.sample_compact_top_k(&ranked[..cutoff])
                 } else {
                     effects
                         .sampler
@@ -2797,7 +2817,7 @@ impl<D: Decoder> Runtime<D> {
                 ));
             }
             if options.stop_tokens.contains(&token) {
-                if compact.is_some() {
+                if compact {
                     // Checkpoints and the next request still consume full-vocabulary logits.
                     measure(
                         &mut effects.timings,
@@ -2819,13 +2839,14 @@ impl<D: Decoder> Runtime<D> {
                     1,
                     || self.ingest_block(&[token], check),
                 )?;
-            } else if allow_compact && index + 1 < options.max_tokens {
-                compact = Some(measure(
+            } else if cutoff != 0 && index + 1 < options.max_tokens {
+                let extent = cutoff + usize::from(cutoff > 1);
+                compact = measure(
                     &mut effects.timings,
                     GenerationPhase::DecodeEvaluation,
                     1,
-                    || self.evaluate_top_logit(token, check),
-                )?);
+                    || self.evaluate_compact_logits(token, &mut ranked[..extent], check),
+                )?;
             } else {
                 measure(
                     &mut effects.timings,

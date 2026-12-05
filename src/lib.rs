@@ -199,6 +199,30 @@ pub trait Decoder {
         Err(invalid("native decoder does not support compact logits"))
     }
 
+    /// Largest policy cutoff supported by compact evaluation, or zero.
+    fn max_compact_top_k(&self) -> usize {
+        usize::from(self.supports_top_logit())
+    }
+
+    /// Advance one token and write the leading finite logits in descending order.
+    ///
+    /// For policy cutoffs above one, the caller provides one extra candidate slot
+    /// to detect ambiguous ties at the cutoff. The decoder must validate the
+    /// entire vocabulary, return original logit bits and retain full logits for
+    /// [`Self::read_current_finite_logits`].
+    ///
+    /// # Errors
+    /// Rejects unsupported cutoffs and returns ordinary evaluation failures.
+    fn evaluate_compact_top_k(&mut self, token: u32, output: &mut [(u32, f32)]) -> Result<()> {
+        let [candidate] = output else {
+            return Err(invalid(
+                "native decoder does not support this compact cutoff",
+            ));
+        };
+        *candidate = self.evaluate_top_logit(token)?;
+        Ok(())
+    }
+
     /// Materialize the full finite output immediately after a compact evaluation.
     ///
     /// This method leaves sequence state unchanged. The returned proof covers the entire

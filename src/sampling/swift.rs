@@ -1,7 +1,7 @@
 //! Seeded Swift sampler bridge to the production Prism candidate/RNG contract.
 
 use super::{
-    FiniteLogits, Sampler,
+    FiniteLogits, MAX_COMPACT_TOP_K, Sampler,
     reasoning_budget::{ReasoningBudget, State as BudgetState},
     upstream::{
         Candidate, Candidates, Config, State, top_k_adjusted_logits, top_k_finite_logits,
@@ -625,6 +625,55 @@ impl Sampler for SwiftSampler {
         Ok(selected)
     }
 
+    fn compact_top_k(&self) -> Option<usize> {
+        if self.accepts_top_logit() {
+            return Some(1);
+        }
+        ((2..=MAX_COMPACT_TOP_K).contains(&self.config.top_k)
+            && self.penalties.is_none()
+            && self.dry.is_none()
+            && self.budget.is_none()
+            && self.config.top_logprobs.is_none())
+        .then_some(self.config.top_k)
+    }
+
+    fn sample_compact_top_k(&mut self, ranked: &[(u32, f32)]) -> Result<u32> {
+        if self.compact_top_k() != Some(ranked.len())
+            || ranked.windows(2).any(|pair| pair[0].1 <= pair[1].1)
+            || ranked.iter().enumerate().any(|(index, &(token, logit))| {
+                !logit.is_finite()
+                    || !usize::try_from(token).is_ok_and(|id| id < Self::VOCABULARY)
+                    || ranked[..index].iter().any(|&(id, _)| id == token)
+            })
+        {
+            return Err(invalid("Swift sampler cannot accept these compact logits"));
+        }
+        if let [(token, logit)] = ranked {
+            return self.sample_top_logit(*token, *logit);
+        }
+        self.last_confidence = None;
+        let mut backing = std::mem::take(&mut self.backing);
+        backing.clear();
+        backing.try_reserve_exact(ranked.len())?;
+        for &(token, logit) in ranked {
+            backing.push(Candidate {
+                id: i32::try_from(token)?,
+                logit,
+                probability: 0.0,
+            });
+        }
+        let mut candidates = Candidates::new(backing, -1, true)?;
+        let result = if self.config.is_canonical_default_sampling() {
+            self.sample_candidates(&mut candidates)
+        } else {
+            self.apply_custom_filter_and_draw(&mut candidates)
+        };
+        self.backing = candidates.into_backing();
+        let selected = result?;
+        self.accept_sampled_token(selected)?;
+        Ok(selected)
+    }
+
     fn take_last_confidence(&mut self) -> Option<TokenConfidence> {
         self.last_confidence.take()
     }
@@ -978,6 +1027,62 @@ mod tests {
         }
         for _ in 0..32 {
             assert_eq!(full.sample(&logits)?, compact.sample(&logits)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_top_k_preserves_seeded_canonical_and_custom_draws() -> crate::Result<()> {
+        use crate::sampling::Sampler;
+
+        let mut logits = vec![-30.0; SwiftSampler::VOCABULARY];
+        let mut ranked = Vec::new();
+        for rank in 0_u16..20 {
+            let id = u32::from(rank) * 97 + 17;
+            let logit = -f32::from(rank) * 0.125;
+            ranked.push((id, logit));
+            logits[usize::try_from(id)?] = logit;
+        }
+        for config in [
+            super::SwiftSamplerConfig::default(),
+            super::SwiftSamplerConfig {
+                top_k: 8,
+                min_p: 0.7,
+                top_p: 0.81,
+                temperature: 0.67,
+                ..Default::default()
+            },
+        ] {
+            let cutoff = config.top_k;
+            let mut full = SwiftSampler::with_config(1234, config, None, &[])?;
+            let mut compact = full.clone();
+            assert_eq!(compact.compact_top_k(), Some(cutoff));
+            let mut duplicate = ranked[..cutoff].to_vec();
+            duplicate[1].0 = duplicate[0].0;
+            assert!(compact.sample_compact_top_k(&duplicate).is_err());
+            for _ in 0..16 {
+                assert_eq!(
+                    full.sample(&logits)?,
+                    compact.sample_compact_top_k(&ranked[..cutoff])?
+                );
+            }
+        }
+        for config in [
+            super::SwiftSamplerConfig {
+                presence_penalty: -0.25,
+                ..Default::default()
+            },
+            super::SwiftSamplerConfig {
+                dry_multiplier: 1.0,
+                ..Default::default()
+            },
+            super::SwiftSamplerConfig {
+                top_logprobs: Some(1),
+                ..Default::default()
+            },
+        ] {
+            let sampler = SwiftSampler::with_config(1234, config, None, &[])?;
+            assert_eq!(sampler.compact_top_k(), None);
         }
         Ok(())
     }

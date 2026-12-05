@@ -13,6 +13,9 @@ pub mod upstream;
 
 pub use swift::{ReasoningBudgetSequences, SwiftSampler, SwiftSamplerConfig, TokenConfidence};
 
+/// Largest sampler cutoff supported by the experimental compact vocabulary path.
+pub const MAX_COMPACT_TOP_K: usize = 20;
+
 /// Immutable, bounded, nonempty logits whose values have already been checked finite.
 ///
 /// The borrow prevents mutation for the lifetime of the view. Runtime-owned
@@ -92,6 +95,25 @@ pub trait Sampler {
         Err(invalid("native sampler requires full logits"))
     }
 
+    /// Exact cutoff of the active compact policy, if one is available.
+    fn compact_top_k(&self) -> Option<usize> {
+        self.accepts_top_logit().then_some(1)
+    }
+
+    /// Draw from the exact best candidates in descending logit order.
+    ///
+    /// For wider cutoffs the caller must establish that every retained logit
+    /// strictly exceeds the next logit, including at the cutoff boundary.
+    ///
+    /// # Errors
+    /// Rejects unsupported policies and invalid compact candidates.
+    fn sample_compact_top_k(&mut self, candidates: &[(u32, f32)]) -> Result<u32> {
+        let [(token, logit)] = candidates else {
+            return Err(invalid("native sampler requires full logits"));
+        };
+        self.sample_top_logit(*token, *logit)
+    }
+
     /// Optional per-token log-probability confidence captured on the preceding sample.
     fn take_last_confidence(&mut self) -> Option<TokenConfidence> {
         None
@@ -115,6 +137,14 @@ impl<S: Sampler + ?Sized> Sampler for &mut S {
         (**self).sample_top_logit(token, logit)
     }
 
+    fn compact_top_k(&self) -> Option<usize> {
+        (**self).compact_top_k()
+    }
+
+    fn sample_compact_top_k(&mut self, candidates: &[(u32, f32)]) -> Result<u32> {
+        (**self).sample_compact_top_k(candidates)
+    }
+
     fn take_last_confidence(&mut self) -> Option<TokenConfidence> {
         (**self).take_last_confidence()
     }
@@ -135,6 +165,14 @@ impl<S: Sampler + ?Sized> Sampler for Box<S> {
 
     fn sample_top_logit(&mut self, token: u32, logit: f32) -> Result<u32> {
         (**self).sample_top_logit(token, logit)
+    }
+
+    fn compact_top_k(&self) -> Option<usize> {
+        (**self).compact_top_k()
+    }
+
+    fn sample_compact_top_k(&mut self, candidates: &[(u32, f32)]) -> Result<u32> {
+        (**self).sample_compact_top_k(candidates)
     }
 
     fn take_last_confidence(&mut self) -> Option<TokenConfidence> {

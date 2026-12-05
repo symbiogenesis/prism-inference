@@ -271,6 +271,13 @@ The private child can select `--serial-hybrid-prefill` together with
 `--placement composite` and the explicit CPU tile size, scratch, KV, context
 and memory controls. It requires text input and sequential GDN, with
 speculation disabled. The composite executor identity binds the tile limit.
+Authenticated `/v1/models` includes `serial_hybrid_prefill: true` only after
+the model thread has enabled that schedule. Similarly,
+`vulkan_compact_sampled_top_k: true` identifies initialized whole-graph
+Vulkan compact sampled candidates, not merely a requested option. Both
+fields are absent when inactive, and startup rejects discrepancies between
+requested and initialized options. These facts establish no performance or
+model parity qualification.
 For each prompt tile, the graph finishes the contiguous Hexagon prefix layers
 before consuming their activations in the Adreno suffix layers. Eligible
 projections execute on their selected child. Transforms, causal state,
@@ -286,6 +293,23 @@ An executor fault requires worker teardown. Ordinary cancellation uses the
 runtime's request rollback.
 Whole-graph device state transfer, double buffering, device parity and matched
 complete-request benefit require separate qualification.
+The unpublished Hexagon integration crate's `OverlappedPrefill` model-free
+control admits two full F32 activation banks within an explicit payload
+allowance. Each stage lease binds a generation, absolute causal token range
+and alternating bank; a subsequent wave waits for both terminal receipts.
+Cancellation or stage failure stops admission without discarding outstanding
+leases, and provisional counts do not establish a model-state commit. This
+control is not connected to device dispatch. Independent state transfer,
+actual terminal fences, rollback, resource accounting and matched-power
+execution remain prerequisites for an overlap trial.
+
+The unpublished Hexagon native integration's `HtpRmsNormMulAddCandidate`
+validates an explicit V2 source-only RMSNorm/multiply/residual-add descriptor
+shape against a selected v73/v81 profile. Independent literal byte fixtures
+cover the worker assignment, broadcast, guarded VTCM and row fastdiv fields.
+It does not emit a signed queue frame or change the existing V1 session
+admission. The V2 package/catalog, session-start and queue ABI, signed
+operation and exact numerical/state replay must still be admitted separately.
 
 `--state-bytes` / `Qwen35::with_state_budget` bound configured full-context
 KV/recurrent/convolution element payload before lazy KV allocation; the CLI

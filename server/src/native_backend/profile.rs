@@ -9,7 +9,7 @@ use bonsai_prism_runtime::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-use super::Placement;
+use super::{Placement, WorkerOptions};
 
 /// Model-thread observations frozen after accelerator initialization completes.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -53,6 +53,7 @@ pub(super) enum ProjectionStartup {
         identity: Arc<str>,
         resident_tensors: u64,
         resident_weight_bytes: u64,
+        compact_sampled_top_k: bool,
     },
     #[cfg_attr(
         not(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")),
@@ -69,6 +70,7 @@ pub(super) enum ProjectionStartup {
         npu: CompositeComponentStartup,
         gpu: CompositeComponentStartup,
         host_metadata_bytes: usize,
+        serial_hybrid_prefill: bool,
     },
 }
 
@@ -128,6 +130,7 @@ impl ProjectionStartup {
                 identity,
                 resident_tensors,
                 resident_weight_bytes,
+                ..
             } => {
                 placement == Placement::Vulkan
                     && valid_ascii_graphic_identity(identity)
@@ -142,6 +145,7 @@ impl ProjectionStartup {
                 npu,
                 gpu,
                 host_metadata_bytes,
+                ..
             } => {
                 placement == Placement::Composite
                     && valid_ascii_graphic_identity(identity)
@@ -165,6 +169,33 @@ impl ProjectionStartup {
                     && (1..=524_288).contains(host_metadata_bytes)
             }
         }
+    }
+
+    pub(super) const fn serial_hybrid_prefill(&self) -> bool {
+        matches!(
+            self,
+            Self::Composite {
+                serial_hybrid_prefill: true,
+                ..
+            }
+        )
+    }
+
+    pub(super) const fn compact_sampled_top_k(&self) -> bool {
+        matches!(
+            self,
+            Self::AdrenoVulkan {
+                compact_sampled_top_k: true,
+                ..
+            }
+        )
+    }
+
+    /// Verify requested trials against initialized model-thread facts. An
+    /// ignored or unexpectedly active option must not produce readiness.
+    pub(super) const fn matches_options(&self, options: &WorkerOptions) -> bool {
+        self.serial_hybrid_prefill() == options.serial_hybrid_prefill
+            && self.compact_sampled_top_k() == options.vulkan_compact_sampled_top_k
     }
 
     fn readiness(&self, placement: Placement) -> Value {
@@ -201,6 +232,7 @@ impl ProjectionStartup {
                 identity,
                 resident_tensors,
                 resident_weight_bytes,
+                ..
             } => (
                 "adreno-vulkan",
                 Some(identity.as_ref()),
@@ -318,6 +350,7 @@ impl ModelProfile {
             npu,
             gpu,
             host_metadata_bytes,
+            ..
         } = &self.projection_startup
         else {
             return json!({"schema_version": 1, "composite_placement": null});
@@ -368,6 +401,9 @@ impl ModelProfile {
             Placement::Vulkan => {
                 model["placement"] = json!("vulkan");
                 model["projection_backend"] = json!("adreno-vulkan");
+                if self.projection_startup.compact_sampled_top_k() {
+                    model["vulkan_compact_sampled_top_k"] = json!(true);
+                }
                 if self.supports_compact_top_k_one {
                     model["supports_compact_top_k_one"] = json!(true);
                 }
@@ -375,6 +411,9 @@ impl ModelProfile {
             Placement::Composite => {
                 model["placement"] = json!("composite");
                 model["projection_backend"] = json!("composite-hexagon-vulkan");
+                if self.projection_startup.serial_hybrid_prefill() {
+                    model["serial_hybrid_prefill"] = json!(true);
+                }
             }
         }
         model["weight_representation"] = json!(self.representation.name());

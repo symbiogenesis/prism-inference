@@ -646,14 +646,16 @@ pub fn plan_hybrid_prefill_pipeline(
         ));
     }
     let microbatch_count = prompt_tokens.div_ceil(microbatch_tokens);
-    let step_count = microbatch_count + 1;
+    let step_count = microbatch_count
+        .checked_add(1)
+        .ok_or_else(|| invalid("hybrid prefill schedule length overflow"))?;
     let mut steps = Vec::new();
     steps
         .try_reserve_exact(step_count)
         .map_err(|_| invalid("hybrid prefill schedule allocation failed"))?;
     let token_range = |mb: usize| {
         let start = mb * microbatch_tokens;
-        let end = (start + microbatch_tokens).min(prompt_tokens);
+        let end = start.saturating_add(microbatch_tokens).min(prompt_tokens);
         start..end
     };
     for step in 0..step_count {

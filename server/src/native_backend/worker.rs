@@ -1462,6 +1462,7 @@ fn install_vulkan_executor(
             identity,
             resident_tensors,
             resident_weight_bytes,
+            compact_sampled_top_k: false,
         };
         if !startup.valid(Placement::Vulkan) {
             return Err(NativeBackendError::Configuration);
@@ -1571,6 +1572,7 @@ fn install_composite_executor(
             npu: npu_startup,
             gpu: gpu_startup,
             host_metadata_bytes: npu_residency.metadata_payload_bytes,
+            serial_hybrid_prefill: serial_tile_tokens.is_some(),
         };
         if !startup.valid(Placement::Composite) {
             return Err(NativeBackendError::Configuration);
@@ -1804,7 +1806,9 @@ impl Worker {
                     .engine
                     .initialize_worker_thread_with_options(placement, &worker_options)
                     .and_then(|observation| {
-                        if observation.valid(placement) {
+                        if observation.valid(placement)
+                            && observation.matches_options(&worker_options)
+                        {
                             Ok(observation)
                         } else {
                             Err(NativeBackendError::Configuration)

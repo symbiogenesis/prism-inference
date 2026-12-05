@@ -931,6 +931,7 @@ mod platform {
                 identity,
                 resident_tensors,
                 resident_weight_bytes,
+                compact_sampled_top_k: Decoder::max_compact_top_k(&executor) > 1,
             };
             if !startup.valid(Placement::Vulkan) {
                 return Err(NativeBackendError::Configuration);

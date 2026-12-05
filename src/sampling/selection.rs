@@ -64,13 +64,16 @@ fn neon_candidate_lane_mask<const VALIDATE: bool>(
         return Some(ALL_LANES);
     }
     let threshold = f32x4::splat(neon, threshold);
+    // The heap usually rejects the whole block. Test its four column maxima
+    // once, building individual lane masks only for blocks with a contender.
+    let maxima = v0.max(v1).max(v2.max(v3));
+    if !maxima.simd_gt(threshold).any_true() {
+        return Some(0);
+    }
     let m0 = v0.simd_gt(threshold);
     let m1 = v1.simd_gt(threshold);
     let m2 = v2.simd_gt(threshold);
     let m3 = v3.simd_gt(threshold);
-    if !(m0 | m1 | m2 | m3).any_true() {
-        return Some(0);
-    }
     Some(
         m0.to_bitmask() | (m1.to_bitmask() << 4) | (m2.to_bitmask() << 8) | (m3.to_bitmask() << 12),
     )

@@ -73,10 +73,10 @@ mod platform {
             const { RefCell::new(None) };
     }
 
-    fn graph_submission_count() -> Option<u64> {
+    fn with_graph_executor<T>(run: impl FnOnce(&mut VulkanBatchedGraphExecutor) -> T) -> Option<T> {
         WORKER_VULKAN_RUNTIME.with_borrow(|slot| {
-            let inner = slot.as_ref()?.decoder().shared.try_borrow().ok()?;
-            Some(inner.executor.submits_completed())
+            let mut inner = slot.as_ref()?.decoder().shared.try_borrow_mut().ok()?;
+            Some(run(&mut inner.executor))
         })
     }
 
@@ -790,7 +790,10 @@ mod platform {
             mut emit: impl FnMut(TextEvent<'_>) -> RuntimeResult<()>,
         ) -> RuntimeResult<Completion> {
             let started = Instant::now();
-            let submission_start = graph_submission_count();
+            let submission_start = with_graph_executor(|executor| {
+                executor.start_execution_timing();
+                executor.submits_completed()
+            });
             let mut first_text = None;
             let mut observe = |event: TextEvent<'_>| {
                 if matches!(event, TextEvent::Delta(text) if !text.is_empty())
@@ -803,10 +806,17 @@ mod platform {
             let mut timings = GenerationTimings::default();
             let result =
                 self.complete_with_timings(prepared, cancel, deadline, &mut timings, &mut observe);
-            let projections = graph_submission_count()
-                .zip(submission_start)
-                .and_then(|(end, start)| end.checked_sub(start))
-                .map(super::super::diagnostics::ProjectionCounts::VulkanGraphSubmissions);
+            let projections = with_graph_executor(|executor| {
+                let execution = executor.finish_execution_timing()?;
+                let submissions = executor
+                    .submits_completed()
+                    .checked_sub(submission_start?)?;
+                Some(super::super::diagnostics::ProjectionCounts::VulkanGraph {
+                    submissions,
+                    execution,
+                })
+            })
+            .flatten();
             let _ = super::super::diagnostics::write_generation(
                 &mut std::io::stderr().lock(),
                 result.is_ok(),

@@ -30,7 +30,10 @@ pub(super) enum ProjectionCounts {
     #[cfg(windows)]
     // Counts tracked graph batches. Utility/drain submissions are excluded and
     // a failed batch sequence can contain additional uncounted submissions.
-    VulkanGraphSubmissions(u64),
+    VulkanGraph {
+        submissions: u64,
+        execution: bonsai_adreno_vulkan::VulkanExecutionTimings,
+    },
 }
 
 pub(super) fn write_generation(
@@ -81,9 +84,17 @@ pub(super) fn write_generation(
             projections.npu, projections.gpu, projections.faulted
         )?,
         #[cfg(windows)]
-        Some(ProjectionCounts::VulkanGraphSubmissions(count)) => {
-            write!(writer, " vulkanTrackedGraphSubmissions={count}")?;
-        }
+        Some(ProjectionCounts::VulkanGraph {
+            submissions,
+            execution,
+        }) => write!(
+            writer,
+            " vulkanTrackedGraphSubmissions={submissions} vulkanCommandRecordMicros={} vulkanQueueSubmitMicros={} vulkanFenceWaitMicros={} vulkanMappedTransferMicros={}",
+            execution.command_recording.as_micros(),
+            execution.queue_submit.as_micros(),
+            execution.fence_wait.as_micros(),
+            execution.mapped_transfer.as_micros(),
+        )?,
         None => {}
     }
     writeln!(writer)
@@ -214,7 +225,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn vulkan_generation_records_tracked_submissions_on_failure() -> io::Result<()> {
+    fn vulkan_generation_records_submission_and_phase_timings_on_failure() -> io::Result<()> {
         let mut bytes = Vec::new();
         write_generation(
             &mut bytes,
@@ -223,11 +234,19 @@ mod tests {
             100,
             None,
             Some(&GenerationTimings::default()),
-            Some(&ProjectionCounts::VulkanGraphSubmissions(3)),
+            Some(&ProjectionCounts::VulkanGraph {
+                submissions: 3,
+                execution: bonsai_adreno_vulkan::VulkanExecutionTimings {
+                    command_recording: Duration::from_micros(41),
+                    queue_submit: Duration::from_micros(19),
+                    fence_wait: Duration::from_micros(1500),
+                    mapped_transfer: Duration::from_micros(27),
+                },
+            }),
         )?;
         assert_eq!(
             String::from_utf8(bytes).map_err(io::Error::other)?,
-            "private-inference-generation result=failed elapsedMicros=6000 promptTokens=100 firstTextMicros=unknown runtime=measured entered=false runtimeSucceeded=false runtimeMicros=0 reusedTokens=unknown committedGeneratedTokens=unknown vulkanTrackedGraphSubmissions=3\n"
+            "private-inference-generation result=failed elapsedMicros=6000 promptTokens=100 firstTextMicros=unknown runtime=measured entered=false runtimeSucceeded=false runtimeMicros=0 reusedTokens=unknown committedGeneratedTokens=unknown vulkanTrackedGraphSubmissions=3 vulkanCommandRecordMicros=41 vulkanQueueSubmitMicros=19 vulkanFenceWaitMicros=1500 vulkanMappedTransferMicros=27\n"
         );
         Ok(())
     }

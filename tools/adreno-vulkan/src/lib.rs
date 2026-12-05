@@ -24,7 +24,10 @@ pub use attention::{
     AttentionDescriptor, AttentionExecutionWitness, AttentionOutput, AttentionStageOutputs,
     AttentionTilePlan, attention_cache_key, cpu_attention_reference, select_attention_plan,
 };
-pub use device::{AdrenoVulkanDevice, CommandBatchRecorder, DeviceLutBuffer, OwnedComputeStage};
+pub use device::{
+    AdrenoVulkanDevice, CommandBatchRecorder, DeviceLutBuffer, OwnedComputeStage,
+    VulkanExecutionTimings,
+};
 pub use executor::{VulkanAttentionExecutor, VulkanPq2Executor};
 pub use graph::{
     TdrChunkPolicy, VulkanBatchedAdapters, VulkanBatchedCheckpoint, VulkanBatchedConfig,

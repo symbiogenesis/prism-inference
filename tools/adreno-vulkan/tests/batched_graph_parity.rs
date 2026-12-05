@@ -232,17 +232,26 @@ fn synthetic_hybrid_qwen35_model(identity: &str) -> ModelResult {
     synthetic_hybrid_qwen35_model_with_layout(identity, 256, 256, 32)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Constructs an explicit synthetic hybrid recurrent-GDN + full-attention Qwen35 test model with configurable dims and context."
-)]
 fn synthetic_hybrid_qwen35_model_with_layout(
     identity: &str,
     embd: usize,
     ffn: usize,
     context_length: u32,
 ) -> ModelResult {
-    let vocab = 16_usize;
+    synthetic_hybrid_qwen35_model_with_vocab(identity, embd, ffn, context_length, 16)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Constructs an explicit synthetic hybrid recurrent-GDN + full-attention Qwen35 test model with configurable dims and context."
+)]
+fn synthetic_hybrid_qwen35_model_with_vocab(
+    identity: &str,
+    embd: usize,
+    ffn: usize,
+    context_length: u32,
+    vocab: usize,
+) -> ModelResult {
     let heads = 4_usize;
     let kv_heads = 2_usize;
     let head = 64_usize;
@@ -3695,6 +3704,41 @@ fn live_gpu_vocab_argmax_matches_cpu_greedy_and_rejects_nonfinite() -> TestResul
     assert!(bad_exec.evaluate_argmax(0).is_err());
     assert!(bad_exec.evaluate_argmax(0).is_err());
 
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires physical Qualcomm Adreno Vulkan Windows ARM64 hardware"]
+fn live_compact_top_k_matches_full_logits_across_vocabulary_tiles() -> TestResult {
+    let model = synthetic_hybrid_qwen35_model_with_vocab("live-vocab-top-k", 256, 256, 32, 4097)?;
+    let mut full = VulkanBatchedGraphExecutor::open(&model, VulkanBatchedConfig::default())?;
+    let config = VulkanBatchedConfig {
+        compact_sampled_top_k: true,
+        ..VulkanBatchedConfig::default()
+    };
+    let mut compact = VulkanBatchedGraphExecutor::open(&model, config)?;
+    assert_eq!(full.max_compact_top_k(), 1);
+    assert_eq!(compact.max_compact_top_k(), 20);
+    for (token, count) in [(0, 3), (1, 9), (2, 21)] {
+        let expected = full.evaluate_token(token)?;
+        let mut ranked: Vec<_> = expected.iter().copied().enumerate().collect();
+        ranked.sort_unstable_by(|(left_id, left), (right_id, right)| {
+            right
+                .partial_cmp(left)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left_id.cmp(right_id))
+        });
+        let mut observed = vec![(0, 0.0); count];
+        compact.evaluate_compact_top_k(token, &mut observed)?;
+        for ((expected_id, expected_value), (id, value)) in ranked.into_iter().zip(observed) {
+            assert_eq!(usize::try_from(id)?, expected_id);
+            assert_eq!(value.to_bits(), expected_value.to_bits());
+        }
+        let mut materialized = Vec::new();
+        compact.read_current_finite_logits(&mut materialized)?;
+        assert_bits_eq(&materialized, &expected, "compact vocabulary full readback");
+        assert_eq!(compact.position(), full.position());
+    }
     Ok(())
 }
 

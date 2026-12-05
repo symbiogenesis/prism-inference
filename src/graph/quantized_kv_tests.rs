@@ -1919,6 +1919,26 @@ fn long_context_attend_tile_preserves_g1_scalar_bits_above_4096_tokens() -> Resu
 }
 
 #[test]
+fn long_context_fitted_kv_tile_preserves_sequential_bits_and_tail() -> Result<()> {
+    // 65 full pages cross the long-context grouped attention threshold,
+    // followed by an incomplete three-row tail. The fixture shares immutable
+    // pages only to bound model-free setup; it is not a quality or speed test.
+    let workers: &[usize] = if cfg!(feature = "parallel-rows") {
+        &[1, 4]
+    } else {
+        &[1]
+    };
+    verify_long_tile_case(&LongTileCase::new(
+        KvCachePolicy::Rotated4FittedKv,
+        4,
+        24,
+        65,
+        3,
+        workers,
+    ))
+}
+
+#[test]
 fn paired_tile_error_fallback_preserves_earliest_token_error() -> Result<()> {
     let heads = 12;
     let kv_heads = 2;

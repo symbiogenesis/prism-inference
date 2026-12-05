@@ -1271,6 +1271,10 @@ impl<P: ProgressSink> Session<'_, P> {
                 if !shared_prev && !native_q2::is_finite_f32_slice(activation) {
                     return Err(self.fail("projection-input-refused-pinned"));
                 }
+            }
+            // Import seals an arena. Validate the entire packet before any
+            // earlier sibling can import its arena on a rejected request.
+            for handle in handles {
                 self.flush_extra_arena(handle.arena_index())?;
             }
             let extra_descs = self.extra_buffer_descs()?;
@@ -5430,12 +5434,22 @@ mod tests {
     }
 
     #[test]
+    fn resident_native_q2_multi_arena_populates_secondary_buffer_and_batches_across_arenas()
+    -> Result<(), Error> {
+        resident_native_q2_multi_arena(false)
+    }
+
+    #[test]
+    fn resident_native_q2_multi_rejects_late_input_before_any_secondary_import() -> Result<(), Error>
+    {
+        resident_native_q2_multi_arena(true)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "Keep unused-arena, import sealing and prepared-view batch lifecycle in the same native session"
     )]
-    fn resident_native_q2_multi_arena_populates_secondary_buffer_and_batches_across_arenas()
-    -> Result<(), Error> {
+    fn resident_native_q2_multi_arena(reject_late_input: bool) -> Result<(), Error> {
         let _serial = SERIAL.lock().map_err(|_| Error::Contract)?;
         let weights_32 = resident_native_q2_weights_32();
         let activation = [1.0_f32; 128];
@@ -5524,6 +5538,27 @@ mod tests {
         assert!(extra_memory[2304..].iter().all(|&byte| byte == 0));
 
         let mut out_a = [99.0_f32; 32];
+        let mut out_b = [99.0_f32; 32];
+        if reject_late_input {
+            let mut invalid_activation = activation;
+            invalid_activation[127] = f32::INFINITY;
+            assert!(
+                session
+                    .submit_resident_multi2(
+                        [&h_a, &h_b],
+                        [&activation, &invalid_activation],
+                        [&mut out_a, &mut out_b],
+                    )
+                    .is_err()
+            );
+            assert!(session.extra_arenas[0].dirty);
+            assert!(!session.extra_arenas[0].dsp_mapped);
+            assert!(session.failed);
+            assert!(out_a.iter().chain(&out_b).all(|value| value.is_nan()));
+            assert_eq!(session.report.operations_submitted, 0);
+            assert_eq!(STATE.lock().map_err(|_| Error::Contract)?.writes, 0);
+            return Ok(());
+        }
         // The unrelated primary projection must not import or mark clean an
         // unread secondary arena merely because its host bytes are prepared.
         NativeQ2Submitter::submit_resident(&mut session, &primary, &activation, &mut out_a)?;
@@ -5537,7 +5572,6 @@ mod tests {
         assert!(session.extra_arenas[0].dsp_mapped);
         assert_eq!(STATE.lock().map_err(|_| Error::Contract)?.n_bufs, 2);
 
-        let mut out_b = [99.0_f32; 32];
         NativeQ2Submitter::submit_resident_batch2(
             &mut session,
             [&h_a, &h_b],

@@ -157,6 +157,31 @@ fn bits(logits: &[f32]) -> Vec<u32> {
     logits.iter().map(|value| value.to_bits()).collect()
 }
 
+#[test]
+fn verifier_rows_reuse_the_live_owner_and_detach_from_snapshots() -> Result<()> {
+    let mut runtime = runtime()?;
+    runtime.publish_logits_row(vec![0.0; 257]);
+    let owner = Arc::as_ptr(&runtime.logits);
+    let previous = runtime.logits.as_ptr();
+    let row = vec![1.0; 257];
+    let incoming = row.as_ptr();
+    runtime.publish_logits_row(row);
+    assert_eq!(Arc::as_ptr(&runtime.logits), owner);
+    assert_eq!(runtime.logits.as_ptr(), incoming);
+    assert!(
+        runtime
+            .batch_logits
+            .iter()
+            .any(|row| row.as_ptr() == previous)
+    );
+    let snapshot = Arc::clone(&runtime.logits);
+    runtime.publish_logits_row(vec![2.0; 257]);
+    assert!(!Arc::ptr_eq(&snapshot, &runtime.logits));
+    assert_eq!(snapshot[0].to_bits(), 1.0_f32.to_bits());
+    assert_eq!(runtime.logits[0].to_bits(), 2.0_f32.to_bits());
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct CompactGreedy;
 

@@ -1978,11 +1978,26 @@ impl<D: Decoder> Runtime<D> {
         }
     }
 
+    fn publish_logits_row(&mut self, row: Vec<f32>) {
+        // Live verifier rows usually have one owner. Move the new vector into
+        // that allocation, detaching only when a snapshot shares the old row.
+        if let Some(current) = Arc::get_mut(&mut self.logits) {
+            let previous = std::mem::replace(current, row);
+            self.recycle_logits_row(previous);
+        } else {
+            let previous = std::mem::replace(&mut self.logits, Arc::new(row));
+            self.recycle_logits(previous);
+        }
+    }
+
     fn recycle_logits(&mut self, logits: Arc<Vec<f32>>) {
-        if let Ok(mut values) = Arc::try_unwrap(logits)
-            && values.capacity() > 0
-            && self.batch_logits.len() < MAX_RECYCLED_BATCH_LOGITS
-        {
+        if let Ok(values) = Arc::try_unwrap(logits) {
+            self.recycle_logits_row(values);
+        }
+    }
+
+    fn recycle_logits_row(&mut self, mut values: Vec<f32>) {
+        if values.capacity() > 0 && self.batch_logits.len() < MAX_RECYCLED_BATCH_LOGITS {
             values.clear();
             self.batch_logits.push(values);
         }
@@ -2003,11 +2018,8 @@ impl<D: Decoder> Runtime<D> {
     }
 
     fn recycle_batch_rows(&mut self, rows: Vec<Vec<f32>>) {
-        for mut row in rows {
-            if row.capacity() > 0 && self.batch_logits.len() < MAX_RECYCLED_BATCH_LOGITS {
-                row.clear();
-                self.batch_logits.push(row);
-            }
+        for row in rows {
+            self.recycle_logits_row(row);
         }
     }
 

@@ -1,7 +1,7 @@
 //! Opt-in weight-sharing target verification with complete-prefix replay.
 
 use super::{
-    Arc, Decoder, FiniteLogits, Result, Runtime, Snapshot, SpeculativeStats, VerificationLimits,
+    Decoder, FiniteLogits, Result, Runtime, Snapshot, SpeculativeStats, VerificationLimits,
     VerifiedRound, greedy_finite, invalid,
 };
 
@@ -107,8 +107,7 @@ impl<D: Decoder> Runtime<D> {
             .pop()
             .ok_or_else(|| invalid("missing final batch logits"))?;
         self.recycle_batch_rows(rows);
-        let previous_logits = std::mem::replace(&mut self.logits, Arc::new(final_row));
-        self.recycle_logits(previous_logits);
+        self.publish_logits_row(final_row);
         committed.extend_from_slice(draft);
         let mut bonus_emitted = 0_u64;
         if allow_bonus {
@@ -139,6 +138,7 @@ mod tests {
     use super::*;
     use crate::runtime::{Cancellation, Generation, Limits};
     use std::cell::Cell;
+    use std::sync::Arc;
 
     #[derive(Default)]
     struct BatchControl {

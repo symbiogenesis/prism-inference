@@ -2,9 +2,9 @@
 
 use super::{
     Arc, Cancellation, Completion, Decoder, Finish, FiniteLogits, Generation, GenerationPhase,
-    GenerationTimings, Instant, MAX_RECYCLED_BATCH_LOGITS, MAX_SPECULATIVE_DRAFT_TOKENS, MediaSpan,
-    MultimodalChunk, Prefill, PromptEndCapture, Result, Runtime, Sampler, Snapshot,
-    SpeculativeStats, SuffixDraftConfig, VerifiedRound, check_deadline, invalid, measure,
+    GenerationTimings, Instant, MAX_SPECULATIVE_DRAFT_TOKENS, MediaSpan, MultimodalChunk, Prefill,
+    PromptEndCapture, Result, Runtime, Sampler, Snapshot, SpeculativeStats, SuffixDraftConfig,
+    VerifiedRound, check_deadline, invalid, measure,
 };
 use crate::speculative::{
     AdaptiveGateConfig, AdaptiveGateDecision, AdaptiveSpeculationGate, MovingSourceCursor,
@@ -665,14 +665,8 @@ impl<D: Decoder> Runtime<D> {
         check()?;
         let mut row = self.batch_logits.pop().unwrap_or_default();
         row.clear();
-        let recycle_row = |runtime: &mut Self, mut row: Vec<f32>| {
-            if row.capacity() > 0 && runtime.batch_logits.len() < MAX_RECYCLED_BATCH_LOGITS {
-                row.clear();
-                runtime.batch_logits.push(row);
-            }
-        };
         if let Err(error) = check() {
-            recycle_row(self, row);
+            self.recycle_logits_row(row);
             return Err(error);
         }
         let evaluation = self
@@ -685,19 +679,18 @@ impl<D: Decoder> Runtime<D> {
                     || length != row.len()
                     || !std::ptr::eq(pointer, row.as_ptr())
                 {
-                    recycle_row(self, row);
+                    self.recycle_logits_row(row);
                     return Err(invalid("native decoder returned invalid anchor logits"));
                 }
                 if let Err(error) = check() {
-                    recycle_row(self, row);
+                    self.recycle_logits_row(row);
                     return Err(error);
                 }
-                let previous_logits = std::mem::replace(&mut self.logits, Arc::new(row));
-                self.recycle_logits(previous_logits);
+                self.publish_logits_row(row);
                 Ok(())
             }
             Err(error) => {
-                recycle_row(self, row);
+                self.recycle_logits_row(row);
                 Err(error)
             }
         }
@@ -737,8 +730,7 @@ impl<D: Decoder> Runtime<D> {
                 return Err(invalid("missing folded correction logits"));
             };
             self.recycle_batch_rows(rows);
-            let previous_logits = std::mem::replace(&mut self.logits, Arc::new(row));
-            self.recycle_logits(previous_logits);
+            self.publish_logits_row(row);
             *pending_anchor = None;
             carried_tokens.clear();
             let elapsed = start.elapsed();
@@ -884,9 +876,7 @@ impl<D: Decoder> Runtime<D> {
             self.evaluate_folded_rows(carried_tokens, block, check, &mut effects.timings)?;
 
         if anchor_len == 1 {
-            let previous_logits =
-                std::mem::replace(&mut self.logits, Arc::new(std::mem::take(&mut rows[0])));
-            self.recycle_logits(previous_logits);
+            self.publish_logits_row(std::mem::take(&mut rows[0]));
         }
 
         let mut accepted = 0_usize;
@@ -940,11 +930,7 @@ impl<D: Decoder> Runtime<D> {
                 ));
             }
             self.tokens.push(candidate);
-            let previous_logits = std::mem::replace(
-                &mut self.logits,
-                Arc::new(std::mem::take(&mut rows[anchor_len + index])),
-            );
-            self.recycle_logits(previous_logits);
+            self.publish_logits_row(std::mem::take(&mut rows[anchor_len + index]));
             accepted += 1;
             effects.deliver(candidate, check)?;
         }
@@ -1202,9 +1188,7 @@ impl<D: Decoder> Runtime<D> {
             }
             if let Some((_, rows)) = &mut batch {
                 self.tokens.push(candidate);
-                let previous_logits =
-                    std::mem::replace(&mut self.logits, Arc::new(std::mem::take(&mut rows[index])));
-                self.recycle_logits(previous_logits);
+                self.publish_logits_row(std::mem::take(&mut rows[index]));
             } else {
                 self.evaluate_sampled_suffix_token(candidate, check, &mut effects.timings)?;
                 sequential_evals += 1;

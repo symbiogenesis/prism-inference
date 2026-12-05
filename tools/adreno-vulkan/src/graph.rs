@@ -272,6 +272,9 @@ pub struct VulkanBatchedConfig {
     /// Zero disables the verification path. Nonzero `2..=8` values require
     /// independent exact single-token parity for the selected model and device.
     pub verification_tile_tokens: usize,
+    /// Evaluate GDN gates in the Conv1D/SiLU/L2 epilogue for supported recurrent shapes.
+    /// Independent device parity is required before enabling this experimental path.
+    pub fuse_gdn_gates: bool,
     /// Optional disk file path for persisting driver `VkPipelineCache` binaries across runs.
     ///
     /// When `Some`, [`VulkanBatchedGraphExecutor::open_with_adapters`] attempts to seed the
@@ -292,6 +295,7 @@ impl Default for VulkanBatchedConfig {
             pinned_arithmetic: None,
             prefill_tile_tokens: 64,
             verification_tile_tokens: 0,
+            fuse_gdn_gates: false,
             pipeline_cache_path: None,
         }
     }
@@ -379,6 +383,7 @@ pub struct VulkanLayerPipelines {
     conv1d_silu_batched_inplace: PipelineId,
     conv1d_silu_batched_inplace_k4: PipelineId,
     conv1d_silu_l2_norm_batched_inplace_k4_d128: PipelineId,
+    conv1d_gdn_gates: Option<PipelineId>,
     l2_norm: PipelineId,
     l2_norm_batched_strided: PipelineId,
     gdn_step: PipelineId,
@@ -492,6 +497,7 @@ struct PreparedLayerShaders {
     use_wave64: bool,
     proj: PreparedProjectionShaders,
     modules: [PreparedShaderSpec; 141],
+    conv1d_gdn_gates: Option<PreparedShaderSpec>,
     shader_digests_sha256: String,
 }
 
@@ -514,11 +520,13 @@ impl VulkanLayerPipelines {
         requested: Option<ProjectionKernelPath>,
         supports_sdot: bool,
         use_wave64: bool,
+        fuse_gdn_gates: bool,
     ) -> Result<PreparedLayerShaders, Error> {
         let kernel = resolve_projection_kernel(requested, supports_sdot)?;
         Self::prepare(
             kernel == ProjectionKernelPath::IntegerDotPacked4x8,
             use_wave64,
+            fuse_gdn_gates,
         )
     }
 
@@ -528,7 +536,11 @@ impl VulkanLayerPipelines {
         clippy::too_many_lines,
         reason = "Emits and digests all whole-layer, projection, LoRA, batched prefill, and F32/packed-FP16 attention SPIR-V modules in parallel."
     )]
-    fn prepare(use_sdot: bool, use_wave64_shuffle: bool) -> Result<PreparedLayerShaders, Error> {
+    fn prepare(
+        use_sdot: bool,
+        use_wave64_shuffle: bool,
+        fuse_gdn_gates: bool,
+    ) -> Result<PreparedLayerShaders, Error> {
         let proj = ProjectionPipelines::prepare(use_sdot, use_wave64_shuffle)?;
         let mut hasher = Hasher::new().map_err(|err| Error::InvalidInput(err.to_string()))?;
         hash_bytes(&mut hasher, b"vulkan-layer-pipelines-v9:")?;
@@ -1081,6 +1093,22 @@ impl VulkanLayerPipelines {
 
         let modules =
             prepare_shader_specs_parallel(&descriptors, use_sdot, use_wave64_shuffle, &mut hasher)?;
+        let conv1d_gdn_gates = if fuse_gdn_gates {
+            let [candidate] = prepare_shader_specs_parallel(
+                &[(
+                    b"conv1d_silu_l2_norm_gdn_gates_k4_d128_f32",
+                    7,
+                    4,
+                    |_, wave64| spirv::conv1d_silu_l2_norm_gdn_gates_k4_d128_f32(wave64),
+                )],
+                use_sdot,
+                use_wave64_shuffle,
+                &mut hasher,
+            )?;
+            Some(candidate)
+        } else {
+            None
+        };
         let digest_bytes = hasher
             .finish()
             .map_err(|err| Error::InvalidInput(err.to_string()))?;
@@ -1091,6 +1119,7 @@ impl VulkanLayerPipelines {
             use_wave64: use_wave64_shuffle,
             proj,
             modules,
+            conv1d_gdn_gates,
             shader_digests_sha256,
         })
     }
@@ -1116,6 +1145,13 @@ impl VulkanLayerPipelines {
             .map(|spec| (spec.words.as_slice(), spec.num_buffers, spec.push_u32s))
             .collect();
         let ids = device.create_compute_pipelines_batch(&batch_specs)?;
+        let conv1d_gdn_gates = prepared
+            .conv1d_gdn_gates
+            .as_ref()
+            .map(|spec| {
+                device.create_compute_pipeline(&spec.words, spec.num_buffers, spec.push_u32s)
+            })
+            .transpose()?;
         let [
             attn_qk_digest,
             attn_qk_f16kv_digest,
@@ -1360,6 +1396,7 @@ impl VulkanLayerPipelines {
             conv1d_silu_batched_inplace,
             conv1d_silu_batched_inplace_k4,
             conv1d_silu_l2_norm_batched_inplace_k4_d128,
+            conv1d_gdn_gates,
             l2_norm,
             l2_norm_batched_strided,
             gdn_step,
@@ -1476,7 +1513,7 @@ impl VulkanLayerPipelines {
     /// creation or digest calculation fails.
     pub fn compile(device: &mut AdrenoVulkanDevice, use_sdot: bool) -> Result<Self, Error> {
         let use_wave64 = device.capabilities().wave64_subgroup_shuffle;
-        let prepared = Self::prepare(use_sdot, use_wave64)?;
+        let prepared = Self::prepare(use_sdot, use_wave64, false)?;
         Self::compile_prepared(device, prepared)
     }
 
@@ -2269,6 +2306,7 @@ impl VulkanBatchedGraphExecutor {
                         config.kernel_path,
                         caps.supports_integer_dot_4x8(),
                         caps.wave64_subgroup_shuffle,
+                        config.fuse_gdn_gates,
                     )?;
                     Ok((prepared.shader_digests_sha256.clone(), prepared))
                 },
@@ -2371,11 +2409,17 @@ impl VulkanBatchedGraphExecutor {
         let use_wave64 = device.capabilities().wave64_subgroup_shuffle;
         let pipelines = match prepared_shaders {
             Some(prepared)
-                if prepared.use_sdot == use_sdot && prepared.use_wave64 == use_wave64 =>
+                if prepared.use_sdot == use_sdot
+                    && prepared.use_wave64 == use_wave64
+                    && prepared.conv1d_gdn_gates.is_some() == config.fuse_gdn_gates =>
             {
                 VulkanLayerPipelines::compile_prepared(&mut device, prepared)?
             }
-            _ => VulkanLayerPipelines::compile(&mut device, use_sdot)?,
+            _ => {
+                let prepared =
+                    VulkanLayerPipelines::prepare(use_sdot, use_wave64, config.fuse_gdn_gates)?;
+                VulkanLayerPipelines::compile_prepared(&mut device, prepared)?
+            }
         };
         let min_align =
             usize::try_from(device.min_storage_buffer_offset_alignment().max(1)).unwrap_or(256);
@@ -4974,21 +5018,38 @@ impl VulkanBatchedGraphExecutor {
 
         let gdn_out_buf = if self.geometry.convolution <= 8 && self.geometry.ssm_head <= 256 {
             let batched_out_buf = self.scratch.proj_e;
-            let gates_grid = checked_grid(
-                &self.device,
-                [v_heads_u32.div_ceil(WORKGROUP_X), tokens_u32, 1],
-            )?;
             let fuse_conv_l2 = can_fuse_conv1d_silu_l2_norm_k4_d128(&self.geometry);
+            let fused_gates = self.pipelines.conv1d_gdn_gates.filter(|_| fuse_conv_l2);
+            let gate_bindings = [
+                BufferSpan::whole(proj_alpha_buf),
+                BufferSpan::whole(proj_beta_buf),
+                BufferSpan::whole(time_bias),
+                BufferSpan::whole(ssm_a),
+            ];
 
             if fuse_conv_l2 {
                 let fused_conv_grid = checked_grid(&self.device, [channels_u32 / 128, 1, 1])?;
+                let [alpha, beta, time_bias, ssm_a] = gate_bindings;
+                let bindings = [
+                    BufferSpan::whole(proj_qkv_buf),
+                    BufferSpan::whole(active_conv_state),
+                    BufferSpan::whole(convolution_w),
+                    alpha,
+                    beta,
+                    time_bias,
+                    ssm_a,
+                ];
+                let (pipeline, bindings) = if let Some(pipeline) = fused_gates {
+                    (pipeline, bindings.as_slice())
+                } else {
+                    (
+                        self.pipelines.conv1d_silu_l2_norm_batched_inplace_k4_d128,
+                        &bindings[..3],
+                    )
+                };
                 self.batch_recorder.push_barrier(
-                    self.pipelines.conv1d_silu_l2_norm_batched_inplace_k4_d128,
-                    &[
-                        BufferSpan::whole(proj_qkv_buf),
-                        BufferSpan::whole(active_conv_state),
-                        BufferSpan::whole(convolution_w),
-                    ],
+                    pipeline,
+                    bindings,
                     &[
                         channels_u32,
                         tokens_u32,
@@ -5024,17 +5085,18 @@ impl VulkanBatchedGraphExecutor {
                     );
                 }
             }
-            self.batch_recorder.push_concurrent(
-                self.pipelines.gdn_gates_batched,
-                &[
-                    BufferSpan::whole(proj_alpha_buf),
-                    BufferSpan::whole(proj_beta_buf),
-                    BufferSpan::whole(time_bias),
-                    BufferSpan::whole(ssm_a),
-                ],
-                &[v_heads_u32, tokens_u32],
-                gates_grid,
-            );
+            if fused_gates.is_none() {
+                let gates_grid = checked_grid(
+                    &self.device,
+                    [v_heads_u32.div_ceil(WORKGROUP_X), tokens_u32, 1],
+                )?;
+                self.batch_recorder.push_concurrent(
+                    self.pipelines.gdn_gates_batched,
+                    &gate_bindings,
+                    &[v_heads_u32, tokens_u32],
+                    gates_grid,
+                );
+            }
             if !fuse_conv_l2 {
                 let l2_grid = checked_grid(&self.device, [1, qk_heads_u32, tokens_u32])?;
                 self.batch_recorder.push_barrier(
@@ -11627,6 +11689,103 @@ mod tests {
 
     #[test]
     #[ignore = "Requires live Qualcomm Adreno Vulkan hardware."]
+    fn live_fused_conv1d_gdn_gates_matches_separate_dispatches_bitwise() -> Result<(), Error> {
+        const QK_HEADS: u16 = 2;
+        const VALUE_HEADS: u16 = 3;
+        const HEADS: u16 = QK_HEADS + VALUE_HEADS;
+        const CHANNELS: u16 = 128 * HEADS;
+        let mut device = AdrenoVulkanDevice::open()?;
+        let use_subgroup = device.capabilities().wave64_subgroup_shuffle;
+        let conv = device.create_compute_pipeline(
+            &spirv::conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_with_subgroup(
+                use_subgroup,
+            ),
+            3,
+            4,
+        )?;
+        let gates = device.create_compute_pipeline(&spirv::gdn_gates_batched_f32(), 4, 2)?;
+        let fused = device.create_compute_pipeline(
+            &spirv::conv1d_silu_l2_norm_gdn_gates_k4_d128_f32(use_subgroup),
+            7,
+            4,
+        )?;
+        for tokens in [1_u16, 2, 4, 8] {
+            let mut buffers = BufferCleanupGuard::new(&mut device);
+            let qkv = vec![0.125; usize::from(tokens) * usize::from(CHANNELS)];
+            let state = vec![-0.0625; 3 * usize::from(CHANNELS)];
+            let gate_elems = usize::from(tokens) * usize::from(VALUE_HEADS);
+            let alpha: Vec<_> = [-50.0, 1.0, 19.999, 20.0, 20.001, 45.0]
+                .into_iter()
+                .cycle()
+                .take(gate_elems)
+                .collect();
+            let beta: Vec<_> = [-88.0, -1.0, -0.0, 0.0, 1.0, 88.0]
+                .into_iter()
+                .cycle()
+                .take(gate_elems)
+                .collect();
+            let weights = buffers.alloc_f32_buffer(&vec![0.0625; 4 * usize::from(CHANNELS)])?;
+            let bias = buffers.alloc_f32_buffer(&[0.25, -0.125, 0.0])?;
+            let ssm_a = buffers.alloc_f32_buffer(&[-0.5, 0.0, -1.0])?;
+            let ref_qkv = buffers.alloc_f32_buffer(&qkv)?;
+            let ref_state = buffers.alloc_f32_buffer(&state)?;
+            let ref_alpha = buffers.alloc_f32_buffer(&alpha)?;
+            let ref_beta = buffers.alloc_f32_buffer(&beta)?;
+            let fused_qkv = buffers.alloc_f32_buffer(&qkv)?;
+            let fused_state = buffers.alloc_f32_buffer(&state)?;
+            let fused_alpha = buffers.alloc_f32_buffer(&alpha)?;
+            let fused_beta = buffers.alloc_f32_buffer(&beta)?;
+            let push = [
+                u32::from(CHANNELS),
+                u32::from(tokens),
+                u32::from(QK_HEADS),
+                1.0e-6_f32.to_bits(),
+            ];
+            let conv_grid = [u32::from(HEADS), 1, 1];
+            buffers.device.submit_compute(
+                conv,
+                &[ref_qkv, ref_state, weights],
+                &push,
+                conv_grid,
+            )?;
+            buffers.device.submit_compute(
+                gates,
+                &[ref_alpha, ref_beta, bias, ssm_a],
+                &[u32::from(VALUE_HEADS), u32::from(tokens)],
+                [1, u32::from(tokens), 1],
+            )?;
+            buffers.device.submit_compute(
+                fused,
+                &[
+                    fused_qkv,
+                    fused_state,
+                    weights,
+                    fused_alpha,
+                    fused_beta,
+                    bias,
+                    ssm_a,
+                ],
+                &push,
+                conv_grid,
+            )?;
+            for (label, len, reference, candidate) in [
+                ("qkv", qkv.len(), ref_qkv, fused_qkv),
+                ("convolution state", state.len(), ref_state, fused_state),
+                ("alpha", gate_elems, ref_alpha, fused_alpha),
+                ("beta", gate_elems, ref_beta, fused_beta),
+            ] {
+                let mut expected = vec![0; len * 4];
+                let mut actual = vec![0; len * 4];
+                buffers.device.read_buffer_bytes(reference, &mut expected)?;
+                buffers.device.read_buffer_bytes(candidate, &mut actual)?;
+                assert_eq!(actual, expected, "{label}, {tokens} tokens");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires live Qualcomm Adreno Vulkan hardware."]
     #[expect(
         clippy::too_many_lines,
         reason = "Compares 2-row vec4 GDN decode/scan against scalar GDN scan across live Adreno shapes."
@@ -12510,16 +12669,29 @@ mod tests {
         };
         use ProjectionKernelPath::{IntegerDotPacked4x8, PortableIntegerFallback};
 
-        let p_base = VulkanLayerPipelines::prepare_for_capabilities(None, false, false)?;
-        let p_sdot = VulkanLayerPipelines::prepare_for_capabilities(None, true, false)?;
-        let p_wave = VulkanLayerPipelines::prepare_for_capabilities(None, false, true)?;
-        let p_both = VulkanLayerPipelines::prepare_for_capabilities(None, true, true)?;
+        let p_base = VulkanLayerPipelines::prepare_for_capabilities(None, false, false, false)?;
+        let p_sdot = VulkanLayerPipelines::prepare_for_capabilities(None, true, false, false)?;
+        let p_wave = VulkanLayerPipelines::prepare_for_capabilities(None, false, true, false)?;
+        let p_both = VulkanLayerPipelines::prepare_for_capabilities(None, true, true, false)?;
+        let p_fused_gdn = VulkanLayerPipelines::prepare_for_capabilities(None, false, false, true)?;
+        assert!(!VulkanBatchedConfig::default().fuse_gdn_gates);
+        assert!(p_base.conv1d_gdn_gates.is_none());
+        assert!(p_fused_gdn.conv1d_gdn_gates.is_some());
+        assert_ne!(
+            p_fused_gdn.shader_digests_sha256,
+            p_base.shader_digests_sha256
+        );
         assert_eq!(
             resolve_projection_kernel(Some(PortableIntegerFallback), true)?,
             PortableIntegerFallback
         );
         assert!(matches!(
-            VulkanLayerPipelines::prepare_for_capabilities(Some(IntegerDotPacked4x8), false, true),
+            VulkanLayerPipelines::prepare_for_capabilities(
+                Some(IntegerDotPacked4x8),
+                false,
+                true,
+                false
+            ),
             Err(Error::Unsupported)
         ));
 
@@ -12529,6 +12701,7 @@ mod tests {
             (&p_sdot, true, false),
             (&p_wave, false, true),
             (&p_both, true, true),
+            (&p_fused_gdn, false, false),
         ] {
             assert_eq!(
                 (prepared.use_sdot, prepared.use_wave64),
@@ -12564,16 +12737,16 @@ mod tests {
     )]
     fn prepared_layer_pipelines_v9_includes_fused_kernels_and_distinct_digests() -> Result<(), Error>
     {
-        let p_base = VulkanLayerPipelines::prepare(false, false)?;
-        let p_sdot = VulkanLayerPipelines::prepare(true, false)?;
-        let p_wave = VulkanLayerPipelines::prepare(false, true)?;
-        let p_both = VulkanLayerPipelines::prepare(true, true)?;
+        let p_base = VulkanLayerPipelines::prepare(false, false, false)?;
+        let p_sdot = VulkanLayerPipelines::prepare(true, false, false)?;
+        let p_wave = VulkanLayerPipelines::prepare(false, true, false)?;
+        let p_both = VulkanLayerPipelines::prepare(true, true, false)?;
 
         assert_eq!(p_base.modules.len(), 141);
         assert_eq!(p_both.modules.len(), 141);
         assert_eq!(
             p_both.shader_digests_sha256,
-            VulkanLayerPipelines::prepare(true, true)?.shader_digests_sha256
+            VulkanLayerPipelines::prepare(true, true, false)?.shader_digests_sha256
         );
         assert_ne!(p_base.shader_digests_sha256, p_sdot.shader_digests_sha256);
         assert_ne!(p_base.shader_digests_sha256, p_wave.shader_digests_sha256);
@@ -13714,7 +13887,7 @@ mod tests {
     #[test]
     fn dual_wave_h1024_capability_bounds_decode_cb_cache_key_and_pool_contracts()
     -> Result<(), Error> {
-        let p_both = VulkanLayerPipelines::prepare(true, true)?;
+        let p_both = VulkanLayerPipelines::prepare(true, true, false)?;
         let by_tag: BTreeMap<&[u8], &PreparedShaderSpec> =
             p_both.modules.iter().map(|m| (m.tag, m)).collect();
         for (tag_256, tag_512) in [

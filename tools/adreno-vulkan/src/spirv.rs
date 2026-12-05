@@ -15079,11 +15079,33 @@ pub fn conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32() -> Vec<u32> {
 pub fn conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_with_subgroup(
     use_subgroup_shuffle: bool,
 ) -> Vec<u32> {
+    emit_conv1d_silu_l2_norm_k4_d128(use_subgroup_shuffle, false)
+}
+
+/// Emits the fused Conv1D/SiLU/L2 kernel with GDN gate preparation in its value-head epilogue.
+///
+/// The first three bindings and push constants match the baseline Conv1D/SiLU/L2 kernel.
+/// Extra bindings are `3` read-write alpha, `4` read-write beta, `5` read-only time bias
+/// and `6` read-only SSM A. Gates are token-major with one entry per value head.
+#[must_use]
+pub fn conv1d_silu_l2_norm_gdn_gates_k4_d128_f32(use_subgroup_shuffle: bool) -> Vec<u32> {
+    emit_conv1d_silu_l2_norm_k4_d128(use_subgroup_shuffle, true)
+}
+
+fn emit_conv1d_silu_l2_norm_k4_d128(use_subgroup_shuffle: bool, fuse_gdn_gates: bool) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 4);
     let push_var = push_var.unwrap_or(0);
     let qkv_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadWrite);
     let state_buf = b.storage_buffer(1, ElemType::F32, AccessMode::ReadWrite);
     let weight_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadOnly);
+    let gates = fuse_gdn_gates.then(|| {
+        [
+            b.storage_buffer(3, ElemType::F32, AccessMode::ReadWrite),
+            b.storage_buffer(4, ElemType::F32, AccessMode::ReadWrite),
+            b.storage_buffer(5, ElemType::F32, AccessMode::ReadOnly),
+            b.storage_buffer(6, ElemType::F32, AccessMode::ReadOnly),
+        ]
+    });
     let wg_reduce = (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(WORKGROUP_X));
 
     let lid_vec = b.local_invocation_id();
@@ -15148,6 +15170,19 @@ pub fn conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_with_subgroup(
                 |b| {
                     b.store_sb_f32(qkv_buf, idx0, act0);
                     b.store_sb_f32(qkv_buf, idx1, act1);
+                    if let Some([alpha, beta, time_bias, ssm_a]) = gates {
+                        // Each V-head workgroup owns one gate pair for this token.
+                        let first_lane = b.u_eq(lid, c0);
+                        b.emit_if(first_lane, |b| {
+                            let value_head = b.usub(head_idx, qk_heads);
+                            let value_heads = b.usub(num_heads, qk_heads);
+                            let token_base = b.umul(tok, value_heads);
+                            let gate_index = b.uadd(token_base, value_head);
+                            emit_gdn_gates_body(
+                                b, alpha, beta, time_bias, ssm_a, gate_index, value_head,
+                            );
+                        });
+                    }
                 },
             );
         });
@@ -21114,6 +21149,34 @@ mod tests {
             count_spirv_barriers(&f32_gemm_batched_vec4_with_subgroup(true)),
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fused_conv1d_gdn_gates_preserves_gate_arithmetic_spirv() -> Result<(), Error> {
+        let separate_gates = gdn_gates_batched_f32();
+        for use_subgroup in [false, true] {
+            let conv = conv1d_silu_l2_norm_batched_inplace_tap_major_k4_d128_f32_with_subgroup(
+                use_subgroup,
+            );
+            let fused = conv1d_silu_l2_norm_gdn_gates_k4_d128_f32(use_subgroup);
+            assert_valid_spirv_structure(&fused, Some(false));
+            assert_eq!(extract_local_size(&fused)?, [64, 1, 1]);
+            assert_eq!(count_spirv_barriers(&fused), count_spirv_barriers(&conv));
+            for op in [
+                spirv::Op::FAdd,
+                spirv::Op::FSub,
+                spirv::Op::FMul,
+                spirv::Op::FDiv,
+                spirv::Op::ExtInst,
+            ] {
+                assert_eq!(
+                    count_opcode(&fused, op),
+                    count_opcode(&conv, op) + count_opcode(&separate_gates, op),
+                    "{op:?}"
+                );
+            }
+        }
         Ok(())
     }
 

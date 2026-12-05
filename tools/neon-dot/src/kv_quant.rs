@@ -7392,7 +7392,7 @@ mod native {
             unsafe { vst4q_f32(chunk.as_mut_ptr(), output) };
         }
         let mut half = 4;
-        while half < DIMENSION / 2 {
+        while half < DIMENSION / 4 {
             for block in values.chunks_exact_mut(half * 2) {
                 let (left, right) = block.split_at_mut(half);
                 for (left, right) in left
@@ -7416,35 +7416,49 @@ mod native {
             }
             half *= 2;
         }
-        // The final half-width-128 butterfly already visits every output.
-        // Normalize and check each result before its only store, retaining the
-        // separate binary32 addition/subtraction and multiplication boundary.
+        // Each column of four quarters is independent in the last two stages.
+        // Feed the half-width-64 sums and differences straight into half-width
+        // 128, keeping the original rounding before normalization and storage.
         let normalization = vdupq_n_f32(0.0625);
         let magnitude = vdupq_n_u32(0x7fff_ffff);
         let infinity = vdupq_n_u32(0x7f80_0000);
         let mut finite = vdupq_n_u32(u32::MAX);
         let (left, right) = values.split_at_mut(DIMENSION / 2);
-        for (left, right) in left
+        let (a, b) = left.split_at_mut(DIMENSION / 4);
+        let (c, d) = right.split_at_mut(DIMENSION / 4);
+        for (((a, b), c), d) in a
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
-            .zip(right.as_chunks_mut::<4>().0)
+            .zip(b.as_chunks_mut::<4>().0)
+            .zip(c.as_chunks_mut::<4>().0)
+            .zip(d.as_chunks_mut::<4>().0)
         {
-            // SAFETY: left and right are disjoint initialized four-value
-            // chunks of the unique row and stay valid through both stores.
-            let a = unsafe { vld1q_f32(left.as_ptr()) };
-            // SAFETY: right supplies its own disjoint initialized vector.
-            let b = unsafe { vld1q_f32(right.as_ptr()) };
-            let sum = vmulq_f32(vaddq_f32(a, b), normalization);
-            let difference = vmulq_f32(vsubq_f32(a, b), normalization);
-            let sum_magnitude = vandq_u32(vreinterpretq_u32_f32(sum), magnitude);
-            let difference_magnitude = vandq_u32(vreinterpretq_u32_f32(difference), magnitude);
-            finite = vandq_u32(finite, vcltq_u32(sum_magnitude, infinity));
-            finite = vandq_u32(finite, vcltq_u32(difference_magnitude, infinity));
-            // SAFETY: left remains a unique four-value output chunk.
-            unsafe { vst1q_f32(left.as_mut_ptr(), sum) };
-            // SAFETY: right is disjoint and has room for its four outputs.
-            unsafe { vst1q_f32(right.as_mut_ptr(), difference) };
+            // SAFETY: each disjoint quarter supplies four initialized f32s.
+            let (va, vb, vc, vd) = unsafe {
+                (
+                    vld1q_f32(a.as_ptr()),
+                    vld1q_f32(b.as_ptr()),
+                    vld1q_f32(c.as_ptr()),
+                    vld1q_f32(d.as_ptr()),
+                )
+            };
+            for (low, high, left, right) in [
+                (a, c, vaddq_f32(va, vb), vaddq_f32(vc, vd)),
+                (b, d, vsubq_f32(va, vb), vsubq_f32(vc, vd)),
+            ] {
+                let sum = vmulq_f32(vaddq_f32(left, right), normalization);
+                let difference = vmulq_f32(vsubq_f32(left, right), normalization);
+                let sum_magnitude = vandq_u32(vreinterpretq_u32_f32(sum), magnitude);
+                let difference_magnitude = vandq_u32(vreinterpretq_u32_f32(difference), magnitude);
+                finite = vandq_u32(finite, vcltq_u32(sum_magnitude, infinity));
+                finite = vandq_u32(finite, vcltq_u32(difference_magnitude, infinity));
+                // SAFETY: low and high point to separate four-value output chunks.
+                unsafe {
+                    vst1q_f32(low.as_mut_ptr(), sum);
+                    vst1q_f32(high.as_mut_ptr(), difference);
+                }
+            }
         }
         vminvq_u32(finite) != 0
     }

@@ -2362,6 +2362,7 @@ impl<D: Decoder> Runtime<D> {
     ) -> Result<bool> {
         check()?;
         self.tokens.try_reserve(1)?;
+        ranked.fill((u32::MAX, f32::NAN));
         self.decoder.evaluate_compact_top_k(token, ranked)?;
         let vocabulary = self.decoder.vocab_size();
         if ranked.iter().enumerate().any(|(index, &(id, value))| {
@@ -2375,7 +2376,9 @@ impl<D: Decoder> Runtime<D> {
         check()?;
         // The pinned partial sort preserves its own heap order on equal
         // logits. A boundary tie can also change which token IDs survive.
-        let has_ties = ranked.windows(2).any(|pair| pair[0].1 == pair[1].1);
+        let has_ties = ranked
+            .windows(2)
+            .any(|pair| pair[0].1.partial_cmp(&pair[1].1) == Some(std::cmp::Ordering::Equal));
         if has_ties {
             self.write_logits_with(0, check, Decoder::read_current_finite_logits)?;
         }

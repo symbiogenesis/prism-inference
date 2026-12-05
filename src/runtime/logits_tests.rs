@@ -10,13 +10,20 @@ enum Failure {
     Evaluate,
 }
 
+#[derive(Clone, Copy)]
+enum CompactMode {
+    Disabled,
+    TopOne,
+    TiedTopK,
+    MissingWitness,
+}
+
 struct Reusable {
     tokens: Vec<u32>,
     initial_capacities: Vec<usize>,
     failure: Failure,
     restore_fails: bool,
-    compact: bool,
-    wider_compact: bool,
+    compact: CompactMode,
     pending_logits: Vec<f32>,
     compact_evals: usize,
     materializations: usize,
@@ -62,7 +69,7 @@ impl Decoder for Reusable {
         Ok(())
     }
     fn supports_top_logit(&self) -> bool {
-        self.compact
+        !matches!(self.compact, CompactMode::Disabled)
     }
 
     fn evaluate_top_logit(&mut self, token: u32) -> Result<(u32, f32)> {
@@ -73,10 +80,10 @@ impl Decoder for Reusable {
     }
 
     fn max_compact_top_k(&self) -> usize {
-        if self.wider_compact {
-            2
-        } else {
-            usize::from(self.supports_top_logit())
+        match self.compact {
+            CompactMode::Disabled => 0,
+            CompactMode::TopOne => 1,
+            CompactMode::TiedTopK | CompactMode::MissingWitness => 2,
         }
     }
 
@@ -92,8 +99,10 @@ impl Decoder for Reusable {
         *first = (id, logit);
         // The target's other 256 entries all compare equal, including the
         // rank-2 candidate and the first discarded candidate.
-        *second = (if id == 0 { 1 } else { 0 }, -0.0);
-        *witness = (if id < 2 { 2 } else { 1 }, -0.0);
+        *second = (u32::from(id == 0), -0.0);
+        if !matches!(self.compact, CompactMode::MissingWitness) {
+            *witness = (if id < 2 { 2 } else { 1 }, -0.0);
+        }
         Ok(())
     }
 
@@ -126,8 +135,7 @@ fn runtime() -> Result<Runtime<Reusable>> {
             initial_capacities: Vec::new(),
             failure: Failure::None,
             restore_fails: false,
-            compact: false,
-            wider_compact: false,
+            compact: CompactMode::Disabled,
             pending_logits: Vec::new(),
             compact_evals: 0,
             materializations: 0,
@@ -182,7 +190,7 @@ impl Sampler for TiedCutoff {
 fn compact_top_k_boundary_tie_reads_full_logits_without_replaying_a_token() -> Result<()> {
     let mut reference = runtime()?;
     let mut compact = runtime()?;
-    compact.decoder.wider_compact = true;
+    compact.decoder.compact = CompactMode::TiedTopK;
     let options = Generation {
         max_tokens: 4,
         stop_tokens: vec![6],
@@ -211,10 +219,43 @@ fn compact_top_k_boundary_tie_reads_full_logits_without_replaying_a_token() -> R
 }
 
 #[test]
+fn compact_top_k_rejects_an_unwritten_witness_and_restores_the_prefix() -> Result<()> {
+    let mut compact = runtime()?;
+    compact.evaluate(1, &|| Ok(()))?;
+    let logits = bits(&compact.logits);
+    compact.decoder.compact = CompactMode::MissingWitness;
+    let options = Generation {
+        max_tokens: 4,
+        stop_tokens: vec![],
+    };
+    let result = compact.generate_sampled(
+        &[1, 2],
+        &options,
+        Prefill::default(),
+        &Cancellation::default(),
+        &mut TiedCutoff,
+        |_| Ok(()),
+    );
+    let error = result
+        .err()
+        .ok_or_else(|| invalid("expected compact failure"))?;
+    assert!(
+        error
+            .to_string()
+            .contains("returned invalid compact logits")
+    );
+    assert_eq!(compact.tokens, [1]);
+    assert_eq!(compact.decoder.tokens, [1]);
+    assert_eq!(bits(&compact.logits), logits);
+    assert_eq!(compact.decoder.materializations, 0);
+    Ok(())
+}
+
+#[test]
 fn compact_stop_materializes_exact_prefix_and_callback_failure_rolls_back() -> Result<()> {
     let mut reference = runtime()?;
     let mut compact = runtime()?;
-    compact.decoder.compact = true;
+    compact.decoder.compact = CompactMode::TopOne;
     let options = Generation {
         max_tokens: 4,
         stop_tokens: vec![6],

@@ -3780,7 +3780,7 @@ impl VulkanBatchedGraphExecutor {
         self.drain_pipelined_session()
     }
 
-    fn write_tile_embeddings(&mut self, tokens: &[u32], hidden_dst: BufferId) -> Result<(), Error> {
+    fn prepare_tile_embeddings(&mut self, tokens: &[u32]) -> Result<(), Error> {
         if tokens.len() == 1 {
             let token_idx = usize::try_from(tokens[0])
                 .map_err(|_| Error::InvalidInput("token index overflow".to_owned()))?;
@@ -3790,8 +3790,6 @@ impl VulkanBatchedGraphExecutor {
                 &self.host_embed_scratch,
                 "token embedding contains non-finite value",
             )?;
-            self.device
-                .write_buffer_f32(hidden_dst, &self.host_embed_scratch)
         } else {
             self.host_embed_tile_scratch.clear();
             for &token in tokens {
@@ -3806,9 +3804,8 @@ impl VulkanBatchedGraphExecutor {
                 self.host_embed_tile_scratch
                     .extend_from_slice(&self.host_embed_scratch);
             }
-            self.device
-                .write_buffer_f32(hidden_dst, &self.host_embed_tile_scratch)
         }
+        Ok(())
     }
 
     fn prepare_tile_host_inputs(&mut self, tokens: &[u32]) -> Result<PreparedTileUpload, Error> {
@@ -3837,7 +3834,23 @@ impl VulkanBatchedGraphExecutor {
             (self.scratch.hidden, self.scratch.rope_freqs)
         };
 
-        self.write_tile_embeddings(tokens, hidden_dst)?;
+        self.prepare_tile_embeddings(tokens)?;
+        let device = &self.device;
+        let upload = |dst, values: &[f32]| {
+            if staged_bank.is_some() {
+                // SAFETY: Only this bank's separate allocations are passed below.
+                // Its last use is terminal, or it has never been submitted.
+                unsafe { device.write_disjoint_staging_f32(dst, values) }
+            } else {
+                device.write_buffer_f32(dst, values)
+            }
+        };
+        let embeddings = if tokens.len() == 1 {
+            &self.host_embed_scratch
+        } else {
+            &self.host_embed_tile_scratch
+        };
+        upload(hidden_dst, embeddings)?;
 
         if let Some(plan) = &self.rope_frequency_plan {
             let rope = self.geometry.rope;
@@ -3854,8 +3867,7 @@ impl VulkanBatchedGraphExecutor {
                 ];
                 plan.fill(tok_mrope, dst_slice)?;
             }
-            self.device
-                .write_buffer_f32(rope_dst, &self.host_rope_freqs[..rope_end])?;
+            upload(rope_dst, &self.host_rope_freqs[..rope_end])?;
         }
 
         self.current_tile_uses_decode_params = tokens.len() == 1 && staged_bank.is_none();

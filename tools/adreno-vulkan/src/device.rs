@@ -843,6 +843,14 @@ enum StageSpans<'a> {
     Spans(&'a [BufferSpan]),
 }
 
+#[derive(Clone, Copy)]
+enum MappedAccess {
+    Read,
+    Write,
+    ReadWrite,
+    DisjointStagingWrite,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -1639,7 +1647,7 @@ impl AdrenoVulkanDevice {
             .map_err(|_| Error::InvalidInput("LUT f32 byte length overflow".to_owned()))?;
         let buffer = self.create_storage_buffer(byte_len)?;
         let write_result =
-            self.with_mapped_slice_mut(buffer, 0, byte_len_usize, true, false, |dst| {
+            self.with_mapped_slice_mut(buffer, 0, byte_len_usize, MappedAccess::Write, |dst| {
                 for (chunk, &val) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values) {
                     chunk.copy_from_slice(&val.to_le_bytes());
                 }
@@ -1803,14 +1811,16 @@ impl AdrenoVulkanDevice {
         id: BufferId,
         byte_offset: u64,
         byte_len: usize,
-        flush_after: bool,
-        invalidate_before: bool,
+        access: MappedAccess,
         visit: F,
     ) -> Result<(), Error>
     where
         F: FnOnce(&mut [u8]),
     {
-        self.ensure_healthy()?;
+        match access {
+            MappedAccess::DisjointStagingWrite => self.ensure_healthy()?,
+            _ => self.ensure_pipelined_idle()?,
+        }
         let entry = self
             .buffers
             .get(id.0)
@@ -1834,13 +1844,14 @@ impl AdrenoVulkanDevice {
             .map_err(|_| Error::InvalidInput("buffer offset overflow".to_owned()))?;
         let total_usize = usize::try_from(entry.size_bytes)
             .map_err(|_| Error::InvalidInput("buffer size overflow".to_owned()))?;
-        if invalidate_before && !entry.host_coherent {
+        if matches!(access, MappedAccess::Read | MappedAccess::ReadWrite) && !entry.host_coherent {
             self.invalidate_whole_memory(entry.memory)?;
         }
-        // SAFETY: `entry.mapped` stays persistently valid for `total_usize` bytes while no GPU queue uses `self`.
+        // SAFETY: The mapping is valid for `total_usize` bytes. Either the queue
+        // is idle or the staging owner has excluded all pending uses of this allocation.
         let whole = unsafe { slice::from_raw_parts_mut(entry.mapped.0.as_ptr(), total_usize) };
         visit(&mut whole[off_usize..off_usize + byte_len]);
-        if flush_after && !entry.host_coherent {
+        if !matches!(access, MappedAccess::Read) && !entry.host_coherent {
             self.flush_whole_memory(entry.memory)?;
         }
         Ok(())
@@ -1856,7 +1867,7 @@ impl AdrenoVulkanDevice {
         byte_offset: u64,
         data: &[u8],
     ) -> Result<(), Error> {
-        self.with_mapped_slice_mut(id, byte_offset, data.len(), true, false, |dst| {
+        self.with_mapped_slice_mut(id, byte_offset, data.len(), MappedAccess::Write, |dst| {
             dst.copy_from_slice(data);
         })
     }
@@ -1886,7 +1897,7 @@ impl AdrenoVulkanDevice {
     where
         F: FnOnce(&mut [u8]) -> Result<(), Error>,
     {
-        self.ensure_healthy()?;
+        self.ensure_pipelined_idle()?;
         let entry = self
             .buffers
             .get(id.0)
@@ -1947,7 +1958,7 @@ impl AdrenoVulkanDevice {
             .len()
             .checked_mul(4)
             .ok_or_else(|| Error::InvalidInput("u32 byte count overflow".to_owned()))?;
-        self.with_mapped_slice_mut(id, byte_offset, byte_len, true, false, |dst| {
+        self.with_mapped_slice_mut(id, byte_offset, byte_len, MappedAccess::Write, |dst| {
             #[cfg(target_endian = "little")]
             // SAFETY: `words` is a valid initialized `u32` slice of `byte_len` bytes, non-overlapping with `dst`.
             unsafe {
@@ -1982,11 +1993,33 @@ impl AdrenoVulkanDevice {
         byte_offset: u64,
         values: &[f32],
     ) -> Result<(), Error> {
+        self.write_mapped_f32(id, byte_offset, values, MappedAccess::Write)
+    }
+
+    /// Uploads to a graph-owned staging allocation while other buffers are in flight.
+    ///
+    /// # Safety
+    /// The entire backing allocation must be disjoint from every pending GPU access.
+    pub(crate) unsafe fn write_disjoint_staging_f32(
+        &self,
+        id: BufferId,
+        values: &[f32],
+    ) -> Result<(), Error> {
+        self.write_mapped_f32(id, 0, values, MappedAccess::DisjointStagingWrite)
+    }
+
+    fn write_mapped_f32(
+        &self,
+        id: BufferId,
+        byte_offset: u64,
+        values: &[f32],
+        access: MappedAccess,
+    ) -> Result<(), Error> {
         let byte_len = values
             .len()
             .checked_mul(4)
             .ok_or_else(|| Error::InvalidInput("f32 byte count overflow".to_owned()))?;
-        self.with_mapped_slice_mut(id, byte_offset, byte_len, true, false, |dst| {
+        self.with_mapped_slice_mut(id, byte_offset, byte_len, access, |dst| {
             #[cfg(target_endian = "little")]
             // SAFETY: `values` is a valid initialized `f32` slice of `byte_len` bytes, non-overlapping with `dst`.
             unsafe {
@@ -2025,7 +2058,7 @@ impl AdrenoVulkanDevice {
             .len()
             .checked_mul(4)
             .ok_or_else(|| Error::InvalidInput("download byte length overflow".to_owned()))?;
-        self.with_mapped_slice_mut(id, byte_offset, byte_len, false, true, |src| {
+        self.with_mapped_slice_mut(id, byte_offset, byte_len, MappedAccess::Read, |src| {
             #[cfg(target_endian = "little")]
             // SAFETY: `src` and `dst` are non-overlapping for `byte_len` bytes and aligned for byte copy.
             unsafe {
@@ -2064,7 +2097,7 @@ impl AdrenoVulkanDevice {
             .ok_or_else(|| Error::InvalidInput("download byte length overflow".to_owned()))?;
         dst.try_reserve_exact(len)
             .map_err(|_| Error::ResourceLimit("download float allocation failed".to_owned()))?;
-        self.with_mapped_slice_mut(id, 0, byte_len, false, true, |src| {
+        self.with_mapped_slice_mut(id, 0, byte_len, MappedAccess::Read, |src| {
             append_mapped_f32(dst, src.as_chunks::<4>().0);
         })
     }
@@ -2088,7 +2121,7 @@ impl AdrenoVulkanDevice {
             row.try_reserve_exact(width)
                 .map_err(|_| Error::ResourceLimit("download float allocation failed".to_owned()))?;
         }
-        self.with_mapped_slice_mut(id, 0, byte_len, false, true, |src| {
+        self.with_mapped_slice_mut(id, 0, byte_len, MappedAccess::Read, |src| {
             for (row, bytes) in rows.iter_mut().zip(src.chunks_exact(row_bytes)) {
                 append_mapped_f32(row, bytes.as_chunks::<4>().0);
             }
@@ -2119,7 +2152,7 @@ impl AdrenoVulkanDevice {
         byte_offset: u64,
         dst: &mut [u8],
     ) -> Result<(), Error> {
-        self.with_mapped_slice_mut(id, byte_offset, dst.len(), false, true, |src| {
+        self.with_mapped_slice_mut(id, byte_offset, dst.len(), MappedAccess::Read, |src| {
             dst.copy_from_slice(src);
         })
     }
@@ -2145,7 +2178,7 @@ impl AdrenoVulkanDevice {
     ) -> Result<(), Error> {
         let len_usize = usize::try_from(byte_len)
             .map_err(|_| Error::InvalidInput("zero-fill byte length overflow".to_owned()))?;
-        self.with_mapped_slice_mut(id, byte_offset, len_usize, true, false, |dst| {
+        self.with_mapped_slice_mut(id, byte_offset, len_usize, MappedAccess::Write, |dst| {
             dst.fill(0);
         })
     }
@@ -2163,7 +2196,7 @@ impl AdrenoVulkanDevice {
         dst_offset: u64,
         byte_len: u64,
     ) -> Result<(), Error> {
-        self.ensure_healthy()?;
+        self.ensure_pipelined_idle()?;
         let src_entry = self
             .buffers
             .get(src.0)
@@ -2204,7 +2237,7 @@ impl AdrenoVulkanDevice {
         if src == dst {
             let total_u = usize::try_from(src_entry.size_bytes)
                 .map_err(|_| Error::InvalidInput("buffer size overflow".to_owned()))?;
-            return self.with_mapped_slice_mut(src, 0, total_u, true, true, |whole| {
+            return self.with_mapped_slice_mut(src, 0, total_u, MappedAccess::ReadWrite, |whole| {
                 whole.copy_within(src_off_u..src_off_u + len_u, dst_off_u);
             });
         }
@@ -2232,18 +2265,17 @@ impl AdrenoVulkanDevice {
         self.buffer_free_generation
     }
 
-    /// Releases a buffer immediately when healthy, or retains it in uncertain storage when faulted.
+    /// Drains pending work before releasing a buffer. Retains the allocation
+    /// through teardown if queue completion is uncertain.
     ///
     /// Also invalidates and frees any persistently cached descriptor sets referencing `id` so
     /// subsequent allocations reusing `BufferId` never observe stale bindings.
     pub fn free_buffer(&mut self, id: BufferId) {
+        let Some(buf) = self.buffers.get_mut(id.0).and_then(Option::take) else {
+            return;
+        };
+        self.abort_pipelined_session();
         self.invalidate_persistent_descriptors_for_buffer(id);
-        let Some(slot) = self.buffers.get_mut(id.0) else {
-            return;
-        };
-        let Some(buf) = slot.take() else {
-            return;
-        };
         self.buffer_free_generation = self.buffer_free_generation.wrapping_add(1);
         if self.faulted {
             self.uncertain_buffers.push(buf);
@@ -4948,6 +4980,48 @@ mod tests {
         });
         assert_eq!(wait_calls, 2);
         assert!(faulted);
+    }
+
+    #[test]
+    #[ignore = "Requires live Qualcomm Adreno Vulkan hardware."]
+    fn live_mapped_transfers_respect_pending_queue_ownership() -> Result<(), Error> {
+        let mut device = AdrenoVulkanDevice::open()?;
+        let input = device.create_storage_buffer(16)?;
+        let output = device.create_storage_buffer(16)?;
+        let staging = device.create_storage_buffer(16)?;
+        device.write_buffer_f32(input, &[1.0, 2.0, 3.0, 4.0])?;
+        let copy = device.create_compute_pipeline(&crate::spirv::copy_slice_f32(), 2, 2)?;
+        let mut batch = CommandBatchRecorder::default();
+        batch.push(
+            copy,
+            &[BufferSpan::whole(input), BufferSpan::whole(output)],
+            &[0, 4],
+            [1, 1, 1],
+            false,
+        );
+        device.submit_pipelined_batches_with_max_stages(&batch, 1, false)?;
+        assert!(device.has_pending_submissions());
+        assert!(device.read_buffer_bytes(output, &mut [0; 16]).is_err());
+        assert!(device.write_buffer_u32(input, &[5]).is_err());
+        assert!(device.copy_buffer_bytes(output, 0, output, 4, 12).is_err());
+        // SAFETY: The staging allocation is absent from the only submitted batch.
+        unsafe { device.write_disjoint_staging_f32(staging, &[1.0])? };
+
+        device.free_buffer(input);
+        device.ensure_pipelined_idle()?;
+        let mut copied = [0.0; 4];
+        device.read_buffer_f32(output, &mut copied)?;
+        assert_eq!(
+            copied.map(f32::to_bits),
+            [1.0, 2.0, 3.0, 4.0].map(f32::to_bits)
+        );
+        device.copy_buffer_bytes(output, 0, output, 4, 12)?;
+        device.read_buffer_f32(output, &mut copied)?;
+        assert_eq!(
+            copied.map(f32::to_bits),
+            [1.0, 1.0, 2.0, 3.0].map(f32::to_bits)
+        );
+        Ok(())
     }
 
     #[test]

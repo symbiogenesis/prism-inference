@@ -271,6 +271,14 @@ pub const fn requires_dma64_stride(stride_bytes: u64) -> bool {
     stride_bytes > (HTP_DMA32_MAX_STRIDE_BYTES as u64)
 }
 
+fn dma32_aligned_f32_row_bytes(columns: u32) -> Result<u32, Error> {
+    columns
+        .checked_mul(4)
+        .and_then(|bytes| bytes.checked_next_multiple_of(128))
+        .filter(|&stride| !requires_dma64_stride(u64::from(stride)))
+        .ok_or(Error::Contract)
+}
+
 /// Compute the 64-bit `(shift << 32) | magic` fast-division constant used by `htp_kparams_solve`.
 #[must_use]
 #[expect(
@@ -319,7 +327,7 @@ pub fn solve_unary_kparams_for_profile(
     if op == HtpOpCode::Hadamard && (columns < 32 || !columns.is_power_of_two()) {
         return Err(Error::Contract);
     }
-    let row_bytes = columns.checked_mul(4).ok_or(Error::Contract)?;
+    let aligned_row = dma32_aligned_f32_row_bytes(columns)?;
     let n_threads = rows.clamp(1, profile.hvx_workers.max(1));
     let nrows_per_thread = rows.div_ceil(n_threads);
     let has_weight = matches!(op, HtpOpCode::RmsNormMul | HtpOpCode::RmsNormMulAdd);
@@ -332,10 +340,6 @@ pub fn solve_unary_kparams_for_profile(
         HtpOpCode::RmsNormMulAdd => 3_u32,
         _ => 2_u32,
     };
-    let aligned_row = row_bytes.next_multiple_of(128);
-    if requires_dma64_stride(u64::from(aligned_row)) {
-        return Err(Error::Contract);
-    }
     let bcast_vtcm = if bcast_src1 != 0 { aligned_row } else { 0 };
     let per_thread_vtcm = aligned_row
         .checked_mul(buffers_per_row)
@@ -395,11 +399,7 @@ pub fn solve_glu_kparams_for_profile(
     if columns == 0 || rows == 0 {
         return Err(Error::Contract);
     }
-    let row_bytes = columns.checked_mul(4).ok_or(Error::Contract)?;
-    let aligned_row = row_bytes.next_multiple_of(128);
-    if requires_dma64_stride(u64::from(aligned_row)) {
-        return Err(Error::Contract);
-    }
+    let aligned_row = dma32_aligned_f32_row_bytes(columns)?;
     let n_threads = rows.clamp(1, profile.hvx_workers.max(1));
     let per_step_bytes = aligned_row
         .checked_mul(n_threads)
@@ -464,24 +464,18 @@ pub fn solve_binary_kparams_for_profile(
     {
         return Err(Error::Contract);
     }
+    let row_bytes = dma32_aligned_f32_row_bytes(columns)?;
     let worker_cap = profile.hvx_workers.max(1);
     let total_elems = columns.checked_mul(rows).ok_or(Error::Contract)?;
     let max_chunk_elems = 32_768_u32 / 4;
     let target = total_elems
-        .div_ceil(worker_cap * 2)
+        .div_ceil(worker_cap.saturating_mul(2))
         .next_multiple_of(32)
         .max(256)
         .min(max_chunk_elems);
     let n_chunks = total_elems.div_ceil(target);
     let n_threads = n_chunks.clamp(1, worker_cap);
     let chunk_bytes = (target * 4).next_multiple_of(128);
-    let row_bytes = columns
-        .checked_mul(4)
-        .ok_or(Error::Contract)?
-        .next_multiple_of(128);
-    if requires_dma64_stride(u64::from(row_bytes)) {
-        return Err(Error::Contract);
-    }
     let vtcm_size = chunk_bytes
         .checked_mul(3)
         .and_then(|bytes| bytes.checked_mul(n_threads))
@@ -886,6 +880,17 @@ mod tests {
         );
         let rms_vtcm = u32::from_le_bytes([rms_v73[24], rms_v73[25], rms_v73[26], rms_v73[27]]);
         assert!(rms_vtcm > 0 && rms_vtcm <= v73.vtcm_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn dma32_f32_stride_rejects_padding_overflow_before_descriptor_assembly() -> Result<(), Error> {
+        assert_eq!(dma32_aligned_f32_row_bytes(4_194_272)?, 16_777_088);
+        assert!(dma32_aligned_f32_row_bytes(4_194_273).is_err());
+        let overflow_on_alignment = u32::MAX / 4;
+        assert!(solve_unary_kparams(HtpOpCode::RmsNorm, overflow_on_alignment, 1, 0).is_err());
+        assert!(solve_glu_kparams(overflow_on_alignment, 1).is_err());
+        assert!(solve_binary_kparams(HtpOpCode::Mul, overflow_on_alignment, 1).is_err());
         Ok(())
     }
 

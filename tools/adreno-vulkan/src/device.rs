@@ -36,6 +36,7 @@ const MAX_PIPELINE_CACHE_BLOB_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum storage buffer bindings supported per inline compute stage.
 pub const MAX_STAGE_BINDINGS: usize = 12;
 const MAX_PUSH_BYTES: usize = 128;
+const MAX_TRACKED_WRITE_RANGES: usize = 16;
 const MAX_STAGE_PUSH_U32S: usize = MAX_PUSH_BYTES / 4;
 const PIPELINED_COMMAND_SLOT_COUNT: usize = 16;
 const PERSISTENT_MAX_SETS: u32 = 8192;
@@ -224,7 +225,7 @@ pub struct OwnedComputeStage {
     push_len: u8,
     /// Workgroup grid `[x, y, z]`.
     pub workgroups: [u32; 3],
-    /// Whether an intra-batch `SHADER_WRITE -> SHADER_READ` memory barrier is emitted before this
+    /// Whether an intra-batch compute memory dependency is emitted before this
     /// stage when it is not the first dispatch in a command buffer submission.
     pub barrier_before: bool,
 }
@@ -776,6 +777,7 @@ struct OwnedPipeline {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    writable_bindings: Option<u16>,
 }
 
 type PendingBatchHandles = (
@@ -2415,7 +2417,7 @@ impl AdrenoVulkanDevice {
         }
 
         // Adreno QGLC shader compiler uses shared in-process state during concurrent compiles.
-        let _compile_guard = QGLC_PIPELINE_COMPILE_LOCK
+        let compile_guard = QGLC_PIPELINE_COMPILE_LOCK
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
 
@@ -2491,9 +2493,14 @@ impl AdrenoVulkanDevice {
             }
         };
 
+        drop(compile_guard);
         let mut ids = Vec::with_capacity(specs.len());
-        for ((((binding_count, push_bytes, _), set_layout), layout), pipeline) in
-            meta.into_iter().zip(set_layouts).zip(layouts).zip(compiled)
+        for (((((binding_count, push_bytes, _), set_layout), layout), pipeline), &(words, ..)) in
+            meta.into_iter()
+                .zip(set_layouts)
+                .zip(layouts)
+                .zip(compiled)
+                .zip(specs)
         {
             let id = PipelineId(self.pipelines.len());
             self.pipelines.push(OwnedPipeline {
@@ -2502,6 +2509,7 @@ impl AdrenoVulkanDevice {
                 set_layout,
                 layout,
                 pipeline,
+                writable_bindings: shader_writable_bindings(words, binding_count),
             });
             ids.push(id);
         }
@@ -2841,12 +2849,7 @@ impl AdrenoVulkanDevice {
                 self.free_cached_chunks(recorded);
                 return Ok(None);
             }
-            match self.record_reusable_chunk(
-                stages
-                    .iter()
-                    .map(|s| (s.pipeline, s.push_u32s(), s.workgroups, s.barrier_before)),
-                chunk_is_final,
-            ) {
+            match self.record_reusable_chunk(stages, chunk_is_final) {
                 Ok(chunk) => recorded.push(chunk),
                 Err(err) => {
                     self.free_cached_chunks(recorded);
@@ -3297,6 +3300,7 @@ impl AdrenoVulkanDevice {
         stages: impl Iterator<Item = (PipelineId, &'a [u32], [u32; 3], bool)>,
         is_final_chunk: bool,
         usage_flags: vk::CommandBufferUsageFlags,
+        barrier_ranges: &[Option<BufferSpan>],
     ) -> Result<(), Error> {
         let begin = vk::CommandBufferBeginInfo::default().flags(usage_flags);
         // SAFETY: Beginning primary command buffer recording into `cmd_buf`.
@@ -3304,14 +3308,37 @@ impl AdrenoVulkanDevice {
             return Err(Error::Vulkan(format!("begin_command_buffer: {err:?}")));
         }
 
+        let mut dst_access = vk::AccessFlags::SHADER_READ;
+        if !barrier_ranges.is_empty() {
+            dst_access |= vk::AccessFlags::SHADER_WRITE;
+        }
         let mut last_pipeline: Option<PipelineId> = None;
         for (stage_idx, ((pipe_id, push_u32s, workgroups, barrier_before), &set)) in
             stages.zip(&self.scratch_sets).enumerate()
         {
             if stage_idx > 0 && barrier_before {
-                let barrier = [vk::MemoryBarrier::default()
+                let memory_barrier = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                    .dst_access_mask(dst_access);
+                let buffer_barrier =
+                    barrier_ranges
+                        .get(stage_idx)
+                        .copied()
+                        .flatten()
+                        .and_then(|span| {
+                            let buffer = self.buffers.get(span.buffer.0)?.as_ref()?.buffer;
+                            Some(
+                                vk::BufferMemoryBarrier::default()
+                                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                                    .dst_access_mask(dst_access)
+                                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                    .buffer(buffer)
+                                    .offset(span.offset)
+                                    .size(span.range),
+                            )
+                        });
+                let global = buffer_barrier.is_none().then_some(memory_barrier);
                 // SAFETY: Inserting explicit compute-to-compute memory barrier before dependent stage.
                 unsafe {
                     self.device.cmd_pipeline_barrier(
@@ -3319,8 +3346,8 @@ impl AdrenoVulkanDevice {
                         vk::PipelineStageFlags::COMPUTE_SHADER,
                         vk::PipelineStageFlags::COMPUTE_SHADER,
                         vk::DependencyFlags::empty(),
-                        &barrier,
-                        &[],
+                        global.as_slice(),
+                        buffer_barrier.as_slice(),
                         &[],
                     );
                 }
@@ -3364,11 +3391,19 @@ impl AdrenoVulkanDevice {
         Ok(())
     }
 
-    fn record_reusable_chunk<'a>(
+    fn record_reusable_chunk(
         &self,
-        stages: impl Iterator<Item = (PipelineId, &'a [u32], [u32; 3], bool)>,
+        stages: &[OwnedComputeStage],
         is_final_chunk: bool,
     ) -> Result<CachedComputeChunk, Error> {
+        let barrier_ranges = plan_cached_barrier_ranges(
+            stages,
+            |pipeline| self.pipelines.get(pipeline.0)?.writable_bindings,
+            |span| {
+                let size = self.buffers.get(span.buffer.0)?.as_ref()?.size_bytes;
+                resolve_barrier_span(span, size)
+            },
+        );
         let alloc = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
@@ -3378,9 +3413,12 @@ impl AdrenoVulkanDevice {
             .map_err(|err| Error::Vulkan(format!("allocate_command_buffers: {err:?}")))?[0];
         if let Err(err) = self.record_command_buffer_stages(
             cmd_buf,
-            stages,
+            stages
+                .iter()
+                .map(|s| (s.pipeline, s.push_u32s(), s.workgroups, s.barrier_before)),
             is_final_chunk,
             vk::CommandBufferUsageFlags::empty(),
+            &barrier_ranges,
         ) {
             let cbs = [cmd_buf];
             // SAFETY: Releasing freshly allocated command buffer after recording error.
@@ -3414,6 +3452,7 @@ impl AdrenoVulkanDevice {
             stages,
             is_final_chunk,
             vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
+            &[],
         )?;
 
         let window_full = self.pending_submission_count + 1 >= PIPELINED_COMMAND_SLOT_COUNT;
@@ -4110,6 +4149,238 @@ fn spirv_requires_subgroup_size_64(words: &[u32]) -> bool {
         || spirv_has_capability(words, spirv::Capability::CooperativeMatrixKHR)
 }
 
+#[derive(Default)]
+struct ShaderDeclaration {
+    set: Option<u32>,
+    binding: Option<u32>,
+    pointee: Option<u32>,
+    block: bool,
+    sole_member: bool,
+    nonwritable_member: bool,
+}
+
+/// Recognize the simple logical storage-buffer interface emitted by Prism.
+/// An unfamiliar interface retains the global barrier. A missing `NonWritable`
+/// declaration is conservatively treated as a possible write.
+fn shader_writable_bindings(words: &[u32], binding_count: usize) -> Option<u16> {
+    use spirv::{AddressingModel, Decoration, Op, StorageClass};
+
+    if !(1..=MAX_STAGE_BINDINGS).contains(&binding_count) {
+        return None;
+    }
+    let mut declarations = HashMap::<u32, ShaderDeclaration>::new();
+    let mut instructions = words.get(5..)?;
+    let mut logical_addressing = false;
+    let mut seen_bindings = 0_u16;
+    let mut writable_bindings = 0_u16;
+    while let Some(&header) = instructions.first() {
+        let width = usize::try_from(header >> 16).ok()?.checked_sub(1)?;
+        let (args, rest) = instructions.get(1..)?.split_at_checked(width)?;
+        instructions = rest;
+        match (Op::from_u32(header & 0xffff)?, args) {
+            (Op::MemoryModel, [addressing, _]) => {
+                if logical_addressing
+                    || AddressingModel::from_u32(*addressing) != Some(AddressingModel::Logical)
+                {
+                    return None;
+                }
+                logical_addressing = true;
+            }
+            (Op::Decorate, [id, decoration, value]) => {
+                let slot = match Decoration::from_u32(*decoration) {
+                    Some(Decoration::Binding) => &mut declarations.entry(*id).or_default().binding,
+                    Some(Decoration::DescriptorSet) => {
+                        &mut declarations.entry(*id).or_default().set
+                    }
+                    _ => continue,
+                };
+                if slot.replace(*value).is_some() {
+                    return None;
+                }
+            }
+            (Op::Decorate, [id, decoration])
+                if Decoration::from_u32(*decoration) == Some(Decoration::Block) =>
+            {
+                declarations.entry(*id).or_default().block = true;
+            }
+            (Op::MemberDecorate, [id, 0, decoration])
+                if Decoration::from_u32(*decoration) == Some(Decoration::NonWritable) =>
+            {
+                declarations.entry(*id).or_default().nonwritable_member = true;
+            }
+            (Op::TypeStruct, [id, _]) => declarations.entry(*id).or_default().sole_member = true,
+            (Op::TypePointer, [id, storage, pointee])
+                if StorageClass::from_u32(*storage) == Some(StorageClass::StorageBuffer) =>
+            {
+                declarations.entry(*id).or_default().pointee = Some(*pointee);
+            }
+            (Op::Variable, [pointer, id, storage])
+                if StorageClass::from_u32(*storage) == Some(StorageClass::StorageBuffer) =>
+            {
+                let decl = declarations.get(id)?;
+                let index = usize::try_from(decl.binding?).ok()?;
+                let block = declarations.get(&declarations.get(pointer)?.pointee?)?;
+                if decl.set != Some(0)
+                    || index >= binding_count
+                    || !block.block
+                    || !block.sole_member
+                {
+                    return None;
+                }
+                let bit = 1_u16 << index;
+                if seen_bindings & bit != 0 {
+                    return None;
+                }
+                seen_bindings |= bit;
+                if !block.nonwritable_member {
+                    writable_bindings |= bit;
+                }
+            }
+            (Op::Variable, [_, _, storage, ..])
+                if matches!(
+                    StorageClass::from_u32(*storage)?,
+                    StorageClass::Input
+                        | StorageClass::Workgroup
+                        | StorageClass::Private
+                        | StorageClass::PushConstant
+                ) => {}
+            (
+                Op::Variable | Op::DecorationGroup | Op::GroupDecorate | Op::GroupMemberDecorate,
+                _,
+            ) => return None,
+            (Op::Function, _) => {
+                return (logical_addressing && seen_bindings == (1_u16 << binding_count) - 1)
+                    .then_some(writable_bindings);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn resolve_barrier_span(span: BufferSpan, backing_size: u64) -> Option<BufferSpan> {
+    let available = backing_size.checked_sub(span.offset)?;
+    let range = if span.range == vk::WHOLE_SIZE {
+        available
+    } else {
+        span.range
+    };
+    (range > 0 && range <= available).then_some(BufferSpan { range, ..span })
+}
+
+fn merge_barrier_spans(left: BufferSpan, right: BufferSpan) -> BufferSpan {
+    debug_assert_eq!(left.buffer, right.buffer);
+    let offset = left.offset.min(right.offset);
+    let end = (left.offset + left.range).max(right.offset + right.range);
+    BufferSpan {
+        offset,
+        range: end - offset,
+        ..left
+    }
+}
+
+fn intersect_barrier_spans(left: BufferSpan, right: BufferSpan) -> Option<BufferSpan> {
+    let offset = left.offset.max(right.offset);
+    let end = (left.offset + left.range).min(right.offset + right.range);
+    (left.buffer == right.buffer && offset < end).then(|| BufferSpan {
+        offset,
+        range: end - offset,
+        ..left
+    })
+}
+
+fn group_barrier_range(
+    group: &[OwnedComputeStage],
+    pending_writes: &[BufferSpan],
+    writes_mask: &impl Fn(PipelineId) -> Option<u16>,
+    resolve: &impl Fn(BufferSpan) -> Option<BufferSpan>,
+) -> Option<BufferSpan> {
+    let mut result: Option<BufferSpan> = None;
+    for stage in group {
+        writes_mask(stage.pipeline)?;
+        for &binding in stage.buffers() {
+            let binding = resolve(binding)?;
+            for &write in pending_writes {
+                if let Some(overlap) = intersect_barrier_spans(write, binding) {
+                    result = match result {
+                        None => Some(overlap),
+                        Some(previous) if previous.buffer == overlap.buffer => {
+                            Some(merge_barrier_spans(previous, overlap))
+                        }
+                        // Several buffers need visibility. The global barrier is cheaper to encode.
+                        Some(_) => return None,
+                    };
+                }
+            }
+        }
+    }
+    result
+}
+
+fn track_stage_writes(
+    stage: &OwnedComputeStage,
+    pending: &mut Vec<BufferSpan>,
+    writes_mask: &impl Fn(PipelineId) -> Option<u16>,
+    resolve: &impl Fn(BufferSpan) -> Option<BufferSpan>,
+) -> Option<()> {
+    let mask = writes_mask(stage.pipeline)?;
+    for (index, &span) in stage.buffers().iter().enumerate() {
+        if mask & (1_u16 << index) == 0 {
+            continue;
+        }
+        let span = resolve(span)?;
+        if let Some(previous) = pending
+            .iter_mut()
+            .find(|previous| previous.buffer == span.buffer)
+        {
+            *previous = merge_barrier_spans(*previous, span);
+        } else if pending.len() == MAX_TRACKED_WRITE_RANGES {
+            return None;
+        } else {
+            pending.push(span);
+        }
+    }
+    Some(())
+}
+
+fn plan_cached_barrier_ranges(
+    stages: &[OwnedComputeStage],
+    writes_mask: impl Fn(PipelineId) -> Option<u16>,
+    resolve: impl Fn(BufferSpan) -> Option<BufferSpan>,
+) -> Vec<Option<BufferSpan>> {
+    let mut barriers = vec![None; stages.len()];
+    let mut pending = Vec::with_capacity(MAX_TRACKED_WRITE_RANGES);
+    let mut complete = true;
+    for (index, stage) in stages.iter().enumerate() {
+        if index > 0 && stage.barrier_before {
+            if complete && !pending.is_empty() {
+                // A barrier also orders subsequent siblings without their own barrier.
+                let rest = &stages[index + 1..];
+                let siblings = rest
+                    .iter()
+                    .position(|s| s.barrier_before)
+                    .unwrap_or(rest.len());
+                barriers[index] = group_barrier_range(
+                    &stages[index..=index + siblings],
+                    &pending,
+                    &writes_mask,
+                    &resolve,
+                );
+            }
+            if barriers[index].is_none() {
+                // A global compute barrier provides visibility to every later shader
+                // read or write. A scoped barrier does not clear the rest of the prefix.
+                pending.clear();
+                complete = true;
+            }
+        }
+        if complete {
+            complete = track_stage_writes(stage, &mut pending, &writes_mask, &resolve).is_some();
+        }
+    }
+    barriers
+}
+
 fn validate_spirv_device_capabilities(
     spirv_words: &[u32],
     enabled: EnabledDeviceFeatures,
@@ -4225,6 +4496,70 @@ fn append_mapped_f32(dst: &mut Vec<f32>, src: &[[u8; 4]]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_barrier_binding_access_requires_a_complete_storage_interface() {
+        let words = crate::spirv::dot_f32_scalar();
+        assert_eq!(shader_writable_bindings(&words, 3), Some(0b100));
+        assert_eq!(shader_writable_bindings(&words, 4), None);
+        let mut foreign_set = words;
+        let mut cursor = 5;
+        while cursor < foreign_set.len() {
+            let header = foreign_set[cursor];
+            let width = usize::try_from(header >> 16).unwrap_or(0);
+            assert!(width > 0);
+            if spirv::Op::from_u32(header & 0xffff) == Some(spirv::Op::Decorate)
+                && width == 4
+                && spirv::Decoration::from_u32(foreign_set[cursor + 2])
+                    == Some(spirv::Decoration::DescriptorSet)
+            {
+                foreign_set[cursor + 3] = 1;
+                break;
+            }
+            cursor += width;
+        }
+        assert_eq!(shader_writable_bindings(&foreign_set, 3), None);
+    }
+
+    #[test]
+    fn cached_barrier_ranges_include_siblings_and_keep_earlier_writes() {
+        let span = |id, offset, range| BufferSpan {
+            buffer: BufferId(id),
+            offset,
+            range,
+        };
+        let stage = |pipeline, spans: &[BufferSpan], barrier| {
+            OwnedComputeStage::new(PipelineId(pipeline), spans, &[], [1, 1, 1], barrier)
+        };
+        let plan = |stages: &[OwnedComputeStage]| {
+            plan_cached_barrier_ranges(
+                stages,
+                |p| [Some(0b11), Some(0), Some(1), None][p.0],
+                |s| resolve_barrier_span(s, 128),
+            )
+        };
+        let producer = stage(0, &[span(0, 16, 48), span(1, 32, vk::WHOLE_SIZE)], true);
+        let first_reader = stage(1, &[span(0, 32, 16)], true);
+        let same_buffer_sibling = stage(1, &[span(0, 56, 16)], false);
+        let later_writer = stage(2, &[span(1, 48, 32)], true);
+        assert_eq!(
+            plan(&[producer, first_reader, same_buffer_sibling, later_writer]),
+            [None, Some(span(0, 32, 32)), None, Some(span(1, 48, 32))]
+        );
+
+        let other_buffer_sibling = stage(1, &[span(1, 56, 16)], false);
+        assert_eq!(
+            plan(&[producer, first_reader, other_buffer_sibling, later_writer]),
+            [None; 4]
+        );
+        let unknown_sibling = stage(3, &[span(0, 48, 16)], false);
+        assert_eq!(
+            plan(&[producer, first_reader, unknown_sibling, later_writer]),
+            [None; 4]
+        );
+        let touching = stage(1, &[span(0, 64, 64)], true);
+        assert_eq!(plan(&[producer, touching]), [None; 2]);
+    }
 
     #[test]
     fn mapped_floats_initialize_reused_capacity_with_exact_bits() {

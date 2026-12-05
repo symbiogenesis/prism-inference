@@ -295,8 +295,8 @@ Whole-graph device state transfer, double buffering, device parity and matched
 complete-request benefit require separate qualification.
 The unpublished Hexagon integration crate's `OverlappedPrefill` model-free
 control admits two full F32 activation banks within an explicit payload
-allowance. Each stage lease binds a generation, absolute causal token range
-and alternating bank; a subsequent wave waits for both terminal receipts.
+allowance. Each stage lease binds a generation, absolute causal token range, contiguous layer range
+and the exact live F32 byte extent of its alternating bank (excluding unused tail capacity). A subsequent wave waits for both terminal receipts; contradictory successful token/layer/byte counts latch failure and drain the peer lease. Receipt counts cannot substitute for verified terminal fences.
 Cancellation or stage failure stops admission without discarding outstanding
 leases, and provisional counts do not establish a model-state commit. This
 control is not connected to device dispatch. Independent state transfer,

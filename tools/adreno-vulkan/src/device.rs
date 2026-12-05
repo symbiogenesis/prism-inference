@@ -2881,11 +2881,12 @@ impl AdrenoVulkanDevice {
         Ok(submits)
     }
 
-    pub(crate) fn record_cached_batches_with_max_stages(
+    pub(crate) fn submit_and_record_cached_batches(
         &mut self,
         batch: &CommandBatchRecorder,
         max_stages_per_submit: usize,
         is_final_batch: bool,
+        check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<Option<Vec<CachedComputeChunk>>, Error> {
         self.ensure_healthy()?;
         let chunks = batch.split_chunks(max_stages_per_submit)?;
@@ -2893,27 +2894,37 @@ impl AdrenoVulkanDevice {
             return Ok(Some(Vec::new()));
         }
         self.validate_owned_stages(batch.stages(), false)?;
+        // Admit the entire batch before queueing any work so callers can fall back
+        // to transient descriptors without replaying an already submitted prefix.
+        if !self.prepare_persistent_descriptor_sets_for_chunk(
+            batch
+                .stages()
+                .iter()
+                .map(|stage| (stage.pipeline, StageSpans::Spans(stage.buffers()))),
+        )? {
+            return Ok(None);
+        }
         let last_idx = chunks.len() - 1;
         let mut recorded = Vec::with_capacity(chunks.len());
-        for (chunk_idx, range) in chunks.into_iter().enumerate() {
-            let chunk_is_final = is_final_batch && chunk_idx == last_idx;
-            let stages = &batch.stages()[range];
-            let all_persistent = self.prepare_persistent_descriptor_sets_for_chunk(
-                stages
-                    .iter()
-                    .map(|s| (s.pipeline, StageSpans::Spans(s.buffers()))),
-            )?;
-            if !all_persistent {
-                self.free_cached_chunks(recorded);
-                return Ok(None);
-            }
-            match self.record_reusable_chunk(stages, chunk_is_final) {
-                Ok(chunk) => recorded.push(chunk),
-                Err(err) => {
-                    self.free_cached_chunks(recorded);
-                    return Err(err);
+        let result = (|| {
+            for (chunk_idx, range) in chunks.into_iter().enumerate() {
+                if chunk_idx > 0 {
+                    check()?;
                 }
+                let chunk = self.record_reusable_chunk(
+                    &batch.stages()[range.clone()],
+                    &self.scratch_sets[range],
+                    is_final_batch && chunk_idx == last_idx,
+                )?;
+                let submitted = self.submit_cached_chunk(&chunk);
+                recorded.push(chunk);
+                submitted?;
             }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            self.free_cached_chunks(recorded);
+            return Err(err);
         }
         Ok(Some(recorded))
     }
@@ -3356,6 +3367,7 @@ impl AdrenoVulkanDevice {
         &self,
         cmd_buf: vk::CommandBuffer,
         stages: impl Iterator<Item = (PipelineId, &'a [u32], [u32; 3], bool)>,
+        descriptor_sets: &[vk::DescriptorSet],
         is_final_chunk: bool,
         usage_flags: vk::CommandBufferUsageFlags,
         barrier_ranges: &[Option<BufferSpan>],
@@ -3372,7 +3384,7 @@ impl AdrenoVulkanDevice {
         }
         let mut last_pipeline: Option<PipelineId> = None;
         for (stage_idx, ((pipe_id, push_u32s, workgroups, barrier_before), &set)) in
-            stages.zip(&self.scratch_sets).enumerate()
+            stages.zip(descriptor_sets).enumerate()
         {
             if stage_idx > 0 && barrier_before {
                 let memory_barrier = vk::MemoryBarrier::default()
@@ -3452,6 +3464,7 @@ impl AdrenoVulkanDevice {
     fn record_reusable_chunk(
         &self,
         stages: &[OwnedComputeStage],
+        descriptor_sets: &[vk::DescriptorSet],
         is_final_chunk: bool,
     ) -> Result<CachedComputeChunk, Error> {
         let barrier_ranges = plan_cached_barrier_ranges(
@@ -3474,6 +3487,7 @@ impl AdrenoVulkanDevice {
             stages
                 .iter()
                 .map(|s| (s.pipeline, s.push_u32s(), s.workgroups, s.barrier_before)),
+            descriptor_sets,
             is_final_chunk,
             vk::CommandBufferUsageFlags::empty(),
             &barrier_ranges,
@@ -3508,6 +3522,7 @@ impl AdrenoVulkanDevice {
         self.record_command_buffer_stages(
             cmd_buf,
             stages,
+            &self.scratch_sets,
             is_final_chunk,
             vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
             &[],
@@ -5038,6 +5053,74 @@ mod tests {
         drop(device);
         let reopened = AdrenoVulkanDevice::open_with_pipeline_cache_data(Some(&blob), shader_sha)?;
         assert_eq!(reopened.capabilities().vendor_id, QUALCOMM_VENDOR_ID);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires live Qualcomm Adreno Vulkan hardware."]
+    fn cached_split_batch_admits_before_submission_and_drains_cancelled_prefix() -> Result<(), Error>
+    {
+        let mut device = AdrenoVulkanDevice::open()?;
+        let copy = device.create_compute_pipeline(&crate::spirv::copy_slice_f32(), 2, 2)?;
+        let src = device.create_storage_buffer(4)?;
+        let intermediate = device.create_storage_buffer(4)?;
+        let dst = device.create_readback_storage_buffer(4)?;
+        let initial = 1.0_f32.to_bits();
+        device.write_buffer_u32(src, &[initial])?;
+        device.write_buffer_u32(intermediate, &[0])?;
+        device.write_buffer_u32(dst, &[0])?;
+        let mut batch = CommandBatchRecorder::new();
+        batch.push_barrier(
+            copy,
+            &[BufferSpan::whole(src), BufferSpan::whole(intermediate)],
+            &[0, 1],
+            [1, 1, 1],
+        );
+        batch.push_barrier(
+            copy,
+            &[BufferSpan::whole(intermediate), BufferSpan::whole(dst)],
+            &[0, 1],
+            [1, 1, 1],
+        );
+        let read = |device: &AdrenoVulkanDevice, id| {
+            let mut bytes = [0; 4];
+            device.read_buffer_bytes(id, &mut bytes)?;
+            Ok::<_, Error>(u32::from_le_bytes(bytes))
+        };
+
+        let available_sets = device.persistent_sets_used;
+        device.persistent_sets_used = usize::try_from(PERSISTENT_MAX_SETS).unwrap_or(8192) - 1;
+        assert!(
+            device
+                .submit_and_record_cached_batches(&batch, 1, true, &|| Ok(()))?
+                .is_none()
+        );
+        device.persistent_sets_used = available_sets;
+        assert!(!device.has_pending_submissions());
+        assert_eq!(read(&device, intermediate)?, 0);
+        assert_eq!(read(&device, dst)?, 0);
+
+        assert!(matches!(
+            device.submit_and_record_cached_batches(&batch, 1, true, &|| Err(Error::Cancelled)),
+            Err(Error::Cancelled)
+        ));
+        assert!(!device.has_pending_submissions());
+        assert_eq!(read(&device, intermediate)?, initial);
+        assert_eq!(read(&device, dst)?, 0);
+
+        let cached = device
+            .submit_and_record_cached_batches(&batch, 1, true, &|| Ok(()))?
+            .ok_or_else(|| Error::ResourceLimit("copy batch must fit the cache".to_owned()))?;
+        assert_eq!(cached.len(), 2);
+        assert_eq!(read(&device, dst)?, initial);
+        let updated = 2.0_f32.to_bits();
+        device.write_buffer_u32(src, &[updated])?;
+        for chunk in &cached {
+            device.submit_cached_chunk(chunk)?;
+        }
+        assert!(!device.has_pending_submissions());
+        assert_eq!(read(&device, dst)?, updated);
+        device.free_cached_chunks(cached);
         Ok(())
     }
 

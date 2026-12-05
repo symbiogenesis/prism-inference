@@ -9,13 +9,14 @@
 use std::array::from_fn;
 use std::f32::consts::FRAC_1_SQRT_2;
 
+use super::qwen4_ngram::{HeadRange, NgramRows};
 use crate::kernels::silu;
 use crate::{Decoder, Result, invalid};
 
 /// Fixed context for the synthetic graph.
 pub const CONTEXT_TOKENS: usize = 8;
 
-const EOS: u8 = 9;
+const EOS: u32 = 9;
 const RMS_EPSILON: f32 = 1e-6;
 type Pair = [f32; 2];
 type Streams = [Pair; 2];
@@ -44,7 +45,7 @@ struct AttentionRow {
 struct State {
     rows: [AttentionRow; CONTEXT_TOKENS],
     position: usize,
-    history: [u8; 2],
+    history: [u32; 2],
 }
 
 impl Default for State {
@@ -98,15 +99,14 @@ impl Decoder for ReducedQwen4 {
 
     fn evaluate_into(&mut self, token: u32, output: &mut Vec<f32>) -> Result<()> {
         output.clear();
-        let token = u8::try_from(token)?;
         let embedding = EMBEDDINGS
-            .get(usize::from(token))
+            .get(usize::try_from(token)?)
             .ok_or_else(|| invalid("token is outside the synthetic Qwen 4 vocabulary"))?;
         if self.state.position == CONTEXT_TOKENS {
             return Err(invalid("synthetic Qwen 4 context is exhausted"));
         }
         output.try_reserve_exact(EMBEDDINGS.len())?;
-        let hidden = self.state.step(token, *embedding);
+        let hidden = self.state.step(token, *embedding)?;
         output.extend(EMBEDDINGS.map(|weight| dot(hidden, weight)));
         Ok(())
     }
@@ -122,8 +122,11 @@ impl Decoder for ReducedQwen4 {
 }
 
 impl State {
-    fn step(&mut self, token: u8, embedding: Pair) -> Pair {
-        let lexical = ngram_embedding(ngram_rows(&mut self.history, token));
+    fn step(&mut self, token: u32, embedding: Pair) -> Result<Pair> {
+        let mut rows = [0; 4];
+        NGRAM.lookup(token, &self.history, &mut rows)?;
+        let lexical = ngram_embedding(rows);
+        self.history = [self.history[1], token];
         let mut streams = [from_fn(|feature| embedding[feature] + lexical[feature]); 2];
 
         let attention_input = GatedResidual::new(streams, &ATTENTION_RESIDUAL);
@@ -144,7 +147,7 @@ impl State {
         let expert_input = GatedResidual::new(streams, &EXPERT_RESIDUAL);
         streams = expert_input.inject(streams, EXPERTS.forward(expert_input.mixed));
 
-        mix_streams(streams.map(rms), &OUTPUT_MIX)
+        Ok(mix_streams(streams.map(rms), &OUTPUT_MIX))
     }
 }
 
@@ -341,24 +344,29 @@ impl Experts {
     }
 }
 
-// The reduced table has two heads per n-gram order, each with its own
-// consecutive prime-sized range. EOS terminates history after its own lookup.
-fn ngram_rows(history: &mut [u8; 2], token: u8) -> [usize; 4] {
-    let [nearest, oldest] = *history;
-    let bigram = (3 * token) ^ (5 * nearest);
-    let trigram = bigram ^ (7 * oldest);
-    *history = if token == EOS {
-        [EOS; 2]
-    } else {
-        [token, history[0]]
-    };
-    [
-        usize::from(bigram % 11),
-        11 + usize::from(bigram % 13),
-        24 + usize::from(trigram % 17),
-        41 + usize::from(trigram % 19),
-    ]
-}
+const NGRAM: NgramRows<'static> = NgramRows {
+    eos: EOS,
+    heads_per_order: 2,
+    multipliers: &[3, 5, 7],
+    heads: &[
+        HeadRange {
+            offset: 0,
+            size: 11,
+        },
+        HeadRange {
+            offset: 11,
+            size: 13,
+        },
+        HeadRange {
+            offset: 24,
+            size: 17,
+        },
+        HeadRange {
+            offset: 41,
+            size: 19,
+        },
+    ],
+};
 
 fn ngram_embedding(rows: [usize; 4]) -> Pair {
     const TABLE: [f32; 60] = [

@@ -10,6 +10,8 @@
 
 use std::f64::consts::LN_2;
 
+use bonsai_gguf::{Metadata, MetadataValue};
+use bonsai_prism_runtime::graph::qwen4_ngram::Qwen4Ngram;
 use bonsai_prism_runtime::graph::qwen4_reduced::{CONTEXT_TOKENS, ReducedQwen4};
 use bonsai_prism_runtime::{Decoder, Result};
 
@@ -269,29 +271,51 @@ fn qwen4_reference_gated_residuals_mix_and_reinject_per_stream() {
     near(output[1], [3.075_765_783_785_931_4, 0.386_351_324_321_103]);
 }
 
-const EOS: u64 = 9;
-
-fn ngram_rows(previous: &mut [u64; 2], token: u64) -> [u64; 4] {
-    // Given two heads per order, with consecutive nonoverlapping sub-tables.
-    let [nearest, oldest] = *previous;
-    let bigram = (3 * token) ^ (5 * nearest);
-    let trigram = bigram ^ (7 * oldest);
-    *previous = if token == EOS {
-        [EOS; 2]
-    } else {
-        [token, nearest]
-    };
+fn ngram_metadata(multipliers: Vec<u64>) -> Metadata {
     [
-        bigram % 11,
-        11 + bigram % 13,
-        24 + trigram % 17,
-        41 + trigram % 19,
+        ("general.architecture", MetadataValue::from("qwen4exp")),
+        ("qwen4exp.ple.layers", MetadataValue::from(vec![1_i32])),
+        ("qwen4exp.ple.ngram_size", MetadataValue::from(3_u32)),
+        ("qwen4exp.ple.heads_per_ngram", MetadataValue::from(2_u32)),
+        ("qwen4exp.ple.conv_kernel", MetadataValue::from(4_u32)),
+        ("qwen4exp.ple.eos_token_id", MetadataValue::from(9_u32)),
+        (
+            "qwen4exp.embedding_length_per_layer_input",
+            MetadataValue::from(2_u32),
+        ),
+        (
+            "qwen4exp.ple.layer_multipliers",
+            MetadataValue::from(multipliers),
+        ),
+        (
+            "qwen4exp.ple.head_offsets",
+            MetadataValue::from(vec![0_u64, 11, 24, 41]),
+        ),
+        (
+            "qwen4exp.ple.head_vocab_sizes",
+            MetadataValue::from(vec![11_u64, 13, 17, 19]),
+        ),
     ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect()
 }
 
 #[test]
-fn qwen4_reference_ngram_lookup_respects_history_offsets_and_eos() {
-    let tokens = [2, 4, EOS, 6, 8, 3];
+fn qwen4_reference_ngram_lookup_respects_history_offsets_and_eos() -> Result<()> {
+    let layout = Qwen4Ngram::from_metadata(&ngram_metadata(vec![3, 5, 7]), &[true, true], 10)?
+        .ok_or_else(|| std::io::Error::other("missing PLE layer"))?;
+    assert_eq!(layout.layer(), 1);
+    assert_eq!(layout.head_count(), 4);
+    assert_eq!(layout.token_history(), 2);
+    assert_eq!(layout.convolution_history(), 9);
+    assert_eq!(layout.minimum_table_dimensions(), [2, 60]);
+    layout.validate_table_dimensions(&[2, 64])?;
+    assert!(layout.validate_table_dimensions(&[2, 59]).is_err());
+    assert!(layout.validate_table_dimensions(&[4, 60]).is_err());
+    assert!(layout.validate_table_dimensions(&[2, 60, 1]).is_err());
+
+    let tokens = [2, 4, 9, 6, 8, 3];
     let expected = [
         [10, 15, 27, 42],
         [6, 17, 30, 41],
@@ -300,17 +324,83 @@ fn qwen4_reference_ngram_lookup_respects_history_offsets_and_eos() {
         [6, 17, 30, 41],
         [0, 18, 35, 52],
     ];
-    let mut history = [EOS; 2];
-    for (token, rows) in tokens.into_iter().zip(expected) {
-        assert_eq!(ngram_rows(&mut history, token), rows);
+    let mut rows = [0; 4];
+    for (index, (&token, expected)) in tokens.iter().zip(expected).enumerate() {
+        layout.rows_into(token, &tokens[..index], &mut rows)?;
+        assert_eq!(rows, expected);
     }
 
-    // EOS itself uses its predecessors. The next token starts a fresh window.
-    let mut restored = [4, 2];
-    for (token, rows) in tokens[2..].iter().zip(&expected[2..]) {
-        assert_eq!(&ngram_rows(&mut restored, *token), rows);
+    // EOS itself uses its predecessors. The next token matches an empty window.
+    layout.rows_into(6, &[], &mut rows)?;
+    assert_eq!(rows, expected[3]);
+    assert!(layout.rows_into(2, &[], &mut [0; 3]).is_err());
+    Ok(())
+}
+
+#[test]
+fn qwen4_reference_ngram_preserves_unsigned_wrapping_multipliers() -> Result<()> {
+    let layout =
+        Qwen4Ngram::from_metadata(&ngram_metadata(vec![u64::MAX, 5, 7]), &[true, true], 10)?
+            .ok_or_else(|| std::io::Error::other("missing PLE layer"))?;
+    let mut rows = [0; 4];
+    layout.rows_into(2, &[], &mut rows)?;
+    // Wrapping multiplication starts at 0xffff_ffff_ffff_fffe. EOS padding
+    // yields bigram and trigram hashes ending in hexadecimal d3 and ec.
+    assert_eq!(rows, [4, 21, 39, 57]);
+    Ok(())
+}
+
+#[test]
+fn qwen4_reference_ngram_rejects_partial_and_inconsistent_geometry() -> Result<()> {
+    let valid = ngram_metadata(vec![3, 5, 7]);
+    let recurrence = [true, true];
+    assert!(Qwen4Ngram::from_metadata(&valid, &[true, false], 10).is_err());
+    assert!(Qwen4Ngram::from_metadata(&valid, &[true], 10).is_err());
+    assert!(Qwen4Ngram::from_metadata(&valid, &recurrence, 9).is_err());
+
+    for (key, malformed) in [
+        ("general.architecture", MetadataValue::from("qwen35")),
+        ("qwen4exp.ple.layers", MetadataValue::from(vec![0_i32, 1])),
+        ("qwen4exp.ple.ngram_size", MetadataValue::from(0_u32)),
+        (
+            "qwen4exp.ple.heads_per_ngram",
+            MetadataValue::from(u64::MAX),
+        ),
+        ("qwen4exp.ple.conv_kernel", MetadataValue::from(0_u32)),
+        (
+            "qwen4exp.ple.head_offsets",
+            MetadataValue::from(vec![0_u32, 11, 24, 41]),
+        ),
+        (
+            "qwen4exp.ple.head_offsets",
+            MetadataValue::from(vec![0_u64, 11, 24, 2_147_483_646]),
+        ),
+        (
+            "qwen4exp.ple.head_vocab_sizes",
+            MetadataValue::from(vec![11_u64, 13, 0, 19]),
+        ),
+        (
+            "qwen4exp.ple.layer_multipliers",
+            MetadataValue::from(vec![3_u64, 5]),
+        ),
+    ] {
+        let mut mutated = valid.clone();
+        mutated.insert(key.to_owned(), malformed);
+        assert!(
+            Qwen4Ngram::from_metadata(&mutated, &recurrence, 10).is_err(),
+            "accepted {key}"
+        );
     }
-    assert_eq!(history, restored);
+
+    let mut partial = valid;
+    partial.remove("qwen4exp.ple.layers");
+    assert!(Qwen4Ngram::from_metadata(&partial, &recurrence, 10).is_err());
+    let no_ple = Metadata::from([(
+        "general.architecture".to_owned(),
+        MetadataValue::from("qwen4exp"),
+    )]);
+    assert!(Qwen4Ngram::from_metadata(&no_ple, &recurrence, 10)?.is_none());
+    Ok(())
 }
 
 // This oracle takes hand-resolved PLE inputs to keep n-gram indexing independent

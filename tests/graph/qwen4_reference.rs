@@ -581,7 +581,8 @@ fn qwen4_reduced_decoder_prefills_decodes_and_restores_a_short_causal_prefix() -
         decoder.ingest(0)?;
     }
     assert!(decoder.evaluate_into(0, &mut output).is_err());
-    assert_eq!(output, [] as [f32; 0]);
+    let empty: [f32; 0] = [];
+    assert_eq!(output, empty);
 
     decoder.reset()?;
     assert!(decoder.evaluate_into(u32::MAX, &mut output).is_err());

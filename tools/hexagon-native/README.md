@@ -140,6 +140,13 @@ flush: preparation after a warm operation restores the full populated-prefix
 dependency on the next submission. Unused secondary arenas are neither cleaned
 nor imported by an unrelated projection.
 
+Each resident weight handle owns an immutable MulMat descriptor image for its
+geometry and HVX solver. Descriptor emission binds the live mapping, buffer
+offsets, tensor IDs, and wire ABI for every packet. Runtime residency accounting
+charges the full handle size. Siblings sharing an activation in one packet use
+one host staging extent. All resident packet members validate before any sibling
+can import and seal a secondary arena.
+
 Borrowed and owned `NativeQ2Session` forward direct in-place weight preparation,
 eight-operation packets, fused SwiGLU and complete FFN chains. The single-token
 chain is gate/up, SwiGLU, optional plain Hadamard, down and optional residual add.

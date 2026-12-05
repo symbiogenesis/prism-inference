@@ -410,12 +410,18 @@ pub struct NativeQ2WeightHandle {
     range: Range<usize>,
     columns: usize,
     rows: usize,
-    // Geometry is immutable for the lifetime of the registry reservation. Keep
-    // its solver result and HVX worker count with the handle instead of resolving
-    // it for every token.
+    // Only immutable geometry is retained. Every command rebinds addresses,
+    // tensor IDs, ABI, pass flags, and its fresh activation and output extents.
+    member_descriptors: [u8; MEMBER_DESCRIPTOR_BYTES],
+    #[cfg(test)]
     hvx_params: (u8, u32, u32),
+    #[cfg(test)]
     hvx_workers: u8,
 }
+
+const MEMBER_TENSOR_BYTES: usize = 3 * 56;
+const MEMBER_OPERATION_BYTES: usize = 232;
+const MEMBER_DESCRIPTOR_BYTES: usize = MEMBER_TENSOR_BYTES + MEMBER_OPERATION_BYTES;
 
 impl NativeQ2WeightHandle {
     /// Zero-based index of the session weight arena (`0..4`) holding this weight extent.
@@ -440,6 +446,47 @@ impl NativeQ2WeightHandle {
     #[must_use]
     pub const fn packed_bytes(&self) -> usize {
         self.range.end - self.range.start
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Bind all per-packet fields of one admitted resident operation."
+    )]
+    fn write_member(
+        &self,
+        bytes: &mut [u8],
+        abi_version: crate::HtpAbiVersion,
+        weight_desc: usize,
+        op_desc: usize,
+        ti_base: u16,
+        weight_bi: u16,
+        weight_offset: usize,
+        act_offset: usize,
+        out_offset: usize,
+    ) -> Result<(), Error> {
+        let op_id = crate::HtpOpCode::MulMat
+            .wire_id(abi_version)
+            .ok_or(Error::Contract)?;
+        let weight_offset = u64::try_from(weight_offset).map_err(|_| Error::Contract)?;
+        let act_offset = u64::try_from(act_offset).map_err(|_| Error::Contract)?;
+        let out_offset = u64::try_from(out_offset).map_err(|_| Error::Contract)?;
+        let (tensors, operation) = self.member_descriptors.split_at(MEMBER_TENSOR_BYTES);
+        bytes[weight_desc..weight_desc + MEMBER_TENSOR_BYTES].copy_from_slice(tensors);
+        bytes[op_desc..op_desc + MEMBER_OPERATION_BYTES].copy_from_slice(operation);
+        for (descriptor, offset, tensor_index) in [
+            (weight_desc, weight_offset, ti_base),
+            (weight_desc + 56, act_offset, ti_base + 1),
+            (weight_desc + 2 * 56, out_offset, ti_base + 2),
+        ] {
+            write_u64_le(bytes, descriptor, offset);
+            write_u16_le(bytes, descriptor + 22, tensor_index);
+        }
+        write_u16_le(bytes, weight_desc + 20, weight_bi);
+        write_u32_le(bytes, op_desc, op_id);
+        write_u16_le(bytes, op_desc + 200, ti_base);
+        write_u16_le(bytes, op_desc + 202, ti_base + 1);
+        write_u16_le(bytes, op_desc + 220, ti_base + 2);
+        Ok(())
     }
 }
 
@@ -580,6 +627,13 @@ impl NativeQ2WeightRegistry {
             let end = start.checked_add(weight_bytes).ok_or(Error::Contract)?;
             if end <= self.capacities[arena_idx] {
                 let arena_index = u16::try_from(arena_idx).map_err(|_| Error::Contract)?;
+                let member_descriptors = prepare_member_descriptors(
+                    columns,
+                    rows,
+                    weight_bytes,
+                    hvx_params,
+                    hvx_workers,
+                )?;
                 self.active_arena = arena_idx;
                 self.used[arena_idx] = end;
                 self.total_used = self.used.iter().sum();
@@ -589,7 +643,10 @@ impl NativeQ2WeightRegistry {
                     range: start..end,
                     columns,
                     rows,
+                    member_descriptors,
+                    #[cfg(test)]
                     hvx_params,
+                    #[cfg(test)]
                     hvx_workers,
                 }));
             }
@@ -1613,7 +1670,7 @@ pub(crate) fn image_resident(
     if handle.packed_bytes() != active.weights || activation.len() != handle.columns {
         return Err(Error::Contract);
     }
-    if handle.arena_index == 0 {
+    let (weight_offset, extra) = if handle.arena_index == 0 {
         let weight_offset = arena_start
             .checked_add(handle.range.start)
             .ok_or(Error::Contract)?;
@@ -1623,34 +1680,16 @@ pub(crate) fn image_resident(
         if weight_end > allocation {
             return Err(Error::Contract);
         }
-        let working = bytes.get_mut(..arena_start).ok_or(Error::Contract)?;
-        write_frame(
-            working,
-            base,
-            allocation,
-            fd,
-            handle.columns,
-            handle.rows,
-            weight_offset,
-            active,
-            activation,
-            handle.hvx_params,
-            handle.hvx_workers,
-            abi_version,
-        )?;
-        return Ok(ResidentLayout {
-            output: active.output,
-            n_bufs: 1,
-        });
-    }
-    let extra_idx = usize::from(handle.arena_index - 1);
-    let extra = extra_arenas
-        .get(extra_idx)
-        .copied()
-        .ok_or(Error::Contract)?;
-    if handle.range.end > extra.size {
-        return Err(Error::Contract);
-    }
+        (weight_offset, None)
+    } else {
+        let extra = extra_arenas
+            .get(usize::from(handle.arena_index - 1))
+            .ok_or(Error::Contract)?;
+        if handle.range.end > extra.size {
+            return Err(Error::Contract);
+        }
+        (handle.range.start, Some(extra))
+    };
     let working = bytes.get_mut(..arena_start).ok_or(Error::Contract)?;
     let act_bytes = handle.columns * 4;
     let out_bytes = handle.rows * 4;
@@ -1665,28 +1704,28 @@ pub(crate) fn image_resident(
         u64::try_from(allocation).map_err(|_| Error::Contract)?,
     );
     write_u32_le(working, 20, fd);
-    write_u64_le(working, 24, extra.base);
-    write_u64_le(
+    if let Some(extra) = extra {
+        write_u64_le(working, 24, extra.base);
+        write_u64_le(
+            working,
+            32,
+            u64::try_from(extra.size).map_err(|_| Error::Contract)?,
+        );
+        write_u32_le(working, 44, extra.fd);
+    }
+    let weight_bi = u16::from(extra.is_some());
+    let n_bufs = weight_bi + 1;
+    let tensors_base = usize::from(n_bufs) * 24;
+    handle.write_member(
         working,
-        32,
-        u64::try_from(extra.size).map_err(|_| Error::Contract)?,
-    );
-    write_u32_le(working, 44, extra.fd);
-    write_member_descriptors(
-        working,
+        abi_version,
+        tensors_base,
+        tensors_base + MEMBER_TENSOR_BYTES,
         0,
-        1,
-        48,
-        216,
-        handle.columns,
-        handle.rows,
-        handle.range.start,
-        active.weights,
+        weight_bi,
+        weight_offset,
         active.activation,
         active.output,
-        handle.hvx_params,
-        handle.hvx_workers,
-        abi_version,
     )?;
     for (dst, &value) in working[active.activation..active.activation + act_bytes]
         .as_chunks_mut::<4>()
@@ -1702,7 +1741,7 @@ pub(crate) fn image_resident(
         .fill(0x7fc0_ae51_u32.to_le_bytes());
     Ok(ResidentLayout {
         output: active.output,
-        n_bufs: 2,
+        n_bufs: u32::from(n_bufs),
     })
 }
 
@@ -1898,44 +1937,16 @@ fn image_multi_resident_with_pad<const B: usize>(
         let ti_base = u16::try_from(member * 3).map_err(|_| Error::Contract)?;
         let weight_desc = tensors_base + (member * 3) * 56;
         let operation_desc = operations_base + member * 232;
-        // Token and sibling packets repeat the same immutable geometry. Reuse
-        // its already serialized descriptors inside this command buffer, then
-        // relocate every member-specific field. Handles, arena validation and
-        // submission order remain unchanged; no template survives the packet.
-        if let Some(previous) = handles[..member].iter().position(|previous| {
-            previous.rows == handle.rows
-                && previous.hvx_params == handle.hvx_params
-                && previous.hvx_workers == handle.hvx_workers
-        }) {
-            copy_member_descriptors(
-                working,
-                tensors_base + previous * 3 * 56,
-                operations_base + previous * 232,
-                weight_desc,
-                operation_desc,
-                ti_base,
-                weight_bis[member],
-                weight_offsets[member],
-                act_offsets[member],
-                output_offsets[member],
-            )?;
-            continue;
-        }
-        write_member_descriptors(
+        handle.write_member(
             working,
-            ti_base,
-            weight_bis[member],
+            abi_version,
             weight_desc,
             operation_desc,
-            columns,
-            handle.rows,
+            ti_base,
+            weight_bis[member],
             weight_offsets[member],
-            layout(columns, handle.rows).weights,
             act_offsets[member],
             output_offsets[member],
-            handle.hvx_params,
-            handle.hvx_workers,
-            abi_version,
         )?;
     }
     for (member, &activation) in activations.iter().enumerate() {
@@ -2665,59 +2676,32 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
         }
 
         // Op 0 (gate: ti 0, 1 -> 2) and Op 1 (up: ti 3, 4 -> 5).
-        write_member_descriptors(
+        gate_handle.write_member(
             working,
-            ti,
-            weight_bis[0],
+            abi_version,
             first_tensor_desc,
             ops_base,
-            hidden,
-            ffn_dim,
+            ti,
+            weight_bis[0],
             weight_offsets[0],
-            layout(hidden, ffn_dim).weights,
             act_offset,
             gate_out_offset,
-            gate_handle.hvx_params,
-            gate_handle.hvx_workers,
-            abi_version,
         )?;
         write_u32_le(working, ops_base + 4, keep_vtcm.bits());
 
         let up_tensor_desc = first_tensor_desc + 3 * 56;
         let up_op_desc = ops_base + 232;
-        if up_handle.hvx_params == gate_handle.hvx_params
-            && up_handle.hvx_workers == gate_handle.hvx_workers
-        {
-            copy_member_descriptors(
-                working,
-                first_tensor_desc,
-                ops_base,
-                up_tensor_desc,
-                up_op_desc,
-                ti + 3,
-                weight_bis[1],
-                weight_offsets[1],
-                act_offset,
-                up_out_offset,
-            )?;
-        } else {
-            write_member_descriptors(
-                working,
-                ti + 3,
-                weight_bis[1],
-                up_tensor_desc,
-                up_op_desc,
-                hidden,
-                ffn_dim,
-                weight_offsets[1],
-                layout(hidden, ffn_dim).weights,
-                act_offset,
-                up_out_offset,
-                up_handle.hvx_params,
-                up_handle.hvx_workers,
-                abi_version,
-            )?;
-        }
+        up_handle.write_member(
+            working,
+            abi_version,
+            up_tensor_desc,
+            up_op_desc,
+            ti + 3,
+            weight_bis[1],
+            weight_offsets[1],
+            act_offset,
+            up_out_offset,
+        )?;
         write_u32_le(working, up_op_desc + 4, keep_vtcm.bits());
 
         // Op 2: GluSwiglu (ti 6, 7 -> 8).
@@ -2875,21 +2859,16 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
 
         // Next Op: MUL_MAT(down) reading activation from VTCM when kept in VTCM.
         let down_op_desc = ops_base + next_op * 232;
-        write_member_descriptors(
+        down_handle.write_member(
             working,
-            next_ti,
-            weight_bis[2],
+            abi_version,
             tensors_base + usize::from(next_ti) * 56,
             down_op_desc,
-            ffn_dim,
-            hidden,
+            next_ti,
+            weight_bis[2],
             weight_offsets[2],
-            layout(ffn_dim, hidden).weights,
             hadamard_out_offset,
             down_out_offset,
-            down_handle.hvx_params,
-            down_handle.hvx_workers,
-            abi_version,
         )?;
         let down_flags = if vtcm_chain {
             let mut base_flags = if hadamard_block_size.is_some() || lora_a.is_none() {
@@ -3204,70 +3183,31 @@ fn write_member_descriptors(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep copied packet descriptor offsets and every relocated member field together"
-)]
-fn copy_member_descriptors(
-    bytes: &mut [u8],
-    previous_weight_desc: usize,
-    previous_op_desc: usize,
-    weight_desc: usize,
-    op_desc: usize,
-    ti_base: u16,
-    weight_bi: u16,
-    weight_offset: usize,
-    act_offset: usize,
-    out_offset: usize,
-) -> Result<(), Error> {
-    // The complete command area was zeroed before any member was serialized.
-    // Copy only populated immutable fields: copying all 400 descriptor bytes
-    // would rewrite 213 bytes of zero padding or member fields relocated below.
-    for (tensor, geometry_end) in [(0, 20), (56, 12), (112, 12)] {
-        bytes.copy_within(
-            previous_weight_desc + tensor + 8..previous_weight_desc + tensor + geometry_end,
-            weight_desc + tensor + 8,
-        );
-        bytes.copy_within(
-            previous_weight_desc + tensor + 24..previous_weight_desc + tensor + 56,
-            weight_desc + tensor + 24,
-        );
-    }
-    for (offset, length) in [
-        (0, 4),
-        (72, 1),
-        (76, 1),
-        (78, 1),
-        (88, 16),
-        (108, 4),
-        (116, 4),
-        (124, 4),
-        (132, 4),
-        (140, 4),
-        (200, 28),
-    ] {
-        bytes.copy_within(
-            previous_op_desc + offset..previous_op_desc + offset + length,
-            op_desc + offset,
-        );
-    }
-    for (descriptor, offset, tensor_index) in [
-        (weight_desc, weight_offset, ti_base),
-        (weight_desc + 56, act_offset, ti_base + 1),
-        (weight_desc + 2 * 56, out_offset, ti_base + 2),
-    ] {
-        write_u64_le(
-            bytes,
-            descriptor,
-            u64::try_from(offset).map_err(|_| Error::Contract)?,
-        );
-        write_u16_le(bytes, descriptor + 22, tensor_index);
-    }
-    write_u16_le(bytes, weight_desc + 20, weight_bi);
-    write_u16_le(bytes, op_desc + 200, ti_base);
-    write_u16_le(bytes, op_desc + 202, ti_base + 1);
-    write_u16_le(bytes, op_desc + 220, ti_base + 2);
-    Ok(())
+fn prepare_member_descriptors(
+    columns: usize,
+    rows: usize,
+    weight_bytes: usize,
+    hvx_params: (u8, u32, u32),
+    hvx_workers: u8,
+) -> Result<[u8; MEMBER_DESCRIPTOR_BYTES], Error> {
+    let mut bytes = [0; MEMBER_DESCRIPTOR_BYTES];
+    write_member_descriptors(
+        &mut bytes,
+        0,
+        0,
+        0,
+        MEMBER_TENSOR_BYTES,
+        columns,
+        rows,
+        0,
+        weight_bytes,
+        0,
+        0,
+        hvx_params,
+        hvx_workers,
+        crate::HtpAbiVersion::V1GenieX010,
+    )?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -3850,6 +3790,13 @@ mod tests {
         local.arena_index = 0;
         let mut changed_solver = small.clone();
         changed_solver.hvx_params.0 = 1;
+        changed_solver.member_descriptors = prepare_member_descriptors(
+            columns,
+            changed_solver.rows,
+            changed_solver.packed_bytes(),
+            changed_solver.hvx_params,
+            changed_solver.hvx_workers,
+        )?;
         let fixtures = [small, large, local, changed_solver];
         let extras = [
             HtpBufferDesc {
@@ -3996,21 +3943,16 @@ mod tests {
                     .ok_or(Error::Contract)?;
                 assert_eq!(handle.hvx_params, expected);
                 let mut actual = [0_u8; 1024];
-                write_member_descriptors(
+                handle.write_member(
                     &mut actual,
-                    0,
-                    0,
+                    crate::HtpAbiVersion::V1GenieX010,
                     24,
                     192,
-                    columns,
-                    rows,
+                    0,
+                    0,
                     1024,
-                    extent,
                     4096,
                     8192,
-                    handle.hvx_params,
-                    handle.hvx_workers,
-                    crate::HtpAbiVersion::V1GenieX010,
                 )?;
                 let kernel = 192 + 72;
                 assert_eq!(actual[kernel], 7);

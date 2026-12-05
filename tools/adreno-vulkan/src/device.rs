@@ -2762,7 +2762,7 @@ impl AdrenoVulkanDevice {
         Ok(())
     }
 
-    fn validate_buffer_spans(&self, buffers: &[BufferSpan]) -> Result<(), Error> {
+    pub(crate) fn validate_buffer_spans(&self, buffers: &[BufferSpan]) -> Result<(), Error> {
         let align = self.min_storage_buffer_offset_alignment.max(1);
         let max_range = u64::from(self.capabilities.compute_limits.max_storage_buffer_range);
         for &span in buffers {

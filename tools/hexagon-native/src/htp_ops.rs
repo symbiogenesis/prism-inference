@@ -340,7 +340,10 @@ pub fn solve_unary_kparams_for_profile(
     let n_threads = rows.clamp(1, profile.hvx_workers.max(1));
     let nrows_per_thread = rows.div_ceil(n_threads);
     let has_weight = matches!(op, HtpOpCode::RmsNormMul | HtpOpCode::RmsNormMulAdd);
-    let bcast_src1 = u32::from(has_weight && src1_rows <= 1);
+    if has_weight && src1_rows == 0 {
+        return Err(Error::Contract);
+    }
+    let bcast_src1 = u32::from(has_weight && src1_rows == 1);
     if op == HtpOpCode::RmsNormMulAdd && bcast_src1 == 0 {
         return Err(Error::Contract);
     }
@@ -537,6 +540,85 @@ pub fn solve_rms_norm_mul_add_kparams_for_profile(
     rows: u32,
 ) -> Result<[u8; 64], Error> {
     solve_unary_kparams_for_profile(profile, HtpOpCode::RmsNormMulAdd, columns, rows, 1)
+}
+
+/// Source-only V2 fused RMSNorm/multiply/residual-add descriptor fields.
+///
+/// This candidate binds the required contiguous F32 geometry and source
+/// profile; it is **not** a signed queue operation. The pinned V1 native
+/// session cannot admit it. Full queue layout, signed implementation,
+/// catalog/session identity and numerical replay still require qualification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HtpRmsNormMulAddCandidate {
+    profile: crate::HtpArchProfile,
+    input: [u32; 2],
+    opcode: u32,
+    kparams: [u8; 64],
+}
+
+impl HtpRmsNormMulAddCandidate {
+    /// Admit contiguous F32 shapes `[columns, rows]`, including a single
+    /// broadcast weight row and a same-shape residual and destination.
+    ///
+    /// # Errors
+    /// Rejects V1, unsupported profile geometry, missing/mismatched operands,
+    /// and shapes that cannot fit the guarded source solver's VTCM policy.
+    pub fn new(
+        abi: HtpAbiVersion,
+        profile: crate::HtpArchProfile,
+        input: [u32; 2],
+        weight: [u32; 2],
+        residual: [u32; 2],
+        output: [u32; 2],
+    ) -> Result<Self, Error> {
+        if abi != HtpAbiVersion::V2Hexagon20
+            || !crate::is_supported_htp_architecture(profile.architecture)
+            || !(1..=crate::HMX_Q2_HVX_WORKERS).contains(&profile.hvx_workers)
+            || profile.vtcm_bytes > crate::NATIVE_Q2_VTCM_REQUEST_BYTES
+            || profile.dma64_capable != (profile.architecture == 81)
+            || input[0] == 0
+            || input[1] == 0
+            || weight != [input[0], 1]
+            || residual != input
+            || output != input
+        {
+            return Err(Error::Contract);
+        }
+        let kparams = solve_rms_norm_mul_add_kparams_for_profile(profile, input[0], input[1])?;
+        let opcode = HtpOpCode::RmsNormMulAdd
+            .wire_id(abi)
+            .ok_or(Error::Contract)?;
+        Ok(Self {
+            profile,
+            input,
+            opcode,
+            kparams,
+        })
+    }
+
+    /// Source profile for independent descriptor review.
+    #[must_use]
+    pub const fn profile(self) -> crate::HtpArchProfile {
+        self.profile
+    }
+
+    /// Admitted common input/residual/output shape.
+    #[must_use]
+    pub const fn input_shape(self) -> [u32; 2] {
+        self.input
+    }
+
+    /// The source V2 wire opcode, never the V1 code at the same position.
+    #[must_use]
+    pub const fn opcode(self) -> u32 {
+        self.opcode
+    }
+
+    /// Exact source-solved 64-byte `kparams` block for independent replay.
+    #[must_use]
+    pub const fn kparams(&self) -> &[u8; 64] {
+        &self.kparams
+    }
 }
 
 /// Host-solved parameters for `ggml-hexagon 2.0` `W8A8` INT-HMX matrix multiplication
@@ -821,6 +903,113 @@ mod tests {
         assert_eq!(htp_fastdiv(8), (3_u64 << 32) | 1);
         assert_eq!(htp_fastdiv(128), (7_u64 << 32) | 1);
         assert_eq!(htp_fastdiv(5120), (13_u64 << 32) | 0x9999_999a);
+    }
+
+    #[test]
+    fn v2_rms_norm_mul_add_candidate_binds_geometry_and_wire_fields() -> Result<(), Error> {
+        let input = [5120, 5];
+        let weight = [5120, 1];
+        for (profile, threads, rows_per_thread, total_vtcm) in [
+            (crate::HtpArchProfile::v73_default(), 4_u32, 2, 512_000),
+            (crate::HtpArchProfile::v81(), 5_u32, 1, 327_680),
+        ] {
+            let candidate = HtpRmsNormMulAddCandidate::new(
+                HtpAbiVersion::V2Hexagon20,
+                profile,
+                input,
+                weight,
+                input,
+                input,
+            )?;
+            assert_eq!(candidate.profile(), profile);
+            assert_eq!(candidate.input_shape(), input);
+            assert_eq!(candidate.opcode(), 11);
+            // Independent literal layout: threads, unchunked, rows/thread,
+            // broadcast, contiguous flags, VTCM, one chunk, and 5/1 fastdiv pairs.
+            let words = [
+                threads,
+                0,
+                rows_per_thread,
+                1,
+                1,
+                1,
+                total_vtcm,
+                1,
+                0x9999_999a,
+                3,
+                1,
+                0,
+                0x9999_999a,
+                3,
+                1,
+                0,
+            ];
+            let mut expected = [0_u8; 64];
+            for (word, field) in words.into_iter().zip(expected.chunks_exact_mut(4)) {
+                field.copy_from_slice(&word.to_le_bytes());
+            }
+            assert_eq!(candidate.kparams(), &expected);
+            assert!(
+                HtpAbiVersion::V2Hexagon20
+                    .require_signed_native_q2()
+                    .is_err()
+            );
+            assert!(
+                HtpRmsNormMulAddCandidate::new(
+                    HtpAbiVersion::V1GenieX010,
+                    profile,
+                    input,
+                    weight,
+                    input,
+                    input,
+                )
+                .is_err()
+            );
+            for (w, r, out) in [
+                ([5120, 0], input, input),
+                (input, input, input),
+                (weight, [5120, 1], input),
+                (weight, input, [5119, 5]),
+            ] {
+                assert!(
+                    HtpRmsNormMulAddCandidate::new(
+                        HtpAbiVersion::V2Hexagon20,
+                        profile,
+                        input,
+                        w,
+                        r,
+                        out,
+                    )
+                    .is_err()
+                );
+            }
+            assert!(
+                solve_unary_kparams_for_profile(
+                    profile,
+                    HtpOpCode::RmsNormMulAdd,
+                    input[0],
+                    input[1],
+                    0,
+                )
+                .is_err()
+            );
+            let short_vtcm = crate::HtpArchProfile {
+                vtcm_bytes: total_vtcm,
+                ..profile
+            };
+            assert!(
+                HtpRmsNormMulAddCandidate::new(
+                    HtpAbiVersion::V2Hexagon20,
+                    short_vtcm,
+                    input,
+                    weight,
+                    input,
+                    input,
+                )
+                .is_err()
+            );
+        }
+        Ok(())
     }
 
     #[test]

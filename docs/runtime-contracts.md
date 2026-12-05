@@ -303,6 +303,14 @@ control is not connected to device dispatch. Independent state transfer,
 actual terminal fences, rollback, resource accounting and matched-power
 execution remain prerequisites for an overlap trial.
 
+The unpublished Hexagon native integration's `HtpRmsNormMulAddCandidate`
+validates an explicit V2 source-only RMSNorm/multiply/residual-add descriptor
+shape against a selected v73/v81 profile. Independent literal byte fixtures
+cover the worker assignment, broadcast, guarded VTCM and row fastdiv fields.
+It does not emit a signed queue frame or change the existing V1 session
+admission. The V2 package/catalog, session-start and queue ABI, signed
+operation and exact numerical/state replay must still be admitted separately.
+
 `--state-bytes` / `Qwen35::with_state_budget` bound configured full-context
 KV/recurrent/convolution element payload before lazy KV allocation; the CLI
 reports `state_budget_bytes`. `--checkpoint-bytes` separately bounds saved/

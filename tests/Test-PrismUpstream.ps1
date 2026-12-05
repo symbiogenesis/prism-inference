@@ -266,7 +266,13 @@ $receipt.NativeBuilds = @()
 if ($sharedTools) {
     $harness = $sharedTools.HarnessPath
 } else {
-    $compiled = Invoke-UpstreamCommand -Executable $cargo -Arguments @("+$Toolchain", 'build', '--manifest-path', (Join-Path $runtimeSource 'Cargo.toml'), '--package', 'prism-inference', '--example', 'upstream_prism', '--locked', '--offline', '--release', '--target-dir', $target, '--message-format=json')
+    $cargoToolchain = $Toolchain
+    if ($IsWindows -and $NativePlatform -ceq 'ARM64') {
+        $compilerEnvironment.CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER = Get-BundledArm64RustLinker -Toolchain $Toolchain
+        # Make the selected host explicit even when the caller gives a dated channel.
+        if ($cargoToolchain -cmatch '^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$') { $cargoToolchain += '-aarch64-pc-windows-msvc' }
+    }
+    $compiled = Invoke-UpstreamCommand -Executable $cargo -Arguments @("+$cargoToolchain", 'build', '--manifest-path', (Join-Path $runtimeSource 'Cargo.toml'), '--package', 'prism-inference', '--example', 'upstream_prism', '--locked', '--offline', '--release', '--target-dir', $target, '--message-format=json')
     $executables = @($compiled.StandardOutput -split "`n" | Where-Object { $_.StartsWith('{') } | ForEach-Object {
         $record = $_ | ConvertFrom-Json -AsHashtable
         if ($record.reason -eq 'compiler-artifact' -and $record.target.name -eq 'upstream_prism' -and $record.executable) { $record.executable }

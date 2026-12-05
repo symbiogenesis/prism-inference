@@ -187,6 +187,7 @@ function Invoke-MutationTest {
 }
 
 try {
+    $environment.CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER = Get-BundledArm64RustLinker -Toolchain 'nightly-2026-11-09-aarch64-pc-windows-msvc'
     $lockLog = Join-Path $evidence 'lockfile.log'
     $lockResult = Invoke-BonsaiNativeProcess -Executable $cargo -ArgumentList @('+nightly-2026-11-09-aarch64-pc-windows-msvc',
         'generate-lockfile', '--offline', '--manifest-path', (Join-Path $crate 'Cargo.toml')) `

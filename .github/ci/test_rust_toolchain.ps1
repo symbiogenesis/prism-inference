@@ -6,6 +6,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Import-Module (Join-Path $PSScriptRoot '../actions/rust-toolchain/Toolchain.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot '../../scripts/Bonsai.Common.psm1') -Force
 
 function Assert-Condition {
     [CmdletBinding()]
@@ -52,12 +53,18 @@ function Get-RustupFixture {
             default { throw 'Unexpected rustup command.' }
         }
     }.GetNewClosure()
+    $testLinker = {
+        param([string]$Path)
+        $expected = Join-Path $state.Path "lib/rustlib/$($state.Host)/bin/rust-lld.exe"
+        if ($Path -cne $expected) { throw 'Incorrect bundled linker path.' }
+        return -not ((-not $state.Repaired -or $state.ReplacementBroken) -and $state.Broken -ceq 'linker')
+    }.GetNewClosure()
     return @{
         State = $state
         Options = @{
             Toolchain = $toolchain; ExpectedHost = $state.Host
             ToolchainPath = $path; Components = @('rustfmt', 'clippy')
-            CacheRestored = $true; HostedRunner = $true; RunRustup = $runner
+            CacheRestored = $true; HostedRunner = $true; RunRustup = $runner; TestLinkerFile = $testLinker
         }
     }
 }
@@ -79,7 +86,7 @@ $cases = [ordered]@{
         Assert-Condition ($fixture.State.Installs -eq 0 -and $fixture.State.Uninstalls -eq 0) 'An intact exact hit must not install anything.'
     }
     invalid_hosted_cache_repairs_once = {
-        foreach ($broken in @('component', 'host', 'sysroot', 'unreadable')) {
+        foreach ($broken in @('component', 'host', 'sysroot', 'unreadable', 'linker')) {
             $fixture = Get-RustupFixture
             $fixture.State.Broken = $broken
             $options = $fixture.Options
@@ -99,14 +106,52 @@ $cases = [ordered]@{
         Assert-Condition ($fixture.State.Installs -eq 1 -and $fixture.State.Uninstalls -eq 1) 'Invalid replacement must not retry.'
     }
     owner_install_is_never_removed = {
-        $fixture = Get-RustupFixture
-        $fixture.State.Broken = 'component'
-        $fixture.Options.HostedRunner = $false
-        $options = $fixture.Options
-        $failed = $false
-        try { Install-VerifiedRustToolchain @options | Out-Null } catch { $failed = $true }
-        Assert-Condition $failed 'An invalid owner installation must fail verification.'
-        Assert-Condition ($fixture.State.Installs -eq 0 -and $fixture.State.Uninstalls -eq 0) 'Never remove an owner installation.'
+        foreach ($broken in @('component', 'linker')) {
+            $fixture = Get-RustupFixture
+            $fixture.State.Broken = $broken
+            $fixture.Options.HostedRunner = $false
+            $options = $fixture.Options
+            $failed = $false
+            try { Install-VerifiedRustToolchain @options | Out-Null } catch { $failed = $true }
+            Assert-Condition $failed 'An invalid owner installation must fail verification.'
+            Assert-Condition ($fixture.State.Installs -eq 0 -and $fixture.State.Uninstalls -eq 0) 'Never remove an owner installation.'
+        }
+    }
+    other_hosts_keep_existing_linker_policy = {
+        foreach ($target in @('aarch64-unknown-linux-gnu', 'x86_64-pc-windows-msvc')) {
+            $fixture = Get-RustupFixture
+            $fixture.State.Host = $target
+            $fixture.Options.ExpectedHost = $target
+            $fixture.Options.Toolchain = "nightly-2026-11-09-$target"
+            $fixture.State.Path = Join-Path (Split-Path $fixture.State.Path -Parent) $fixture.Options.Toolchain
+            $fixture.Options.ToolchainPath = $fixture.State.Path
+            $fixture.Options.TestLinkerFile = { throw 'Unexpected ARM64 Windows linker probe.' }
+            $options = $fixture.Options
+            Assert-Condition ((Install-VerifiedRustToolchain @options) -cmatch '^[a-f0-9]{64}$') 'Other hosts need no ARM64 Windows linker.'
+        }
+    }
+    external_native_linker_is_exact_and_required = {
+        $saved = $env:RUSTUP_HOME
+        $scratch = Join-Path ([IO.Path]::GetTempPath()) ('Prism-ToolchainFixture-' + [guid]::NewGuid().ToString('N'))
+        $linker = Join-Path $scratch 'toolchains/nightly-2026-11-09-aarch64-pc-windows-msvc/lib/rustlib/aarch64-pc-windows-msvc/bin/rust-lld.exe'
+        try {
+            $env:RUSTUP_HOME = $scratch
+            [void][IO.Directory]::CreateDirectory((Split-Path $linker -Parent))
+            # Existence-only fixture; never execute or retain this placeholder.
+            [IO.File]::WriteAllBytes($linker, [byte[]]@())
+            Assert-Condition ((Get-BundledArm64RustLinker -Toolchain 'nightly-2026-11-09') -ceq $linker) 'Dated channel must resolve the native bundled linker.'
+            Assert-Condition ((Get-BundledArm64RustLinker -Toolchain 'nightly-2026-11-09-aarch64-pc-windows-msvc') -ceq $linker) 'Fully qualified pin must resolve the same linker.'
+            [IO.File]::Delete($linker)
+            $failed = $false
+            try { Get-BundledArm64RustLinker -Toolchain 'nightly-2026-11-09' | Out-Null } catch { $failed = $true }
+            Assert-Condition $failed 'A missing bundled linker must be fatal.'
+        } finally {
+            $env:RUSTUP_HOME = $saved
+            $absolute = [IO.Path]::GetFullPath($scratch)
+            $temporary = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) + [IO.Path]::DirectorySeparatorChar
+            if (-not $absolute.StartsWith($temporary, [StringComparison]::OrdinalIgnoreCase) -or -not [IO.Path]::GetFileName($absolute).StartsWith('Prism-ToolchainFixture-')) { throw 'Invalid fixture cleanup path.' }
+            Remove-Item -LiteralPath $absolute -Recurse -Force
+        }
     }
     fresh_failure_is_not_retried = {
         $fixture = Get-RustupFixture

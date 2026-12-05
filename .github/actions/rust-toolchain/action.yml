@@ -101,6 +101,14 @@ runs:
         }
         $digest = Install-VerifiedRustToolchain @options
         "compiler-identity=$digest" >> $env:GITHUB_OUTPUT
+        # Most hosted Cargo commands run from external scratch and cannot
+        # discover the repository's .cargo/config.toml via --manifest-path.
+        # The dedicated linker key also covers host artifacts and doctests,
+        # without replacing the bundle's target-only static CRT flags.
+        if ($env:EXPECTED_HOST -ceq 'aarch64-pc-windows-msvc') {
+          $linker = Join-Path $env:TOOLCHAIN_PATH "lib/rustlib/$env:EXPECTED_HOST/bin/rust-lld.exe"
+          "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=$linker" >> $env:GITHUB_ENV
+        }
     - name: Save only the verified compiler without blocking source checks
       if: runner.environment == 'github-hosted' && steps.paths.outputs.same-volume == 'true' && steps.cache.outputs.cache-hit != 'true'
       continue-on-error: true

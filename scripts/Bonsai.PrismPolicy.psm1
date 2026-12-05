@@ -43,7 +43,8 @@ function Resolve-PrismRustTool {
     $target = Join-Path $scratch 'target'
     $arguments = @('+nightly-2026-11-09-aarch64-pc-windows-msvc', 'build', '--locked', '--release', '--manifest-path', $manifest, '--target-dir', $target)
     $log = Join-Path $scratch ('cargo-build-' + [guid]::NewGuid().ToString('N') + '.log')
-    $result = Invoke-BonsaiNativeProcess -Executable $cargo -ArgumentList $arguments -WorkingDirectory $scratch -LogPath $log
+    $environment = @{ CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER = (Get-BundledArm64RustLinker -Toolchain 'nightly-2026-11-09-aarch64-pc-windows-msvc') }
+    $result = Invoke-BonsaiNativeProcess -Executable $cargo -ArgumentList $arguments -WorkingDirectory $scratch -Environment $environment -LogPath $log
     if ($result.ExitCode -ne 0) { throw "Tool build failed; inspect $log`n$($result.StandardError)" }
     $tool = Join-Path $target ('release/' + $Name + '.exe')
     if (-not [IO.File]::Exists($tool)) { throw "Tool build produced no executable; inspect $log" }

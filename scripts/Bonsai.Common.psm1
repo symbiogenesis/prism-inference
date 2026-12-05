@@ -234,4 +234,24 @@ function Assert-Arm64PE {
     finally { $reader.Dispose() }
 }
 
-Export-ModuleMember -Function Resolve-ExternalPath, Read-BonsaiLock, Test-LockedArtifact, Receive-LockedArtifact, Assert-Arm64PE
+function Get-BundledArm64RustLinker {
+    <#
+    .SYNOPSIS
+    Resolves the linker inside an exact native nightly for external Cargo commands.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Toolchain)
+    $hostTriple = 'aarch64-pc-windows-msvc'
+    if ($Toolchain -cmatch '^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$') { $Toolchain = "$Toolchain-$hostTriple" }
+    if ($Toolchain -cnotmatch '^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}-aarch64-pc-windows-msvc$') {
+        throw 'Expected a dated native Windows ARM64 nightly toolchain.'
+    }
+    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+    if (-not [IO.Path]::IsPathFullyQualified($rustupHome) -or $rustupHome -match '%[^%]+%|[\r\n]') { throw 'Expected an expanded absolute rustup home.' }
+    $linker = Join-Path $rustupHome "toolchains/$Toolchain/lib/rustlib/$hostTriple/bin/rust-lld.exe"
+    if (-not [IO.File]::Exists($linker)) { throw 'The selected nightly is missing its bundled Windows ARM64 linker.' }
+    return $linker
+}
+
+Export-ModuleMember -Function Resolve-ExternalPath, Read-BonsaiLock, Test-LockedArtifact, Receive-LockedArtifact, Assert-Arm64PE, Get-BundledArm64RustLinker

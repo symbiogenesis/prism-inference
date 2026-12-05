@@ -33,7 +33,7 @@ Use the [pinned compiler and build setup](../../docs/build-and-validation.md).
 One focused parity check, from an external working directory with absolute paths:
 
 ```text
-cargo +nightly-2026-11-09 test --locked --offline --release --manifest-path <repo>/tools/ternary/Cargo.toml --target-dir <temp>/build --test cpp_reference cpp_reference_ptq_parity -- --exact
+cargo +nightly-2026-11-09 test --locked --offline --release --manifest-path <repo>/tools/ternary/Cargo.toml --config <repo>/.cargo/config.toml --target-dir <temp>/build --test cpp_reference cpp_reference_ptq_parity -- --exact
 ```
 
 Full suites and benchmarks follow the [validation policy](../../docs/build-and-validation.md).

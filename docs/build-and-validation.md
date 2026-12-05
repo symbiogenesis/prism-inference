@@ -17,7 +17,7 @@ coherence-only solver selections belong to the isolated
 Install the CLI and two JSONL workers from a checkout:
 
 ```powershell
-cargo +nightly-2026-11-09 install --path <absolute-repo> --locked
+cargo +nightly-2026-11-09 install --path <absolute-repo> --config <absolute-repo>/.cargo/config.toml --locked
 prism-inference --help
 ```
 
@@ -129,6 +129,30 @@ Windows `.pdb` I/O while keeping `file:line` backtraces, and avoids full O3 rebu
 the AArch64 Windows incremental + O3 SEH unwind bug; reserve `--release` for CI and
 production builds.
 
+Native Windows ARM64 linking uses the pinned Rust sysroot's bundled `rust-lld`
+in its MSVC-compatible COFF mode, including debug and Release executables,
+unit/integration tests, host build scripts, procedural macros and Cargo
+doctests. Keep the dedicated linker configuration separate from `rustflags`:
+the release bundle still selects a static target CRT and the host compiler
+artifacts retain their ordinary runtime policy. The Windows SDK and native
+MSVC-compatible libraries are still needed; an absent bundled linker is a
+build failure, not permission to use `link.exe` instead. Other platforms keep
+their existing linker selection.
+
+Run ordinary local Cargo commands inside the checkout so Cargo discovers
+[its configuration](../.cargo/config.toml). When building from external scratch,
+pass the absolute configuration file explicitly as shown below; `--manifest-path`
+alone does not load it. Hosted toolchain setup verifies the bundled linker and
+pins its absolute path using `CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER`,
+which also propagates to external source-package consumers. The supported
+external local check adapters pin the selected native nightly's linker the same
+way. Preserve this policy when integrating Prism as a path or registry dependency:
+consumer Cargo controls linking, not dependency configuration.
+
+Hosted verification of cold and cached native host/target links, test binaries,
+doctests, source-package checks and static CRT bundle admission remains pending
+against the exact migrated source. No linker speed comparison is claimed.
+
 ## Build a checkout
 
 Run builds and checks from a unique system-temp directory, with absolute
@@ -145,6 +169,7 @@ try {
     cargo +nightly-2026-11-09-aarch64-pc-windows-msvc build --workspace --bins --locked --offline --release `
         --target aarch64-pc-windows-msvc `
         --manifest-path (Join-Path $repo 'Cargo.toml') `
+        --config (Join-Path $repo '.cargo/config.toml') `
         --target-dir (Join-Path $lane 'build')
     if ($LASTEXITCODE) { throw 'Prism Inference build failed.' }
     & (Join-Path $lane 'build/aarch64-pc-windows-msvc/release/prism-inference.exe') --help
@@ -167,6 +192,7 @@ regression, for example:
 ```powershell
 cargo +nightly-2026-11-09-aarch64-pc-windows-msvc test --locked --offline `
     --target aarch64-pc-windows-msvc `
+    --config <repo>/.cargo/config.toml `
     --manifest-path <repo>/Cargo.toml --target-dir <temp>/build `
     --test runtime edited_turns_restore_complete_recurrent_prefix_and_failed_stream_rolls_back -- --exact
 ```
@@ -293,10 +319,12 @@ explicitly with `--all-targets`, covering native and fallback branches:
 
 ```powershell
 cargo +nightly-2026-11-09-aarch64-pc-windows-msvc clippy --locked --offline --release `
+    --config <repo>/.cargo/config.toml `
     --manifest-path <repo>/Cargo.toml --target-dir <temp>/build `
     --target aarch64-pc-windows-msvc -p bonsai-neon-dot -p bonsai-hexagon-native `
     -p bonsai-hexagon-runtime --all-targets -- -D warnings
 cargo +nightly-2026-11-09-aarch64-pc-windows-msvc clippy --locked --offline --release `
+    --config <repo>/.cargo/config.toml `
     --manifest-path <repo>/Cargo.toml --target-dir <temp>/build `
     --target x86_64-pc-windows-msvc -p bonsai-neon-dot -p bonsai-hexagon-native `
     -p bonsai-hexagon-runtime --all-targets -- -D warnings

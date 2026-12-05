@@ -27,7 +27,7 @@ Build the explicit `ffn_probe` example from reviewed source before any
 owner-device allowance starts:
 
 ```text
-cargo +nightly-2026-11-09 build --locked --offline --release --example ffn_probe --manifest-path <absolute-Cargo.toml> --target-dir <external-build>
+cargo +nightly-2026-11-09 build --locked --offline --release --example ffn_probe --manifest-path <absolute-Cargo.toml> --config <repo>/.cargo/config.toml --target-dir <external-build>
 ffn_probe <absolute-request.json>
 ```
 

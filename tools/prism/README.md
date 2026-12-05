@@ -28,7 +28,7 @@ as provenance records.
 For a focused policy check from an external working directory:
 
 ```powershell
-cargo +nightly-2026-11-09 test --locked --offline --release --manifest-path <repo>/tools/prism/Cargo.toml --target-dir <temp>/build --test policy pool_policy_preserves_existing_cpp_cases -- --exact
+cargo +nightly-2026-11-09 test --locked --offline --release --manifest-path <repo>/tools/prism/Cargo.toml --config <repo>/.cargo/config.toml --target-dir <temp>/build --test policy pool_policy_preserves_existing_cpp_cases -- --exact
 ```
 
 Full suites remain CI-only.

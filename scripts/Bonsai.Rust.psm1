@@ -185,6 +185,9 @@ function Invoke-BonsaiRustCheck {
             -WorkingDirectory $work -TimeoutSeconds 60 -LogPath (Join-Path $evidence 'rustc.log')
         if ($identity.ExitCode -ne 0) { throw 'Rust compiler identification failed.' }
         $receipt.CompilerIdentity = $identity.StandardOutput.Trim()
+        if ($receipt.CompilerIdentity -cmatch '(?m)^host: aarch64-pc-windows-msvc\r?$') {
+            $environment.CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER = Get-BundledArm64RustLinker -Toolchain $Toolchain
+        }
         foreach ($check in $plan) {
             $log = Join-Path $evidence ($check.Name + '.log')
             $record = [pscustomobject]@{

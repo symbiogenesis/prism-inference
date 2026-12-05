@@ -2,4 +2,8 @@
 # cold-workspace builds on pinned 1.102-nightly; remove or migrate to
 # --jobs-frontend when moving to beta/stable.
 [target.aarch64-pc-windows-msvc]
+# Keep the linker separate from rustflags: Cargo passes this selection to
+# ARM64 host build scripts/proc macros as well as target binaries and doctests.
+# The pinned Rust compiler resolves its own bundled COFF driver (rust-lld).
+linker = "rust-lld"
 rustflags = ["-Z", "threads=8"]

@@ -25,6 +25,8 @@ function Install-VerifiedRustToolchain {
     Permits one replacement of an invalid restored cache on an ephemeral runner.
     .PARAMETER RunRustup
     Command adapter for rustup; focused controls may provide a deterministic fixture.
+    .PARAMETER TestLinkerFile
+    File-existence adapter for the required bundled Windows ARM64 linker.
     .OUTPUTS
     System.String. SHA-256 of the verified rustc verbose version lines.
     #>
@@ -41,7 +43,8 @@ function Install-VerifiedRustToolchain {
             param([string[]]$Arguments)
             & rustup @Arguments
             if ($LASTEXITCODE -ne 0) { throw "rustup $($Arguments -join ' ') exited with code $LASTEXITCODE." }
-        }
+        },
+        [scriptblock]$TestLinkerFile = { param([string]$Path) [IO.File]::Exists($Path) }
     )
     if ($Toolchain -cnotmatch '^(?:(?:stable|beta|nightly)-[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]+\.[0-9]+\.[0-9]+)-(?<host>[a-z0-9_]+(?:-[a-z0-9_]+){2,})$' -or $Matches.host -cne $ExpectedHost) {
         throw 'Expected an exact toolchain with its matching host triple.'
@@ -66,6 +69,10 @@ function Install-VerifiedRustToolchain {
         $sysroot = ((& $RunRustup -Arguments @('run', $Toolchain, 'rustc', '--print', 'sysroot')) | Out-String).Trim()
         if ([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($sysroot)) -cne [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($ToolchainPath))) {
             throw 'Rust compiler resolved outside the exact toolchain directory.'
+        }
+        if ($ExpectedHost -ceq 'aarch64-pc-windows-msvc' -and
+            -not (& $TestLinkerFile (Join-Path $ToolchainPath "lib/rustlib/$ExpectedHost/bin/rust-lld.exe"))) {
+            throw 'The pinned Rust toolchain is missing its bundled Windows ARM64 linker.'
         }
         $installed = @(& $RunRustup -Arguments @('component', 'list', '--toolchain', $Toolchain, '--installed', '--quiet'))
         foreach ($component in $Components) {

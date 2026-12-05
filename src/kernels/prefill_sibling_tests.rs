@@ -185,8 +185,9 @@ fn x1_tiled_cpu_siblings_match_independent_matvec_and_clear_late_failure() -> Re
             for pinned in [false, true] {
                 let mut tile = ProjectionTile::with_backend(backend);
                 tile.set_row_parallelism(RowParallelism::new(workers)?);
+                // Exercise growing, same-sized and shrinking reused outputs.
                 let mut outputs: [Vec<Vec<f32>>; 3] =
-                    std::array::from_fn(|_| vec![Vec::new(); inputs.len()]);
+                    [1, 9, 13].map(|rows| vec![vec![f32::NAN; rows]; inputs.len()]);
                 let [a, b, c] = &mut outputs;
                 tile.project_siblings_with_previous(
                     None,

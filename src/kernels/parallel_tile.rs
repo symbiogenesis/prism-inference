@@ -370,6 +370,11 @@ impl RowParallelism {
                 },
             );
         }
+        // The parallel dispatcher overwrites the resized outputs by row index,
+        // so only the serial append path needs to discard their previous lengths.
+        for output in outputs.iter_mut() {
+            output.clear();
+        }
         let mut chunks8 = data.chunks_exact(row_bytes * 8);
         for chunk in chunks8.by_ref() {
             let rows8: [&[u8]; 8] =

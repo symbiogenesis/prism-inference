@@ -39,7 +39,7 @@ pub use htp_ops::{
     HTP_TENSOR_TILE_SIZE_Q2_0, HTP_VTCM_GUARD_BYTES, HtpAbiVersion, HtpGdnKernelParams,
     HtpHmxW8A8Params, HtpMatmulEngine, HtpOpCode, HtpOpPassFlags, HtpTensorType,
     RUDIN_SHAPIRO_32_SIGNS, htp_fastdiv, pack_q1_0_vrmpy_tile, pack_q2_0_vrmpy_tile,
-    padded_ddr_allocation_bytes, requires_dma64_stride, solve_binary_kparams,
+    padded_ddr_allocation_bytes, pq2_vrmpy_planes, requires_dma64_stride, solve_binary_kparams,
     solve_binary_kparams_for_profile, solve_glu_kparams, solve_glu_kparams_for_profile,
     solve_rms_norm_mul_add_kparams_for_profile, solve_unary_kparams,
     solve_unary_kparams_for_profile,

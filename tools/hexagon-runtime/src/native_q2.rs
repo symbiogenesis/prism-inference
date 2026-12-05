@@ -3640,17 +3640,6 @@ fn pack_pq2_row_group(
     group_rows: usize,
     tile_pairs: &mut [[u8; 1152]],
 ) -> Result<()> {
-    #[inline]
-    const fn permute_q2_dword(bytes: [u8; 8]) -> ([u8; 4], [u8; 4]) {
-        let mut packed = u64::from_le_bytes(bytes);
-        let swap = (packed ^ (packed >> 6)) & 0x00cc_00cc_00cc_00cc;
-        packed ^= swap ^ (swap << 6);
-        let swap = (packed ^ (packed >> 12)) & 0x0000_f0f0_0000_f0f0;
-        packed ^= swap ^ (swap << 12);
-        let [b0, b1, b2, b3, b4, b5, b6, b7] = packed.to_le_bytes();
-        ([b0, b1, b2, b3], [b4, b5, b6, b7])
-    }
-
     if group_rows > 32 {
         return Err(invalid("invalid PQ2 tile row index"));
     }
@@ -3667,18 +3656,14 @@ fn pack_pq2_row_group(
             if (u16::from_le_bytes(scale_bytes) & 0x7c00) == 0x7c00 {
                 return Err(invalid("nonfinite Hexagon Q2 scale"));
             }
-            let (q_dwords, _) = original[2..].as_chunks::<8>();
-            let [d0, d1, d2, d3] =
-                <[_; 4]>::try_from(q_dwords).map_err(|_| invalid("invalid PQ2 block length"))?;
-            let (p0, p1) = permute_q2_dword(d0);
-            let (p2, p3) = permute_q2_dword(d1);
-            let (p4, p5) = permute_q2_dword(d2);
-            let (p6, p7) = permute_q2_dword(d3);
+            let codes = original[2..]
+                .first_chunk::<32>()
+                .ok_or_else(|| invalid("invalid PQ2 block length"))?;
             write_tile_pair_row(
                 pair_buf,
                 row_in_tile,
                 scale_bytes,
-                [p0, p1, p2, p3, p4, p5, p6, p7],
+                hexagon_native_rpc::pq2_vrmpy_planes(codes),
             );
         }
     }

@@ -685,6 +685,86 @@ pub fn pack_q2_0_vrmpy_tile(
     Ok(tile)
 }
 
+/// Transpose the 32 packed code bytes of one 128-value `PQ2_0` block into
+/// the four planes of each of the two consecutive Hexagon `vrmpy` tiles.
+#[must_use]
+#[inline]
+#[allow(
+    unsafe_code,
+    reason = "The native branch requires the NEON target feature."
+)]
+pub fn pq2_vrmpy_planes(codes: &[u8; 32]) -> [[u8; 4]; 8] {
+    #[cfg(all(windows, target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: this branch is built only when baseline NEON is a target feature.
+        unsafe { pq2_vrmpy_planes_neon(codes) }
+    }
+    #[cfg(not(all(windows, target_arch = "aarch64", target_feature = "neon")))]
+    {
+        pq2_vrmpy_planes_scalar(codes)
+    }
+}
+
+#[cfg(any(
+    test,
+    not(all(windows, target_arch = "aarch64", target_feature = "neon"))
+))]
+fn pq2_vrmpy_planes_scalar(codes: &[u8; 32]) -> [[u8; 4]; 8] {
+    let mut planes = [[0; 4]; 8];
+    for (&code_word, pair) in codes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(planes.as_chunks_mut::<2>().0)
+    {
+        let mut packed = u64::from_le_bytes(code_word);
+        let swap = (packed ^ (packed >> 6)) & 0x00cc_00cc_00cc_00cc;
+        packed ^= swap ^ (swap << 6);
+        let swap = (packed ^ (packed >> 12)) & 0x0000_f0f0_0000_f0f0;
+        packed ^= swap ^ (swap << 12);
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = packed.to_le_bytes();
+        pair[0] = [b0, b1, b2, b3];
+        pair[1] = [b4, b5, b6, b7];
+    }
+    planes
+}
+
+#[cfg(all(windows, target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[target_feature(enable = "neon")]
+#[allow(
+    unsafe_code,
+    reason = "The fixed-size array loads and stores use baseline Windows ARM64 NEON."
+)]
+fn pq2_vrmpy_planes_neon(codes: &[u8; 32]) -> [[u8; 4]; 8] {
+    use std::arch::aarch64::{
+        vandq_u64, vdupq_n_u64, veorq_u64, vld1q_u8, vreinterpretq_u8_u64, vreinterpretq_u64_u8,
+        vshlq_n_u64, vshrq_n_u64, vst1q_u8,
+    };
+
+    let mut planes = [[0; 4]; 8];
+    let destination = planes.as_mut_ptr().cast::<u8>();
+    for offset in [0, 16] {
+        // SAFETY: both unaligned 16-byte loads stay inside the 32-byte input array.
+        let raw = unsafe { vld1q_u8(codes.as_ptr().wrapping_add(offset)) };
+        let packed = vreinterpretq_u64_u8(raw);
+        let swap = vandq_u64(
+            veorq_u64(packed, vshrq_n_u64::<6>(packed)),
+            vdupq_n_u64(0x00cc_00cc_00cc_00cc),
+        );
+        let packed = veorq_u64(packed, veorq_u64(swap, vshlq_n_u64::<6>(swap)));
+        let swap = vandq_u64(
+            veorq_u64(packed, vshrq_n_u64::<12>(packed)),
+            vdupq_n_u64(0x0000_f0f0_0000_f0f0),
+        );
+        let packed = veorq_u64(packed, veorq_u64(swap, vshlq_n_u64::<12>(swap)));
+        let raw = vreinterpretq_u8_u64(packed);
+        // SAFETY: both unaligned 16-byte stores stay inside the unique 32-byte output array.
+        unsafe { vst1q_u8(destination.wrapping_add(offset), raw) };
+    }
+    planes
+}
+
 /// Pack a 32x128 tile of `Q1_0` 1-bit codes (`0..=1`) and 32 FP16 row scales into the
 /// exact 576-byte 4-K-grouped `vrmpy` Hexagon tile layout (`ggml-org/llama.cpp` PR `#30122`).
 ///
@@ -722,6 +802,15 @@ fn write_u64_le(bytes: &mut [u8], offset: usize, value: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq2_block_transpose_matches_scalar_at_every_bit() {
+        for position in 0..256 {
+            let mut codes = [0; 32];
+            codes[position / 8] = 1 << (position % 8);
+            assert_eq!(pq2_vrmpy_planes(&codes), pq2_vrmpy_planes_scalar(&codes));
+        }
+    }
 
     #[test]
     fn htp_fastdiv_matches_ggml_hexagon_dll_values() {

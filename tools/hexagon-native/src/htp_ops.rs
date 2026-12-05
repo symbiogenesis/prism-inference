@@ -945,15 +945,27 @@ mod tests {
                 0,
             ];
             let mut expected = [0_u8; 64];
-            for (word, field) in words.into_iter().zip(expected.chunks_exact_mut(4)) {
+            for (word, field) in words.into_iter().zip(expected.as_chunks_mut::<4>().0) {
                 field.copy_from_slice(&word.to_le_bytes());
             }
             assert_eq!(candidate.kparams(), &expected);
-            assert!(
-                HtpAbiVersion::V2Hexagon20
-                    .require_signed_native_q2()
-                    .is_err()
-            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v2_rms_norm_mul_add_candidate_rejects_incompatible_admission() {
+        let input = [5120, 5];
+        let weight = [5120, 1];
+        assert!(
+            HtpAbiVersion::V2Hexagon20
+                .require_signed_native_q2()
+                .is_err()
+        );
+        for (profile, total_vtcm) in [
+            (crate::HtpArchProfile::v73_default(), 512_000),
+            (crate::HtpArchProfile::v81(), 327_680),
+        ] {
             assert!(
                 HtpRmsNormMulAddCandidate::new(
                     HtpAbiVersion::V1GenieX010,
@@ -1009,7 +1021,6 @@ mod tests {
                 .is_err()
             );
         }
-        Ok(())
     }
 
     #[test]

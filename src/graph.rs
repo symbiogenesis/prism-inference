@@ -5459,7 +5459,7 @@ impl Qwen35 {
     /// hidden row in the original (unrotated) basis, with optional full logits.
     ///
     /// This is the serial target tap for the MTP graph's next-token input;
-    /// unlike raw residual capture, it includes the target output RMSNorm.
+    /// unlike raw residual capture, it includes the target output `RMSNorm`.
     /// It forces the final layer to execute even when logits are not requested.
     /// Both supplied outputs are cleared on rejection, including a late
     /// projection or state-admission failure. No provisional verifier rows

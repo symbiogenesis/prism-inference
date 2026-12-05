@@ -3608,6 +3608,59 @@ mod tests {
     }
 
     #[test]
+    fn provisional_gdn_head_128_matches_defensive_rows_bitwise() -> Result<(), &'static str> {
+        let sample = |index: usize| {
+            let byte = index.wrapping_mul(97).to_le_bytes()[0];
+            (f32::from(byte) - 123.0) / 23.0
+        };
+        let key: [f32; 128] = std::array::from_fn(|i| sample(i + 17));
+        let query: [f32; 128] = std::array::from_fn(|i| sample(i * 3 + 31));
+        let values: [f32; 16] = std::array::from_fn(|i| sample(i + 49));
+        let previous: Vec<_> = (0..16 * 128 + 1).map(sample).collect();
+        let previous = &previous[1..];
+        let mut states = vec![f32::NAN; previous.len() + 2];
+        let mut outputs = [f32::NAN; 16];
+        let (decay, beta, scale) = (0.9553, 0.3781, 0.08839);
+        assert_eq!(
+            gdn_step_head_provisional(
+                previous,
+                &mut states[1..=previous.len()],
+                &key,
+                &query,
+                decay,
+                &values,
+                beta,
+                scale,
+                &mut outputs,
+            ),
+            Some(16),
+        );
+        assert!(states[0].is_nan() && states[previous.len() + 1].is_nan());
+        for (group, values) in values.as_chunks::<8>().0.iter().enumerate() {
+            let start = group * 8 * 128;
+            let mut expected = vec![f32::NAN; 8 * 128];
+            let dots = gdn_step_eight_rows_provisional(
+                &previous[start..start + expected.len()],
+                &mut expected,
+                &key,
+                &query,
+                decay,
+                *values,
+                beta,
+            )
+            .ok_or("finite defensive GDN rows rejected")?;
+            for (actual, expected) in states[1 + start..].iter().zip(expected) {
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+            assert_eq!(
+                outputs.as_chunks::<8>().0[group].map(f32::to_bits),
+                dots.map(|dot| (dot * scale).to_bits()),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn provisional_gdn_head_rejects_nonfinite_dot_and_scale_before_group_output() {
         for width in [128, 256] {
             let mut previous = vec![0.0_f32; width * 24];

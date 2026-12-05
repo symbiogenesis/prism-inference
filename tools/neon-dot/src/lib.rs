@@ -481,16 +481,18 @@ impl Pq2Prepared<'_> {
         self,
         rows: [&[u8]; ROWS],
     ) -> Option<[f32; ROWS]> {
-        if !scaled::valid_rows(rows, self.activation.len()) {
-            return None;
-        }
         #[cfg(target_arch = "aarch64")]
         {
+            // Each complete-row kernel checks every extent before its first
+            // packed load. The activation scales were checked at preparation.
             aarch64::pq2_detected_scaled_rows::<ROWS, FUSED>(self.detected, rows, self.activation)
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
             let _ = self.detected;
+            if !scaled::valid_rows(rows, self.activation.len()) {
+                return None;
+            }
             scaled::portable_validated::<ROWS, FUSED>(rows, self.activation)
         }
     }

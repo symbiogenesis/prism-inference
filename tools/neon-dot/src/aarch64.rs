@@ -834,16 +834,20 @@ macro_rules! pq2_load_act_asm {
     () => {
         concat!(
             "ldr s6, [{act}], #4\n",
-            "ldp q8, q9, [{act}]\n",
             "ldp q10, q11, [{act}, #32]\n",
             "ldp q12, q13, [{act}, #64]\n",
             "ldp q14, q15, [{act}, #96]\n",
-            "ldr s7, [{act}, #128]\n",
-            "add {act}, {act}, #132\n",
+            "ldp q8, q9, [{act}], #128\n",
+            "ld1r {{v7.4s}}, [{act}], #4\n",
         )
     };
 }
 
+// Leave digits one and two at their packed bit positions. Their SDOT operands
+// range from 0 to 12 and 0 to 48, so signed-byte multiplication remains exact.
+// Accumulating each into its own vector lets the three dot chains issue
+// independently. Each middle sum is exactly divisible by its power of four,
+// including negative sums, and even 32 products of 48 * -128 fit an i32 lane.
 macro_rules! pq2_row_sdot_asm {
     ($p:literal, $acc:literal) => {
         concat!(
@@ -853,42 +857,38 @@ macro_rules! pq2_row_sdot_asm {
             "movi ",
             $acc,
             ".2d, #0\n",
-            "and v26.16b, v24.16b, v5.16b\n",
-            "ushr v27.16b, v24.16b, #2\n",
-            "ushr v28.16b, v24.16b, #4\n",
-            "ushr v29.16b, v24.16b, #6\n",
-            "and v27.16b, v27.16b, v5.16b\n",
-            "and v28.16b, v28.16b, v5.16b\n",
+            "movi v28.2d, #0\n",
+            "movi v29.2d, #0\n",
+            "and v31.16b, v24.16b, v5.16b\n",
             "sdot ",
             $acc,
-            ".4s, v26.16b, v8.16b\n",
+            ".4s, v31.16b, v8.16b\n",
+            "and v31.16b, v24.16b, v26.16b\n",
+            "sdot v28.4s, v31.16b, v9.16b\n",
+            "and v31.16b, v24.16b, v27.16b\n",
+            "sdot v29.4s, v31.16b, v10.16b\n",
+            "ushr v24.16b, v24.16b, #6\n",
             "sdot ",
             $acc,
-            ".4s, v27.16b, v9.16b\n",
+            ".4s, v24.16b, v11.16b\n",
+            "and v31.16b, v25.16b, v5.16b\n",
             "sdot ",
             $acc,
-            ".4s, v28.16b, v10.16b\n",
+            ".4s, v31.16b, v12.16b\n",
+            "and v31.16b, v25.16b, v26.16b\n",
+            "sdot v28.4s, v31.16b, v13.16b\n",
+            "and v31.16b, v25.16b, v27.16b\n",
+            "sdot v29.4s, v31.16b, v14.16b\n",
+            "ushr v25.16b, v25.16b, #6\n",
             "sdot ",
             $acc,
-            ".4s, v29.16b, v11.16b\n",
-            "and v26.16b, v25.16b, v5.16b\n",
-            "ushr v27.16b, v25.16b, #2\n",
-            "ushr v28.16b, v25.16b, #4\n",
-            "ushr v29.16b, v25.16b, #6\n",
-            "and v27.16b, v27.16b, v5.16b\n",
-            "and v28.16b, v28.16b, v5.16b\n",
-            "sdot ",
+            ".4s, v25.16b, v15.16b\n",
+            "ssra ",
             $acc,
-            ".4s, v26.16b, v12.16b\n",
-            "sdot ",
+            ".4s, v28.4s, #2\n",
+            "ssra ",
             $acc,
-            ".4s, v27.16b, v13.16b\n",
-            "sdot ",
-            $acc,
-            ".4s, v28.16b, v14.16b\n",
-            "sdot ",
-            $acc,
-            ".4s, v29.16b, v15.16b\n",
+            ".4s, v29.4s, #4\n",
         )
     };
 }
@@ -934,8 +934,7 @@ macro_rules! pq2_octet_block_asm {
             "ld1 {{v30.h}}[7], [{",
             $p7,
             "}], #2\n",
-            "mov v31.16b, v30.16b\n",
-            "bic v31.8h, #0x80, lsl #8\n",
+            "shl v31.8h, v30.8h, #1\n",
             "umax v4.8h, v4.8h, v31.8h\n",
             pq2_row_sdot_asm!($p0, "v16"),
             pq2_row_sdot_asm!($p1, "v17"),
@@ -969,8 +968,7 @@ macro_rules! pq2_1row_block_asm {
     (fused) => {
         concat!(
             "ldr h30, [{p0}], #2\n",
-            "mov v31.8b, v30.8b\n",
-            "bic v31.4h, #0x80, lsl #8\n",
+            "shl v31.4h, v30.4h, #1\n",
             "umax v4.4h, v4.4h, v31.4h\n",
             pq2_load_act_asm!(),
             pq2_row_sdot_asm!("p0", "v16"),
@@ -985,8 +983,7 @@ macro_rules! pq2_1row_block_asm {
     (nonfused) => {
         concat!(
             "ldr h30, [{p0}], #2\n",
-            "mov v31.8b, v30.8b\n",
-            "bic v31.4h, #0x80, lsl #8\n",
+            "shl v31.4h, v30.4h, #1\n",
             "umax v4.4h, v4.4h, v31.4h\n",
             pq2_load_act_asm!(),
             pq2_row_sdot_asm!("p0", "v16"),
@@ -1008,11 +1005,9 @@ macro_rules! pq2_4rows_block_asm {
             "ld1 {{v30.h}}[1], [{p1}], #2\n",
             "ld1 {{v30.h}}[2], [{p2}], #2\n",
             "ld1 {{v30.h}}[3], [{p3}], #2\n",
-            "mov v31.8b, v30.8b\n",
-            "bic v31.4h, #0x80, lsl #8\n",
+            "shl v31.4h, v30.4h, #1\n",
             "umax v4.4h, v4.4h, v31.4h\n",
             pq2_load_act_asm!(),
-            "dup v7.4s, v7.s[0]\n",
             pq2_row_sdot_asm!("p0", "v16"),
             pq2_row_sdot_asm!("p1", "v17"),
             pq2_row_sdot_asm!("p2", "v18"),
@@ -1033,7 +1028,6 @@ macro_rules! pq2_8rows_block_asm {
     ($fused:ident) => {
         concat!(
             pq2_load_act_asm!(),
-            "dup v7.4s, v7.s[0]\n",
             pq2_octet_block_asm!(
                 "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "v0", "v1", $fused
             ),
@@ -1045,7 +1039,6 @@ macro_rules! pq2_16rows_block_asm {
     ($fused:ident) => {
         concat!(
             pq2_load_act_asm!(),
-            "dup v7.4s, v7.s[0]\n",
             pq2_octet_block_asm!(
                 "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "v0", "v1", $fused
             ),
@@ -1079,6 +1072,8 @@ fn pq2_scaled_1row_asm<const FUSED: bool>(
                 core::arch::asm!(
                     "movi v4.2d, #0",
                     "movi v5.16b, #3",
+                    "movi v26.16b, #12",
+                    "movi v27.16b, #48",
                     "tst {cnt}, #1",
                     "b.eq 1f",
                     pq2_1row_block_asm!($fused),
@@ -1095,7 +1090,7 @@ fn pq2_scaled_1row_asm<const FUSED: bool>(
                     "2:",
                     "umaxv h28, v4.4h",
                     "fmov {t0:w}, s28",
-                    "lsr {t0:w}, {t0:w}, #10",
+                    "lsr {t0:w}, {t0:w}, #11",
                     "cmp {t0:w}, #30",
                     "cset {ok}, ls",
                     p0 = inout(reg) p0 => _,
@@ -1169,6 +1164,8 @@ fn pq2_scaled_4rows_asm<const FUSED: bool>(
                 core::arch::asm!(
                     "movi v4.2d, #0",
                     "movi v5.16b, #3",
+                    "movi v26.16b, #12",
+                    "movi v27.16b, #48",
                     "tst {cnt}, #1",
                     "b.eq 1f",
                     pq2_4rows_block_asm!($fused),
@@ -1188,7 +1185,7 @@ fn pq2_scaled_4rows_asm<const FUSED: bool>(
                     "2:",
                     "umaxv h28, v4.4h",
                     "fmov {t0:w}, s28",
-                    "lsr {t0:w}, {t0:w}, #10",
+                    "lsr {t0:w}, {t0:w}, #11",
                     "cmp {t0:w}, #30",
                     "cset {ok}, ls",
                     p0 = inout(reg) p0 => _,
@@ -1278,6 +1275,8 @@ fn pq2_scaled_8rows_asm<const FUSED: bool>(
                 core::arch::asm!(
                     "movi v4.2d, #0",
                     "movi v5.16b, #3",
+                    "movi v26.16b, #12",
+                    "movi v27.16b, #48",
                     "tst {cnt}, #1",
                     "b.eq 1f",
                     pq2_8rows_block_asm!($fused),
@@ -1301,7 +1300,7 @@ fn pq2_scaled_8rows_asm<const FUSED: bool>(
                     "2:",
                     "umaxv h28, v4.8h",
                     "fmov {t0:w}, s28",
-                    "lsr {t0:w}, {t0:w}, #10",
+                    "lsr {t0:w}, {t0:w}, #11",
                     "cmp {t0:w}, #30",
                     "cset {ok}, ls",
                     p0 = inout(reg) p0 => _,
@@ -1413,6 +1412,8 @@ fn pq2_scaled_16rows_asm<const FUSED: bool>(
                 core::arch::asm!(
                     "movi v4.2d, #0",
                     "movi v5.16b, #3",
+                    "movi v26.16b, #12",
+                    "movi v27.16b, #48",
                     "tst {cnt}, #1",
                     "b.eq 1f",
                     pq2_16rows_block_asm!($fused),
@@ -1444,7 +1445,7 @@ fn pq2_scaled_16rows_asm<const FUSED: bool>(
                     "2:",
                     "umaxv h28, v4.8h",
                     "fmov {t0:w}, s28",
-                    "lsr {t0:w}, {t0:w}, #10",
+                    "lsr {t0:w}, {t0:w}, #11",
                     "cmp {t0:w}, #30",
                     "cset {ok}, ls",
                     p0 = inout(reg) p0 => _,
@@ -1527,7 +1528,7 @@ fn pq2_scaled_16rows_asm<const FUSED: bool>(
     output.iter().all(|v| v.is_finite()).then_some(output)
 }
 
-/// All extents and activation scales were checked by the safe parent boundary.
+/// The caller checked activation scales. Each selected kernel checks its row extents.
 #[target_feature(enable = "neon,dotprod")]
 fn pq2_scaled_rows<const ROWS: usize, const FUSED: bool>(
     rows: [&[u8]; ROWS],
@@ -1565,7 +1566,7 @@ pub(super) fn pq2_detected_scaled_rows<const ROWS: usize, const FUSED: bool>(
     activation: &[super::Pq2Activation],
 ) -> Option<[f32; ROWS]> {
     // SAFETY: the unforgeable capability establishes CPU/OS `SDOT` eligibility;
-    // the safe parent checked complete row extents and finite activation scales.
+    // the selected kernel checks its full row extents before entering assembly.
     unsafe { pq2_scaled_rows::<ROWS, FUSED>(rows, activation) }
 }
 

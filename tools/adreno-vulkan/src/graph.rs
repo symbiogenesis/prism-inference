@@ -34,7 +34,7 @@ use crate::{
     VulkanDeviceCapabilities, attention_cache_key,
     device::{
         AdrenoVulkanDevice, BufferId, BufferSpan, CachedComputeChunk, CommandBatchRecorder,
-        MAX_DESCRIPTOR_SETS_PER_SUBMIT, PipelineId, WeightArena,
+        MAX_DESCRIPTOR_SETS_PER_SUBMIT, PipelineId, VulkanExecutionTimings, WeightArena,
     },
     executor::{
         BatchTokenPath, KIND_PQ2, KIND_PTQ1, KIND_Q8_0, MIN_SCRATCH_BYTES,
@@ -3614,6 +3614,16 @@ impl VulkanBatchedGraphExecutor {
     #[must_use]
     pub const fn submits_completed(&self) -> u64 {
         self.submits_completed
+    }
+
+    /// Start collecting host timings for the current generation on this executor.
+    pub fn start_execution_timing(&mut self) {
+        self.device.start_execution_timing();
+    }
+
+    /// Finish the measurement and return the accumulated timings, if collection was active.
+    pub const fn finish_execution_timing(&mut self) -> Option<VulkanExecutionTimings> {
+        self.device.finish_execution_timing()
     }
 
     /// Returns the active TDR chunking policy.

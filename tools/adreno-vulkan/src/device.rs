@@ -6,6 +6,7 @@
 //! barriers, and latches unrecoverable faults with uncertain-buffer retention until teardown.
 
 #[cfg(windows)]
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 #[cfg(windows)]
@@ -14,6 +15,7 @@ use std::ops::Range;
 use std::ptr::{NonNull, null_mut};
 use std::slice;
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use bonsai_native_hash::Hasher;
@@ -856,6 +858,35 @@ struct EnabledDeviceFeatures {
     storage_buffer_16bit_enabled: bool,
 }
 
+/// Host elapsed time measured in Vulkan command and mapped-memory operations.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VulkanExecutionTimings {
+    /// Vulkan stage command recording, including synchronization barriers.
+    pub command_recording: Duration,
+    /// Host time inside Vulkan queue submissions.
+    pub queue_submit: Duration,
+    /// Host time waiting for submitted fences, including device execution.
+    pub fence_wait: Duration,
+    /// Host time visiting mapped transfers and performing their cache maintenance.
+    pub mapped_transfer: Duration,
+}
+
+struct VulkanTimer<'a> {
+    started: Instant,
+    timings: &'a Cell<Option<VulkanExecutionTimings>>,
+    field: fn(&mut VulkanExecutionTimings) -> &mut Duration,
+}
+
+impl Drop for VulkanTimer<'_> {
+    fn drop(&mut self) {
+        if let Some(mut timings) = self.timings.get() {
+            let elapsed = (self.field)(&mut timings);
+            *elapsed = elapsed.saturating_add(self.started.elapsed());
+            self.timings.set(Some(timings));
+        }
+    }
+}
+
 /// Self-contained native Qualcomm Adreno Vulkan compute device and resource owner.
 pub struct AdrenoVulkanDevice {
     capabilities: VulkanDeviceCapabilities,
@@ -884,6 +915,7 @@ pub struct AdrenoVulkanDevice {
     command_slots: Vec<CommandSlot>,
     next_slot_idx: usize,
     pending_submission_count: usize,
+    execution_timings: Cell<Option<VulkanExecutionTimings>>,
     pipeline_cache_uuid: [u8; vk::UUID_SIZE],
     pipeline_cache: vk::PipelineCache,
     persistent_descriptor_pool: vk::DescriptorPool,
@@ -1453,6 +1485,7 @@ impl AdrenoVulkanDevice {
             command_slots,
             next_slot_idx: 0,
             pending_submission_count: 0,
+            execution_timings: Cell::new(None),
             pipeline_cache_uuid,
             pipeline_cache,
             persistent_descriptor_pool,
@@ -1834,6 +1867,7 @@ impl AdrenoVulkanDevice {
             .map_err(|_| Error::InvalidInput("buffer offset overflow".to_owned()))?;
         let total_usize = usize::try_from(entry.size_bytes)
             .map_err(|_| Error::InvalidInput("buffer size overflow".to_owned()))?;
+        let _timer = self.time_operation(|timings| &mut timings.mapped_transfer);
         if invalidate_before && !entry.host_coherent {
             self.invalidate_whole_memory(entry.memory)?;
         }
@@ -1918,6 +1952,7 @@ impl AdrenoVulkanDevice {
             .map_err(|_| Error::InvalidInput("buffer offset overflow".to_owned()))?;
         let total_usize = usize::try_from(entry.size_bytes)
             .map_err(|_| Error::InvalidInput("buffer size overflow".to_owned()))?;
+        let _timer = self.time_operation(|timings| &mut timings.mapped_transfer);
         // SAFETY: `entry.mapped` stays persistently valid for `total_usize` bytes while no GPU queue uses `self`.
         let whole = unsafe { slice::from_raw_parts_mut(entry.mapped.0.as_ptr(), total_usize) };
         writer(&mut whole[off_usize..off_usize + byte_len])?;
@@ -2212,6 +2247,7 @@ impl AdrenoVulkanDevice {
             .map_err(|_| Error::InvalidInput("source buffer size overflow".to_owned()))?;
         let dst_total_u = usize::try_from(dst_entry.size_bytes)
             .map_err(|_| Error::InvalidInput("destination buffer size overflow".to_owned()))?;
+        let _timer = self.time_operation(|timings| &mut timings.mapped_transfer);
         if !src_entry.host_coherent {
             self.invalidate_whole_memory(src_entry.memory)?;
         }
@@ -2817,6 +2853,25 @@ impl AdrenoVulkanDevice {
         self.pending_submission_count > 0
     }
 
+    pub(crate) fn start_execution_timing(&mut self) {
+        *self.execution_timings.get_mut() = Some(VulkanExecutionTimings::default());
+    }
+
+    pub(crate) const fn finish_execution_timing(&mut self) -> Option<VulkanExecutionTimings> {
+        self.execution_timings.get_mut().take()
+    }
+
+    fn time_operation(
+        &self,
+        field: fn(&mut VulkanExecutionTimings) -> &mut Duration,
+    ) -> Option<VulkanTimer<'_>> {
+        self.execution_timings.get().map(|_| VulkanTimer {
+            started: Instant::now(),
+            timings: &self.execution_timings,
+            field,
+        })
+    }
+
     pub(crate) fn ensure_pipelined_idle(&self) -> Result<(), Error> {
         self.ensure_healthy()?;
         if self.pending_submission_count > 0 {
@@ -3340,6 +3395,7 @@ impl AdrenoVulkanDevice {
         usage_flags: vk::CommandBufferUsageFlags,
         barrier_ranges: &[Option<BufferSpan>],
     ) -> Result<(), Error> {
+        let _timer = self.time_operation(|timings| &mut timings.command_recording);
         let begin = vk::CommandBufferBeginInfo::default().flags(usage_flags);
         // SAFETY: Beginning primary command buffer recording into `cmd_buf`.
         if let Err(err) = unsafe { self.device.begin_command_buffer(cmd_buf, &begin) } {
@@ -3588,11 +3644,15 @@ impl AdrenoVulkanDevice {
 
         let cmd_bufs = [cmd_buf];
         let submits = [vk::SubmitInfo::default().command_buffers(&cmd_bufs)];
-        // SAFETY: Submitting recorded command buffer to `compute_queue` (FIFO).
-        if let Err(err) = unsafe {
-            self.device
-                .queue_submit(self.compute_queue, &submits, fence)
-        } {
+        let submitted = {
+            let _timer = self.time_operation(|timings| &mut timings.queue_submit);
+            // SAFETY: Submitting recorded command buffer to `compute_queue` (FIFO).
+            unsafe {
+                self.device
+                    .queue_submit(self.compute_queue, &submits, fence)
+            }
+        };
+        if let Err(err) = submitted {
             if err == vk::Result::ERROR_DEVICE_LOST {
                 self.faulted = true;
                 return Err(Error::DeviceFault(
@@ -3619,8 +3679,12 @@ impl AdrenoVulkanDevice {
 
     fn wait_for_submission_fence(&mut self) -> Result<(), Error> {
         let fences = [self.fence];
-        // SAFETY: Waiting up to `FENCE_TIMEOUT_NS` for submitted compute work.
-        match unsafe { self.device.wait_for_fences(&fences, true, FENCE_TIMEOUT_NS) } {
+        let wait = {
+            let _timer = self.time_operation(|timings| &mut timings.fence_wait);
+            // SAFETY: Waiting up to `FENCE_TIMEOUT_NS` for submitted compute work.
+            unsafe { self.device.wait_for_fences(&fences, true, FENCE_TIMEOUT_NS) }
+        };
+        match wait {
             Ok(()) => {
                 self.pending_submission_count = 0;
                 // SAFETY: Fence is now signaled and no command buffer wait remains; reset cleanly.

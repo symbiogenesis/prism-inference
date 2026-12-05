@@ -39,6 +39,27 @@ admission until reset. Successful requests and scale changes preserve sampler
 progression. `SwiftSession::reset` clears model state and restores the initial
 seeded sampler.
 
+## Experimental Vulkan vocabulary readback
+
+The private native-server flag `--vulkan-compact-sampled-top-k` requires
+explicit `--placement vulkan` and enables the experiment for the existing
+canonical sampler request. Omit the flag to use the existing full-vocabulary
+readback for that policy. The explicit compact top-one policy continues to
+use its own two-stage reduction.
+
+The graph selection supports cutoffs from 2 through 20. It transfers the top
+candidates plus the next rank as a tie witness, at eight bytes per pair.
+Any tie through that boundary reuses the retained full logits to preserve
+the pinned heap order and seeded draws. A nonfinite value anywhere in the
+vocabulary fails the evaluation. For library callers, active history
+penalties, forced reasoning and raw logprobs use the full vocabulary.
+
+Qualify `live_compact_top_k_matches_full_logits_across_vocabulary_tiles` on
+each Adreno device before comparing complete requests. Bind the shader
+bundle and effective graph identity, and compare retained candidate bits,
+tie fallback, sampling, cancellation, state, transfer and request latency
+under the same model, adapter, power and output conditions.
+
 ## Latest-prefix reuse
 
 `set_prompt_reuse(PromptReuse::Latest)` enables the latest committed live sequence

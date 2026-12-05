@@ -17275,6 +17275,132 @@ pub fn vocab_argmax_stage2_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32>
     b.finish_with_local_size([VOCAB_ARGMAX_WG_X, 1, 1])
 }
 
+fn emit_vocab_sort_key(b: &mut ShaderBuilder, bits: u32, id: u32) -> u32 {
+    let finite_order = emit_argmax_ordered_bits(b, bits);
+    let exp_mask = b.const_u32(0x7f80_0000);
+    let exponent = b.uand(bits, exp_mask);
+    let nonfinite = b.u_eq(exponent, exp_mask);
+    let sentinel = b.const_u32(u32::MAX);
+    let valid = b.select(b.u32_t, nonfinite, sentinel, finite_order);
+    let padded = b.u_eq(id, sentinel);
+    let zero = b.const_u32(0);
+    // A nonfinite entry outranks all finite entries, so any nonfinite input
+    // survives every merge and fails final readback validation.
+    b.select(b.u32_t, padded, zero, valid)
+}
+
+fn emit_vocab_sort_network(b: &mut ShaderBuilder, lane: u32, values: u32, ids: u32) {
+    let zero = b.const_u32(0);
+    for width in [2_u32, 4, 8, 16, 32, 64, 128, VOCAB_ARGMAX_WG_X] {
+        let width_arg = b.const_u32(width);
+        let direction = b.uand(lane, width_arg);
+        let best_first = b.u_eq(direction, zero);
+        let mut distance = width / 2;
+        while distance > 0 {
+            let offset = b.const_u32(distance);
+            let pair_side = b.uand(lane, offset);
+            let owns_pair = b.u_eq(pair_side, zero);
+            b.emit_if(owns_pair, |b| {
+                let partner = b.uxor(lane, offset);
+                let left_bits = b.load_wg_u32(values, lane);
+                let right_bits = b.load_wg_u32(values, partner);
+                let left_id = b.load_wg_u32(ids, lane);
+                let right_id = b.load_wg_u32(ids, partner);
+                let left = emit_vocab_sort_key(b, left_bits, left_id);
+                let right = emit_vocab_sort_key(b, right_bits, right_id);
+                let equal = b.u_eq(left, right);
+                let right_id_first = b.u_lt(right_id, left_id);
+                let right_tie = b.logical_and(equal, right_id_first);
+                let right_larger = b.u_lt(left, right);
+                let right_better = b.logical_or(right_larger, right_tie);
+                let left_id_first = b.u_lt(left_id, right_id);
+                let left_tie = b.logical_and(equal, left_id_first);
+                let left_larger = b.u_lt(right, left);
+                let left_better = b.logical_or(left_larger, left_tie);
+                let swap = b.select(b.bool_t, best_first, right_better, left_better);
+                b.emit_if(swap, |b| {
+                    b.store_wg_u32(values, lane, right_bits);
+                    b.store_wg_u32(ids, lane, right_id);
+                    b.store_wg_u32(values, partner, left_bits);
+                    b.store_wg_u32(ids, partner, left_id);
+                });
+            });
+            b.workgroup_barrier();
+            distance /= 2;
+        }
+    }
+}
+
+/// Sort bounded tiles of raw vocabulary logits or earlier candidate lists.
+///
+/// Each 256-lane workgroup keeps its leading `keep` values as pairs of raw F32
+/// bits and token IDs. Source tiles omit IDs and use original vocabulary order.
+/// Merge tiles contain complete prior lists and may use fewer than 256 active
+/// lanes. Push constants are `[input_count, input_tile_stride, keep, merge]`.
+#[must_use]
+pub fn vocab_top_k_tiles() -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new(false, 4);
+    let push_var = push_var.unwrap_or(0);
+    let input = b.storage_buffer(0, ElemType::U32, AccessMode::ReadOnly);
+    let output = b.storage_buffer(1, ElemType::U32, AccessMode::ReadWrite);
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lane = b.load_input_component(lid_vec, 0);
+    let tile = b.load_input_component(wid_vec, 0);
+    let count = b.load_push(push_var, 0);
+    let stride = b.load_push(push_var, 1);
+    let keep = b.load_push(push_var, 2);
+    let merge = b.load_push(push_var, 3);
+
+    let zero = b.const_u32(0);
+    let one = b.const_u32(1);
+    let two = b.const_u32(2);
+    let sentinel = b.const_u32(u32::MAX);
+    let values = b.workgroup_u32_array(VOCAB_ARGMAX_WG_X);
+    let ids = b.workgroup_u32_array(VOCAB_ARGMAX_WG_X);
+    b.store_wg_u32(values, lane, zero);
+    b.store_wg_u32(ids, lane, sentinel);
+    let base = b.umul(tile, stride);
+    let entry = b.uadd(base, lane);
+    let lane_used = b.u_lt(lane, stride);
+    let entry_present = b.u_lt(entry, count);
+    let valid = b.logical_and(lane_used, entry_present);
+    b.emit_if(valid, |b| {
+        let first_pass = b.u_eq(merge, zero);
+        b.emit_if_else(
+            first_pass,
+            |b| {
+                let value = b.load_sb_u32(input, entry);
+                b.store_wg_u32(values, lane, value);
+                b.store_wg_u32(ids, lane, entry);
+            },
+            |b| {
+                let value_index = b.umul(entry, two);
+                let id_index = b.uadd(value_index, one);
+                let value = b.load_sb_u32(input, value_index);
+                let id = b.load_sb_u32(input, id_index);
+                b.store_wg_u32(values, lane, value);
+                b.store_wg_u32(ids, lane, id);
+            },
+        );
+    });
+    b.workgroup_barrier();
+    emit_vocab_sort_network(&mut b, lane, values, ids);
+
+    let selected = b.u_lt(lane, keep);
+    b.emit_if(selected, |b| {
+        let base = b.umul(tile, keep);
+        let slot = b.uadd(base, lane);
+        let value_index = b.umul(slot, two);
+        let id_index = b.uadd(value_index, one);
+        let value = b.load_wg_u32(values, lane);
+        let id = b.load_wg_u32(ids, lane);
+        b.store_sb_u32(output, value_index, value);
+        b.store_sb_u32(output, id_index, id);
+    });
+    b.finish_with_local_size([VOCAB_ARGMAX_WG_X, 1, 1])
+}
+
 /// Emits packed-FP16 to F32 KV unpack SPIR-V 1.6 words for `#40` attention consumption.
 ///
 /// Bindings: `0` read-only `cache_u32` (`u32`), `1` writable `out_f32` (`f32`).
@@ -21336,6 +21462,18 @@ mod tests {
             assert!(count_opcode(&module, spirv::Op::ULessThan) > 0);
             assert!(count_opcode(&module, spirv::Op::ISub) > 0);
         }
+    }
+
+    #[test]
+    fn compact_top_k_shader_uses_integer_rank_and_workgroup_barriers() -> Result<(), Error> {
+        let module = vocab_top_k_tiles();
+        assert_valid_spirv_structure(&module, Some(false));
+        assert_eq!(extract_local_size(&module)?, [256, 1, 1]);
+        assert_eq!(count_opcode(&module, spirv::Op::FOrdEqual), 0);
+        assert_eq!(count_opcode(&module, spirv::Op::FOrdGreaterThan), 0);
+        assert_eq!(count_opcode(&module, spirv::Op::Bitcast), 0);
+        assert_eq!(count_opcode(&module, spirv::Op::ControlBarrier), 37);
+        Ok(())
     }
 
     fn count_opcode(words: &[u32], target_op: spirv::Op) -> usize {

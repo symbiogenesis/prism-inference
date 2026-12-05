@@ -45,6 +45,7 @@ struct VerifiedArtifactConfig {
 
 struct Config {
     placement: Placement,
+    vulkan_compact_sampled_top_k: bool,
     model: PathBuf,
     transport: ChildTransport,
     verified_sections: Option<usize>,
@@ -128,6 +129,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let (mut reuse_checkpoints, mut reuse_checkpoint_bytes) = (None, None);
     let mut kv_cache = None;
     let mut placement = None;
+    let mut vulkan_compact_sampled_top_k = false;
     let mut hexagon_arena_cache = None;
     let mut hexagon_poll_ms = None;
     let (mut prefill_tokens, mut prefill_scratch, mut prefill_gdn) = (None, None, None);
@@ -137,6 +139,13 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
         (None, None, None);
     let (mut context_tokens, mut memory_limit_bytes) = (None, None);
     while let Some(argument) = arguments.next() {
+        if argument == "--vulkan-compact-sampled-top-k" {
+            if vulkan_compact_sampled_top_k {
+                return Err(invalid());
+            }
+            vulkan_compact_sampled_top_k = true;
+            continue;
+        }
         if argument == "--native-engine-child" && !child {
             child = true;
             continue;
@@ -418,6 +427,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let cpu_prefill = parse_prefill(prefill_tokens, prefill_scratch, prefill_gdn)?;
     let config = Config {
         placement: resolved_placement,
+        vulkan_compact_sampled_top_k,
         model: model.ok_or_else(invalid)?,
         transport,
         verified_sections,
@@ -472,6 +482,9 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
         return Err(invalid());
     }
     if !placement_supports_config(&config) {
+        return Err(invalid());
+    }
+    if config.vulkan_compact_sampled_top_k && config.placement != Placement::Vulkan {
         return Err(invalid());
     }
     let requires_reuse_capacity = config.prompt_reuse == PromptReuse::PromptEndAndLatest
@@ -1435,6 +1448,7 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> io::Result<()> {
         .build()
         .map_err(|error| startup::classify_at_stage(Stage::Runtime, &error))?;
     let options = WorkerOptions {
+        vulkan_compact_sampled_top_k: config.vulkan_compact_sampled_top_k,
         hexagon_arena_cache: config.hexagon_arena_cache,
         hexagon_poll_ms: config.hexagon_poll_ms,
         serial_hybrid_prefill: config.serial_hybrid_prefill,
@@ -2984,6 +2998,7 @@ mod tests {
         assert!(default_cfg.mmproj.is_none());
         assert!(default_cfg.cpu_prefill.is_none());
         assert!(default_cfg.cpu_speculation.is_none());
+        assert!(!default_cfg.vulkan_compact_sampled_top_k);
 
         let mut explicit_f16 = base.clone();
         explicit_f16.extend(["--kv-cache".into(), "f16".into()]);
@@ -3018,6 +3033,36 @@ mod tests {
         assert_eq!(variant_cfg.placement, Placement::Vulkan);
         assert_eq!(variant_cfg.representation, Representation::Bonsai25Ptq1);
         assert_eq!(variant_cfg.prompt_reuse, PromptReuse::PromptEndAndLatest);
+        Ok(())
+    }
+
+    #[test]
+    fn native_child_compact_top_k_requires_explicit_vulkan_placement() -> io::Result<()> {
+        let (_directory, [model, key, _adapter]) = files()?;
+        let flag = "--vulkan-compact-sampled-top-k";
+        let base: Vec<OsString> = vec![
+            "--native-engine-child".into(),
+            "--model".into(),
+            model,
+            "--key-file".into(),
+            key,
+            "--port".into(),
+            "8080".into(),
+            "--seed".into(),
+            "42".into(),
+            flag.into(),
+        ];
+        assert!(parse(base.clone()).is_err());
+        for rejected in ["auto", "cpu", "composite"] {
+            let mut args = base.clone();
+            args.extend(["--placement".into(), rejected.into()]);
+            assert!(parse(args).is_err());
+        }
+        let mut accepted = base;
+        accepted.extend(["--placement".into(), "vulkan".into()]);
+        assert!(parse(accepted.clone())?.vulkan_compact_sampled_top_k);
+        accepted.push(flag.into());
+        assert!(parse(accepted).is_err());
         Ok(())
     }
 

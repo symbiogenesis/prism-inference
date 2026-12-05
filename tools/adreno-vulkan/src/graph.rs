@@ -24,7 +24,7 @@ use bonsai_prism_runtime::{
         },
         swift::{BONSAI_2_5_PQ2_SHA256, BONSAI_2_5_PTQ1_SHA256},
     },
-    sampling::FiniteLogits,
+    sampling::{FiniteLogits, MAX_COMPACT_TOP_K},
     speculative::MAX_SPECULATIVE_DRAFT_TOKENS,
 };
 use bonsai_ternary::half_to_float;
@@ -52,6 +52,8 @@ const WORKGROUP_X: u32 = 64;
 const MAX_GRAPH_LAYERS: usize = 512;
 const MAX_GRAPH_WIDTH: usize = 1_048_576;
 const MIN_NORM_OR_BIAS_BYTES: u64 = 16;
+const VOCAB_SORT_TILE: u32 = 256;
+const COMPACT_PAIR_BYTES: usize = 2 * size_of::<u32>();
 
 /// Explicit Windows WDDM Timeout Detection and Recovery (`TDR`) chunking policy.
 ///
@@ -275,6 +277,8 @@ pub struct VulkanBatchedConfig {
     /// Evaluate GDN gates in the Conv1D/SiLU/L2 epilogue for supported recurrent shapes.
     /// Independent device parity is required before enabling this experimental path.
     pub fuse_gdn_gates: bool,
+    /// Enable experimental resident top-k selection for sampling cutoffs 2 through 20.
+    pub compact_sampled_top_k: bool,
     /// Optional disk file path for persisting driver `VkPipelineCache` binaries across runs.
     ///
     /// When `Some`, [`VulkanBatchedGraphExecutor::open_with_adapters`] attempts to seed the
@@ -296,6 +300,7 @@ impl Default for VulkanBatchedConfig {
             prefill_tile_tokens: 64,
             verification_tile_tokens: 0,
             fuse_gdn_gates: false,
+            compact_sampled_top_k: false,
             pipeline_cache_path: None,
         }
     }
@@ -478,6 +483,7 @@ pub struct VulkanLayerPipelines {
     copy_slice_offset: PipelineId,
     vocab_argmax_stage1: PipelineId,
     vocab_argmax_stage2: PipelineId,
+    vocab_top_k_tiles: Option<PipelineId>,
     residual_project: PipelineId,
     residual_steer_v2: PipelineId,
     use_sdot: bool,
@@ -498,7 +504,23 @@ struct PreparedLayerShaders {
     proj: PreparedProjectionShaders,
     modules: [PreparedShaderSpec; 141],
     conv1d_gdn_gates: Option<PreparedShaderSpec>,
+    vocab_top_k_tiles: Option<PreparedShaderSpec>,
     shader_digests_sha256: String,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ShaderExperiments {
+    fuse_gdn_gates: bool,
+    compact_sampled_top_k: bool,
+}
+
+impl ShaderExperiments {
+    const fn for_config(config: &VulkanBatchedConfig) -> Self {
+        Self {
+            fuse_gdn_gates: config.fuse_gdn_gates,
+            compact_sampled_top_k: config.compact_sampled_top_k,
+        }
+    }
 }
 
 const fn resolve_projection_kernel(
@@ -520,13 +542,13 @@ impl VulkanLayerPipelines {
         requested: Option<ProjectionKernelPath>,
         supports_sdot: bool,
         use_wave64: bool,
-        fuse_gdn_gates: bool,
+        experiments: ShaderExperiments,
     ) -> Result<PreparedLayerShaders, Error> {
         let kernel = resolve_projection_kernel(requested, supports_sdot)?;
         Self::prepare(
             kernel == ProjectionKernelPath::IntegerDotPacked4x8,
             use_wave64,
-            fuse_gdn_gates,
+            experiments,
         )
     }
 
@@ -539,7 +561,7 @@ impl VulkanLayerPipelines {
     fn prepare(
         use_sdot: bool,
         use_wave64_shuffle: bool,
-        fuse_gdn_gates: bool,
+        experiments: ShaderExperiments,
     ) -> Result<PreparedLayerShaders, Error> {
         let proj = ProjectionPipelines::prepare(use_sdot, use_wave64_shuffle)?;
         let mut hasher = Hasher::new().map_err(|err| Error::InvalidInput(err.to_string()))?;
@@ -1093,7 +1115,7 @@ impl VulkanLayerPipelines {
 
         let modules =
             prepare_shader_specs_parallel(&descriptors, use_sdot, use_wave64_shuffle, &mut hasher)?;
-        let conv1d_gdn_gates = if fuse_gdn_gates {
+        let conv1d_gdn_gates = if experiments.fuse_gdn_gates {
             let [candidate] = prepare_shader_specs_parallel(
                 &[(
                     b"conv1d_silu_l2_norm_gdn_gates_k4_d128_f32",
@@ -1101,6 +1123,19 @@ impl VulkanLayerPipelines {
                     4,
                     |_, wave64| spirv::conv1d_silu_l2_norm_gdn_gates_k4_d128_f32(wave64),
                 )],
+                use_sdot,
+                use_wave64_shuffle,
+                &mut hasher,
+            )?;
+            Some(candidate)
+        } else {
+            None
+        };
+        let vocab_top_k_tiles = if experiments.compact_sampled_top_k {
+            let [candidate] = prepare_shader_specs_parallel(
+                &[(b"vocab_top_k_tiles", 2, 4, |_, _| {
+                    spirv::vocab_top_k_tiles()
+                })],
                 use_sdot,
                 use_wave64_shuffle,
                 &mut hasher,
@@ -1120,6 +1155,7 @@ impl VulkanLayerPipelines {
             proj,
             modules,
             conv1d_gdn_gates,
+            vocab_top_k_tiles,
             shader_digests_sha256,
         })
     }
@@ -1147,6 +1183,13 @@ impl VulkanLayerPipelines {
         let ids = device.create_compute_pipelines_batch(&batch_specs)?;
         let conv1d_gdn_gates = prepared
             .conv1d_gdn_gates
+            .as_ref()
+            .map(|spec| {
+                device.create_compute_pipeline(&spec.words, spec.num_buffers, spec.push_u32s)
+            })
+            .transpose()?;
+        let vocab_top_k_tiles = prepared
+            .vocab_top_k_tiles
             .as_ref()
             .map(|spec| {
                 device.create_compute_pipeline(&spec.words, spec.num_buffers, spec.push_u32s)
@@ -1491,6 +1534,7 @@ impl VulkanLayerPipelines {
             copy_slice_offset,
             vocab_argmax_stage1,
             vocab_argmax_stage2,
+            vocab_top_k_tiles,
             residual_project,
             residual_steer_v2,
             use_sdot: prepared.use_sdot,
@@ -1513,7 +1557,7 @@ impl VulkanLayerPipelines {
     /// creation or digest calculation fails.
     pub fn compile(device: &mut AdrenoVulkanDevice, use_sdot: bool) -> Result<Self, Error> {
         let use_wave64 = device.capabilities().wave64_subgroup_shuffle;
-        let prepared = Self::prepare(use_sdot, use_wave64, false)?;
+        let prepared = Self::prepare(use_sdot, use_wave64, ShaderExperiments::default())?;
         Self::compile_prepared(device, prepared)
     }
 
@@ -2006,6 +2050,46 @@ struct GpuGraphScratch {
     decode_params: BufferId,
     argmax_partials: BufferId,
     argmax_out: BufferId,
+    compact_vocab: Option<CompactVocabScratch>,
+}
+
+struct CompactVocabScratch {
+    candidates: [BufferId; 2],
+    output: BufferId,
+}
+
+struct CompactVocabLayout {
+    candidates: u64,
+    output: u64,
+}
+
+impl CompactVocabLayout {
+    fn plan(vocabulary: usize, max_storage_range: u32) -> Result<Self, Error> {
+        let pair_words = (MAX_COMPACT_TOP_K + 1) * 2;
+        let candidate_words = vocabulary.div_ceil(256) * pair_words;
+        let candidates = u32_slice_bytes(candidate_words)?.max(MIN_SCRATCH_BYTES);
+        let output = u32_slice_bytes(pair_words)?.max(MIN_SCRATCH_BYTES);
+        if candidates.max(output) > u64::from(max_storage_range) {
+            return Err(Error::ResourceLimit(
+                "compact vocabulary buffers exceed maxStorageBufferRange".to_owned(),
+            ));
+        }
+        Ok(Self { candidates, output })
+    }
+
+    const fn bytes(&self) -> u64 {
+        self.candidates * 2 + self.output
+    }
+
+    fn allocate(&self, guard: &mut BufferCleanupGuard<'_>) -> Result<CompactVocabScratch, Error> {
+        Ok(CompactVocabScratch {
+            candidates: [
+                guard.alloc_storage(self.candidates)?,
+                guard.alloc_storage(self.candidates)?,
+            ],
+            output: guard.alloc_readback_storage(self.output)?,
+        })
+    }
 }
 
 impl GpuGraphScratch {
@@ -2059,6 +2143,10 @@ fn validate_state_and_scratch_isolation(
         scratch_ids.insert(id.index());
     }
     scratch_ids.insert(scratch.argmax_out_id().index());
+    if let Some(compact) = &scratch.compact_vocab {
+        scratch_ids.extend(compact.candidates.iter().map(|id| id.index()));
+        scratch_ids.insert(compact.output.index());
+    }
 
     let mut seen_state = BTreeSet::new();
     for (layer_idx, layer) in layers.iter().enumerate() {
@@ -2119,6 +2207,7 @@ enum LogitOutputMode {
     Logits,
     AllLogits,
     Argmax,
+    TopK(usize),
 }
 
 enum TileOutputTarget<'a> {
@@ -2126,6 +2215,7 @@ enum TileOutputTarget<'a> {
     Logits(&'a mut Vec<f32>),
     AllLogits(&'a mut [Vec<f32>]),
     Argmax(&'a mut (u32, f32)),
+    TopK(&'a mut [(u32, f32)]),
 }
 
 impl TileOutputTarget<'_> {
@@ -2135,6 +2225,7 @@ impl TileOutputTarget<'_> {
             Self::Logits(_) => LogitOutputMode::Logits,
             Self::AllLogits(_) => LogitOutputMode::AllLogits,
             Self::Argmax(_) => LogitOutputMode::Argmax,
+            Self::TopK(out) => LogitOutputMode::TopK(out.len()),
         }
     }
 }
@@ -2306,7 +2397,7 @@ impl VulkanBatchedGraphExecutor {
                         config.kernel_path,
                         caps.supports_integer_dot_4x8(),
                         caps.wave64_subgroup_shuffle,
-                        config.fuse_gdn_gates,
+                        ShaderExperiments::for_config(&config),
                     )?;
                     Ok((prepared.shader_digests_sha256.clone(), prepared))
                 },
@@ -2411,13 +2502,17 @@ impl VulkanBatchedGraphExecutor {
             Some(prepared)
                 if prepared.use_sdot == use_sdot
                     && prepared.use_wave64 == use_wave64
-                    && prepared.conv1d_gdn_gates.is_some() == config.fuse_gdn_gates =>
+                    && prepared.conv1d_gdn_gates.is_some() == config.fuse_gdn_gates
+                    && prepared.vocab_top_k_tiles.is_some() == config.compact_sampled_top_k =>
             {
                 VulkanLayerPipelines::compile_prepared(&mut device, prepared)?
             }
             _ => {
-                let prepared =
-                    VulkanLayerPipelines::prepare(use_sdot, use_wave64, config.fuse_gdn_gates)?;
+                let prepared = VulkanLayerPipelines::prepare(
+                    use_sdot,
+                    use_wave64,
+                    ShaderExperiments::for_config(&config),
+                )?;
                 VulkanLayerPipelines::compile_prepared(&mut device, prepared)?
             }
         };
@@ -3944,7 +4039,13 @@ impl VulkanBatchedGraphExecutor {
         drain_at_tile_end: bool,
         output_mode: LogitOutputMode,
     ) -> Result<Option<DecodeCbCacheKey>, Error> {
-        if t_len != 1 || !drain_at_tile_end || prepared.staged_bank.is_some() {
+        // Wider compact cutoffs may vary per request. Do not grow the recorded
+        // command cache by one entry per cutoff and attention split geometry.
+        if t_len != 1
+            || !drain_at_tile_end
+            || prepared.staged_bank.is_some()
+            || matches!(output_mode, LogitOutputMode::TopK(_))
+        {
             return Ok(None);
         }
         let step = self.active_decode_step();
@@ -4337,6 +4438,10 @@ impl VulkanBatchedGraphExecutor {
                         ));
                     }
                     *out_tok = (best_idx, f32::from_bits(max_bits));
+                }
+                TileOutputTarget::TopK(out) => {
+                    self.read_compact_vocab(out)?;
+                    check()?;
                 }
             }
             Ok(())
@@ -7156,6 +7261,72 @@ impl VulkanBatchedGraphExecutor {
                 &[partials_wg],
                 checked_grid(&self.device, [1, 1, 1])?,
             );
+        } else if let LogitOutputMode::TopK(keep) = output_mode {
+            self.record_compact_vocab(keep)?;
+        }
+        Ok(())
+    }
+
+    fn record_compact_vocab(&mut self, keep: usize) -> Result<(), Error> {
+        let pipeline = self.pipelines.vocab_top_k_tiles.ok_or(Error::Unsupported)?;
+        let scratch = self
+            .scratch
+            .compact_vocab
+            .as_ref()
+            .ok_or(Error::Unsupported)?;
+        let keep = u32::try_from(keep)
+            .map_err(|_| Error::ResourceLimit("compact vocabulary cutoff exceeds u32".into()))?;
+        let mut count = u32::try_from(self.geometry.vocabulary)
+            .map_err(|_| Error::ResourceLimit("vocabulary exceeds u32".into()))?;
+        let mut stride = VOCAB_SORT_TILE;
+        let mut source = self.scratch.logits;
+        let mut bank = 0;
+        let mut merge = 0;
+        loop {
+            let groups = count.div_ceil(stride);
+            let output = if groups == 1 {
+                scratch.output
+            } else {
+                scratch.candidates[bank]
+            };
+            self.batch_recorder.push_barrier(
+                pipeline,
+                &[BufferSpan::whole(source), BufferSpan::whole(output)],
+                &[count, stride, keep, merge],
+                checked_grid(&self.device, [groups, 1, 1])?,
+            );
+            if groups == 1 {
+                return Ok(());
+            }
+            count = groups * keep;
+            stride = (VOCAB_SORT_TILE / keep) * keep;
+            source = output;
+            bank ^= 1;
+            merge = 1;
+        }
+    }
+
+    fn read_compact_vocab(&self, out: &mut [(u32, f32)]) -> Result<(), Error> {
+        let scratch = self
+            .scratch
+            .compact_vocab
+            .as_ref()
+            .ok_or(Error::Unsupported)?;
+        let mut raw = [0; (MAX_COMPACT_TOP_K + 1) * COMPACT_PAIR_BYTES];
+        let used = &mut raw[..out.len() * COMPACT_PAIR_BYTES];
+        self.device.read_buffer_bytes(scratch.output, used)?;
+        let (pairs, _) = used.as_chunks::<COMPACT_PAIR_BYTES>();
+        for (slot, &[a, b, c, d, e, f, g, h]) in out.iter_mut().zip(pairs) {
+            let value = f32::from_le_bytes([a, b, c, d]);
+            let id = u32::from_le_bytes([e, f, g, h]);
+            if !value.is_finite()
+                || !usize::try_from(id).is_ok_and(|id| id < self.geometry.vocabulary)
+            {
+                return Err(Error::InvalidInput(
+                    "GPU batched graph produced invalid compact logits".to_owned(),
+                ));
+            }
+            *slot = (id, value);
         }
         Ok(())
     }
@@ -8431,6 +8602,38 @@ impl Decoder for VulkanBatchedGraphExecutor {
     fn evaluate_top_logit(&mut self, token: u32) -> RuntimeResult<(u32, f32)> {
         self.ingest_block_and_evaluate_top_logit(&[token], &mut || Ok(()))
             .map_err(Error::into_runtime_error)
+    }
+
+    fn max_compact_top_k(&self) -> usize {
+        if self.scratch.compact_vocab.is_some() {
+            MAX_COMPACT_TOP_K
+        } else {
+            1
+        }
+    }
+
+    fn evaluate_compact_top_k(
+        &mut self,
+        token: u32,
+        output: &mut [(u32, f32)],
+    ) -> RuntimeResult<()> {
+        if let [candidate] = output {
+            *candidate = self.evaluate_top_logit(token)?;
+            return Ok(());
+        }
+        if !(3..=self.max_compact_top_k() + 1).contains(&output.len())
+            || self.scratch.compact_vocab.is_none()
+            || output.len() > self.geometry.vocabulary
+        {
+            return Err(
+                Error::InvalidInput("unsupported GPU compact cutoff".to_owned())
+                    .into_runtime_error(),
+            );
+        }
+        self.ingest_tokens_with_output(&[token], TileOutputTarget::TopK(output), &|| Ok(()))
+            .map_err(Error::into_runtime_error)?;
+        self.compact_logit_position = Some(self.position);
+        Ok(())
     }
 
     fn read_current_finite_logits<'a>(
@@ -10207,7 +10410,13 @@ fn allocate_scratch(
             "verification logits exceed maxStorageBufferRange".to_owned(),
         ));
     }
-    let additional_bytes = logits_bytes - verification_logit_bytes(geometry.vocabulary, 0)?;
+    let extra_logits = logits_bytes - verification_logit_bytes(geometry.vocabulary, 0)?;
+    let compact_layout = config
+        .compact_sampled_top_k
+        .then(|| CompactVocabLayout::plan(geometry.vocabulary, max_storage_range))
+        .transpose()?;
+    let compact_bytes = compact_layout.as_ref().map_or(0, CompactVocabLayout::bytes);
+    let additional_bytes = extra_logits + compact_bytes;
     let scratch_budget_bytes = if config.scratch_budget_bytes == 0 {
         0
     } else {
@@ -10216,7 +10425,7 @@ fn allocate_scratch(
             .checked_sub(additional_bytes)
             .filter(|budget| *budget > 0)
             .ok_or_else(|| {
-                Error::ResourceLimit("verification logits exceed scratch budget".to_owned())
+                Error::ResourceLimit("additional logit output exceeds scratch budget".to_owned())
             })?
     };
     let plan = plan_tile_scratch(
@@ -10292,6 +10501,9 @@ fn allocate_scratch(
             u32_slice_bytes(geometry.vocabulary.div_ceil(256).max(1) * 3)?.max(MIN_SCRATCH_BYTES),
         )?,
         argmax_out: guard.alloc_readback_storage(12_u64.max(MIN_SCRATCH_BYTES))?,
+        compact_vocab: compact_layout
+            .map(|layout| layout.allocate(guard))
+            .transpose()?,
     })
 }
 
@@ -12687,14 +12899,39 @@ mod tests {
         };
         use ProjectionKernelPath::{IntegerDotPacked4x8, PortableIntegerFallback};
 
-        let p_base = VulkanLayerPipelines::prepare_for_capabilities(None, false, false, false)?;
-        let p_sdot = VulkanLayerPipelines::prepare_for_capabilities(None, true, false, false)?;
-        let p_wave = VulkanLayerPipelines::prepare_for_capabilities(None, false, true, false)?;
-        let p_both = VulkanLayerPipelines::prepare_for_capabilities(None, true, true, false)?;
-        let p_fused_gdn = VulkanLayerPipelines::prepare_for_capabilities(None, false, false, true)?;
+        let baseline = ShaderExperiments::default();
+        let p_base = VulkanLayerPipelines::prepare_for_capabilities(None, false, false, baseline)?;
+        let p_sdot = VulkanLayerPipelines::prepare_for_capabilities(None, true, false, baseline)?;
+        let p_wave = VulkanLayerPipelines::prepare_for_capabilities(None, false, true, baseline)?;
+        let p_both = VulkanLayerPipelines::prepare_for_capabilities(None, true, true, baseline)?;
+        let p_fused_gdn = VulkanLayerPipelines::prepare_for_capabilities(
+            None,
+            false,
+            false,
+            ShaderExperiments {
+                fuse_gdn_gates: true,
+                ..baseline
+            },
+        )?;
+        let p_compact = VulkanLayerPipelines::prepare_for_capabilities(
+            None,
+            false,
+            false,
+            ShaderExperiments {
+                compact_sampled_top_k: true,
+                ..baseline
+            },
+        )?;
         assert!(!VulkanBatchedConfig::default().fuse_gdn_gates);
         assert!(p_base.conv1d_gdn_gates.is_none());
         assert!(p_fused_gdn.conv1d_gdn_gates.is_some());
+        assert!(!VulkanBatchedConfig::default().compact_sampled_top_k);
+        assert!(p_base.vocab_top_k_tiles.is_none());
+        assert!(p_compact.vocab_top_k_tiles.is_some());
+        assert_ne!(
+            p_compact.shader_digests_sha256,
+            p_base.shader_digests_sha256
+        );
         assert_ne!(
             p_fused_gdn.shader_digests_sha256,
             p_base.shader_digests_sha256
@@ -12708,7 +12945,7 @@ mod tests {
                 Some(IntegerDotPacked4x8),
                 false,
                 true,
-                false
+                baseline
             ),
             Err(Error::Unsupported)
         ));
@@ -12720,6 +12957,7 @@ mod tests {
             (&p_wave, false, true),
             (&p_both, true, true),
             (&p_fused_gdn, false, false),
+            (&p_compact, false, false),
         ] {
             assert_eq!(
                 (prepared.use_sdot, prepared.use_wave64),
@@ -12755,16 +12993,17 @@ mod tests {
     )]
     fn prepared_layer_pipelines_v9_includes_fused_kernels_and_distinct_digests() -> Result<(), Error>
     {
-        let p_base = VulkanLayerPipelines::prepare(false, false, false)?;
-        let p_sdot = VulkanLayerPipelines::prepare(true, false, false)?;
-        let p_wave = VulkanLayerPipelines::prepare(false, true, false)?;
-        let p_both = VulkanLayerPipelines::prepare(true, true, false)?;
+        let baseline = ShaderExperiments::default();
+        let p_base = VulkanLayerPipelines::prepare(false, false, baseline)?;
+        let p_sdot = VulkanLayerPipelines::prepare(true, false, baseline)?;
+        let p_wave = VulkanLayerPipelines::prepare(false, true, baseline)?;
+        let p_both = VulkanLayerPipelines::prepare(true, true, baseline)?;
 
         assert_eq!(p_base.modules.len(), 141);
         assert_eq!(p_both.modules.len(), 141);
         assert_eq!(
             p_both.shader_digests_sha256,
-            VulkanLayerPipelines::prepare(true, true, false)?.shader_digests_sha256
+            VulkanLayerPipelines::prepare(true, true, baseline)?.shader_digests_sha256
         );
         assert_ne!(p_base.shader_digests_sha256, p_sdot.shader_digests_sha256);
         assert_ne!(p_base.shader_digests_sha256, p_wave.shader_digests_sha256);
@@ -13226,6 +13465,7 @@ mod tests {
             decode_params: BufferId(129),
             argmax_partials: BufferId(130),
             argmax_out: BufferId(131),
+            compact_vocab: None,
         }
     }
 
@@ -13887,7 +14127,7 @@ mod tests {
     #[test]
     fn dual_wave_h1024_capability_bounds_decode_cb_cache_key_and_pool_contracts()
     -> Result<(), Error> {
-        let p_both = VulkanLayerPipelines::prepare(true, true, false)?;
+        let p_both = VulkanLayerPipelines::prepare(true, true, ShaderExperiments::default())?;
         let by_tag: BTreeMap<&[u8], &PreparedShaderSpec> =
             p_both.modules.iter().map(|m| (m.tag, m)).collect();
         for (tag_256, tag_512) in [

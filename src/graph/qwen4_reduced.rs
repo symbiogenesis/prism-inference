@@ -247,8 +247,12 @@ const OUTPUT_MIX: MixWeights = MixWeights {
     up: [[1.0, 0.0], [0.0, -1.0]],
 };
 
+fn flatten_streams([[a, b], [c, d]]: Streams) -> [f32; 4] {
+    [a, b, c, d]
+}
+
 fn mix_streams(normalized: Streams, weights: &MixWeights) -> Pair {
-    let hidden = silu(dot(*normalized.as_flattened(), weights.down) * 0.5);
+    let hidden = silu(dot(flatten_streams(normalized), weights.down) * 0.5);
     let [first, second] = normalized;
     let [first_weights, second_weights] = weights
         .up
@@ -268,7 +272,7 @@ impl GatedResidual {
             mixed: mix_streams(normalized, &weights.mix),
             injection: weights
                 .inject
-                .map(|row| 2.0 * sigmoid(dot(*normalized.as_flattened(), row) * 0.5)),
+                .map(|row| 2.0 * sigmoid(dot(flatten_streams(normalized), row) * 0.5)),
         }
     }
 

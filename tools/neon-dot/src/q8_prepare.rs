@@ -6,7 +6,7 @@
 #[must_use]
 pub fn q8_max_abs(values: &[f32; 32]) -> Option<f32> {
     let bits = max_magnitude_bits(values.as_chunks::<16>().0);
-    (bits < f32::INFINITY.to_bits()).then(|| f32::from_bits(bits))
+    (bits < f32::INFINITY.to_bits()).then_some(f32::from_bits(bits))
 }
 
 /// Finds the signed largest magnitude of a Q8_K block, breaking ties by the

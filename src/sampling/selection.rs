@@ -105,7 +105,7 @@ fn neon_candidate_lane_mask64<const VALIDATE: bool>(
         let v2 = f32x4::from_slice(neon, &block[8..12]);
         let v3 = f32x4::from_slice(neon, &block[12..]);
         if VALIDATE {
-            finite = finite & v0.is_finite() & v1.is_finite() & v2.is_finite() & v3.is_finite();
+            finite &= v0.is_finite() & v1.is_finite() & v2.is_finite() & v3.is_finite();
         }
         maxima[0] = maxima[0].max(v0);
         maxima[1] = maxima[1].max(v1);

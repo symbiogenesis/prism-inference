@@ -8056,6 +8056,57 @@ mod tests {
     }
 
     #[test]
+    fn lora_multi_b_decode_late_rejection_keeps_output_and_retries() -> crate::Result<()> {
+        #[cfg(feature = "parallel-rows")]
+        let workers = [1, 4, 8];
+        #[cfg(not(feature = "parallel-rows"))]
+        let workers = [1];
+        let rows = 1029;
+        let rank = 8;
+        let input = [1.0_f32, -0.0, 0.5, -1.0, 2.0, 0.0, -0.5, 1.0];
+        let mut weights_f32 = vec![0.0_f32; rows * rank];
+        let mut weights_f16 = vec![0_u16; rows * rank];
+        let last = rows * rank - 1;
+        let base: Vec<f32> = (0..rows)
+            .map(|index| [0.0, -0.0, 1.0, -1.0][index % 4])
+            .collect();
+        let expected: Vec<u32> = base.iter().map(|value| value.to_bits()).collect();
+        let recovered: Vec<u32> = base
+            .iter()
+            .map(|&value| 0.0_f32.mul_add(-1.0, value).to_bits())
+            .collect();
+        for count in workers {
+            let parallelism = super::RowParallelism::new(count)?;
+            let mut correction = Vec::new();
+            let mut output = base.clone();
+            weights_f32[last] = f32::INFINITY;
+            weights_f16[last] = 0x7c00;
+            assert!(super::lora_multi_b_scale_and_finish_f32(
+                &weights_f32, &input, -1.0, &mut output, &mut correction, &parallelism,
+            ).is_err());
+            assert!(output.iter().map(|value| value.to_bits()).eq(expected.iter().copied()));
+            assert_eq!(correction, [] as [f32; 0]);
+            assert!(super::lora_multi_b_scale_and_finish_f16(
+                &weights_f16, &input, -1.0, &mut output, &mut correction, &parallelism,
+            ).is_err());
+            assert!(output.iter().map(|value| value.to_bits()).eq(expected.iter().copied()));
+            assert_eq!(correction, [] as [f32; 0]);
+            weights_f32[last] = 0.0;
+            weights_f16[last] = 0;
+            super::lora_multi_b_scale_and_finish_f32(
+                &weights_f32, &input, -1.0, &mut output, &mut correction, &parallelism,
+            )?;
+            assert!(output.iter().map(|value| value.to_bits()).eq(recovered.iter().copied()));
+            output.copy_from_slice(&base);
+            super::lora_multi_b_scale_and_finish_f16(
+                &weights_f16, &input, -1.0, &mut output, &mut correction, &parallelism,
+            )?;
+            assert!(output.iter().map(|value| value.to_bits()).eq(recovered.iter().copied()));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lora_multi_a_decode_pairs_match_scalar_and_clear_late_failure() -> crate::Result<()> {
         #[cfg(feature = "parallel-rows")]
         let workers = [1, 4, 8];

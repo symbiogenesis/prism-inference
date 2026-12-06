@@ -704,12 +704,12 @@ fn select_top_k_logits<const VALIDATE: bool>(
     }
     let mut adjustment_index = init_top_k_heap::<VALIDATE>(logits, keep, adjusted, backing)?;
     let tail = &logits[keep..];
-    let (blocks, remainder) = tail.as_chunks::<16>();
+    let (blocks, remainder) = tail.as_chunks::<64>();
     for (block_index, block) in blocks.iter().enumerate() {
-        let base = keep + block_index * 16;
-        let mut lanes = super::selection::candidate_lane_mask::<VALIDATE>(block, backing[0].logit);
+        let base = keep + block_index * 64;
+        let mut lanes = super::selection::candidate_lane_mask64::<VALIDATE>(block, backing[0].logit);
         let first_adjustment = adjustment_index;
-        while adjustment_index < adjusted.len() && adjusted[adjustment_index].0 < base + 16 {
+        while adjustment_index < adjusted.len() && adjusted[adjustment_index].0 < base + 64 {
             lanes |= 1_u64 << (adjusted[adjustment_index].0 - base);
             adjustment_index += 1;
         }
@@ -743,7 +743,7 @@ fn select_top_k_logits<const VALIDATE: bool>(
             }
         }
     }
-    let base = keep + blocks.len() * 16;
+    let base = keep + blocks.len() * 64;
     for (offset, &raw_logit) in remainder.iter().enumerate() {
         if VALIDATE && !raw_logit.is_finite() {
             backing.clear();
@@ -1473,6 +1473,38 @@ impl Random {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_heap_pruning_preserves_sparse_adjustments_at_block_boundaries() -> Result<()> {
+        let keep = 20;
+        for tail in [0, 1, 15, 31, 63] {
+            let mut raw = vec![-0.0_f32; keep + 128 + tail];
+            let adjusted = [(keep - 1, 2.0), (keep + 63, 3.0), (keep + 64, 3.0), (keep + 127, 4.0)];
+            raw[keep] = 1.0;
+            raw[keep + 126] = 4.0;
+            let mut reference = raw
+                .iter()
+                .enumerate()
+                .map(|(id, &logit)| Ok(Candidate { id: i32::try_from(id)?, logit, probability: 0.0 }))
+                .collect::<Result<Vec<_>>>()?;
+            for &(index, logit) in &adjusted {
+                reference[index].logit = logit;
+            }
+            partial_top_k(&mut reference, keep);
+            let mut actual = Vec::new();
+            top_k_adjusted_logits::<true>(&raw, keep, &adjusted, &mut actual)?;
+            for (expected, candidate) in reference[..keep].iter().zip(&actual) {
+                assert_eq!(expected.id, candidate.id);
+                assert_eq!(expected.logit.to_bits(), candidate.logit.to_bits());
+            }
+            top_k_adjusted_logits::<false>(&raw, keep, &adjusted, &mut actual)?;
+            assert_eq!(actual, reference[..keep]);
+            raw[keep + 127] = f32::NAN;
+            assert!(top_k_adjusted_logits::<true>(&raw, keep, &adjusted, &mut actual).is_err());
+            assert!(actual.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn config_rejects_out_of_range_probabilities() {

@@ -39,6 +39,79 @@ pub(crate) fn candidate_lane_mask<const VALIDATE: bool>(values: &[f32; 16], thre
     ALL_LANES
 }
 
+// The pinned vocabulary heap rejects almost all of its tail once populated.
+// Test a cache-contiguous 64-logit block before paying for any lane bitmasks.
+// On a hit, revisit only this block and retain the original token ordering.
+#[inline]
+#[cfg_attr(
+    not(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    )),
+    allow(
+        clippy::missing_const_for_fn,
+        reason = "Portable signature matches the dynamically selected NEON implementation."
+    )
+)]
+pub(super) fn candidate_lane_mask64<const VALIDATE: bool>(values: &[f32; 64], threshold: f32) -> u64 {
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    if let Some(mask) = neon_candidate_lane_mask64::<VALIDATE>(values, threshold) {
+        return mask;
+    }
+    let _ = (values, threshold);
+    u64::MAX
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[inline]
+fn neon_candidate_lane_mask64<const VALIDATE: bool>(values: &[f32; 64], threshold: f32) -> Option<u64> {
+    use fearless_simd::{f32x4, prelude::*};
+
+    let neon = fearless_simd::Level::baseline().as_neon()?;
+    let cutoff = f32x4::splat(neon, threshold);
+    let mut maxima = [cutoff; 4];
+    for block in values.as_chunks::<16>().0 {
+        let v0 = f32x4::from_slice(neon, &block[..4]);
+        let v1 = f32x4::from_slice(neon, &block[4..8]);
+        let v2 = f32x4::from_slice(neon, &block[8..12]);
+        let v3 = f32x4::from_slice(neon, &block[12..]);
+        if VALIDATE && !(v0.is_finite() & v1.is_finite() & v2.is_finite() & v3.is_finite()).all_true() {
+            // The caller checks each original value in order and clears the
+            // heap before returning its first invalid-logit error.
+            return Some(u64::MAX);
+        }
+        maxima[0] = maxima[0].max(v0);
+        maxima[1] = maxima[1].max(v1);
+        maxima[2] = maxima[2].max(v2);
+        maxima[3] = maxima[3].max(v3);
+    }
+    let maximum = maxima[0].max(maxima[1]).max(maxima[2].max(maxima[3]));
+    if !maximum.simd_gt(cutoff).any_true() {
+        return Some(0);
+    }
+    let mut mask = 0_u64;
+    for (block_index, block) in values.as_chunks::<4>().0.iter().enumerate() {
+        let eligible = f32x4::from_slice(neon, block).simd_gt(cutoff);
+        mask |= eligible.to_bitmask() << (block_index * 4);
+    }
+    Some(mask)
+}
+
 #[cfg(all(
     feature = "experimental-neon",
     target_arch = "aarch64",
@@ -171,6 +244,29 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn wide_heap_lane_mask_preserves_every_lane_and_signed_zero_tie() {
+        for lane in 0..64 {
+            let mut values = [-0.0_f32; 64];
+            values[lane] = f32::from_bits(1);
+            let expected = 1_u64 << lane;
+            let actual = super::candidate_lane_mask64::<false>(&values, 0.0);
+            assert_eq!(actual & expected, expected);
+            assert_eq!(actual, super::candidate_lane_mask64::<true>(&values, 0.0));
+            if accelerated() {
+                assert_eq!(actual, expected);
+            }
+            values[lane] = 0.0;
+            if accelerated() {
+                assert_eq!(super::candidate_lane_mask64::<true>(&values, -0.0), 0);
+            }
+            for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                values[lane] = invalid;
+                assert_eq!(super::candidate_lane_mask64::<true>(&values, 0.0), u64::MAX);
+            }
+        }
     }
 
     #[test]

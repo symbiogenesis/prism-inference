@@ -1435,9 +1435,9 @@ mod tests {
     fn lane_pruned_heap_preserves_native_ties_threshold_advances_and_tails() -> crate::Result<()> {
         let mut bounded = Vec::new();
         for keep in [1_usize, 2, 20, 128] {
-            for tail in 0..16 {
+            for tail in 0..64 {
                 for pattern in 0..7 {
-                    let logits = (0..keep + 32 + tail)
+                    let logits = (0..keep + 128 + tail)
                         .map(|index| {
                             let value = f32::from(u16::try_from(index)?);
                             Ok(match pattern {

@@ -2401,6 +2401,34 @@ impl PackedAttention<'_> {
         result: &mut [f32],
         probabilities: &mut [f32],
     ) -> Result<()> {
+        // A long one-head partition can use the same cached widened-query
+        // and packed-value strip scans as a larger group. Keep the old
+        // fixed-cost path for very short histories (fewer than four native
+        // four-row scan batches) and for explicit scalar references.
+        if self.history_tokens >= 16
+            && self.keys.quantizer.uses_neon()
+            && self.values.quantizer.uses_neon()
+        {
+            let grouped = self.attend_group::<1>(head, &mut [&mut *result], &mut [&mut *probabilities]);
+            if let Err(error) = grouped {
+                // Preserve the rowwise first-error ordering if an invalid
+                // history or arithmetic failure is found by a batched scan.
+                // Even unexpected successful replay cannot publish output.
+                let mut diagnostic = [0.0; HEAD_DIM];
+                self.attend_head_rowwise(head, &mut diagnostic, probabilities)?;
+                return Err(error);
+            }
+            return Ok(());
+        }
+        self.attend_head_rowwise(head, result, probabilities)
+    }
+
+    fn attend_head_rowwise(
+        &self,
+        head: usize,
+        result: &mut [f32],
+        probabilities: &mut [f32],
+    ) -> Result<()> {
         let kv_head = head / self.heads_per_kv;
         let mut query = [0.0; HEAD_DIM];
         self.keys.quantizer.rotate_attention_scratch(
@@ -2828,9 +2856,66 @@ mod strided_group_parity_tests {
     #[test]
     fn multipage_strided_group_and_pair_match_scalar_0_ulp() -> Result<()> {
         for policy in [KvCachePolicy::Rotated4, KvCachePolicy::Rotated4Keys3Values] {
-            for heads_per_kv in [2_usize, 3, 6] {
+            for heads_per_kv in [1_usize, 2, 3, 6] {
                 verify_multipage_g_parity(heads_per_kv, policy)?;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn singleton_strided_decode_matches_rowwise_output_and_rejects_late_value() -> Result<()> {
+        let history_tokens = 273;
+        for policy in [KvCachePolicy::Rotated4, KvCachePolicy::Rotated4Keys3Values] {
+            let [mut keys, mut values, _, _] =
+                seed_pair_caches(HEAD_DIM, 320, history_tokens, policy)?;
+            let queries = make_vec(HEAD_DIM, 34);
+            let projected = make_vec(2 * HEAD_DIM, 35);
+            let current_key = make_vec(HEAD_DIM, 36);
+            let current_value = make_vec(HEAD_DIM, 37);
+            let keys = keys.packed.as_mut().ok_or_else(|| crate::invalid("keys"))?;
+            let values = values.packed.as_mut().ok_or_else(|| crate::invalid("values"))?;
+            super::prepare_current(keys, values, &current_key, &current_value)?;
+            let mut input = super::PackedAttention {
+                keys,
+                values,
+                queries: &queries,
+                projected: &projected,
+                current_keys: &keys.prepared,
+                current_values: &values.prepared,
+                history_tokens,
+                heads_per_kv: 1,
+                scale: 0.0625,
+                arithmetic: Arithmetic::PinnedSwift,
+            };
+            let mut actual = [0.0; HEAD_DIM];
+            let mut expected = [0.0; HEAD_DIM];
+            let mut scores = vec![f32::NAN; history_tokens + 1];
+            let mut expected_scores = scores.clone();
+            input.attend_head_rowwise(0, &mut expected, &mut expected_scores)?;
+            input.attend_head(0, &mut actual, &mut scores)?;
+            assert_slice_bits_eq(&actual, &expected);
+            assert_slice_bits_eq(&scores, &expected_scores);
+            // Exercise the exact grouped kernel even in a feature-disabled
+            // build, where production intentionally takes the rowwise path.
+            actual.fill(f32::NAN);
+            scores.fill(f32::NAN);
+            input.attend_group::<1>(0, &mut [&mut actual], &mut [&mut scores])?;
+            assert_slice_bits_eq(&actual, &expected);
+            assert_slice_bits_eq(&scores, &expected_scores);
+
+            let mut malformed = input.current_values.to_vec();
+            malformed[..size_of::<f32>()].copy_from_slice(&f32::NAN.to_le_bytes());
+            let valid = input.current_values;
+            input.current_values = &malformed;
+            actual.fill(123.0);
+            assert!(input.attend_head(0, &mut actual, &mut scores).is_err());
+            assert_eq!(actual.map(f32::to_bits), [123.0_f32.to_bits(); HEAD_DIM]);
+            assert!(input.attend_group::<1>(0, &mut [&mut actual], &mut [&mut scores]).is_err());
+            assert_eq!(actual.map(f32::to_bits), [123.0_f32.to_bits(); HEAD_DIM]);
+            input.current_values = valid;
+            input.attend_head(0, &mut actual, &mut scores)?;
+            assert_slice_bits_eq(&actual, &expected);
         }
         Ok(())
     }

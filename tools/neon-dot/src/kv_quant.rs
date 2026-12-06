@@ -1422,7 +1422,7 @@ pub fn hadamard(values: &mut [f32; DIMENSION]) -> bool {
 /// including signed zero and subnormals. Every pass retains increasing-width
 /// butterflies, normalization by `1/16` and its finite-result boundary.
 ///
-/// Native dispatch is selected once. The input is checked once and one staging
+/// Native dispatch is selected once. The first pass validates input and one staging
 /// row serves all passes; there are no per-pass row copies. Nonfinite input or
 /// arithmetic returns false without changing any caller-owned coordinate.
 #[must_use]
@@ -1431,12 +1431,30 @@ pub fn rotate(
     negative_signs: &[[bool; DIMENSION]; 3],
     inverse: bool,
 ) -> bool {
-    if !values.iter().all(|value| value.is_finite()) {
+    let mut staged = *values;
+    if !rotate_provisional(&mut staged, negative_signs, inverse) {
         return false;
     }
-    let mut staged = *values;
+    *values = staged;
+    true
+}
+
+/// Applies the exact three-pass transform directly to disposable scratch.
+///
+/// Unlike [`rotate`], this entry point may change the row on failure. Every
+/// pass still rejects nonfinite arithmetic: a NaN or infinity in any
+/// input butterfly cannot become finite in subsequent add/subtract stages
+/// or in the nonzero normalization. No separate finite-input scan is needed.
+#[must_use]
+pub fn rotate_provisional(
+    values: &mut [f32; DIMENSION],
+    negative_signs: &[[bool; DIMENSION]; 3],
+    inverse: bool,
+) -> bool {
     #[cfg(target_arch = "aarch64")]
-    let neon = std::arch::is_aarch64_feature_detected!("neon");
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        return native::rotate_provisional(values, negative_signs, inverse);
+    }
     for pass in 0..negative_signs.len() {
         let signs = &negative_signs[if inverse {
             negative_signs.len() - 1 - pass
@@ -1444,35 +1462,24 @@ pub fn rotate(
             pass
         }];
         if !inverse {
-            apply_signs(&mut staged, signs);
+            apply_signs(values, signs);
         }
-        #[cfg(target_arch = "aarch64")]
-        let finite = if neon {
-            native::hadamard(&mut staged)
-        } else {
-            portable_hadamard(&mut staged);
-            staged.iter().all(|value| value.is_finite())
-        };
-        #[cfg(not(target_arch = "aarch64"))]
-        let finite = {
-            portable_hadamard(&mut staged);
-            staged.iter().all(|value| value.is_finite())
-        };
-        if !finite {
+        portable_hadamard(values);
+        if values.iter().any(|value| !value.is_finite()) {
             return false;
         }
         if inverse {
-            apply_signs(&mut staged, signs);
+            apply_signs(values, signs);
         }
     }
-    *values = staged;
     true
 }
 
 /// Divides every coordinate by `scale` in binary64, rounding once to binary32.
 ///
-/// Portable and NEON implementations use IEEE-754 binary64 division followed by
-/// round-to-nearest narrowing. Returns `false` without changing `values` when
+/// The portable oracle uses IEEE-754 binary64 division followed by
+/// round-to-nearest narrowing. NEON uses equivalent correctly rounded binary32
+/// division, avoiding the intermediate widening. Returns `false` without changing `values` when
 /// `scale` is nonfinite or nonpositive, or any input/normalized element is nonfinite.
 #[must_use]
 pub fn normalize(values: &mut [f32; DIMENSION], scale: f32) -> bool {
@@ -2808,15 +2815,15 @@ mod native {
         float32x4_t, float32x4x4_t, float64x2_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x4_t,
         uint32x4_t, vabdq_f32, vabsq_f32, vaddq_f32, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32,
         vbslq_f32, vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcleq_f32, vcltq_f32, vcltq_u32,
-        vcombine_u16, vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f64,
+        vcombine_u16, vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f32, vdivq_f64,
         vdupq_laneq_f32, vdupq_laneq_f64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u32,
         vdupq_n_u64, vfmaq_f64, vget_high_u16, vget_low_f32, vget_low_u16, vgetq_lane_f64, vld1_u8,
         vld1q_f32, vld1q_f64, vld1q_s32, vld1q_u8, vld1q_u8_x2, vld1q_u8_x4, vld3q_u8, vld4q_f32,
         vmaxq_u8, vmaxvq_u8, vmaxvq_u32, vminq_u32, vminvq_u32, vmovl_u8, vmovl_u16, vmulq_f32,
         vmulq_f64, vmulq_u32, vorrq_u8, vorrq_u32, vqmovn_u16, vqmovn_u32, vqsubq_u32, vqtbl2q_u8,
-        vqtbl4q_u8, vreinterpretq_f32_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
+        vqtbl1q_u8, vqtbl4q_u8, vreinterpretq_f32_u8, vreinterpretq_f32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
         vreinterpretq_u8_u64, vreinterpretq_u16_u8, vreinterpretq_u32_f32, vreinterpretq_u32_u8,
-        vshlq_n_u8, vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64, vst1q_u8,
+        veorq_u32, vshlq_n_u8, vshlq_n_u32, vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64, vst1q_u8,
         vst4q_f32, vsubq_f32, vsubq_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_f32, vzip1q_u8, vzip1q_u16,
         vzip1q_u32, vzip2q_f32, vzip2q_u8, vzip2q_u16, vzip2q_u32,
     };
@@ -6624,7 +6631,7 @@ mod native {
     #[target_feature(enable = "neon")]
     fn normalize_neon(values: &mut [f32; DIMENSION], scale: f32) -> bool {
         let mut staged = [0.0_f32; DIMENSION];
-        let scale_f64 = vdupq_n_f64(f64::from(scale));
+        let divisor = vdupq_n_f32(scale);
         let magnitude = vdupq_n_u32(0x7fff_ffff);
         let infinity = vdupq_n_u32(0x7f80_0000);
         let mut finite = vdupq_n_u32(u32::MAX);
@@ -6636,15 +6643,25 @@ mod native {
         {
             // SAFETY: src is a four-element array slice of initialized coordinates.
             let vec = unsafe { vld1q_f32(src.as_ptr()) };
-            let in_abs = vandq_u32(vreinterpretq_u32_f32(vec), magnitude);
-            finite = vandq_u32(finite, vcltq_u32(in_abs, infinity));
-            let low = vdivq_f64(vcvt_f64_f32(vget_low_f32(vec)), scale_f64);
-            let high = vdivq_f64(vcvt_high_f64_f32(vec), scale_f64);
-            let narrowed = vcvt_high_f32_f64(vcvt_f32_f64(low), high);
-            let out_abs = vandq_u32(vreinterpretq_u32_f32(narrowed), magnitude);
+            // Exact equivalence to the binary64 oracle in round-to-nearest:
+            // |x / scale| = (a / b) * 2^k, with positive integer binary32
+            // significands a,b < 2^24 (including subnormals). Any positive
+            // binary32 rounding midpoint m = c * 2^j has odd c < 2^25,
+            // including half-minimum-subnormal and overflow boundaries.
+            // The ratio q/m is (a * 2^(k-j))/(b*c). If k >= j its integer
+            // denominator is < 2^49. Otherwise, for q/m in [1/2,2], the
+            // denominator b*c*2^(j-k) is <= 2*a < 2^25. Thus a non-midpoint
+            // quotient differs from m by > 2^-49 relative, too far for
+            // binary64 rounding to land on m. A true midpoint is exactly
+            // representable in binary64. The finite binary32 quotient range
+            // also fits normal binary64, and division preserves signed zero.
+            let normalized = vdivq_f32(vec, divisor);
+            // A nonfinite numerator divided by an admitted finite positive
+            // scale cannot become finite; one result mask covers both.
+            let out_abs = vandq_u32(vreinterpretq_u32_f32(normalized), magnitude);
             finite = vandq_u32(finite, vcltq_u32(out_abs, infinity));
             // SAFETY: dst is a unique four-element slice of the staging buffer.
-            unsafe { vst1q_f32(dst.as_mut_ptr(), narrowed) };
+            unsafe { vst1q_f32(dst.as_mut_ptr(), normalized) };
         }
         if vminvq_u32(finite) == 0 {
             return false;
@@ -7560,14 +7577,81 @@ mod native {
 
     #[target_feature(enable = "neon")]
     fn hadamard_neon(values: &mut [f32; DIMENSION]) -> bool {
+        signed_hadamard_neon(values, None)
+    }
+
+    pub(super) fn rotate_provisional(
+        values: &mut [f32; DIMENSION],
+        signs: &[[bool; DIMENSION]; 3],
+        inverse: bool,
+    ) -> bool {
+        // SAFETY: entry dispatch has detected baseline NEON. All passes
+        // use the same exclusive fixed row and immutable fixed-size signs.
+        unsafe {
+            if inverse {
+                // Move a completed pass's signs to the next pass's load.
+                if !signed_hadamard_neon(values, None)
+                    || !signed_hadamard_neon(values, Some(&signs[2]))
+                    || !signed_hadamard_neon(values, Some(&signs[1]))
+                {
+                    return false;
+                }
+                super::apply_signs(values, &signs[0]);
+            } else {
+                for signs in signs {
+                    if !signed_hadamard_neon(values, Some(signs)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    const SIGN_LANES: [[u8; 16]; 4] = [
+        [0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12],
+        [1, 1, 1, 1, 5, 5, 5, 5, 9, 9, 9, 9, 13, 13, 13, 13],
+        [2, 2, 2, 2, 6, 6, 6, 6, 10, 10, 10, 10, 14, 14, 14, 14],
+        [3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15],
+    ];
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn apply_deinterleaved_signs(
+        input: [float32x4_t; 4],
+        signs: &[bool; 16],
+        indices: [uint8x16_t; 4],
+    ) -> [float32x4_t; 4] {
+        // SAFETY: Rust bool is one byte, represented by 0 or 1. Reading
+        // sixteen initialized bools as bytes does not alter their validity.
+        let mask = unsafe { vld1q_u8(signs.as_ptr().cast()) };
+        std::array::from_fn(|column| {
+            let replicated = vqtbl1q_u8(mask, indices[column]);
+            // Isolate the replicated boolean's low bit at the sign position.
+            let sign = vshlq_n_u32::<31>(vreinterpretq_u32_u8(replicated));
+            vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(input[column]), sign))
+        })
+    }
+
+    #[target_feature(enable = "neon")]
+    fn signed_hadamard_neon(
+        values: &mut [f32; DIMENSION],
+        signs: Option<&[bool; DIMENSION]>,
+    ) -> bool {
+        // SAFETY: each constant index row contains sixteen readable bytes.
+        let indices = SIGN_LANES.map(|row| unsafe { vld1q_u8(row.as_ptr()) });
         // Deinterleaving places the same coordinate from four independent
         // four-value blocks in each vector. Preserve the first two butterfly
         // stages in registers, with exactly their original add/subtract order.
-        for chunk in values.as_chunks_mut::<16>().0 {
+        for (block, chunk) in values.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             // SAFETY: the unique chunk contains sixteen initialized values;
             // the four-way unaligned load reads exactly those coordinates.
             let input = unsafe { vld4q_f32(chunk.as_ptr()) };
-            let [a, b, c, d] = butterfly_four([input.0, input.1, input.2, input.3]);
+            let mut lanes = [input.0, input.1, input.2, input.3];
+            if let Some(signs) = signs {
+                lanes = apply_deinterleaved_signs(lanes, &signs.as_chunks::<16>().0[block], indices);
+            }
+            let [a, b, c, d] = butterfly_four(lanes);
             // SAFETY: the same unique sixteen-value chunk admits all four
             // interleaved result vectors, restoring the original row order.
             unsafe { vst4q_f32(chunk.as_mut_ptr(), float32x4x4_t(a, b, c, d)) };
@@ -7875,7 +7959,10 @@ mod tests {
         for input in [mixed, subnormal, [0.0; DIMENSION], [-0.0; DIMENSION]] {
             for inverse in [false, true] {
                 let mut actual = input;
+                let mut provisional = input;
                 assert!(super::rotate(&mut actual, &signs, inverse));
+                assert!(super::rotate_provisional(&mut provisional, &signs, inverse));
+                assert_eq!(actual.map(f32::to_bits), provisional.map(f32::to_bits));
                 assert_eq!(
                     Some(actual.map(f32::to_bits)),
                     reference_rotation(input, &signs, inverse)
@@ -7956,6 +8043,7 @@ mod tests {
                 let mut actual = input;
                 assert!(!super::rotate(&mut actual, &signs, inverse));
                 assert_eq!(actual.map(f32::to_bits), input.map(f32::to_bits));
+                assert!(!super::rotate_provisional(&mut actual, &signs, inverse));
                 assert!(reference_rotation(input, &signs, inverse).is_none());
             }
         }
@@ -8488,6 +8576,52 @@ mod tests {
             verify_pair_bit_exact::<6>(bits)?;
         }
         Ok(())
+    }
+
+    fn assert_normalize_matches_f64(value: f32, scale: f32) {
+        let mut actual = [0.0; DIMENSION];
+        actual[0] = -0.0;
+        actual[DIMENSION - 3] = scale;
+        actual[DIMENSION - 2] = value;
+        actual[DIMENSION - 1] = -value;
+        let mut expected = actual;
+        assert_eq!(
+            super::normalize(&mut actual, scale),
+            super::portable_normalize(&mut expected, scale),
+            "value={:08x} scale={:08x}",
+            value.to_bits(),
+            scale.to_bits(),
+        );
+        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+    }
+
+    #[test]
+    fn native_normalization_division_matches_binary64_oracle_across_exponents() {
+        // Exact and near midpoint cases, subnormal operands/results,
+        // finite overflow, and late invalid input all use the same path.
+        let boundary_bits = [
+            0, 1, 2, 3, 0x007f_fffe, 0x007f_ffff, 0x0080_0000, 0x0080_0001,
+            0x3eff_ffff, 0x3f00_0000, 0x3f00_0001, 0x3f7f_ffff, 0x3f80_0000,
+            0x3f80_0001, 0x4000_0000, 0x7f7f_fffe, 0x7f7f_ffff,
+        ];
+        for bits in boundary_bits.into_iter().skip(1) {
+            let scale = f32::from_bits(bits);
+            for value_bits in boundary_bits {
+                assert_normalize_matches_f64(f32::from_bits(value_bits), scale);
+            }
+            for invalid in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+                assert_normalize_matches_f64(invalid, scale);
+            }
+        }
+        // Independent raw-bit operand pairs supplement the rounded boundaries.
+        let mut word = 0x2e3a_79d8_u32;
+        for _ in 0..2048 {
+            word = word.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let value = f32::from_bits(word & 0x7f7f_ffff);
+            word = word.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let scale = f32::from_bits((word & 0x7f7f_ffff).max(1));
+            assert_normalize_matches_f64(value, scale);
+        }
     }
 
     #[test]

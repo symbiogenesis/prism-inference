@@ -1352,7 +1352,11 @@ impl Quantizer {
         let row: &[f32; HEAD_DIM] = input
             .try_into()
             .map_err(|_| invalid("KV codec requires exactly 256 channels"))?;
-        finite_values(row)?;
+        // The native first butterfly pass rejects nonfinite inputs while
+        // writing disposable scratch; only the scalar path needs its scan.
+        if !self.uses_neon() {
+            finite_values(row)?;
+        }
         *scratch = *row;
         self.forward(scratch)
     }
@@ -1370,7 +1374,9 @@ impl Quantizer {
 
     /// Transform a provisional attention value before the caller publishes its output.
     pub(crate) fn inverse_attention_scratch(&self, scratch: &mut [f32; HEAD_DIM]) -> Result<()> {
-        finite_values(scratch)?;
+        if !self.uses_neon() {
+            finite_values(scratch)?;
+        }
         self.inverse_row(scratch)
     }
 
@@ -1959,7 +1965,7 @@ fn native_rotation(
     negative_signs: &[[bool; HEAD_DIM]; ROTATION_PASSES],
     inverse: bool,
 ) -> Result<()> {
-    if bonsai_neon_dot::kv_quant::rotate(row, negative_signs, inverse) {
+    if bonsai_neon_dot::kv_quant::rotate_provisional(row, negative_signs, inverse) {
         Ok(())
     } else {
         Err(invalid("KV codec native transform rejected arithmetic"))

@@ -1422,7 +1422,7 @@ pub fn hadamard(values: &mut [f32; DIMENSION]) -> bool {
 /// including signed zero and subnormals. Every pass retains increasing-width
 /// butterflies, normalization by `1/16` and its finite-result boundary.
 ///
-/// Native dispatch is selected once. The input is checked once and one staging
+/// Native dispatch is selected once. The first pass validates input and one staging
 /// row serves all passes; there are no per-pass row copies. Nonfinite input or
 /// arithmetic returns false without changing any caller-owned coordinate.
 #[must_use]
@@ -1431,12 +1431,30 @@ pub fn rotate(
     negative_signs: &[[bool; DIMENSION]; 3],
     inverse: bool,
 ) -> bool {
-    if !values.iter().all(|value| value.is_finite()) {
+    let mut staged = *values;
+    if !rotate_provisional(&mut staged, negative_signs, inverse) {
         return false;
     }
-    let mut staged = *values;
+    *values = staged;
+    true
+}
+
+/// Applies the exact three-pass transform directly to disposable scratch.
+///
+/// Unlike [`rotate`], this entry point may change the row on failure. Every
+/// pass still rejects nonfinite arithmetic: a NaN or infinity in any
+/// input butterfly cannot become finite in subsequent add/subtract stages
+/// or in the nonzero normalization. No separate finite-input scan is needed.
+#[must_use]
+pub fn rotate_provisional(
+    values: &mut [f32; DIMENSION],
+    negative_signs: &[[bool; DIMENSION]; 3],
+    inverse: bool,
+) -> bool {
     #[cfg(target_arch = "aarch64")]
-    let neon = std::arch::is_aarch64_feature_detected!("neon");
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        return native::rotate_provisional(values, negative_signs, inverse);
+    }
     for pass in 0..negative_signs.len() {
         let signs = &negative_signs[if inverse {
             negative_signs.len() - 1 - pass
@@ -1444,28 +1462,16 @@ pub fn rotate(
             pass
         }];
         if !inverse {
-            apply_signs(&mut staged, signs);
+            apply_signs(values, signs);
         }
-        #[cfg(target_arch = "aarch64")]
-        let finite = if neon {
-            native::hadamard(&mut staged)
-        } else {
-            portable_hadamard(&mut staged);
-            staged.iter().all(|value| value.is_finite())
-        };
-        #[cfg(not(target_arch = "aarch64"))]
-        let finite = {
-            portable_hadamard(&mut staged);
-            staged.iter().all(|value| value.is_finite())
-        };
-        if !finite {
+        portable_hadamard(values);
+        if values.iter().any(|value| !value.is_finite()) {
             return false;
         }
         if inverse {
-            apply_signs(&mut staged, signs);
+            apply_signs(values, signs);
         }
     }
-    *values = staged;
     true
 }
 
@@ -2814,9 +2820,9 @@ mod native {
         vld1q_f32, vld1q_f64, vld1q_s32, vld1q_u8, vld1q_u8_x2, vld1q_u8_x4, vld3q_u8, vld4q_f32,
         vmaxq_u8, vmaxvq_u8, vmaxvq_u32, vminq_u32, vminvq_u32, vmovl_u8, vmovl_u16, vmulq_f32,
         vmulq_f64, vmulq_u32, vorrq_u8, vorrq_u32, vqmovn_u16, vqmovn_u32, vqsubq_u32, vqtbl2q_u8,
-        vqtbl4q_u8, vreinterpretq_f32_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
+        vqtbl1q_u8, vqtbl4q_u8, vreinterpretq_f32_u8, vreinterpretq_f32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
         vreinterpretq_u8_u64, vreinterpretq_u16_u8, vreinterpretq_u32_f32, vreinterpretq_u32_u8,
-        vshlq_n_u8, vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64, vst1q_u8,
+        veorq_u32, vshlq_n_u8, vshlq_n_u32, vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64, vst1q_u8,
         vst4q_f32, vsubq_f32, vsubq_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_f32, vzip1q_u8, vzip1q_u16,
         vzip1q_u32, vzip2q_f32, vzip2q_u8, vzip2q_u16, vzip2q_u32,
     };
@@ -7560,14 +7566,81 @@ mod native {
 
     #[target_feature(enable = "neon")]
     fn hadamard_neon(values: &mut [f32; DIMENSION]) -> bool {
+        signed_hadamard_neon(values, None)
+    }
+
+    pub(super) fn rotate_provisional(
+        values: &mut [f32; DIMENSION],
+        signs: &[[bool; DIMENSION]; 3],
+        inverse: bool,
+    ) -> bool {
+        // SAFETY: entry dispatch has detected baseline NEON. All passes
+        // use the same exclusive fixed row and immutable fixed-size signs.
+        unsafe {
+            if inverse {
+                // Move a completed pass's signs to the next pass's load.
+                if !signed_hadamard_neon(values, None)
+                    || !signed_hadamard_neon(values, Some(&signs[2]))
+                    || !signed_hadamard_neon(values, Some(&signs[1]))
+                {
+                    return false;
+                }
+                super::apply_signs(values, &signs[0]);
+            } else {
+                for signs in signs {
+                    if !signed_hadamard_neon(values, Some(signs)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    const SIGN_LANES: [[u8; 16]; 4] = [
+        [0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12],
+        [1, 1, 1, 1, 5, 5, 5, 5, 9, 9, 9, 9, 13, 13, 13, 13],
+        [2, 2, 2, 2, 6, 6, 6, 6, 10, 10, 10, 10, 14, 14, 14, 14],
+        [3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15],
+    ];
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn apply_deinterleaved_signs(
+        input: [float32x4_t; 4],
+        signs: &[bool; 16],
+        indices: [uint8x16_t; 4],
+    ) -> [float32x4_t; 4] {
+        // SAFETY: Rust bool is one byte, represented by 0 or 1. Reading
+        // sixteen initialized bools as bytes does not alter their validity.
+        let mask = unsafe { vld1q_u8(signs.as_ptr().cast()) };
+        std::array::from_fn(|column| {
+            let replicated = vqtbl1q_u8(mask, indices[column]);
+            // Isolate the replicated boolean's low bit at the sign position.
+            let sign = vshlq_n_u32::<31>(vreinterpretq_u32_u8(replicated));
+            vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(input[column]), sign))
+        })
+    }
+
+    #[target_feature(enable = "neon")]
+    fn signed_hadamard_neon(
+        values: &mut [f32; DIMENSION],
+        signs: Option<&[bool; DIMENSION]>,
+    ) -> bool {
+        // SAFETY: each constant index row contains sixteen readable bytes.
+        let indices = SIGN_LANES.map(|row| unsafe { vld1q_u8(row.as_ptr()) });
         // Deinterleaving places the same coordinate from four independent
         // four-value blocks in each vector. Preserve the first two butterfly
         // stages in registers, with exactly their original add/subtract order.
-        for chunk in values.as_chunks_mut::<16>().0 {
+        for (block, chunk) in values.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             // SAFETY: the unique chunk contains sixteen initialized values;
             // the four-way unaligned load reads exactly those coordinates.
             let input = unsafe { vld4q_f32(chunk.as_ptr()) };
-            let [a, b, c, d] = butterfly_four([input.0, input.1, input.2, input.3]);
+            let mut lanes = [input.0, input.1, input.2, input.3];
+            if let Some(signs) = signs {
+                lanes = apply_deinterleaved_signs(lanes, &signs.as_chunks::<16>().0[block], indices);
+            }
+            let [a, b, c, d] = butterfly_four(lanes);
             // SAFETY: the same unique sixteen-value chunk admits all four
             // interleaved result vectors, restoring the original row order.
             unsafe { vst4q_f32(chunk.as_mut_ptr(), float32x4x4_t(a, b, c, d)) };
@@ -7875,7 +7948,10 @@ mod tests {
         for input in [mixed, subnormal, [0.0; DIMENSION], [-0.0; DIMENSION]] {
             for inverse in [false, true] {
                 let mut actual = input;
+                let mut provisional = input;
                 assert!(super::rotate(&mut actual, &signs, inverse));
+                assert!(super::rotate_provisional(&mut provisional, &signs, inverse));
+                assert_eq!(actual.map(f32::to_bits), provisional.map(f32::to_bits));
                 assert_eq!(
                     Some(actual.map(f32::to_bits)),
                     reference_rotation(input, &signs, inverse)
@@ -7956,6 +8032,7 @@ mod tests {
                 let mut actual = input;
                 assert!(!super::rotate(&mut actual, &signs, inverse));
                 assert_eq!(actual.map(f32::to_bits), input.map(f32::to_bits));
+                assert!(!super::rotate_provisional(&mut actual, &signs, inverse));
                 assert!(reference_rotation(input, &signs, inverse).is_none());
             }
         }

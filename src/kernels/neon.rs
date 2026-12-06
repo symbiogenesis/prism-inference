@@ -781,7 +781,7 @@ pub(super) fn q8k_block<const PINNED: bool, const FINITE_INPUT: bool>(
 }
 
 #[inline]
-pub(super) fn q8_pinned_block<const NATIVE_SCALE: bool, const FINITE_INPUT: bool>(
+pub(super) fn q8_block<const PINNED: bool, const NATIVE_SCALE: bool, const FINITE_INPUT: bool>(
     chunk: &[f32; 32],
 ) -> Option<Result<super::Q8Block>> {
     let neon = fearless_simd::Level::baseline().as_neon()?;
@@ -834,51 +834,9 @@ pub(super) fn q8_pinned_block<const NATIVE_SCALE: bool, const FINITE_INPUT: bool
         block.sum = super::round_f16(0.0 * d);
         return Some(Ok(block));
     }
-    let iscale = f32x4::splat(neon, inverse_scale);
-    let magic = f32x4::splat(neon, 12_582_912.0);
-    let mask_mant = u32x4::splat(neon, 0x007f_ffff);
-    let bias = i32x4::splat(neon, 0x0040_0000);
-    let max_code = i32x4::splat(neon, 127);
-    let min_code = i32x4::splat(neon, -127);
-    let mask16 = u32x4::splat(neon, 0xffff);
-    let mask8 = u16x8::splat(neon, 0xff);
-    let mut total_sum = i32x4::splat(neon, 0);
-    let mut valid_mask = iscale.is_finite();
-    for (group, dst_values) in chunk
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .zip(block.values.as_chunks_mut::<16>().0)
-    {
-        let subs = group.as_chunks::<4>().0;
-        let r0 = (f32x4::from_slice(neon, &subs[0]) * iscale) + magic;
-        let r1 = (f32x4::from_slice(neon, &subs[1]) * iscale) + magic;
-        let r2 = (f32x4::from_slice(neon, &subs[2]) * iscale) + magic;
-        let r3 = (f32x4::from_slice(neon, &subs[3]) * iscale) + magic;
-        let i0 = (r0.bitcast::<u32x4<Neon>>() & mask_mant).bitcast::<i32x4<Neon>>() - bias;
-        let i1 = (r1.bitcast::<u32x4<Neon>>() & mask_mant).bitcast::<i32x4<Neon>>() - bias;
-        let i2 = (r2.bitcast::<u32x4<Neon>>() & mask_mant).bitcast::<i32x4<Neon>>() - bias;
-        let i3 = (r3.bitcast::<u32x4<Neon>>() & mask_mant).bitcast::<i32x4<Neon>>() - bias;
-        valid_mask &= (r0.is_finite() & r1.is_finite())
-            & (r2.is_finite() & r3.is_finite())
-            & (i0.simd_ge(min_code) & i0.simd_le(max_code))
-            & (i1.simd_ge(min_code) & i1.simd_le(max_code))
-            & (i2.simd_ge(min_code) & i2.simd_le(max_code))
-            & (i3.simd_ge(min_code) & i3.simd_le(max_code));
-        total_sum += i0 + i1 + i2 + i3;
-        let low16 =
-            (i0.bitcast::<u32x4<Neon>>() & mask16).narrow(i1.bitcast::<u32x4<Neon>>() & mask16);
-        let high16 =
-            (i2.bitcast::<u32x4<Neon>>() & mask16).narrow(i3.bitcast::<u32x4<Neon>>() & mask16);
-        let bytes = (low16 & mask8)
-            .narrow(high16 & mask8)
-            .bitcast::<i8x16<Neon>>();
-        bytes.store_slice(dst_values);
-    }
-    if !valid_mask.all_true() {
-        return None;
-    }
-    block.sum = super::round_f16(super::integer_float(total_sum.reduce_sum()) * d);
+    let (values, sum) = bonsai_neon_dot::quantize_q8_codes::<PINNED>(chunk, inverse_scale)?;
+    block.values = values;
+    block.sum = super::round_f16(super::integer_float(sum) * d);
     Some(Ok(block))
 }
 

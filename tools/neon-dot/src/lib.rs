@@ -10,6 +10,8 @@
 #![deny(unsafe_code)]
 
 mod prefill;
+mod q8_prepare;
+pub use q8_prepare::quantize_q8_codes;
 mod scaled;
 pub use prefill::{Ptq1Prefill, Q8Prefill};
 pub use scaled::{

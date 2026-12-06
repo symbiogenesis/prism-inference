@@ -714,7 +714,7 @@ fn select_top_k_logits<const VALIDATE: bool>(
             lanes |= 1_u64 << (adjusted[adjustment_index].0 - base);
             adjustment_index += 1;
         }
-        let block_adjustments = &adjusted[first_adjustment..adjustment_index];
+        let mut block_adjustments = &adjusted[first_adjustment..adjustment_index];
         while lanes != 0 {
             let offset = usize::try_from(lanes.trailing_zeros())?;
             lanes &= lanes - 1;
@@ -726,14 +726,14 @@ fn select_top_k_logits<const VALIDATE: bool>(
                 ));
             }
             let token_idx = base + offset;
-            let logit = if block_adjustments.is_empty() {
-                raw_logit
-            } else {
-                block_adjustments
-                    .iter()
-                    .find(|&&(id, _)| id == token_idx)
-                    .map_or(raw_logit, |&(_, adj)| adj)
-            };
+            // Adjustments and set lanes are both visited in token order.
+            // Consume the sparse stream rather than search it for every hit.
+            while block_adjustments.first().is_some_and(|&(id, _)| id < token_idx) {
+                block_adjustments = &block_adjustments[1..];
+            }
+            let logit = block_adjustments.first().map_or(raw_logit, |&(id, adj)| {
+                if id == token_idx { adj } else { raw_logit }
+            });
             if logit > backing[0].logit {
                 let value = Candidate {
                     id: i32::try_from(token_idx)?,
@@ -774,6 +774,46 @@ fn select_top_k_logits<const VALIDATE: bool>(
         }
     }
     sort_top_k_heap(backing);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn adjusted_block_cursor_matches_full_heap_with_dense_runs_and_tail() -> Result<()> {
+    let logits: Vec<f32> = (0_u16..211).map(|id| f32::from(id % 17) - 8.0).collect();
+    for keep in [1, 17, 40, 128] {
+        let adjustments: Vec<(usize, f32)> = logits.iter().enumerate()
+            .filter(|(id, _)| id % 3 != 0)
+            .map(|(id, &x)| (id, -x + 1.0))
+            .collect();
+        let mut expected: Vec<Candidate> = logits.iter().enumerate()
+            .map(|(id, &x)| -> Result<Candidate> {
+                Ok(Candidate {
+                    id: i32::try_from(id)?,
+                    logit: adjustments.iter().find(|&&(idx, _)| idx == id).map_or(x, |&(_, y)| y),
+                    probability: 0.0,
+                })
+            })
+            .collect::<Result<_>>()?;
+        partial_top_k(&mut expected, keep);
+        expected.truncate(keep);
+        let mut actual = Vec::new();
+        select_top_k_logits::<true>(&logits, keep, &adjustments, &mut actual)?;
+        for (got, want) in actual.iter().zip(&expected) {
+            assert_eq!(got.id, want.id);
+            assert_eq!(got.logit.to_bits(), want.logit.to_bits());
+        }
+        assert_eq!(actual.len(), keep);
+        let mut invalid_logits = logits.clone();
+        invalid_logits[210] = f32::NAN;
+        assert!(select_top_k_logits::<true>(&invalid_logits, keep, &adjustments, &mut actual).is_err());
+        assert!(actual.is_empty());
+        select_top_k_logits::<false>(&logits, keep, &adjustments, &mut actual)?;
+        for (got, want) in actual.iter().zip(&expected) {
+            assert_eq!(got.id, want.id);
+            assert_eq!(got.logit.to_bits(), want.logit.to_bits());
+        }
+    }
     Ok(())
 }
 

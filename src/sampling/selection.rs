@@ -56,7 +56,11 @@ pub(crate) fn candidate_lane_mask<const VALIDATE: bool>(values: &[f32; 16], thre
         reason = "Portable signature matches the dynamically selected NEON implementation."
     )
 )]
-pub(super) fn candidate_lane_mask64<const VALIDATE: bool>(
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Runtime greedy selection and the bounded sampling heap share the block mask."
+)]
+pub(crate) fn candidate_lane_mask64<const VALIDATE: bool>(
     values: &[f32; 64],
     threshold: f32,
 ) -> u64 {
@@ -91,22 +95,26 @@ fn neon_candidate_lane_mask64<const VALIDATE: bool>(
     let neon = fearless_simd::Level::baseline().as_neon()?;
     let cutoff = f32x4::splat(neon, threshold);
     let mut maxima = [cutoff; 4];
+    // Maintain the finite mask across all four groups without a horizontal
+    // reduction/branch per sixteen logits. The cutoff can be infinite after
+    // sparse penalties, so initialize the mask with a known finite value.
+    let mut finite = f32x4::splat(neon, 0.0).is_finite();
     for block in values.as_chunks::<16>().0 {
         let v0 = f32x4::from_slice(neon, &block[..4]);
         let v1 = f32x4::from_slice(neon, &block[4..8]);
         let v2 = f32x4::from_slice(neon, &block[8..12]);
         let v3 = f32x4::from_slice(neon, &block[12..]);
-        if VALIDATE
-            && !(v0.is_finite() & v1.is_finite() & v2.is_finite() & v3.is_finite()).all_true()
-        {
-            // The caller checks each original value in order and clears the
-            // heap before returning its first invalid-logit error.
-            return Some(u64::MAX);
+        if VALIDATE {
+            finite = finite & v0.is_finite() & v1.is_finite() & v2.is_finite() & v3.is_finite();
         }
         maxima[0] = maxima[0].max(v0);
         maxima[1] = maxima[1].max(v1);
         maxima[2] = maxima[2].max(v2);
         maxima[3] = maxima[3].max(v3);
+    }
+    if VALIDATE && !finite.all_true() {
+        // Visit the complete invalid block in token order before rejection.
+        return Some(u64::MAX);
     }
     let maximum = maxima[0].max(maxima[1]).max(maxima[2].max(maxima[3]));
     if !maximum.simd_gt(cutoff).any_true() {
@@ -279,9 +287,9 @@ mod tests {
 
     #[test]
     fn greedy_lane_pruning_preserves_scalar_ties_tails_and_rejections() -> Result<()> {
-        for tail in 0..16 {
+        for tail in 0..64 {
             for pattern in 0..6 {
-                let mut logits = vec![-0.0_f32; 48 + tail];
+                let mut logits = vec![-0.0_f32; 128 + tail];
                 for (index, logit) in logits.iter_mut().enumerate() {
                     let value = f32::from(u16::try_from(index)?);
                     *logit = match pattern {

@@ -3687,10 +3687,10 @@ fn greedy_token_index<const VALIDATE: bool>(logits: &[f32]) -> Result<usize> {
     if VALIDATE && !maximum.is_finite() {
         return Err(invalid("greedy sampling requires nonempty finite logits"));
     }
-    let (blocks, remainder) = logits.as_chunks::<16>();
+    let (blocks, remainder) = logits.as_chunks::<64>();
     for (block_index, block) in blocks.iter().enumerate() {
-        let mut lanes = crate::sampling::selection::candidate_lane_mask::<VALIDATE>(block, maximum);
-        let base = block_index * 16;
+        let mut lanes = crate::sampling::selection::candidate_lane_mask64::<VALIDATE>(block, maximum);
+        let base = block_index * 64;
         while lanes != 0 {
             let offset = usize::try_from(lanes.trailing_zeros())?;
             lanes &= lanes - 1;
@@ -3707,7 +3707,7 @@ fn greedy_token_index<const VALIDATE: bool>(logits: &[f32]) -> Result<usize> {
             }
         }
     }
-    let base = blocks.len() * 16;
+    let base = blocks.len() * 64;
     for (offset, &value) in remainder.iter().enumerate() {
         if VALIDATE && !value.is_finite() {
             return Err(invalid("greedy sampling requires nonempty finite logits"));

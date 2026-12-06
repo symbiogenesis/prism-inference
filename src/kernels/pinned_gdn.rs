@@ -963,6 +963,35 @@ pub(crate) fn step_eight_rows_tokens_from(
 /// # Errors
 /// Eligible geometry with mismatched extents rejects before mutation. Arithmetic
 /// failures retain the defensive group's partial-state/output semantics.
+#[cfg(test)]
+pub(crate) fn try_step_head_tokens_from(
+    previous: &[f32],
+    state: &mut [f32],
+    inputs: &[ChunkTokenInput<'_>],
+    scale: f32,
+    output: &mut [f32],
+) -> Option<Result<()>> {
+    try_step_head_tokens::<false>(previous, state, inputs, scale, output)
+}
+
+/// Attempts exact temporal recurrence using the graph's unpublished state and
+/// output as the working buffers. Admission and arithmetic match the defensive
+/// helper; a failed arithmetic attempt may dirty the destinations, but never
+/// the immutable source. Callers must discard the delta and outputs on error.
+///
+/// # Errors
+/// Rejects mismatched eligible geometry before mutation; arithmetic failure
+/// replays the first failing eight-row group against the immutable source.
+pub(crate) fn try_step_head_tokens_provisional(
+    previous: &[f32],
+    state: &mut [f32],
+    inputs: &[ChunkTokenInput<'_>],
+    scale: f32,
+    output: &mut [f32],
+) -> Option<Result<()>> {
+    try_step_head_tokens::<true>(previous, state, inputs, scale, output)
+}
+
 #[cfg_attr(
     not(all(
         feature = "experimental-neon",
@@ -976,7 +1005,7 @@ pub(crate) fn step_eight_rows_tokens_from(
         reason = "The unsupported-target stub preserves the native destination signature."
     )
 )]
-pub(crate) fn try_step_head_tokens_from(
+fn try_step_head_tokens<const PROVISIONAL: bool>(
     previous: &[f32],
     state: &mut [f32],
     inputs: &[ChunkTokenInput<'_>],
@@ -1005,7 +1034,11 @@ pub(crate) fn try_step_head_tokens_from(
         target_feature = "neon"
     ))]
     {
-        neon::try_step_head_tokens_from(previous, state, inputs, scale, output)
+        if PROVISIONAL {
+            neon::try_step_head_tokens_provisional(previous, state, inputs, scale, output)
+        } else {
+            neon::try_step_head_tokens_from(previous, state, inputs, scale, output)
+        }
     }
     #[cfg(not(all(
         feature = "experimental-neon",

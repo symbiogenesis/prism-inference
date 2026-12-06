@@ -245,7 +245,9 @@ fn sequential_head_into(
     let width = first.key.len();
     let scale = 1.0 / small_float(width)?.sqrt();
     if matches!(arithmetic, Arithmetic::PinnedSwift)
-        && let Some(result) = crate::kernels::pinned_gdn::try_step_head_tokens_from(
+        // Both destinations are graph scratch; the layer commits them only
+        // after all heads, downstream projection and cancellation checks pass.
+        && let Some(result) = crate::kernels::pinned_gdn::try_step_head_tokens_provisional(
             previous, matrix, inputs, scale, output,
         )
     {

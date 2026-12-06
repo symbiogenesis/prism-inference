@@ -1654,6 +1654,75 @@ pub(super) fn try_step_head_tokens_from(
     Some(Ok(()))
 }
 
+/// Consumes the same complete-head proof, but retains no second state or tile
+/// staging buffer. These destinations belong to an uncommitted graph delta.
+pub(super) fn try_step_head_tokens_provisional(
+    previous: &[f32],
+    state: &mut [f32],
+    inputs: &[super::ChunkTokenInput<'_>],
+    scale: f32,
+    output: &mut [f32],
+) -> Option<Result<()>> {
+    // The existing singleton head kernel already owns provisional-delta
+    // semantics and the width-128 path retains its first decayed blocks.
+    if let [input] = inputs {
+        return try_step_head_provisional(previous, state, *input, scale, output);
+    }
+    let neon = fearless_simd::Level::baseline().as_neon()?;
+    let width = inputs[0].key.len();
+    for (group, (previous, state)) in previous
+        .chunks_exact(width * 8)
+        .zip(state.chunks_exact_mut(width * 8))
+        .enumerate()
+    {
+        let group_row = group * 8;
+        let complete = previous
+            .chunks_exact(width * 2)
+            .zip(state.chunks_exact_mut(width * 2))
+            .enumerate()
+            .all(|(pair, (previous, state))| {
+                let row = group_row + pair * 2;
+                let (p0, p1) = previous.split_at(width);
+                let (s0, s1) = state.split_at_mut(width);
+                temporal::run_pair_provisional(
+                    neon,
+                    [p0, p1],
+                    [s0, s1],
+                    inputs,
+                    row,
+                    |token, dots| {
+                        let start = token * width + row;
+                        for (slot, dot) in output[start..start + 2].iter_mut().zip(dots) {
+                            *slot = dot * scale;
+                        }
+                    },
+                )
+            });
+        if !complete {
+            // Never read the dirty native attempt. The row-major replay
+            // recovers the same error precedence as the defensive helper.
+            for (offset, (previous, state)) in previous
+                .chunks_exact(width)
+                .zip(state.chunks_exact_mut(width))
+                .enumerate()
+            {
+                if let Err(error) = super::step_row_tokens_from(
+                    previous,
+                    state,
+                    inputs,
+                    group_row + offset,
+                    width,
+                    scale,
+                    output,
+                ) {
+                    return Some(Err(error));
+                }
+            }
+        }
+    }
+    Some(Ok(()))
+}
+
 #[inline]
 fn step_eight_rows_tokens_from_blocks<const BLOCKS: usize>(
     previous: [&[f32]; 8],
@@ -1724,17 +1793,9 @@ fn step_eight_rows_tokens_from_selected<const BLOCKS: usize>(
     // Every update remains private until the group commits. Preserve all lane
     // predicates while reducing their combined mask once before publication.
     let mut finite_mask = f32x4::splat(neon, 0.0).is_finite();
+    // A singleton's first decay reads immutable source directly, instead of
+    // gathering the undecayed matrix into scratch and rereading it.
     let mut current = [[[f32x4::splat(neon, 0.0); 4]; BLOCKS]; 8];
-    for (r, prev) in previous.iter().enumerate() {
-        for (b, prev_block) in prev.as_chunks::<16>().0.iter().enumerate() {
-            current[r][b] = [
-                f32x4::from_slice(neon, &prev_block[0..4]),
-                f32x4::from_slice(neon, &prev_block[4..8]),
-                f32x4::from_slice(neon, &prev_block[8..12]),
-                f32x4::from_slice(neon, &prev_block[12..16]),
-            ];
-        }
-    }
     // The multi-token case already completed above. A singleton needs only
     // one eight-row provisional output, not a maximum-size token tile.
     let mut staged_out = [0.0_f32; 8];
@@ -1744,17 +1805,18 @@ fn step_eight_rows_tokens_from_selected<const BLOCKS: usize>(
         // phase owns only sixteen FMA accumulators, leaving registers for the
         // shared inputs while the eight-row transaction remains private.
         let mut scales = [[0.0; 4]; 2];
-        for (group, (work, scales)) in current
+        for (group, ((work, previous), scales)) in current
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
+            .zip(previous.as_chunks::<4>().0)
             .zip(&mut scales)
             .enumerate()
         {
             let values = std::array::from_fn(|r| input.value[row + group * 4 + r]);
-            let Some(values) =
-                decay_four_rows_blocks(neon, work, input.key, input.decay, values, input.beta)
-            else {
+            let Some(values) = decay_four_rows_from_blocks(
+                neon, *previous, work, input.key, input.decay, values, input.beta,
+            ) else {
                 return false;
             };
             *scales = values;

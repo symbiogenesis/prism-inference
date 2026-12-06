@@ -4,6 +4,40 @@
 
 use super::{Ptq1Dotprod, Ptq1PinnedI8mmPairBlock, Q8ActivationView, Q8Dotprod, Q8I8mmPairBlock};
 
+// Panels are public, caller-supplied cache entries. Prove that the active
+// prefix represents these exact borrowed tokens before choosing the native
+// panel consumer; the ordinary fallback consumes the token slices instead.
+trait PairPanel {
+    fn matches_pair<A: Q8ActivationView>(&self, left: &A, right: &A) -> bool;
+}
+
+impl PairPanel for Ptq1PinnedI8mmPairBlock {
+    fn matches_pair<A: Q8ActivationView>(&self, left: &A, right: &A) -> bool {
+        if self.scales.map(f32::to_bits) != [left.scale().to_bits(), right.scale().to_bits()] {
+            return false;
+        }
+        let left = left.values().as_chunks::<4>().0;
+        let right = right.values().as_chunks::<4>().0;
+        self.planes.iter().enumerate().all(|(lane, plane)| {
+            plane.as_chunks::<4>().0 == [left[lane], left[lane + 4], right[lane], right[lane + 4]]
+        })
+    }
+}
+
+impl PairPanel for Q8I8mmPairBlock {
+    fn matches_pair<A: Q8ActivationView>(&self, left: &A, right: &A) -> bool {
+        if self.scales.map(f32::to_bits) != [left.scale().to_bits(), right.scale().to_bits()] {
+            return false;
+        }
+        let left = left.values().as_chunks::<8>().0;
+        let right = right.values().as_chunks::<8>().0;
+        self.planes
+            .iter()
+            .enumerate()
+            .all(|(lane, plane)| plane.as_chunks::<8>().0 == [left[lane], right[lane]])
+    }
+}
+
 struct Tile<'a, A, P> {
     chunks: [[&'a [A]; 8]; 8],
     tail: [&'a [A]; 8],
@@ -14,7 +48,7 @@ struct Tile<'a, A, P> {
     has_panels: bool,
 }
 
-impl<'a, A: Q8ActivationView, P> Tile<'a, A, P> {
+impl<'a, A: Q8ActivationView, P: PairPanel> Tile<'a, A, P> {
     fn new(
         tokens: &[&'a [A]],
         panels: Option<&'a [P]>,
@@ -51,7 +85,18 @@ impl<'a, A: Q8ActivationView, P> Tile<'a, A, P> {
             if panels.len() != pairs.checked_mul(blocks)? {
                 return None;
             }
-            for (index, panel) in panels.chunks_exact(blocks).enumerate() {
+            for (index, (panel, pair)) in panels
+                .chunks_exact(blocks)
+                .zip(tokens.as_chunks::<2>().0)
+                .enumerate()
+            {
+                if !panel
+                    .iter()
+                    .zip(pair[0].iter().zip(pair[1]))
+                    .all(|(packed, (left, right))| packed.matches_pair(left, right))
+                {
+                    return None;
+                }
                 if index < chunks.len() * 4 {
                     tile.panel_chunks[index / 4][index % 4] = panel;
                 } else {
@@ -111,7 +156,8 @@ pub struct Ptq1Prefill<'a, A> {
 
 impl Ptq1Dotprod {
     /// Prepares 1–64 aligned tokens and an optional exact active prefix of
-    /// pinned pair panels. Returns `None` for invalid extents or scales.
+    /// pinned pair panels. Returns `None` for invalid extents, nonfinite
+    /// scales, or panel bytes/scales that do not match those tokens.
     #[must_use]
     pub fn prepare_prefill<'a, A: Q8ActivationView>(
         self,
@@ -188,7 +234,8 @@ pub struct Q8Prefill<'a, A> {
 
 impl Q8Dotprod {
     /// Prepares 1–64 aligned tokens and an optional exact active prefix of
-    /// pair panels. Returns `None` for invalid extents or scales.
+    /// pair panels. Returns `None` for invalid extents, nonfinite scales, or
+    /// panel bytes/scales that do not match those tokens.
     #[must_use]
     pub fn prepare_prefill<'a, A: Q8ActivationView>(
         self,

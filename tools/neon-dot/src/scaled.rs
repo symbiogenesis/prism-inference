@@ -5187,4 +5187,76 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn scoped_ptq1_prefill_rejects_stale_pair_panels_before_dispatch() -> Result<(), &'static str> {
+        #[cfg(target_arch = "aarch64")]
+        let Some(caps) = ptq1_test_caps() else {
+            return Ok(());
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let caps = [crate::Ptq1Dotprod { _detected: () }];
+        let (_, mut acts) = sample_ptq1_32tok_fixture(3, 11);
+        // Eleven tokens exercise one complete chunk, a late cached pair and
+        // an unpaired final token; signed zero distinguishes scale bit identity.
+        acts[9][11].scale = -0.0;
+        let refs: Vec<_> = acts[..11].iter().map(Vec::as_slice).collect();
+        for cap in caps {
+            let mut panels = Vec::new();
+            for pair in refs.as_chunks::<2>().0 {
+                cap.append_pinned_i8mm_pair_blocks(pair[0], pair[1], &mut panels)
+                    .ok_or("PTQ1 pair packing")?;
+            }
+            assert!(cap.prepare_prefill(&refs, Some(&panels)).is_some());
+            let last = panels.len() - 1;
+            let original = panels[last];
+            panels[last].scales[1] = 0.0;
+            assert!(cap.prepare_prefill(&refs, Some(&panels)).is_none());
+            panels[last].scales[1] = f32::NAN;
+            assert!(cap.prepare_prefill(&refs, Some(&panels)).is_none());
+            panels[last] = original;
+            panels[last].planes[3][15] ^= 1;
+            assert!(cap.prepare_prefill(&refs, Some(&panels)).is_none());
+            panels[last] = original;
+            panels.push(original);
+            assert!(cap.prepare_prefill(&refs, Some(&panels)).is_none());
+            assert!(cap.prepare_prefill(&refs, None).is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_q8_prefill_rejects_stale_pair_panels_before_dispatch() -> Result<(), &'static str> {
+        #[cfg(target_arch = "aarch64")]
+        let Some(caps) = q8_0_test_caps() else {
+            return Ok(());
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let caps = [crate::Q8Dotprod { _detected: () }];
+        let (_, mut acts) = sample_q8_0_fixture(7, 11, 19);
+        acts[9][6].scale = -0.0;
+        let refs: Vec<_> = acts.iter().map(Vec::as_slice).collect();
+        for cap in caps {
+            let mut panels = Vec::new();
+            for pair in refs.as_chunks::<2>().0 {
+                cap.append_i8mm_pair_blocks(pair[0], pair[1], &mut panels)
+                    .ok_or("Q8 pair packing")?;
+            }
+            assert!(cap.prepare_prefill(&refs, Some(&panels)).is_some());
+            let last = panels.len() - 1;
+            let original = panels[last];
+            panels[last].scales[1] = 0.0;
+            assert!(cap.prepare_prefill(&refs, Some(&panels)).is_none());
+            panels[last].scales[1] = f32::INFINITY;
+            assert!(cap.prepare_prefill(&refs, Some(&panels)).is_none());
+            panels[last] = original;
+            panels[last].planes[3][15] ^= 1;
+            assert!(cap.prepare_prefill(&refs, Some(&panels)).is_none());
+            panels[last] = original;
+            panels.push(original);
+            assert!(cap.prepare_prefill(&refs, Some(&panels)).is_none());
+            assert!(cap.prepare_prefill(&refs, None).is_some());
+        }
+        Ok(())
+    }
 }

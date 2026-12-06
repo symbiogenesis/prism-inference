@@ -7744,19 +7744,45 @@ pub(super) fn hadamard_grouped_strided_block_into(
     {
         return None;
     }
+    hadamard_heads_into(ssm_head, values, normalization, |h| {
+        let target_head = block_idx * heads_per_block + h;
+        let key = target_head / repetitions;
+        let repeat = target_head % repetitions;
+        let source = (repeat * ssm_keys + key) * head_stride;
+        let target = target_head * ssm_head;
+        (
+            &input[source..source + ssm_head],
+            signs.map(|s| &s[target..target + ssm_head]),
+        )
+    })
+}
+
+/// Input head slices already follow the destination's group order.
+/// The caller admits all eight heads and sign geometry before native writes.
+pub(super) fn hadamard_borrowed_gdn_heads_into(
+    heads: [&[f32]; 8],
+    signs: Option<&[f32]>,
+    values: &mut [f32],
+) -> Option<Result<()>> {
+    hadamard_heads_into(128, values, 0.03125, |head| {
+        (heads[head], signs.map(|s| &s[head * 128..(head + 1) * 128]))
+    })
+}
+
+#[inline]
+fn hadamard_heads_into<'a>(
+    ssm_head: usize,
+    values: &mut [f32],
+    normalization: f32,
+    mut head_at: impl FnMut(usize) -> (&'a [f32], Option<&'a [f32]>),
+) -> Option<Result<()>> {
     let neon = fearless_simd::Level::baseline().as_neon()?;
     let norm = f32x4::splat(neon, normalization);
     let mut in_finite = f32x4::splat(neon, 0.0).is_finite();
     let mut finite_mask = in_finite;
     let fuse_norm = values.len() == 64;
     for (h, out_head) in values.chunks_exact_mut(ssm_head).enumerate() {
-        let target_head = block_idx * heads_per_block + h;
-        let key = target_head / repetitions;
-        let repeat = target_head % repetitions;
-        let source = (repeat * ssm_keys + key) * head_stride;
-        let target = target_head * ssm_head;
-        let in_head = &input[source..source + ssm_head];
-        let s_head = signs.map(|s| &s[target..target + ssm_head]);
+        let (in_head, s_head) = head_at(h);
         for (sub_idx, (in_block, out_block)) in in_head
             .as_chunks::<64>()
             .0

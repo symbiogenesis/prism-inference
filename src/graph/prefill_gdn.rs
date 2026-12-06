@@ -347,20 +347,12 @@ fn chunkwise_eight_rows_scalar(
                 predicted += cross_key[token][prior] * delta;
             }
             deltas[sub][token] = (inputs[token].value[base_row + sub] - predicted) * beta;
+            scaled_deltas[token][sub] = last_products[token] * deltas[sub][token];
             let mut value = cum * query_dot;
             for (prior, &delta) in deltas[sub][..=token].iter().enumerate() {
                 value += cross_query[token][prior] * delta;
             }
             output[out_base + sub] = value * scale;
-        }
-    }
-    for (prior, (&lp, sd_row)) in last_products[..count]
-        .iter()
-        .zip(&mut scaled_deltas[..count])
-        .enumerate()
-    {
-        for sub in 0..8 {
-            sd_row[sub] = lp * deltas[sub][prior];
         }
     }
     Ok(())
@@ -481,6 +473,9 @@ fn try_chunkwise_eight_rows_neon(
         let d_tok_hi = (v_hi - pred_hi) * beta_vec;
         deltas_lo[token] = d_tok_lo;
         deltas_hi[token] = d_tok_hi;
+        let lp = f32x4::splat(neon, last_products[token]);
+        (lp * d_tok_lo).store_slice(&mut scaled_deltas[token][0..4]);
+        (lp * d_tok_hi).store_slice(&mut scaled_deltas[token][4..8]);
 
         let cq_self = f32x4::splat(neon, cross_query[token][token]);
         let out_lo = (val_lo + (cq_self * d_tok_lo)) * scale_vec;
@@ -488,16 +483,6 @@ fn try_chunkwise_eight_rows_neon(
         let out_base = token * width + base_row;
         out_lo.store_slice(&mut output[out_base..out_base + 4]);
         out_hi.store_slice(&mut output[out_base + 4..out_base + 8]);
-    }
-    for (((sd_row, &lp_scalar), &d_lo), &d_hi) in scaled_deltas[..count]
-        .iter_mut()
-        .zip(&last_products[..count])
-        .zip(&deltas_lo[..count])
-        .zip(&deltas_hi[..count])
-    {
-        let lp = f32x4::splat(neon, lp_scalar);
-        (lp * d_lo).store_slice(&mut sd_row[0..4]);
-        (lp * d_hi).store_slice(&mut sd_row[4..8]);
     }
     Ok(true)
 }
@@ -540,9 +525,11 @@ fn chunkwise_head_into(
     if key_dots.is_some_and(|dots| dots.len() != count * count) {
         return Err(invalid("invalid GDN shared key dot geometry"));
     }
-    // products[t][j] is decay over (j,t], with an exact empty product of one.
-    // This remains defined if a decay or a longer product underflows to zero.
-    let mut products = [[0.0_f32; 32]; 32];
+    // products[j] at token t is decay over (j,t], with an exact empty
+    // product of one. Only the current row is read while preparing cross
+    // scores; retain that row in place until t reaches the final token.
+    // Reverse-order multiplication still defines zero/underflow exactly.
+    let mut products = [0.0_f32; 32];
     let mut cumulative = [0.0_f32; 32];
     let mut cross_key = [[0.0_f32; 32]; 32];
     let mut cross_query = [[0.0_f32; 32]; 32];
@@ -550,17 +537,17 @@ fn chunkwise_head_into(
     for token in 0..count {
         decay *= inputs[token].decay;
         cumulative[token] = decay;
-        products[token][token] = 1.0;
+        products[token] = 1.0;
         for prior in (0..token).rev() {
-            products[token][prior] = products[token][prior + 1] * inputs[prior + 1].decay;
+            products[prior] = products[prior + 1] * inputs[prior + 1].decay;
         }
         if let Some(dots) = key_dots {
             let (query_dots, key_dots) =
                 dots[token * token..(token + 1) * (token + 1)].split_at(token + 1);
             for prior in 0..=token {
-                cross_query[token][prior] = products[token][prior] * query_dots[prior];
+                cross_query[token][prior] = products[prior] * query_dots[prior];
                 if prior < token {
-                    cross_key[token][prior] = products[token][prior] * key_dots[prior];
+                    cross_key[token][prior] = products[prior] * key_dots[prior];
                 }
             }
         } else {
@@ -575,8 +562,8 @@ fn chunkwise_head_into(
                 )?;
                 for (i, &(q_dot, k_dot)) in pairs.iter().enumerate() {
                     let prior = p + i;
-                    cross_query[token][prior] = products[token][prior] * q_dot;
-                    cross_key[token][prior] = products[token][prior] * k_dot;
+                    cross_query[token][prior] = products[prior] * q_dot;
+                    cross_key[token][prior] = products[prior] * k_dot;
                 }
             }
             let four_blocks = token / 4;
@@ -595,8 +582,8 @@ fn chunkwise_head_into(
                 )?;
                 for (i, &(q_dot, k_dot)) in pairs.iter().enumerate() {
                     let prior = p + i;
-                    cross_query[token][prior] = products[token][prior] * q_dot;
-                    cross_key[token][prior] = products[token][prior] * k_dot;
+                    cross_query[token][prior] = products[prior] * q_dot;
+                    cross_key[token][prior] = products[prior] * k_dot;
                 }
             }
             for prior in (four_blocks * 4)..token {
@@ -605,11 +592,11 @@ fn chunkwise_head_into(
                     inputs[token].query,
                     inputs[token].key,
                 )?;
-                cross_query[token][prior] = products[token][prior] * q_dot;
-                cross_key[token][prior] = products[token][prior] * k_dot;
+                cross_query[token][prior] = products[prior] * q_dot;
+                cross_key[token][prior] = products[prior] * k_dot;
             }
-            cross_query[token][token] = products[token][token]
-                * arithmetic.gdn_dot(inputs[token].key, inputs[token].query)?;
+            cross_query[token][token] =
+                products[token] * arithmetic.gdn_dot(inputs[token].key, inputs[token].query)?;
         }
     }
     let scale = 1.0 / small_float(width)?.sqrt();
@@ -653,7 +640,7 @@ fn chunkwise_head_into(
             &cumulative,
             &cross_key,
             &cross_query,
-            &products[last],
+            &products,
             base_row,
             width,
             scale,
@@ -676,7 +663,7 @@ fn chunkwise_head_into(
                 &cumulative,
                 &cross_key,
                 &cross_query,
-                &products[last],
+                &products,
                 base_row,
                 width,
                 scale,
@@ -764,7 +751,7 @@ fn chunkwise_head_into(
         let mut scaled_deltas = [[0.0_f32; 32]; 4];
         for sub in 0..4 {
             for (prior, &delta) in deltas[sub][..count].iter().enumerate() {
-                scaled_deltas[sub][prior] = products[last][prior] * delta;
+                scaled_deltas[sub][prior] = products[prior] * delta;
             }
         }
         let matrix_slice = &mut matrix[base_row * width..(base_row + 4) * width];
@@ -799,7 +786,7 @@ fn chunkwise_head_into(
         let matrix_row = &mut matrix[row * width..(row + 1) * width];
         scale_slice_into(state, last_cumulative, matrix_row);
         for (prior, &delta) in deltas[..count].iter().enumerate() {
-            let scaled_delta = products[last][prior] * delta;
+            let scaled_delta = products[prior] * delta;
             add_scaled_slice_in_place(matrix_row, inputs[prior].key, scaled_delta);
         }
     }
@@ -2758,58 +2745,78 @@ mod tests {
                     f32::from(s) * 0.015_625
                 })
                 .collect();
-            let decays = [0.875_f32, 0.75, 0.625, 0.5, 0.9375, 0.8125];
             let betas = [0.25_f32, 0.5, 0.375, 0.625, 0.75, 0.125];
-            let inputs: Vec<_> = (0..count)
-                .map(|t| ChunkTokenInput {
-                    query: &q_buf[t * width..(t + 1) * width],
-                    key: &k_buf[t * width..(t + 1) * width],
-                    value: &v_buf[t * width..(t + 1) * width],
-                    decay: decays[t],
-                    beta: betas[t],
-                })
-                .collect();
+            for decays in [
+                [0.875_f32, 0.75, 0.625, 0.5, 0.9375, 0.8125],
+                [0.875, 0.0, 0.625, -0.0, 0.9375, 0.8125],
+                [f32::MIN_POSITIVE, 0.125, f32::MIN_POSITIVE, 1.0, 0.75, 0.25],
+            ] {
+                let inputs: Vec<_> = (0..count)
+                    .map(|t| ChunkTokenInput {
+                        query: &q_buf[t * width..(t + 1) * width],
+                        key: &k_buf[t * width..(t + 1) * width],
+                        value: &v_buf[t * width..(t + 1) * width],
+                        decay: decays[t],
+                        beta: betas[t],
+                    })
+                    .collect();
 
-            for arithmetic in [Arithmetic::Source, Arithmetic::PinnedSwift] {
-                let mut actual_mat = vec![0.0_f32; width * width];
-                let mut actual_out = Vec::new();
-                chunkwise_head(arithmetic, &prev, &inputs, &mut actual_mat, &mut actual_out)?;
+                for arithmetic in [Arithmetic::Source, Arithmetic::PinnedSwift] {
+                    let mut actual_mat = vec![0.0_f32; width * width];
+                    let mut actual_out = Vec::new();
+                    chunkwise_head(arithmetic, &prev, &inputs, &mut actual_mat, &mut actual_out)?;
 
-                let mut ref_mat = vec![0.0_f32; width * width];
-                for (r, state) in prev.chunks_exact(width).enumerate() {
-                    let mut deltas = [0.0_f32; 32];
-                    let mut cum = 1.0_f32;
-                    for t in 0..count {
-                        cum *= inputs[t].decay;
-                        let (key_dot, _) =
-                            arithmetic.gdn_dot_pair(state, inputs[t].key, inputs[t].query)?;
-                        let mut predicted = cum * key_dot;
-                        for (p, &d) in deltas[..t].iter().enumerate() {
+                    let mut ref_mat = vec![0.0_f32; width * width];
+                    let mut ref_out = vec![0.0_f32; count * width];
+                    let scale = 1.0 / small_float(width)?.sqrt();
+                    for (r, state) in prev.chunks_exact(width).enumerate() {
+                        let mut deltas = [0.0_f32; 32];
+                        let mut cum = 1.0_f32;
+                        for t in 0..count {
+                            cum *= inputs[t].decay;
+                            let (key_dot, query_dot) =
+                                arithmetic.gdn_dot_pair(state, inputs[t].key, inputs[t].query)?;
+                            let mut predicted = cum * key_dot;
+                            for (p, &d) in deltas[..t].iter().enumerate() {
+                                let mut prod = 1.0_f32;
+                                for step in ((p + 1)..=t).rev() {
+                                    prod *= inputs[step].decay;
+                                }
+                                let (_, k_dot) = arithmetic.gdn_dot_pair(
+                                    inputs[p].key,
+                                    inputs[t].query,
+                                    inputs[t].key,
+                                )?;
+                                predicted += (prod * k_dot) * d;
+                            }
+                            deltas[t] = (inputs[t].value[r] - predicted) * inputs[t].beta;
+                            let mut value = cum * query_dot;
+                            for (p, &d) in deltas[..=t].iter().enumerate() {
+                                let mut prod = 1.0_f32;
+                                for step in ((p + 1)..=t).rev() {
+                                    prod *= inputs[step].decay;
+                                }
+                                let q_dot = arithmetic.gdn_dot(inputs[p].key, inputs[t].query)?;
+                                value += (prod * q_dot) * d;
+                            }
+                            ref_out[t * width + r] = value * scale;
+                        }
+                        let row_slice = &mut ref_mat[r * width..(r + 1) * width];
+                        scale_slice_into(state, cum, row_slice);
+                        for (p, &d) in deltas[..count].iter().enumerate() {
                             let mut prod = 1.0_f32;
-                            for step in ((p + 1)..=t).rev() {
+                            for step in ((p + 1)..count).rev() {
                                 prod *= inputs[step].decay;
                             }
-                            let (_, k_dot) = arithmetic.gdn_dot_pair(
-                                inputs[p].key,
-                                inputs[t].query,
-                                inputs[t].key,
-                            )?;
-                            predicted += (prod * k_dot) * d;
+                            add_scaled_slice_in_place(row_slice, inputs[p].key, prod * d);
                         }
-                        deltas[t] = (inputs[t].value[r] - predicted) * inputs[t].beta;
                     }
-                    let row_slice = &mut ref_mat[r * width..(r + 1) * width];
-                    scale_slice_into(state, cum, row_slice);
-                    for (p, &d) in deltas[..count].iter().enumerate() {
-                        let mut prod = 1.0_f32;
-                        for step in ((p + 1)..count).rev() {
-                            prod *= inputs[step].decay;
-                        }
-                        add_scaled_slice_in_place(row_slice, inputs[p].key, prod * d);
+                    for (a, b) in actual_mat.iter().zip(&ref_mat) {
+                        assert_eq!(a.to_bits(), b.to_bits());
                     }
-                }
-                for (a, b) in actual_mat.iter().zip(&ref_mat) {
-                    assert_eq!(a.to_bits(), b.to_bits());
+                    for (a, b) in actual_out.iter().zip(&ref_out) {
+                        assert_eq!(a.to_bits(), b.to_bits());
+                    }
                 }
             }
         }
@@ -3845,6 +3852,146 @@ mod tests {
             output: f32_tensor("output", geometry.value_width(), embedding, 5),
         };
         (geometry, layer)
+    }
+
+    #[test]
+    fn singleton_state_only_decode_group_matches_defensive_rows_and_retries() -> Result<()> {
+        let arithmetic = Arithmetic::PinnedSwift;
+        for width in [4, 17, 128] {
+            let previous: Vec<_> = (0..width * width)
+                .map(|index| {
+                    f32::from(u8::try_from(index % 13).unwrap_or(0)).mul_add(0.03125, -0.25)
+                })
+                .collect();
+            let key = &previous[..width];
+            let mut value = previous[width..2 * width].to_vec();
+            let mut expected = previous.clone();
+            let mut actual = vec![f32::NAN; previous.len()];
+            let input = StateStepInput {
+                key,
+                value: &value,
+                decay: 0.875,
+                beta: 0.625,
+            };
+            super::super::step_recurrent_state_only_rows_single(
+                arithmetic,
+                &[input],
+                0,
+                width,
+                &previous,
+                &mut expected,
+            )?;
+            super::super::step_recurrent_state_only_head_pinned(
+                arithmetic,
+                &[input],
+                width,
+                &previous,
+                &mut actual,
+            )?;
+            assert!(
+                expected
+                    .iter()
+                    .zip(&actual)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+
+            value[width - 1] = f32::NAN;
+            let bad = StateStepInput {
+                key,
+                value: &value,
+                decay: 0.875,
+                beta: 0.625,
+            };
+            assert!(
+                super::super::step_recurrent_state_only_head_pinned(
+                    arithmetic,
+                    &[bad],
+                    width,
+                    &previous,
+                    &mut actual,
+                )
+                .is_err()
+            );
+            value[width - 1] = previous[2 * width - 1];
+            let input = StateStepInput {
+                key,
+                value: &value,
+                decay: 0.875,
+                beta: 0.625,
+            };
+            super::super::step_recurrent_state_only_head_pinned(
+                arithmetic,
+                &[input],
+                width,
+                &previous,
+                &mut actual,
+            )?;
+            assert!(
+                expected
+                    .iter()
+                    .zip(&actual)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_gdn_hadamard_heads_match_gathered_bits_with_token_stride() -> Result<()> {
+        let storage: Vec<_> = (0..8)
+            .map(|head| {
+                let mut tokens = vec![f32::NAN; 256];
+                for (index, value) in tokens[128..].iter_mut().enumerate() {
+                    *value = f32::from(i16::try_from((head * 128 + index) % 97).unwrap_or(0) - 48)
+                        * 0.03125;
+                }
+                tokens[128] = -0.0;
+                tokens
+            })
+            .collect();
+        let heads: [&[f32]; 8] = std::array::from_fn(|head| &storage[7 - head][128..]);
+        let gathered: Vec<_> = heads.into_iter().flatten().copied().collect();
+        let signs: Vec<_> = (0..1024)
+            .map(|i| if i % 3 == 0 { -1.0 } else { 1.0 })
+            .collect();
+        for signs in [None, Some(signs.as_slice())] {
+            let mut expected = vec![0.0; 1024];
+            let mut actual = vec![f32::NAN; 1024];
+            crate::kernels::hadamard_grouped_strided_block_into(
+                &gathered,
+                128,
+                signs,
+                0,
+                8,
+                1,
+                1,
+                128,
+                &mut expected,
+            )?;
+            crate::kernels::hadamard_borrowed_gdn_heads_into(heads, signs, &mut actual)?;
+            assert!(
+                expected
+                    .iter()
+                    .zip(&actual)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+        let mut actual = vec![-5.0; 1024];
+        let mut malformed = heads;
+        malformed[7] = &heads[7][..127];
+        assert!(
+            crate::kernels::hadamard_borrowed_gdn_heads_into(malformed, None, &mut actual).is_err()
+        );
+        assert!(
+            actual
+                .iter()
+                .all(|value| value.to_bits() == (-5.0_f32).to_bits())
+        );
+        malformed[7] = &storage[7][..128];
+        assert!(
+            crate::kernels::hadamard_borrowed_gdn_heads_into(malformed, None, &mut actual).is_err()
+        );
+        Ok(())
     }
 
     #[test]

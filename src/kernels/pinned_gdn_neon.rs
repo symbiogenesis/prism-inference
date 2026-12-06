@@ -16,6 +16,9 @@ use fearless_simd::{Neon, f32x4, prelude::*};
 
 use crate::Result;
 
+#[path = "pinned_gdn_temporal_neon.rs"]
+mod temporal;
+
 #[cfg(test)]
 #[path = "pinned_gdn_neon_tests.rs"]
 mod tests;
@@ -1692,6 +1695,32 @@ fn step_eight_rows_tokens_from_selected<const BLOCKS: usize>(
 ) -> bool {
     let width = states[0].len();
     let blocks = width / 16;
+    if inputs.len() > 1 {
+        let mut current = [[[f32x4::splat(neon, 0.0); 4]; BLOCKS]; 8];
+        let mut staged_out = [[0.0_f32; 8]; 64];
+        if !run_temporal_group(
+            neon,
+            previous,
+            &mut current,
+            inputs,
+            row,
+            |token, pair, dots| {
+                for (slot, dot) in staged_out[token][pair..pair + 2].iter_mut().zip(dots) {
+                    *slot = dot * scale;
+                }
+            },
+        ) {
+            return false;
+        }
+        for (state, row_blocks) in states.into_iter().zip(current.iter()) {
+            flush_blocks(state, row_blocks, blocks);
+        }
+        for (token, staged) in staged_out[..inputs.len()].iter().enumerate() {
+            let start = token * stride + row;
+            output[start..start + 8].copy_from_slice(staged);
+        }
+        return true;
+    }
     // Every update remains private until the group commits. Preserve all lane
     // predicates while reducing their combined mask once before publication.
     let mut finite_mask = f32x4::splat(neon, 0.0).is_finite();
@@ -1766,6 +1795,35 @@ fn step_eight_rows_tokens_from_selected<const BLOCKS: usize>(
     true
 }
 
+// All pairs remain unpublished until the group's complete success. Processing
+// independent rows across time does not reorder a row's arithmetic; defensive
+// replay still starts from the original group if any pair rejects.
+#[inline]
+fn run_temporal_group<const BLOCKS: usize, const ROWS: usize>(
+    neon: Neon,
+    previous: [&[f32]; ROWS],
+    current: &mut [[[f32x4<Neon>; 4]; BLOCKS]; ROWS],
+    inputs: &[super::ChunkTokenInput<'_>],
+    row: usize,
+    mut stage: impl FnMut(usize, usize, [f32; 2]),
+) -> bool {
+    for (pair, (previous, work)) in previous
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(current.as_chunks_mut::<2>().0)
+        .enumerate()
+    {
+        let pair = pair * 2;
+        if !temporal::run_pair(neon, *previous, work, inputs, row + pair, |token, dots| {
+            stage(token, pair, dots);
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Steps 4 GDN state rows in-place across `inputs.len()` tokens simultaneously,
 /// keeping all 4 state rows in registers/stack blocks across tokens and sharing
 /// `key` and `query` vector loads across the 4 rows at every token. Returns `false`
@@ -1797,6 +1855,9 @@ fn step_four_rows_tokens_in_place_blocks<const BLOCKS: usize>(
         return false;
     }
     let blocks = width / 16;
+    if inputs.len() > 1 {
+        return step_temporal_group_in_place::<BLOCKS, 4>(neon, states, inputs, row);
+    }
     // Every update remains private until the group commits. Preserve all lane
     // predicates while reducing their combined mask once before publication.
     let mut finite_mask = f32x4::splat(neon, 0.0).is_finite();
@@ -1927,6 +1988,9 @@ fn step_eight_rows_tokens_in_place_blocks<const BLOCKS: usize>(
         return false;
     }
     let blocks = width / 16;
+    if inputs.len() > 1 {
+        return step_temporal_group_in_place::<BLOCKS, 8>(neon, states, inputs, row);
+    }
     // Every update remains private until the group commits. Preserve all lane
     // predicates while reducing their combined mask once before publication.
     let mut finite_mask = f32x4::splat(neon, 0.0).is_finite();
@@ -1982,6 +2046,31 @@ fn step_eight_rows_tokens_in_place_blocks<const BLOCKS: usize>(
         return false;
     }
 
+    for (state, row_blocks) in states.into_iter().zip(current.iter()) {
+        flush_blocks(state, row_blocks, blocks);
+    }
+    true
+}
+
+#[inline]
+fn step_temporal_group_in_place<const BLOCKS: usize, const ROWS: usize>(
+    neon: Neon,
+    states: [&mut [f32]; ROWS],
+    inputs: &[super::ChunkTokenInput<'_>],
+    row: usize,
+) -> bool {
+    let blocks = states[0].len() / 16;
+    let mut current = [[[f32x4::splat(neon, 0.0); 4]; BLOCKS]; ROWS];
+    if !run_temporal_group(
+        neon,
+        states.each_ref().map(|state| &**state),
+        &mut current,
+        inputs,
+        row,
+        |_, _, _| {},
+    ) {
+        return false;
+    }
     for (state, row_blocks) in states.into_iter().zip(current.iter()) {
         flush_blocks(state, row_blocks, blocks);
     }

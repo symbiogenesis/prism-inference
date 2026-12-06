@@ -7748,6 +7748,25 @@ impl Evaluation<'_, '_, '_> {
                         recurrent_decay(alpha_ref[head], layer.time_bias[head], layer.decay[head])?;
                     let update = sigmoid(beta_ref[head]);
                     let row_stride = g.ssm_head;
+                    if matches!(arithmetic, Arithmetic::PinnedSwift) && row_stride >= 4 {
+                        // Share the exact state-only tiled/carry kernel. This
+                        // singleton performs one decay/dot pass and one update
+                        // pass over four rows, without a query dot or second
+                        // validation sweep over those completed rows.
+                        prefill::step_recurrent_state_only_head_pinned(
+                            arithmetic,
+                            &[crate::kernels::pinned_gdn::StateStepInput {
+                                key: k,
+                                value: v,
+                                decay,
+                                beta: update,
+                            }],
+                            row_stride,
+                            prev_state,
+                            state,
+                        )?;
+                        continue;
+                    }
                     for (row_idx, &value) in v.iter().enumerate() {
                         let prev_row =
                             &prev_state[row_idx * row_stride..(row_idx + 1) * row_stride];
@@ -7757,7 +7776,6 @@ impl Evaluation<'_, '_, '_> {
                             arithmetic.gdn_decay_and_dot_from(prev_row, state_row, k, decay)?;
                         let step_delta = (value - dot_k) * update;
                         arithmetic.gdn_add_scaled(state_row, k, step_delta)?;
-                        finite(state_row, "GDN state")?;
                     }
                 }
                 Ok(())
@@ -7922,26 +7940,16 @@ fn hadamard_grouped_block_from_heads(
     valid_signs: Option<&[f32]>,
     out_block: &mut [f32],
 ) -> Result<()> {
-    let mut block_in = [0.0_f32; 1024];
+    let mut heads: [&[f32]; 8] = [&[]; 8];
     let head_off = tok * 128;
-    for (h, dst) in block_in.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+    for (h, dst) in heads.iter_mut().enumerate() {
         let head_slice = finished_heads[block_idx * 8 + h]
             .get()
             .ok_or_else(|| invalid("missing completed GDN head for fused Hadamard"))?;
-        dst.copy_from_slice(&head_slice[head_off..head_off + 128]);
+        *dst = &head_slice[head_off..head_off + 128];
     }
     let block_signs = valid_signs.map(|s| &s[block_idx * 1024..(block_idx + 1) * 1024]);
-    crate::kernels::hadamard_grouped_strided_block_into(
-        &block_in,
-        128,
-        block_signs,
-        0,
-        8,
-        1,
-        1,
-        128,
-        out_block,
-    )
+    crate::kernels::hadamard_borrowed_gdn_heads_into(heads, block_signs, out_block)
 }
 
 impl Decoder for Qwen35 {

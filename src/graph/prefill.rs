@@ -3145,13 +3145,12 @@ fn step_recurrent_state_only_rows_single(
             };
             let step_delta = (v_val - dot_k) * input.beta;
             arithmetic.gdn_add_scaled(state_row, input.key, step_delta)?;
-            finite(state_row, "GDN state")?;
         }
     }
     Ok(())
 }
 
-fn step_recurrent_state_only_head_pinned(
+pub(super) fn step_recurrent_state_only_head_pinned(
     arithmetic: Arithmetic,
     step_inputs: &[StateStepInput<'_>],
     width: usize,

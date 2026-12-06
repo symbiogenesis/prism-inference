@@ -9,9 +9,10 @@ pub fn q8_max_abs(values: &[f32; 32]) -> Option<f32> {
     (bits < f32::INFINITY.to_bits()).then_some(f32::from_bits(bits))
 }
 
-/// Finds the signed largest magnitude of a `Q8_K` block, breaking ties by the
-/// earliest source position as in the scalar quantizer. All-zero inputs yield
-/// positive zero; nonfinite inputs are rejected before scale formation.
+/// Finds the signed largest magnitude of a `Q8_K` block.
+///
+/// The earliest source position wins ties, as in the scalar quantizer.
+/// All-zero inputs yield positive zero. Nonfinite inputs are rejected before scale formation.
 #[inline]
 #[must_use]
 pub fn q8k_signed_max(values: &[f32; 256]) -> Option<f32> {

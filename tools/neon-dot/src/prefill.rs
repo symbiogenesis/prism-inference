@@ -153,6 +153,7 @@ impl<'a, A, P> Tile<'a, A, P> {
 }
 
 /// Validated immutable PQ2 prefill tile, including optional I8MM panels.
+///
 /// Tile construction proves panel bytes, correction sums and scale bits once,
 /// rather than rechecking panel geometry for every eight-row dispatch.
 pub struct Pq2Prefill<'a> {

@@ -1137,6 +1137,19 @@ pub(super) fn lora_multi_a_f16(
         }
         *dst4 = sums;
     }
+    let (w_tail, r_tail) = if r_tail.len() >= 2 {
+        let (first_two, remaining_weights) = w_tail.split_at(2 * in_features);
+        let (first, second) = first_two.split_at(in_features);
+        let [[left], [right]] = dot_f16_f32_pair_tokens(neon, [first, second], [input]);
+        if !left.is_finite() || !right.is_finite() {
+            return Some(false);
+        }
+        let (pair, remaining_ranks) = r_tail.split_at_mut(2);
+        pair.copy_from_slice(&[left, right]);
+        (remaining_weights, remaining_ranks)
+    } else {
+        (w_tail, r_tail)
+    };
     for (a_row, dst) in w_tail.chunks_exact(in_features).zip(r_tail.iter_mut()) {
         let dot = dot_f16_f32_row(neon, a_row, input);
         if !dot.is_finite() {
@@ -1228,6 +1241,19 @@ pub(super) fn lora_multi_a_f32(
         }
         *dst4 = sums;
     }
+    let (w_tail, r_tail) = if r_tail.len() >= 2 {
+        let (first_two, remaining_weights) = w_tail.split_at(2 * in_features);
+        let (first, second) = first_two.split_at(in_features);
+        let [[left], [right]] = dot_f32_f32_pair_tokens(neon, [first, second], [input]);
+        if !left.is_finite() || !right.is_finite() {
+            return Some(false);
+        }
+        let (pair, remaining_ranks) = r_tail.split_at_mut(2);
+        pair.copy_from_slice(&[left, right]);
+        (remaining_weights, remaining_ranks)
+    } else {
+        (w_tail, r_tail)
+    };
     for (a_row, dst) in w_tail.chunks_exact(in_features).zip(r_tail.iter_mut()) {
         let dot = dot_f32_f32_row(neon, a_row, input);
         if !dot.is_finite() {
@@ -9795,7 +9821,7 @@ mod lora_multi_tests {
             return;
         }
         for in_features in [1_usize, 3, 4, 7, 11, 16, 29] {
-            for rank in [1_usize, 3, 4, 7, 16, 32] {
+            for rank in [1_usize, 2, 3, 4, 6, 7, 16, 32] {
                 let (a_f16, a_f32) = sample_lora_pair(rank, in_features, 7, rank);
                 for token_count in [1_usize, 3, 4, 7, 8, 16] {
                     let inputs = sample_lora_tokens(token_count, in_features, 11, 3);

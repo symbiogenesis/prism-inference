@@ -5660,7 +5660,19 @@ fn lora_multi_a_impl<W: MultiLoraScalarWeight, const USE_NEON: bool>(
     };
     let result = if a_weights.len() >= MULTI_A_PARALLEL_ELEM_THRESHOLD && parallelism.workers() > 1
     {
-        if rank.is_multiple_of(4) {
+        // A 16-rank adapter on eight workers otherwise occupies only four
+        // workers. Native two-row tails reuse the same input loads and exact
+        // reduction tree; keep the four-row grouping when the pairs would
+        // themselves have to be coalesced into larger worker chunks.
+        if rank >= 4
+            && rank.is_multiple_of(2)
+            && rank / 2 <= parallelism.workers()
+            && rank.div_ceil(4) < parallelism.workers()
+        {
+            parallelism.update_chunks(&mut ranks_out[..rank], 2, |base_unit, chunk| {
+                run_chunk(base_unit * 2, chunk)
+            })
+        } else if rank.is_multiple_of(4) {
             parallelism.update_chunks(&mut ranks_out[..rank], 4, |base_unit, chunk| {
                 run_chunk(base_unit * 4, chunk)
             })
@@ -8004,6 +8016,48 @@ mod tests {
             let mut par_out = vec![123.0_f32; 31];
             assert!(matvec_into(&tensor, &input, &mut par_out, &mut par_scratch).is_err());
             assert_eq!(par_out, empty);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lora_multi_a_decode_pairs_match_scalar_and_clear_late_failure() -> crate::Result<()> {
+        #[cfg(feature = "parallel-rows")]
+        let workers = [1, 4, 8];
+        #[cfg(not(feature = "parallel-rows"))]
+        let workers = [1];
+        let columns = 4099;
+        for rank in [16, 18] {
+            let input: Vec<f32> = (0..columns)
+                .map(|index| [0.0, -0.0, 0.25, -0.5, 1.0][index % 5])
+                .collect();
+            let mut a_f32: Vec<f32> = (0..rank * columns)
+                .map(|index| [-0.0, 0.5, 1.0, -0.25, 0.0][index % 5])
+                .collect();
+            let mut a_f16: Vec<u16> = a_f32.iter().copied().map(super::half_bits).collect();
+            let mut expected = Vec::new();
+            super::lora_multi_a_impl::<_, false>(
+                &a_f32, columns, &input, &mut expected, &super::RowParallelism::new(1)?,
+            )?;
+            let expected: Vec<u32> = expected.into_iter().map(f32::to_bits).collect();
+            for count in workers {
+                let parallelism = super::RowParallelism::new(count)?;
+                let mut actual = Vec::new();
+                super::lora_multi_a_f32(&a_f32, columns, &input, &mut actual, &parallelism)?;
+                assert!(actual.iter().map(|x| x.to_bits()).eq(expected.iter().copied()));
+                super::lora_multi_a_f16(&a_f16, columns, &input, &mut actual, &parallelism)?;
+                assert!(actual.iter().map(|x| x.to_bits()).eq(expected.iter().copied()));
+                let last = rank * columns - 1;
+                let (original_f32, original_f16) = (a_f32[last], a_f16[last]);
+                a_f32[last] = f32::INFINITY;
+                a_f16[last] = 0x7c00;
+                assert!(super::lora_multi_a_f32(&a_f32, columns, &input, &mut actual, &parallelism).is_err());
+                assert!(actual.is_empty());
+                assert!(super::lora_multi_a_f16(&a_f16, columns, &input, &mut actual, &parallelism).is_err());
+                assert!(actual.is_empty());
+                a_f32[last] = original_f32;
+                a_f16[last] = original_f16;
+            }
         }
         Ok(())
     }

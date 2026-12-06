@@ -148,15 +148,28 @@ pub(super) fn dot(
 
 /// Decode each centroid once for a prepared group (or causal pair). Keep the
 /// four ordered binary64 lanes independent for every query, just as `dot`.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "Use the scalar reference's separate binary64 products and additions and fixed reduction order."
-)]
 pub(super) fn dot_groups<const G: usize, const T: usize>(
     codes: &[u8],
     bits: u8,
     centroids: &[f32; 16],
     queries: [[&[f32; HEAD_DIM]; G]; T],
+) -> Result<[[f32; G]; T]> {
+    dot_groups_then(codes, bits, centroids, queries, Ok)
+}
+
+// Finish each group before checking the next group's rounded dots. Strided
+// pair scoring historically checks the scale of group zero before even
+// testing group one's raw dots. Sharing the decode must preserve that order.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "Use the scalar reference's separate binary64 products and additions and fixed reduction order."
+)]
+pub(super) fn dot_groups_then<const G: usize, const T: usize>(
+    codes: &[u8],
+    bits: u8,
+    centroids: &[f32; 16],
+    queries: [[&[f32; HEAD_DIM]; G]; T],
+    finish_group: impl Fn([f32; G]) -> Result<[f32; G]>,
 ) -> Result<[[f32; G]; T]> {
     let mut lanes = [[[0.0_f64; 4]; G]; T];
     for index in 0..HEAD_DIM {
@@ -172,6 +185,7 @@ pub(super) fn dot_groups<const G: usize, const T: usize>(
         for (dst, [a, b, c, d]) in group_out.iter_mut().zip(group_lanes) {
             *dst = checked_f32(((a + b) + c) + d)?;
         }
+        *group_out = finish_group(*group_out)?;
     }
     Ok(out)
 }

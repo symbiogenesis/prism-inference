@@ -639,9 +639,13 @@ impl<const G: usize> PreparedQueryPairScanner<'_, G> {
                     head_out[row_idx] = z1;
                 }
             } else {
-                let (raw0, raw1) = self.scalar_pair_dots(codes)?;
-                let scaled0 = scale_dots(raw0, scale)?;
-                let scaled1 = scale_dots(raw1, scale)?;
+                let [scaled0, scaled1] = scalar::dot_groups_then(
+                    codes,
+                    self.quantizer.identity.bits.bit_width(),
+                    self.quantizer.centroids(),
+                    self.queries,
+                    |dots| scale_dots(dots, scale),
+                )?;
                 for (head_out, score) in out0.iter_mut().zip(scaled0) {
                     head_out[row_idx] = score * attn_scales[0];
                 }

@@ -146,6 +146,36 @@ pub(super) fn dot(
     checked_f32(((lanes[0] + lanes[1]) + lanes[2]) + lanes[3])
 }
 
+/// Decode each centroid once for a prepared group (or causal pair). Keep the
+/// four ordered binary64 lanes independent for every query, just as `dot`.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "Use the scalar reference's separate binary64 products and additions and fixed reduction order."
+)]
+pub(super) fn dot_groups<const G: usize, const T: usize>(
+    codes: &[u8],
+    bits: u8,
+    centroids: &[f32; 16],
+    queries: [[&[f32; HEAD_DIM]; G]; T],
+) -> Result<[[f32; G]; T]> {
+    let mut lanes = [[[0.0_f64; 4]; G]; T];
+    for index in 0..HEAD_DIM {
+        let centroid = f64::from(centroids[read_code(codes, bits, index)]);
+        for (query_group, group_lanes) in queries.iter().zip(&mut lanes) {
+            for (query, query_lanes) in query_group.iter().zip(group_lanes) {
+                query_lanes[index % 4] += f64::from(query[index]) * centroid;
+            }
+        }
+    }
+    let mut out = [[0.0; G]; T];
+    for (group_out, group_lanes) in out.iter_mut().zip(lanes) {
+        for (dst, [a, b, c, d]) in group_out.iter_mut().zip(group_lanes) {
+            *dst = checked_f32(((a + b) + c) + d)?;
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn accumulate(
     codes: &[u8],
     bits: u8,

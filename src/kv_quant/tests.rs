@@ -130,6 +130,50 @@ fn record(bits: Bits, scale: f32) -> Vec<u8> {
 }
 
 #[test]
+fn scalar_paired_group_dot_shares_codes_without_changing_lane_order() -> Result<()> {
+    const GROUP: usize = 6;
+    for bits in [Bits::Three, Bits::Four] {
+        let codec = Quantizer::scalar(bits, 91);
+        let packed = record(bits, 0.75);
+        let codes = &packed[4..];
+        let queries: [[[f32; HEAD_DIM]; GROUP]; 2] = std::array::from_fn(|token| {
+            std::array::from_fn(|head| {
+                std::array::from_fn(|index| {
+                    let salt = (index + token * 17 + head * 31).to_le_bytes()[0];
+                    if salt.is_multiple_of(11) {
+                        -0.0
+                    } else if salt.is_multiple_of(7) {
+                        f32::from_bits(1)
+                    } else {
+                        (f32::from(salt) - 127.5) / 16.0
+                    }
+                })
+            })
+        });
+        let refs = queries.each_ref().map(|group| group.each_ref());
+        let actual = scalar::dot_groups(codes, bits.bit_width(), codec.centroids(), refs)?;
+        for (group, group_queries) in actual.iter().zip(refs) {
+            for (&dot, query) in group.iter().zip(group_queries) {
+                assert_eq!(
+                    dot.to_bits(),
+                    scalar::dot(codes, bits.bit_width(), codec.centroids(), query)?.to_bits(),
+                );
+            }
+        }
+        let mut bad = queries;
+        bad[1][GROUP - 1] = [f32::MAX; HEAD_DIM];
+        let earliest_centroid = vec![0_u8; codes.len()];
+        assert!(scalar::dot_groups(
+            &earliest_centroid,
+            bits.bit_width(),
+            codec.centroids(),
+            bad.each_ref().map(|group| group.each_ref()),
+        ).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn x1_value_scan_preserves_record_rounding_and_rejects_late_failure() -> Result<()> {
     for bits in [Bits::Three, Bits::Four] {
         for scalar_only in [false, true] {

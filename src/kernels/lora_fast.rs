@@ -287,18 +287,31 @@ fn dot_four_rows_general<W: FastLoraWeight>(
 ))]
 #[inline]
 fn lora_multi_b_pinned<W: FastLoraWeight, const R: usize>(
+    neon: Neon,
     b_weights: &[W],
     scale: f32,
     base_output: &[f32],
     correction: &mut [f32],
     mut dot_row: impl FnMut(&[W]) -> f32,
 ) -> bool {
-    for (b_row, (&base, dst)) in b_weights
-        .as_chunks::<R>()
-        .0
-        .iter()
-        .zip(base_output.iter().zip(correction.iter_mut()))
-    {
+    let scale4 = f32x4::splat(neon, scale);
+    let (rows, _) = b_weights.as_chunks::<R>();
+    let (quads, row_tail) = rows.as_chunks::<4>();
+    let (base_quads, base_tail) = base_output.as_chunks::<4>();
+    let (corr_quads, corr_tail) = correction.as_chunks_mut::<4>();
+    for ((rows4, base4), corr4) in quads.iter().zip(base_quads).zip(corr_quads) {
+        // Preserve each row's pinned dot reduction, but finish four independent
+        // row corrections with one FMA, finite check and store. The correction
+        // slice is provisional; the caller publishes only on complete success.
+        let dots = rows4.each_ref().map(|row| dot_row(row));
+        let updated = f32x4::from_slice(neon, &dots)
+            .mul_add_precise(scale4, f32x4::from_slice(neon, base4));
+        if !updated.is_finite().all_true() {
+            return false;
+        }
+        updated.store_slice(corr4);
+    }
+    for (b_row, (&base, dst)) in row_tail.iter().zip(base_tail.iter().zip(corr_tail)) {
         let dot = dot_row(b_row);
         let updated = dot.mul_add(scale, base);
         if !updated.is_finite() {
@@ -336,6 +349,7 @@ fn lora_multi_b_generic<W: FastLoraWeight>(
         4 => {
             let r0 = f32x4::from_slice(neon, ranks);
             return Some(lora_multi_b_pinned::<_, 4>(
+                neon,
                 b_weights,
                 scale,
                 base_output,
@@ -347,6 +361,7 @@ fn lora_multi_b_generic<W: FastLoraWeight>(
             let r0 = f32x4::from_slice(neon, &ranks[0..4]);
             let r1 = f32x4::from_slice(neon, &ranks[4..8]);
             return Some(lora_multi_b_pinned::<_, 8>(
+                neon,
                 b_weights,
                 scale,
                 base_output,
@@ -360,6 +375,7 @@ fn lora_multi_b_generic<W: FastLoraWeight>(
             let r2 = f32x4::from_slice(neon, &ranks[8..12]);
             let r3 = f32x4::from_slice(neon, &ranks[12..16]);
             return Some(lora_multi_b_pinned::<_, 16>(
+                neon,
                 b_weights,
                 scale,
                 base_output,
@@ -370,6 +386,7 @@ fn lora_multi_b_generic<W: FastLoraWeight>(
         32 => {
             let r = load_rank32(neon, ranks);
             return Some(lora_multi_b_pinned::<_, 32>(
+                neon,
                 b_weights,
                 scale,
                 base_output,
@@ -394,13 +411,14 @@ fn lora_multi_b_generic<W: FastLoraWeight>(
         let (r1, rest) = rest.split_at(rank);
         let (r2, r3) = rest.split_at(rank);
         let dots = dot_four_rows_general(neon, [r0, r1, r2, r3], ranks);
-        for ((dot, &base), dst) in dots.into_iter().zip(base4).zip(corr4.iter_mut()) {
-            let updated = dot.mul_add(scale, base);
-            if !updated.is_finite() {
-                return Some(false);
-            }
-            *dst = updated;
+        let updated = f32x4::from_slice(neon, &dots).mul_add_precise(
+            f32x4::splat(neon, scale),
+            f32x4::from_slice(neon, base4),
+        );
+        if !updated.is_finite().all_true() {
+            return Some(false);
         }
+        updated.store_slice(corr4);
     }
     for (b_row, (&base, dst)) in b_tail
         .chunks_exact(rank)
@@ -982,6 +1000,31 @@ mod tests {
                         "single-token f32 mismatch rank={rank} out_features={out_features} scale={scale}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn lora_multi_b_decode_quad_finish_preserves_zero_bits_and_late_rejection() {
+        for rank in [4, 8, 13, 16, 32] {
+            let weights = vec![0.0_f32; rank * 9];
+            let weights_half = vec![0_u16; rank * 9];
+            let input = vec![-0.0_f32; rank];
+            let mut base = [0.0_f32, -0.0, 1.0, -1.0, -0.0, 0.0, 2.0, -2.0, -0.0];
+            let mut actual = [f32::NAN; 9];
+            for scale in [0.0_f32, -0.0, -1.0, 1.0] {
+                let expected = base.map(|value| 0.0_f32.mul_add(scale, value).to_bits());
+                assert_eq!(lora_multi_b_f32(&weights, &input, scale, &base, &mut actual), Some(true));
+                assert_eq!(actual.map(f32::to_bits), expected);
+                assert_eq!(lora_multi_b_f16(&weights_half, &input, scale, &base, &mut actual), Some(true));
+                assert_eq!(actual.map(f32::to_bits), expected);
+            }
+            for row in [3, 7, 8] {
+                let original = base[row];
+                base[row] = f32::INFINITY;
+                assert_eq!(lora_multi_b_f32(&weights, &input, 1.0, &base, &mut actual), Some(false));
+                assert_eq!(lora_multi_b_f16(&weights_half, &input, 1.0, &base, &mut actual), Some(false));
+                base[row] = original;
             }
         }
     }

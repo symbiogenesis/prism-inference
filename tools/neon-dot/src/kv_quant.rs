@@ -1509,6 +1509,120 @@ pub fn quantize_pack(
     portable_quantize_pack(values, bits, centroids, packed)
 }
 
+// Normalized and rotated KV rows normally stay in this interval. Use a
+// conservative bound rather than trusting a caller's normalization arithmetic.
+const ORDERED_PACK_LIMIT: f32 = 32.0;
+
+/// Prepared decision boundaries for a bounded, strictly ordered codebook.
+///
+/// Adjacent centroids must lie in [-32, 32] with gaps of at least 1/64. For a
+/// coordinate in this interval, a distance is at most 64 and its binary32
+/// rounding error is at most 2^-18, far smaller than the gap. Outside the
+/// interval between adjacent centroids their rounded distances are therefore
+/// strictly ordered; inside it the lower distance is nondecreasing and the
+/// upper distance nonincreasing. This permits an exact monotone search for the
+/// first coordinate whose rounded distance to the upper centroid is strictly
+/// smaller. In particular, this is *not* a rounded mathematical midpoint.
+///
+/// Construction is const so callers with immutable codebooks can prepare this
+/// once. Encoding retains the ordinary distance rule and first-code ties;
+/// callers must use ordinary [`quantize_pack`] for rows outside the bound.
+pub struct BoundedOrderedQuantizer {
+    bits: u8,
+    thresholds: [f32; 16],
+}
+
+impl BoundedOrderedQuantizer {
+    /// Prepares exact rounded-distance thresholds, rejecting unsupported widths,
+    /// nonfinite, too-close, out-of-range or unordered active centroids.
+    #[must_use]
+    pub const fn new(bits: u8, centroids: &[f32; 16]) -> Option<Self> {
+        let levels = match bits {
+            3 => 8,
+            4 => 16,
+            _ => return None,
+        };
+        let mut thresholds = [-ORDERED_PACK_LIMIT; 16];
+        let mut index = 0;
+        while index < levels {
+            let centroid = centroids[index];
+            if !centroid.is_finite() || centroid.abs() > ORDERED_PACK_LIMIT {
+                return None;
+            }
+            if index != 0 {
+                let lower = centroids[index - 1];
+                if centroid - lower < 1.0 / 64.0 {
+                    return None;
+                }
+                thresholds[index] = first_strict_nearest(lower, centroid);
+            }
+            index += 1;
+        }
+        Some(Self { bits, thresholds })
+    }
+
+    /// Encodes a bounded 256-coordinate row. Returns `false` without changing
+    /// output for a nonfinite or out-of-range coordinate or a bad output extent.
+    #[must_use]
+    pub fn quantize_pack(&self, values: &[f32; DIMENSION], packed: &mut [u8]) -> bool {
+        if packed.len() != DIMENSION * usize::from(self.bits) / 8 {
+            return false;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return native::quantize_pack_thresholds(values, self.bits, &self.thresholds, packed);
+        }
+        if values
+            .iter()
+            .any(|value| !value.is_finite() || value.abs() > ORDERED_PACK_LIMIT)
+        {
+            return false;
+        }
+        let thresholds = &self.thresholds[1..1_usize << self.bits];
+        let unpacked = std::array::from_fn(|index| {
+            u8::try_from(thresholds.partition_point(|threshold| *threshold <= values[index]))
+                .unwrap_or(0)
+        });
+        portable_pack_codes(&unpacked, self.bits, packed);
+        true
+    }
+}
+
+const fn ordered_float_bits(value: f32) -> u32 {
+    let bits = value.to_bits();
+    if bits & 0x8000_0000 != 0 {
+        !bits
+    } else {
+        bits | 0x8000_0000
+    }
+}
+
+const fn float_from_ordered_bits(bits: u32) -> f32 {
+    f32::from_bits(if bits & 0x8000_0000 == 0 {
+        !bits
+    } else {
+        bits & 0x7fff_ffff
+    })
+}
+
+const fn first_strict_nearest(lower: f32, upper: f32) -> f32 {
+    // In [lower, upper], the two rounded distances are monotone in opposite
+    // directions. Search the actual binary32 domain (including subnormals),
+    // preserving strict comparison and the lower-code tie rule.
+    let mut left = ordered_float_bits(lower);
+    let mut right = ordered_float_bits(upper);
+    while left < right {
+        let middle = u32::midpoint(left, right);
+        let value = float_from_ordered_bits(middle);
+        if (value - upper).abs() < (value - lower).abs() {
+            right = middle;
+        } else {
+            left = middle + 1;
+        }
+    }
+    float_from_ordered_bits(left)
+}
+
 /// Unpacks 256 packed 3-bit or 4-bit codes (`96` or `128` bytes) into one byte per coordinate.
 ///
 /// Returns `false` without modifying `out` when `bits` or `packed.len()` is invalid.
@@ -6803,6 +6917,104 @@ mod native {
         (best_code0, best_code1)
     }
 
+    pub(super) fn quantize_pack_thresholds(
+        values: &[f32; DIMENSION],
+        bits: u8,
+        thresholds: &[f32; 16],
+        packed: &mut [u8],
+    ) -> bool {
+        if bits == 4 {
+            // SAFETY: caller detects NEON and validates the 128-byte output.
+            unsafe { quantize_pack_thresholds_neon::<4>(values, thresholds, packed) }
+        } else {
+            // SAFETY: caller detects NEON and validates the 96-byte output.
+            unsafe { quantize_pack_thresholds_neon::<3>(values, thresholds, packed) }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn threshold_codes<const BITS: u8>(
+        values: float32x4_t,
+        first: float32x4_t,
+        second_low: float32x4_t,
+        second_high: float32x4_t,
+        table4: uint8x16x4_t,
+        table3: uint8x16x2_t,
+        offsets: uint8x16_t,
+    ) -> uint32x4_t {
+        let half = vdupq_n_u32(1 << (BITS - 1));
+        let quarter = vdupq_n_u32(1 << (BITS - 2));
+        let high = vcgeq_f32(values, first);
+        let second = vbslq_f32(high, second_high, second_low);
+        let mut codes = vorrq_u32(
+            vandq_u32(high, half),
+            vandq_u32(vcgeq_f32(values, second), quarter),
+        );
+        let mul_04 = vdupq_n_u32(0x0404_0404);
+        if BITS == 4 {
+            let candidates = vorrq_u32(codes, vdupq_n_u32(2));
+            let thresholds = lookup_centroid::<4>(candidates, table4, table3, mul_04, offsets);
+            codes = vbslq_u32(vcgeq_f32(values, thresholds), candidates, codes);
+        }
+        let candidates = vorrq_u32(codes, vdupq_n_u32(1));
+        let thresholds = lookup_centroid::<BITS>(candidates, table4, table3, mul_04, offsets);
+        vbslq_u32(vcgeq_f32(values, thresholds), candidates, codes)
+    }
+
+    #[target_feature(enable = "neon")]
+    fn quantize_pack_thresholds_neon<const BITS: u8>(
+        values: &[f32; DIMENSION],
+        thresholds: &[f32; 16],
+        packed: &mut [u8],
+    ) -> bool {
+        let mut staged = [0_u8; DIMENSION / 2];
+        let table4 = codebook_bytes(thresholds);
+        let table3 = codebook_bytes_3(thresholds);
+        let offsets = tile_offsets();
+        let first = vdupq_n_f32(thresholds[1 << (BITS - 1)]);
+        let second_low = vdupq_n_f32(thresholds[1 << (BITS - 2)]);
+        let second_high = vdupq_n_f32(thresholds[3 << (BITS - 2)]);
+        let (shifts_lo, shifts_hi) = if BITS == 4 {
+            (&FOUR_BIT_PACK_SHIFTS_LO, &FOUR_BIT_PACK_SHIFTS_HI)
+        } else {
+            (&THREE_BIT_PACK_SHIFTS_LO, &THREE_BIT_PACK_SHIFTS_HI)
+        };
+        // SAFETY: both shift arrays contain four initialized values.
+        let sh_lo = unsafe { vld1q_s32(shifts_lo.as_ptr()) };
+        // SAFETY: both shift arrays contain four initialized values.
+        let sh_hi = unsafe { vld1q_s32(shifts_hi.as_ptr()) };
+        let limit = vdupq_n_f32(super::ORDERED_PACK_LIMIT);
+        let mut bounded = vdupq_n_u32(u32::MAX);
+        let byte_stride = usize::from(BITS);
+        for (index, block) in values.as_chunks::<8>().0.iter().enumerate() {
+            // SAFETY: each block contains eight initialized binary32 values.
+            let vals0 = unsafe { vld1q_f32(block.as_ptr()) };
+            // SAFETY: block[4..] contains the remaining four values.
+            let vals1 = unsafe { vld1q_f32(block[4..].as_ptr()) };
+            // Ordered <= rejects NaNs and infinities as well as finite values
+            // outside the proven interval, without a separate row scan.
+            bounded = vandq_u32(bounded, vcleq_f32(vabsq_f32(vals0), limit));
+            bounded = vandq_u32(bounded, vcleq_f32(vabsq_f32(vals1), limit));
+            let code0 = threshold_codes::<BITS>(
+                vals0, first, second_low, second_high, table4, table3, offsets,
+            );
+            let code1 = threshold_codes::<BITS>(
+                vals1, first, second_low, second_high, table4, table3, offsets,
+            );
+            let packed_word =
+                vaddvq_u32(vorrq_u32(vshlq_u32(code0, sh_lo), vshlq_u32(code1, sh_hi)));
+            let offset = index * byte_stride;
+            staged[offset..offset + byte_stride]
+                .copy_from_slice(&packed_word.to_le_bytes()[..byte_stride]);
+        }
+        if vminvq_u32(bounded) == 0 {
+            return false;
+        }
+        packed.copy_from_slice(&staged[..DIMENSION * usize::from(BITS) / 8]);
+        true
+    }
+
     #[target_feature(enable = "neon")]
     fn quantize_pack_neon<const BITS: u8>(
         values: &[f32; DIMENSION],
@@ -8401,6 +8613,66 @@ mod tests {
                 &mut out[..byte_len - 1],
             ));
         }
+    }
+
+    #[test]
+    fn bounded_ordered_pack_matches_exhaustive_rounded_distances() -> Result<(), &'static str> {
+        use super::{BoundedOrderedQuantizer, float_from_ordered_bits, ordered_float_bits};
+
+        let ordinary = codebook();
+        // Nonuniform gaps and a central symmetric pair exercise a rounded tie
+        // plateau considerably wider than the ULPs adjacent to zero.
+        let nonuniform = [
+            -2.7, -2.1, -1.6, -1.2, -0.9, -0.7, -0.4, -0.13, 0.13, 0.4, 0.7, 0.9, 1.2,
+            1.6, 2.1, 2.7,
+        ];
+        for centroids in [ordinary, nonuniform] {
+            for bits in [3, 4] {
+                let quantizer = BoundedOrderedQuantizer::new(bits, &centroids)
+                    .ok_or("well-spaced codebook")?;
+                let mut coordinates = vec![-32.0, 32.0, -0.0, 0.0, f32::from_bits(1)];
+                for &threshold in &quantizer.thresholds[1..1_usize << bits] {
+                    let ordered = ordered_float_bits(threshold);
+                    for delta in 0..=16 {
+                        coordinates.push(float_from_ordered_bits(ordered - delta));
+                        coordinates.push(float_from_ordered_bits(ordered + delta));
+                    }
+                }
+                // Sweep the proved interval independently of the thresholds.
+                coordinates.extend((-4096_i16..=4096).map(|value| f32::from(value) / 128.0));
+                let byte_len = DIMENSION * usize::from(bits) / 8;
+                let mut actual = vec![0xaa_u8; byte_len];
+                let mut expected = vec![0x55_u8; byte_len];
+                for chunk in coordinates.chunks(DIMENSION) {
+                    let mut row = [0.0; DIMENSION];
+                    row[..chunk.len()].copy_from_slice(chunk);
+                    assert!(quantizer.quantize_pack(&row, &mut actual));
+                    assert!(super::portable_quantize_pack(
+                        &row,
+                        bits,
+                        &centroids,
+                        &mut expected,
+                    ));
+                    assert_eq!(actual, expected);
+                }
+                let before = actual.clone();
+                for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 33.0, -33.0] {
+                    let mut row = [0.0; DIMENSION];
+                    row[DIMENSION - 1] = bad;
+                    assert!(!quantizer.quantize_pack(&row, &mut actual));
+                    assert_eq!(actual, before);
+                }
+                assert!(!quantizer.quantize_pack(&[0.0; DIMENSION], &mut actual[..byte_len - 1]));
+                assert_eq!(actual, before);
+            }
+        }
+        let mut too_close = ordinary;
+        too_close[1] = too_close[0];
+        assert!(BoundedOrderedQuantizer::new(4, &too_close).is_none());
+        let mut unordered = ordinary;
+        unordered.swap(0, 1);
+        assert!(BoundedOrderedQuantizer::new(4, &unordered).is_none());
+        Ok(())
     }
 
     fn verify_batched_group_and_pair<const G: usize>(bits: u8) -> Result<(), &'static str> {

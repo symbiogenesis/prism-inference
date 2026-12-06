@@ -20,6 +20,23 @@ mod fitted_scale;
 mod scalar;
 mod tables;
 
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc"
+))]
+const ORDERED_THREE: Option<bonsai_neon_dot::kv_quant::BoundedOrderedQuantizer> =
+    bonsai_neon_dot::kv_quant::BoundedOrderedQuantizer::new(3, &tables::THREE);
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc"
+))]
+const ORDERED_FOUR: Option<bonsai_neon_dot::kv_quant::BoundedOrderedQuantizer> =
+    bonsai_neon_dot::kv_quant::BoundedOrderedQuantizer::new(4, &tables::FOUR);
+
 #[cfg(test)]
 mod tests;
 
@@ -1436,7 +1453,12 @@ impl Quantizer {
             && centroids[..usize::from(levels)]
                 .iter()
                 .all(|&centroid| (scale * centroid).is_finite())
-            && bonsai_neon_dot::kv_quant::quantize_pack(&row, bit_width, centroids, codes);
+            && (match self.identity.bits {
+                Bits::Three => ORDERED_THREE,
+                Bits::Four => ORDERED_FOUR,
+            }
+            .is_some_and(|prepared| prepared.quantize_pack(&row, codes))
+                || bonsai_neon_dot::kv_quant::quantize_pack(&row, bit_width, centroids, codes));
         #[cfg(not(all(
             feature = "experimental-neon",
             target_arch = "aarch64",

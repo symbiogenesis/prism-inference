@@ -1,7 +1,8 @@
 //! Exact Q8 integer preparation after the caller's original scale selection.
 
-/// Quantizes 32 binary32 products to signed codes with the original rounding:
-/// ties-to-even when `PINNED`, ties away from zero otherwise. Returns the
+/// Quantizes 32 binary32 products to signed codes with the original rounding.
+///
+/// Uses ties-to-even when `PINNED`, ties away from zero otherwise. Returns the
 /// exact integer code sum. Rejects nonfinite products or inverse scales and
 /// any rounded code outside `-127..=127`.
 #[inline]

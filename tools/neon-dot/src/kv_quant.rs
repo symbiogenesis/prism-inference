@@ -1477,8 +1477,9 @@ pub fn rotate_provisional(
 
 /// Divides every coordinate by `scale` in binary64, rounding once to binary32.
 ///
-/// Portable and NEON implementations use IEEE-754 binary64 division followed by
-/// round-to-nearest narrowing. Returns `false` without changing `values` when
+/// The portable oracle uses IEEE-754 binary64 division followed by
+/// round-to-nearest narrowing. NEON uses equivalent correctly rounded binary32
+/// division, avoiding the intermediate widening. Returns `false` without changing `values` when
 /// `scale` is nonfinite or nonpositive, or any input/normalized element is nonfinite.
 #[must_use]
 pub fn normalize(values: &mut [f32; DIMENSION], scale: f32) -> bool {
@@ -2814,7 +2815,7 @@ mod native {
         float32x4_t, float32x4x4_t, float64x2_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x4_t,
         uint32x4_t, vabdq_f32, vabsq_f32, vaddq_f32, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32,
         vbslq_f32, vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcleq_f32, vcltq_f32, vcltq_u32,
-        vcombine_u16, vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f64,
+        vcombine_u16, vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f32, vdivq_f64,
         vdupq_laneq_f32, vdupq_laneq_f64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u32,
         vdupq_n_u64, vfmaq_f64, vget_high_u16, vget_low_f32, vget_low_u16, vgetq_lane_f64, vld1_u8,
         vld1q_f32, vld1q_f64, vld1q_s32, vld1q_u8, vld1q_u8_x2, vld1q_u8_x4, vld3q_u8, vld4q_f32,
@@ -6630,7 +6631,7 @@ mod native {
     #[target_feature(enable = "neon")]
     fn normalize_neon(values: &mut [f32; DIMENSION], scale: f32) -> bool {
         let mut staged = [0.0_f32; DIMENSION];
-        let scale_f64 = vdupq_n_f64(f64::from(scale));
+        let divisor = vdupq_n_f32(scale);
         let magnitude = vdupq_n_u32(0x7fff_ffff);
         let infinity = vdupq_n_u32(0x7f80_0000);
         let mut finite = vdupq_n_u32(u32::MAX);
@@ -6642,15 +6643,25 @@ mod native {
         {
             // SAFETY: src is a four-element array slice of initialized coordinates.
             let vec = unsafe { vld1q_f32(src.as_ptr()) };
-            let in_abs = vandq_u32(vreinterpretq_u32_f32(vec), magnitude);
-            finite = vandq_u32(finite, vcltq_u32(in_abs, infinity));
-            let low = vdivq_f64(vcvt_f64_f32(vget_low_f32(vec)), scale_f64);
-            let high = vdivq_f64(vcvt_high_f64_f32(vec), scale_f64);
-            let narrowed = vcvt_high_f32_f64(vcvt_f32_f64(low), high);
-            let out_abs = vandq_u32(vreinterpretq_u32_f32(narrowed), magnitude);
+            // Exact equivalence to the binary64 oracle in round-to-nearest:
+            // |x / scale| = (a / b) * 2^k, with positive integer binary32
+            // significands a,b < 2^24 (including subnormals). Any positive
+            // binary32 rounding midpoint m = c * 2^j has odd c < 2^25,
+            // including half-minimum-subnormal and overflow boundaries.
+            // The ratio q/m is (a * 2^(k-j))/(b*c). If k >= j its integer
+            // denominator is < 2^49. Otherwise, for q/m in [1/2,2], the
+            // denominator b*c*2^(j-k) is <= 2*a < 2^25. Thus a non-midpoint
+            // quotient differs from m by > 2^-49 relative, too far for
+            // binary64 rounding to land on m. A true midpoint is exactly
+            // representable in binary64. The finite binary32 quotient range
+            // also fits normal binary64, and division preserves signed zero.
+            let normalized = vdivq_f32(vec, divisor);
+            // A nonfinite numerator divided by an admitted finite positive
+            // scale cannot become finite; one result mask covers both.
+            let out_abs = vandq_u32(vreinterpretq_u32_f32(normalized), magnitude);
             finite = vandq_u32(finite, vcltq_u32(out_abs, infinity));
             // SAFETY: dst is a unique four-element slice of the staging buffer.
-            unsafe { vst1q_f32(dst.as_mut_ptr(), narrowed) };
+            unsafe { vst1q_f32(dst.as_mut_ptr(), normalized) };
         }
         if vminvq_u32(finite) == 0 {
             return false;
@@ -8565,6 +8576,52 @@ mod tests {
             verify_pair_bit_exact::<6>(bits)?;
         }
         Ok(())
+    }
+
+    fn assert_normalize_matches_f64(value: f32, scale: f32) {
+        let mut actual = [0.0; DIMENSION];
+        actual[0] = -0.0;
+        actual[DIMENSION - 3] = scale;
+        actual[DIMENSION - 2] = value;
+        actual[DIMENSION - 1] = -value;
+        let mut expected = actual;
+        assert_eq!(
+            super::normalize(&mut actual, scale),
+            super::portable_normalize(&mut expected, scale),
+            "value={:08x} scale={:08x}",
+            value.to_bits(),
+            scale.to_bits(),
+        );
+        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+    }
+
+    #[test]
+    fn native_normalization_division_matches_binary64_oracle_across_exponents() {
+        // Exact and near midpoint cases, subnormal operands/results,
+        // finite overflow, and late invalid input all use the same path.
+        let boundary_bits = [
+            0, 1, 2, 3, 0x007f_fffe, 0x007f_ffff, 0x0080_0000, 0x0080_0001,
+            0x3eff_ffff, 0x3f00_0000, 0x3f00_0001, 0x3f7f_ffff, 0x3f80_0000,
+            0x3f80_0001, 0x4000_0000, 0x7f7f_fffe, 0x7f7f_ffff,
+        ];
+        for bits in boundary_bits.into_iter().skip(1) {
+            let scale = f32::from_bits(bits);
+            for value_bits in boundary_bits {
+                assert_normalize_matches_f64(f32::from_bits(value_bits), scale);
+            }
+            for invalid in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+                assert_normalize_matches_f64(invalid, scale);
+            }
+        }
+        // Independent raw-bit operand pairs supplement the rounded boundaries.
+        let mut word = 0x2e3a_79d8_u32;
+        for _ in 0..2048 {
+            word = word.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let value = f32::from_bits(word & 0x7f7f_ffff);
+            word = word.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let scale = f32::from_bits((word & 0x7f7f_ffff).max(1));
+            assert_normalize_matches_f64(value, scale);
+        }
     }
 
     #[test]

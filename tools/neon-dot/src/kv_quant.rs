@@ -1572,6 +1572,12 @@ impl BoundedOrderedQuantizer {
         if std::arch::is_aarch64_feature_detected!("neon") {
             return native::quantize_pack_thresholds(values, self.bits, &self.thresholds, packed);
         }
+        self.quantize_pack_portable(values, packed)
+    }
+
+    // The caller validates the packed extent. Keep the bounded portable
+    // implementation available to the native tests as an independent path.
+    fn quantize_pack_portable(&self, values: &[f32; DIMENSION], packed: &mut [u8]) -> bool {
         if values
             .iter()
             .any(|value| !value.is_finite() || value.abs() > ORDERED_PACK_LIMIT)
@@ -8581,7 +8587,13 @@ mod tests {
             -2.7, -2.1, -1.6, -1.2, -0.9, -0.7, -0.4, -0.13, 0.13, 0.4, 0.7, 0.9, 1.2, 1.6, 2.1,
             2.7,
         ];
-        for centroids in [ordinary, nonuniform] {
+        let near_lower = std::array::from_fn(|index| {
+            -32.0 + f32::from(index.to_le_bytes()[0]) / 64.0
+        });
+        let near_upper = std::array::from_fn(|index| {
+            32.0 - f32::from(15 - index.to_le_bytes()[0]) / 64.0
+        });
+        for centroids in [ordinary, nonuniform, near_lower, near_upper] {
             for bits in [3, 4] {
                 let quantizer =
                     BoundedOrderedQuantizer::new(bits, &centroids).ok_or("well-spaced codebook")?;
@@ -8597,11 +8609,13 @@ mod tests {
                 coordinates.extend((-4096_i16..=4096).map(|value| f32::from(value) / 128.0));
                 let byte_len = DIMENSION * usize::from(bits) / 8;
                 let mut actual = vec![0xaa_u8; byte_len];
+                let mut bounded_portable = actual.clone();
                 let mut expected = vec![0x55_u8; byte_len];
                 for chunk in coordinates.chunks(DIMENSION) {
                     let mut row = [0.0; DIMENSION];
                     row[..chunk.len()].copy_from_slice(chunk);
                     assert!(quantizer.quantize_pack(&row, &mut actual));
+                    assert!(quantizer.quantize_pack_portable(&row, &mut bounded_portable));
                     assert!(super::portable_quantize_pack(
                         &row,
                         bits,
@@ -8609,13 +8623,16 @@ mod tests {
                         &mut expected,
                     ));
                     assert_eq!(actual, expected);
+                    assert_eq!(bounded_portable, expected);
                 }
                 let before = actual.clone();
                 for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 33.0, -33.0] {
                     let mut row = [0.0; DIMENSION];
                     row[DIMENSION - 1] = bad;
                     assert!(!quantizer.quantize_pack(&row, &mut actual));
+                    assert!(!quantizer.quantize_pack_portable(&row, &mut bounded_portable));
                     assert_eq!(actual, before);
+                    assert_eq!(bounded_portable, before);
                 }
                 assert!(!quantizer.quantize_pack(&[0.0; DIMENSION], &mut actual[..byte_len - 1]));
                 assert_eq!(actual, before);

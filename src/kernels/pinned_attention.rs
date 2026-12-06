@@ -1701,6 +1701,23 @@ mod tests {
     }
 
     #[test]
+    fn pinned_softmax_rejects_nonfinite_full_and_partial_groups_atomically() {
+        for len in 1..=9 {
+            for index in [0, len - 1] {
+                for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    let mut row = [0.25_f32; 9];
+                    row[index] = bad;
+                    let before = row.map(f32::to_bits);
+                    assert!(softmax(&mut row[..len]).is_err());
+                    assert_eq!(row.map(f32::to_bits), before);
+                    assert!(super::softmax_round_f16(&mut row[..len]).is_err());
+                    assert_eq!(row.map(f32::to_bits), before);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pinned_attention_softmax_matches_native_masked_physical_rows() -> crate::Result<()> {
         let capture: SoftmaxCapture = serde_json::from_str(include_str!(
             "../../tests/fixtures/swift-attention-softmax.json"

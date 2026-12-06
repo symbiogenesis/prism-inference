@@ -1793,17 +1793,9 @@ fn step_eight_rows_tokens_from_selected<const BLOCKS: usize>(
     // Every update remains private until the group commits. Preserve all lane
     // predicates while reducing their combined mask once before publication.
     let mut finite_mask = f32x4::splat(neon, 0.0).is_finite();
+    // A singleton's first decay reads immutable source directly, instead of
+    // gathering the undecayed matrix into scratch and rereading it.
     let mut current = [[[f32x4::splat(neon, 0.0); 4]; BLOCKS]; 8];
-    for (r, prev) in previous.iter().enumerate() {
-        for (b, prev_block) in prev.as_chunks::<16>().0.iter().enumerate() {
-            current[r][b] = [
-                f32x4::from_slice(neon, &prev_block[0..4]),
-                f32x4::from_slice(neon, &prev_block[4..8]),
-                f32x4::from_slice(neon, &prev_block[8..12]),
-                f32x4::from_slice(neon, &prev_block[12..16]),
-            ];
-        }
-    }
     // The multi-token case already completed above. A singleton needs only
     // one eight-row provisional output, not a maximum-size token tile.
     let mut staged_out = [0.0_f32; 8];
@@ -1813,17 +1805,18 @@ fn step_eight_rows_tokens_from_selected<const BLOCKS: usize>(
         // phase owns only sixteen FMA accumulators, leaving registers for the
         // shared inputs while the eight-row transaction remains private.
         let mut scales = [[0.0; 4]; 2];
-        for (group, (work, scales)) in current
+        for (group, ((work, previous), scales)) in current
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
+            .zip(previous.as_chunks::<4>().0)
             .zip(&mut scales)
             .enumerate()
         {
             let values = std::array::from_fn(|r| input.value[row + group * 4 + r]);
-            let Some(values) =
-                decay_four_rows_blocks(neon, work, input.key, input.decay, values, input.beta)
-            else {
+            let Some(values) = decay_four_rows_from_blocks(
+                neon, *previous, work, input.key, input.decay, values, input.beta,
+            ) else {
                 return false;
             };
             *scales = values;

@@ -163,12 +163,15 @@ fn scalar_paired_group_dot_shares_codes_without_changing_lane_order() -> Result<
         let mut bad = queries;
         bad[1][GROUP - 1] = [f32::MAX; HEAD_DIM];
         let earliest_centroid = vec![0_u8; codes.len()];
-        assert!(scalar::dot_groups(
-            &earliest_centroid,
-            bits.bit_width(),
-            codec.centroids(),
-            bad.each_ref().map(|group| group.each_ref()),
-        ).is_err());
+        assert!(
+            scalar::dot_groups(
+                &earliest_centroid,
+                bits.bit_width(),
+                codec.centroids(),
+                bad.each_ref().map(|group| group.each_ref()),
+            )
+            .is_err()
+        );
     }
     Ok(())
 }

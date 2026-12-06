@@ -6076,22 +6076,19 @@ mod native {
                     unsafe { vld1q_f32(outputs[head_start + h][chan_base + t * 4..].as_ptr()) }
                 })
             });
-            for (index, (&offset, weights)) in window
-                .code_offsets
-                .iter()
-                .zip(window.weighted)
-                .enumerate()
+            for (index, (&offset, weights)) in
+                window.code_offsets.iter().zip(window.weighted).enumerate()
             {
                 if let Some(next) = window.code_offsets.get(index + 2) {
                     prefetch_l1(window.packed_rows[next + byte_off..].as_ptr());
                 }
                 let start = offset + byte_off;
                 let slice = &window.packed_rows[start..start + strip_bytes];
-                let Some(tiles) = unpack_strip_tiles::<BITS, TILES>(slice, tables4, tables3)
-                else {
+                let Some(tiles) = unpack_strip_tiles::<BITS, TILES>(slice, tables4, tables3) else {
                     return false;
                 };
-                for (head_acc, &weight) in acc.iter_mut().zip(&weights[head_start..head_start + H]) {
+                for (head_acc, &weight) in acc.iter_mut().zip(&weights[head_start..head_start + H])
+                {
                     let scale_vec = vdupq_n_f32(weight);
                     for (sum, tile) in head_acc.iter_mut().zip(tiles) {
                         *sum = vaddq_f32(*sum, vmulq_f32(scale_vec, tile));
@@ -6131,18 +6128,10 @@ mod native {
     ) -> bool {
         if G <= 4 {
             return match G {
-                1 => accumulate_strided_strip_batch::<BITS, G, 4, 1>(
-                    window, 0, tables, outputs,
-                ),
-                2 => accumulate_strided_strip_batch::<BITS, G, 4, 2>(
-                    window, 0, tables, outputs,
-                ),
-                3 => accumulate_strided_strip_batch::<BITS, G, 4, 3>(
-                    window, 0, tables, outputs,
-                ),
-                _ => accumulate_strided_strip_batch::<BITS, G, 4, 4>(
-                    window, 0, tables, outputs,
-                ),
+                1 => accumulate_strided_strip_batch::<BITS, G, 4, 1>(window, 0, tables, outputs),
+                2 => accumulate_strided_strip_batch::<BITS, G, 4, 2>(window, 0, tables, outputs),
+                3 => accumulate_strided_strip_batch::<BITS, G, 4, 3>(window, 0, tables, outputs),
+                _ => accumulate_strided_strip_batch::<BITS, G, 4, 4>(window, 0, tables, outputs),
             };
         }
         let mut head_start = 0_usize;
@@ -6498,7 +6487,11 @@ mod native {
                     // private if a malformed row appears in a later window.
                     let p0 = score_rows0.map(|scores| scores[token] * scale);
                     let p1 = score_rows1.map(|scores| scores[token] * scale);
-                    if p0.iter().chain(p1.iter()).any(|product| !product.is_finite()) {
+                    if p0
+                        .iter()
+                        .chain(p1.iter())
+                        .any(|product| !product.is_finite())
+                    {
                         return false;
                     }
                     // Preserve both tokens' causal row order while dropping
@@ -6947,10 +6940,22 @@ mod native {
             bounded = vandq_u32(bounded, vcleq_f32(vabsq_f32(vals0), limit));
             bounded = vandq_u32(bounded, vcleq_f32(vabsq_f32(vals1), limit));
             let code0 = threshold_codes::<BITS>(
-                vals0, first, second_low, second_high, table4, table3, offsets,
+                vals0,
+                first,
+                second_low,
+                second_high,
+                table4,
+                table3,
+                offsets,
             );
             let code1 = threshold_codes::<BITS>(
-                vals1, first, second_low, second_high, table4, table3, offsets,
+                vals1,
+                first,
+                second_low,
+                second_high,
+                table4,
+                table3,
+                offsets,
             );
             let packed_word =
                 vaddvq_u32(vorrq_u32(vshlq_u32(code0, sh_lo), vshlq_u32(code1, sh_hi)));
@@ -8573,13 +8578,13 @@ mod tests {
         // Nonuniform gaps and a central symmetric pair exercise a rounded tie
         // plateau considerably wider than the ULPs adjacent to zero.
         let nonuniform = [
-            -2.7, -2.1, -1.6, -1.2, -0.9, -0.7, -0.4, -0.13, 0.13, 0.4, 0.7, 0.9, 1.2,
-            1.6, 2.1, 2.7,
+            -2.7, -2.1, -1.6, -1.2, -0.9, -0.7, -0.4, -0.13, 0.13, 0.4, 0.7, 0.9, 1.2, 1.6, 2.1,
+            2.7,
         ];
         for centroids in [ordinary, nonuniform] {
             for bits in [3, 4] {
-                let quantizer = BoundedOrderedQuantizer::new(bits, &centroids)
-                    .ok_or("well-spaced codebook")?;
+                let quantizer =
+                    BoundedOrderedQuantizer::new(bits, &centroids).ok_or("well-spaced codebook")?;
                 let mut coordinates = vec![-32.0, 32.0, -0.0, 0.0, f32::from_bits(1)];
                 for &threshold in &quantizer.thresholds[1..1_usize << bits] {
                     let ordered = ordered_float_bits(threshold);

@@ -8072,23 +8072,43 @@ mod tests {
             let mut a_f16: Vec<u16> = a_f32.iter().copied().map(super::half_bits).collect();
             let mut expected = Vec::new();
             super::lora_multi_a_impl::<_, false>(
-                &a_f32, columns, &input, &mut expected, &super::RowParallelism::new(1)?,
+                &a_f32,
+                columns,
+                &input,
+                &mut expected,
+                &super::RowParallelism::new(1)?,
             )?;
             let expected: Vec<u32> = expected.into_iter().map(f32::to_bits).collect();
             for count in workers {
                 let parallelism = super::RowParallelism::new(count)?;
                 let mut actual = Vec::new();
                 super::lora_multi_a_f32(&a_f32, columns, &input, &mut actual, &parallelism)?;
-                assert!(actual.iter().map(|x| x.to_bits()).eq(expected.iter().copied()));
+                assert!(
+                    actual
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .eq(expected.iter().copied())
+                );
                 super::lora_multi_a_f16(&a_f16, columns, &input, &mut actual, &parallelism)?;
-                assert!(actual.iter().map(|x| x.to_bits()).eq(expected.iter().copied()));
+                assert!(
+                    actual
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .eq(expected.iter().copied())
+                );
                 let last = rank * columns - 1;
                 let (original_f32, original_f16) = (a_f32[last], a_f16[last]);
                 a_f32[last] = f32::INFINITY;
                 a_f16[last] = 0x7c00;
-                assert!(super::lora_multi_a_f32(&a_f32, columns, &input, &mut actual, &parallelism).is_err());
+                assert!(
+                    super::lora_multi_a_f32(&a_f32, columns, &input, &mut actual, &parallelism)
+                        .is_err()
+                );
                 assert!(actual.is_empty());
-                assert!(super::lora_multi_a_f16(&a_f16, columns, &input, &mut actual, &parallelism).is_err());
+                assert!(
+                    super::lora_multi_a_f16(&a_f16, columns, &input, &mut actual, &parallelism)
+                        .is_err()
+                );
                 assert!(actual.is_empty());
                 a_f32[last] = original_f32;
                 a_f16[last] = original_f16;

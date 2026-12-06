@@ -304,8 +304,8 @@ fn lora_multi_b_pinned<W: FastLoraWeight, const R: usize>(
         // row corrections with one FMA, finite check and store. The correction
         // slice is provisional; the caller publishes only on complete success.
         let dots = rows4.each_ref().map(|row| dot_row(row));
-        let updated = f32x4::from_slice(neon, &dots)
-            .mul_add_precise(scale4, f32x4::from_slice(neon, base4));
+        let updated =
+            f32x4::from_slice(neon, &dots).mul_add_precise(scale4, f32x4::from_slice(neon, base4));
         if !updated.is_finite().all_true() {
             return false;
         }
@@ -411,10 +411,8 @@ fn lora_multi_b_generic<W: FastLoraWeight>(
         let (r1, rest) = rest.split_at(rank);
         let (r2, r3) = rest.split_at(rank);
         let dots = dot_four_rows_general(neon, [r0, r1, r2, r3], ranks);
-        let updated = f32x4::from_slice(neon, &dots).mul_add_precise(
-            f32x4::splat(neon, scale),
-            f32x4::from_slice(neon, base4),
-        );
+        let updated = f32x4::from_slice(neon, &dots)
+            .mul_add_precise(f32x4::splat(neon, scale), f32x4::from_slice(neon, base4));
         if !updated.is_finite().all_true() {
             return Some(false);
         }
@@ -1014,16 +1012,28 @@ mod tests {
             let mut actual = [f32::NAN; 9];
             for scale in [0.0_f32, -0.0, -1.0, 1.0] {
                 let expected = base.map(|value| 0.0_f32.mul_add(scale, value).to_bits());
-                assert_eq!(lora_multi_b_f32(&weights, &input, scale, &base, &mut actual), Some(true));
+                assert_eq!(
+                    lora_multi_b_f32(&weights, &input, scale, &base, &mut actual),
+                    Some(true)
+                );
                 assert_eq!(actual.map(f32::to_bits), expected);
-                assert_eq!(lora_multi_b_f16(&weights_half, &input, scale, &base, &mut actual), Some(true));
+                assert_eq!(
+                    lora_multi_b_f16(&weights_half, &input, scale, &base, &mut actual),
+                    Some(true)
+                );
                 assert_eq!(actual.map(f32::to_bits), expected);
             }
             for row in [3, 7, 8] {
                 let original = base[row];
                 base[row] = f32::INFINITY;
-                assert_eq!(lora_multi_b_f32(&weights, &input, 1.0, &base, &mut actual), Some(false));
-                assert_eq!(lora_multi_b_f16(&weights_half, &input, 1.0, &base, &mut actual), Some(false));
+                assert_eq!(
+                    lora_multi_b_f32(&weights, &input, 1.0, &base, &mut actual),
+                    Some(false)
+                );
+                assert_eq!(
+                    lora_multi_b_f16(&weights_half, &input, 1.0, &base, &mut actual),
+                    Some(false)
+                );
                 base[row] = original;
             }
         }

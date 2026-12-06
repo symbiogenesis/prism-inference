@@ -56,7 +56,10 @@ pub(crate) fn candidate_lane_mask<const VALIDATE: bool>(values: &[f32; 16], thre
         reason = "Portable signature matches the dynamically selected NEON implementation."
     )
 )]
-pub(super) fn candidate_lane_mask64<const VALIDATE: bool>(values: &[f32; 64], threshold: f32) -> u64 {
+pub(super) fn candidate_lane_mask64<const VALIDATE: bool>(
+    values: &[f32; 64],
+    threshold: f32,
+) -> u64 {
     #[cfg(all(
         feature = "experimental-neon",
         target_arch = "aarch64",
@@ -79,7 +82,10 @@ pub(super) fn candidate_lane_mask64<const VALIDATE: bool>(values: &[f32; 64], th
     target_feature = "neon"
 ))]
 #[inline]
-fn neon_candidate_lane_mask64<const VALIDATE: bool>(values: &[f32; 64], threshold: f32) -> Option<u64> {
+fn neon_candidate_lane_mask64<const VALIDATE: bool>(
+    values: &[f32; 64],
+    threshold: f32,
+) -> Option<u64> {
     use fearless_simd::{f32x4, prelude::*};
 
     let neon = fearless_simd::Level::baseline().as_neon()?;
@@ -90,7 +96,9 @@ fn neon_candidate_lane_mask64<const VALIDATE: bool>(values: &[f32; 64], threshol
         let v1 = f32x4::from_slice(neon, &block[4..8]);
         let v2 = f32x4::from_slice(neon, &block[8..12]);
         let v3 = f32x4::from_slice(neon, &block[12..]);
-        if VALIDATE && !(v0.is_finite() & v1.is_finite() & v2.is_finite() & v3.is_finite()).all_true() {
+        if VALIDATE
+            && !(v0.is_finite() & v1.is_finite() & v2.is_finite() & v3.is_finite()).all_true()
+        {
             // The caller checks each original value in order and clears the
             // heap before returning its first invalid-logit error.
             return Some(u64::MAX);

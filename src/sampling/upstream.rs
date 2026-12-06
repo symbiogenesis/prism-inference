@@ -707,7 +707,8 @@ fn select_top_k_logits<const VALIDATE: bool>(
     let (blocks, remainder) = tail.as_chunks::<64>();
     for (block_index, block) in blocks.iter().enumerate() {
         let base = keep + block_index * 64;
-        let mut lanes = super::selection::candidate_lane_mask64::<VALIDATE>(block, backing[0].logit);
+        let mut lanes =
+            super::selection::candidate_lane_mask64::<VALIDATE>(block, backing[0].logit);
         let first_adjustment = adjustment_index;
         while adjustment_index < adjusted.len() && adjusted[adjustment_index].0 < base + 64 {
             lanes |= 1_u64 << (adjusted[adjustment_index].0 - base);
@@ -1479,13 +1480,24 @@ mod tests {
         let keep = 20;
         for tail in [0, 1, 15, 31, 63] {
             let mut raw = vec![-0.0_f32; keep + 128 + tail];
-            let adjusted = [(keep - 1, 2.0), (keep + 63, 3.0), (keep + 64, 3.0), (keep + 127, 4.0)];
+            let adjusted = [
+                (keep - 1, 2.0),
+                (keep + 63, 3.0),
+                (keep + 64, 3.0),
+                (keep + 127, 4.0),
+            ];
             raw[keep] = 1.0;
             raw[keep + 126] = 4.0;
             let mut reference = raw
                 .iter()
                 .enumerate()
-                .map(|(id, &logit)| Ok(Candidate { id: i32::try_from(id)?, logit, probability: 0.0 }))
+                .map(|(id, &logit)| {
+                    Ok(Candidate {
+                        id: i32::try_from(id)?,
+                        logit,
+                        probability: 0.0,
+                    })
+                })
                 .collect::<Result<Vec<_>>>()?;
             for &(index, logit) in &adjusted {
                 reference[index].logit = logit;

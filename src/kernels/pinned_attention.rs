@@ -1673,14 +1673,22 @@ mod tests {
                 softmax(&mut actual)?;
                 assert_eq!(
                     actual.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
-                    expected.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                    expected
+                        .iter()
+                        .copied()
+                        .map(f32::to_bits)
+                        .collect::<Vec<_>>(),
                 );
                 super::super::round_f16_slice(&mut expected);
                 let mut actual = source.to_vec();
                 super::softmax_round_f16(&mut actual)?;
                 assert_eq!(
                     actual.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
-                    expected.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                    expected
+                        .iter()
+                        .copied()
+                        .map(f32::to_bits)
+                        .collect::<Vec<_>>(),
                 );
             }
         }

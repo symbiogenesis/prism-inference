@@ -1104,26 +1104,23 @@ fn softmax_exp_inverse_neon(neon: fearless_simd::Neon, scores: &mut [f32], maxim
             neon,
             f32x4::from_slice(neon, chunk) - max_vec,
         );
-        let arr = exp.to_array();
         exp.store_slice(chunk);
-        total += f64::from((arr[0] + arr[1]) + (arr[2] + arr[3]));
+        // The pinned NEON reduction (vaddvq_f32) uses FADDP's
+        // (0 + 1) + (2 + 3) tree. Keep group totals in binary32,
+        // accumulating those totals in the original binary64 order.
+        total += f64::from(exp.reduce_sum());
     }
-    if let [score] = tail {
-        *score = super::pinned_activations::vector_exp(*score - maximum);
-        total += f64::from(*score);
-    } else if !tail.is_empty() {
-        // The pinned physical row has masked lanes in the final group. For
-        // two or three live lanes, compute their exponentials together rather
-        // than repeating the vector polynomial through the scalar helper.
+    if !tail.is_empty() {
+        // Run one native vector polynomial even for a one-lane tail. The
+        // physical masked lanes contribute exact zeros in the same tree.
         let mut padded = [f32::NEG_INFINITY; 4];
         padded[..tail.len()].copy_from_slice(tail);
         let group = super::pinned_activations::vector_exp_x4(
             neon,
             f32x4::from_slice(neon, &padded) - max_vec,
-        )
-        .to_array();
-        tail.copy_from_slice(&group[..tail.len()]);
-        total += f64::from((group[0] + group[1]) + (group[2] + group[3]));
+        );
+        tail.copy_from_slice(&group.to_array()[..tail.len()]);
+        total += f64::from(group.reduce_sum());
     }
     (1.0_f64 / total) as f32
 }
@@ -1306,6 +1303,20 @@ pub(crate) fn softmax_pack_f16<const HEADS: usize>(
         return Err(invalid(
             "invalid pinned softmax packed geometry or nonfinite scores",
         ));
+    }
+    if let [only] = packed {
+        if scores.iter().any(|row| !row[0].is_finite()) {
+            return Err(invalid(
+                "invalid pinned softmax packed geometry or nonfinite scores",
+            ));
+        }
+        // Check all heads before writing any score or packed probability;
+        // the sole live key's causal softmax is exactly one in F32 and F16.
+        for row in &mut scores {
+            row[0] = 1.0;
+        }
+        only.fill(0x3c00);
+        return Ok(());
     }
     #[cfg(all(
         feature = "experimental-neon",
@@ -1515,6 +1526,30 @@ mod tests {
         valid_keys: usize,
         input_bits: Vec<u32>,
         native_bits: Vec<u32>,
+    }
+
+    #[test]
+    fn packed_singleton_softmax_validates_every_head_before_publishing() -> crate::Result<()> {
+        let mut first = [-0.0];
+        let mut second = [f32::MAX];
+        let mut third = [f32::NAN];
+        let mut packed = [[0x1234; 3]];
+        assert!(super::softmax_pack_f16(
+            [&mut first, &mut second, &mut third],
+            &mut packed,
+        )
+        .is_err());
+        assert_eq!(first[0].to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(second[0].to_bits(), f32::MAX.to_bits());
+        assert!(third[0].is_nan());
+        assert_eq!(packed, [[0x1234; 3]]);
+        third[0] = -f32::MAX;
+        super::softmax_pack_f16([&mut first, &mut second, &mut third], &mut packed)?;
+        assert_eq!(packed, [[0x3c00; 3]]);
+        for row in [first, second, third] {
+            assert_eq!(row[0].to_bits(), 1.0_f32.to_bits());
+        }
+        Ok(())
     }
 
     #[test]

@@ -1790,6 +1790,12 @@ fn step_eight_rows_tokens_from_selected<const BLOCKS: usize>(
         }
         return true;
     }
+    let Some(input) = inputs.first() else {
+        for (state, source) in states.into_iter().zip(previous) {
+            state.copy_from_slice(source);
+        }
+        return true;
+    };
     // Every update remains private until the group commits. Preserve all lane
     // predicates while reducing their combined mask once before publication.
     let mut finite_mask = f32x4::splat(neon, 0.0).is_finite();
@@ -1800,53 +1806,51 @@ fn step_eight_rows_tokens_from_selected<const BLOCKS: usize>(
     // one eight-row provisional output, not a maximum-size token tile.
     let mut staged_out = [0.0_f32; 8];
 
-    if let Some(input) = inputs.first() {
-        // Keep all eight key dots ahead of every update. Each arithmetic
-        // phase owns only sixteen FMA accumulators, leaving registers for the
-        // shared inputs while the eight-row transaction remains private.
-        let mut scales = [[0.0; 4]; 2];
-        for (group, ((work, previous), scales)) in current
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(previous.as_chunks::<4>().0)
-            .zip(&mut scales)
-            .enumerate()
-        {
-            let values = std::array::from_fn(|r| input.value[row + group * 4 + r]);
-            let Some(values) = decay_four_rows_from_blocks(
-                neon,
-                *previous,
-                work,
-                input.key,
-                input.decay,
-                values,
-                input.beta,
-            ) else {
-                return false;
-            };
-            *scales = values;
-        }
-        for (group, (work, scales)) in current
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(scales)
-            .enumerate()
-        {
-            let Some(values) = update_four_rows_blocks_masked(
-                neon,
-                work,
-                input.key,
-                input.query,
-                scales,
-                &mut finite_mask,
-            ) else {
-                return false;
-            };
-            for (r, value) in values.into_iter().enumerate() {
-                staged_out[group * 4 + r] = value * scale;
-            }
+    // Keep all eight key dots ahead of every update. Each arithmetic
+    // phase owns only sixteen FMA accumulators, leaving registers for the
+    // shared inputs while the eight-row transaction remains private.
+    let mut scales = [[0.0; 4]; 2];
+    for (group, ((work, previous), scales)) in current
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(previous.as_chunks::<4>().0)
+        .zip(&mut scales)
+        .enumerate()
+    {
+        let values = std::array::from_fn(|r| input.value[row + group * 4 + r]);
+        let Some(values) = decay_four_rows_from_blocks(
+            neon,
+            *previous,
+            work,
+            input.key,
+            input.decay,
+            values,
+            input.beta,
+        ) else {
+            return false;
+        };
+        *scales = values;
+    }
+    for (group, (work, scales)) in current
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(scales)
+        .enumerate()
+    {
+        let Some(values) = update_four_rows_blocks_masked(
+            neon,
+            work,
+            input.key,
+            input.query,
+            scales,
+            &mut finite_mask,
+        ) else {
+            return false;
+        };
+        for (r, value) in values.into_iter().enumerate() {
+            staged_out[group * 4 + r] = value * scale;
         }
     }
 
@@ -1857,9 +1861,7 @@ fn step_eight_rows_tokens_from_selected<const BLOCKS: usize>(
     for (state, row_blocks) in states.into_iter().zip(current.iter()) {
         flush_blocks(state, row_blocks, blocks);
     }
-    if !inputs.is_empty() {
-        output[row..row + 8].copy_from_slice(&staged_out);
-    }
+    output[row..row + 8].copy_from_slice(&staged_out);
     true
 }
 
@@ -2489,21 +2491,25 @@ mod two_row_provisional_tests {
                 decay: 0.875,
                 beta: 0.625,
             };
-            if let Some(res) =
-                try_step_head_provisional(&previous, &mut head_state, input, 0.125, &mut head_out)
-            {
-                res?;
-                for r in 0..8 {
-                    assert_eq!(head_out[r].to_bits(), (exp_vals[r] * 0.125).to_bits());
-                }
-                assert_eq!(
-                    head_state.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    expected_state
-                        .iter()
-                        .map(|v| v.to_bits())
-                        .collect::<Vec<_>>()
-                );
+            let head_result =
+                try_step_head_provisional(&previous, &mut head_state, input, 0.125, &mut head_out);
+            if !matches!(width, 128 | 256) {
+                assert!(head_result.is_none());
+                assert!(head_state.iter().all(|value| value.is_nan()));
+                assert_eq!(head_out.map(f32::to_bits), [0; 8]);
+                continue;
             }
+            head_result.ok_or_else(|| crate::invalid("expected provisional head"))??;
+            for r in 0..8 {
+                assert_eq!(head_out[r].to_bits(), (exp_vals[r] * 0.125).to_bits());
+            }
+            assert_eq!(
+                head_state.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected_state
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
 
             // A nonfinite row in the second group must preserve the first
             // group's outputs and leave the failing group's outputs untouched.

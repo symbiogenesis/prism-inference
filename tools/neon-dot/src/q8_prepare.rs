@@ -1,5 +1,50 @@
 //! Exact Q8 integer preparation after the caller's original scale selection.
 
+/// Returns the exact nonnegative binary32 magnitude maximum of a Q8 block.
+/// Rejects infinities and every NaN payload, including in the last lane.
+#[inline]
+#[must_use]
+pub fn q8_max_abs(values: &[f32; 32]) -> Option<f32> {
+    let bits = max_magnitude_bits(values.as_chunks::<16>().0);
+    (bits < f32::INFINITY.to_bits()).then(|| f32::from_bits(bits))
+}
+
+/// Finds the signed largest magnitude of a Q8_K block, breaking ties by the
+/// earliest source position as in the scalar quantizer. All-zero inputs yield
+/// positive zero; nonfinite inputs are rejected before scale formation.
+#[inline]
+#[must_use]
+pub fn q8k_signed_max(values: &[f32; 256]) -> Option<f32> {
+    let quarters = values.as_chunks::<64>().0;
+    let maxima: [u32; 4] =
+        std::array::from_fn(|i| max_magnitude_bits(quarters[i].as_chunks::<16>().0));
+    let maximum = maxima.into_iter().max()?;
+    if maximum >= f32::INFINITY.to_bits() {
+        return None;
+    }
+    if maximum == 0 {
+        return Some(0.0);
+    }
+    // Only the first quarter containing the global maximum can contribute
+    // its original sign. At most 64 source words are searched in order.
+    let quarter = maxima.iter().position(|&bits| bits == maximum)?;
+    quarters[quarter]
+        .iter()
+        .copied()
+        .find(|value| value.to_bits() & 0x7fff_ffff == maximum)
+}
+
+#[inline]
+fn max_magnitude_bits(values: &[[f32; 16]]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        native::max_bits(values)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        values.iter().flatten().map(|value| value.to_bits() & 0x7fff_ffff).max().unwrap_or(0)
+    }
+}
 /// Quantizes 32 binary32 products to signed codes with the original rounding.
 ///
 /// Uses ties-to-even when `PINNED`, ties away from zero otherwise. Returns the
@@ -61,6 +106,31 @@ mod native {
         vmovn_s16, vmovn_s32, vmulq_f32, vreinterpretq_u32_f32, vst1q_s8,
     };
 
+    #[inline]
+    pub(super) fn max_bits(values: &[[f32; 16]]) -> u32 {
+        // SAFETY: NEON is mandatory on AArch64; every group supplies four
+        // complete fixed-array loads.
+        unsafe { max_bits_neon(values) }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn max_bits_neon(values: &[[f32; 16]]) -> u32 {
+        let mask = vdupq_n_u32(0x7fff_ffff);
+        // Four independent integer max chains instead of one serial FP
+        // maximum chain plus per-vector finite classification. Positive
+        // IEEE magnitude bits order every finite value and every exceptional
+        // payload, allowing a single finite check at the block boundary.
+        let mut maxima = [vdupq_n_u32(0); 4];
+        for group in values {
+            for (maximum, lanes) in maxima.iter_mut().zip(group.as_chunks::<4>().0) {
+                // SAFETY: each fixed four-float array supplies one unaligned load.
+                let values = unsafe { vld1q_f32(lanes.as_ptr()) };
+                *maximum = vmaxq_u32(*maximum, vandq_u32(vreinterpretq_u32_f32(values), mask));
+            }
+        }
+        let [a, b, c, d] = maxima;
+        vmaxvq_u32(vmaxq_u32(vmaxq_u32(a, b), vmaxq_u32(c, d)))
+    }
     #[inline]
     pub(super) fn quantize<const PINNED: bool>(
         values: &[f32; 32],
@@ -125,8 +195,38 @@ mod native {
 
 #[cfg(test)]
 mod tests {
-    use super::{portable, quantize_q8_codes};
+    use super::{portable, q8_max_abs, q8k_signed_max, quantize_q8_codes};
 
+    #[test]
+    fn q8_magnitude_reduction_preserves_ieee_bits_and_leftmost_sign() {
+        for maximum in [f32::from_bits(1), f32::MIN_POSITIVE, 1.0, f32::MAX] {
+            for first in 0_usize..256 {
+                let mut values = [-0.0; 256];
+                values[first] = if first.is_multiple_of(2) { -maximum } else { maximum };
+                if first != 255 {
+                    values[255] = -values[first];
+                }
+                let scalar = values.iter().fold(0.0_f32, |best, &value| {
+                    if value.abs() > best.abs() { value } else { best }
+                });
+                assert_eq!(
+                    q8k_signed_max(&values).map(f32::to_bits),
+                    Some(scalar.to_bits())
+                );
+                let q8 = &values.as_chunks::<32>().0[first / 32];
+                let scalar_abs = q8.iter().fold(0.0_f32, |best, &value| best.max(value.abs()));
+                assert_eq!(q8_max_abs(q8).map(f32::to_bits), Some(scalar_abs.to_bits()));
+            }
+        }
+        assert_eq!(q8k_signed_max(&[-0.0; 256]).map(f32::to_bits), Some(0));
+        assert_eq!(q8_max_abs(&[-0.0; 32]).map(f32::to_bits), Some(0));
+        for payload in [0x7f80_0000, 0xff80_0000, 0x7f80_0001, 0xff80_0001, 0x7fc0_0000, 0xffff_ffff] {
+            let mut values = [f32::MAX; 256];
+            values[255] = f32::from_bits(payload);
+            assert!(q8k_signed_max(&values).is_none());
+            assert!(q8_max_abs(&values.as_chunks::<32>().0[7]).is_none());
+        }
+    }
     #[test]
     fn exact_q8_code_conversion_matches_scalar_rounding_and_rejects_range()
     -> Result<(), &'static str> {

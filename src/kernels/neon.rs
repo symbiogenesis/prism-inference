@@ -636,84 +636,19 @@ pub(super) fn dot_eight_rows_consumption<const FUSED: bool>(
 }
 
 #[inline]
-fn max_abs_with_sign_256<const FINITE_INPUT: bool>(
-    neon: Neon,
-    chunk: &[f32; 256],
-) -> Result<(f32, f32)> {
-    let zero = f32x4::splat(neon, 0.0);
-    let quarters = chunk.as_chunks::<64>().0;
-    let mut quarter_maxima = [zero; 4];
-    let mut finite_mask = zero.is_finite();
-    for (quarter, maximum) in quarters.iter().zip(&mut quarter_maxima) {
-        for group in quarter.as_chunks::<16>().0 {
-            let v0 = f32x4::from_slice(neon, &group[0..4]);
-            let v1 = f32x4::from_slice(neon, &group[4..8]);
-            let v2 = f32x4::from_slice(neon, &group[8..12]);
-            let v3 = f32x4::from_slice(neon, &group[12..16]);
-            if !FINITE_INPUT {
-                finite_mask &=
-                    (v0.is_finite() & v1.is_finite()) & (v2.is_finite() & v3.is_finite());
-            }
-            *maximum = maximum
-                .max(v0.abs())
-                .max(v1.abs())
-                .max(v2.abs())
-                .max(v3.abs());
-        }
-    }
-    if !FINITE_INPUT && !finite_mask.all_true() {
-        return Err(crate::invalid("nonfinite tensor or activation value"));
-    }
-    let [q0, q1, q2, q3] = quarter_maxima;
-    let mut max_lanes = [0.0_f32; 4];
-    q0.max(q1).max(q2.max(q3)).store_slice(&mut max_lanes);
-    let max_abs = max_lanes[0]
-        .max(max_lanes[1])
-        .max(max_lanes[2])
-        .max(max_lanes[3]);
-    if max_abs == 0.0 {
-        return Ok((0.0, 0.0));
-    }
-    // Only the earliest quarter containing the global maximum can supply the
-    // original leftmost sign. Search its lanes in source order.
-    let target_abs = f32x4::splat(neon, max_abs);
-    let maximum = quarter_maxima
-        .iter()
-        .zip(quarters)
-        .find(|(maxima, _)| maxima.simd_eq(target_abs).any_true())
-        .and_then(|(_, quarter)| {
-            quarter.as_chunks::<4>().0.iter().find(|group| {
-                f32x4::from_slice(neon, group.as_slice())
-                    .abs()
-                    .simd_eq(target_abs)
-                    .any_true()
-            })
-        })
-        .and_then(|group| {
-            group
-                .iter()
-                .copied()
-                .find(|value| value.abs().to_bits() == max_abs.to_bits())
-        })
-        .unwrap_or(0.0);
-    Ok((max_abs, maximum))
-}
-
-#[inline]
-pub(super) fn q8k_block<const PINNED: bool, const FINITE_INPUT: bool>(
+pub(super) fn q8k_block<const PINNED: bool>(
     chunk: &[f32; 256],
 ) -> Option<Result<bonsai_ternary::Q8KBlock>> {
     let neon = fearless_simd::Level::baseline().as_neon()?;
-    let (max_abs, maximum) = match max_abs_with_sign_256::<FINITE_INPUT>(neon, chunk) {
-        Ok(pair) => pair,
-        Err(err) => return Some(Err(err)),
+    let Some(maximum) = bonsai_neon_dot::q8k_signed_max(chunk) else {
+        return Some(Err(crate::invalid("nonfinite tensor or activation value")));
     };
     let mut block = bonsai_ternary::Q8KBlock {
         scale: 0.0,
         values: [0; 256],
         sums: [0; 16],
     };
-    if max_abs == 0.0 {
+    if maximum == 0.0 {
         return Some(Ok(block));
     }
     let inverse_scale = -127.0 / maximum;
@@ -781,34 +716,12 @@ pub(super) fn q8k_block<const PINNED: bool, const FINITE_INPUT: bool>(
 }
 
 #[inline]
-pub(super) fn q8_block<const PINNED: bool, const NATIVE_SCALE: bool, const FINITE_INPUT: bool>(
+pub(super) fn q8_block<const PINNED: bool, const NATIVE_SCALE: bool>(
     chunk: &[f32; 32],
 ) -> Option<Result<super::Q8Block>> {
-    let neon = fearless_simd::Level::baseline().as_neon()?;
-    let mut max_abs_vec = f32x4::splat(neon, 0.0);
-    let mut finite_mask = max_abs_vec.is_finite();
-    for group in chunk.as_chunks::<16>().0 {
-        let v0 = f32x4::from_slice(neon, &group[0..4]);
-        let v1 = f32x4::from_slice(neon, &group[4..8]);
-        let v2 = f32x4::from_slice(neon, &group[8..12]);
-        let v3 = f32x4::from_slice(neon, &group[12..16]);
-        if !FINITE_INPUT {
-            finite_mask &= (v0.is_finite() & v1.is_finite()) & (v2.is_finite() & v3.is_finite());
-        }
-        max_abs_vec = max_abs_vec
-            .max(v0.abs())
-            .max(v1.abs())
-            .max(v2.abs())
-            .max(v3.abs());
-    }
-    if !FINITE_INPUT && !finite_mask.all_true() {
+    let Some(maximum) = bonsai_neon_dot::q8_max_abs(chunk) else {
         return Some(Err(crate::invalid("nonfinite tensor or activation value")));
-    }
-    let max_lanes = max_abs_vec.to_array();
-    let maximum = max_lanes[0]
-        .max(max_lanes[1])
-        .max(max_lanes[2])
-        .max(max_lanes[3]);
+    };
     let d = if NATIVE_SCALE {
         maximum * f32::from_bits(0x3c01_0204)
     } else {
@@ -8079,9 +7992,6 @@ mod tests {
 
     #[test]
     fn simd_neon_q8k_preserves_leftmost_ties_and_signed_block_sums() -> TestResult {
-        let Some(neon) = fearless_simd::Level::baseline().as_neon() else {
-            return Ok(());
-        };
         for first in 0..256 {
             let mut input = std::array::from_fn(|lane: usize| {
                 f32::from(i8::from_ne_bytes([lane.to_le_bytes()[0]])) / 2.0
@@ -8094,14 +8004,14 @@ mod tests {
             if first < 255 {
                 input[255] = -input[first];
             }
-            let (_, maximum) = super::max_abs_with_sign_256::<false>(neon, &input)?;
+            let maximum = bonsai_neon_dot::q8k_signed_max(&input).ok_or("finite Q8_K maximum")?;
             assert_eq!(maximum.to_bits(), input[first].to_bits());
 
             for pinned in [false, true] {
                 let actual = if pinned {
-                    super::q8k_block::<true, true>(&input)
+                    super::q8k_block::<true>(&input)
                 } else {
-                    super::q8k_block::<false, false>(&input)
+                    super::q8k_block::<false>(&input)
                 }
                 .ok_or("NEON Q8_K declined a finite block")??;
                 let inverse_scale = -127.0 / input[first];
@@ -8132,7 +8042,7 @@ mod tests {
         let mut malformed = [1.0; 256];
         malformed[255] = f32::NAN;
         assert!(matches!(
-            super::q8k_block::<true, false>(&malformed),
+            super::q8k_block::<true>(&malformed),
             Some(Err(_))
         ));
         Ok(())

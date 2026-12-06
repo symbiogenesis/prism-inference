@@ -11,9 +11,9 @@
 
 mod prefill;
 mod q8_prepare;
-pub use q8_prepare::quantize_q8_codes;
+pub use q8_prepare::{q8_max_abs, q8k_signed_max, quantize_q8_codes};
 mod scaled;
-pub use prefill::{Ptq1Prefill, Q8Prefill};
+pub use prefill::{Pq2Prefill, Ptq1Prefill, Q8Prefill};
 pub use scaled::{
     Pq2Activation, Pq2I8mmPairBlock, Ptq1Activation, Ptq1CompactActivation,
     Ptq1PinnedI8mmPairBlock, Q8ActivationBlock, Q8ActivationView, Q8I8mmPairBlock,

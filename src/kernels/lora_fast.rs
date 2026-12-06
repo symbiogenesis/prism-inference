@@ -510,31 +510,47 @@ fn lora_multi_b_inplace_one<W: FastLoraWeight>(
     match rank {
         4 => {
             let r0 = f32x4::from_slice(neon, ranks);
-            return lora_multi_b_inplace_one_pinned::<_, 4>(neon, b_weights, scale, output, |b_row| {
-                dot_row_pinned_rank4(neon, b_row, r0)
-            });
+            return lora_multi_b_inplace_one_pinned::<_, 4>(
+                neon,
+                b_weights,
+                scale,
+                output,
+                |b_row| dot_row_pinned_rank4(neon, b_row, r0),
+            );
         }
         8 => {
             let r0 = f32x4::from_slice(neon, &ranks[0..4]);
             let r1 = f32x4::from_slice(neon, &ranks[4..8]);
-            return lora_multi_b_inplace_one_pinned::<_, 8>(neon, b_weights, scale, output, |b_row| {
-                dot_row_pinned_rank8(neon, b_row, r0, r1)
-            });
+            return lora_multi_b_inplace_one_pinned::<_, 8>(
+                neon,
+                b_weights,
+                scale,
+                output,
+                |b_row| dot_row_pinned_rank8(neon, b_row, r0, r1),
+            );
         }
         16 => {
             let r0 = f32x4::from_slice(neon, &ranks[0..4]);
             let r1 = f32x4::from_slice(neon, &ranks[4..8]);
             let r2 = f32x4::from_slice(neon, &ranks[8..12]);
             let r3 = f32x4::from_slice(neon, &ranks[12..16]);
-            return lora_multi_b_inplace_one_pinned::<_, 16>(neon, b_weights, scale, output, |b_row| {
-                dot_row_pinned_rank16(neon, b_row, r0, r1, r2, r3)
-            });
+            return lora_multi_b_inplace_one_pinned::<_, 16>(
+                neon,
+                b_weights,
+                scale,
+                output,
+                |b_row| dot_row_pinned_rank16(neon, b_row, r0, r1, r2, r3),
+            );
         }
         32 => {
             let r = load_rank32(neon, ranks);
-            return lora_multi_b_inplace_one_pinned::<_, 32>(neon, b_weights, scale, output, |b_row| {
-                dot_row_pinned_rank32(neon, b_row, r)
-            });
+            return lora_multi_b_inplace_one_pinned::<_, 32>(
+                neon,
+                b_weights,
+                scale,
+                output,
+                |b_row| dot_row_pinned_rank32(neon, b_row, r),
+            );
         }
         _ => {}
     }
@@ -596,7 +612,9 @@ fn lora_multi_b_inplace_two_pinned<W: FastLoraWeight, const R: usize>(
             u1.store_slice(slots1);
         } else {
             // On the rare invalid block, preserve paired row-order stores.
-            for ((dot0, dot1), (slot0, slot1)) in dots.into_iter().zip(slots0.iter_mut().zip(slots1)) {
+            for ((dot0, dot1), (slot0, slot1)) in
+                dots.into_iter().zip(slots0.iter_mut().zip(slots1))
+            {
                 let u0 = dot0.mul_add(scale, *slot0);
                 let u1 = dot1.mul_add(scale, *slot1);
                 if !u0.is_finite() || !u1.is_finite() {
@@ -1119,7 +1137,11 @@ mod tests {
                     }
                 }
                 if tokens == 3 {
-                    assert!(outputs[2].iter().all(|x| x.to_bits() == (-0.0_f32).to_bits()));
+                    assert!(
+                        outputs[2]
+                            .iter()
+                            .all(|x| x.to_bits() == (-0.0_f32).to_bits())
+                    );
                 }
             }
         }

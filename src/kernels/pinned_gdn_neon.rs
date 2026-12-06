@@ -1815,7 +1815,13 @@ fn step_eight_rows_tokens_from_selected<const BLOCKS: usize>(
         {
             let values = std::array::from_fn(|r| input.value[row + group * 4 + r]);
             let Some(values) = decay_four_rows_from_blocks(
-                neon, *previous, work, input.key, input.decay, values, input.beta,
+                neon,
+                *previous,
+                work,
+                input.key,
+                input.decay,
+                values,
+                input.beta,
             ) else {
                 return false;
             };

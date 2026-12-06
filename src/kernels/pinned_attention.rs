@@ -1534,11 +1534,9 @@ mod tests {
         let mut second = [f32::MAX];
         let mut third = [f32::NAN];
         let mut packed = [[0x1234; 3]];
-        assert!(super::softmax_pack_f16(
-            [&mut first, &mut second, &mut third],
-            &mut packed,
-        )
-        .is_err());
+        assert!(
+            super::softmax_pack_f16([&mut first, &mut second, &mut third], &mut packed,).is_err()
+        );
         assert_eq!(first[0].to_bits(), (-0.0_f32).to_bits());
         assert_eq!(second[0].to_bits(), f32::MAX.to_bits());
         assert!(third[0].is_nan());

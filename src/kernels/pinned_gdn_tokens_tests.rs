@@ -232,7 +232,11 @@ fn x1_provisional_temporal_gdn_tiles_match_independent_scalar_bits() -> Result<(
             let mut state = vec![f32::NAN; previous.len()];
             let mut output = vec![-7.0; count * width];
             let result = try_step_head_tokens_provisional(
-                &previous, &mut state, &tokens, scale, &mut output,
+                &previous,
+                &mut state,
+                &tokens,
+                scale,
+                &mut output,
             );
             if let Some(result) = result {
                 result?;
@@ -289,7 +293,11 @@ fn x1_provisional_temporal_gdn_rejects_late_overflow_and_retries_dirty_delta() -
             malformed[count - 1].query = &query[..width - 1];
             assert!(
                 try_step_head_tokens_provisional(
-                    &previous, &mut state, &malformed, 0.125, &mut output,
+                    &previous,
+                    &mut state,
+                    &malformed,
+                    0.125,
+                    &mut output,
                 )
                 .ok_or_else(|| invalid("malformed provisional head did not reject"))?
                 .is_err()
@@ -298,7 +306,11 @@ fn x1_provisional_temporal_gdn_rejects_late_overflow_and_retries_dirty_delta() -
             assert_eq!(bits(&output), bits(&vec![-7.0; count * width]));
 
             let Some(result) = try_step_head_tokens_provisional(
-                &previous, &mut state, &tokens, 0.125, &mut output,
+                &previous,
+                &mut state,
+                &tokens,
+                0.125,
+                &mut output,
             ) else {
                 assert_eq!(bits(&state), bits(&vec![-5.0; previous.len()]));
                 assert_eq!(bits(&output), bits(&vec![-7.0; count * width]));
@@ -319,10 +331,8 @@ fn x1_provisional_temporal_gdn_rejects_late_overflow_and_retries_dirty_delta() -
             // Neither the dirty state nor a published prefix is a retry input.
             tokens[bad_token].value = &good_values;
             let (expected, expected_output) = oracle(&previous, &tokens, 0.125)?;
-            try_step_head_tokens_provisional(
-                &previous, &mut state, &tokens, 0.125, &mut output,
-            )
-            .ok_or_else(|| invalid("provisional GDN retry unexpectedly unavailable"))??;
+            try_step_head_tokens_provisional(&previous, &mut state, &tokens, 0.125, &mut output)
+                .ok_or_else(|| invalid("provisional GDN retry unexpectedly unavailable"))??;
             assert_eq!(bits(&state), bits(&expected));
             assert_eq!(bits(&output), bits(&expected_output));
             assert_eq!(bits(&previous), before);

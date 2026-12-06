@@ -191,7 +191,14 @@ impl Pq2Dotprod {
     ) -> Option<Pq2Prefill<'a>> {
         Some(Pq2Prefill {
             detected: self,
-            tile: Tile::new(tokens, panels, 1, 34, |block| block.scale, pq2_panel_matches)?,
+            tile: Tile::new(
+                tokens,
+                panels,
+                1,
+                34,
+                |block| block.scale,
+                pq2_panel_matches,
+            )?,
         })
     }
 }
@@ -211,30 +218,42 @@ impl Pq2Prefill<'_> {
                 #[cfg(target_arch = "aarch64")]
                 {
                     if let Some(panels) = panels {
-                        return super::aarch64::pq2_detected_dot_scaled_8x8_chunks_with_panels::<FUSED>(
-                            self.detected, rows, chunks, panels, outputs,
+                        return super::aarch64::pq2_detected_dot_scaled_8x8_chunks_with_panels::<
+                            FUSED,
+                        >(
+                            self.detected, rows, chunks, panels, outputs
                         );
                     }
                     super::aarch64::pq2_detected_dot_scaled_8x8_chunks::<FUSED>(
-                        self.detected, rows, chunks, outputs,
+                        self.detected,
+                        rows,
+                        chunks,
+                        outputs,
                     )
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 {
                     let _ = (self.detected, panels);
-                    super::scaled::portable_scaled_8x8_chunks_up_to_8::<FUSED>(rows, chunks, outputs)
+                    super::scaled::portable_scaled_8x8_chunks_up_to_8::<FUSED>(
+                        rows, chunks, outputs,
+                    )
                 }
             },
             |tokens, panels, output| {
                 #[cfg(target_arch = "aarch64")]
                 {
                     if let Some(panels) = panels {
-                        return super::aarch64::pq2_detected_dot_scaled_8x_tokens_with_panels::<FUSED>(
-                            self.detected, rows, tokens, panels, output,
+                        return super::aarch64::pq2_detected_dot_scaled_8x_tokens_with_panels::<
+                            FUSED,
+                        >(
+                            self.detected, rows, tokens, panels, output
                         );
                     }
                     super::aarch64::pq2_detected_dot_scaled_8x_tokens::<FUSED>(
-                        self.detected, rows, tokens, output,
+                        self.detected,
+                        rows,
+                        tokens,
+                        output,
                     )
                 }
                 #[cfg(not(target_arch = "aarch64"))]
@@ -265,7 +284,14 @@ impl Ptq1Dotprod {
     ) -> Option<Ptq1Prefill<'a, A>> {
         Some(Ptq1Prefill {
             detected: self,
-            tile: Tile::new(tokens, panels, 4, 28, Q8ActivationView::scale, PairPanel::matches_pair)?,
+            tile: Tile::new(
+                tokens,
+                panels,
+                4,
+                28,
+                Q8ActivationView::scale,
+                PairPanel::matches_pair,
+            )?,
         })
     }
 }
@@ -343,7 +369,14 @@ impl Q8Dotprod {
     ) -> Option<Q8Prefill<'a, A>> {
         Some(Q8Prefill {
             detected: self,
-            tile: Tile::new(tokens, panels, 1, 34, Q8ActivationView::scale, PairPanel::matches_pair)?,
+            tile: Tile::new(
+                tokens,
+                panels,
+                1,
+                34,
+                Q8ActivationView::scale,
+                PairPanel::matches_pair,
+            )?,
         })
     }
 }
@@ -422,8 +455,9 @@ mod pq2_tests {
         std::array::from_fn(|token| {
             std::array::from_fn(|block| {
                 let values = std::array::from_fn(|lane| {
-                    i8::from_ne_bytes([u8::try_from((lane + token * 19 + block * 31) % 256)
-                        .unwrap_or_default()])
+                    i8::from_ne_bytes([
+                        u8::try_from((lane + token * 19 + block * 31) % 256).unwrap_or_default()
+                    ])
                 });
                 Pq2Activation {
                     values,
@@ -440,8 +474,8 @@ mod pq2_tests {
             for (block, bytes) in result.as_chunks_mut::<34>().0.iter_mut().enumerate() {
                 bytes[..2].copy_from_slice(&0x3c00_u16.to_le_bytes());
                 for (lane, byte) in bytes[2..].iter_mut().enumerate() {
-                    *byte = u8::try_from((row * 13 + block * 5 + lane * 7) % 256)
-                        .unwrap_or_default();
+                    *byte =
+                        u8::try_from((row * 13 + block * 5 + lane * 7) % 256).unwrap_or_default();
                 }
             }
             result
@@ -454,8 +488,12 @@ mod pq2_tests {
         tokens: &[&[Pq2Activation]],
         panels: Option<&[Pq2I8mmPairBlock]>,
     ) -> Result<(), &'static str> {
-        let prepared = dot.prepare_prefill(tokens, panels).ok_or("valid scoped PQ2 tile")?;
-        let actual = prepared.dot_rows::<64, FUSED>(rows).ok_or("valid scoped PQ2 rows")?;
+        let prepared = dot
+            .prepare_prefill(tokens, panels)
+            .ok_or("valid scoped PQ2 tile")?;
+        let actual = prepared
+            .dot_rows::<64, FUSED>(rows)
+            .ok_or("valid scoped PQ2 rows")?;
         let mut expected = [[0.0_f32; 64]; 8];
         for (chunk, active) in tokens.chunks(8).enumerate() {
             let mut output = [[0.0_f32; 8]; 8];
@@ -465,7 +503,10 @@ mod pq2_tests {
                 dst[chunk * 8..chunk * 8 + active.len()].copy_from_slice(&src[..active.len()]);
             }
         }
-        assert_eq!(actual.map(|row| row.map(f32::to_bits)), expected.map(|row| row.map(f32::to_bits)));
+        assert_eq!(
+            actual.map(|row| row.map(f32::to_bits)),
+            expected.map(|row| row.map(f32::to_bits))
+        );
         assert!(prepared.dot_rows::<0, FUSED>(rows).is_none());
         let mut wrong_rows = rows;
         wrong_rows[7] = &wrong_rows[7][..101];
@@ -476,7 +517,9 @@ mod pq2_tests {
     #[test]
     fn scoped_pq2_prefill_matches_scalar_with_panels_and_odd_tails() -> Result<(), &'static str> {
         #[cfg(target_arch = "aarch64")]
-        let Some(dot) = Pq2Dotprod::detect() else { return Ok(()) };
+        let Some(dot) = Pq2Dotprod::detect() else {
+            return Ok(());
+        };
         #[cfg(not(target_arch = "aarch64"))]
         let dot = Pq2Dotprod { _detected: () };
         #[cfg(target_arch = "aarch64")]
@@ -506,9 +549,12 @@ mod pq2_tests {
     }
 
     #[test]
-    fn scoped_pq2_prefill_rejects_stale_panel_fields_and_late_bad_weights() -> Result<(), &'static str> {
+    fn scoped_pq2_prefill_rejects_stale_panel_fields_and_late_bad_weights()
+    -> Result<(), &'static str> {
         #[cfg(target_arch = "aarch64")]
-        let Some(dot) = Pq2Dotprod::detect() else { return Ok(()) };
+        let Some(dot) = Pq2Dotprod::detect() else {
+            return Ok(());
+        };
         #[cfg(not(target_arch = "aarch64"))]
         let dot = Pq2Dotprod { _detected: () };
         let tokens = source_tokens();
@@ -526,12 +572,22 @@ mod pq2_tests {
         stale[2].planes[7].1[15] ^= 1;
         assert!(dot.prepare_prefill(&refs, Some(&stale)).is_none());
         assert!(dot.prepare_prefill(&refs, Some(&panels[1..])).is_none());
-        let prepared = dot.prepare_prefill(&refs, Some(&panels)).ok_or("retry with real panels")?;
+        let prepared = dot
+            .prepare_prefill(&refs, Some(&panels))
+            .ok_or("retry with real panels")?;
         let mut rows = source_rows();
         rows[7][68..70].copy_from_slice(&0x7c00_u16.to_le_bytes());
-        assert!(prepared.dot_rows::<3, true>(rows.each_ref().map(|row| row.as_slice())).is_none());
+        assert!(
+            prepared
+                .dot_rows::<3, true>(rows.each_ref().map(|row| row.as_slice()))
+                .is_none()
+        );
         rows = source_rows();
-        assert!(prepared.dot_rows::<3, true>(rows.each_ref().map(|row| row.as_slice())).is_some());
+        assert!(
+            prepared
+                .dot_rows::<3, true>(rows.each_ref().map(|row| row.as_slice()))
+                .is_some()
+        );
         Ok(())
     }
 }

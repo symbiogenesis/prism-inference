@@ -2409,7 +2409,8 @@ impl PackedAttention<'_> {
             && self.keys.quantizer.uses_neon()
             && self.values.quantizer.uses_neon()
         {
-            let grouped = self.attend_group::<1>(head, &mut [&mut *result], &mut [&mut *probabilities]);
+            let grouped =
+                self.attend_group::<1>(head, &mut [&mut *result], &mut [&mut *probabilities]);
             if let Err(error) = grouped {
                 // Preserve the rowwise first-error ordering if an invalid
                 // history or arithmetic failure is found by a batched scan.
@@ -2874,7 +2875,10 @@ mod strided_group_parity_tests {
             let current_key = make_vec(HEAD_DIM, 36);
             let current_value = make_vec(HEAD_DIM, 37);
             let keys = keys.packed.as_mut().ok_or_else(|| crate::invalid("keys"))?;
-            let values = values.packed.as_mut().ok_or_else(|| crate::invalid("values"))?;
+            let values = values
+                .packed
+                .as_mut()
+                .ok_or_else(|| crate::invalid("values"))?;
             super::prepare_current(keys, values, &current_key, &current_value)?;
             let mut input = super::PackedAttention {
                 keys,
@@ -2911,7 +2915,11 @@ mod strided_group_parity_tests {
             actual.fill(123.0);
             assert!(input.attend_head(0, &mut actual, &mut scores).is_err());
             assert_eq!(actual.map(f32::to_bits), [123.0_f32.to_bits(); HEAD_DIM]);
-            assert!(input.attend_group::<1>(0, &mut [&mut actual], &mut [&mut scores]).is_err());
+            assert!(
+                input
+                    .attend_group::<1>(0, &mut [&mut actual], &mut [&mut scores])
+                    .is_err()
+            );
             assert_eq!(actual.map(f32::to_bits), [123.0_f32.to_bits(); HEAD_DIM]);
             input.current_values = valid;
             input.attend_head(0, &mut actual, &mut scores)?;

@@ -8041,10 +8041,7 @@ mod tests {
         }
         let mut malformed = [1.0; 256];
         malformed[255] = f32::NAN;
-        assert!(matches!(
-            super::q8k_block::<true>(&malformed),
-            Some(Err(_))
-        ));
+        assert!(matches!(super::q8k_block::<true>(&malformed), Some(Err(_))));
         Ok(())
     }
 

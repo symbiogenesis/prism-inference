@@ -728,7 +728,10 @@ fn select_top_k_logits<const VALIDATE: bool>(
             let token_idx = base + offset;
             // Adjustments and set lanes are both visited in token order.
             // Consume the sparse stream rather than search it for every hit.
-            while block_adjustments.first().is_some_and(|&(id, _)| id < token_idx) {
+            while block_adjustments
+                .first()
+                .is_some_and(|&(id, _)| id < token_idx)
+            {
                 block_adjustments = &block_adjustments[1..];
             }
             let logit = block_adjustments.first().map_or(raw_logit, |&(id, adj)| {
@@ -782,15 +785,22 @@ fn select_top_k_logits<const VALIDATE: bool>(
 fn adjusted_block_cursor_matches_full_heap_with_dense_runs_and_tail() -> Result<()> {
     let logits: Vec<f32> = (0_u16..211).map(|id| f32::from(id % 17) - 8.0).collect();
     for keep in [1, 17, 40, 128] {
-        let adjustments: Vec<(usize, f32)> = logits.iter().enumerate()
+        let adjustments: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
             .filter(|(id, _)| id % 3 != 0)
             .map(|(id, &x)| (id, -x + 1.0))
             .collect();
-        let mut expected: Vec<Candidate> = logits.iter().enumerate()
+        let mut expected: Vec<Candidate> = logits
+            .iter()
+            .enumerate()
             .map(|(id, &x)| -> Result<Candidate> {
                 Ok(Candidate {
                     id: i32::try_from(id)?,
-                    logit: adjustments.iter().find(|&&(idx, _)| idx == id).map_or(x, |&(_, y)| y),
+                    logit: adjustments
+                        .iter()
+                        .find(|&&(idx, _)| idx == id)
+                        .map_or(x, |&(_, y)| y),
                     probability: 0.0,
                 })
             })
@@ -806,7 +816,9 @@ fn adjusted_block_cursor_matches_full_heap_with_dense_runs_and_tail() -> Result<
         assert_eq!(actual.len(), keep);
         let mut invalid_logits = logits.clone();
         invalid_logits[210] = f32::NAN;
-        assert!(select_top_k_logits::<true>(&invalid_logits, keep, &adjustments, &mut actual).is_err());
+        assert!(
+            select_top_k_logits::<true>(&invalid_logits, keep, &adjustments, &mut actual).is_err()
+        );
         assert!(actual.is_empty());
         select_top_k_logits::<false>(&logits, keep, &adjustments, &mut actual)?;
         for (got, want) in actual.iter().zip(&expected) {

@@ -2815,17 +2815,18 @@ mod native {
         float32x4_t, float32x4x4_t, float64x2_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x4_t,
         uint32x4_t, vabdq_f32, vabsq_f32, vaddq_f32, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32,
         vbslq_f32, vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcleq_f32, vcltq_f32, vcltq_u32,
-        vcombine_u16, vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f32, vdivq_f64,
-        vdupq_laneq_f32, vdupq_laneq_f64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u32,
-        vdupq_n_u64, vfmaq_f64, vget_high_u16, vget_low_f32, vget_low_u16, vgetq_lane_f64, vld1_u8,
-        vld1q_f32, vld1q_f64, vld1q_s32, vld1q_u8, vld1q_u8_x2, vld1q_u8_x4, vld3q_u8, vld4q_f32,
-        vmaxq_u8, vmaxvq_u8, vmaxvq_u32, vminq_u32, vminvq_u32, vmovl_u8, vmovl_u16, vmulq_f32,
-        vmulq_f64, vmulq_u32, vorrq_u8, vorrq_u32, vqmovn_u16, vqmovn_u32, vqsubq_u32, vqtbl2q_u8,
-        vqtbl1q_u8, vqtbl4q_u8, vreinterpretq_f32_u8, vreinterpretq_f32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
-        vreinterpretq_u8_u64, vreinterpretq_u16_u8, vreinterpretq_u32_f32, vreinterpretq_u32_u8,
-        veorq_u32, vshlq_n_u8, vshlq_n_u32, vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64, vst1q_u8,
-        vst4q_f32, vsubq_f32, vsubq_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_f32, vzip1q_u8, vzip1q_u16,
-        vzip1q_u32, vzip2q_f32, vzip2q_u8, vzip2q_u16, vzip2q_u32,
+        vcombine_u16, vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f32,
+        vdivq_f64, vdupq_laneq_f32, vdupq_laneq_f64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8,
+        vdupq_n_u32, vdupq_n_u64, veorq_u32, vfmaq_f64, vget_high_u16, vget_low_f32, vget_low_u16,
+        vgetq_lane_f64, vld1_u8, vld1q_f32, vld1q_f64, vld1q_s32, vld1q_u8, vld1q_u8_x2,
+        vld1q_u8_x4, vld3q_u8, vld4q_f32, vmaxq_u8, vmaxvq_u8, vmaxvq_u32, vminq_u32, vminvq_u32,
+        vmovl_u8, vmovl_u16, vmulq_f32, vmulq_f64, vmulq_u32, vorrq_u8, vorrq_u32, vqmovn_u16,
+        vqmovn_u32, vqsubq_u32, vqtbl1q_u8, vqtbl2q_u8, vqtbl4q_u8, vreinterpretq_f32_u8,
+        vreinterpretq_f32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64,
+        vreinterpretq_u16_u8, vreinterpretq_u32_f32, vreinterpretq_u32_u8, vshlq_n_u8, vshlq_n_u32,
+        vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64, vst1q_u8, vst4q_f32,
+        vsubq_f32, vsubq_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_f32, vzip1q_u8, vzip1q_u16, vzip1q_u32,
+        vzip2q_f32, vzip2q_u8, vzip2q_u16, vzip2q_u32,
     };
 
     use super::{
@@ -7649,7 +7650,8 @@ mod native {
             let input = unsafe { vld4q_f32(chunk.as_ptr()) };
             let mut lanes = [input.0, input.1, input.2, input.3];
             if let Some(signs) = signs {
-                lanes = apply_deinterleaved_signs(lanes, &signs.as_chunks::<16>().0[block], indices);
+                lanes =
+                    apply_deinterleaved_signs(lanes, &signs.as_chunks::<16>().0[block], indices);
             }
             let [a, b, c, d] = butterfly_four(lanes);
             // SAFETY: the same unique sixteen-value chunk admits all four
@@ -8600,9 +8602,23 @@ mod tests {
         // Exact and near midpoint cases, subnormal operands/results,
         // finite overflow, and late invalid input all use the same path.
         let boundary_bits = [
-            0, 1, 2, 3, 0x007f_fffe, 0x007f_ffff, 0x0080_0000, 0x0080_0001,
-            0x3eff_ffff, 0x3f00_0000, 0x3f00_0001, 0x3f7f_ffff, 0x3f80_0000,
-            0x3f80_0001, 0x4000_0000, 0x7f7f_fffe, 0x7f7f_ffff,
+            0,
+            1,
+            2,
+            3,
+            0x007f_fffe,
+            0x007f_ffff,
+            0x0080_0000,
+            0x0080_0001,
+            0x3eff_ffff,
+            0x3f00_0000,
+            0x3f00_0001,
+            0x3f7f_ffff,
+            0x3f80_0000,
+            0x3f80_0001,
+            0x4000_0000,
+            0x7f7f_fffe,
+            0x7f7f_ffff,
         ];
         for bits in boundary_bits.into_iter().skip(1) {
             let scale = f32::from_bits(bits);

@@ -3689,7 +3689,8 @@ fn greedy_token_index<const VALIDATE: bool>(logits: &[f32]) -> Result<usize> {
     }
     let (blocks, remainder) = logits.as_chunks::<64>();
     for (block_index, block) in blocks.iter().enumerate() {
-        let mut lanes = crate::sampling::selection::candidate_lane_mask64::<VALIDATE>(block, maximum);
+        let mut lanes =
+            crate::sampling::selection::candidate_lane_mask64::<VALIDATE>(block, maximum);
         let base = block_index * 64;
         while lanes != 0 {
             let offset = usize::try_from(lanes.trailing_zeros())?;

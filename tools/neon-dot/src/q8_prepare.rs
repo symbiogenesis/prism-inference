@@ -42,7 +42,12 @@ fn max_magnitude_bits(values: &[[f32; 16]]) -> u32 {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        values.iter().flatten().map(|value| value.to_bits() & 0x7fff_ffff).max().unwrap_or(0)
+        values
+            .iter()
+            .flatten()
+            .map(|value| value.to_bits() & 0x7fff_ffff)
+            .max()
+            .unwrap_or(0)
     }
 }
 /// Quantizes 32 binary32 products to signed codes with the original rounding.
@@ -202,25 +207,42 @@ mod tests {
         for maximum in [f32::from_bits(1), f32::MIN_POSITIVE, 1.0, f32::MAX] {
             for first in 0_usize..256 {
                 let mut values = [-0.0; 256];
-                values[first] = if first.is_multiple_of(2) { -maximum } else { maximum };
+                values[first] = if first.is_multiple_of(2) {
+                    -maximum
+                } else {
+                    maximum
+                };
                 if first != 255 {
                     values[255] = -values[first];
                 }
                 let scalar = values.iter().fold(0.0_f32, |best, &value| {
-                    if value.abs() > best.abs() { value } else { best }
+                    if value.abs() > best.abs() {
+                        value
+                    } else {
+                        best
+                    }
                 });
                 assert_eq!(
                     q8k_signed_max(&values).map(f32::to_bits),
                     Some(scalar.to_bits())
                 );
                 let q8 = &values.as_chunks::<32>().0[first / 32];
-                let scalar_abs = q8.iter().fold(0.0_f32, |best, &value| best.max(value.abs()));
+                let scalar_abs = q8
+                    .iter()
+                    .fold(0.0_f32, |best, &value| best.max(value.abs()));
                 assert_eq!(q8_max_abs(q8).map(f32::to_bits), Some(scalar_abs.to_bits()));
             }
         }
         assert_eq!(q8k_signed_max(&[-0.0; 256]).map(f32::to_bits), Some(0));
         assert_eq!(q8_max_abs(&[-0.0; 32]).map(f32::to_bits), Some(0));
-        for payload in [0x7f80_0000, 0xff80_0000, 0x7f80_0001, 0xff80_0001, 0x7fc0_0000, 0xffff_ffff] {
+        for payload in [
+            0x7f80_0000,
+            0xff80_0000,
+            0x7f80_0001,
+            0xff80_0001,
+            0x7fc0_0000,
+            0xffff_ffff,
+        ] {
             let mut values = [f32::MAX; 256];
             values[255] = f32::from_bits(payload);
             assert!(q8k_signed_max(&values).is_none());

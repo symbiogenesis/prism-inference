@@ -2800,9 +2800,9 @@ fn portable_hadamard(values: &mut [f32; DIMENSION]) {
 mod native {
     use core::arch::aarch64::{
         float32x4_t, float32x4x4_t, float64x2_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x4_t,
-        uint32x4_t, vabdq_f32, vaddq_f32, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32, vbslq_f32,
-        vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcltq_f32, vcltq_u32, vcombine_u16,
-        vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f64,
+        uint32x4_t, vabdq_f32, vabsq_f32, vaddq_f32, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32,
+        vbslq_f32, vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcleq_f32, vcltq_f32, vcltq_u32,
+        vcombine_u16, vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f64,
         vdupq_laneq_f32, vdupq_laneq_f64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u32,
         vdupq_n_u64, vfmaq_f64, vget_high_u16, vget_low_f32, vget_low_u16, vgetq_lane_f64, vld1_u8,
         vld1q_f32, vld1q_f64, vld1q_s32, vld1q_u8, vld1q_u8_x2, vld1q_u8_x4, vld3q_u8, vld4q_f32,

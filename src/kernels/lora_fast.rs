@@ -584,7 +584,7 @@ fn lora_multi_b_inplace_two_pinned<W: FastLoraWeight, const R: usize>(
     let (out1_quads, out1_tail) = out1.as_chunks_mut::<4>();
     let scale4 = f32x4::splat(neon, scale);
     for ((rows, slots0), slots1) in rows4.iter().zip(out0_quads).zip(out1_quads) {
-        let dots = rows.each_ref().map(|row| dot_pair(row));
+        let dots = rows.each_ref().map(&mut dot_pair);
         let dots0 = dots.map(|(a, _)| a);
         let dots1 = dots.map(|(_, b)| b);
         let u0 = f32x4::from_slice(neon, &dots0)

@@ -178,6 +178,43 @@ fn scalar_paired_group_dot_shares_codes_without_changing_lane_order() -> Result<
 }
 
 #[test]
+fn scalar_pair_strided_scores_preserve_first_failure_and_unpublished_row() -> Result<()> {
+    for bits in [Bits::Three, Bits::Four] {
+        let quantizer = Quantizer::scalar(bits, 91);
+        let mut packed = record(bits, f32::MAX);
+        packed[4..].fill(0);
+        // Group zero's dot is finite but scaling it overflows. Group one's
+        // raw dot overflows. Test the distinct historical validation orders.
+        let first = [1.0; HEAD_DIM];
+        let second = [f32::MAX; HEAD_DIM];
+        let prepared = quantizer.prepare_query_pair([&first], [&second])?;
+        let scanner = prepared.scanner();
+        let mut out0 = [17.0_f32];
+        let mut out1 = [-19.0_f32];
+        let failure = scanner
+            .score_strided_rows(
+                &packed,
+                packed.len(),
+                0,
+                [1.0, 1.0],
+                &mut [&mut out0],
+                &mut [&mut out1],
+            )
+            .err()
+            .ok_or("both failing pair groups must reject the row")?;
+        assert_eq!(failure.to_string(), "KV codec score overflow");
+        assert_eq!(out0.map(f32::to_bits), [17.0_f32.to_bits()]);
+        assert_eq!(out1.map(f32::to_bits), [(-19.0_f32).to_bits()]);
+        let failure = scanner
+            .score_pair(&packed)
+            .err()
+            .ok_or("raw dot overflow must reject a standalone pair")?;
+        assert_eq!(failure.to_string(), "KV codec binary32 arithmetic overflow");
+    }
+    Ok(())
+}
+
+#[test]
 fn x1_value_scan_preserves_record_rounding_and_rejects_late_failure() -> Result<()> {
     for bits in [Bits::Three, Bits::Four] {
         for scalar_only in [false, true] {

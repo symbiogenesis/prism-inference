@@ -7642,8 +7642,10 @@ mod native {
         values: &mut [f32; DIMENSION],
         signs: Option<&[bool; DIMENSION]>,
     ) -> bool {
-        // SAFETY: each constant index row contains sixteen readable bytes.
-        let indices = SIGN_LANES.map(|row| unsafe { vld1q_u8(row.as_ptr()) });
+        let indices = SIGN_LANES.map(|row| {
+            // SAFETY: each constant index row contains sixteen readable bytes.
+            unsafe { vld1q_u8(row.as_ptr()) }
+        });
         // Deinterleaving places the same coordinate from four independent
         // four-value blocks in each vector. Preserve the first two butterfly
         // stages in registers, with exactly their original add/subtract order.

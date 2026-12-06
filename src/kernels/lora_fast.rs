@@ -441,13 +441,48 @@ fn lora_multi_b_generic<W: FastLoraWeight>(
 ))]
 #[inline]
 fn lora_multi_b_inplace_one_pinned<W: FastLoraWeight, const R: usize>(
+    neon: Neon,
     b_weights: &[W],
     scale: f32,
     output: &mut [f32],
     mut dot_row: impl FnMut(&[W]) -> f32,
 ) -> bool {
-    for (b_row, slot) in b_weights.as_chunks::<R>().0.iter().zip(output.iter_mut()) {
-        let dot = dot_row(b_row);
+    let (rows4, row_tail) = b_weights.as_chunks::<R>().0.as_chunks::<4>();
+    let (out4, out_tail) = output.as_chunks_mut::<4>();
+    for (rows, slots) in rows4.iter().zip(out4) {
+        let dots = rows.each_ref().map(|row| dot_row(row));
+        if !finish_inplace_quad(neon, dots, scale, slots) {
+            return false;
+        }
+    }
+    for (b_row, slot) in row_tail.iter().zip(out_tail) {
+        let updated = dot_row(b_row).mul_add(scale, *slot);
+        if !updated.is_finite() {
+            return false;
+        }
+        *slot = updated;
+    }
+    true
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[inline]
+fn finish_inplace_quad(neon: Neon, dots: [f32; 4], scale: f32, slots: &mut [f32; 4]) -> bool {
+    let updated = f32x4::from_slice(neon, &dots)
+        .mul_add_precise(f32x4::splat(neon, scale), f32x4::from_slice(neon, slots));
+    if updated.is_finite().all_true() {
+        updated.store_slice(slots);
+        return true;
+    }
+    // Retain the old row-prefix mutation boundary on rejection, even for
+    // callers using the low-level provisional in-place kernel directly.
+    for (dot, slot) in dots.into_iter().zip(slots) {
         let updated = dot.mul_add(scale, *slot);
         if !updated.is_finite() {
             return false;
@@ -475,14 +510,14 @@ fn lora_multi_b_inplace_one<W: FastLoraWeight>(
     match rank {
         4 => {
             let r0 = f32x4::from_slice(neon, ranks);
-            return lora_multi_b_inplace_one_pinned::<_, 4>(b_weights, scale, output, |b_row| {
+            return lora_multi_b_inplace_one_pinned::<_, 4>(neon, b_weights, scale, output, |b_row| {
                 dot_row_pinned_rank4(neon, b_row, r0)
             });
         }
         8 => {
             let r0 = f32x4::from_slice(neon, &ranks[0..4]);
             let r1 = f32x4::from_slice(neon, &ranks[4..8]);
-            return lora_multi_b_inplace_one_pinned::<_, 8>(b_weights, scale, output, |b_row| {
+            return lora_multi_b_inplace_one_pinned::<_, 8>(neon, b_weights, scale, output, |b_row| {
                 dot_row_pinned_rank8(neon, b_row, r0, r1)
             });
         }
@@ -491,13 +526,13 @@ fn lora_multi_b_inplace_one<W: FastLoraWeight>(
             let r1 = f32x4::from_slice(neon, &ranks[4..8]);
             let r2 = f32x4::from_slice(neon, &ranks[8..12]);
             let r3 = f32x4::from_slice(neon, &ranks[12..16]);
-            return lora_multi_b_inplace_one_pinned::<_, 16>(b_weights, scale, output, |b_row| {
+            return lora_multi_b_inplace_one_pinned::<_, 16>(neon, b_weights, scale, output, |b_row| {
                 dot_row_pinned_rank16(neon, b_row, r0, r1, r2, r3)
             });
         }
         32 => {
             let r = load_rank32(neon, ranks);
-            return lora_multi_b_inplace_one_pinned::<_, 32>(b_weights, scale, output, |b_row| {
+            return lora_multi_b_inplace_one_pinned::<_, 32>(neon, b_weights, scale, output, |b_row| {
                 dot_row_pinned_rank32(neon, b_row, r)
             });
         }
@@ -513,12 +548,8 @@ fn lora_multi_b_inplace_one<W: FastLoraWeight>(
         let (r1, rest) = rest.split_at(rank);
         let (r2, r3) = rest.split_at(rank);
         let dots = dot_four_rows_general(neon, [r0, r1, r2, r3], ranks);
-        for (dot, slot) in dots.into_iter().zip(out4.iter_mut()) {
-            let updated = dot.mul_add(scale, *slot);
-            if !updated.is_finite() {
-                return false;
-            }
-            *slot = updated;
+        if !finish_inplace_quad(neon, dots, scale, out4) {
+            return false;
         }
     }
     for (b_row, slot) in b_tail.chunks_exact(rank).zip(out_tail.iter_mut()) {
@@ -541,18 +572,42 @@ fn lora_multi_b_inplace_one<W: FastLoraWeight>(
 ))]
 #[inline]
 fn lora_multi_b_inplace_two_pinned<W: FastLoraWeight, const R: usize>(
+    neon: Neon,
     b_weights: &[W],
     scale: f32,
     out0: &mut [f32],
     out1: &mut [f32],
     mut dot_pair: impl FnMut(&[W; R]) -> (f32, f32),
 ) -> bool {
-    for (b_row, (slot0, slot1)) in b_weights
-        .as_chunks::<R>()
-        .0
-        .iter()
-        .zip(out0.iter_mut().zip(out1.iter_mut()))
-    {
+    let (rows4, row_tail) = b_weights.as_chunks::<R>().0.as_chunks::<4>();
+    let (out0_quads, out0_tail) = out0.as_chunks_mut::<4>();
+    let (out1_quads, out1_tail) = out1.as_chunks_mut::<4>();
+    let scale4 = f32x4::splat(neon, scale);
+    for ((rows, slots0), slots1) in rows4.iter().zip(out0_quads).zip(out1_quads) {
+        let dots = rows.each_ref().map(|row| dot_pair(row));
+        let dots0 = dots.map(|(a, _)| a);
+        let dots1 = dots.map(|(_, b)| b);
+        let u0 = f32x4::from_slice(neon, &dots0)
+            .mul_add_precise(scale4, f32x4::from_slice(neon, slots0));
+        let u1 = f32x4::from_slice(neon, &dots1)
+            .mul_add_precise(scale4, f32x4::from_slice(neon, slots1));
+        if (u0.is_finite() & u1.is_finite()).all_true() {
+            u0.store_slice(slots0);
+            u1.store_slice(slots1);
+        } else {
+            // On the rare invalid block, preserve paired row-order stores.
+            for ((dot0, dot1), (slot0, slot1)) in dots.into_iter().zip(slots0.iter_mut().zip(slots1)) {
+                let u0 = dot0.mul_add(scale, *slot0);
+                let u1 = dot1.mul_add(scale, *slot1);
+                if !u0.is_finite() || !u1.is_finite() {
+                    return false;
+                }
+                *slot0 = u0;
+                *slot1 = u1;
+            }
+        }
+    }
+    for (b_row, (slot0, slot1)) in row_tail.iter().zip(out0_tail.iter_mut().zip(out1_tail)) {
         let (dot0, dot1) = dot_pair(b_row);
         let u0 = dot0.mul_add(scale, *slot0);
         let u1 = dot1.mul_add(scale, *slot1);
@@ -584,7 +639,7 @@ fn lora_multi_b_inplace_two_rank4<W: FastLoraWeight>(
     let r0 = f32x4::from_slice(neon, ranks0);
     let r1 = f32x4::from_slice(neon, ranks1);
     let zero = f32x4::splat(neon, 0.0);
-    lora_multi_b_inplace_two_pinned::<_, 4>(b_weights, scale, out0, out1, |b_row| {
+    lora_multi_b_inplace_two_pinned::<_, 4>(neon, b_weights, scale, out0, out1, |b_row| {
         let w = W::load_x4(neon, b_row);
         let acc0 = w.mul_add_precise(r0, zero);
         let acc1 = w.mul_add_precise(r1, zero);
@@ -613,7 +668,7 @@ fn lora_multi_b_inplace_two_rank8<W: FastLoraWeight>(
     let r10 = f32x4::from_slice(neon, &ranks1[0..4]);
     let r11 = f32x4::from_slice(neon, &ranks1[4..8]);
     let zero = f32x4::splat(neon, 0.0);
-    lora_multi_b_inplace_two_pinned::<_, 8>(b_weights, scale, out0, out1, |b_row| {
+    lora_multi_b_inplace_two_pinned::<_, 8>(neon, b_weights, scale, out0, out1, |b_row| {
         let (w0, w1) = W::load_x8(neon, b_row);
         let acc00 = w0.mul_add_precise(r00, zero);
         let acc01 = w1.mul_add_precise(r01, zero);
@@ -649,7 +704,7 @@ fn lora_multi_b_inplace_two_rank16<W: FastLoraWeight>(
     let r13 = f32x4::from_slice(neon, &ranks1[12..16]);
     let zero = f32x4::splat(neon, 0.0);
 
-    lora_multi_b_inplace_two_pinned::<_, 16>(b_weights, scale, out0, out1, |b_row| {
+    lora_multi_b_inplace_two_pinned::<_, 16>(neon, b_weights, scale, out0, out1, |b_row| {
         let chunks = b_row.as_chunks::<8>().0;
         let (w0, w1) = W::load_x8(neon, &chunks[0]);
         let (w2, w3) = W::load_x8(neon, &chunks[1]);
@@ -681,7 +736,7 @@ fn lora_multi_b_inplace_two_rank32<W: FastLoraWeight>(
     let r1 = load_rank32(neon, ranks1);
     let zero = f32x4::splat(neon, 0.0);
 
-    lora_multi_b_inplace_two_pinned::<_, 32>(b_weights, scale, out0, out1, |b_row| {
+    lora_multi_b_inplace_two_pinned::<_, 32>(neon, b_weights, scale, out0, out1, |b_row| {
         let chunks = b_row.as_chunks::<8>().0;
         let (w0, w1) = W::load_x8(neon, &chunks[0]);
         let mut acc00 = w0.mul_add_precise(r0[0], zero);
@@ -1035,6 +1090,37 @@ mod tests {
                     Some(false)
                 );
                 base[row] = original;
+            }
+        }
+    }
+
+    #[test]
+    fn lora_multi_b_prefill_quad_finishing_preserves_invalid_row_prefix() {
+        for rank in [4, 8, 16, 32] {
+            for tokens in [1, 2, 3] {
+                let mut weights = vec![1.0; 11 * rank];
+                let ranks = vec![1.0; tokens * rank];
+                // A late failure inside the second quad must publish neither
+                // token's failing row, and no subsequent rows.
+                weights[6 * rank + 1] = f32::INFINITY;
+                let mut outputs = vec![vec![-0.0; 11]; tokens];
+                assert_eq!(
+                    lora_multi_b_tokens_in_place_f32(&weights, &ranks, rank, 1.0, &mut outputs),
+                    Some(false)
+                );
+                for output in outputs.iter().take(tokens.min(2)) {
+                    for (index, value) in output.iter().enumerate() {
+                        let expected = if index < 6 {
+                            f32::from(u8::try_from(rank).unwrap_or(0))
+                        } else {
+                            -0.0
+                        };
+                        assert_eq!(value.to_bits(), expected.to_bits());
+                    }
+                }
+                if tokens == 3 {
+                    assert!(outputs[2].iter().all(|x| x.to_bits() == (-0.0_f32).to_bits()));
+                }
             }
         }
     }

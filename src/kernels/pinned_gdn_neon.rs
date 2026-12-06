@@ -2491,21 +2491,25 @@ mod two_row_provisional_tests {
                 decay: 0.875,
                 beta: 0.625,
             };
-            if let Some(res) =
-                try_step_head_provisional(&previous, &mut head_state, input, 0.125, &mut head_out)
-            {
-                res?;
-                for r in 0..8 {
-                    assert_eq!(head_out[r].to_bits(), (exp_vals[r] * 0.125).to_bits());
-                }
-                assert_eq!(
-                    head_state.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    expected_state
-                        .iter()
-                        .map(|v| v.to_bits())
-                        .collect::<Vec<_>>()
-                );
+            let head_result =
+                try_step_head_provisional(&previous, &mut head_state, input, 0.125, &mut head_out);
+            if !matches!(width, 128 | 256) {
+                assert!(head_result.is_none());
+                assert!(head_state.iter().all(|value| value.is_nan()));
+                assert_eq!(head_out.map(f32::to_bits), [0; 8]);
+                continue;
             }
+            head_result.ok_or_else(|| crate::invalid("expected provisional head"))??;
+            for r in 0..8 {
+                assert_eq!(head_out[r].to_bits(), (exp_vals[r] * 0.125).to_bits());
+            }
+            assert_eq!(
+                head_state.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected_state
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
 
             // A nonfinite row in the second group must preserve the first
             // group's outputs and leave the failing group's outputs untouched.

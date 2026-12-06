@@ -7748,6 +7748,25 @@ impl Evaluation<'_, '_, '_> {
                         recurrent_decay(alpha_ref[head], layer.time_bias[head], layer.decay[head])?;
                     let update = sigmoid(beta_ref[head]);
                     let row_stride = g.ssm_head;
+                    if matches!(arithmetic, Arithmetic::PinnedSwift) && row_stride >= 4 {
+                        // Share the exact state-only tiled/carry kernel. This
+                        // singleton performs one decay/dot pass and one update
+                        // pass over four rows, without a query dot or second
+                        // validation sweep over those completed rows.
+                        prefill::step_recurrent_state_only_head_pinned(
+                            arithmetic,
+                            &[crate::kernels::pinned_gdn::StateStepInput {
+                                key: k,
+                                value: v,
+                                decay,
+                                beta: update,
+                            }],
+                            row_stride,
+                            prev_state,
+                            state,
+                        )?;
+                        continue;
+                    }
                     for (row_idx, &value) in v.iter().enumerate() {
                         let prev_row =
                             &prev_state[row_idx * row_stride..(row_idx + 1) * row_stride];
@@ -7757,7 +7776,6 @@ impl Evaluation<'_, '_, '_> {
                             arithmetic.gdn_decay_and_dot_from(prev_row, state_row, k, decay)?;
                         let step_delta = (value - dot_k) * update;
                         arithmetic.gdn_add_scaled(state_row, k, step_delta)?;
-                        finite(state_row, "GDN state")?;
                     }
                 }
                 Ok(())

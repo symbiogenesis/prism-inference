@@ -3848,6 +3848,88 @@ mod tests {
     }
 
     #[test]
+    fn singleton_state_only_decode_group_matches_defensive_rows_and_retries() -> Result<()> {
+        let arithmetic = Arithmetic::PinnedSwift;
+        for width in [4, 17, 128] {
+            let previous: Vec<_> = (0..width * width)
+                .map(|index| {
+                    f32::from(u8::try_from(index % 13).unwrap_or(0)).mul_add(0.03125, -0.25)
+                })
+                .collect();
+            let key = &previous[..width];
+            let mut value = previous[width..2 * width].to_vec();
+            let mut expected = previous.clone();
+            let mut actual = vec![f32::NAN; previous.len()];
+            let input = StateStepInput {
+                key,
+                value: &value,
+                decay: 0.875,
+                beta: 0.625,
+            };
+            super::super::step_recurrent_state_only_rows_single(
+                arithmetic,
+                &[input],
+                0,
+                width,
+                &previous,
+                &mut expected,
+            )?;
+            super::super::step_recurrent_state_only_head_pinned(
+                arithmetic,
+                &[input],
+                width,
+                &previous,
+                &mut actual,
+            )?;
+            assert!(
+                expected
+                    .iter()
+                    .zip(&actual)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+
+            value[width - 1] = f32::NAN;
+            let bad = StateStepInput {
+                key,
+                value: &value,
+                decay: 0.875,
+                beta: 0.625,
+            };
+            assert!(
+                super::super::step_recurrent_state_only_head_pinned(
+                    arithmetic,
+                    &[bad],
+                    width,
+                    &previous,
+                    &mut actual,
+                )
+                .is_err()
+            );
+            value[width - 1] = previous[2 * width - 1];
+            let input = StateStepInput {
+                key,
+                value: &value,
+                decay: 0.875,
+                beta: 0.625,
+            };
+            super::super::step_recurrent_state_only_head_pinned(
+                arithmetic,
+                &[input],
+                width,
+                &previous,
+                &mut actual,
+            )?;
+            assert!(
+                expected
+                    .iter()
+                    .zip(&actual)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "Compares 64-task fused Conv1d + key_dots against unfused path across workers and tile sizes."

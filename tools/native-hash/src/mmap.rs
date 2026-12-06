@@ -423,16 +423,20 @@ impl WeakMappedSlice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use crate::hash_bytes;
+    #[cfg(windows)]
     use std::io::{Read, Seek, SeekFrom, Write};
+    #[cfg(windows)]
     use std::sync::atomic::AtomicU64;
-    #[cfg(not(windows))]
-    use std::sync::atomic::Ordering;
 
+    #[cfg(windows)]
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+    #[cfg(windows)]
     struct TempFile(std::path::PathBuf);
 
+    #[cfg(windows)]
     impl Drop for TempFile {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);

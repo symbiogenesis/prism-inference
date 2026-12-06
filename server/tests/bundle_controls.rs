@@ -1,13 +1,17 @@
-#![cfg(windows)]
 #![forbid(unsafe_code)]
 //! Standalone server release-bundle controls.
 
+#[cfg(windows)]
 use std::{ffi::OsString, io, path::PathBuf};
 
+#[cfg(windows)]
 use bonsai_prism_runtime::swift_session::NON_CONTEXT_MEMORY_BYTES;
+#[cfg(windows)]
 use bonsai_windows_credentials::PrivateDirectory;
+#[cfg(windows)]
 use prism_inference_server::native_child::parse_capacity_for_control;
 
+#[cfg(windows)]
 fn files() -> io::Result<(PrivateDirectory, [OsString; 3])> {
     let directory = PrivateDirectory::create(&std::env::temp_dir())?;
     let paths =
@@ -18,6 +22,7 @@ fn files() -> io::Result<(PrivateDirectory, [OsString; 3])> {
     Ok((directory, paths.map(PathBuf::into_os_string)))
 }
 
+#[cfg(windows)]
 #[test]
 fn native_child_capacity_uses_final_cache_selection_in_either_argument_order() -> io::Result<()> {
     let (_directory, [model, key, _adapter]) = files()?;

@@ -8587,12 +8587,10 @@ mod tests {
             -2.7, -2.1, -1.6, -1.2, -0.9, -0.7, -0.4, -0.13, 0.13, 0.4, 0.7, 0.9, 1.2, 1.6, 2.1,
             2.7,
         ];
-        let near_lower = std::array::from_fn(|index| {
-            -32.0 + f32::from(index.to_le_bytes()[0]) / 64.0
-        });
-        let near_upper = std::array::from_fn(|index| {
-            32.0 - f32::from(15 - index.to_le_bytes()[0]) / 64.0
-        });
+        let near_lower =
+            std::array::from_fn(|index| -32.0 + f32::from(index.to_le_bytes()[0]) / 64.0);
+        let near_upper =
+            std::array::from_fn(|index| 32.0 - f32::from(15 - index.to_le_bytes()[0]) / 64.0);
         for centroids in [ordinary, nonuniform, near_lower, near_upper] {
             for bits in [3, 4] {
                 let quantizer =

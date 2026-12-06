@@ -8081,27 +8081,73 @@ mod tests {
             let mut output = base.clone();
             weights_f32[last] = f32::INFINITY;
             weights_f16[last] = 0x7c00;
-            assert!(super::lora_multi_b_scale_and_finish_f32(
-                &weights_f32, &input, -1.0, &mut output, &mut correction, &parallelism,
-            ).is_err());
-            assert!(output.iter().map(|value| value.to_bits()).eq(expected.iter().copied()));
+            assert!(
+                super::lora_multi_b_scale_and_finish_f32(
+                    &weights_f32,
+                    &input,
+                    -1.0,
+                    &mut output,
+                    &mut correction,
+                    &parallelism,
+                )
+                .is_err()
+            );
+            assert!(
+                output
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .eq(expected.iter().copied())
+            );
             assert_eq!(correction, [] as [f32; 0]);
-            assert!(super::lora_multi_b_scale_and_finish_f16(
-                &weights_f16, &input, -1.0, &mut output, &mut correction, &parallelism,
-            ).is_err());
-            assert!(output.iter().map(|value| value.to_bits()).eq(expected.iter().copied()));
+            assert!(
+                super::lora_multi_b_scale_and_finish_f16(
+                    &weights_f16,
+                    &input,
+                    -1.0,
+                    &mut output,
+                    &mut correction,
+                    &parallelism,
+                )
+                .is_err()
+            );
+            assert!(
+                output
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .eq(expected.iter().copied())
+            );
             assert_eq!(correction, [] as [f32; 0]);
             weights_f32[last] = 0.0;
             weights_f16[last] = 0;
             super::lora_multi_b_scale_and_finish_f32(
-                &weights_f32, &input, -1.0, &mut output, &mut correction, &parallelism,
+                &weights_f32,
+                &input,
+                -1.0,
+                &mut output,
+                &mut correction,
+                &parallelism,
             )?;
-            assert!(output.iter().map(|value| value.to_bits()).eq(recovered.iter().copied()));
+            assert!(
+                output
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .eq(recovered.iter().copied())
+            );
             output.copy_from_slice(&base);
             super::lora_multi_b_scale_and_finish_f16(
-                &weights_f16, &input, -1.0, &mut output, &mut correction, &parallelism,
+                &weights_f16,
+                &input,
+                -1.0,
+                &mut output,
+                &mut correction,
+                &parallelism,
             )?;
-            assert!(output.iter().map(|value| value.to_bits()).eq(recovered.iter().copied()));
+            assert!(
+                output
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .eq(recovered.iter().copied())
+            );
         }
         Ok(())
     }

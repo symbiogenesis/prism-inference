@@ -2,7 +2,7 @@
 
 use super::{
     ChunkTokenInput, dot_scalar, scalar_add_scaled, step_eight_rows_tokens_from,
-    try_step_head_tokens_from,
+    try_step_head_tokens_from, try_step_head_tokens_provisional,
 };
 use crate::{Result, invalid};
 
@@ -197,6 +197,136 @@ fn x1_temporal_gdn_head_rejects_geometry_before_mutation_and_keeps_fallback() ->
         );
         assert_eq!(bits(&state), before);
         assert_eq!(bits(&output), bits(&vec![-7.0; 3 * width]));
+    }
+    Ok(())
+}
+
+#[test]
+fn x1_provisional_temporal_gdn_tiles_match_independent_scalar_bits() -> Result<()> {
+    for width in [128, 256] {
+        let mut previous = values(width * width);
+        previous[0] = -0.0;
+        previous[1] = f32::from_bits(1);
+        previous[width + 1] = -f32::MIN_POSITIVE;
+        let before = bits(&previous);
+        for count in [1, 3, 16, 64] {
+            let key_rows = values(count * width);
+            let mut query_rows = key_rows.clone();
+            query_rows.reverse();
+            let value_rows = values(count * width);
+            let tokens: Vec<_> = key_rows
+                .chunks_exact(width)
+                .zip(query_rows.chunks_exact(width))
+                .zip(value_rows.chunks_exact(width))
+                .enumerate()
+                .map(|(token, ((key, query), value))| ChunkTokenInput {
+                    key,
+                    query,
+                    value,
+                    decay: [0.875, 0.0, -0.0, -0.25][token % 4],
+                    beta: [0.625, -0.0, 0.0, 1.0][token % 4],
+                })
+                .collect();
+            let scale = 0.125;
+            let (expected, expected_output) = oracle(&previous, &tokens, scale)?;
+            let mut state = vec![f32::NAN; previous.len()];
+            let mut output = vec![-7.0; count * width];
+            let result = try_step_head_tokens_provisional(
+                &previous, &mut state, &tokens, scale, &mut output,
+            );
+            if let Some(result) = result {
+                result?;
+                assert_eq!(bits(&state), bits(&expected));
+                assert_eq!(bits(&output), bits(&expected_output));
+            } else {
+                assert!(!cfg!(all(
+                    feature = "experimental-neon",
+                    target_arch = "aarch64",
+                    target_os = "windows",
+                    target_env = "msvc",
+                    target_feature = "neon",
+                )));
+                assert!(state.iter().all(|value| value.is_nan()));
+                assert_eq!(bits(&output), bits(&vec![-7.0; count * width]));
+            }
+            assert_eq!(bits(&previous), before);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn x1_provisional_temporal_gdn_rejects_late_overflow_and_retries_dirty_delta() -> Result<()> {
+    for width in [128, 256] {
+        let previous = vec![0.0; width * width];
+        let before = bits(&previous);
+        let mut key = vec![0.0; width];
+        key[width - 1] = 2.0;
+        let query = vec![0.0; width];
+        for count in [1, 3] {
+            let good_values = vec![0.125; width];
+            let mut bad_values = good_values.clone();
+            bad_values[15] = f32::MAX;
+            let good = ChunkTokenInput {
+                key: &key,
+                query: &query,
+                value: &good_values,
+                decay: 0.5,
+                beta: 1.0,
+            };
+            let mut tokens = vec![good; count];
+            let bad_token = count / 2;
+            tokens[bad_token].value = &bad_values;
+            // A zero query and a later zero decay cannot hide an infinite
+            // update. The first failed group must replay its original error.
+            if count > 1 {
+                tokens[count - 1].decay = 0.0;
+            }
+            let mut state = vec![-5.0; previous.len()];
+            let mut output = vec![-7.0; count * width];
+
+            let mut malformed = tokens.clone();
+            malformed[count - 1].query = &query[..width - 1];
+            assert!(
+                try_step_head_tokens_provisional(
+                    &previous, &mut state, &malformed, 0.125, &mut output,
+                )
+                .ok_or_else(|| invalid("malformed provisional head did not reject"))?
+                .is_err()
+            );
+            assert_eq!(bits(&state), bits(&vec![-5.0; previous.len()]));
+            assert_eq!(bits(&output), bits(&vec![-7.0; count * width]));
+
+            let Some(result) = try_step_head_tokens_provisional(
+                &previous, &mut state, &tokens, 0.125, &mut output,
+            ) else {
+                assert_eq!(bits(&state), bits(&vec![-5.0; previous.len()]));
+                assert_eq!(bits(&output), bits(&vec![-7.0; count * width]));
+                continue;
+            };
+            let error = result
+                .err()
+                .ok_or_else(|| invalid("late provisional overflow was accepted"))?;
+            let mut control = vec![-5.0; previous.len()];
+            let mut control_output = vec![-7.0; count * width];
+            let expected_error =
+                legacy_head(&previous, &mut control, &tokens, 0.125, &mut control_output)
+                    .err()
+                    .ok_or_else(|| invalid("defensive overflow was accepted"))?;
+            assert_eq!(error.to_string(), expected_error.to_string());
+            assert_eq!(bits(&previous), before);
+
+            // Neither the dirty state nor a published prefix is a retry input.
+            tokens[bad_token].value = &good_values;
+            let (expected, expected_output) = oracle(&previous, &tokens, 0.125)?;
+            try_step_head_tokens_provisional(
+                &previous, &mut state, &tokens, 0.125, &mut output,
+            )
+            .ok_or_else(|| invalid("provisional GDN retry unexpectedly unavailable"))??;
+            assert_eq!(bits(&state), bits(&expected));
+            assert_eq!(bits(&output), bits(&expected_output));
+            assert_eq!(bits(&previous), before);
+        }
     }
     Ok(())
 }

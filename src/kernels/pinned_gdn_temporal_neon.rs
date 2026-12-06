@@ -12,6 +12,38 @@ use super::super::ChunkTokenInput;
 type Block = [f32x4<Neon>; 4];
 type Pair<const BLOCKS: usize> = [[Block; BLOCKS]; 2];
 
+// The defensive row API keeps SIMD scratch until all eight rows succeed.
+// Graph deltas are already disposable, so they can be the temporal workspace.
+// Monomorphization keeps these policies separate, including the finite check.
+trait PairWork {
+    fn read(&self, neon: Neon, row: usize, block: usize, lane: usize) -> f32x4<Neon>;
+    fn write(&mut self, row: usize, block: usize, lane: usize, value: f32x4<Neon>);
+}
+
+impl<const BLOCKS: usize> PairWork for Pair<BLOCKS> {
+    #[inline]
+    fn read(&self, _neon: Neon, row: usize, block: usize, lane: usize) -> f32x4<Neon> {
+        self[row][block][lane]
+    }
+
+    #[inline]
+    fn write(&mut self, row: usize, block: usize, lane: usize, value: f32x4<Neon>) {
+        self[row][block][lane] = value;
+    }
+}
+
+impl PairWork for [&mut [[f32; 4]]; 2] {
+    #[inline]
+    fn read(&self, neon: Neon, row: usize, block: usize, lane: usize) -> f32x4<Neon> {
+        f32x4::from_slice(neon, &self[row][block * 4 + lane])
+    }
+
+    #[inline]
+    fn write(&mut self, row: usize, block: usize, lane: usize, value: f32x4<Neon>) {
+        value.store_slice(&mut self[row][block * 4 + lane]);
+    }
+}
+
 #[inline]
 fn reduce(sums: [Block; 2]) -> Option<[f32; 2]> {
     let dots = sums.map(|[a, b, c, d]| ((a + c) + (b + d)).reduce_sum());
@@ -19,10 +51,10 @@ fn reduce(sums: [Block; 2]) -> Option<[f32; 2]> {
 }
 
 #[inline]
-fn first_key_dot<const BLOCKS: usize>(
+fn first_key_dot<W: PairWork>(
     neon: Neon,
     previous: [&[f32]; 2],
-    work: &mut Pair<BLOCKS>,
+    work: &mut W,
     input: ChunkTokenInput<'_>,
 ) -> Option<[f32; 2]> {
     let mut sums = [[f32x4::splat(neon, 0.0); 4]; 2];
@@ -41,7 +73,7 @@ fn first_key_dot<const BLOCKS: usize>(
             let offset = lane * 4;
             for (row, source) in [row0, row1].into_iter().enumerate() {
                 let decayed = f32x4::from_slice(neon, &source[offset..offset + 4]) * decay;
-                work[row][block][lane] = decayed;
+                work.write(row, block, lane, decayed);
                 sums[row][lane] = decayed.mul_add_precise(key, sums[row][lane]);
             }
         }
@@ -54,9 +86,9 @@ fn first_key_dot<const BLOCKS: usize>(
 /// The final pass publishes the ordinary (undecayed) state. Keeping NEXT a
 /// constant eliminates next-token input accesses on the final pass.
 #[inline]
-fn advance_pair<const BLOCKS: usize, const NEXT: bool>(
+fn advance_pair<const NEXT: bool, const CHECK_CELLS: bool, W: PairWork>(
     neon: Neon,
-    work: &mut Pair<BLOCKS>,
+    work: &mut W,
     input: ChunkTokenInput<'_>,
     next: ChunkTokenInput<'_>,
     scales: [f32; 2],
@@ -90,22 +122,25 @@ fn advance_pair<const BLOCKS: usize, const NEXT: bool>(
             } else {
                 zero
             };
-            for (((row, query_sum), next_sum), scale) in work
+            for (row, ((query_sum, next_sum), scale)) in query_sum
                 .iter_mut()
-                .zip(&mut query_sum)
                 .zip(&mut next_sum)
                 .zip(scales)
+                .enumerate()
             {
-                let updated = scale.mul_add_precise(key, row[block][lane]);
-                *finite &= updated.is_finite();
+                let updated = scale.mul_add_precise(key, work.read(neon, row, block, lane));
+                if CHECK_CELLS {
+                    *finite &= updated.is_finite();
+                }
                 query_sum[lane] = updated.mul_add_precise(query, query_sum[lane]);
-                if NEXT {
+                let stored = if NEXT {
                     let decayed = updated * next_decay;
                     next_sum[lane] = decayed.mul_add_precise(next_key, next_sum[lane]);
-                    row[block][lane] = decayed;
+                    decayed
                 } else {
-                    row[block][lane] = updated;
-                }
+                    updated
+                };
+                work.write(row, block, lane, stored);
             }
         }
     }
@@ -122,6 +157,36 @@ pub(super) fn run_pair<const BLOCKS: usize>(
     work: &mut Pair<BLOCKS>,
     inputs: &[ChunkTokenInput<'_>],
     row: usize,
+    stage: impl FnMut(usize, [f32; 2]),
+) -> bool {
+    run_pair_work::<true, _>(neon, previous, work, inputs, row, stage)
+}
+
+/// The admitted graph-only path may dirty both destinations on failure.
+/// Every updated cell participates in the complete query dot: a nonfinite
+/// cell yields a nonfinite product even if its query operand is zero, and
+/// subsequent FMAs and the same reduction tree cannot recover a finite sum.
+/// Checking the query dot thus proves the same cell predicate without an
+/// independent mask reduction. The caller retains immutable rows for replay.
+pub(super) fn run_pair_provisional(
+    neon: Neon,
+    previous: [&[f32]; 2],
+    states: [&mut [f32]; 2],
+    inputs: &[ChunkTokenInput<'_>],
+    row: usize,
+    stage: impl FnMut(usize, [f32; 2]),
+) -> bool {
+    let mut work = states.map(|state| state.as_chunks_mut::<4>().0);
+    run_pair_work::<false, _>(neon, previous, &mut work, inputs, row, stage)
+}
+
+#[inline]
+fn run_pair_work<const CHECK_CELLS: bool, W: PairWork>(
+    neon: Neon,
+    previous: [&[f32]; 2],
+    work: &mut W,
+    inputs: &[ChunkTokenInput<'_>],
+    row: usize,
     mut stage: impl FnMut(usize, [f32; 2]),
 ) -> bool {
     let Some(mut dots) = first_key_dot(neon, previous, work, inputs[0]) else {
@@ -131,9 +196,9 @@ pub(super) fn run_pair<const BLOCKS: usize>(
     for (token, &input) in inputs.iter().enumerate() {
         let scales = std::array::from_fn(|r| (input.value[row + r] - dots[r]) * input.beta);
         let result = if let Some(&next) = inputs.get(token + 1) {
-            advance_pair::<BLOCKS, true>(neon, work, input, next, scales, &mut finite)
+            advance_pair::<true, CHECK_CELLS, _>(neon, work, input, next, scales, &mut finite)
         } else {
-            advance_pair::<BLOCKS, false>(neon, work, input, input, scales, &mut finite)
+            advance_pair::<false, CHECK_CELLS, _>(neon, work, input, input, scales, &mut finite)
         };
         let Some((query_dots, next_dots)) = result else {
             return false;
@@ -141,5 +206,5 @@ pub(super) fn run_pair<const BLOCKS: usize>(
         stage(token, query_dots);
         dots = next_dots;
     }
-    finite.all_true()
+    !CHECK_CELLS || finite.all_true()
 }

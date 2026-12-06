@@ -1654,6 +1654,75 @@ pub(super) fn try_step_head_tokens_from(
     Some(Ok(()))
 }
 
+/// Consumes the same complete-head proof, but retains no second state or tile
+/// staging buffer. These destinations belong to an uncommitted graph delta.
+pub(super) fn try_step_head_tokens_provisional(
+    previous: &[f32],
+    state: &mut [f32],
+    inputs: &[super::ChunkTokenInput<'_>],
+    scale: f32,
+    output: &mut [f32],
+) -> Option<Result<()>> {
+    // The existing singleton head kernel already owns provisional-delta
+    // semantics and the width-128 path retains its first decayed blocks.
+    if let [input] = inputs {
+        return try_step_head_provisional(previous, state, *input, scale, output);
+    }
+    let neon = fearless_simd::Level::baseline().as_neon()?;
+    let width = inputs[0].key.len();
+    for (group, (previous, state)) in previous
+        .chunks_exact(width * 8)
+        .zip(state.chunks_exact_mut(width * 8))
+        .enumerate()
+    {
+        let group_row = group * 8;
+        let complete = previous
+            .chunks_exact(width * 2)
+            .zip(state.chunks_exact_mut(width * 2))
+            .enumerate()
+            .all(|(pair, (previous, state))| {
+                let row = group_row + pair * 2;
+                let (p0, p1) = previous.split_at(width);
+                let (s0, s1) = state.split_at_mut(width);
+                temporal::run_pair_provisional(
+                    neon,
+                    [p0, p1],
+                    [s0, s1],
+                    inputs,
+                    row,
+                    |token, dots| {
+                        let start = token * width + row;
+                        for (slot, dot) in output[start..start + 2].iter_mut().zip(dots) {
+                            *slot = dot * scale;
+                        }
+                    },
+                )
+            });
+        if !complete {
+            // Never read the dirty native attempt. The row-major replay
+            // recovers the same error precedence as the defensive helper.
+            for (offset, (previous, state)) in previous
+                .chunks_exact(width)
+                .zip(state.chunks_exact_mut(width))
+                .enumerate()
+            {
+                if let Err(error) = super::step_row_tokens_from(
+                    previous,
+                    state,
+                    inputs,
+                    group_row + offset,
+                    width,
+                    scale,
+                    output,
+                ) {
+                    return Some(Err(error));
+                }
+            }
+        }
+    }
+    Some(Ok(()))
+}
+
 #[inline]
 fn step_eight_rows_tokens_from_blocks<const BLOCKS: usize>(
     previous: [&[f32]; 8],

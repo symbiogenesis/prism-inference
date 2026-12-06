@@ -3,7 +3,7 @@
 //! A token's FMA update and query dot share the same loaded state as the
 //! following token's separately rounded decay and key dot. Two rows keep
 //! the two independent four-register trees per row within the register budget.
-//! All work and outputs are private until the caller's eight-row publication.
+//! The defensive path stages eight rows; graph work remains private until layer commit.
 
 use fearless_simd::{Neon, f32x4, mask32x4, prelude::*};
 

@@ -528,8 +528,8 @@ mod pq2_tests {
         let caps = [dot];
         let tokens = source_tokens();
         let owned_rows = source_rows();
-        let rows = owned_rows.each_ref().map(|row| row.as_slice());
-        let refs = tokens.each_ref().map(|token| token.as_slice());
+        let rows = owned_rows.each_ref().map(<[u8; 102]>::as_slice);
+        let refs = tokens.each_ref().map(<[Pq2Activation; 3]>::as_slice);
         let mut panels = Vec::new();
         for pair in refs.as_chunks::<2>().0 {
             dot.append_i8mm_pair_blocks(pair[0], pair[1], &mut panels)
@@ -579,13 +579,13 @@ mod pq2_tests {
         rows[7][68..70].copy_from_slice(&0x7c00_u16.to_le_bytes());
         assert!(
             prepared
-                .dot_rows::<3, true>(rows.each_ref().map(|row| row.as_slice()))
+                .dot_rows::<3, true>(rows.each_ref().map(<[u8; 102]>::as_slice))
                 .is_none()
         );
         rows = source_rows();
         assert!(
             prepared
-                .dot_rows::<3, true>(rows.each_ref().map(|row| row.as_slice()))
+                .dot_rows::<3, true>(rows.each_ref().map(<[u8; 102]>::as_slice))
                 .is_some()
         );
         Ok(())

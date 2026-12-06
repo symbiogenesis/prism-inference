@@ -238,18 +238,21 @@ fn x1_provisional_temporal_gdn_tiles_match_independent_scalar_bits() -> Result<(
                 scale,
                 &mut output,
             );
-            if let Some(result) = result {
-                result?;
-                assert_eq!(bits(&state), bits(&expected));
-                assert_eq!(bits(&output), bits(&expected_output));
-            } else {
-                assert!(!cfg!(all(
+            assert_eq!(
+                result.is_some(),
+                cfg!(all(
                     feature = "experimental-neon",
                     target_arch = "aarch64",
                     target_os = "windows",
                     target_env = "msvc",
                     target_feature = "neon",
-                )));
+                ))
+            );
+            if let Some(result) = result {
+                result?;
+                assert_eq!(bits(&state), bits(&expected));
+                assert_eq!(bits(&output), bits(&expected_output));
+            } else {
                 assert!(state.iter().all(|value| value.is_nan()));
                 assert_eq!(bits(&output), bits(&vec![-7.0; count * width]));
             }

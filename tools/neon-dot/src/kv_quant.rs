@@ -7586,27 +7586,30 @@ mod native {
         signs: &[[bool; DIMENSION]; 3],
         inverse: bool,
     ) -> bool {
-        // SAFETY: entry dispatch has detected baseline NEON. All passes
-        // use the same exclusive fixed row and immutable fixed-size signs.
-        unsafe {
-            if inverse {
-                // Move a completed pass's signs to the next pass's load.
-                if !signed_hadamard_neon(values, None)
-                    || !signed_hadamard_neon(values, Some(&signs[2]))
-                    || !signed_hadamard_neon(values, Some(&signs[1]))
-                {
+        if inverse {
+            // Move a completed pass's signs to the next pass's load.
+            if !signed_hadamard(values, None)
+                || !signed_hadamard(values, Some(&signs[2]))
+                || !signed_hadamard(values, Some(&signs[1]))
+            {
+                return false;
+            }
+            super::apply_signs(values, &signs[0]);
+        } else {
+            for signs in signs {
+                if !signed_hadamard(values, Some(signs)) {
                     return false;
-                }
-                super::apply_signs(values, &signs[0]);
-            } else {
-                for signs in signs {
-                    if !signed_hadamard_neon(values, Some(signs)) {
-                        return false;
-                    }
                 }
             }
         }
         true
+    }
+
+    #[inline]
+    fn signed_hadamard(values: &mut [f32; DIMENSION], signs: Option<&[bool; DIMENSION]>) -> bool {
+        // SAFETY: this private wrapper is called only after entry dispatch
+        // detected baseline NEON, with an exclusive row and immutable signs.
+        unsafe { signed_hadamard_neon(values, signs) }
     }
 
     const SIGN_LANES: [[u8; 16]; 4] = [

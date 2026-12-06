@@ -819,7 +819,7 @@ fn adjusted_block_cursor_matches_full_heap_with_dense_runs_and_tail() -> Result<
         assert!(
             select_top_k_logits::<true>(&invalid_logits, keep, &adjustments, &mut actual).is_err()
         );
-        assert!(actual.is_empty());
+        assert_eq!(actual, []);
         select_top_k_logits::<false>(&logits, keep, &adjustments, &mut actual)?;
         for (got, want) in actual.iter().zip(&expected) {
             assert_eq!(got.id, want.id);

@@ -47,93 +47,95 @@ fn oracle_row(
 #[test]
 fn pinned_gdn_temporal_pipeline_fuses_distinct_tokens_and_preserves_group_bits() -> Result<()> {
     for width in [16, 128, 144, 256] {
-        let previous = values(8 * width);
-        let mut key = values(3 * width);
-        key.rotate_left(width / 2);
-        let mut query = values(3 * width);
-        query.reverse();
-        let value = values(3 * width);
-        let inputs: Vec<_> = key
-            .chunks_exact(width)
-            .zip(query.chunks_exact(width))
-            .zip(value.chunks_exact(width))
-            .enumerate()
-            .map(|(token, ((key, query), value))| ChunkTokenInput {
-                query,
-                key,
-                value,
-                decay: [0.875, -0.0, 0.625][token],
-                beta: [0.625, -0.25, 1.0][token],
-            })
-            .collect();
-        let source = std::array::from_fn(|row| &previous[row * width..(row + 1) * width]);
-        let mut expected = previous.clone();
-        let mut expected_output = vec![-7.0; 3 * width];
-        for (row, state) in expected.chunks_exact_mut(width).enumerate() {
-            oracle_row(state, &inputs, row, width, &mut expected_output)?;
+        for count in [1, 3, 64] {
+            verify_temporal_pipeline_case(width, count)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_temporal_pipeline_case(width: usize, count: usize) -> Result<()> {
+    // Exercise the last eight rows in a token-major output, leaving an
+    // unrelated prefix of every token untouched on success as well as failure.
+    let row_base = width - 8;
+    let previous = values(8 * width);
+    let mut key = values(count * width);
+    key.rotate_left(width / 2);
+    let mut query = values(count * width);
+    query.reverse();
+    let value = values(count * width);
+    let inputs: Vec<_> = key
+        .chunks_exact(width)
+        .zip(query.chunks_exact(width))
+        .zip(value.chunks_exact(width))
+        .enumerate()
+        .map(|(token, ((key, query), value))| ChunkTokenInput {
+            query,
+            key,
+            value,
+            decay: [0.875, 0.5, -0.0, 0.625][token % 4],
+            beta: [0.625, -0.25, 1.0, -0.0][token % 4],
+        })
+        .collect();
+    let source = std::array::from_fn(|row| &previous[row * width..(row + 1) * width]);
+    let mut expected = previous.clone();
+    let mut expected_output = vec![-7.0; count * width];
+    for (row, state) in expected.chunks_exact_mut(width).enumerate() {
+        oracle_row(state, &inputs, row_base + row, width, &mut expected_output)?;
+    }
+    let mut actual = vec![-5.0; previous.len()];
+    let mut output = vec![-7.0; count * width];
+    assert!(super::step_eight_rows_tokens_from(
+        source,
+        mutable_rows(&mut actual, width)?,
+        &inputs,
+        row_base,
+        width,
+        0.125,
+        &mut output,
+    ));
+    assert_eq!(bits(&actual), bits(&expected));
+    assert_eq!(bits(&output), bits(&expected_output));
+    let mut in_place = previous.clone();
+    assert!(super::step_eight_rows_tokens_in_place(
+        mutable_rows(&mut in_place, width)?,
+        &inputs,
+        row_base,
+    ));
+    assert_eq!(bits(&in_place), bits(&expected));
+
+    // Refuse a late query or next-key failure before any external state
+    // or output changes. A late value failure in the last row exercises
+    // the same boundary after the earlier pairs have completed.
+    for failure in 0..3 {
+        let mut poisoned = vec![0.0; width];
+        let mut bad = inputs.clone();
+        poisoned[width - 1] = f32::NAN;
+        match failure {
+            0 => bad[count - 1].query = &poisoned,
+            1 => bad[count - 1].key = &poisoned,
+            _ => bad[count - 1].value = &poisoned,
         }
         let mut actual = vec![-5.0; previous.len()];
-        let mut output = vec![-7.0; 3 * width];
-        assert!(super::step_eight_rows_tokens_from(
+        let mut output = vec![-7.0; count * width];
+        assert!(!super::step_eight_rows_tokens_from(
             source,
             mutable_rows(&mut actual, width)?,
-            &inputs,
-            0,
+            &bad,
+            row_base,
             width,
             0.125,
             &mut output,
         ));
-        assert_eq!(bits(&actual), bits(&expected));
-        assert_eq!(bits(&output), bits(&expected_output));
+        assert_eq!(bits(&actual), bits(&vec![-5.0; previous.len()]));
+        assert_eq!(bits(&output), bits(&vec![-7.0; count * width]));
         let mut in_place = previous.clone();
-        assert!(super::step_eight_rows_tokens_in_place(
+        assert!(!super::step_eight_rows_tokens_in_place(
             mutable_rows(&mut in_place, width)?,
-            &inputs,
-            0,
+            &bad,
+            row_base,
         ));
-        assert_eq!(bits(&in_place), bits(&expected));
-
-        // Refuse a late query or next-key failure before any external state
-        // or output changes. A late value failure in the last row exercises
-        // the same boundary after the earlier pairs have completed.
-        for failure in 0..3 {
-            let mut poisoned = vec![0.0; width];
-            let mut bad = inputs.clone();
-            match failure {
-                0 => {
-                    poisoned[width - 1] = f32::NAN;
-                    bad[2].query = &poisoned;
-                }
-                1 => {
-                    poisoned[width - 1] = f32::NAN;
-                    bad[2].key = &poisoned;
-                }
-                _ => {
-                    poisoned[7] = f32::NAN;
-                    bad[2].value = &poisoned;
-                }
-            }
-            let mut actual = vec![-5.0; previous.len()];
-            let mut output = vec![-7.0; 3 * width];
-            assert!(!super::step_eight_rows_tokens_from(
-                source,
-                mutable_rows(&mut actual, width)?,
-                &bad,
-                0,
-                width,
-                0.125,
-                &mut output,
-            ));
-            assert_eq!(bits(&actual), bits(&vec![-5.0; previous.len()]));
-            assert_eq!(bits(&output), bits(&vec![-7.0; 3 * width]));
-            let mut in_place = previous.clone();
-            assert!(!super::step_eight_rows_tokens_in_place(
-                mutable_rows(&mut in_place, width)?,
-                &bad,
-                0,
-            ));
-            assert_eq!(bits(&in_place), bits(&previous));
-        }
+        assert_eq!(bits(&in_place), bits(&previous));
     }
     Ok(())
 }

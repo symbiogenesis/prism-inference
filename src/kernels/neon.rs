@@ -1097,8 +1097,8 @@ pub(super) fn lora_multi_a_f16(
     }
     let (w_tail, r_tail) = if r_tail.len() >= 2 {
         let (first_two, remaining_weights) = w_tail.split_at(2 * in_features);
-        let (first, second) = first_two.split_at(in_features);
-        let [[left], [right]] = dot_f16_f32_pair_tokens(neon, [first, second], [input]);
+        let [[left], [right]] =
+            dot_f16_f32_pair_tokens(neon, first_two.split_at(in_features).into(), [input]);
         if !left.is_finite() || !right.is_finite() {
             return Some(false);
         }
@@ -1201,8 +1201,8 @@ pub(super) fn lora_multi_a_f32(
     }
     let (w_tail, r_tail) = if r_tail.len() >= 2 {
         let (first_two, remaining_weights) = w_tail.split_at(2 * in_features);
-        let (first, second) = first_two.split_at(in_features);
-        let [[left], [right]] = dot_f32_f32_pair_tokens(neon, [first, second], [input]);
+        let [[left], [right]] =
+            dot_f32_f32_pair_tokens(neon, first_two.split_at(in_features).into(), [input]);
         if !left.is_finite() || !right.is_finite() {
             return Some(false);
         }

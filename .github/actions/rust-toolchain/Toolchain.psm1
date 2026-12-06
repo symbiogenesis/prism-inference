@@ -63,6 +63,7 @@ function Install-VerifiedRustToolchain {
         & $RunRustup -Arguments $arguments | ForEach-Object { Write-Information -MessageData $_ -InformationAction Continue }
     }
     $verify = {
+        param([scriptblock]$LinkerFileExists)
         # rustup run never installs a missing compiler implicitly.
         $identity = @(& $RunRustup -Arguments @('run', $Toolchain, 'rustc', '-vV'))
         if ($identity -cnotcontains "host: $ExpectedHost") { throw 'Rust compiler has an unexpected host.' }
@@ -71,7 +72,7 @@ function Install-VerifiedRustToolchain {
             throw 'Rust compiler resolved outside the exact toolchain directory.'
         }
         if ($ExpectedHost -ceq 'aarch64-pc-windows-msvc' -and
-            -not (& $TestLinkerFile (Join-Path $ToolchainPath "lib/rustlib/$ExpectedHost/bin/rust-lld.exe"))) {
+            -not (& $LinkerFileExists (Join-Path $ToolchainPath "lib/rustlib/$ExpectedHost/bin/rust-lld.exe"))) {
             throw 'The pinned Rust toolchain is missing its bundled Windows ARM64 linker.'
         }
         $installed = @(& $RunRustup -Arguments @('component', 'list', '--toolchain', $Toolchain, '--installed', '--quiet'))
@@ -84,7 +85,7 @@ function Install-VerifiedRustToolchain {
     }
     if (-not $CacheRestored) { & $install }
     try {
-        $identity = & $verify
+        $identity = & $verify $TestLinkerFile
     } catch {
         # A bad optional cache may be discarded once on an ephemeral hosted
         # runner. Never uninstall an owner-managed installation or hide a bad
@@ -93,7 +94,7 @@ function Install-VerifiedRustToolchain {
         Write-Warning "Discarding the invalid restored compiler: $_"
         & $RunRustup -Arguments @('toolchain', 'uninstall', $Toolchain) | ForEach-Object { Write-Information -MessageData $_ -InformationAction Continue }
         & $install
-        $identity = & $verify
+        $identity = & $verify $TestLinkerFile
     }
     foreach ($line in $identity) { Write-Information -MessageData $line -InformationAction Continue }
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($identity -join "`n")))).ToLowerInvariant()

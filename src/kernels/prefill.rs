@@ -98,6 +98,27 @@ fn dot_quantized_tile_row(
     Ok(sums)
 }
 
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+fn q8_token_refs(
+    preparations: &[MatvecScratch],
+    blocks: usize,
+) -> Option<[&[super::Q8Block]; MAX_TILE_TOKENS]> {
+    let mut refs: [&[super::Q8Block]; MAX_TILE_TOKENS] = [&[]; MAX_TILE_TOKENS];
+    if preparations.len() > refs.len() {
+        return None;
+    }
+    for (slot, scratch) in refs.iter_mut().zip(preparations) {
+        *slot = scratch.q8.get(..blocks)?;
+    }
+    Some(refs)
+}
+
 #[derive(Clone)]
 struct PreparedBatch {
     tokens: usize,
@@ -942,6 +963,24 @@ impl ProjectionTile {
                     } else {
                         None
                     };
+                    #[cfg(all(
+                        feature = "experimental-neon",
+                        target_arch = "aarch64",
+                        target_os = "windows",
+                        target_env = "msvc",
+                        target_feature = "neon"
+                    ))]
+                    let q8_prepared = if tensor.kind == Q8_0 && backend != MatvecBackend::Scalar {
+                        bonsai_neon_dot::Q8Dotprod::detect().and_then(|dotprod| {
+                            let q8_len = columns / 32;
+                            let refs = q8_token_refs(preparations, q8_len)?;
+                            let panels = q8_panels_opt
+                                .and_then(|panels| panels.get(..(inputs.len() / 2) * q8_len));
+                            dotprod.prepare_prefill(&refs[..inputs.len()], panels)
+                        })
+                    } else {
+                        None
+                    };
                     let dot_quant_one =
                         |row: &[u8], decoded: &mut u64| -> Result<[f32; MAX_TILE_TOKENS]> {
                             dot_quantized_tile_row(
@@ -961,15 +1000,10 @@ impl ProjectionTile {
                             target_env = "msvc",
                             target_feature = "neon"
                         ))]
-                        if tensor.kind == Q8_0
-                            && let Some(q8_panels) = q8_panels_opt
-                            && let Some(res) = super::neon::dot_q8_0_eight_rows_tile_with_panels::<
-                                MAX_TILE_TOKENS,
-                            >(
-                                rows8, preparations, q8_panels, columns / 32
-                            )
-                        {
-                            return res;
+                        if let Some(prepared) = q8_prepared.as_ref() {
+                            return prepared
+                                .dot_rows::<MAX_TILE_TOKENS>(rows8)
+                                .ok_or_else(|| invalid("nonfinite tensor or activation value"));
                         }
                         #[cfg(all(
                             feature = "experimental-neon",
@@ -1310,90 +1344,17 @@ impl ProjectionTile {
                 target_env = "msvc",
                 target_feature = "neon"
             ))]
-            let ptq1_q8_len = columns / 32;
-            #[cfg(all(
-                feature = "experimental-neon",
-                target_arch = "aarch64",
-                target_os = "windows",
-                target_env = "msvc",
-                target_feature = "neon"
-            ))]
-            let mut ptq1_arg_chunks: [[&[super::Q8Block]; 8]; 8] = [[&[]; 8]; 8];
-            #[cfg(all(
-                feature = "experimental-neon",
-                target_arch = "aarch64",
-                target_os = "windows",
-                target_env = "msvc",
-                target_feature = "neon"
-            ))]
-            let mut ptq1_rem_acts: [&[super::Q8Block]; 8] = [&[]; 8];
-            #[cfg(all(
-                feature = "experimental-neon",
-                target_arch = "aarch64",
-                target_os = "windows",
-                target_env = "msvc",
-                target_feature = "neon"
-            ))]
-            let mut ptq1_panel_chunks: [[&[bonsai_neon_dot::Ptq1PinnedI8mmPairBlock];
-                4]; 8] = [[&[]; 4]; 8];
-            #[cfg(all(
-                feature = "experimental-neon",
-                target_arch = "aarch64",
-                target_os = "windows",
-                target_env = "msvc",
-                target_feature = "neon"
-            ))]
-            let mut ptq1_rem_panels: [&[bonsai_neon_dot::Ptq1PinnedI8mmPairBlock]; 3] = [&[]; 3];
-            #[cfg(all(
-                feature = "experimental-neon",
-                target_arch = "aarch64",
-                target_os = "windows",
-                target_env = "msvc",
-                target_feature = "neon"
-            ))]
-            let ptq1_total_pairs = inputs.len() / 2;
-            #[cfg(all(
-                feature = "experimental-neon",
-                target_arch = "aarch64",
-                target_os = "windows",
-                target_env = "msvc",
-                target_feature = "neon"
-            ))]
-            let ptq1_pinned_dotprod = if tensor.kind == PTQ1
-                && pinned
-                && backend != MatvecBackend::Scalar
-                && columns.is_multiple_of(128)
-                && ptq1_panels_valid
-                && ptq1_total_pairs > 0
-                && ptq1_panels_slice.len() >= ptq1_total_pairs * ptq1_q8_len
-                && preparations
-                    .iter()
-                    .all(|scratch| scratch.q8.len() >= ptq1_q8_len)
-                && let Some(dotprod) = bonsai_neon_dot::Ptq1Dotprod::detect()
-                && dotprod.has_i8mm()
-            {
-                for (c, chunk) in pq2_chunks8.iter().enumerate() {
-                    ptq1_arg_chunks[c] = std::array::from_fn(|t| &chunk[t].q8[..ptq1_q8_len]);
-                }
-                for (t, scratch) in pq2_rem8.iter().enumerate() {
-                    ptq1_rem_acts[t] = &scratch.q8[..ptq1_q8_len];
-                }
-                for (c, panel_chunk) in ptq1_panel_chunks[..pq2_chunks8.len()]
-                    .iter_mut()
-                    .enumerate()
-                {
-                    for (p, slot) in panel_chunk.iter_mut().enumerate() {
-                        let start = (c * 4 + p) * ptq1_q8_len;
-                        *slot = &ptq1_panels_slice[start..start + ptq1_q8_len];
-                    }
-                }
-                let rem_pair_base = pq2_chunks8.len() * 4;
-                let rem_pairs = pq2_rem8.len() / 2;
-                for (p, slot) in ptq1_rem_panels[..rem_pairs].iter_mut().enumerate() {
-                    let start = (rem_pair_base + p) * ptq1_q8_len;
-                    *slot = &ptq1_panels_slice[start..start + ptq1_q8_len];
-                }
-                Some(dotprod)
+            let ptq1_prepared = if tensor.kind == PTQ1 && backend != MatvecBackend::Scalar {
+                bonsai_neon_dot::Ptq1Dotprod::detect().and_then(|dotprod| {
+                    let q8_len = columns / 32;
+                    let refs = q8_token_refs(preparations, q8_len)?;
+                    let panels = if pinned && ptq1_panels_valid && dotprod.has_i8mm() {
+                        ptq1_panels_slice.get(..(inputs.len() / 2) * q8_len)
+                    } else {
+                        None
+                    };
+                    dotprod.prepare_prefill(&refs[..inputs.len()], panels)
+                })
             } else {
                 None
             };
@@ -1633,53 +1594,13 @@ impl ProjectionTile {
                     target_env = "msvc",
                     target_feature = "neon"
                 ))]
-                if let Some(ptq1_dotprod) = ptq1_pinned_dotprod {
-                    let mut sums = [[0.0_f32; MAX_TILE_TOKENS]; 8];
-                    if !pq2_chunks8.is_empty() {
-                        let mut out_buf = [[[0.0_f32; 8]; 8]; 8];
-                        let out_slice = &mut out_buf[..pq2_chunks8.len()];
-                        let Some(()) = ptq1_dotprod.dot_scaled_8x8_chunks_with_pinned_panels(
-                            rows8,
-                            &ptq1_arg_chunks[..pq2_chunks8.len()],
-                            &ptq1_panel_chunks[..pq2_chunks8.len()],
-                            out_slice,
-                        ) else {
-                            return Err(invalid("nonfinite tensor or activation value"));
-                        };
-                        for (c, chunk_out) in out_slice.iter().enumerate() {
-                            let base = c * 8;
-                            for row in 0..8 {
-                                sums[row][base..base + 8].copy_from_slice(&chunk_out[row]);
-                            }
-                        }
+                if let Some(prepared) = ptq1_prepared.as_ref() {
+                    let sums = if pinned {
+                        prepared.dot_rows::<MAX_TILE_TOKENS, true>(rows8)
+                    } else {
+                        prepared.dot_rows::<MAX_TILE_TOKENS, false>(rows8)
                     }
-                    if !pq2_rem8.is_empty() {
-                        let mut rem_out = [[0.0_f32; 8]; 8];
-                        let rem_pairs = pq2_rem8.len() / 2;
-                        let ok = if rem_pairs > 0 {
-                            ptq1_dotprod.dot_scaled_8x_tokens_with_pinned_panels(
-                                rows8,
-                                &ptq1_rem_acts[..pq2_rem8.len()],
-                                &ptq1_rem_panels[..rem_pairs],
-                                &mut rem_out,
-                            )
-                        } else {
-                            ptq1_dotprod.dot_scaled_8x_tokens_view::<true, _>(
-                                rows8,
-                                &ptq1_rem_acts[..pq2_rem8.len()],
-                                &mut rem_out,
-                            )
-                        };
-                        let Some(()) = ok else {
-                            return Err(invalid("nonfinite tensor or activation value"));
-                        };
-                        let base = pq2_chunks8.len() * 8;
-                        let rem_len = pq2_rem8.len();
-                        for row in 0..8 {
-                            sums[row][base..base + rem_len]
-                                .copy_from_slice(&rem_out[row][..rem_len]);
-                        }
-                    }
+                    .ok_or_else(|| invalid("nonfinite tensor or activation value"))?;
                     let block_count_u64 = u64::try_from(pq2_block_count)?;
                     *decoded_blocks =
                         decoded_blocks.saturating_add(block_count_u64.saturating_mul(8));

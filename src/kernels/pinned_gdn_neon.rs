@@ -1682,12 +1682,10 @@ pub(super) fn try_step_head_tokens_provisional(
             .enumerate()
             .all(|(pair, (previous, state))| {
                 let row = group_row + pair * 2;
-                let (p0, p1) = previous.split_at(width);
-                let (s0, s1) = state.split_at_mut(width);
                 temporal::run_pair_provisional(
                     neon,
-                    [p0, p1],
-                    [s0, s1],
+                    previous.split_at(width).into(),
+                    state.split_at_mut(width).into(),
                     inputs,
                     row,
                     |token, dots| {

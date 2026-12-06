@@ -1478,6 +1478,7 @@ mod tests {
     #[test]
     fn wide_heap_pruning_preserves_sparse_adjustments_at_block_boundaries() -> Result<()> {
         let keep = 20;
+        let empty: [Candidate; 0] = [];
         for tail in [0, 1, 15, 31, 63] {
             let mut raw = vec![-0.0_f32; keep + 128 + tail];
             let adjusted = [
@@ -1513,7 +1514,7 @@ mod tests {
             assert_eq!(actual, reference[..keep]);
             raw[keep + 127] = f32::NAN;
             assert!(top_k_adjusted_logits::<true>(&raw, keep, &adjusted, &mut actual).is_err());
-            assert_eq!(actual, [] as [Candidate; 0]);
+            assert_eq!(actual, empty);
         }
         Ok(())
     }

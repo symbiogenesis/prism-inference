@@ -8061,6 +8061,7 @@ mod tests {
         let workers = [1, 4, 8];
         #[cfg(not(feature = "parallel-rows"))]
         let workers = [1];
+        let empty: [f32; 0] = [];
         let rows = 1029;
         let rank = 8;
         let input = [1.0_f32, -0.0, 0.5, -1.0, 2.0, 0.0, -0.5, 1.0];
@@ -8098,7 +8099,7 @@ mod tests {
                     .map(|value| value.to_bits())
                     .eq(expected.iter().copied())
             );
-            assert_eq!(correction, [] as [f32; 0]);
+            assert_eq!(correction, empty);
             assert!(
                 super::lora_multi_b_scale_and_finish_f16(
                     &weights_f16,
@@ -8116,7 +8117,7 @@ mod tests {
                     .map(|value| value.to_bits())
                     .eq(expected.iter().copied())
             );
-            assert_eq!(correction, [] as [f32; 0]);
+            assert_eq!(correction, empty);
             weights_f32[last] = 0.0;
             weights_f16[last] = 0;
             super::lora_multi_b_scale_and_finish_f32(
@@ -8158,6 +8159,7 @@ mod tests {
         let workers = [1, 4, 8];
         #[cfg(not(feature = "parallel-rows"))]
         let workers = [1];
+        let empty: [f32; 0] = [];
         let columns = 4099;
         for rank in [16, 18] {
             let input: Vec<f32> = (0..columns)
@@ -8201,12 +8203,12 @@ mod tests {
                     super::lora_multi_a_f32(&a_f32, columns, &input, &mut actual, &parallelism)
                         .is_err()
                 );
-                assert_eq!(actual, [] as [f32; 0]);
+                assert_eq!(actual, empty);
                 assert!(
                     super::lora_multi_a_f16(&a_f16, columns, &input, &mut actual, &parallelism)
                         .is_err()
                 );
-                assert_eq!(actual, [] as [f32; 0]);
+                assert_eq!(actual, empty);
                 a_f32[last] = original_f32;
                 a_f16[last] = original_f16;
             }

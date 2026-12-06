@@ -1108,12 +1108,21 @@ fn softmax_exp_inverse_neon(neon: fearless_simd::Neon, scores: &mut [f32], maxim
         exp.store_slice(chunk);
         total += f64::from((arr[0] + arr[1]) + (arr[2] + arr[3]));
     }
-    if !tail.is_empty() {
-        let mut group = [0.0; 4];
-        for (score, output) in tail.iter_mut().zip(&mut group) {
-            *score = super::pinned_activations::vector_exp(*score - maximum);
-            *output = *score;
-        }
+    if let [score] = tail {
+        *score = super::pinned_activations::vector_exp(*score - maximum);
+        total += f64::from(*score);
+    } else if !tail.is_empty() {
+        // The pinned physical row has masked lanes in the final group. For
+        // two or three live lanes, compute their exponentials together rather
+        // than repeating the vector polynomial through the scalar helper.
+        let mut padded = [f32::NEG_INFINITY; 4];
+        padded[..tail.len()].copy_from_slice(tail);
+        let group = super::pinned_activations::vector_exp_x4(
+            neon,
+            f32x4::from_slice(neon, &padded) - max_vec,
+        )
+        .to_array();
+        tail.copy_from_slice(&group[..tail.len()]);
         total += f64::from((group[0] + group[1]) + (group[2] + group[3]));
     }
     (1.0_f64 / total) as f32
@@ -1132,6 +1141,15 @@ fn softmax_with_rounding<const ROUND_F16: bool>(
 ) -> Result<()> {
     if scores.is_empty() || scores.len() > maximum_tokens {
         return Err(invalid("invalid pinned attention softmax row"));
+    }
+    if let [score] = scores {
+        if !score.is_finite() {
+            return Err(invalid("invalid pinned attention softmax row"));
+        }
+        // The sole live causal score subtracts itself, exp(0) = 1, the
+        // ordered padded group sum equals 1, and binary16 also encodes 1.
+        *score = 1.0;
+        return Ok(());
     }
     #[cfg(all(
         feature = "experimental-neon",
@@ -1620,6 +1638,58 @@ mod tests {
         assert!(value_tile([].into_iter(), &[f32::MAX], &[2.0], 0, &mut output).is_err());
         assert!(value_tile([].into_iter(), &[f32::NAN], &[1.0], 0, &mut output).is_err());
         assert_eq!(output, [19.0]);
+    }
+
+    #[test]
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "Independent scalar oracle rounds the pinned binary64 reciprocal to binary32."
+    )]
+    fn pinned_softmax_partial_rows_match_scalar_padded_order() -> crate::Result<()> {
+        for input in [
+            [f32::MAX, -f32::MAX, -0.0, 0.0, 1.0, -1.0, 2.0, -120.0, 3.0],
+            [0.0, -0.0, -80.0, -88.0, -90.0, -100.0, -150.0, -0.1, -2.0],
+            [-0.0, 1.0, 1.5, -2.0, -3.0, 0.125, -0.125, 0.25, -0.25],
+        ] {
+            for len in 1..=input.len() {
+                let source = &input[..len];
+                let maximum = source.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut expected = source.to_vec();
+                let mut total = 0.0_f64;
+                for chunk in expected.chunks_mut(4) {
+                    let mut padded = [0.0; 4];
+                    for (value, dst) in chunk.iter_mut().zip(&mut padded) {
+                        *value = super::super::pinned_activations::vector_exp(*value - maximum);
+                        *dst = *value;
+                    }
+                    total += f64::from((padded[0] + padded[1]) + (padded[2] + padded[3]));
+                }
+                let inverse = (1.0_f64 / total) as f32;
+                for value in &mut expected {
+                    *value *= inverse;
+                }
+                let mut actual = source.to_vec();
+                softmax(&mut actual)?;
+                assert_eq!(
+                    actual.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                    expected.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                );
+                super::super::round_f16_slice(&mut expected);
+                let mut actual = source.to_vec();
+                super::softmax_round_f16(&mut actual)?;
+                assert_eq!(
+                    actual.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                    expected.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                );
+            }
+        }
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut row = [invalid];
+            assert!(softmax(&mut row).is_err());
+            assert_eq!(row[0].to_bits(), invalid.to_bits());
+        }
+        Ok(())
     }
 
     #[test]

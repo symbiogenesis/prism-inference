@@ -20,6 +20,23 @@ mod fitted_scale;
 mod scalar;
 mod tables;
 
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc"
+))]
+const ORDERED_THREE: Option<bonsai_neon_dot::kv_quant::BoundedOrderedQuantizer> =
+    bonsai_neon_dot::kv_quant::BoundedOrderedQuantizer::new(3, &tables::THREE);
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc"
+))]
+const ORDERED_FOUR: Option<bonsai_neon_dot::kv_quant::BoundedOrderedQuantizer> =
+    bonsai_neon_dot::kv_quant::BoundedOrderedQuantizer::new(4, &tables::FOUR);
+
 #[cfg(test)]
 mod tests;
 
@@ -440,13 +457,13 @@ impl<const G: usize> PreparedQueryGroupScanner<'_, G> {
     }
 
     fn scalar_dots(&self, codes: &[u8]) -> Result<[f32; G]> {
-        let bits = self.quantizer.identity.bits.bit_width();
-        let centroids = self.quantizer.centroids();
-        let mut out = [0.0; G];
-        for (dst, query) in out.iter_mut().zip(self.queries) {
-            *dst = scalar::dot(codes, bits, centroids, query)?;
-        }
-        Ok(out)
+        let [dots] = scalar::dot_groups(
+            codes,
+            self.quantizer.identity.bits.bit_width(),
+            self.quantizer.centroids(),
+            [self.queries],
+        )?;
+        Ok(dots)
     }
 }
 
@@ -622,8 +639,9 @@ impl<const G: usize> PreparedQueryPairScanner<'_, G> {
                     head_out[row_idx] = z1;
                 }
             } else {
-                let scaled0 = scale_dots(self.scalar_dots(codes, 0)?, scale)?;
-                let scaled1 = scale_dots(self.scalar_dots(codes, 1)?, scale)?;
+                let (raw0, raw1) = self.scalar_pair_dots(codes)?;
+                let scaled0 = scale_dots(raw0, scale)?;
+                let scaled1 = scale_dots(raw1, scale)?;
                 for (head_out, score) in out0.iter_mut().zip(scaled0) {
                     head_out[row_idx] = score * attn_scales[0];
                 }
@@ -657,7 +675,7 @@ impl<const G: usize> PreparedQueryPairScanner<'_, G> {
             }
             (out0, out1)
         } else {
-            (self.scalar_dots(codes, 0)?, self.scalar_dots(codes, 1)?)
+            self.scalar_pair_dots(codes)?
         };
         #[cfg(not(all(
             feature = "experimental-neon",
@@ -665,7 +683,7 @@ impl<const G: usize> PreparedQueryPairScanner<'_, G> {
             target_os = "windows",
             target_env = "msvc"
         )))]
-        let (unscaled0, unscaled1) = (self.scalar_dots(codes, 0)?, self.scalar_dots(codes, 1)?);
+        let (unscaled0, unscaled1) = self.scalar_pair_dots(codes)?;
         Ok((scale_dots(unscaled0, scale)?, scale_dots(unscaled1, scale)?))
     }
 
@@ -702,13 +720,23 @@ impl<const G: usize> PreparedQueryPairScanner<'_, G> {
     }
 
     fn scalar_dots(&self, codes: &[u8], token: usize) -> Result<[f32; G]> {
-        let bits = self.quantizer.identity.bits.bit_width();
-        let centroids = self.quantizer.centroids();
-        let mut out = [0.0; G];
-        for (dst, query) in out.iter_mut().zip(self.queries[token]) {
-            *dst = scalar::dot(codes, bits, centroids, query)?;
-        }
-        Ok(out)
+        let [dots] = scalar::dot_groups(
+            codes,
+            self.quantizer.identity.bits.bit_width(),
+            self.quantizer.centroids(),
+            [self.queries[token]],
+        )?;
+        Ok(dots)
+    }
+
+    fn scalar_pair_dots(&self, codes: &[u8]) -> Result<([f32; G], [f32; G])> {
+        let [first, second] = scalar::dot_groups(
+            codes,
+            self.quantizer.identity.bits.bit_width(),
+            self.quantizer.centroids(),
+            self.queries,
+        )?;
+        Ok((first, second))
     }
 }
 
@@ -1436,7 +1464,12 @@ impl Quantizer {
             && centroids[..usize::from(levels)]
                 .iter()
                 .all(|&centroid| (scale * centroid).is_finite())
-            && bonsai_neon_dot::kv_quant::quantize_pack(&row, bit_width, centroids, codes);
+            && (match self.identity.bits {
+                Bits::Three => ORDERED_THREE,
+                Bits::Four => ORDERED_FOUR,
+            }
+            .is_some_and(|prepared| prepared.quantize_pack(&row, codes))
+                || bonsai_neon_dot::kv_quant::quantize_pack(&row, bit_width, centroids, codes));
         #[cfg(not(all(
             feature = "experimental-neon",
             target_arch = "aarch64",

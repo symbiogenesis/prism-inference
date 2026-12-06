@@ -5045,4 +5045,146 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn scoped_ptq1_prefill_matches_scalar_with_odd_tails_and_panel_extent_checks()
+    -> Result<(), &'static str> {
+        #[cfg(target_arch = "aarch64")]
+        let Some(caps) = ptq1_test_caps() else {
+            return Ok(());
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let caps = [crate::Ptq1Dotprod { _detected: () }];
+        let (rows, mut acts) = sample_ptq1_32tok_fixture(3, 11);
+        let row_refs = std::array::from_fn(|r| rows[r].as_slice());
+        for cap in caps {
+            for count in [1, 2, 7, 8, 9, 17, 31, 33, 64] {
+                let refs: Vec<&[super::Q8ActivationBlock]> = (0..count)
+                    .map(|t| acts[t % acts.len()].as_slice())
+                    .collect();
+                let mut panels = Vec::new();
+                for pair in refs.as_chunks::<2>().0 {
+                    cap.append_pinned_i8mm_pair_blocks(pair[0], pair[1], &mut panels)
+                        .ok_or("PTQ1 pair packing")?;
+                }
+                for panels_ref in [None, Some(panels.as_slice())] {
+                    let tile = cap.prepare_prefill(&refs, panels_ref).ok_or("PTQ1 tile")?;
+                    let pinned = tile
+                        .dot_rows::<64, true>(row_refs)
+                        .ok_or("pinned PTQ1 tile")?;
+                    let source = tile
+                        .dot_rows::<64, false>(row_refs)
+                        .ok_or("source PTQ1 tile")?;
+                    for (token, act) in refs.iter().enumerate() {
+                        let expected_pinned =
+                            super::portable_ptq1_rows_validated::<8, true, _>(row_refs, act)
+                                .ok_or("scalar pinned PTQ1")?;
+                        let expected_source =
+                            super::portable_ptq1_rows_validated::<8, false, _>(row_refs, act)
+                                .ok_or("scalar source PTQ1")?;
+                        for row in 0..8 {
+                            assert_eq!(
+                                pinned[row][token].to_bits(),
+                                expected_pinned[row].to_bits()
+                            );
+                            assert_eq!(
+                                source[row][token].to_bits(),
+                                expected_source[row].to_bits()
+                            );
+                        }
+                    }
+                    assert!(
+                        pinned
+                            .iter()
+                            .chain(&source)
+                            .all(|row| row[count..].iter().all(|v| v.to_bits() == 0))
+                    );
+                    assert!(tile.dot_rows::<0, true>(row_refs).is_none());
+                    let mut bad_rows = row_refs;
+                    bad_rows[7] = &row_refs[7][..row_refs[7].len() - 1];
+                    assert!(tile.dot_rows::<64, true>(bad_rows).is_none());
+                    let mut invalid_row = rows[7].clone();
+                    let end = invalid_row.len();
+                    invalid_row[end - 2..].copy_from_slice(&0x7e00_u16.to_le_bytes());
+                    bad_rows[7] = &invalid_row;
+                    assert!(tile.dot_rows::<64, true>(bad_rows).is_none());
+                }
+                if !panels.is_empty() {
+                    assert!(
+                        cap.prepare_prefill(&refs, Some(&panels[..panels.len() - 1]))
+                            .is_none()
+                    );
+                }
+                assert!(
+                    cap.prepare_prefill(&[refs[0], &refs[0][..11]], None)
+                        .is_none()
+                );
+            }
+            acts[0][11].scale = f32::INFINITY;
+            assert!(cap.prepare_prefill(&[acts[0].as_slice()], None).is_none());
+            acts[0][11].scale = 0.5;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_q8_prefill_matches_scalar_with_odd_tails_and_panel_extent_checks()
+    -> Result<(), &'static str> {
+        #[cfg(target_arch = "aarch64")]
+        let Some(caps) = q8_0_test_caps() else {
+            return Ok(());
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let caps = [crate::Q8Dotprod { _detected: () }];
+        let (rows, mut acts) = sample_q8_0_fixture(7, 64, 19);
+        let row_refs = std::array::from_fn(|r| rows[r].as_slice());
+        for cap in caps {
+            for count in [1, 2, 7, 8, 9, 17, 31, 33, 64] {
+                let refs: Vec<&[super::Q8ActivationBlock]> =
+                    acts[..count].iter().map(Vec::as_slice).collect();
+                let mut panels = Vec::new();
+                for pair in refs.as_chunks::<2>().0 {
+                    cap.append_i8mm_pair_blocks(pair[0], pair[1], &mut panels)
+                        .ok_or("Q8 pair packing")?;
+                }
+                for panels_ref in [None, Some(panels.as_slice())] {
+                    let tile = cap.prepare_prefill(&refs, panels_ref).ok_or("Q8 tile")?;
+                    let sums = tile.dot_rows::<64>(row_refs).ok_or("Q8 tile result")?;
+                    for (token, act) in refs.iter().enumerate() {
+                        let expected = super::portable_q8_0_rows_validated::<8, _>(row_refs, act)
+                            .ok_or("scalar Q8")?;
+                        for row in 0..8 {
+                            assert_eq!(sums[row][token].to_bits(), expected[row].to_bits());
+                        }
+                    }
+                    assert!(
+                        sums.iter()
+                            .all(|row| row[count..].iter().all(|v| v.to_bits() == 0))
+                    );
+                    assert!(tile.dot_rows::<0>(row_refs).is_none());
+                    let mut bad_rows = row_refs;
+                    bad_rows[7] = &row_refs[7][..row_refs[7].len() - 1];
+                    assert!(tile.dot_rows::<64>(bad_rows).is_none());
+                    let mut invalid_row = rows[7].clone();
+                    let end = invalid_row.len();
+                    invalid_row[end - 34..end - 32].copy_from_slice(&0x7e00_u16.to_le_bytes());
+                    bad_rows[7] = &invalid_row;
+                    assert!(tile.dot_rows::<64>(bad_rows).is_none());
+                }
+                if !panels.is_empty() {
+                    assert!(
+                        cap.prepare_prefill(&refs, Some(&panels[..panels.len() - 1]))
+                            .is_none()
+                    );
+                }
+                assert!(
+                    cap.prepare_prefill(&[refs[0], &refs[0][..6]], None)
+                        .is_none()
+                );
+            }
+            acts[0][6].scale = f32::NAN;
+            assert!(cap.prepare_prefill(&[acts[0].as_slice()], None).is_none());
+            acts[0][6].scale = 0.5;
+        }
+        Ok(())
+    }
 }

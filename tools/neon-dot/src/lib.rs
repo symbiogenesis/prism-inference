@@ -9,7 +9,9 @@
 
 #![deny(unsafe_code)]
 
+mod prefill;
 mod scaled;
+pub use prefill::{Ptq1Prefill, Q8Prefill};
 pub use scaled::{
     Pq2Activation, Pq2I8mmPairBlock, Ptq1Activation, Ptq1CompactActivation,
     Ptq1PinnedI8mmPairBlock, Q8ActivationBlock, Q8ActivationView, Q8I8mmPairBlock,

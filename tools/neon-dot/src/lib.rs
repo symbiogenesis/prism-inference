@@ -11,7 +11,7 @@
 
 mod prefill;
 mod q8_prepare;
-pub use q8_prepare::quantize_q8_codes;
+pub use q8_prepare::{q8_max_abs, q8k_signed_max, quantize_q8_codes};
 mod scaled;
 pub use prefill::{Pq2Prefill, Ptq1Prefill, Q8Prefill};
 pub use scaled::{

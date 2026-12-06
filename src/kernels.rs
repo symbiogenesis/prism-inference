@@ -522,7 +522,7 @@ fn q8k_with_input<const PINNED: bool, const FINITE_INPUT: bool>(
                 target_env = "msvc",
                 target_feature = "neon"
             ))]
-            if let Some(result) = neon::q8k_block::<PINNED, FINITE_INPUT>(chunk) {
+            if let Some(result) = neon::q8k_block::<PINNED>(chunk) {
                 return result;
             }
             let mut maximum = 0.0_f32;
@@ -609,7 +609,7 @@ fn q8_with_input<const PINNED: bool, const NATIVE_SCALE: bool, const FINITE_INPU
                 target_env = "msvc",
                 target_feature = "neon"
             ))]
-            if let Some(result) = neon::q8_block::<PINNED, NATIVE_SCALE, FINITE_INPUT>(chunk) {
+            if let Some(result) = neon::q8_block::<PINNED, NATIVE_SCALE>(chunk) {
                 return result;
             }
             let mut maximum = 0.0_f32;

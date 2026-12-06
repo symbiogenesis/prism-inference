@@ -7940,26 +7940,16 @@ fn hadamard_grouped_block_from_heads(
     valid_signs: Option<&[f32]>,
     out_block: &mut [f32],
 ) -> Result<()> {
-    let mut block_in = [0.0_f32; 1024];
+    let mut heads: [&[f32]; 8] = [&[]; 8];
     let head_off = tok * 128;
-    for (h, dst) in block_in.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+    for (h, dst) in heads.iter_mut().enumerate() {
         let head_slice = finished_heads[block_idx * 8 + h]
             .get()
             .ok_or_else(|| invalid("missing completed GDN head for fused Hadamard"))?;
-        dst.copy_from_slice(&head_slice[head_off..head_off + 128]);
+        *dst = &head_slice[head_off..head_off + 128];
     }
     let block_signs = valid_signs.map(|s| &s[block_idx * 1024..(block_idx + 1) * 1024]);
-    crate::kernels::hadamard_grouped_strided_block_into(
-        &block_in,
-        128,
-        block_signs,
-        0,
-        8,
-        1,
-        1,
-        128,
-        out_block,
-    )
+    crate::kernels::hadamard_borrowed_gdn_heads_into(heads, block_signs, out_block)
 }
 
 impl Decoder for Qwen35 {

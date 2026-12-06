@@ -3937,6 +3937,64 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_gdn_hadamard_heads_match_gathered_bits_with_token_stride() -> Result<()> {
+        let storage: Vec<_> = (0..8)
+            .map(|head| {
+                let mut tokens = vec![f32::NAN; 256];
+                for (index, value) in tokens[128..].iter_mut().enumerate() {
+                    *value = f32::from(i16::try_from((head * 128 + index) % 97).unwrap_or(0) - 48)
+                        * 0.03125;
+                }
+                tokens[128] = -0.0;
+                tokens
+            })
+            .collect();
+        let heads: [&[f32]; 8] = std::array::from_fn(|head| &storage[7 - head][128..]);
+        let gathered: Vec<_> = heads.into_iter().flatten().copied().collect();
+        let signs: Vec<_> = (0..1024)
+            .map(|i| if i % 3 == 0 { -1.0 } else { 1.0 })
+            .collect();
+        for signs in [None, Some(signs.as_slice())] {
+            let mut expected = vec![0.0; 1024];
+            let mut actual = vec![f32::NAN; 1024];
+            crate::kernels::hadamard_grouped_strided_block_into(
+                &gathered,
+                128,
+                signs,
+                0,
+                8,
+                1,
+                1,
+                128,
+                &mut expected,
+            )?;
+            crate::kernels::hadamard_borrowed_gdn_heads_into(heads, signs, &mut actual)?;
+            assert!(
+                expected
+                    .iter()
+                    .zip(&actual)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+        let mut actual = vec![-5.0; 1024];
+        let mut malformed = heads;
+        malformed[7] = &heads[7][..127];
+        assert!(
+            crate::kernels::hadamard_borrowed_gdn_heads_into(malformed, None, &mut actual).is_err()
+        );
+        assert!(
+            actual
+                .iter()
+                .all(|value| value.to_bits() == (-5.0_f32).to_bits())
+        );
+        malformed[7] = &storage[7][..128];
+        assert!(
+            crate::kernels::hadamard_borrowed_gdn_heads_into(malformed, None, &mut actual).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "Compares 64-task fused Conv1d + key_dots against unfused path across workers and tile sizes."

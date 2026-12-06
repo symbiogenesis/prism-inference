@@ -4812,6 +4812,43 @@ pub(crate) fn hadamard_grouped_strided_block_into(
     hadamard(output)
 }
 
+/// Performs the same grouped first-stage fusion on completed GDN head borrows
+/// directly rather than first gathering a duplicate 1024-float input block.
+pub(crate) fn hadamard_borrowed_gdn_heads_into(
+    heads: [&[f32]; 8],
+    signs: Option<&[f32]>,
+    output: &mut [f32],
+) -> Result<()> {
+    if output.len() != 1024
+        || heads.iter().any(|head| head.len() != 128)
+        || signs.is_some_and(|signs| signs.len() != output.len())
+    {
+        return Err(invalid("invalid borrowed GDN Hadamard block geometry"));
+    }
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    if let Some(result) = neon::hadamard_borrowed_gdn_heads_into(heads, signs, output) {
+        return result;
+    }
+    for (index, (head, dest)) in heads
+        .into_iter()
+        .zip(output.chunks_exact_mut(128))
+        .enumerate()
+    {
+        if let Some(signs) = signs {
+            mul_slice_into(head, &signs[index * 128..(index + 1) * 128], dest);
+        } else {
+            dest.copy_from_slice(head);
+        }
+    }
+    hadamard(output)
+}
+
 #[cfg(all(
     test,
     feature = "experimental-neon",

@@ -1513,7 +1513,7 @@ mod tests {
             assert_eq!(actual, reference[..keep]);
             raw[keep + 127] = f32::NAN;
             assert!(top_k_adjusted_logits::<true>(&raw, keep, &adjusted, &mut actual).is_err());
-            assert!(actual.is_empty());
+            assert_eq!(actual, [] as [Candidate; 0]);
         }
         Ok(())
     }

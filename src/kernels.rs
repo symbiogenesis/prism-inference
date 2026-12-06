@@ -4835,7 +4835,7 @@ pub(crate) fn hadamard_borrowed_gdn_heads_into(
     }
     for (index, (head, dest)) in heads
         .into_iter()
-        .zip(output.chunks_exact_mut(128))
+        .zip(output.as_chunks_mut::<128>().0)
         .enumerate()
     {
         if let Some(signs) = signs {
@@ -8104,12 +8104,12 @@ mod tests {
                     super::lora_multi_a_f32(&a_f32, columns, &input, &mut actual, &parallelism)
                         .is_err()
                 );
-                assert!(actual.is_empty());
+                assert_eq!(actual, [] as [f32; 0]);
                 assert!(
                     super::lora_multi_a_f16(&a_f16, columns, &input, &mut actual, &parallelism)
                         .is_err()
                 );
-                assert!(actual.is_empty());
+                assert_eq!(actual, [] as [f32; 0]);
                 a_f32[last] = original_f32;
                 a_f16[last] = original_f16;
             }

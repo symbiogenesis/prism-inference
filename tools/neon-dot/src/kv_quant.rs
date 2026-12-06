@@ -9202,6 +9202,10 @@ mod tests {
             .collect()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the native and portable weighted-window, page-tail and zero-product controls together."
+    )]
     fn verify_strided_value_accumulation_parity<const G: usize>(
         bits: u8,
         centroids: &[f32; 16],

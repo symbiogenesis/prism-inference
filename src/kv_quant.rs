@@ -730,13 +730,13 @@ impl<const G: usize> PreparedQueryPairScanner<'_, G> {
     }
 
     fn scalar_pair_dots(&self, codes: &[u8]) -> Result<([f32; G], [f32; G])> {
-        let [first, second] = scalar::dot_groups(
+        let pair = scalar::dot_groups(
             codes,
             self.quantizer.identity.bits.bit_width(),
             self.quantizer.centroids(),
             self.queries,
         )?;
-        Ok((first, second))
+        Ok(pair.into())
     }
 }
 

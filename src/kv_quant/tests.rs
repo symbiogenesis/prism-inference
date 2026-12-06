@@ -135,7 +135,7 @@ fn scalar_paired_group_dot_shares_codes_without_changing_lane_order() -> Result<
     for bits in [Bits::Three, Bits::Four] {
         let codec = Quantizer::scalar(bits, 91);
         let packed = record(bits, 0.75);
-        let codes = &packed[4..];
+        let packed_codes = &packed[4..];
         let queries: [[[f32; HEAD_DIM]; GROUP]; 2] = std::array::from_fn(|token| {
             std::array::from_fn(|head| {
                 std::array::from_fn(|index| {
@@ -150,25 +150,26 @@ fn scalar_paired_group_dot_shares_codes_without_changing_lane_order() -> Result<
                 })
             })
         });
-        let refs = queries.each_ref().map(|group| group.each_ref());
-        let actual = scalar::dot_groups(codes, bits.bit_width(), codec.centroids(), refs)?;
+        let refs = queries.each_ref().map(<[[f32; HEAD_DIM]; GROUP]>::each_ref);
+        let actual = scalar::dot_groups(packed_codes, bits.bit_width(), codec.centroids(), refs)?;
         for (group, group_queries) in actual.iter().zip(refs) {
             for (&dot, query) in group.iter().zip(group_queries) {
                 assert_eq!(
                     dot.to_bits(),
-                    scalar::dot(codes, bits.bit_width(), codec.centroids(), query)?.to_bits(),
+                    scalar::dot(packed_codes, bits.bit_width(), codec.centroids(), query)?
+                        .to_bits(),
                 );
             }
         }
         let mut bad = queries;
         bad[1][GROUP - 1] = [f32::MAX; HEAD_DIM];
-        let earliest_centroid = vec![0_u8; codes.len()];
+        let earliest_centroid = vec![0_u8; packed_codes.len()];
         assert!(
             scalar::dot_groups(
                 &earliest_centroid,
                 bits.bit_width(),
                 codec.centroids(),
-                bad.each_ref().map(|group| group.each_ref()),
+                bad.each_ref().map(<[[f32; HEAD_DIM]; GROUP]>::each_ref),
             )
             .is_err()
         );

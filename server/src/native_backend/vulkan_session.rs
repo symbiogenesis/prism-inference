@@ -774,6 +774,7 @@ mod platform {
                 residual_projection_is_v2: self.residual_projection_is_v2,
                 residual_projection_sha256: self.residual_projection_sha256.clone(),
                 vision: false,
+                mmproj_sha256: None,
                 image_max_tokens: None,
                 prompt_reuse: self.prompt_reuse,
                 prompt_reuse_checkpoints: self.branch_checkpoints.checkpoints(),

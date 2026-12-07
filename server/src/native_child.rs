@@ -5,7 +5,7 @@ use std::{ffi::OsString, io, path::PathBuf};
 use bonsai_prism_runtime::{
     graph::{KvCachePolicy, MAX_EXTRA_MULTI_RANK_ADAPTERS},
     kernels::{MAX_ROW_WORKERS, MatvecBackend, RowParallelism},
-    model::swift::{MMPROJ_BYTES, MMPROJ_SHA256, MappedReadOnlyFile, Representation},
+    model::swift::{MappedReadOnlyFile, MmprojVariant, Representation},
     runtime::PromptReuse,
     swift_session::{
         BranchCheckpoints, CompactedFfnSpec, CpuPrefill, CpuSpeculation, DEFAULT_MAX_IMAGE_TOKENS,
@@ -849,24 +849,37 @@ fn decode_sha256_hex(hex: &str) -> io::Result<[u8; 32]> {
     Ok(digest)
 }
 
-fn expected_verified_sections(config: &Config) -> io::Result<Vec<(u32, u64, [u8; 32])>> {
+enum ExpectedSection {
+    Exact(u64, [u8; 32]),
+    Mmproj,
+}
+
+fn expected_verified_sections(config: &Config) -> io::Result<Vec<(u32, ExpectedSection)>> {
     let mut expected = Vec::with_capacity(2 + config.extra_loras.len() + 1);
     expected.push((
         0_u32,
-        config.representation.model_bytes(),
-        decode_sha256_hex(config.representation.model_sha256())?,
+        ExpectedSection::Exact(
+            config.representation.model_bytes(),
+            decode_sha256_hex(config.representation.model_sha256())?,
+        ),
     ));
     if let Some(ref daisyrose) = config.daisyrose_lora {
         let slot = u32::try_from(expected.len()).map_err(|_| invalid())?;
-        expected.push((slot, daisyrose.bytes, decode_sha256_hex(&daisyrose.sha256)?));
+        expected.push((
+            slot,
+            ExpectedSection::Exact(daisyrose.bytes, decode_sha256_hex(&daisyrose.sha256)?),
+        ));
     }
     for extra in &config.extra_loras {
         let slot = u32::try_from(expected.len()).map_err(|_| invalid())?;
-        expected.push((slot, extra.bytes, decode_sha256_hex(&extra.sha256)?));
+        expected.push((
+            slot,
+            ExpectedSection::Exact(extra.bytes, decode_sha256_hex(&extra.sha256)?),
+        ));
     }
     if config.mmproj.is_some() {
         let slot = u32::try_from(expected.len()).map_err(|_| invalid())?;
-        expected.push((slot, MMPROJ_BYTES, decode_sha256_hex(MMPROJ_SHA256)?));
+        expected.push((slot, ExpectedSection::Mmproj));
     }
     Ok(expected)
 }
@@ -967,7 +980,7 @@ fn verify_broker_pipe_sections_attested(
         ));
     }
     let mut matched_slots = Vec::with_capacity(expected.len());
-    for (slot, byte_len, sha256) in expected {
+    for (slot, expectation) in expected {
         let Some(pos) = received
             .0
             .iter()
@@ -982,6 +995,23 @@ fn verify_broker_pipe_sections_attested(
             ));
         };
         let matched = received.0[pos];
+        let (byte_len, sha256) = match expectation {
+            ExpectedSection::Exact(byte_len, sha256) => (byte_len, sha256),
+            ExpectedSection::Mmproj => {
+                let variant = MmprojVariant::for_file_bytes(matched.byte_len).ok_or_else(|| {
+                    startup::classify_at_stage(
+                        Stage::Model,
+                        &io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "broker-pipe mmproj section byte length does not match any pinned variant",
+                        ),
+                    )
+                })?;
+                let digest = decode_sha256_hex(variant.sha256())
+                    .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
+                (variant.bytes(), digest)
+            }
+        };
         if matched.handle == 0 || matched.byte_len != byte_len || matched.sha256 != sha256 {
             return Err(startup::classify_at_stage(
                 Stage::Model,

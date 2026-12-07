@@ -300,6 +300,7 @@ pub(super) struct ModelProfile {
     pub residual_projection_is_v2: bool,
     pub residual_projection_sha256: Option<Arc<str>>,
     pub vision: bool,
+    pub mmproj_sha256: Option<&'static str>,
     pub image_max_tokens: Option<usize>,
     pub prompt_reuse: PromptReuse,
     pub prompt_reuse_checkpoints: usize,
@@ -327,6 +328,7 @@ impl Default for ModelProfile {
             residual_projection_is_v2: false,
             residual_projection_sha256: None,
             vision: false,
+            mmproj_sha256: None,
             image_max_tokens: None,
             prompt_reuse: PromptReuse::default(),
             prompt_reuse_checkpoints: 1,
@@ -453,7 +455,7 @@ impl ModelProfile {
         }
         if self.vision {
             model["vision"] = json!(true);
-            model["mmproj_sha256"] = json!(swift::MMPROJ_SHA256);
+            model["mmproj_sha256"] = json!(self.mmproj_sha256.unwrap_or(swift::MMPROJ_SHA256));
             if let Some(max_tokens) = self.image_max_tokens {
                 model["image_max_tokens"] = json!(max_tokens);
             }

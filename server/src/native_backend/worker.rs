@@ -135,6 +135,7 @@ impl Engine for SwiftSession {
             residual_projection_is_v2: self.residual_projection_is_v2(),
             residual_projection_sha256: self.residual_projection_sha256().map(Arc::from),
             vision: self.has_vision(),
+            mmproj_sha256: self.mmproj_receipt().map(|receipt| receipt.sha256),
             image_max_tokens: self.has_vision().then(|| self.max_image_tokens()),
             prompt_reuse: self.prompt_reuse(),
             prompt_reuse_checkpoints: self.prompt_reuse_checkpoints(),

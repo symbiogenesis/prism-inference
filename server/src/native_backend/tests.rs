@@ -892,6 +892,16 @@ fn private_profile_readiness_binds_exact_representation_adapter_and_dynamic_scal
     expected_vision["data"][0]["mmproj_sha256"] = json!(swift::MMPROJ_SHA256);
     expected_vision["data"][0]["image_max_tokens"] = json!(1_024);
     assert_eq!(vision, expected_vision);
+    let zwz2_vision = ModelProfile {
+        vision: true,
+        mmproj_sha256: Some(swift::ZWZ2_MMPROJ_SHA256),
+        image_max_tokens: Some(1_024),
+        ..ModelProfile::default()
+    }
+    .readiness(42);
+    let mut expected_zwz2_vision = expected_vision;
+    expected_zwz2_vision["data"][0]["mmproj_sha256"] = json!(swift::ZWZ2_MMPROJ_SHA256);
+    assert_eq!(zwz2_vision, expected_zwz2_vision);
     let daisy_sha = "cd".repeat(32);
     for representation in [Representation::Bonsai25Pq2, Representation::Bonsai25Ptq1] {
         for daisyrose in [false, true] {

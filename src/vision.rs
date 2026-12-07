@@ -3529,16 +3529,16 @@ mod tests {
         let enc_scalar = SwiftVisionEncoder::from_model(
             &f16_model,
             MatvecBackend::Scalar,
-            RowParallelism::Single,
+            RowParallelism::new(1)?,
         )?;
         let enc_auto = SwiftVisionEncoder::from_model(
             &f16_model,
             MatvecBackend::Auto,
-            RowParallelism::Single,
+            RowParallelism::new(1)?,
         )?;
         let rgb = vec![128_u8; 8 * 8 * 3];
-        let out_scalar = enc_scalar.encode_rgb(&rgb, 8, 8, 64)?;
-        let out_auto = enc_auto.encode_rgb(&rgb, 8, 8, 64)?;
+        let out_scalar = enc_scalar.encode_rgb_image(&rgb, 8, 8, 64)?;
+        let out_auto = enc_auto.encode_rgb_image(&rgb, 8, 8, 64)?;
         assert_eq!(out_scalar.embeddings.len(), out_auto.embeddings.len());
         let max_diff = out_scalar
             .embeddings

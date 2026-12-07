@@ -1741,8 +1741,7 @@ mod tests {
         let mut zwz2_bad_license = zwz2_meta;
         zwz2_bad_license.insert("general.license".to_owned(), MetadataValue::from("mit"));
         assert!(
-            validate_mmproj_metadata_for_variant(&zwz2_bad_license, MmprojVariant::Zwz2Q8)
-                .is_err()
+            validate_mmproj_metadata_for_variant(&zwz2_bad_license, MmprojVariant::Zwz2Q8).is_err()
         );
 
         // Cross-variant layout rejection: BonsaiQ8 descriptors fail Zwz2Q8 and vice versa.

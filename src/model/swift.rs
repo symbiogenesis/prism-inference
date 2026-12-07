@@ -100,6 +100,12 @@ pub const MMPROJ_BYTES: u64 = 629_246_976;
 pub const MMPROJ_SHA256: &str = "6807ede61d570bb86ba34b756a0fa109edc33668604de867c6ea6d8f1d631903";
 /// Exact serialized tensor payload bytes, excluding header and alignment gaps.
 pub const MMPROJ_TENSOR_PAYLOAD_BYTES: usize = 629_227_328;
+/// Complete immutable `ZwZ2` `Q8_0` multimodal projector GGUF byte length.
+pub const ZWZ2_MMPROJ_BYTES: u64 = 625_707_968;
+/// SHA-256 digest of the pinned `ZwZ2` `Q8_0` `mmproj` artifact.
+pub const ZWZ2_MMPROJ_SHA256: &str =
+    "7c4d69a073878956c195b56fc937da49bb1a7ea749c7de6fef1852bb3e524d34";
+const ZWZ2_MMPROJ_TENSOR_PAYLOAD_BYTES: usize = 625_688_384;
 
 const SIGN_SHA256: &str = "3d1ea9136a6044cd680cc1e92cde65e9dd7238e1288fe2effabec5d201c48bed";
 const EXPECTED_MMPROJ_TENSORS: usize = 334;
@@ -395,9 +401,82 @@ pub fn inspect_representation(
     Ok(verify(path, memory_limit, representation)?.1)
 }
 
+/// Pinned `qwen3vl` `mmproj` artifact variant admitted for Swift vision encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MmprojVariant {
+    /// Pinned `Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf` (`F32` temporal patch embeddings).
+    BonsaiQ8,
+    /// Pinned `ZwZ2` `Q8_0` `mmproj` (`F16` temporal patch embeddings).
+    Zwz2Q8,
+}
+
+impl MmprojVariant {
+    /// Complete immutable GGUF byte length for this `mmproj` variant.
+    #[must_use]
+    pub const fn bytes(self) -> u64 {
+        match self {
+            Self::BonsaiQ8 => MMPROJ_BYTES,
+            Self::Zwz2Q8 => ZWZ2_MMPROJ_BYTES,
+        }
+    }
+
+    /// Lowercase hex SHA-256 digest of the only artifact admitted for this variant.
+    #[must_use]
+    pub const fn sha256(self) -> &'static str {
+        match self {
+            Self::BonsaiQ8 => MMPROJ_SHA256,
+            Self::Zwz2Q8 => ZWZ2_MMPROJ_SHA256,
+        }
+    }
+
+    /// Stable short identifier for this `mmproj` variant.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BonsaiQ8 => "bonsai-q8",
+            Self::Zwz2Q8 => "zwz2-q8",
+        }
+    }
+
+    /// Resolves a pinned `mmproj` variant from its exact GGUF file byte length.
+    #[must_use]
+    pub const fn for_file_bytes(bytes: u64) -> Option<Self> {
+        match bytes {
+            MMPROJ_BYTES => Some(Self::BonsaiQ8),
+            ZWZ2_MMPROJ_BYTES => Some(Self::Zwz2Q8),
+            _ => None,
+        }
+    }
+
+    const fn patch_embd_kind(self) -> u32 {
+        match self {
+            Self::BonsaiQ8 => 0,
+            Self::Zwz2Q8 => 1,
+        }
+    }
+
+    const fn expected_tensor_counts(self) -> [usize; 3] {
+        match self {
+            Self::BonsaiQ8 => [224, 27, 83],
+            Self::Zwz2Q8 => [222, 29, 83],
+        }
+    }
+
+    const fn tensor_payload_bytes(self) -> usize {
+        match self {
+            Self::BonsaiQ8 => MMPROJ_TENSOR_PAYLOAD_BYTES,
+            Self::Zwz2Q8 => ZWZ2_MMPROJ_TENSOR_PAYLOAD_BYTES,
+        }
+    }
+}
+
 /// Conservative loader accounting for the pinned `mmproj` artifact.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MmprojLoadReceipt {
+    /// Pinned `mmproj` variant verified and loaded for this receipt.
+    pub variant: MmprojVariant,
+    /// Exact lowercase hex SHA-256 digest of the verified `mmproj` artifact.
+    pub sha256: &'static str,
     /// Conservative parser charge for retained metadata and descriptors.
     pub header_charge_bytes: usize,
     /// Exact immutable serialized tensor payload retained by the projector.
@@ -432,7 +511,7 @@ pub fn load_mmproj_with_mapping(
     memory_limit: usize,
 ) -> Result<(Model, MmprojLoadReceipt)> {
     let (reader, receipt) = verify_mmproj_with_mapping(path, mapping, memory_limit)?;
-    let model = Model::load_verified(reader, MMPROJ_SHA256, memory_limit, &mut |_| Ok(true))?;
+    let model = Model::load_verified(reader, receipt.sha256, memory_limit, &mut |_| Ok(true))?;
     Ok((model, receipt))
 }
 
@@ -449,28 +528,45 @@ fn verify_mmproj_with_mapping(
     mapping: Option<MappedReadOnlyFile>,
     memory_limit: usize,
 ) -> Result<(VerifiedModel, MmprojLoadReceipt)> {
+    let byte_len = match mapping.as_ref() {
+        Some(mapped) => u64::try_from(mapped.len())?,
+        None => std::fs::metadata(path)?.len(),
+    };
+    let variant = MmprojVariant::for_file_bytes(byte_len).ok_or_else(|| {
+        invalid(format!(
+            "Swift mmproj byte length {byte_len} does not match any pinned variant"
+        ))
+    })?;
     let reader = match mapping {
         Some(mapped) => VerifiedModel::from_verified_mapping(
             mapped,
             "Stock",
-            MMPROJ_BYTES,
-            MMPROJ_SHA256,
+            variant.bytes(),
+            variant.sha256(),
             memory_limit,
         )?,
-        None => VerifiedModel::open(path, "Stock", MMPROJ_BYTES, MMPROJ_SHA256, memory_limit)?,
+        None => VerifiedModel::open(
+            path,
+            "Stock",
+            variant.bytes(),
+            variant.sha256(),
+            memory_limit,
+        )?,
     };
-    validate_mmproj_metadata(reader.metadata())?;
-    let (tensor_counts, tensor_payload_bytes, largest_tensor_bytes) = validate_mmproj_layouts(
-        reader.tensors().len(),
-        reader.tensors().iter().map(|tensor| {
-            (
-                tensor.name.as_str(),
-                tensor.dimensions.as_slice(),
-                tensor.type_id,
-                tensor.bytes,
-            )
-        }),
-    )?;
+    validate_mmproj_metadata_for_variant(reader.metadata(), variant)?;
+    let (tensor_counts, tensor_payload_bytes, largest_tensor_bytes) =
+        validate_mmproj_layouts_for_variant(
+            reader.tensors().len(),
+            reader.tensors().iter().map(|tensor| {
+                (
+                    tensor.name.as_str(),
+                    tensor.dimensions.as_slice(),
+                    tensor.type_id,
+                    tensor.bytes,
+                )
+            }),
+            variant,
+        )?;
     let header_charge_bytes = reader.retained_bytes();
     let retained_storage_bytes = header_charge_bytes
         .checked_add(tensor_payload_bytes)
@@ -483,6 +579,8 @@ fn verify_mmproj_with_mapping(
     Ok((
         reader,
         MmprojLoadReceipt {
+            variant,
+            sha256: variant.sha256(),
             header_charge_bytes,
             tensor_payload_bytes,
             retained_storage_bytes,
@@ -497,20 +595,51 @@ fn verify_mmproj_with_mapping(
 /// # Errors
 /// Rejects missing, incompatible, or drifted vision projector declarations.
 pub fn validate_mmproj_metadata(metadata: &Metadata) -> Result<()> {
-    if metadata.len() < 22 || metadata.len() > 64 {
+    validate_mmproj_metadata_for_variant(metadata, MmprojVariant::BonsaiQ8)
+}
+
+/// Checks the pinned `qwen3vl` `mmproj` metadata contract for an explicit [`MmprojVariant`].
+///
+/// # Errors
+/// Rejects missing, incompatible, or drifted vision projector declarations.
+pub fn validate_mmproj_metadata_for_variant(
+    metadata: &Metadata,
+    variant: MmprojVariant,
+) -> Result<()> {
+    let min_keys = match variant {
+        MmprojVariant::BonsaiQ8 => 22,
+        MmprojVariant::Zwz2Q8 => 21,
+    };
+    if metadata.len() < min_keys || metadata.len() > 64 {
         return Err(invalid("Swift mmproj metadata inventory mismatch"));
     }
+    let expected_name = match variant {
+        MmprojVariant::BonsaiQ8 => "Hf",
+        MmprojVariant::Zwz2Q8 => "qwen38_27b_zwz2-step170",
+    };
     for (key, value) in [
         ("general.architecture", "clip"),
         ("general.type", "mmproj"),
-        ("general.name", "Hf"),
+        ("general.name", expected_name),
         ("general.size_label", "461M"),
-        ("general.license", "apache-2.0"),
         ("clip.projector_type", "qwen3vl_merger"),
     ] {
         if metadata.get(key).and_then(MetadataValue::as_str) != Some(value) {
             return Err(invalid(format!("Swift mmproj metadata mismatch: {key}")));
         }
+    }
+    match (variant, metadata.get("general.license")) {
+        (MmprojVariant::BonsaiQ8, value) => {
+            if value.and_then(MetadataValue::as_str) != Some("apache-2.0") {
+                return Err(invalid("Swift mmproj metadata mismatch: general.license"));
+            }
+        }
+        (MmprojVariant::Zwz2Q8, Some(value)) => {
+            if value.as_str() != Some("apache-2.0") {
+                return Err(invalid("Swift mmproj metadata mismatch: general.license"));
+            }
+        }
+        (MmprojVariant::Zwz2Q8, None) => {}
     }
     for (key, value) in [("clip.has_vision_encoder", true), ("clip.use_gelu", true)] {
         if metadata.get(key).and_then(MetadataValue::as_bool) != Some(value) {
@@ -576,14 +705,23 @@ pub fn validate_mmproj_metadata(metadata: &Metadata) -> Result<()> {
 /// Returns the expected tensor inventory `(gguf_type_id, dimensions)` for the pinned `mmproj`.
 #[must_use]
 pub fn expected_mmproj_tensors() -> BTreeMap<String, (u32, Vec<u64>)> {
+    expected_mmproj_tensors_for_variant(MmprojVariant::BonsaiQ8)
+}
+
+/// Returns the expected tensor inventory `(gguf_type_id, dimensions)` for `variant`.
+#[must_use]
+pub fn expected_mmproj_tensors_for_variant(
+    variant: MmprojVariant,
+) -> BTreeMap<String, (u32, Vec<u64>)> {
     let mut expected = BTreeMap::new();
+    let patch_kind = variant.patch_embd_kind();
     expected.insert(
         "v.patch_embd.weight".to_owned(),
-        (0, vec![16, 16, 3, 1_152]),
+        (patch_kind, vec![16, 16, 3, 1_152]),
     );
     expected.insert(
         "v.patch_embd.weight.1".to_owned(),
-        (0, vec![16, 16, 3, 1_152]),
+        (patch_kind, vec![16, 16, 3, 1_152]),
     );
     expected.insert("v.patch_embd.bias".to_owned(), (0, vec![1_152]));
     expected.insert("v.position_embd.weight".to_owned(), (0, vec![1_152, 2_304]));
@@ -633,9 +771,11 @@ fn parse_block_index(segment: &str, limit: usize) -> Option<usize> {
     (index < limit).then_some(index)
 }
 
-fn expected_mmproj_spec(name: &str) -> Option<(u32, &'static [u64])> {
+fn expected_mmproj_spec(name: &str, variant: MmprojVariant) -> Option<(u32, &'static [u64])> {
     match name {
-        "v.patch_embd.weight" | "v.patch_embd.weight.1" => Some((0, &[16, 16, 3, 1_152])),
+        "v.patch_embd.weight" | "v.patch_embd.weight.1" => {
+            Some((variant.patch_embd_kind(), &[16, 16, 3, 1_152]))
+        }
         "v.patch_embd.bias" | "v.post_ln.weight" | "v.post_ln.bias" => Some((0, &[1_152])),
         "v.position_embd.weight" => Some((0, &[1_152, 2_304])),
         "mm.0.weight" => Some((8, &[4_608, 4_608])),
@@ -669,6 +809,18 @@ pub fn validate_mmproj_layouts<'a>(
     count: usize,
     tensors: impl IntoIterator<Item = (&'a str, &'a [u64], u32, u64)>,
 ) -> Result<([usize; 3], usize, usize)> {
+    validate_mmproj_layouts_for_variant(count, tensors, MmprojVariant::BonsaiQ8)
+}
+
+/// Validates tensor names, dimensions, encodings, and total byte size for `variant`.
+///
+/// # Errors
+/// Rejects missing, extra, renamed, reshaped, or re-typed tensors or mismatched byte counts.
+pub fn validate_mmproj_layouts_for_variant<'a>(
+    count: usize,
+    tensors: impl IntoIterator<Item = (&'a str, &'a [u64], u32, u64)>,
+    variant: MmprojVariant,
+) -> Result<([usize; 3], usize, usize)> {
     if count != EXPECTED_MMPROJ_TENSORS {
         return Err(invalid("Swift mmproj tensor inventory count mismatch"));
     }
@@ -679,9 +831,11 @@ pub fn validate_mmproj_layouts<'a>(
     seen.try_reserve(EXPECTED_MMPROJ_TENSORS)?;
     for (name, dimensions, kind, payload_bytes) in tensors {
         if !seen.insert(name)
-            || expected_mmproj_spec(name).is_none_or(|(expected_kind, expected_dimensions)| {
-                expected_kind != kind || expected_dimensions != dimensions
-            })
+            || expected_mmproj_spec(name, variant).is_none_or(
+                |(expected_kind, expected_dimensions)| {
+                    expected_kind != kind || expected_dimensions != dimensions
+                },
+            )
         {
             return Err(invalid(format!(
                 "Swift mmproj tensor layout mismatch: {name}"
@@ -700,7 +854,7 @@ pub fn validate_mmproj_layouts<'a>(
             .ok_or_else(|| invalid("Swift mmproj tensor accounting overflow"))?;
         largest = largest.max(length);
     }
-    if counts != [224, 27, 83] || bytes != MMPROJ_TENSOR_PAYLOAD_BYTES {
+    if counts != variant.expected_tensor_counts() || bytes != variant.tensor_payload_bytes() {
         return Err(invalid("Swift mmproj tensor payload inventory mismatch"));
     }
     Ok((counts, bytes, largest))
@@ -1560,12 +1714,98 @@ mod tests {
             ([224, 27, 83], MMPROJ_TENSOR_PAYLOAD_BYTES, 25_067_520)
         );
 
-        let mut drifted = metadata;
+        let mut drifted = metadata.clone();
         drifted.insert(
             "clip.projector_type".to_owned(),
             MetadataValue::from("qwen2vl_merger"),
         );
         assert!(validate_mmproj_metadata(&drifted).is_err());
+
+        // Cross-variant rejection: ZwZ2 metadata fails BonsaiQ8, and BonsaiQ8 fails Zwz2Q8.
+        assert!(validate_mmproj_metadata_for_variant(&metadata, MmprojVariant::Zwz2Q8).is_err());
+        let mut zwz2_meta = metadata;
+        zwz2_meta.insert(
+            "general.name".to_owned(),
+            MetadataValue::from("qwen38_27b_zwz2-step170"),
+        );
+        validate_mmproj_metadata_for_variant(&zwz2_meta, MmprojVariant::Zwz2Q8)?;
+        assert!(validate_mmproj_metadata(&zwz2_meta).is_err());
+
+        // Zwz2Q8 permits omitting general.license, but rejects non-apache-2.0 if present.
+        let mut zwz2_no_license = zwz2_meta.clone();
+        zwz2_no_license.remove("general.license");
+        assert_eq!(zwz2_no_license.len(), 21);
+        validate_mmproj_metadata_for_variant(&zwz2_no_license, MmprojVariant::Zwz2Q8)?;
+        assert!(validate_mmproj_metadata(&zwz2_no_license).is_err());
+
+        let mut zwz2_bad_license = zwz2_meta;
+        zwz2_bad_license.insert("general.license".to_owned(), MetadataValue::from("mit"));
+        assert!(
+            validate_mmproj_metadata_for_variant(&zwz2_bad_license, MmprojVariant::Zwz2Q8)
+                .is_err()
+        );
+
+        // Cross-variant layout rejection: BonsaiQ8 descriptors fail Zwz2Q8 and vice versa.
+        assert!(
+            validate_mmproj_layouts_for_variant(
+                descriptors.len(),
+                descriptors
+                    .iter()
+                    .map(|(n, d, k, b)| (n.as_str(), d.as_slice(), *k, *b)),
+                MmprojVariant::Zwz2Q8,
+            )
+            .is_err()
+        );
+        let zwz2_descriptors: Vec<(String, Vec<u64>, u32, u64)> =
+            expected_mmproj_tensors_for_variant(MmprojVariant::Zwz2Q8)
+                .into_iter()
+                .map(|(name, (kind, dims))| {
+                    let elements = dims.iter().product::<u64>();
+                    let bytes = match kind {
+                        0 => elements * 4,
+                        1 => elements * 2,
+                        8 => (elements / 32) * 34,
+                        _ => 0,
+                    };
+                    (name, dims, kind, bytes)
+                })
+                .collect();
+        assert_eq!(
+            validate_mmproj_layouts_for_variant(
+                zwz2_descriptors.len(),
+                zwz2_descriptors
+                    .iter()
+                    .map(|(n, d, k, b)| (n.as_str(), d.as_slice(), *k, *b)),
+                MmprojVariant::Zwz2Q8,
+            )?,
+            ([222, 29, 83], ZWZ2_MMPROJ_TENSOR_PAYLOAD_BYTES, 25_067_520)
+        );
+        assert!(
+            validate_mmproj_layouts(
+                zwz2_descriptors.len(),
+                zwz2_descriptors
+                    .iter()
+                    .map(|(n, d, k, b)| (n.as_str(), d.as_slice(), *k, *b)),
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            MmprojVariant::for_file_bytes(MMPROJ_BYTES),
+            Some(MmprojVariant::BonsaiQ8)
+        );
+        assert_eq!(
+            MmprojVariant::for_file_bytes(ZWZ2_MMPROJ_BYTES),
+            Some(MmprojVariant::Zwz2Q8)
+        );
+        assert_eq!(MmprojVariant::for_file_bytes(0), None);
+        assert_eq!(MmprojVariant::for_file_bytes(ZWZ2_MMPROJ_BYTES + 1), None);
+        assert_eq!(MmprojVariant::BonsaiQ8.as_str(), "bonsai-q8");
+        assert_eq!(MmprojVariant::Zwz2Q8.as_str(), "zwz2-q8");
+        assert_eq!(MmprojVariant::BonsaiQ8.bytes(), MMPROJ_BYTES);
+        assert_eq!(MmprojVariant::Zwz2Q8.bytes(), ZWZ2_MMPROJ_BYTES);
+        assert_eq!(MmprojVariant::BonsaiQ8.sha256(), MMPROJ_SHA256);
+        assert_eq!(MmprojVariant::Zwz2Q8.sha256(), ZWZ2_MMPROJ_SHA256);
         Ok(())
     }
 
@@ -1607,20 +1847,23 @@ mod tests {
             );
         }
 
-        let mmproj_map = expected_mmproj_tensors();
-        assert_eq!(mmproj_map.len(), EXPECTED_MMPROJ_TENSORS);
-        for (name, (kind, dims)) in &mmproj_map {
-            let spec = expected_mmproj_spec(name).ok_or_else(|| invalid("missing mmproj spec"))?;
-            assert_eq!(spec.0, *kind);
-            assert_eq!(spec.1, dims.as_slice());
-        }
-        for bad_name in [
-            "v.blk.00.ln1.weight",
-            "v.blk.+1.ln1.weight",
-            "v.blk.27.ln1.weight",
-            "v.blk.0.unknown",
-        ] {
-            assert!(expected_mmproj_spec(bad_name).is_none());
+        for variant in [MmprojVariant::BonsaiQ8, MmprojVariant::Zwz2Q8] {
+            let mmproj_map = expected_mmproj_tensors_for_variant(variant);
+            assert_eq!(mmproj_map.len(), EXPECTED_MMPROJ_TENSORS);
+            for (name, (kind, dims)) in &mmproj_map {
+                let spec = expected_mmproj_spec(name, variant)
+                    .ok_or_else(|| invalid("missing mmproj spec"))?;
+                assert_eq!(spec.0, *kind);
+                assert_eq!(spec.1, dims.as_slice());
+            }
+            for bad_name in [
+                "v.blk.00.ln1.weight",
+                "v.blk.+1.ln1.weight",
+                "v.blk.27.ln1.weight",
+                "v.blk.0.unknown",
+            ] {
+                assert!(expected_mmproj_spec(bad_name, variant).is_none());
+            }
         }
         Ok(())
     }

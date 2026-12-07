@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use bonsai_native_hash::Hasher;
+use bonsai_ternary::half_to_float;
 #[cfg(all(
     feature = "experimental-neon",
     target_arch = "aarch64",
@@ -2415,34 +2416,63 @@ fn fuse_temporal_patch_weights(
     patch_pixels: usize,
     hidden_size: usize,
 ) -> Result<Tensor> {
-    if p0.kind != 0 || p1.kind != 0 {
-        return Err(invalid("patch embedding weights must be F32"));
-    }
     let expected_elements = patch_pixels
         .checked_mul(hidden_size)
         .ok_or_else(|| invalid("fused patch weight count overflow"))?;
-    let expected_bytes = expected_elements
+    let fused_bytes_len = expected_elements
         .checked_mul(4)
         .ok_or_else(|| invalid("fused patch byte count overflow"))?;
-    if p0.data.len() != expected_bytes || p1.data.len() != expected_bytes {
-        return Err(invalid("patch embedding byte length mismatch"));
-    }
     let mut fused_bytes = Vec::new();
-    fused_bytes.try_reserve_exact(expected_bytes)?;
-    for (a, b) in p0
-        .data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(p1.data.as_chunks::<4>().0)
-    {
-        let va = f32::from_le_bytes(*a);
-        let vb = f32::from_le_bytes(*b);
-        let sum = va + vb;
-        if !sum.is_finite() {
-            return Err(invalid("nonfinite temporal patch embedding sum"));
+    fused_bytes.try_reserve_exact(fused_bytes_len)?;
+    match (p0.kind, p1.kind) {
+        (0, 0) => {
+            if p0.data.len() != fused_bytes_len || p1.data.len() != fused_bytes_len {
+                return Err(invalid("patch embedding byte length mismatch"));
+            }
+            for (a, b) in p0
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(p1.data.as_chunks::<4>().0)
+            {
+                let va = f32::from_le_bytes(*a);
+                let vb = f32::from_le_bytes(*b);
+                let sum = va + vb;
+                if !sum.is_finite() {
+                    return Err(invalid("nonfinite temporal patch embedding sum"));
+                }
+                fused_bytes.extend_from_slice(&sum.to_le_bytes());
+            }
         }
-        fused_bytes.extend_from_slice(&sum.to_le_bytes());
+        (1, 1) => {
+            let expected_f16_bytes = expected_elements
+                .checked_mul(2)
+                .ok_or_else(|| invalid("f16 patch byte count overflow"))?;
+            if p0.data.len() != expected_f16_bytes || p1.data.len() != expected_f16_bytes {
+                return Err(invalid("patch embedding byte length mismatch"));
+            }
+            for (a, b) in p0
+                .data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(p1.data.as_chunks::<2>().0)
+            {
+                let va = half_to_float(u16::from_le_bytes(*a));
+                let vb = half_to_float(u16::from_le_bytes(*b));
+                let sum = va + vb;
+                if !sum.is_finite() {
+                    return Err(invalid("nonfinite temporal patch embedding sum"));
+                }
+                fused_bytes.extend_from_slice(&sum.to_le_bytes());
+            }
+        }
+        _ => {
+            return Err(invalid(
+                "patch embedding weights must both be F32 or both be F16",
+            ));
+        }
     }
     Ok(Tensor {
         name: "v.patch_embd.fused".to_owned(),
@@ -3437,6 +3467,86 @@ mod tests {
         let b = sha256_rgb_image(&rgb, 1, 2)?;
         assert_ne!(a, b);
         assert_ne!(a, sha256_bytes(&rgb)?);
+        Ok(())
+    }
+
+    #[test]
+    fn fuse_temporal_patch_weights_supports_f16_and_rejects_mixed_or_nonfinite() -> Result<()> {
+        let p0_vals = [0.25_f32, -0.5, 1.0, 0.125, -0.75, 0.5];
+        let p1_vals = [0.5_f32, 0.25, -0.5, 0.25, 0.75, -0.125];
+        let p0_f32 = f32_tensor("v.patch_embd.weight", vec![1, 1, 3, 2], &p0_vals);
+        let p1_f32 = f32_tensor("v.patch_embd.weight.1", vec![1, 1, 3, 2], &p1_vals);
+        let mut p0_f16 = f16_tensor("v.patch_embd.weight", 3, 2, &p0_vals)?;
+        p0_f16.dimensions = vec![1, 1, 3, 2];
+        let mut p1_f16 = f16_tensor("v.patch_embd.weight.1", 3, 2, &p1_vals)?;
+        p1_f16.dimensions = vec![1, 1, 3, 2];
+
+        let fused_f32 = fuse_temporal_patch_weights(&p0_f32, &p1_f32, 3, 2)?;
+        let fused_f16 = fuse_temporal_patch_weights(&p0_f16, &p1_f16, 3, 2)?;
+        assert_eq!(fused_f16.kind, 0);
+        assert_eq!(fused_f16.dimensions, vec![3, 2]);
+        assert_eq!(fused_f16.data.as_ref(), fused_f32.data.as_ref());
+
+        assert!(fuse_temporal_patch_weights(&p0_f32, &p1_f16, 3, 2).is_err());
+        assert!(fuse_temporal_patch_weights(&p0_f16, &p1_f32, 3, 2).is_err());
+
+        let bad_f16 = Tensor {
+            name: "v.patch_embd.weight".to_owned(),
+            dimensions: vec![1, 1, 3, 2],
+            kind: 1,
+            data: Arc::<[u8]>::from(
+                [0x7c00_u16, 0, 0, 0, 0, 0]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .into(),
+        };
+        assert!(fuse_temporal_patch_weights(&bad_f16, &p1_f16, 3, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_f16_patch_mmproj_auto_matches_scalar_and_f32_baseline() -> Result<()> {
+        let f32_model = non_uniform_mmproj_model()?;
+        let mut f16_model = non_uniform_mmproj_model()?;
+        for name in ["v.patch_embd.weight", "v.patch_embd.weight.1"] {
+            let orig = f32_model
+                .tensors
+                .get(name)
+                .ok_or_else(|| invalid("missing patch tensor"))?;
+            let vals: Vec<f32> = orig
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect();
+            let mut converted = f16_tensor(name, 12, 32, &vals)?;
+            converted.dimensions = orig.dimensions.clone();
+            f16_model.tensors.insert(name.to_owned(), converted);
+        }
+        let enc_scalar = SwiftVisionEncoder::from_model(
+            &f16_model,
+            MatvecBackend::Scalar,
+            RowParallelism::Single,
+        )?;
+        let enc_auto = SwiftVisionEncoder::from_model(
+            &f16_model,
+            MatvecBackend::Auto,
+            RowParallelism::Single,
+        )?;
+        let rgb = vec![128_u8; 8 * 8 * 3];
+        let out_scalar = enc_scalar.encode_rgb(&rgb, 8, 8, 64)?;
+        let out_auto = enc_auto.encode_rgb(&rgb, 8, 8, 64)?;
+        assert_eq!(out_scalar.embeddings.len(), out_auto.embeddings.len());
+        let max_diff = out_scalar
+            .embeddings
+            .iter()
+            .zip(out_auto.embeddings.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff <= 1e-4, "f16 patch encoder max_diff={max_diff}");
         Ok(())
     }
 }

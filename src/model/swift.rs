@@ -1640,8 +1640,7 @@ mod tests {
         assert!(validate_metadata(&metadata).is_err());
     }
 
-    #[test]
-    fn mmproj_inventory_and_metadata_match_pinned_q8_artifact() -> Result<()> {
+    fn base_mmproj_metadata() -> Metadata {
         let mut metadata = Metadata::new();
         for (key, value) in [
             ("general.architecture", "clip"),
@@ -1688,10 +1687,11 @@ mod tests {
             "clip.vision.image_std".to_owned(),
             MetadataValue::Array(MetadataArray::F32(vec![0.5, 0.5, 0.5])),
         );
-        validate_mmproj_metadata(&metadata)?;
+        metadata
+    }
 
-        let expected = expected_mmproj_tensors();
-        let descriptors: Vec<(String, Vec<u64>, u32, u64)> = expected
+    fn mmproj_descriptors(variant: MmprojVariant) -> Vec<(String, Vec<u64>, u32, u64)> {
+        expected_mmproj_tensors_for_variant(variant)
             .into_iter()
             .map(|(name, (kind, dims))| {
                 let elements = dims.iter().product::<u64>();
@@ -1703,7 +1703,15 @@ mod tests {
                 };
                 (name, dims, kind, bytes)
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn mmproj_inventory_and_metadata_match_pinned_q8_artifact() -> Result<()> {
+        let metadata = base_mmproj_metadata();
+        validate_mmproj_metadata(&metadata)?;
+
+        let descriptors = mmproj_descriptors(MmprojVariant::BonsaiQ8);
         assert_eq!(
             validate_mmproj_layouts(
                 descriptors.len(),
@@ -1720,10 +1728,14 @@ mod tests {
             MetadataValue::from("qwen2vl_merger"),
         );
         assert!(validate_mmproj_metadata(&drifted).is_err());
-
-        // Cross-variant rejection: ZwZ2 metadata fails BonsaiQ8, and BonsaiQ8 fails Zwz2Q8.
         assert!(validate_mmproj_metadata_for_variant(&metadata, MmprojVariant::Zwz2Q8).is_err());
-        let mut zwz2_meta = metadata;
+        Ok(())
+    }
+
+    #[test]
+    fn zwz2_mmproj_inventory_and_metadata_match_pinned_q8_artifact() -> Result<()> {
+        let bonsai_descriptors = mmproj_descriptors(MmprojVariant::BonsaiQ8);
+        let mut zwz2_meta = base_mmproj_metadata();
         zwz2_meta.insert(
             "general.name".to_owned(),
             MetadataValue::from("qwen38_27b_zwz2-step170"),
@@ -1731,7 +1743,6 @@ mod tests {
         validate_mmproj_metadata_for_variant(&zwz2_meta, MmprojVariant::Zwz2Q8)?;
         assert!(validate_mmproj_metadata(&zwz2_meta).is_err());
 
-        // Zwz2Q8 permits omitting general.license, but rejects non-apache-2.0 if present.
         let mut zwz2_no_license = zwz2_meta.clone();
         zwz2_no_license.remove("general.license");
         assert_eq!(zwz2_no_license.len(), 21);
@@ -1744,31 +1755,17 @@ mod tests {
             validate_mmproj_metadata_for_variant(&zwz2_bad_license, MmprojVariant::Zwz2Q8).is_err()
         );
 
-        // Cross-variant layout rejection: BonsaiQ8 descriptors fail Zwz2Q8 and vice versa.
         assert!(
             validate_mmproj_layouts_for_variant(
-                descriptors.len(),
-                descriptors
+                bonsai_descriptors.len(),
+                bonsai_descriptors
                     .iter()
                     .map(|(n, d, k, b)| (n.as_str(), d.as_slice(), *k, *b)),
                 MmprojVariant::Zwz2Q8,
             )
             .is_err()
         );
-        let zwz2_descriptors: Vec<(String, Vec<u64>, u32, u64)> =
-            expected_mmproj_tensors_for_variant(MmprojVariant::Zwz2Q8)
-                .into_iter()
-                .map(|(name, (kind, dims))| {
-                    let elements = dims.iter().product::<u64>();
-                    let bytes = match kind {
-                        0 => elements * 4,
-                        1 => elements * 2,
-                        8 => (elements / 32) * 34,
-                        _ => 0,
-                    };
-                    (name, dims, kind, bytes)
-                })
-                .collect();
+        let zwz2_descriptors = mmproj_descriptors(MmprojVariant::Zwz2Q8);
         assert_eq!(
             validate_mmproj_layouts_for_variant(
                 zwz2_descriptors.len(),

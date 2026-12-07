@@ -849,9 +849,43 @@ fn decode_sha256_hex(hex: &str) -> io::Result<[u8; 32]> {
     Ok(digest)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ExpectedSection {
     Exact(u64, [u8; 32]),
     Mmproj,
+}
+
+fn match_attested_section(
+    matched: crate::broker_pipe::VerifiedSectionDescriptor,
+    expectation: ExpectedSection,
+) -> io::Result<()> {
+    let (byte_len, sha256) = match expectation {
+        ExpectedSection::Exact(byte_len, sha256) => (byte_len, sha256),
+        ExpectedSection::Mmproj => {
+            let variant = MmprojVariant::for_file_bytes(matched.byte_len).ok_or_else(|| {
+                startup::classify_at_stage(
+                    Stage::Model,
+                    &io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "broker-pipe mmproj section byte length does not match any pinned variant",
+                    ),
+                )
+            })?;
+            let digest = decode_sha256_hex(variant.sha256())
+                .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
+            (variant.bytes(), digest)
+        }
+    };
+    if matched.handle == 0 || matched.byte_len != byte_len || matched.sha256 != sha256 {
+        return Err(startup::classify_at_stage(
+            Stage::Model,
+            &io::Error::new(
+                io::ErrorKind::InvalidData,
+                "broker-pipe verified section attestation mismatch",
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn expected_verified_sections(config: &Config) -> io::Result<Vec<(u32, ExpectedSection)>> {
@@ -995,32 +1029,7 @@ fn verify_broker_pipe_sections_attested(
             ));
         };
         let matched = received.0[pos];
-        let (byte_len, sha256) = match expectation {
-            ExpectedSection::Exact(byte_len, sha256) => (byte_len, sha256),
-            ExpectedSection::Mmproj => {
-                let variant = MmprojVariant::for_file_bytes(matched.byte_len).ok_or_else(|| {
-                    startup::classify_at_stage(
-                        Stage::Model,
-                        &io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "broker-pipe mmproj section byte length does not match any pinned variant",
-                        ),
-                    )
-                })?;
-                let digest = decode_sha256_hex(variant.sha256())
-                    .map_err(|error| startup::classify_at_stage(Stage::Model, &error))?;
-                (variant.bytes(), digest)
-            }
-        };
-        if matched.handle == 0 || matched.byte_len != byte_len || matched.sha256 != sha256 {
-            return Err(startup::classify_at_stage(
-                Stage::Model,
-                &io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "broker-pipe verified section attestation mismatch",
-                ),
-            ));
-        }
+        match_attested_section(matched, expectation)?;
         matched_slots.push(received.0.swap_remove(pos));
     }
     let mut iter = matched_slots.into_iter();
@@ -2915,8 +2924,11 @@ mod tests {
         let expected_sec3 = expected_verified_sections(&parsed_sec3)?;
         assert_eq!(expected_sec3.len(), 3);
         assert_eq!(expected_sec3[1].0, 1);
-        assert_eq!(expected_sec3[1].1, 4096);
-        assert_eq!(expected_sec3[2].0, 2);
+        assert!(matches!(
+            expected_sec3[1].1,
+            ExpectedSection::Exact(4096, _)
+        ));
+        assert_eq!(expected_sec3[2], (2, ExpectedSection::Mmproj));
 
         let last_idx = sec3.len() - 1;
         sec3[last_idx] = "2".into();
@@ -3490,34 +3502,48 @@ mod tests {
         ])?;
         let expected = expected_verified_sections(&cfg)?;
         assert_eq!(expected.len(), 3);
+        let resolve_frames = |variant: MmprojVariant| -> io::Result<Vec<(u32, u64, [u8; 32])>> {
+            expected
+                .iter()
+                .map(|&(slot, expectation)| match expectation {
+                    ExpectedSection::Exact(bytes, sha) => Ok((slot, bytes, sha)),
+                    ExpectedSection::Mmproj => {
+                        Ok((slot, variant.bytes(), decode_sha256_hex(variant.sha256())?))
+                    }
+                })
+                .collect()
+        };
 
-        // 1. Valid 3-slot attestation (reverse delivery order) + AppContainer gate.
-        let reversed = expected.iter().copied().rev().collect();
-        let endpoint = open_test_broker_endpoint(reversed)?;
-        if !bonsai_windows_credentials::is_app_container()? {
-            assert!(verify_broker_pipe_sections(&endpoint, &cfg, 3).is_err());
+        // 1. Valid 3-slot attestation (reverse delivery order) + AppContainer gate,
+        // exercising both BonsaiQ8 and Zwz2Q8 mmproj variants.
+        for variant in [MmprojVariant::BonsaiQ8, MmprojVariant::Zwz2Q8] {
+            let frames = resolve_frames(variant)?;
+            let reversed = frames.iter().copied().rev().collect();
+            let endpoint = open_test_broker_endpoint(reversed)?;
+            if !bonsai_windows_credentials::is_app_container()? {
+                assert!(verify_broker_pipe_sections(&endpoint, &cfg, 3).is_err());
+            }
+            let attested = verify_broker_pipe_sections_attested(&endpoint, &cfg, 3)?;
+            assert_eq!(attested.model.slot, 0);
+            assert_eq!(attested.model.byte_len, frames[0].1);
+            assert_eq!(
+                attested
+                    .daisyrose
+                    .as_ref()
+                    .map(|item| (item.slot, item.byte_len)),
+                Some((1, 4096))
+            );
+            assert_eq!(
+                attested
+                    .mmproj
+                    .as_ref()
+                    .map(|item| (item.slot, item.byte_len)),
+                Some((2, variant.bytes()))
+            );
         }
-        let attested = verify_broker_pipe_sections_attested(&endpoint, &cfg, 3)?;
-        assert_eq!(attested.model.slot, 0);
-        assert_eq!(attested.model.byte_len, expected[0].1);
-        assert_eq!(
-            attested
-                .daisyrose
-                .as_ref()
-                .map(|item| (item.slot, item.byte_len)),
-            Some((1, 4096))
-        );
-        assert_eq!(
-            attested
-                .mmproj
-                .as_ref()
-                .map(|item| (item.slot, item.byte_len)),
-            Some((2, expected[2].1))
-        );
-        drop(attested);
 
         // 2. Digest mismatch in slot 1 fails closed.
-        let mut bad_digest = expected;
+        let mut bad_digest = resolve_frames(MmprojVariant::BonsaiQ8)?;
         bad_digest[1].2[0] ^= 0xff;
         let bad_endpoint = open_test_broker_endpoint(bad_digest)?;
         assert!(verify_broker_pipe_sections_attested(&bad_endpoint, &cfg, 3).is_err());

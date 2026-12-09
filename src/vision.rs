@@ -3708,4 +3708,245 @@ mod tests {
         assert!(max_diff <= 1e-4, "f16 patch encoder max_diff={max_diff}");
         Ok(())
     }
+
+    fn zwz2_shaped_mini_vit_model() -> Result<Model> {
+        let mut model = non_uniform_mmproj_model()?;
+        model.identity = "synthetic-zwz2-mmproj".to_owned();
+        model.metadata.insert(
+            "general.name".to_owned(),
+            MetadataValue::from("qwen38_27b_zwz2-step170"),
+        );
+        model
+            .metadata
+            .insert("clip.use_gelu".to_owned(), MetadataValue::from(true));
+        model.tensors.insert(
+            "v.position_embd.weight".to_owned(),
+            f32_tensor(
+                "v.position_embd.weight",
+                vec![32, 9],
+                &varied_values(32 * 9, 7, 0.015),
+            ),
+        );
+        for name in ["v.patch_embd.weight", "v.patch_embd.weight.1"] {
+            let orig = model
+                .tensors
+                .get(name)
+                .ok_or_else(|| invalid("missing patch tensor"))?;
+            let vals: Vec<f32> = orig
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect();
+            let mut converted = f16_tensor(name, 12, 32, &vals)?;
+            converted.dimensions = orig.dimensions.clone();
+            model.tensors.insert(name.to_owned(), converted);
+        }
+        Ok(model)
+    }
+
+    fn zwz2_test_rgb(tag: u8) -> Vec<u8> {
+        (0..16 * 12 * 3)
+            .map(|i| {
+                u8::try_from((i.wrapping_mul(53) + usize::from(tag) * 19 + 11) & 0xff).unwrap_or(0)
+            })
+            .collect()
+    }
+
+    fn assert_bits_eq(actual: &[f32], expected: &[f32]) {
+        assert_eq!(
+            actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn zwz2_q8_shaped_f16_patch_encoder_parity_and_determinism() -> Result<()> {
+        let model = zwz2_shaped_mini_vit_model()?;
+        let rgb = zwz2_test_rgb(0);
+
+        let enc_scalar =
+            SwiftVisionEncoder::from_model(&model, MatvecBackend::Scalar, RowParallelism::new(1)?)?;
+        let baseline = enc_scalar.encode_rgb_image(&rgb, 16, 12, 16)?;
+        assert_eq!((baseline.grid_width, baseline.grid_height), (4, 3));
+        assert_eq!(baseline.embeddings.len(), 4 * 3 * 32);
+        assert!(is_finite_slice(&baseline.embeddings));
+
+        enc_scalar.clear_cache()?;
+        let baseline_repeat = enc_scalar.encode_rgb_image(&rgb, 16, 12, 16)?;
+        assert_bits_eq(&baseline_repeat.embeddings, &baseline.embeddings);
+
+        let workers = if cfg!(feature = "parallel-rows") {
+            4
+        } else {
+            1
+        };
+        let enc_scalar_multi = SwiftVisionEncoder::from_model(
+            &model,
+            MatvecBackend::Scalar,
+            RowParallelism::new(workers)?,
+        )?;
+        let scalar_multi = enc_scalar_multi.encode_rgb_image(&rgb, 16, 12, 16)?;
+        assert_bits_eq(&scalar_multi.embeddings, &baseline.embeddings);
+
+        for policy in [RowParallelism::new(1)?, RowParallelism::new(workers)?] {
+            let enc = SwiftVisionEncoder::from_model(&model, MatvecBackend::default(), policy)?;
+            let actual = enc.encode_rgb_image(&rgb, 16, 12, 16)?;
+            assert_eq!((actual.grid_width, actual.grid_height), (4, 3));
+            assert_eq!(actual.embeddings.len(), 4 * 3 * 32);
+            assert!(is_finite_slice(&actual.embeddings));
+            let max_diff = actual
+                .embeddings
+                .iter()
+                .zip(baseline.embeddings.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff <= 1e-4,
+                "zwz2-shaped F16 patch encoder max_diff={max_diff} exceeded 1e-4"
+            );
+            enc.clear_cache()?;
+            let repeat = enc.encode_rgb_image(&rgb, 16, 12, 16)?;
+            assert_bits_eq(&repeat.embeddings, &actual.embeddings);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zwz2_q8_shaped_encoder_cache_hit_and_lru_eviction() -> Result<()> {
+        let model = zwz2_shaped_mini_vit_model()?;
+        let workers = if cfg!(feature = "parallel-rows") {
+            4
+        } else {
+            1
+        };
+        let enc = SwiftVisionEncoder::from_model(
+            &model,
+            MatvecBackend::default(),
+            RowParallelism::new(workers)?,
+        )?;
+        let out0 = enc.encode_rgb_image(&zwz2_test_rgb(0), 16, 12, 16)?;
+        let out1 = enc.encode_rgb_image(&zwz2_test_rgb(1), 16, 12, 16)?;
+        for tag in 2..8_u8 {
+            let _ = enc.encode_rgb_image(&zwz2_test_rgb(tag), 16, 12, 16)?;
+        }
+        // Hitting entry 0 moves it to MRU so entry 1 becomes the next LRU eviction victim.
+        let hit0 = enc.encode_rgb_image(&zwz2_test_rgb(0), 16, 12, 16)?;
+        assert!(Arc::ptr_eq(&hit0.embeddings, &out0.embeddings));
+        let _ = enc.encode_rgb_image(&zwz2_test_rgb(8), 16, 12, 16)?;
+        let hit0_after = enc.encode_rgb_image(&zwz2_test_rgb(0), 16, 12, 16)?;
+        assert!(Arc::ptr_eq(&hit0_after.embeddings, &out0.embeddings));
+        let evicted1 = enc.encode_rgb_image(&zwz2_test_rgb(1), 16, 12, 16)?;
+        assert!(!Arc::ptr_eq(&evicted1.embeddings, &out1.embeddings));
+        assert_bits_eq(&evicted1.embeddings, &out1.embeddings);
+        Ok(())
+    }
+
+    #[test]
+    fn vit_epilogue_helpers_match_scalar_across_widths_and_workers() -> Result<()> {
+        let multi_workers = if cfg!(feature = "parallel-rows") {
+            4
+        } else {
+            1
+        };
+        let rows = 17_usize;
+        let serial = RowParallelism::new(1)?;
+        for cols in [35_usize, 1152] {
+            let residual = varied_values(rows * cols, 3, 0.25);
+            let attn_out = varied_values(rows * cols, 7, 0.15);
+            let bias = varied_values(cols, 11, 0.05);
+            let proj_rows: Vec<Vec<f32>> = (0..rows)
+                .map(|r| varied_values(cols, 17 + r * 3, 0.2))
+                .collect();
+            let (mut exp_res, mut exp_bias, mut exp_res_bias) = (
+                vec![0.0_f32; rows * cols],
+                vec![0.0_f32; rows * cols],
+                vec![0.0_f32; rows * cols],
+            );
+            add_residual_rows(
+                &mut exp_res,
+                &residual,
+                &attn_out,
+                &serial,
+                MatvecBackend::Scalar,
+            )?;
+            add_bias_rows(
+                &mut exp_bias,
+                &proj_rows,
+                &bias,
+                &serial,
+                MatvecBackend::Scalar,
+            )?;
+            add_residual_bias_rows(
+                &mut exp_res_bias,
+                &residual,
+                &proj_rows,
+                &bias,
+                &serial,
+                MatvecBackend::Scalar,
+            )?;
+
+            for workers in [1_usize, multi_workers] {
+                let policy = RowParallelism::new(workers)?;
+                for backend in [MatvecBackend::Scalar, MatvecBackend::default()] {
+                    let (mut act_res, mut act_bias, mut act_res_bias) = (
+                        vec![0.0_f32; rows * cols],
+                        vec![0.0_f32; rows * cols],
+                        vec![0.0_f32; rows * cols],
+                    );
+                    add_residual_rows(&mut act_res, &residual, &attn_out, &policy, backend)?;
+                    add_bias_rows(&mut act_bias, &proj_rows, &bias, &policy, backend)?;
+                    add_residual_bias_rows(
+                        &mut act_res_bias,
+                        &residual,
+                        &proj_rows,
+                        &bias,
+                        &policy,
+                        backend,
+                    )?;
+                    for (actual, expected) in [
+                        (&act_res, &exp_res),
+                        (&act_bias, &exp_bias),
+                        (&act_res_bias, &exp_res_bias),
+                    ] {
+                        assert!(is_finite_slice(actual));
+                        let max_diff = actual
+                            .iter()
+                            .zip(expected.iter())
+                            .map(|(&a, &b)| (a - b).abs())
+                            .fold(0.0_f32, f32::max);
+                        assert!(max_diff <= 1e-6, "epilogue diff={max_diff}");
+                    }
+                }
+            }
+        }
+        let mut short = vec![0.0_f32; 3];
+        assert!(
+            add_residual_rows(&mut short, &[0.0; 4], &[0.0; 3], &serial, MatvecBackend::Scalar)
+                .is_err()
+        );
+        assert!(
+            add_bias_rows(
+                &mut short,
+                &[vec![0.0; 4]],
+                &[0.0; 4],
+                &serial,
+                MatvecBackend::Scalar
+            )
+            .is_err()
+        );
+        assert!(
+            add_residual_bias_rows(
+                &mut short,
+                &[0.0; 4],
+                &[vec![0.0; 4]],
+                &[0.0; 4],
+                &serial,
+                MatvecBackend::Scalar,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 }

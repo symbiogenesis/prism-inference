@@ -3784,7 +3784,10 @@ mod tests {
                 assert_eq!(cfg.cpu_prefill.map(CpuPrefill::tokens), Some(32));
                 assert_eq!(cfg.cpu_prefill.map(CpuPrefill::chunkwise_gdn), Some(true));
                 assert_eq!(cfg.cpu_speculation.map(CpuSpeculation::tokens), Some(4));
-                assert_eq!(cfg.daisyrose_lora.as_ref().map(|item| item.bytes), Some(4096));
+                assert_eq!(
+                    cfg.daisyrose_lora.as_ref().map(|item| item.bytes),
+                    Some(4096)
+                );
                 assert_eq!(cfg.mmproj.as_deref(), Some(mmproj.as_path()));
                 assert_eq!(cfg.image_max_tokens, 1024);
                 assert!(required_memory_bytes(&cfg)? > memory);

@@ -2090,9 +2090,8 @@ fn add_three_slices(dst: &mut [f32], a: &[f32], b: &[f32], c: &[f32], backend: M
                 + f32x4::from_slice(neon, cv))
             .store_slice(dst_v);
         }
-        for (dst_s, ((&va, &vb), &vc)) in d_tail
-            .iter_mut()
-            .zip(a_tail.iter().zip(b_tail).zip(c_tail))
+        for (dst_s, ((&va, &vb), &vc)) in
+            d_tail.iter_mut().zip(a_tail.iter().zip(b_tail).zip(c_tail))
         {
             *dst_s = va + vb + vc;
         }
@@ -2135,10 +2134,7 @@ fn add_bias_rows(
     backend: MatvecBackend,
 ) -> Result<()> {
     let cols = bias.len();
-    if cols == 0
-        || dst.len() != rows.len() * cols
-        || rows.iter().any(|row| row.len() != cols)
-    {
+    if cols == 0 || dst.len() != rows.len() * cols || rows.iter().any(|row| row.len() != cols) {
         return Err(invalid("invalid ViT bias row dimensions"));
     }
     row_parallelism.update_chunks(dst, cols, |base_row, dst_chunk| {
@@ -3923,8 +3919,14 @@ mod tests {
         }
         let mut short = vec![0.0_f32; 3];
         assert!(
-            add_residual_rows(&mut short, &[0.0; 4], &[0.0; 3], &serial, MatvecBackend::Scalar)
-                .is_err()
+            add_residual_rows(
+                &mut short,
+                &[0.0; 4],
+                &[0.0; 3],
+                &serial,
+                MatvecBackend::Scalar
+            )
+            .is_err()
         );
         assert!(
             add_bias_rows(

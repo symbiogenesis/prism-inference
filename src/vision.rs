@@ -3743,8 +3743,8 @@ mod tests {
     }
 
     fn zwz2_test_rgb(tag: u8) -> Vec<u8> {
-        (0..16 * 12 * 3)
-            .map(|i| {
+        (0_usize..16 * 12 * 3)
+            .map(|i: usize| {
                 u8::try_from((i.wrapping_mul(53) + usize::from(tag) * 19 + 11) & 0xff).unwrap_or(0)
             })
             .collect()

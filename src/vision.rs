@@ -481,9 +481,13 @@ impl SwiftVisionEncoder {
             &self.row_parallelism,
             self.backend,
         )?;
-        for (h, (&res, &attn_val)) in hidden.iter_mut().zip(residual.iter().zip(&*attn_out_buf)) {
-            *h = res + attn_val;
-        }
+        add_residual_rows(
+            hidden,
+            residual,
+            attn_out_buf,
+            &self.row_parallelism,
+            self.backend,
+        )?;
         if !is_finite_slice(hidden) {
             return Err(invalid("nonfinite values after ViT attention residual"));
         }
@@ -551,7 +555,6 @@ impl SwiftVisionEncoder {
         }
 
         let mut hidden = vec![0.0_f32; n_pos * d];
-        let mut pos_row = vec![0.0_f32; d];
         for (tile_idx, coord_chunk) in coords.chunks(MAX_TILE_TOKENS).enumerate() {
             let chunk = coord_chunk.len();
             for (t, &(py, px)) in coord_chunk.iter().enumerate() {
@@ -577,31 +580,39 @@ impl SwiftVisionEncoder {
                 &|| Ok(()),
             )?;
             let base_idx = tile_idx * MAX_TILE_TOKENS;
-            for (t, (&(py, px), patch_out)) in coord_chunk
-                .iter()
-                .zip(&projector.outputs[..chunk])
-                .enumerate()
-            {
-                bilinear_pos_embd(
-                    &self.pos_embd,
-                    self.config.pos_grid_side,
-                    d,
-                    patch_cols,
-                    patch_rows,
-                    px,
-                    py,
-                    &mut pos_row,
-                )?;
-                let patch_idx = base_idx + t;
-                let dst = &mut hidden[patch_idx * d..(patch_idx + 1) * d];
-                for ((out, (&val, &bias)), &pos) in dst
-                    .iter_mut()
-                    .zip(patch_out.iter().zip(&self.patch_bias))
-                    .zip(&pos_row)
-                {
-                    *out = val + bias + pos;
-                }
+            let patch_outputs = &projector.outputs[..chunk];
+            if patch_outputs.iter().any(|row| row.len() != d) {
+                return Err(invalid("patch projection row width mismatch"));
             }
+            self.row_parallelism.update_chunks(
+                &mut hidden[base_idx * d..(base_idx + chunk) * d],
+                d,
+                |base_t, dst_chunk| {
+                    let mut pos_row = vec![0.0_f32; d];
+                    for (offset, dst) in dst_chunk.chunks_exact_mut(d).enumerate() {
+                        let t = base_t + offset;
+                        let (py, px) = coord_chunk[t];
+                        bilinear_pos_embd(
+                            &self.pos_embd,
+                            self.config.pos_grid_side,
+                            d,
+                            patch_cols,
+                            patch_rows,
+                            px,
+                            py,
+                            &mut pos_row,
+                        )?;
+                        add_three_slices(
+                            dst,
+                            &patch_outputs[t],
+                            &self.patch_bias,
+                            &pos_row,
+                            self.backend,
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
         }
         if !is_finite_slice(&hidden) {
             return Err(invalid("nonfinite patch/position embedding output"));
@@ -1078,6 +1089,7 @@ fn run_self_attention(
         &attn.head_out,
         attn_out_buf,
         projector,
+        row_parallelism,
         backend,
     )
 }
@@ -1873,6 +1885,10 @@ fn attend_single_query(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pass explicit projection buffers and row-worker pool for attention output."
+)]
 fn project_attn_output(
     block: &VitBlock,
     config: &VisionConfig,
@@ -1880,11 +1896,15 @@ fn project_attn_output(
     head_out: &[f32],
     attn_out_buf: &mut [f32],
     projector: &mut TiledProjector,
+    row_parallelism: &RowParallelism,
     backend: MatvecBackend,
 ) -> Result<()> {
     let d = config.hidden_size;
     let d_head = d / config.num_heads;
     let head_plane = n_pos * d_head;
+    if attn_out_buf.len() != n_pos * d {
+        return Err(invalid("ViT attention output buffer length mismatch"));
+    }
     let pinned_out =
         !matches!(backend, MatvecBackend::Scalar) && block.attn_out_w.kind == crate::kernels::F16;
     for tile_start in (0..n_pos).step_by(MAX_TILE_TOKENS) {
@@ -1906,15 +1926,13 @@ fn project_attn_output(
             pinned_out,
             &|| Ok(()),
         )?;
-        for (t, proj_row) in projector.outputs[..chunk].iter().enumerate() {
-            let out_tok = &mut attn_out_buf[(tile_start + t) * d..(tile_start + t + 1) * d];
-            for (dst, (&val, &bias)) in out_tok
-                .iter_mut()
-                .zip(proj_row.iter().zip(&block.attn_out_b))
-            {
-                *dst = val + bias;
-            }
-        }
+        add_bias_rows(
+            &mut attn_out_buf[tile_start * d..(tile_start + chunk) * d],
+            &projector.outputs[..chunk],
+            &block.attn_out_b,
+            row_parallelism,
+            backend,
+        )?;
     }
     Ok(())
 }
@@ -2021,6 +2039,147 @@ fn apply_bias_gelu_rows(
     })
 }
 
+#[inline]
+fn add_two_slices(dst: &mut [f32], a: &[f32], b: &[f32], backend: MatvecBackend) {
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    if !matches!(backend, MatvecBackend::Scalar)
+        && let Some(neon) = fearless_simd::Level::baseline().as_neon()
+    {
+        let (d4, d_tail) = dst.as_chunks_mut::<4>();
+        let (a4, a_tail) = a.as_chunks::<4>();
+        let (b4, b_tail) = b.as_chunks::<4>();
+        for ((dst_v, av), bv) in d4.iter_mut().zip(a4).zip(b4) {
+            (f32x4::from_slice(neon, av) + f32x4::from_slice(neon, bv)).store_slice(dst_v);
+        }
+        for (dst_s, (&va, &vb)) in d_tail.iter_mut().zip(a_tail.iter().zip(b_tail)) {
+            *dst_s = va + vb;
+        }
+        return;
+    }
+    let _ = backend;
+
+    for (dst_s, (&va, &vb)) in dst.iter_mut().zip(a.iter().zip(b)) {
+        *dst_s = va + vb;
+    }
+}
+
+#[inline]
+fn add_three_slices(dst: &mut [f32], a: &[f32], b: &[f32], c: &[f32], backend: MatvecBackend) {
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    if !matches!(backend, MatvecBackend::Scalar)
+        && let Some(neon) = fearless_simd::Level::baseline().as_neon()
+    {
+        let (d4, d_tail) = dst.as_chunks_mut::<4>();
+        let (a4, a_tail) = a.as_chunks::<4>();
+        let (b4, b_tail) = b.as_chunks::<4>();
+        let (c4, c_tail) = c.as_chunks::<4>();
+        for (((dst_v, av), bv), cv) in d4.iter_mut().zip(a4).zip(b4).zip(c4) {
+            ((f32x4::from_slice(neon, av) + f32x4::from_slice(neon, bv))
+                + f32x4::from_slice(neon, cv))
+            .store_slice(dst_v);
+        }
+        for (dst_s, ((&va, &vb), &vc)) in d_tail
+            .iter_mut()
+            .zip(a_tail.iter().zip(b_tail).zip(c_tail))
+        {
+            *dst_s = va + vb + vc;
+        }
+        return;
+    }
+    let _ = backend;
+
+    for (dst_s, ((&va, &vb), &vc)) in dst.iter_mut().zip(a.iter().zip(b).zip(c)) {
+        *dst_s = va + vb + vc;
+    }
+}
+
+fn add_residual_rows(
+    hidden: &mut [f32],
+    residual: &[f32],
+    attn_out: &[f32],
+    row_parallelism: &RowParallelism,
+    backend: MatvecBackend,
+) -> Result<()> {
+    if hidden.len() != residual.len() || hidden.len() != attn_out.len() {
+        return Err(invalid("ViT residual slice length mismatch"));
+    }
+    row_parallelism.update_rows(hidden, |base, chunk| {
+        let len = chunk.len();
+        add_two_slices(
+            chunk,
+            &residual[base..base + len],
+            &attn_out[base..base + len],
+            backend,
+        );
+        Ok(())
+    })
+}
+
+fn add_bias_rows(
+    dst: &mut [f32],
+    rows: &[Vec<f32>],
+    bias: &[f32],
+    row_parallelism: &RowParallelism,
+    backend: MatvecBackend,
+) -> Result<()> {
+    let cols = bias.len();
+    if cols == 0
+        || dst.len() != rows.len() * cols
+        || rows.iter().any(|row| row.len() != cols)
+    {
+        return Err(invalid("invalid ViT bias row dimensions"));
+    }
+    row_parallelism.update_chunks(dst, cols, |base_row, dst_chunk| {
+        for (offset, out_tok) in dst_chunk.chunks_exact_mut(cols).enumerate() {
+            add_two_slices(out_tok, &rows[base_row + offset], bias, backend);
+        }
+        Ok(())
+    })
+}
+
+fn add_residual_bias_rows(
+    dst: &mut [f32],
+    residual: &[f32],
+    rows: &[Vec<f32>],
+    bias: &[f32],
+    row_parallelism: &RowParallelism,
+    backend: MatvecBackend,
+) -> Result<()> {
+    let cols = bias.len();
+    if cols == 0
+        || dst.len() != rows.len() * cols
+        || residual.len() != dst.len()
+        || rows.iter().any(|row| row.len() != cols)
+    {
+        return Err(invalid("invalid ViT residual-bias row dimensions"));
+    }
+    row_parallelism.update_chunks(dst, cols, |base_row, dst_chunk| {
+        for (offset, out_tok) in dst_chunk.chunks_exact_mut(cols).enumerate() {
+            let row_idx = base_row + offset;
+            add_three_slices(
+                out_tok,
+                &residual[row_idx * cols..(row_idx + 1) * cols],
+                &rows[row_idx],
+                bias,
+                backend,
+            );
+        }
+        Ok(())
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Explicit ViT MLP scratch, tile buffers and row-worker pool."
@@ -2037,6 +2196,9 @@ fn run_mlp_block(
     backend: MatvecBackend,
 ) -> Result<()> {
     let d = config.hidden_size;
+    if residual.len() != n_pos * d || hidden.len() != n_pos * d {
+        return Err(invalid("ViT MLP residual buffer length mismatch"));
+    }
     let pinned_up =
         !matches!(backend, MatvecBackend::Scalar) && block.ffn_up_w.kind == crate::kernels::F16;
     let pinned_down =
@@ -2067,17 +2229,14 @@ fn run_mlp_block(
             pinned_down,
             &|| Ok(()),
         )?;
-        for (t, proj_row) in projector.outputs[..chunk].iter().enumerate() {
-            let tok = tile_start + t;
-            let res = &residual[tok * d..(tok + 1) * d];
-            let out = &mut hidden[tok * d..(tok + 1) * d];
-            for (dst, (&r, (&val, &bias))) in out
-                .iter_mut()
-                .zip(res.iter().zip(proj_row.iter().zip(&block.ffn_down_b)))
-            {
-                *dst = r + val + bias;
-            }
-        }
+        add_residual_bias_rows(
+            &mut hidden[tile_start * d..(tile_start + chunk) * d],
+            &residual[tile_start * d..(tile_start + chunk) * d],
+            &projector.outputs[..chunk],
+            &block.ffn_down_b,
+            row_parallelism,
+            backend,
+        )?;
     }
     Ok(())
 }

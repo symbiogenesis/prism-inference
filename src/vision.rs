@@ -3840,6 +3840,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Covers scalar, NEON, serial, multi-worker, and error paths in one test."
+    )]
     fn vit_epilogue_helpers_match_scalar_across_widths_and_workers() -> Result<()> {
         let multi_workers = if cfg!(feature = "parallel-rows") {
             4

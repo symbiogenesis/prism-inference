@@ -3537,8 +3537,8 @@ mod tests {
                 attested
                     .mmproj
                     .as_ref()
-                    .map(|item| (item.slot, item.byte_len)),
-                Some((2, variant.bytes()))
+                    .map(|item| (item.slot, item.byte_len, item.sha256)),
+                Some((2, variant.bytes(), decode_sha256_hex(variant.sha256())?))
             );
         }
 
@@ -3677,6 +3677,140 @@ mod tests {
             ])
             .is_err()
         );
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit CLI test argument builder for Zwz2 coexistence cases."
+    )]
+    fn zwz2_coexistence_args(
+        placement_flag: &str,
+        kv_flag: &str,
+        model: &std::path::Path,
+        daisy: &std::path::Path,
+        mmproj: &std::path::Path,
+        memory: u64,
+        tile: usize,
+        logits: usize,
+        checkpoint: usize,
+    ) -> Vec<OsString> {
+        vec![
+            "--native-engine-child".into(),
+            "--broker-pipe".into(),
+            "--placement".into(),
+            placement_flag.into(),
+            "--model".into(),
+            model.as_os_str().to_os_string(),
+            "--seed".into(),
+            "42".into(),
+            "--kv-cache".into(),
+            kv_flag.into(),
+            "--context-tokens".into(),
+            "8192".into(),
+            "--memory-limit-bytes".into(),
+            memory.to_string().into(),
+            "--cpu-prefill-tokens".into(),
+            "32".into(),
+            "--cpu-prefill-scratch-bytes".into(),
+            tile.to_string().into(),
+            "--cpu-prefill-gdn".into(),
+            "wy-f32".into(),
+            "--spec-type".into(),
+            "suffix".into(),
+            "--draft-max".into(),
+            "4".into(),
+            "--cpu-verification-scratch-bytes".into(),
+            logits.to_string().into(),
+            "--cpu-speculative-checkpoint-bytes".into(),
+            checkpoint.to_string().into(),
+            "--daisyrose-lora".into(),
+            daisy.as_os_str().to_os_string(),
+            "--daisyrose-lora-bytes".into(),
+            "4096".into(),
+            "--daisyrose-lora-sha256".into(),
+            "ab".repeat(32).into(),
+            "--mmproj".into(),
+            mmproj.as_os_str().to_os_string(),
+            "--image-max-tokens".into(),
+            "1024".into(),
+            "--verified-sections".into(),
+            "3".into(),
+        ]
+    }
+
+    #[test]
+    fn zwz2_mmproj_coexists_with_cpu_composite_kv_prefill_suffix_and_lora() -> io::Result<()> {
+        use bonsai_prism_runtime::model::swift::{ZWZ2_MMPROJ_BYTES, ZWZ2_MMPROJ_SHA256};
+        use bonsai_prism_runtime::swift_session::{CONTEXT_TOKEN_MEMORY_BYTES, STATE_MEMORY_BYTES};
+
+        let directory =
+            bonsai_windows_credentials::PrivateDirectory::create(&std::env::temp_dir())?;
+        let model = directory.path().join("model.gguf");
+        let daisy = directory.path().join("daisy.gguf");
+        let mmproj = directory.path().join("zwz2-mmproj.gguf");
+        for path in [&model, &daisy, &mmproj] {
+            std::fs::write(path, b"placeholder")?;
+        }
+        let tile = 64 * 1024 * 1024_usize;
+        let logits = 16 * 1024 * 1024_usize;
+        let checkpoint = STATE_MEMORY_BYTES;
+        let memory = NON_CONTEXT_MEMORY_BYTES
+            + 8_192 * CONTEXT_TOKEN_MEMORY_BYTES
+            + u64::try_from(tile + logits + checkpoint).map_err(io::Error::other)?;
+        let expected_mmproj_sha = decode_sha256_hex(ZWZ2_MMPROJ_SHA256)?;
+
+        for (placement_flag, expected_placement) in
+            [("cpu", Placement::Cpu), ("composite", Placement::Composite)]
+        {
+            for (kv_flag, expected_kv) in [
+                ("rsq4kvf", KvCachePolicy::Rotated4FittedKv),
+                ("rsq4", KvCachePolicy::Rotated4),
+                ("f16", KvCachePolicy::F16),
+            ] {
+                let cfg = parse(zwz2_coexistence_args(
+                    placement_flag,
+                    kv_flag,
+                    &model,
+                    &daisy,
+                    &mmproj,
+                    memory,
+                    tile,
+                    logits,
+                    checkpoint,
+                ))?;
+                assert_eq!(cfg.placement, expected_placement);
+                assert_eq!(cfg.kv_cache, expected_kv);
+                assert_eq!(cfg.cpu_prefill.map(CpuPrefill::tokens), Some(32));
+                assert_eq!(cfg.cpu_prefill.map(CpuPrefill::chunkwise_gdn), Some(true));
+                assert_eq!(cfg.cpu_speculation.map(CpuSpeculation::tokens), Some(4));
+                assert_eq!(cfg.daisyrose_lora.as_ref().map(|item| item.bytes), Some(4096));
+                assert_eq!(cfg.mmproj.as_deref(), Some(mmproj.as_path()));
+                assert_eq!(cfg.image_max_tokens, 1024);
+                assert!(required_memory_bytes(&cfg)? > memory);
+
+                let frames: Vec<(u32, u64, [u8; 32])> = expected_verified_sections(&cfg)?
+                    .into_iter()
+                    .map(|(slot, expectation)| match expectation {
+                        ExpectedSection::Exact(bytes, sha) => (slot, bytes, sha),
+                        ExpectedSection::Mmproj => (slot, ZWZ2_MMPROJ_BYTES, expected_mmproj_sha),
+                    })
+                    .collect();
+                let endpoint = open_test_broker_endpoint(frames)?;
+                let attested = verify_broker_pipe_sections_attested(&endpoint, &cfg, 3)?;
+                let mmproj_desc = attested
+                    .mmproj
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("missing mmproj descriptor"))?;
+                assert_eq!(mmproj_desc.slot, 2);
+                assert_eq!(mmproj_desc.byte_len, MmprojVariant::Zwz2Q8.bytes());
+                assert_eq!(mmproj_desc.sha256, expected_mmproj_sha);
+                assert_eq!(
+                    MmprojVariant::for_file_bytes(mmproj_desc.byte_len).map(MmprojVariant::sha256),
+                    Some(ZWZ2_MMPROJ_SHA256)
+                );
+            }
+        }
         Ok(())
     }
 }

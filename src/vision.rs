@@ -629,8 +629,12 @@ impl SwiftVisionEncoder {
         let merge_group = self.config.spatial_merge * self.config.spatial_merge;
         let merge_dim = self.config.hidden_size * merge_group;
         let proj_dim = self.config.projection_dim;
+        let total_elems = n_tokens
+            .checked_mul(proj_dim)
+            .ok_or_else(|| invalid("vision merger output element count overflow"))?;
         let mut out = Vec::new();
-        out.try_reserve_exact(n_tokens * proj_dim)?;
+        out.try_reserve_exact(total_elems)?;
+        out.resize(total_elems, 0.0_f32);
 
         for tile_start in (0..n_tokens).step_by(MAX_TILE_TOKENS) {
             let chunk = (n_tokens - tile_start).min(MAX_TILE_TOKENS);
@@ -658,15 +662,16 @@ impl SwiftVisionEncoder {
                 self.use_pinned_projection(&self.mm_2_w),
                 &|| Ok(()),
             )?;
-            for proj_row in &projector.outputs[..chunk] {
-                for (&val, &bias) in proj_row.iter().zip(&self.mm_2_b) {
-                    let final_val = val + bias;
-                    if !final_val.is_finite() {
-                        return Err(invalid("nonfinite value in multimodal merger projection"));
-                    }
-                    out.push(final_val);
-                }
-            }
+            add_bias_rows(
+                &mut out[tile_start * proj_dim..(tile_start + chunk) * proj_dim],
+                &projector.outputs[..chunk],
+                &self.mm_2_b,
+                &self.row_parallelism,
+                self.backend,
+            )?;
+        }
+        if !is_finite_slice(&out) {
+            return Err(invalid("nonfinite value in multimodal merger projection"));
         }
         Ok(out)
     }

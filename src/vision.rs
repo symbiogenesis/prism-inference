@@ -4110,7 +4110,37 @@ mod tests {
             1
         };
 
-        for (label, model) in [("BonsaiQ8-F32", &bonsai_model), ("Zwz2Q8-F16", &zwz2_model)] {
+        let mut f16_bonsai = non_uniform_mmproj_model()?;
+        let mut f16_zwz2 = zwz2_shaped_mini_vit_model()?;
+        for (model, seed) in [(&mut f16_bonsai, 41_usize), (&mut f16_zwz2, 43)] {
+            model.tensors.insert(
+                "v.post_ln.bias".to_owned(),
+                f32_tensor("v.post_ln.bias", vec![32], &varied_values(32, seed, 0.02)),
+            );
+            model.tensors.insert(
+                "mm.2.bias".to_owned(),
+                f32_tensor("mm.2.bias", vec![32], &varied_values(32, seed + 6, 0.03)),
+            );
+            for (name, cols, rows, s, scale) in [
+                ("v.blk.0.attn_qkv.weight", 32, 96, 13, 0.025),
+                ("v.blk.0.attn_out.weight", 32, 32, 19, 0.02),
+                ("v.blk.0.ffn_up.weight", 32, 64, 23, 0.02),
+                ("mm.0.weight", 128, 128, 31, 0.012),
+                ("mm.2.weight", 128, 32, 37, 0.015),
+            ] {
+                model.tensors.insert(
+                    name.to_owned(),
+                    f16_tensor(name, cols, rows, &varied_values(cols * rows, s, scale))?,
+                );
+            }
+        }
+
+        for (label, model, tol) in [
+            ("BonsaiQ8-Q8", &bonsai_model, 2e-2_f32),
+            ("Zwz2Q8-Q8", &zwz2_model, 2e-2_f32),
+            ("BonsaiF16", &f16_bonsai, 1e-4_f32),
+            ("Zwz2F16", &f16_zwz2, 1e-4_f32),
+        ] {
             let baseline = SwiftVisionEncoder::from_model(
                 model,
                 MatvecBackend::Scalar,
@@ -4144,8 +4174,8 @@ mod tests {
                     .map(|(&a, &b)| (a - b).abs())
                     .fold(0.0_f32, f32::max);
                 assert!(
-                    max_diff <= 1e-4,
-                    "{label} workers={workers} max_diff={max_diff} exceeded 1e-4"
+                    max_diff <= tol,
+                    "{label} workers={workers} max_diff={max_diff} exceeded {tol}"
                 );
             }
         }

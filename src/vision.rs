@@ -3921,7 +3921,13 @@ mod tests {
                 .collect();
             let mut exp_bias = vec![0.0_f32; rows * cols];
             let mut exp_in_place = residual.clone();
-            add_bias_rows(&mut exp_bias, &proj_rows, &bias, &serial, MatvecBackend::Scalar)?;
+            add_bias_rows(
+                &mut exp_bias,
+                &proj_rows,
+                &bias,
+                &serial,
+                MatvecBackend::Scalar,
+            )?;
             add_in_place_bias_rows(
                 &mut exp_in_place,
                 &proj_rows,
@@ -3937,7 +3943,8 @@ mod tests {
                     let mut act_in_place = residual.clone();
                     add_bias_rows(&mut act_bias, &proj_rows, &bias, &policy, backend)?;
                     add_in_place_bias_rows(&mut act_in_place, &proj_rows, &bias, &policy, backend)?;
-                    for (actual, expected) in [(&act_bias, &exp_bias), (&act_in_place, &exp_in_place)]
+                    for (actual, expected) in
+                        [(&act_bias, &exp_bias), (&act_in_place, &exp_in_place)]
                     {
                         assert!(is_finite_slice(actual));
                         let max_diff = actual

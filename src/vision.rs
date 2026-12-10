@@ -1032,6 +1032,94 @@ fn apply_vit_rope_head(head: &mut [f32], d_head: usize, freqs: &[(f32, f32)]) {
     }
 }
 
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+fn add_bias_and_rope_head_neon(
+    neon: Neon,
+    dst: &mut [f32],
+    src: &[f32],
+    bias: &[f32],
+    freqs: &[(f32, f32)],
+) {
+    let n_dims = freqs.len();
+    let (dst0, dst1) = dst.split_at_mut(n_dims);
+    let (src0, src1) = src.split_at(n_dims);
+    let (bias0, bias1) = bias.split_at(n_dims);
+
+    let (d0_chunks, d0_tail) = dst0.as_chunks_mut::<4>();
+    let (d1_chunks, d1_tail) = dst1.as_chunks_mut::<4>();
+    let (s0_chunks, s0_tail) = src0.as_chunks::<4>();
+    let (s1_chunks, s1_tail) = src1.as_chunks::<4>();
+    let (b0_chunks, b0_tail) = bias0.as_chunks::<4>();
+    let (b1_chunks, b1_tail) = bias1.as_chunks::<4>();
+    let (f_chunks, f_tail) = freqs.as_chunks::<4>();
+
+    for (((((d0_sl, d1_sl), s0_sl), s1_sl), (b0_sl, b1_sl)), fc) in d0_chunks
+        .iter_mut()
+        .zip(d1_chunks.iter_mut())
+        .zip(s0_chunks)
+        .zip(s1_chunks)
+        .zip(b0_chunks.iter().zip(b1_chunks))
+        .zip(f_chunks)
+    {
+        let x0 = f32x4::from_slice(neon, s0_sl) + f32x4::from_slice(neon, b0_sl);
+        let x1 = f32x4::from_slice(neon, s1_sl) + f32x4::from_slice(neon, b1_sl);
+        let cos_v = f32x4::load_array(neon, [fc[0].0, fc[1].0, fc[2].0, fc[3].0]);
+        let sin_v = f32x4::load_array(neon, [fc[0].1, fc[1].1, fc[2].1, fc[3].1]);
+        let rot0 = x1.mul_add_precise(-sin_v, x0 * cos_v);
+        let rot1 = x1.mul_add_precise(cos_v, x0 * sin_v);
+        rot0.store_slice(d0_sl);
+        rot1.store_slice(d1_sl);
+    }
+
+    for ((((d0, d1), (&s0, &s1)), (&b0, &b1)), &(cos_theta, sin_theta)) in d0_tail
+        .iter_mut()
+        .zip(d1_tail.iter_mut())
+        .zip(s0_tail.iter().zip(s1_tail))
+        .zip(b0_tail.iter().zip(b1_tail))
+        .zip(f_tail)
+    {
+        let x0 = s0 + b0;
+        let x1 = s1 + b1;
+        *d0 = x1.mul_add(-sin_theta, x0 * cos_theta);
+        *d1 = x1.mul_add(cos_theta, x0 * sin_theta);
+    }
+}
+
+#[inline]
+fn add_bias_and_rope_head(
+    dst: &mut [f32],
+    src: &[f32],
+    bias: &[f32],
+    freqs: &[(f32, f32)],
+    backend: MatvecBackend,
+) {
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    if !matches!(backend, MatvecBackend::Scalar)
+        && let Some(neon) = fearless_simd::Level::baseline().as_neon()
+    {
+        add_bias_and_rope_head_neon(neon, dst, src, bias, freqs);
+        return;
+    }
+    let _ = backend;
+
+    for (dst_s, (&val, &b)) in dst.iter_mut().zip(src.iter().zip(bias)) {
+        *dst_s = val + b;
+    }
+    apply_vit_rope_head(dst, dst.len(), freqs);
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Reuse preallocated head-major scratch buffers across all 27 ViT layers without inner heap allocation."
@@ -1267,34 +1355,26 @@ fn fill_qkv_heads(
                         let freqs = &rope_cache[tok * n_dims..(tok + 1) * n_dims];
                         let tok_off = tok * d_head;
 
-                        let q_dst = &mut q_head[tok_off..tok_off + d_head];
-                        for (dst, (&val, &bias)) in q_dst.iter_mut().zip(
-                            proj_row[q_off..q_off + d_head]
-                                .iter()
-                                .zip(&block.attn_qkv_b[q_off..q_off + d_head]),
-                        ) {
-                            *dst = val + bias;
-                        }
-                        apply_vit_rope_head(q_dst, d_head, freqs);
-
-                        let k_dst = &mut k_head[tok_off..tok_off + d_head];
-                        for (dst, (&val, &bias)) in k_dst.iter_mut().zip(
-                            proj_row[k_off..k_off + d_head]
-                                .iter()
-                                .zip(&block.attn_qkv_b[k_off..k_off + d_head]),
-                        ) {
-                            *dst = val + bias;
-                        }
-                        apply_vit_rope_head(k_dst, d_head, freqs);
-
-                        let v_dst = &mut v_head[tok_off..tok_off + d_head];
-                        for (dst, (&val, &bias)) in v_dst.iter_mut().zip(
-                            proj_row[v_off..v_off + d_head]
-                                .iter()
-                                .zip(&block.attn_qkv_b[v_off..v_off + d_head]),
-                        ) {
-                            *dst = val + bias;
-                        }
+                        add_bias_and_rope_head(
+                            &mut q_head[tok_off..tok_off + d_head],
+                            &proj_row[q_off..q_off + d_head],
+                            &block.attn_qkv_b[q_off..q_off + d_head],
+                            freqs,
+                            backend,
+                        );
+                        add_bias_and_rope_head(
+                            &mut k_head[tok_off..tok_off + d_head],
+                            &proj_row[k_off..k_off + d_head],
+                            &block.attn_qkv_b[k_off..k_off + d_head],
+                            freqs,
+                            backend,
+                        );
+                        add_two_slices(
+                            &mut v_head[tok_off..tok_off + d_head],
+                            &proj_row[v_off..v_off + d_head],
+                            &block.attn_qkv_b[v_off..v_off + d_head],
+                            backend,
+                        );
                     }
                 }
                 Ok(())

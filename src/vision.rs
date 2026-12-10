@@ -396,7 +396,6 @@ impl SwiftVisionEncoder {
         )?;
 
         let total_hidden = hidden.len();
-        let mut residual = vec![0.0_f32; total_hidden];
         let mut norm_buf = vec![0.0_f32; total_hidden];
         let mut attn = AttentionScratch::new(
             total_hidden,
@@ -404,7 +403,6 @@ impl SwiftVisionEncoder {
             n_pos,
             self.row_parallelism.workers(),
         )?;
-        let mut attn_out_buf = vec![0.0_f32; total_hidden];
         let rope_cache = build_vit_rope_cache(&self.config, &patch_coords)?;
 
         for block in &self.blocks {
@@ -413,10 +411,8 @@ impl SwiftVisionEncoder {
                 n_pos,
                 &rope_cache,
                 &mut hidden,
-                &mut residual,
                 &mut norm_buf,
                 &mut attn,
-                &mut attn_out_buf,
                 &mut projector,
             )?;
         }
@@ -451,13 +447,10 @@ impl SwiftVisionEncoder {
         n_pos: usize,
         rope_cache: &[(f32, f32)],
         hidden: &mut [f32],
-        residual: &mut [f32],
         norm_buf: &mut [f32],
         attn: &mut AttentionScratch,
-        attn_out_buf: &mut [f32],
         projector: &mut TiledProjector,
     ) -> Result<()> {
-        residual.copy_from_slice(hidden);
         layer_norm_rows(
             hidden,
             n_pos,
@@ -476,15 +469,8 @@ impl SwiftVisionEncoder {
             rope_cache,
             norm_buf,
             attn,
-            attn_out_buf,
-            projector,
-            &self.row_parallelism,
-            self.backend,
-        )?;
-        add_residual_rows(
             hidden,
-            residual,
-            attn_out_buf,
+            projector,
             &self.row_parallelism,
             self.backend,
         )?;
@@ -492,7 +478,6 @@ impl SwiftVisionEncoder {
             return Err(invalid("nonfinite values after ViT attention residual"));
         }
 
-        residual.copy_from_slice(hidden);
         layer_norm_rows(
             hidden,
             n_pos,
@@ -509,7 +494,6 @@ impl SwiftVisionEncoder {
             &self.config,
             n_pos,
             norm_buf,
-            residual,
             hidden,
             projector,
             &self.row_parallelism,
@@ -1059,7 +1043,7 @@ fn run_self_attention(
     rope_cache: &[(f32, f32)],
     normed: &[f32],
     attn: &mut AttentionScratch,
-    attn_out_buf: &mut [f32],
+    hidden: &mut [f32],
     projector: &mut TiledProjector,
     row_parallelism: &RowParallelism,
     backend: MatvecBackend,
@@ -1092,7 +1076,7 @@ fn run_self_attention(
         config,
         n_pos,
         &attn.head_out,
-        attn_out_buf,
+        hidden,
         projector,
         row_parallelism,
         backend,
@@ -1899,7 +1883,7 @@ fn project_attn_output(
     config: &VisionConfig,
     n_pos: usize,
     head_out: &[f32],
-    attn_out_buf: &mut [f32],
+    hidden: &mut [f32],
     projector: &mut TiledProjector,
     row_parallelism: &RowParallelism,
     backend: MatvecBackend,
@@ -1907,8 +1891,8 @@ fn project_attn_output(
     let d = config.hidden_size;
     let d_head = d / config.num_heads;
     let head_plane = n_pos * d_head;
-    if attn_out_buf.len() != n_pos * d {
-        return Err(invalid("ViT attention output buffer length mismatch"));
+    if hidden.len() != n_pos * d {
+        return Err(invalid("ViT attention residual buffer length mismatch"));
     }
     let pinned_out =
         !matches!(backend, MatvecBackend::Scalar) && block.attn_out_w.kind == crate::kernels::F16;
@@ -1931,8 +1915,8 @@ fn project_attn_output(
             pinned_out,
             &|| Ok(()),
         )?;
-        add_bias_rows(
-            &mut attn_out_buf[tile_start * d..(tile_start + chunk) * d],
+        add_in_place_bias_rows(
+            &mut hidden[tile_start * d..(tile_start + chunk) * d],
             &projector.outputs[..chunk],
             &block.attn_out_b,
             row_parallelism,
@@ -2109,26 +2093,36 @@ fn add_three_slices(dst: &mut [f32], a: &[f32], b: &[f32], c: &[f32], backend: M
     }
 }
 
-fn add_residual_rows(
-    hidden: &mut [f32],
-    residual: &[f32],
-    attn_out: &[f32],
-    row_parallelism: &RowParallelism,
-    backend: MatvecBackend,
-) -> Result<()> {
-    if hidden.len() != residual.len() || hidden.len() != attn_out.len() {
-        return Err(invalid("ViT residual slice length mismatch"));
+#[inline]
+fn add_in_place_two_slices(dst: &mut [f32], a: &[f32], b: &[f32], backend: MatvecBackend) {
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    if !matches!(backend, MatvecBackend::Scalar)
+        && let Some(neon) = fearless_simd::Level::baseline().as_neon()
+    {
+        let (d4, d_tail) = dst.as_chunks_mut::<4>();
+        let (a4, a_tail) = a.as_chunks::<4>();
+        let (b4, b_tail) = b.as_chunks::<4>();
+        for ((dst_v, av), bv) in d4.iter_mut().zip(a4).zip(b4) {
+            let sum = f32x4::from_slice(neon, dst_v)
+                + (f32x4::from_slice(neon, av) + f32x4::from_slice(neon, bv));
+            sum.store_slice(dst_v);
+        }
+        for (dst_s, (&va, &vb)) in d_tail.iter_mut().zip(a_tail.iter().zip(b_tail)) {
+            *dst_s += va + vb;
+        }
+        return;
     }
-    row_parallelism.update_rows(hidden, |base, chunk| {
-        let len = chunk.len();
-        add_two_slices(
-            chunk,
-            &residual[base..base + len],
-            &attn_out[base..base + len],
-            backend,
-        );
-        Ok(())
-    })
+    let _ = backend;
+
+    for (dst_s, (&va, &vb)) in dst.iter_mut().zip(a.iter().zip(b)) {
+        *dst_s += va + vb;
+    }
 }
 
 fn add_bias_rows(
@@ -2150,32 +2144,20 @@ fn add_bias_rows(
     })
 }
 
-fn add_residual_bias_rows(
+fn add_in_place_bias_rows(
     dst: &mut [f32],
-    residual: &[f32],
     rows: &[Vec<f32>],
     bias: &[f32],
     row_parallelism: &RowParallelism,
     backend: MatvecBackend,
 ) -> Result<()> {
     let cols = bias.len();
-    if cols == 0
-        || dst.len() != rows.len() * cols
-        || residual.len() != dst.len()
-        || rows.iter().any(|row| row.len() != cols)
-    {
-        return Err(invalid("invalid ViT residual-bias row dimensions"));
+    if cols == 0 || dst.len() != rows.len() * cols || rows.iter().any(|row| row.len() != cols) {
+        return Err(invalid("invalid ViT in-place bias row dimensions"));
     }
     row_parallelism.update_chunks(dst, cols, |base_row, dst_chunk| {
         for (offset, out_tok) in dst_chunk.chunks_exact_mut(cols).enumerate() {
-            let row_idx = base_row + offset;
-            add_three_slices(
-                out_tok,
-                &residual[row_idx * cols..(row_idx + 1) * cols],
-                &rows[row_idx],
-                bias,
-                backend,
-            );
+            add_in_place_two_slices(out_tok, &rows[base_row + offset], bias, backend);
         }
         Ok(())
     })
@@ -2190,14 +2172,13 @@ fn run_mlp_block(
     config: &VisionConfig,
     n_pos: usize,
     normed: &[f32],
-    residual: &[f32],
     hidden: &mut [f32],
     projector: &mut TiledProjector,
     row_parallelism: &RowParallelism,
     backend: MatvecBackend,
 ) -> Result<()> {
     let d = config.hidden_size;
-    if residual.len() != n_pos * d || hidden.len() != n_pos * d {
+    if hidden.len() != n_pos * d {
         return Err(invalid("ViT MLP residual buffer length mismatch"));
     }
     let pinned_up =
@@ -2230,9 +2211,8 @@ fn run_mlp_block(
             pinned_down,
             &|| Ok(()),
         )?;
-        add_residual_bias_rows(
+        add_in_place_bias_rows(
             &mut hidden[tile_start * d..(tile_start + chunk) * d],
-            &residual[tile_start * d..(tile_start + chunk) * d],
             &projector.outputs[..chunk],
             &block.ffn_down_b,
             row_parallelism,
@@ -3845,10 +3825,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Covers scalar, NEON, serial, multi-worker, and error paths in one test."
-    )]
     fn vit_epilogue_helpers_match_scalar_across_widths_and_workers() -> Result<()> {
         let multi_workers = if cfg!(feature = "parallel-rows") {
             4
@@ -3859,33 +3835,15 @@ mod tests {
         let serial = RowParallelism::new(1)?;
         for cols in [35_usize, 1152] {
             let residual = varied_values(rows * cols, 3, 0.25);
-            let attn_out = varied_values(rows * cols, 7, 0.15);
             let bias = varied_values(cols, 11, 0.05);
             let proj_rows: Vec<Vec<f32>> = (0..rows)
                 .map(|r| varied_values(cols, 17 + r * 3, 0.2))
                 .collect();
-            let (mut exp_res, mut exp_bias, mut exp_res_bias) = (
-                vec![0.0_f32; rows * cols],
-                vec![0.0_f32; rows * cols],
-                vec![0.0_f32; rows * cols],
-            );
-            add_residual_rows(
-                &mut exp_res,
-                &residual,
-                &attn_out,
-                &serial,
-                MatvecBackend::Scalar,
-            )?;
-            add_bias_rows(
-                &mut exp_bias,
-                &proj_rows,
-                &bias,
-                &serial,
-                MatvecBackend::Scalar,
-            )?;
-            add_residual_bias_rows(
-                &mut exp_res_bias,
-                &residual,
+            let mut exp_bias = vec![0.0_f32; rows * cols];
+            let mut exp_in_place = residual.clone();
+            add_bias_rows(&mut exp_bias, &proj_rows, &bias, &serial, MatvecBackend::Scalar)?;
+            add_in_place_bias_rows(
+                &mut exp_in_place,
                 &proj_rows,
                 &bias,
                 &serial,
@@ -3895,26 +3853,12 @@ mod tests {
             for workers in [1_usize, multi_workers] {
                 let policy = RowParallelism::new(workers)?;
                 for backend in [MatvecBackend::Scalar, MatvecBackend::default()] {
-                    let (mut act_res, mut act_bias, mut act_res_bias) = (
-                        vec![0.0_f32; rows * cols],
-                        vec![0.0_f32; rows * cols],
-                        vec![0.0_f32; rows * cols],
-                    );
-                    add_residual_rows(&mut act_res, &residual, &attn_out, &policy, backend)?;
+                    let mut act_bias = vec![0.0_f32; rows * cols];
+                    let mut act_in_place = residual.clone();
                     add_bias_rows(&mut act_bias, &proj_rows, &bias, &policy, backend)?;
-                    add_residual_bias_rows(
-                        &mut act_res_bias,
-                        &residual,
-                        &proj_rows,
-                        &bias,
-                        &policy,
-                        backend,
-                    )?;
-                    for (actual, expected) in [
-                        (&act_res, &exp_res),
-                        (&act_bias, &exp_bias),
-                        (&act_res_bias, &exp_res_bias),
-                    ] {
+                    add_in_place_bias_rows(&mut act_in_place, &proj_rows, &bias, &policy, backend)?;
+                    for (actual, expected) in [(&act_bias, &exp_bias), (&act_in_place, &exp_in_place)]
+                    {
                         assert!(is_finite_slice(actual));
                         let max_diff = actual
                             .iter()
@@ -3928,16 +3872,6 @@ mod tests {
         }
         let mut short = vec![0.0_f32; 3];
         assert!(
-            add_residual_rows(
-                &mut short,
-                &[0.0; 4],
-                &[0.0; 3],
-                &serial,
-                MatvecBackend::Scalar
-            )
-            .is_err()
-        );
-        assert!(
             add_bias_rows(
                 &mut short,
                 &[vec![0.0; 4]],
@@ -3948,9 +3882,8 @@ mod tests {
             .is_err()
         );
         assert!(
-            add_residual_bias_rows(
+            add_in_place_bias_rows(
                 &mut short,
-                &[0.0; 4],
                 &[vec![0.0; 4]],
                 &[0.0; 4],
                 &serial,

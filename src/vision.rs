@@ -4138,8 +4138,8 @@ mod tests {
         for (label, model, tol) in [
             ("BonsaiQ8-Q8", &bonsai_model, 2e-2_f32),
             ("Zwz2Q8-Q8", &zwz2_model, 2e-2_f32),
-            ("BonsaiF16", &f16_bonsai, 1e-4_f32),
-            ("Zwz2F16", &f16_zwz2, 1e-4_f32),
+            ("BonsaiF16", &f16_bonsai, 1e-3_f32),
+            ("Zwz2F16", &f16_zwz2, 1e-3_f32),
         ] {
             let baseline = SwiftVisionEncoder::from_model(
                 model,

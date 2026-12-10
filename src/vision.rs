@@ -3973,4 +3973,175 @@ mod tests {
         );
         Ok(())
     }
+
+    fn test_vit_config(hidden_size: usize, num_heads: usize) -> VisionConfig {
+        VisionConfig {
+            patch_size: 16,
+            spatial_merge: 2,
+            hidden_size,
+            num_heads,
+            intermediate_size: hidden_size,
+            num_layers: 1,
+            projection_dim: hidden_size,
+            eps: 1e-6,
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            pos_grid_side: 48,
+        }
+    }
+
+    #[test]
+    fn add_bias_and_rope_head_matches_scalar_for_d_head_72_and_tail() -> Result<()> {
+        for d_head in [12_usize, 72] {
+            let src = varied_values(d_head, 5, 0.2);
+            let bias = varied_values(d_head, 11, 0.05);
+            let freqs = build_vit_rope_cache(&test_vit_config(d_head, 1), &[(3, 7)])?;
+            let mut scalar_dst = vec![0.0_f32; d_head];
+            let mut auto_dst = vec![0.0_f32; d_head];
+            add_bias_and_rope_head(&mut scalar_dst, &src, &bias, &freqs, MatvecBackend::Scalar);
+            add_bias_and_rope_head(&mut auto_dst, &src, &bias, &freqs, MatvecBackend::Auto);
+            let max_diff = auto_dst
+                .iter()
+                .zip(&scalar_dst)
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(max_diff <= 1e-6, "d_head={d_head} rope diff={max_diff}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fill_qkv_heads_d_head_72_matches_scalar_across_workers() -> Result<()> {
+        let cfg = test_vit_config(288, 4);
+        let n_pos = MAX_TILE_TOKENS + 5;
+        let d = cfg.hidden_size;
+        let coords: Vec<(usize, usize)> = (0..n_pos).map(|i| (i / 8, i % 8)).collect();
+        let rope_cache = build_vit_rope_cache(&cfg, &coords)?;
+        let dummy = f32_tensor("unused", vec![0], &[]);
+        let block = VitBlock {
+            ln1_w: Vec::new(),
+            ln1_b: Vec::new(),
+            attn_qkv_w: q8_0_tensor("qkv", d, 3 * d, &varied_values(3 * d * d, 13, 0.02))?,
+            attn_qkv_b: varied_values(3 * d, 19, 0.05),
+            attn_out_w: dummy.clone(),
+            attn_out_b: Vec::new(),
+            ln2_w: Vec::new(),
+            ln2_b: Vec::new(),
+            ffn_up_w: dummy.clone(),
+            ffn_up_b: Vec::new(),
+            ffn_down_w: dummy,
+            ffn_down_b: Vec::new(),
+        };
+        let normed = varied_values(n_pos * d, 29, 0.15);
+        let run_fill = |backend: MatvecBackend, workers: usize| -> Result<AttentionScratch> {
+            let policy = RowParallelism::new(workers)?;
+            let mut tile = ProjectionTile::with_backend(backend);
+            tile.set_row_parallelism(policy.clone());
+            let mut projector = TiledProjector {
+                tile,
+                inputs: vec![Vec::new(); MAX_TILE_TOKENS],
+                outputs: vec![Vec::new(); MAX_TILE_TOKENS],
+            };
+            let mut attn = AttentionScratch::new(n_pos * d, cfg.num_heads, n_pos, workers)?;
+            fill_qkv_heads(
+                &block,
+                &cfg,
+                n_pos,
+                &rope_cache,
+                &normed,
+                &mut attn,
+                &mut projector,
+                &policy,
+                backend,
+            )?;
+            Ok(attn)
+        };
+        let expected = run_fill(MatvecBackend::Scalar, 1)?;
+        let multi = if cfg!(feature = "parallel-rows") {
+            4
+        } else {
+            1
+        };
+        for workers in [1_usize, multi] {
+            let actual = run_fill(MatvecBackend::Auto, workers)?;
+            for (act, exp) in [
+                (&actual.q_heads, &expected.q_heads),
+                (&actual.k_heads, &expected.k_heads),
+                (&actual.v_heads, &expected.v_heads),
+            ] {
+                let diff = act
+                    .iter()
+                    .zip(exp.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(diff <= 1e-4, "fill_qkv_heads diff={diff} workers={workers}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_inplace_vit_residual_rope_and_merger_match_scalar() -> Result<()> {
+        let mut bonsai_model = non_uniform_mmproj_model()?;
+        let mut zwz2_model = zwz2_shaped_mini_vit_model()?;
+        for (model, seed) in [(&mut bonsai_model, 41_usize), (&mut zwz2_model, 43)] {
+            model.tensors.insert(
+                "v.post_ln.bias".to_owned(),
+                f32_tensor("v.post_ln.bias", vec![32], &varied_values(32, seed, 0.02)),
+            );
+            model.tensors.insert(
+                "mm.2.bias".to_owned(),
+                f32_tensor("mm.2.bias", vec![32], &varied_values(32, seed + 6, 0.03)),
+            );
+        }
+        let rgb: Vec<u8> = (0_usize..36 * 32 * 3)
+            .map(|i| u8::try_from((i.wrapping_mul(37) + 13) & 0xff).unwrap_or(0))
+            .collect();
+        let multi = if cfg!(feature = "parallel-rows") {
+            4
+        } else {
+            1
+        };
+
+        for (label, model) in [("BonsaiQ8-F32", &bonsai_model), ("Zwz2Q8-F16", &zwz2_model)] {
+            let baseline = SwiftVisionEncoder::from_model(
+                model,
+                MatvecBackend::Scalar,
+                RowParallelism::new(1)?,
+            )?
+            .encode_rgb_image(&rgb, 36, 32, 72)?;
+            assert_eq!((baseline.grid_width, baseline.grid_height), (9, 8));
+            assert_eq!(baseline.embeddings.len(), 72 * 32);
+            assert!(is_finite_slice(&baseline.embeddings));
+
+            let scalar_multi = SwiftVisionEncoder::from_model(
+                model,
+                MatvecBackend::Scalar,
+                RowParallelism::new(multi)?,
+            )?
+            .encode_rgb_image(&rgb, 36, 32, 72)?;
+            assert_bits_eq(&scalar_multi.embeddings, &baseline.embeddings);
+
+            for workers in [1_usize, multi] {
+                let actual = SwiftVisionEncoder::from_model(
+                    model,
+                    MatvecBackend::Auto,
+                    RowParallelism::new(workers)?,
+                )?
+                .encode_rgb_image(&rgb, 36, 32, 72)?;
+                assert!(is_finite_slice(&actual.embeddings));
+                let max_diff = actual
+                    .embeddings
+                    .iter()
+                    .zip(baseline.embeddings.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_diff <= 1e-4,
+                    "{label} workers={workers} max_diff={max_diff} exceeded 1e-4"
+                );
+            }
+        }
+        Ok(())
+    }
 }

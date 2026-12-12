@@ -904,14 +904,38 @@ macro_rules! pq2_row_sdot_asm {
 macro_rules! pq2_masked_quad_asm {
     ($a:literal, $b:literal, $c:literal, $d:literal, $mask:literal, $act:literal) => {
         concat!(
-            "and v31.16b, ", $a, ".16b, ", $mask, ".16b\n",
-            "sdot v16.4s, v31.16b, ", $act, ".16b\n",
-            "and v31.16b, ", $b, ".16b, ", $mask, ".16b\n",
-            "sdot v17.4s, v31.16b, ", $act, ".16b\n",
-            "and v31.16b, ", $c, ".16b, ", $mask, ".16b\n",
-            "sdot v18.4s, v31.16b, ", $act, ".16b\n",
-            "and v31.16b, ", $d, ".16b, ", $mask, ".16b\n",
-            "sdot v19.4s, v31.16b, ", $act, ".16b\n",
+            "and v31.16b, ",
+            $a,
+            ".16b, ",
+            $mask,
+            ".16b\n",
+            "sdot v16.4s, v31.16b, ",
+            $act,
+            ".16b\n",
+            "and v31.16b, ",
+            $b,
+            ".16b, ",
+            $mask,
+            ".16b\n",
+            "sdot v17.4s, v31.16b, ",
+            $act,
+            ".16b\n",
+            "and v31.16b, ",
+            $c,
+            ".16b, ",
+            $mask,
+            ".16b\n",
+            "sdot v18.4s, v31.16b, ",
+            $act,
+            ".16b\n",
+            "and v31.16b, ",
+            $d,
+            ".16b, ",
+            $mask,
+            ".16b\n",
+            "sdot v19.4s, v31.16b, ",
+            $act,
+            ".16b\n",
         )
     };
 }
@@ -919,10 +943,18 @@ macro_rules! pq2_masked_quad_asm {
 macro_rules! pq2_quad_sdot_asm {
     ($p0:literal, $p1:literal, $p2:literal, $p3:literal) => {
         concat!(
-            "ldp q20, q21, [{", $p0, "}], #32\n",
-            "ldp q22, q23, [{", $p1, "}], #32\n",
-            "ldp q24, q25, [{", $p2, "}], #32\n",
-            "ldp q28, q29, [{", $p3, "}], #32\n",
+            "ldp q20, q21, [{",
+            $p0,
+            "}], #32\n",
+            "ldp q22, q23, [{",
+            $p1,
+            "}], #32\n",
+            "ldp q24, q25, [{",
+            $p2,
+            "}], #32\n",
+            "ldp q28, q29, [{",
+            $p3,
+            "}], #32\n",
             "movi v16.2d, #0\n",
             "movi v17.2d, #0\n",
             "movi v18.2d, #0\n",
@@ -973,14 +1005,30 @@ macro_rules! load_scale_octet_asm {
     ($p0:literal, $p1:literal, $p2:literal, $p3:literal,
      $p4:literal, $p5:literal, $p6:literal, $p7:literal) => {
         concat!(
-            "ldr h30, [{", $p0, "}], #2\n",
-            "ld1 {{v30.h}}[1], [{", $p1, "}], #2\n",
-            "ld1 {{v30.h}}[2], [{", $p2, "}], #2\n",
-            "ld1 {{v30.h}}[3], [{", $p3, "}], #2\n",
-            "ld1 {{v30.h}}[4], [{", $p4, "}], #2\n",
-            "ld1 {{v30.h}}[5], [{", $p5, "}], #2\n",
-            "ld1 {{v30.h}}[6], [{", $p6, "}], #2\n",
-            "ld1 {{v30.h}}[7], [{", $p7, "}], #2\n",
+            "ldr h30, [{",
+            $p0,
+            "}], #2\n",
+            "ld1 {{v30.h}}[1], [{",
+            $p1,
+            "}], #2\n",
+            "ld1 {{v30.h}}[2], [{",
+            $p2,
+            "}], #2\n",
+            "ld1 {{v30.h}}[3], [{",
+            $p3,
+            "}], #2\n",
+            "ld1 {{v30.h}}[4], [{",
+            $p4,
+            "}], #2\n",
+            "ld1 {{v30.h}}[5], [{",
+            $p5,
+            "}], #2\n",
+            "ld1 {{v30.h}}[6], [{",
+            $p6,
+            "}], #2\n",
+            "ld1 {{v30.h}}[7], [{",
+            $p7,
+            "}], #2\n",
             "shl v31.8h, v30.8h, #1\n",
         )
     };
@@ -3729,8 +3777,7 @@ fn unpack_pq2_8rows_block_i8mm(
             ];
             let paired = pair_pq2_half(raw_rows);
             for plane in 0..4 {
-                let (w01_lo, w01_hi, w23_lo, w23_hi) =
-                    unpack_pq2_paired_plane(paired, plane, mask);
+                let (w01_lo, w01_hi, w23_lo, w23_hi) = unpack_pq2_paired_plane(paired, plane, mask);
                 let slot = &mut out_weights[half * 4 + plane];
                 slot.0[rp_base] = w01_lo;
                 slot.0[rp_base + 1] = w23_lo;

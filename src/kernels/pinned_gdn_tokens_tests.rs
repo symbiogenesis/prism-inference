@@ -368,13 +368,9 @@ fn x1_provisional_temporal_gdn_remembers_transient_query_overflow() -> Result<()
             previous[(row + 1) * width - 1] = f32::MAX;
             let mut state = vec![f32::NAN; previous.len()];
             let mut output = vec![f32::NAN; tokens.len() * width];
-            if let Some(result) = try_step_head_tokens_provisional(
-                &previous,
-                &mut state,
-                &tokens,
-                0.125,
-                &mut output,
-            ) {
+            if let Some(result) =
+                try_step_head_tokens_provisional(&previous, &mut state, &tokens, 0.125, &mut output)
+            {
                 let error = result
                     .err()
                     .ok_or_else(|| invalid("transient GDN query overflow was accepted"))?;

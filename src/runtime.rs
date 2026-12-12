@@ -2367,9 +2367,12 @@ impl<D: Decoder> Runtime<D> {
     }
 
     fn evaluate(&mut self, token: u32, check: &(impl Fn() -> Result<()> + ?Sized)) -> Result<()> {
-        self.write_logits_with(1, self.decoder.overwrites_decode_logits(), check, |decoder, output| {
-            decoder.evaluate_finite_into(token, output)
-        })?;
+        self.write_logits_with(
+            1,
+            self.decoder.overwrites_decode_logits(),
+            check,
+            |decoder, output| decoder.evaluate_finite_into(token, output),
+        )?;
         self.tokens.push(token);
         Ok(())
     }
@@ -2846,7 +2849,14 @@ impl<D: Decoder> Runtime<D> {
                         &mut effects.timings,
                         GenerationPhase::DecodeEvaluation,
                         0,
-                        || self.write_logits_with(0, false, check, Decoder::read_current_finite_logits),
+                        || {
+                            self.write_logits_with(
+                                0,
+                                false,
+                                check,
+                                Decoder::read_current_finite_logits,
+                            )
+                        },
                     )?;
                 }
                 completion.finish = Finish::Stop;

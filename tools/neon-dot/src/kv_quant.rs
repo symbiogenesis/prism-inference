@@ -2812,21 +2812,21 @@ fn portable_hadamard(values: &mut [f32; DIMENSION]) {
 )]
 mod native {
     use core::arch::aarch64::{
-        float32x4_t, float64x2_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x4_t,
-        uint32x4_t, vabdq_f32, vabsq_f32, vaddq_f32, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32,
-        vbslq_f32, vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcleq_f32, vcltq_f32, vcltq_u32,
-        vcombine_u16, vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f32,
-        vdivq_f64, vdupq_laneq_f32, vdupq_laneq_f64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8,
-        vdupq_n_u32, vdupq_n_u64, veorq_u32, vfmaq_f64, vget_high_u16, vget_low_f32, vget_low_u16,
+        float32x4_t, float64x2_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x4_t, uint32x4_t,
+        vabdq_f32, vabsq_f32, vaddq_f32, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32, vbslq_f32,
+        vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcleq_f32, vcltq_f32, vcltq_u32, vcombine_u16,
+        vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f32, vdivq_f64,
+        vdupq_laneq_f32, vdupq_laneq_f64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u32,
+        vdupq_n_u64, veorq_u32, vfmaq_f64, vget_high_u16, vget_low_f32, vget_low_u16,
         vgetq_lane_f64, vld1_u8, vld1q_f32, vld1q_f64, vld1q_s32, vld1q_u8, vld1q_u8_x2,
-        vld1q_u8_x4, vld3q_u8, vld4q_f32, vld4q_u8, vmaxq_u8, vmaxq_u32, vmaxvq_u8, vmaxvq_u32, vminq_u32, vminvq_u32,
-        vmovl_u8, vmovl_u16, vmulq_f32, vmulq_f64, vmulq_u32, vorrq_u8, vorrq_u32, vqmovn_u16,
-        vqmovn_u32, vqsubq_u32, vqtbl1q_u8, vqtbl2q_u8, vqtbl4q_u8, vreinterpretq_f32_u8,
-        vreinterpretq_f32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64,
-        vreinterpretq_u16_u8, vreinterpretq_u32_f32, vreinterpretq_u32_u8, vshlq_n_u8, vshlq_n_u32,
-        vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64, vst1q_u8,
-        vsubq_f32, vsubq_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_f32, vzip1q_u8, vzip1q_u16, vzip1q_u32,
-        vzip2q_f32, vzip2q_u8, vzip2q_u16, vzip2q_u32,
+        vld1q_u8_x4, vld3q_u8, vld4q_f32, vld4q_u8, vmaxq_u8, vmaxq_u32, vmaxvq_u8, vmaxvq_u32,
+        vminq_u32, vminvq_u32, vmovl_u8, vmovl_u16, vmulq_f32, vmulq_f64, vmulq_u32, vorrq_u8,
+        vorrq_u32, vqmovn_u16, vqmovn_u32, vqsubq_u32, vqtbl1q_u8, vqtbl2q_u8, vqtbl4q_u8,
+        vreinterpretq_f32_u8, vreinterpretq_f32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
+        vreinterpretq_u8_u64, vreinterpretq_u16_u8, vreinterpretq_u32_f32, vreinterpretq_u32_u8,
+        vshlq_n_u8, vshlq_n_u32, vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64,
+        vst1q_u8, vsubq_f32, vsubq_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_f32, vzip1q_u8, vzip1q_u16,
+        vzip1q_u32, vzip2q_f32, vzip2q_u8, vzip2q_u16, vzip2q_u32,
     };
 
     use super::{
@@ -3294,8 +3294,7 @@ mod native {
         let first = lookup_4bit_16(vzip1q_u8(low, high), tables);
         let second = lookup_4bit_16(vzip2q_u8(low, high), tables);
         [
-            first[0], first[1], first[2], first[3],
-            second[0], second[1], second[2], second[3],
+            first[0], first[1], first[2], first[3], second[0], second[1], second[2], second[3],
         ]
     }
 
@@ -7656,7 +7655,11 @@ mod native {
         for (block, tile) in values.as_chunks_mut::<64>().0.iter_mut().enumerate() {
             let (rows, _) = tile.as_chunks_mut::<16>();
             let intermediate: [[float32x4_t; 4]; 4] = std::array::from_fn(|row| {
-                butterfly_sixteen(&rows[row], masks.map(|mask| &mask[block * 4 + row]), indices)
+                butterfly_sixteen(
+                    &rows[row],
+                    masks.map(|mask| &mask[block * 4 + row]),
+                    indices,
+                )
             });
             for column in 0..4 {
                 let outputs = butterfly_four(intermediate.map(|row| row[column]));

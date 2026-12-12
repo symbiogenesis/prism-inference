@@ -165,13 +165,19 @@ pub(super) fn select_wide_logits<const VALIDATE: bool>(
     if logits.is_empty() || logits.len() > MAX_CANDIDATES || keep > logits.len() {
         return Err(invalid("wide logit top-k extent is invalid"));
     }
-    let limit = if keep == 0 { logits.len() } else { (2 * keep).min(logits.len()) };
+    let limit = if keep == 0 {
+        logits.len()
+    } else {
+        (2 * keep).min(logits.len())
+    };
     backing.try_reserve_exact(limit)?;
     let mut cutoff = None;
     for (index, &raw) in logits.iter().enumerate() {
         if VALIDATE && !raw.is_finite() {
             backing.clear();
-            return Err(invalid("Swift sampling requires the complete finite pinned vocabulary"));
+            return Err(invalid(
+                "Swift sampling requires the complete finite pinned vocabulary",
+            ));
         }
         let logit = if let Some((&(id, value), rest)) = adjusted.split_first()
             && id == index

@@ -4,8 +4,8 @@ use super::{
     FiniteLogits, MAX_COMPACT_TOP_K, Sampler,
     reasoning_budget::{ReasoningBudget, State as BudgetState},
     upstream::{
-        Candidate, Candidates, Config, State, top_k_adjusted_logits, top_k_finite_logits,
-        top_k_logits, select_wide_logits,
+        Candidate, Candidates, Config, State, select_wide_logits, top_k_adjusted_logits,
+        top_k_finite_logits, top_k_logits,
     },
 };
 use crate::{Result, invalid};
@@ -1895,7 +1895,8 @@ mod tests {
     }
 
     #[test]
-    fn wide_selection_matches_full_sort_across_partitions_and_rejects_late_nan() -> crate::Result<()> {
+    fn wide_selection_matches_full_sort_across_partitions_and_rejects_late_nan() -> crate::Result<()>
+    {
         let mut logits = mixed_vocab_logits(SwiftSampler::VOCABULARY);
         for (index, logit) in logits.iter_mut().enumerate() {
             if index % 3 != 0 {

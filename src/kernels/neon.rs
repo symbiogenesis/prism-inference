@@ -1881,12 +1881,19 @@ pub(super) fn append_half_bits(values: &[f32], output: &mut Vec<u16>) -> bool {
 pub(super) fn is_finite_slice(values: &[f32]) -> Option<bool> {
     let neon = fearless_simd::Level::baseline().as_neon()?;
     let (groups, remainder) = values.as_chunks::<16>();
-    for group in groups {
-        let v0 = f32x4::from_slice(neon, &group[0..4]);
-        let v1 = f32x4::from_slice(neon, &group[4..8]);
-        let v2 = f32x4::from_slice(neon, &group[8..12]);
-        let v3 = f32x4::from_slice(neon, &group[12..16]);
-        if !(v0.is_finite() & v1.is_finite() & v2.is_finite() & v3.is_finite()).all_true() {
+    // Left-shifting away the sign maps both infinities and all NaNs to the
+    // top unsigned interval. Four independent maxima avoid a horizontal
+    // branch per group. Stop within one 4 KiB window of a bad value.
+    for window in groups.chunks(64) {
+        let mut maxima = [u32x4::splat(neon, 0); 4];
+        for group in window {
+            for (maximum, chunk) in maxima.iter_mut().zip(group.as_chunks::<4>().0) {
+                let bits = f32x4::from_slice(neon, chunk).bitcast::<u32x4<Neon>>();
+                *maximum = (*maximum).max(bits << 1);
+            }
+        }
+        let [a, b, c, d] = maxima;
+        if a.max(b).max(c.max(d)).reduce_max() >= 0xff00_0000 {
             return Some(false);
         }
     }
@@ -8405,6 +8412,24 @@ mod tests {
         assert_eq!(row_count, 169);
         assert_eq!(bytes.len(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn simd_neon_finite_windows_preserve_sign_payload_tail_and_boundary_checks() {
+        for length in [0, 3, 4, 15, 16, 17, 1023, 1024, 1025, 2055] {
+            let mut values: Vec<_> = (0..length)
+                .map(|index| [f32::MAX, f32::MIN, -0.0, f32::from_bits(1)][index % 4])
+                .collect();
+            assert!(crate::kernels::is_finite_slice(&values));
+            for lane in 0..length {
+                let saved = values[lane];
+                for bits in [0x7f80_0000, 0xff80_0000, 0x7f80_0001, 0xffff_ffff] {
+                    values[lane] = f32::from_bits(bits);
+                    assert!(!crate::kernels::is_finite_slice(&values));
+                }
+                values[lane] = saved;
+            }
+        }
     }
 
     #[test]

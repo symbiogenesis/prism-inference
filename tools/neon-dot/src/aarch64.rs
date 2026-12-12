@@ -966,6 +966,26 @@ macro_rules! pq2_quad_sdot_asm {
     };
 }
 
+// PQ2 and Q8_0 both store a half scale before each 32-byte payload. Load
+// directly into the conversion lanes, leaving each pointer at its payload.
+// The shifted magnitude in v31 compares against 0xf800 for either sign.
+macro_rules! load_scale_octet_asm {
+    ($p0:literal, $p1:literal, $p2:literal, $p3:literal,
+     $p4:literal, $p5:literal, $p6:literal, $p7:literal) => {
+        concat!(
+            "ldr h30, [{", $p0, "}], #2\n",
+            "ld1 {{v30.h}}[1], [{", $p1, "}], #2\n",
+            "ld1 {{v30.h}}[2], [{", $p2, "}], #2\n",
+            "ld1 {{v30.h}}[3], [{", $p3, "}], #2\n",
+            "ld1 {{v30.h}}[4], [{", $p4, "}], #2\n",
+            "ld1 {{v30.h}}[5], [{", $p5, "}], #2\n",
+            "ld1 {{v30.h}}[6], [{", $p6, "}], #2\n",
+            "ld1 {{v30.h}}[7], [{", $p7, "}], #2\n",
+            "shl v31.8h, v30.8h, #1\n",
+        )
+    };
+}
+
 macro_rules! pq2_octet_block_asm {
     (
         $p0:literal,
@@ -981,33 +1001,7 @@ macro_rules! pq2_octet_block_asm {
         $fused:ident
     ) => {
         concat!(
-            // Load each half scale straight into its conversion lane. The
-            // post-index leaves the row pointer at the packed weight bytes.
-            "ldr h30, [{",
-            $p0,
-            "}], #2\n",
-            "ld1 {{v30.h}}[1], [{",
-            $p1,
-            "}], #2\n",
-            "ld1 {{v30.h}}[2], [{",
-            $p2,
-            "}], #2\n",
-            "ld1 {{v30.h}}[3], [{",
-            $p3,
-            "}], #2\n",
-            "ld1 {{v30.h}}[4], [{",
-            $p4,
-            "}], #2\n",
-            "ld1 {{v30.h}}[5], [{",
-            $p5,
-            "}], #2\n",
-            "ld1 {{v30.h}}[6], [{",
-            $p6,
-            "}], #2\n",
-            "ld1 {{v30.h}}[7], [{",
-            $p7,
-            "}], #2\n",
-            "shl v31.8h, v30.8h, #1\n",
+            load_scale_octet_asm!($p0, $p1, $p2, $p3, $p4, $p5, $p6, $p7),
             "umax v4.8h, v4.8h, v31.8h\n",
             pq2_quad_sdot_asm!($p0, $p1, $p2, $p3),
             "fcvtl v31.4s, v30.4h\n",
@@ -10580,24 +10574,7 @@ macro_rules! q8_0_8rows_block_asm {
             "ldr q5, [{act}, {val_off_hi}]\n",
             "ldr s3, [{act}, {scale_off}]\n",
             "add {act}, {act}, {stride}\n",
-            "ldrh {t0:w}, [{p0}], #2\n",
-            "ldrh {t1:w}, [{p1}], #2\n",
-            "fmov s30, {t0:w}\n",
-            "ldrh {t0:w}, [{p2}], #2\n",
-            "ins v30.h[1], {t1:w}\n",
-            "ldrh {t1:w}, [{p3}], #2\n",
-            "ins v30.h[2], {t0:w}\n",
-            "ldrh {t0:w}, [{p4}], #2\n",
-            "ins v30.h[3], {t1:w}\n",
-            "ldrh {t1:w}, [{p5}], #2\n",
-            "ins v30.h[4], {t0:w}\n",
-            "ldrh {t0:w}, [{p6}], #2\n",
-            "ins v30.h[5], {t1:w}\n",
-            "ldrh {t1:w}, [{p7}], #2\n",
-            "ins v30.h[6], {t0:w}\n",
-            "ins v30.h[7], {t1:w}\n",
-            "mov v31.16b, v30.16b\n",
-            "bic v31.8h, #0x80, lsl #8\n",
+            load_scale_octet_asm!("p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"),
             "umax v2.8h, v2.8h, v31.8h\n",
             "fcvtl v16.4s, v30.4h\n",
             "fcvtl2 v17.4s, v30.8h\n",
@@ -10682,9 +10659,9 @@ fn q8_0_8rows_sdot<A: super::Q8ActivationView>(
             "b.ne 1b",
             "2:",
             "umaxv h28, v2.8h",
-            "fmov {t0:w}, s28",
-            "lsr {t0:w}, {t0:w}, #10",
-            "cmp {t0:w}, #30",
+            "fmov {ok:w}, s28",
+            "lsr {ok:w}, {ok:w}, #11",
+            "cmp {ok:w}, #30",
             "cset {ok}, ls",
             p0 = inout(reg) p0 => _,
             p1 = inout(reg) p1 => _,
@@ -10700,8 +10677,6 @@ fn q8_0_8rows_sdot<A: super::Q8ActivationView>(
             val_off_hi = in(reg) val_off_hi,
             scale_off = in(reg) scale_off,
             cnt = inout(reg) cnt => _,
-            t0 = out(reg) _,
-            t1 = out(reg) _,
             ok = out(reg) ok,
             inout("v0") sum0,
             inout("v1") sum1,

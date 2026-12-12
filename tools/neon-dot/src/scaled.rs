@@ -3612,6 +3612,31 @@ mod tests {
     }
 
     #[test]
+    fn x1_q8_0_scaled_rows_unaligned_half_lanes_reject_late_nonfinite() {
+        let (mut rows, acts) = sample_q8_0_rows16_fixture(7, 31);
+        for row in &mut rows {
+            row.insert(0, 0xff);
+        }
+        let views = rows.each_ref().map(|row| &row[1..]);
+        let expected = super::portable_q8_0_rows_validated(views, &acts);
+        assert!(expected.is_some());
+        assert_eq!(
+            crate::dot_q8_0_scaled_rows(views, &acts).map(|v| v.map(f32::to_bits)),
+            expected.map(|v| v.map(f32::to_bits))
+        );
+        for lane in 0..16 {
+            let start = 1 + 6 * 34;
+            let original = [rows[lane][start], rows[lane][start + 1]];
+            for bad in [0x7c00_u16, 0xfc00, 0xffff] {
+                rows[lane][start..start + 2].copy_from_slice(&bad.to_le_bytes());
+                let invalid = rows.each_ref().map(|row| &row[1..]);
+                assert!(crate::dot_q8_0_scaled_rows(invalid, &acts).is_none());
+            }
+            rows[lane][start..start + 2].copy_from_slice(&original);
+        }
+    }
+
+    #[test]
     fn x1_q8_0_scaled_rows_1_4_8_16_match_portable_zero_ulp() {
         use super::portable_q8_0_rows_validated;
 

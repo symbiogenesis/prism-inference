@@ -6279,8 +6279,8 @@ mod native {
     }
 
     #[target_feature(enable = "neon")]
-    fn accumulate_pair_unpacked_strip_heads<const G: usize, const H: usize>(
-        unpacked: &[[float32x4_t; 2]],
+    fn accumulate_pair_strip_heads<const G: usize, const H: usize>(
+        unpacked: impl Iterator<Item = Option<[float32x4_t; 2]>>,
         weighted0: &[[f32; G]],
         weighted1: &[[f32; G]],
         chan_base: usize,
@@ -6301,7 +6301,10 @@ mod native {
                 unsafe { vld1q_f32(outputs[1][head_start + h][chan_base + t * 4..].as_ptr()) }
             })
         });
-        for (tiles, (w0, w1)) in unpacked.iter().zip(weighted0.iter().zip(weighted1.iter())) {
+        for (tiles, (w0, w1)) in unpacked.zip(weighted0.iter().zip(weighted1)) {
+            let Some(tiles) = tiles else {
+                return false;
+            };
             for h in 0..H {
                 let s0_vec = vdupq_n_f32(w0[head_start + h]);
                 acc0[h][0] = vaddq_f32(acc0[h][0], vmulq_f32(s0_vec, tiles[0]));
@@ -6353,7 +6356,7 @@ mod native {
         active_w0: &[[f32; G]],
         active_w1: &[[f32; G]],
         tables: (Option<FourBitTables>, Option<ThreeBitStripTables>),
-        active_unpacked: &mut [[float32x4_t; 2]],
+        strip_buffer: &mut [[float32x4_t; 2]],
         outputs: &mut [[[f32; DIMENSION]; G]; 2],
     ) -> bool {
         const TILES: usize = 2;
@@ -6368,17 +6371,29 @@ mod native {
         for strip in 0..strips {
             let chan_base = strip * strip_chans;
             let byte_off = strip * strip_bytes;
-            for (i, (&offset, dst)) in active_offsets
-                .iter()
-                .zip(active_unpacked.iter_mut())
-                .enumerate()
-            {
+            let decoded = active_offsets.iter().enumerate().map(|(i, &offset)| {
                 if let Some(next) = active_offsets.get(i + 2) {
                     prefetch_l1(packed_rows[next + byte_off..].as_ptr());
                 }
                 let row_off = offset + byte_off;
                 let slice = &packed_rows[row_off..row_off + strip_bytes];
-                let Some(tiles) = unpack_strip_tiles::<BITS, TILES>(slice, tables4, tables3) else {
+                unpack_strip_tiles::<BITS, TILES>(slice, tables4, tables3)
+            });
+            // One head block consumes the strip just once. Stream directly
+            // into both tokens' sums, retaining the two binary32 roundings.
+            if G <= 3 {
+                if !accumulate_pair_strip_heads::<G, G>(
+                    decoded, active_w0, active_w1, chan_base, 0, outputs,
+                ) {
+                    return false;
+                }
+                continue;
+            }
+            // Larger groups still decode once and reuse the strip for each
+            // subsequent head block.
+            let active_unpacked = &mut strip_buffer[..active_offsets.len()];
+            for (tiles, dst) in decoded.zip(active_unpacked.iter_mut()) {
+                let Some(tiles) = tiles else {
                     return false;
                 };
                 *dst = tiles;
@@ -6387,24 +6402,24 @@ mod native {
             while head_start < G {
                 let step = (G - head_start).min(3);
                 let ok = match step {
-                    1 => accumulate_pair_unpacked_strip_heads::<G, 1>(
-                        active_unpacked,
+                    1 => accumulate_pair_strip_heads::<G, 1>(
+                        active_unpacked.iter().copied().map(Some),
                         active_w0,
                         active_w1,
                         chan_base,
                         head_start,
                         outputs,
                     ),
-                    2 => accumulate_pair_unpacked_strip_heads::<G, 2>(
-                        active_unpacked,
+                    2 => accumulate_pair_strip_heads::<G, 2>(
+                        active_unpacked.iter().copied().map(Some),
                         active_w0,
                         active_w1,
                         chan_base,
                         head_start,
                         outputs,
                     ),
-                    _ => accumulate_pair_unpacked_strip_heads::<G, 3>(
-                        active_unpacked,
+                    _ => accumulate_pair_strip_heads::<G, 3>(
+                        active_unpacked.iter().copied().map(Some),
                         active_w0,
                         active_w1,
                         chan_base,
@@ -6436,7 +6451,13 @@ mod native {
         let mut weighted0 = [[0.0_f32; G]; ROWS];
         let mut weighted1 = [[0.0_f32; G]; ROWS];
         let mut active_offsets = [0_usize; ROWS];
-        let mut unpacked = [[vdupq_n_f32(0.0); TILES]; ROWS];
+        let mut storage;
+        let strip_buffer: &mut [_] = if G <= 3 {
+            &mut []
+        } else {
+            storage = [[vdupq_n_f32(0.0); TILES]; ROWS];
+            &mut storage
+        };
         let mut token = 0_usize;
         for &span in spans {
             if span.rows == 0 {
@@ -6481,7 +6502,7 @@ mod native {
                     &weighted0[..active_count],
                     &weighted1[..active_count],
                     tables,
-                    &mut unpacked[..active_count],
+                    strip_buffer,
                     outputs,
                 ) {
                     return false;

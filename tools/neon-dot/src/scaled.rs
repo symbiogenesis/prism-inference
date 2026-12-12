@@ -1486,6 +1486,49 @@ mod tests {
     }
 
     #[test]
+    fn x1_scaled_pq2_quartets_preserve_each_digit_and_signed_extremes() {
+        let Some(cap) = crate::Pq2Dotprod::detect() else {
+            return;
+        };
+        // Distinct one-hot lanes make interchanging paired halves, planes or
+        // rows visible. Sweep each 2-bit symbol including the fourth code.
+        let rows: [[u8; 35]; 16] = std::array::from_fn(|row| {
+            let mut bytes = [0_u8; 35];
+            bytes[1..3].copy_from_slice(&0x3c00_u16.to_le_bytes());
+            for (index, byte) in bytes[3..].iter_mut().enumerate() {
+                *byte = (row * 16 + index).to_le_bytes()[0];
+            }
+            bytes
+        });
+        let refs = rows.each_ref().map(|row| &row[1..]);
+        for lane in 0..128 {
+            for value in [i8::MIN, i8::MAX] {
+                let mut values = [0_i8; 128];
+                values[lane] = value;
+                let activation = [Pq2Activation {
+                    scale: 1.0,
+                    values,
+                    sum: i32::from(value),
+                }];
+                let expected = portable::<16, true>(refs, &activation).map(|v| v.map(f32::to_bits));
+                assert!(expected.is_some());
+                assert_eq!(
+                    cap.dot_scaled_rows::<16, true>(refs, &activation)
+                        .map(|v| v.map(f32::to_bits)),
+                    expected,
+                );
+                for &quartet in refs.as_chunks::<4>().0 {
+                    assert_eq!(
+                        cap.dot_scaled_rows::<4, false>(quartet, &activation)
+                            .map(|v| v.map(f32::to_bits)),
+                        portable::<4, false>(quartet, &activation).map(|v| v.map(f32::to_bits)),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn x1_scaled_pq2_rows_preserve_16_row_parity_and_errors() {
         let mut raw_values = [[0_i8; 128]; 2];
         for (block_idx, block) in raw_values.iter_mut().enumerate() {

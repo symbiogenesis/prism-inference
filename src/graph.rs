@@ -8021,6 +8021,11 @@ impl Decoder for Qwen35 {
         // committing any layer delta, including CPU and installed executors.
         crate::sampling::FiniteLogits::from_validated(logits)
     }
+    fn overwrites_decode_logits(&self) -> bool {
+        // The CPU row kernels overwrite every output and the graph checks the
+        // complete result before committing state. Keep external writes isolated.
+        self.projection_executor.is_none() && matches!(self.output, OutputHead::Plain(_))
+    }
     fn ingest(&mut self, token: u32) -> Result<()> {
         self.evaluate_token_into(token, None)
     }

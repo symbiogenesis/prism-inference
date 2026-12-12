@@ -448,6 +448,27 @@ fn version_visible(
     ))
 }
 
+fn verify_registry_package(
+    root: &Path,
+    package: &Package,
+    cargo_home: &Path,
+    revision: &str,
+    just_published_names: Option<&BTreeSet<String>>,
+) -> Result<bool> {
+    let visible = version_visible(
+        package,
+        just_published_names.is_some(),
+        || registry_index_has_version(package, cargo_home),
+        thread::sleep,
+    )?;
+    if visible {
+        let require_exact = package.source_path.is_empty()
+            || just_published_names.is_some_and(|names| names.contains(&package.name));
+        verify_registry_source(root, package, cargo_home, revision, require_exact)?;
+    }
+    Ok(visible)
+}
+
 fn verify_registry_and_find_pending<'a>(
     root: &Path,
     packages: &[&'a Package],
@@ -461,25 +482,14 @@ fn verify_registry_and_find_pending<'a>(
             let work: Vec<_> = batch
                 .iter()
                 .map(|&package| {
-                    scope.spawn(move || {
-                        let visible = version_visible(
+                    scope.spawn(move || -> Result<(&Package, bool)> {
+                        let visible = verify_registry_package(
+                            root,
                             package,
-                            just_published_names.is_some(),
-                            || registry_index_has_version(package, cargo_home),
-                            thread::sleep,
+                            cargo_home,
+                            revision,
+                            just_published_names,
                         )?;
-                        if visible {
-                            let require_exact = package.source_path.is_empty()
-                                || just_published_names
-                                    .is_some_and(|names| names.contains(&package.name));
-                            verify_registry_source(
-                                root,
-                                package,
-                                cargo_home,
-                                revision,
-                                require_exact,
-                            )?;
-                        }
                         Ok((package, visible))
                     })
                 })

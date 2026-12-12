@@ -142,6 +142,24 @@ foreach ($job in @($windows, $package, $cross, (Get-WorkflowJob $bundle 'checks'
 Assert-ContainsText $bundle @('prism-runtime-v2-aarch64-pc-windows-msvc-build-', '--expect-rust-test')
 Assert-OmitsText $bundle @('prism-runtime-v2-aarch64-pc-windows-msvc-correctness-', 'timeout-minutes:')
 
+$producer = Get-WorkflowJob $bundle 'bundle'
+$publisher = Get-WorkflowJob $bundle 'publish'
+Assert-ContainsText $producer @(
+    'artifact_id: ${{ steps.archive.outputs.artifact-id }}', 'attempt: ${{ steps.tools.outputs.attempt }}',
+    '"attempt=$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT', '-attempt-${{ github.run_attempt }}'
+)
+Assert-ContainsText $publisher @(
+    'needs: [checks, bundle]', 'actions: read', 'BUNDLE_ATTEMPT: ${{ needs.bundle.outputs.attempt }}',
+    '$env:BUNDLE_ARTIFACT_ID -cnotmatch', '$receipt.RunAttempt -cne $env:BUNDLE_ATTEMPT',
+    '$scope.RunAttempt -cne $env:BUNDLE_ATTEMPT', '$scope.OperationId -cne $env:OPERATION_ID'
+)
+$download = Get-WorkflowStep $publisher 'Download the verified foundation bundle artifact'
+Assert-ContainsText $download @(
+    'artifact-ids: ${{ needs.bundle.outputs.artifact_id }}', 'run-id: ${{ github.run_id }}',
+    'github-token: ${{ github.token }}', 'merge-multiple: true'
+)
+Assert-OmitsText $download @('pattern:', 'name:')
+
 Assert-ContainsText $cross @(
     'runs-on: ubuntu-24.04', 'CARGO_BUILD_TARGET: aarch64-pc-windows-msvc', 'id: rust',
     'rustup target add --toolchain $toolchain aarch64-pc-windows-msvc',

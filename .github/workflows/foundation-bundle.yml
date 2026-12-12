@@ -144,6 +144,8 @@ jobs:
     runs-on: windows-11-arm
     outputs:
       version: ${{ steps.tools.outputs.version }}
+      attempt: ${{ steps.tools.outputs.attempt }}
+      artifact_id: ${{ steps.archive.outputs.artifact-id }}
     steps:
       - name: Bind the operation and exact dispatched source
         shell: pwsh
@@ -215,6 +217,7 @@ jobs:
           $releaseCheck = Join-Path $tools 'prism-release-check.exe'
           $version = (& $releaseCheck version $env:GITHUB_WORKSPACE | Out-String).Trim()
           "version=$version" >> $env:GITHUB_OUTPUT
+          "attempt=$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
           "PRISM_VERSION=$version" >> $env:GITHUB_ENV
           "PRISM_RELEASE_CHECK=$releaseCheck" >> $env:GITHUB_ENV
           "PRISM_CI_COMMAND=$(Join-Path $tools 'prism-ci-command.exe')" >> $env:GITHUB_ENV
@@ -295,9 +298,12 @@ jobs:
           "PRISM_BUNDLE_DIRECTORY=$output" >> $env:GITHUB_ENV
           'This hosted release build uses the GitHub job cap without a repository-imposed build deadline. It checks selected source policies, analyzers and portable compilation, then links and packages five executables. Full Foundation correctness, model acceptance and performance remain separate pending gates.' >> $env:GITHUB_STEP_SUMMARY
       - name: Retain the source-bound bundle and explicit limited scope
+        id: archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: prism-inference-${{ env.PRISM_VERSION }}-aarch64-pc-windows-msvc
+          name: prism-inference-${{ env.PRISM_VERSION }}-aarch64-pc-windows-msvc-attempt-${{ github.run_attempt }}
+          # The bundle is already a ZIP.
+          compression-level: 0
           path: |
             ${{ env.PRISM_BUNDLE_DIRECTORY }}/*.zip
             ${{ env.PRISM_BUNDLE_DIRECTORY }}/*.receipt.json
@@ -326,17 +332,34 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
+    env:
+      BUNDLE_ATTEMPT: ${{ needs.bundle.outputs.attempt }}
+      BUNDLE_ARTIFACT_ID: ${{ needs.bundle.outputs.artifact_id }}
     steps:
+      - name: Require the producing job's exact artifact before downloading
+        shell: pwsh
+        run: |
+          if ($env:BUNDLE_ARTIFACT_ID -cnotmatch '\A[1-9][0-9]*\z' -or
+              $env:BUNDLE_ATTEMPT -cnotmatch '\A[1-9][0-9]*\z' -or
+              [long]$env:BUNDLE_ATTEMPT -gt [long]$env:GITHUB_RUN_ATTEMPT) {
+            throw 'Missing or invalid Foundation bundle job outputs. Rerun the bundle job.'
+          }
       - name: Download the verified foundation bundle artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: prism-inference-${{ needs.bundle.outputs.version }}-aarch64-pc-windows-msvc
+          # A publish-only rerun can consume a successful earlier build attempt.
+          artifact-ids: ${{ needs.bundle.outputs.artifact_id }}
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
           path: ${{ runner.temp }}/bundle-artifact
       - name: Verify bundle integrity, generate lock receipt, and publish prerelease
         shell: pwsh
         env:
           EXPECTED_REVISION: ${{ inputs.expected_revision }}
           PRISM_VERSION: ${{ needs.bundle.outputs.version }}
+          OPERATION_ID: ${{ inputs.operation_id }}
           GH_TOKEN: ${{ github.token }}
           BUNDLE_DIR: ${{ runner.temp }}/bundle-artifact
         run: |
@@ -360,6 +383,15 @@ jobs:
           $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
           if ($receipt.SourceRevision -cne $env:EXPECTED_REVISION -or $receipt.Version -cne $version -or $receipt.Target -cne $target) {
             throw 'Bundle receipt metadata does not match the checked revision or version.'
+          }
+          $scope = Get-Content -LiteralPath (Join-Path $env:BUNDLE_DIR 'bundle-scope.json') -Raw | ConvertFrom-Json
+          if ($receipt.SchemaVersion -ne 1 -or $receipt.Repository -cne "https://github.com/$env:GITHUB_REPOSITORY" -or
+              $receipt.Archive.Name -cne "$stem.zip" -or $scope.SchemaVersion -ne 1 -or
+              $scope.Kind -cne 'hosted-foundation-bundle-only' -or $scope.OperationId -cne $env:OPERATION_ID -or
+              $scope.SourceRevision -cne $env:EXPECTED_REVISION -or $scope.Version -cne $version -or $scope.Target -cne $target -or
+              $receipt.RunId -cne $env:GITHUB_RUN_ID -or $receipt.RunAttempt -cne $env:BUNDLE_ATTEMPT -or
+              $scope.RunId -cne $env:GITHUB_RUN_ID -or $scope.RunAttempt -cne $env:BUNDLE_ATTEMPT) {
+            throw 'Bundle scope or receipt does not match the selected operation, run and build attempt.'
           }
           $zipItem = Get-Item -LiteralPath $zipPath
           $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()

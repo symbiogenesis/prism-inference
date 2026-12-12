@@ -497,6 +497,11 @@ unwind/context regressions before linking the five executables. Its
 performance remain unqualified. Follow [CI ownership](../AGENTS.md#ci-ownership-and-completion)
 for authorization and hosted execution limits.
 
+Each successful bundle job emits a distinct artifact ID and its producing
+attempt. A publication rerun uses those original outputs to fetch only that
+archive and checks both receipts against its operation, run and attempt.
+If that artifact expires, rerun the bundle job for the same operation.
+
 Foundation's independent source-package matrix verifies normalized archives and
 external scalar/default/parallel-row consumers on Windows ARM64, Windows x64 and
 Linux ARM64. Archive hashes, source identity, consumer locks and commands are

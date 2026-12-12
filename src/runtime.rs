@@ -2295,6 +2295,7 @@ impl<D: Decoder> Runtime<D> {
     fn write_logits_with<F>(
         &mut self,
         reserve_tokens: usize,
+        reuse_row: bool,
         check: &(impl Fn() -> Result<()> + ?Sized),
         eval: F,
     ) -> Result<()>
@@ -2317,9 +2318,16 @@ impl<D: Decoder> Runtime<D> {
         let prev_logits_cap = self.logits.capacity();
         let output = mutable_logits_with_scratch(&mut self.logits, &mut self.batch_logits);
         let output_cap_before = output.capacity();
-        output.clear();
-        check()?;
+        if let Err(error) = check() {
+            output.clear();
+            return Err(error);
+        }
         let vocab_size = self.decoder.vocab_size();
+        // Full overwrite avoids zero-initializing the entire vocabulary on
+        // every step. Other decoders retain the empty-on-entry contract.
+        if !reuse_row || output.len() != vocab_size {
+            output.clear();
+        }
         let result = eval(&mut self.decoder, output)
             .map(|logits| (logits.as_slice().as_ptr(), logits.as_slice().len()))
             .and_then(|(pointer, length)| {
@@ -2359,9 +2367,12 @@ impl<D: Decoder> Runtime<D> {
     }
 
     fn evaluate(&mut self, token: u32, check: &(impl Fn() -> Result<()> + ?Sized)) -> Result<()> {
-        self.write_logits_with(1, check, |decoder, output| {
-            decoder.evaluate_finite_into(token, output)
-        })?;
+        self.write_logits_with(
+            1,
+            self.decoder.overwrites_decode_logits(),
+            check,
+            |decoder, output| decoder.evaluate_finite_into(token, output),
+        )?;
         self.tokens.push(token);
         Ok(())
     }
@@ -2392,7 +2403,7 @@ impl<D: Decoder> Runtime<D> {
             .windows(2)
             .any(|pair| pair[0].1.partial_cmp(&pair[1].1) == Some(std::cmp::Ordering::Equal));
         if has_ties {
-            self.write_logits_with(0, check, Decoder::read_current_finite_logits)?;
+            self.write_logits_with(0, false, check, Decoder::read_current_finite_logits)?;
         }
         self.tokens.push(token);
         Ok(!has_ties)
@@ -2403,7 +2414,7 @@ impl<D: Decoder> Runtime<D> {
         tokens: &[u32],
         check: &(impl Fn() -> Result<()> + ?Sized),
     ) -> Result<()> {
-        self.write_logits_with(tokens.len(), check, |decoder, output| {
+        self.write_logits_with(tokens.len(), false, check, |decoder, output| {
             decoder.ingest_block_and_evaluate_last_finite_into(tokens, output, check)
         })?;
         self.tokens.extend_from_slice(tokens);
@@ -2838,7 +2849,14 @@ impl<D: Decoder> Runtime<D> {
                         &mut effects.timings,
                         GenerationPhase::DecodeEvaluation,
                         0,
-                        || self.write_logits_with(0, check, Decoder::read_current_finite_logits),
+                        || {
+                            self.write_logits_with(
+                                0,
+                                false,
+                                check,
+                                Decoder::read_current_finite_logits,
+                            )
+                        },
                     )?;
                 }
                 completion.finish = Finish::Stop;

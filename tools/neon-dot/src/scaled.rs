@@ -1486,6 +1486,49 @@ mod tests {
     }
 
     #[test]
+    fn x1_scaled_pq2_quartets_preserve_each_digit_and_signed_extremes() {
+        let Some(cap) = crate::Pq2Dotprod::detect() else {
+            return;
+        };
+        // Distinct one-hot lanes make interchanging paired halves, planes or
+        // rows visible. Sweep each 2-bit symbol including the fourth code.
+        let rows: [[u8; 35]; 16] = std::array::from_fn(|row| {
+            let mut bytes = [0_u8; 35];
+            bytes[1..3].copy_from_slice(&0x3c00_u16.to_le_bytes());
+            for (index, byte) in bytes[3..].iter_mut().enumerate() {
+                *byte = (row * 16 + index).to_le_bytes()[0];
+            }
+            bytes
+        });
+        let refs = rows.each_ref().map(|row| &row[1..]);
+        for lane in 0..128 {
+            for value in [i8::MIN, i8::MAX] {
+                let mut values = [0_i8; 128];
+                values[lane] = value;
+                let activation = [Pq2Activation {
+                    scale: 1.0,
+                    values,
+                    sum: i32::from(value),
+                }];
+                let expected = portable::<16, true>(refs, &activation).map(|v| v.map(f32::to_bits));
+                assert!(expected.is_some());
+                assert_eq!(
+                    cap.dot_scaled_rows::<16, true>(refs, &activation)
+                        .map(|v| v.map(f32::to_bits)),
+                    expected,
+                );
+                for &quartet in refs.as_chunks::<4>().0 {
+                    assert_eq!(
+                        cap.dot_scaled_rows::<4, false>(quartet, &activation)
+                            .map(|v| v.map(f32::to_bits)),
+                        portable::<4, false>(quartet, &activation).map(|v| v.map(f32::to_bits)),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn x1_scaled_pq2_rows_preserve_16_row_parity_and_errors() {
         let mut raw_values = [[0_i8; 128]; 2];
         for (block_idx, block) in raw_values.iter_mut().enumerate() {
@@ -3566,6 +3609,31 @@ mod tests {
             })
             .collect();
         (rows, acts)
+    }
+
+    #[test]
+    fn x1_q8_0_scaled_rows_unaligned_half_lanes_reject_late_nonfinite() {
+        let (mut rows, acts) = sample_q8_0_rows16_fixture(7, 31);
+        for row in &mut rows {
+            row.insert(0, 0xff);
+        }
+        let views = rows.each_ref().map(|row| &row[1..]);
+        let expected = super::portable_q8_0_rows_validated(views, &acts);
+        assert!(expected.is_some());
+        assert_eq!(
+            crate::dot_q8_0_scaled_rows(views, &acts).map(|v| v.map(f32::to_bits)),
+            expected.map(|v| v.map(f32::to_bits))
+        );
+        for lane in 0..16 {
+            let start = 1 + 6 * 34;
+            let original = [rows[lane][start], rows[lane][start + 1]];
+            for bad in [0x7c00_u16, 0xfc00, 0xffff] {
+                rows[lane][start..start + 2].copy_from_slice(&bad.to_le_bytes());
+                let invalid = rows.each_ref().map(|row| &row[1..]);
+                assert!(crate::dot_q8_0_scaled_rows(invalid, &acts).is_none());
+            }
+            rows[lane][start..start + 2].copy_from_slice(&original);
+        }
     }
 
     #[test]

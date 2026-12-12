@@ -896,23 +896,115 @@ macro_rules! pq2_row_sdot_asm {
     };
 }
 
-macro_rules! pq2_octet_block_asm {
-    (
-        $p0:literal,
-        $p1:literal,
-        $p2:literal,
-        $p3:literal,
-        $p4:literal,
-        $p5:literal,
-        $p6:literal,
-        $p7:literal,
-        $sum0:literal,
-        $sum1:literal,
-        $fused:ident
-    ) => {
+// In a full quartet, schedule one independent integer chain per row. For each
+// chain form 16*D2 from both halves, shift to 4*D2, add 4*D1 and shift once
+// more. Both signed right shifts divide exactly, including negative products.
+// D0 and D3 then add at unit scale. Each lane has at most 32 products bounded
+// by 48*128. The two middle digits no longer need their own zeroed sums.
+macro_rules! pq2_masked_quad_asm {
+    ($a:literal, $b:literal, $c:literal, $d:literal, $mask:literal, $act:literal) => {
         concat!(
-            // Load each half scale straight into its conversion lane. The
-            // post-index leaves the row pointer at the packed weight bytes.
+            "and v31.16b, ",
+            $a,
+            ".16b, ",
+            $mask,
+            ".16b\n",
+            "sdot v16.4s, v31.16b, ",
+            $act,
+            ".16b\n",
+            "and v31.16b, ",
+            $b,
+            ".16b, ",
+            $mask,
+            ".16b\n",
+            "sdot v17.4s, v31.16b, ",
+            $act,
+            ".16b\n",
+            "and v31.16b, ",
+            $c,
+            ".16b, ",
+            $mask,
+            ".16b\n",
+            "sdot v18.4s, v31.16b, ",
+            $act,
+            ".16b\n",
+            "and v31.16b, ",
+            $d,
+            ".16b, ",
+            $mask,
+            ".16b\n",
+            "sdot v19.4s, v31.16b, ",
+            $act,
+            ".16b\n",
+        )
+    };
+}
+
+macro_rules! pq2_quad_sdot_asm {
+    ($p0:literal, $p1:literal, $p2:literal, $p3:literal) => {
+        concat!(
+            "ldp q20, q21, [{",
+            $p0,
+            "}], #32\n",
+            "ldp q22, q23, [{",
+            $p1,
+            "}], #32\n",
+            "ldp q24, q25, [{",
+            $p2,
+            "}], #32\n",
+            "ldp q28, q29, [{",
+            $p3,
+            "}], #32\n",
+            "movi v16.2d, #0\n",
+            "movi v17.2d, #0\n",
+            "movi v18.2d, #0\n",
+            "movi v19.2d, #0\n",
+            pq2_masked_quad_asm!("v20", "v22", "v24", "v28", "v27", "v10"),
+            pq2_masked_quad_asm!("v21", "v23", "v25", "v29", "v27", "v14"),
+            "sshr v16.4s, v16.4s, #2\n",
+            "sshr v17.4s, v17.4s, #2\n",
+            "sshr v18.4s, v18.4s, #2\n",
+            "sshr v19.4s, v19.4s, #2\n",
+            pq2_masked_quad_asm!("v20", "v22", "v24", "v28", "v26", "v9"),
+            pq2_masked_quad_asm!("v21", "v23", "v25", "v29", "v26", "v13"),
+            "sshr v16.4s, v16.4s, #2\n",
+            "sshr v17.4s, v17.4s, #2\n",
+            "sshr v18.4s, v18.4s, #2\n",
+            "sshr v19.4s, v19.4s, #2\n",
+            pq2_masked_quad_asm!("v20", "v22", "v24", "v28", "v5", "v8"),
+            pq2_masked_quad_asm!("v21", "v23", "v25", "v29", "v5", "v12"),
+            "ushr v20.16b, v20.16b, #6\n",
+            "ushr v22.16b, v22.16b, #6\n",
+            "ushr v24.16b, v24.16b, #6\n",
+            "ushr v28.16b, v28.16b, #6\n",
+            "sdot v16.4s, v20.16b, v11.16b\n",
+            "sdot v17.4s, v22.16b, v11.16b\n",
+            "sdot v18.4s, v24.16b, v11.16b\n",
+            "sdot v19.4s, v28.16b, v11.16b\n",
+            "ushr v21.16b, v21.16b, #6\n",
+            "ushr v23.16b, v23.16b, #6\n",
+            "ushr v25.16b, v25.16b, #6\n",
+            "ushr v29.16b, v29.16b, #6\n",
+            "sdot v16.4s, v21.16b, v15.16b\n",
+            "sdot v17.4s, v23.16b, v15.16b\n",
+            "sdot v18.4s, v25.16b, v15.16b\n",
+            "sdot v19.4s, v29.16b, v15.16b\n",
+            "addp v16.4s, v16.4s, v17.4s\n",
+            "addp v18.4s, v18.4s, v19.4s\n",
+            "addp v16.4s, v16.4s, v18.4s\n",
+            "sub v16.4s, v16.4s, v7.4s\n",
+            "scvtf v16.4s, v16.4s\n",
+        )
+    };
+}
+
+// PQ2 and Q8_0 both store a half scale before each 32-byte payload. Load
+// directly into the conversion lanes, leaving each pointer at its payload.
+// The shifted magnitude in v31 compares against 0xf800 for either sign.
+macro_rules! load_scale_octet_asm {
+    ($p0:literal, $p1:literal, $p2:literal, $p3:literal,
+     $p4:literal, $p5:literal, $p6:literal, $p7:literal) => {
+        concat!(
             "ldr h30, [{",
             $p0,
             "}], #2\n",
@@ -938,31 +1030,35 @@ macro_rules! pq2_octet_block_asm {
             $p7,
             "}], #2\n",
             "shl v31.8h, v30.8h, #1\n",
+        )
+    };
+}
+
+macro_rules! pq2_octet_block_asm {
+    (
+        $p0:literal,
+        $p1:literal,
+        $p2:literal,
+        $p3:literal,
+        $p4:literal,
+        $p5:literal,
+        $p6:literal,
+        $p7:literal,
+        $sum0:literal,
+        $sum1:literal,
+        $fused:ident
+    ) => {
+        concat!(
+            load_scale_octet_asm!($p0, $p1, $p2, $p3, $p4, $p5, $p6, $p7),
             "umax v4.8h, v4.8h, v31.8h\n",
-            pq2_row_sdot_asm!($p0, "v16"),
-            pq2_row_sdot_asm!($p1, "v17"),
-            pq2_row_sdot_asm!($p2, "v18"),
-            pq2_row_sdot_asm!($p3, "v19"),
-            pq2_row_sdot_asm!($p4, "v20"),
-            pq2_row_sdot_asm!($p5, "v21"),
-            pq2_row_sdot_asm!($p6, "v22"),
-            pq2_row_sdot_asm!($p7, "v23"),
-            "addp v16.4s, v16.4s, v17.4s\n",
-            "addp v18.4s, v18.4s, v19.4s\n",
-            "addp v16.4s, v16.4s, v18.4s\n",
-            "sub v16.4s, v16.4s, v7.4s\n",
-            "scvtf v16.4s, v16.4s\n",
+            pq2_quad_sdot_asm!($p0, $p1, $p2, $p3),
             "fcvtl v31.4s, v30.4h\n",
             "fmul v31.4s, v31.4s, v6.s[0]\n",
             pq2_scale_accum_asm!($sum0, "v31", "v16", $fused),
-            "addp v20.4s, v20.4s, v21.4s\n",
-            "addp v22.4s, v22.4s, v23.4s\n",
-            "addp v20.4s, v20.4s, v22.4s\n",
-            "sub v20.4s, v20.4s, v7.4s\n",
-            "scvtf v20.4s, v20.4s\n",
+            pq2_quad_sdot_asm!($p4, $p5, $p6, $p7),
             "fcvtl2 v30.4s, v30.8h\n",
             "fmul v30.4s, v30.4s, v6.s[0]\n",
-            pq2_scale_accum_asm!($sum1, "v30", "v20", $fused),
+            pq2_scale_accum_asm!($sum1, "v30", "v16", $fused),
         )
     };
 }
@@ -1011,15 +1107,7 @@ macro_rules! pq2_4rows_block_asm {
             "shl v31.4h, v30.4h, #1\n",
             "umax v4.4h, v4.4h, v31.4h\n",
             pq2_load_act_asm!(),
-            pq2_row_sdot_asm!("p0", "v16"),
-            pq2_row_sdot_asm!("p1", "v17"),
-            pq2_row_sdot_asm!("p2", "v18"),
-            pq2_row_sdot_asm!("p3", "v19"),
-            "addp v16.4s, v16.4s, v17.4s\n",
-            "addp v18.4s, v18.4s, v19.4s\n",
-            "addp v16.4s, v16.4s, v18.4s\n",
-            "sub v16.4s, v16.4s, v7.4s\n",
-            "scvtf v16.4s, v16.4s\n",
+            pq2_quad_sdot_asm!("p0", "p1", "p2", "p3"),
             "fcvtl v30.4s, v30.4h\n",
             "fmul v30.4s, v30.4s, v6.s[0]\n",
             pq2_scale_accum_asm!("v0", "v30", "v16", $fused),
@@ -1216,6 +1304,7 @@ fn pq2_scaled_4rows_asm<const FUSED: bool>(
                     out("v17") _,
                     out("v18") _,
                     out("v19") _,
+                    out("v20") _, out("v21") _, out("v22") _, out("v23") _,
                     out("v24") _,
                     out("v25") _,
                     out("v26") _,
@@ -2736,14 +2825,9 @@ fn accumulate_pq2_half_4x4_i8mm(
     acc: &mut [int32x4_t; 4],
 ) {
     let plane_base = half * 4;
+    let paired = pair_pq2_half(raw_rows);
     for plane in 0..4 {
-        let w0 = unpack_pq2_plane_s8(raw_rows[0], plane, mask);
-        let w1 = unpack_pq2_plane_s8(raw_rows[1], plane, mask);
-        let w2 = unpack_pq2_plane_s8(raw_rows[2], plane, mask);
-        let w3 = unpack_pq2_plane_s8(raw_rows[3], plane, mask);
-        let (w01_lo, w01_hi) = pair_s8_lo_hi(w0, w1);
-        let (w23_lo, w23_hi) = pair_s8_lo_hi(w2, w3);
-
+        let (w01_lo, w01_hi, w23_lo, w23_hi) = unpack_pq2_paired_plane(paired, plane, mask);
         let chunk = plane_base + plane;
         let a0 = plane_s8x16(planes[0], chunk);
         let a1 = plane_s8x16(planes[1], chunk);
@@ -2782,31 +2866,46 @@ fn dot_pq2_4x4_stream_i8mm(
 
 #[inline]
 #[target_feature(enable = "neon")]
+// Pair the packed eight-byte segments once per half. Each two-bit extraction
+// acts independently on every byte, so all four planes share this permutation
+// and already have the row order consumed by SMMLA.
+fn pair_pq2_half(raw_rows: [uint8x16_t; 4]) -> [uint8x16_t; 4] {
+    use core::arch::aarch64::{vget_high_u8, vget_low_u8};
+    let [a, b, c, d] = raw_rows;
+    [
+        vcombine_u8(vget_low_u8(a), vget_low_u8(b)),
+        vcombine_u8(vget_high_u8(a), vget_high_u8(b)),
+        vcombine_u8(vget_low_u8(c), vget_low_u8(d)),
+        vcombine_u8(vget_high_u8(c), vget_high_u8(d)),
+    ]
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
 fn unpack_pq2_paired_plane(
-    raw_rows: [uint8x16_t; 4],
+    paired: [uint8x16_t; 4],
     plane: usize,
     mask: uint8x16_t,
 ) -> (int8x16_t, int8x16_t, int8x16_t, int8x16_t) {
-    let w0 = unpack_pq2_plane_s8(raw_rows[0], plane, mask);
-    let w1 = unpack_pq2_plane_s8(raw_rows[1], plane, mask);
-    let w2 = unpack_pq2_plane_s8(raw_rows[2], plane, mask);
-    let w3 = unpack_pq2_plane_s8(raw_rows[3], plane, mask);
-    let (w01_lo, w01_hi) = pair_s8_lo_hi(w0, w1);
-    let (w23_lo, w23_hi) = pair_s8_lo_hi(w2, w3);
-    (w01_lo, w01_hi, w23_lo, w23_hi)
+    (
+        unpack_pq2_plane_s8(paired[0], plane, mask),
+        unpack_pq2_plane_s8(paired[1], plane, mask),
+        unpack_pq2_plane_s8(paired[2], plane, mask),
+        unpack_pq2_plane_s8(paired[3], plane, mask),
+    )
 }
-
 #[inline]
 #[target_feature(enable = "neon")]
 fn unpack_pq2_paired_half(
     raw_rows: [uint8x16_t; 4],
     mask: uint8x16_t,
 ) -> [(int8x16_t, int8x16_t, int8x16_t, int8x16_t); 4] {
+    let paired = pair_pq2_half(raw_rows);
     [
-        unpack_pq2_paired_plane(raw_rows, 0, mask),
-        unpack_pq2_paired_plane(raw_rows, 1, mask),
-        unpack_pq2_paired_plane(raw_rows, 2, mask),
-        unpack_pq2_paired_plane(raw_rows, 3, mask),
+        unpack_pq2_paired_plane(paired, 0, mask),
+        unpack_pq2_paired_plane(paired, 1, mask),
+        unpack_pq2_paired_plane(paired, 2, mask),
+        unpack_pq2_paired_plane(paired, 3, mask),
     ]
 }
 
@@ -3417,8 +3516,9 @@ fn accumulate_pq2_half_4x8_streaming_i8mm(
     acc_hi: &mut [int32x4_t; 4],
 ) {
     let plane_base = half * 4;
+    let paired = pair_pq2_half(raw_rows);
     for plane in 0..4 {
-        let (w01_lo, w01_hi, w23_lo, w23_hi) = unpack_pq2_paired_plane(raw_rows, plane, mask);
+        let (w01_lo, w01_hi, w23_lo, w23_hi) = unpack_pq2_paired_plane(paired, plane, mask);
         let chunk = plane_base + plane;
         let (a01_lo, a01_hi) =
             pair_s8_lo_hi(plane_s8x16(planes[0], chunk), plane_s8x16(planes[1], chunk));
@@ -3675,9 +3775,9 @@ fn unpack_pq2_8rows_block_i8mm(
                 load_u8x16(&blocks[2][2..].as_chunks::<16>().0[half]),
                 load_u8x16(&blocks[3][2..].as_chunks::<16>().0[half]),
             ];
+            let paired = pair_pq2_half(raw_rows);
             for plane in 0..4 {
-                let (w01_lo, w01_hi, w23_lo, w23_hi) =
-                    unpack_pq2_paired_plane(raw_rows, plane, mask);
+                let (w01_lo, w01_hi, w23_lo, w23_hi) = unpack_pq2_paired_plane(paired, plane, mask);
                 let slot = &mut out_weights[half * 4 + plane];
                 slot.0[rp_base] = w01_lo;
                 slot.0[rp_base + 1] = w23_lo;
@@ -3716,8 +3816,9 @@ fn unpack_pq2_4rows_block_i8mm(
             load_u8x16(&blocks[2][2..].as_chunks::<16>().0[half]),
             load_u8x16(&blocks[3][2..].as_chunks::<16>().0[half]),
         ];
+        let paired = pair_pq2_half(raw_rows);
         for plane in 0..4 {
-            let (w01_lo, w01_hi, w23_lo, w23_hi) = unpack_pq2_paired_plane(raw_rows, plane, mask);
+            let (w01_lo, w01_hi, w23_lo, w23_hi) = unpack_pq2_paired_plane(paired, plane, mask);
             let slot = &mut out_weights[half * 4 + plane];
             slot.0 = [w01_lo, w23_lo];
             slot.1 = [w01_hi, w23_hi];
@@ -10520,24 +10621,7 @@ macro_rules! q8_0_8rows_block_asm {
             "ldr q5, [{act}, {val_off_hi}]\n",
             "ldr s3, [{act}, {scale_off}]\n",
             "add {act}, {act}, {stride}\n",
-            "ldrh {t0:w}, [{p0}], #2\n",
-            "ldrh {t1:w}, [{p1}], #2\n",
-            "fmov s30, {t0:w}\n",
-            "ldrh {t0:w}, [{p2}], #2\n",
-            "ins v30.h[1], {t1:w}\n",
-            "ldrh {t1:w}, [{p3}], #2\n",
-            "ins v30.h[2], {t0:w}\n",
-            "ldrh {t0:w}, [{p4}], #2\n",
-            "ins v30.h[3], {t1:w}\n",
-            "ldrh {t1:w}, [{p5}], #2\n",
-            "ins v30.h[4], {t0:w}\n",
-            "ldrh {t0:w}, [{p6}], #2\n",
-            "ins v30.h[5], {t1:w}\n",
-            "ldrh {t1:w}, [{p7}], #2\n",
-            "ins v30.h[6], {t0:w}\n",
-            "ins v30.h[7], {t1:w}\n",
-            "mov v31.16b, v30.16b\n",
-            "bic v31.8h, #0x80, lsl #8\n",
+            load_scale_octet_asm!("p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"),
             "umax v2.8h, v2.8h, v31.8h\n",
             "fcvtl v16.4s, v30.4h\n",
             "fcvtl2 v17.4s, v30.8h\n",
@@ -10622,9 +10706,9 @@ fn q8_0_8rows_sdot<A: super::Q8ActivationView>(
             "b.ne 1b",
             "2:",
             "umaxv h28, v2.8h",
-            "fmov {t0:w}, s28",
-            "lsr {t0:w}, {t0:w}, #10",
-            "cmp {t0:w}, #30",
+            "fmov {ok:w}, s28",
+            "lsr {ok:w}, {ok:w}, #11",
+            "cmp {ok:w}, #30",
             "cset {ok}, ls",
             p0 = inout(reg) p0 => _,
             p1 = inout(reg) p1 => _,
@@ -10640,8 +10724,6 @@ fn q8_0_8rows_sdot<A: super::Q8ActivationView>(
             val_off_hi = in(reg) val_off_hi,
             scale_off = in(reg) scale_off,
             cnt = inout(reg) cnt => _,
-            t0 = out(reg) _,
-            t1 = out(reg) _,
             ok = out(reg) ok,
             inout("v0") sum0,
             inout("v1") sum1,
@@ -13413,26 +13495,11 @@ fn gdn_step_eight_rows_impl<const PROVISIONAL_HEAD: bool>(
     if PROVISIONAL_HEAD && width == 128 {
         let key = key.try_into().ok()?;
         let query = query.try_into().ok()?;
-        let source = previous.as_chunks::<128>().0;
-        let target = states.as_chunks_mut::<128>().0;
-        for ((([p0, p1], [s0, s1]), value), output) in source
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(target.as_chunks_mut::<2>().0)
-            .zip(values.as_chunks::<2>().0)
-            .zip(outputs.as_chunks_mut::<2>().0)
-        {
-            // SAFETY: ARMv8-A supplies baseline NEON. The typed rows cover
-            // both passes and each output state has its own exclusive borrow.
-            let pair =
-                unsafe { gdn128::step_pair([p0, p1], [s0, s1], key, query, decay, *value, beta) };
-            if pair.iter().any(|value| !value.is_finite()) {
-                return None;
-            }
-            *output = pair;
-        }
-        return Some(outputs);
+        let source = previous.as_chunks::<128>().0.try_into().ok()?;
+        let target = states.as_chunks_mut::<128>().0.try_into().ok()?;
+        // SAFETY: ARMv8-A supplies baseline NEON. Typed rows cover both
+        // passes, and only this unpublished group's state may be dirtied.
+        return unsafe { gdn128::step_group(source, target, key, query, decay, values, beta) };
     }
     for (((previous, states), values), output) in previous
         .chunks_exact(width * 2)

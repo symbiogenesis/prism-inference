@@ -21,6 +21,8 @@ enum CompactMode {
 struct Reusable {
     tokens: Vec<u32>,
     initial_capacities: Vec<usize>,
+    initial_lengths: Vec<usize>,
+    overwrite: bool,
     failure: Failure,
     restore_fails: bool,
     compact: CompactMode,
@@ -50,7 +52,11 @@ impl Decoder for Reusable {
         self.evaluate_into(token, &mut output)?;
         Ok(output)
     }
+    fn overwrites_decode_logits(&self) -> bool {
+        self.overwrite
+    }
     fn evaluate_into(&mut self, token: u32, output: &mut Vec<f32>) -> Result<()> {
+        self.initial_lengths.push(output.len());
         self.initial_capacities.push(output.capacity());
         self.tokens.push(token);
         output.clear();
@@ -138,6 +144,8 @@ fn runtime() -> Result<Runtime<Reusable>> {
         Reusable {
             tokens: Vec::new(),
             initial_capacities: Vec::new(),
+            initial_lengths: Vec::new(),
+            overwrite: false,
             failure: Failure::None,
             restore_fails: false,
             compact: CompactMode::Disabled,
@@ -329,6 +337,26 @@ fn compact_stop_materializes_exact_prefix_and_callback_failure_rolls_back() -> R
     let outcome = compact.generate(&committed, &options, &cancellation, |_| Ok(()))?;
     assert_eq!(outcome.reused_tokens, committed.len());
     assert_eq!(outcome.generated_tokens, 0);
+    Ok(())
+}
+
+#[test]
+fn shared_logits_overwrite_reuses_only_complete_private_rows_and_clears_errors() -> Result<()> {
+    for overwrite in [false, true] {
+        let mut runtime = runtime()?;
+        runtime.decoder.overwrite = overwrite;
+        runtime.evaluate(1, &|| Ok(()))?;
+        let snapshot = runtime.capture(0, &|| Ok(()))?;
+        let expected = bits(&snapshot.logits);
+        runtime.evaluate(2, &|| Ok(()))?;
+        runtime.evaluate(3, &|| Ok(()))?;
+        let retained = if overwrite { 257 } else { 0 };
+        assert_eq!(runtime.decoder.initial_lengths, [0, 0, retained]);
+        runtime.decoder.failure = Failure::Nonfinite;
+        assert!(runtime.evaluate(4, &|| Ok(())).is_err());
+        assert!(runtime.logits.is_empty());
+        assert_eq!(bits(&snapshot.logits), expected);
+    }
     Ok(())
 }
 

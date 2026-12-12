@@ -183,6 +183,16 @@ pub trait Decoder {
         }
         sampling::FiniteLogits::from_validated(output)
     }
+    /// Whether single-token evaluation overwrites every initialized logit.
+    ///
+    /// Opting in allows the runtime to retain a complete, uniquely owned previous
+    /// row in the buffer passed to [`Self::evaluate_finite_into`]. Implementations
+    /// must replace every element before success, even when lengths match.
+    /// Prefill and compact readback still receive empty buffers.
+    fn overwrites_decode_logits(&self) -> bool {
+        false
+    }
+
     /// Whether this decoder can evaluate and retain a compact top-logit result.
     fn supports_top_logit(&self) -> bool {
         false

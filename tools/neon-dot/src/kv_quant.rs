@@ -2812,21 +2812,21 @@ fn portable_hadamard(values: &mut [f32; DIMENSION]) {
 )]
 mod native {
     use core::arch::aarch64::{
-        float32x4_t, float32x4x4_t, float64x2_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x4_t,
-        uint32x4_t, vabdq_f32, vabsq_f32, vaddq_f32, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32,
-        vbslq_f32, vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcleq_f32, vcltq_f32, vcltq_u32,
-        vcombine_u16, vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f32,
-        vdivq_f64, vdupq_laneq_f32, vdupq_laneq_f64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8,
-        vdupq_n_u32, vdupq_n_u64, veorq_u32, vfmaq_f64, vget_high_u16, vget_low_f32, vget_low_u16,
+        float32x4_t, float64x2_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x4_t, uint32x4_t,
+        vabdq_f32, vabsq_f32, vaddq_f32, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32, vbslq_f32,
+        vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcleq_f32, vcltq_f32, vcltq_u32, vcombine_u16,
+        vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f32, vdivq_f64,
+        vdupq_laneq_f32, vdupq_laneq_f64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u32,
+        vdupq_n_u64, veorq_u32, vfmaq_f64, vget_high_u16, vget_low_f32, vget_low_u16,
         vgetq_lane_f64, vld1_u8, vld1q_f32, vld1q_f64, vld1q_s32, vld1q_u8, vld1q_u8_x2,
-        vld1q_u8_x4, vld3q_u8, vld4q_f32, vmaxq_u8, vmaxvq_u8, vmaxvq_u32, vminq_u32, vminvq_u32,
-        vmovl_u8, vmovl_u16, vmulq_f32, vmulq_f64, vmulq_u32, vorrq_u8, vorrq_u32, vqmovn_u16,
-        vqmovn_u32, vqsubq_u32, vqtbl1q_u8, vqtbl2q_u8, vqtbl4q_u8, vreinterpretq_f32_u8,
-        vreinterpretq_f32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64,
-        vreinterpretq_u16_u8, vreinterpretq_u32_f32, vreinterpretq_u32_u8, vshlq_n_u8, vshlq_n_u32,
-        vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64, vst1q_u8, vst4q_f32,
-        vsubq_f32, vsubq_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_f32, vzip1q_u8, vzip1q_u16, vzip1q_u32,
-        vzip2q_f32, vzip2q_u8, vzip2q_u16, vzip2q_u32,
+        vld1q_u8_x4, vld3q_u8, vld4q_f32, vld4q_u8, vmaxq_u8, vmaxq_u32, vmaxvq_u8, vmaxvq_u32,
+        vminq_u32, vminvq_u32, vmovl_u8, vmovl_u16, vmulq_f32, vmulq_f64, vmulq_u32, vorrq_u8,
+        vorrq_u32, vqmovn_u16, vqmovn_u32, vqsubq_u32, vqtbl1q_u8, vqtbl2q_u8, vqtbl4q_u8,
+        vreinterpretq_f32_u8, vreinterpretq_f32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
+        vreinterpretq_u8_u64, vreinterpretq_u16_u8, vreinterpretq_u32_f32, vreinterpretq_u32_u8,
+        vshlq_n_u8, vshlq_n_u32, vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64,
+        vst1q_u8, vsubq_f32, vsubq_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_f32, vzip1q_u8, vzip1q_u16,
+        vzip1q_u32, vzip2q_f32, vzip2q_u8, vzip2q_u16, vzip2q_u32,
     };
 
     use super::{
@@ -3251,9 +3251,51 @@ mod native {
 
     #[derive(Clone, Copy)]
     struct FourBitTables {
-        table: uint8x16x4_t,
-        mask_3c: uint8x16_t,
-        offsets: uint8x16_t,
+        planes: uint8x16x4_t,
+    }
+
+    // The K4 and V4 scanners retain a transposed codebook. Each table holds
+    // one byte of all 16 floats. Nibbles index each plane directly, avoiding
+    // four-byte index replication and four-register TBLs in the row loops.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn four_bit_tables(centroids: &[f32; 16]) -> FourBitTables {
+        // SAFETY: sixteen initialized f32s provide all 64 bytes read by LD4.
+        let planes = unsafe { vld4q_u8(centroids.as_ptr().cast()) };
+        FourBitTables { planes }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn lookup_4bit_16(codes: uint8x16_t, tables: FourBitTables) -> [float32x4_t; 4] {
+        let bytes0 = vqtbl1q_u8(tables.planes.0, codes);
+        let bytes1 = vqtbl1q_u8(tables.planes.1, codes);
+        let bytes2 = vqtbl1q_u8(tables.planes.2, codes);
+        let bytes3 = vqtbl1q_u8(tables.planes.3, codes);
+        let low0 = vreinterpretq_u16_u8(vzip1q_u8(bytes0, bytes1));
+        let high0 = vreinterpretq_u16_u8(vzip1q_u8(bytes2, bytes3));
+        let low1 = vreinterpretq_u16_u8(vzip2q_u8(bytes0, bytes1));
+        let high1 = vreinterpretq_u16_u8(vzip2q_u8(bytes2, bytes3));
+        [
+            vreinterpretq_f32_u8(vreinterpretq_u8_u16(vzip1q_u16(low0, high0))),
+            vreinterpretq_f32_u8(vreinterpretq_u8_u16(vzip2q_u16(low0, high0))),
+            vreinterpretq_f32_u8(vreinterpretq_u8_u16(vzip1q_u16(low1, high1))),
+            vreinterpretq_f32_u8(vreinterpretq_u8_u16(vzip2q_u16(low1, high1))),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn lookup_4bit_32(chunk: &[u8; 16], tables: FourBitTables) -> [float32x4_t; 8] {
+        // SAFETY: the fixed-size input contains a full unaligned vector.
+        let packed = unsafe { vld1q_u8(chunk.as_ptr()) };
+        let low = vandq_u8(packed, vdupq_n_u8(15));
+        let high = vshrq_n_u8::<4>(packed);
+        let first = lookup_4bit_16(vzip1q_u8(low, high), tables);
+        let second = lookup_4bit_16(vzip2q_u8(low, high), tables);
+        [
+            first[0], first[1], first[2], first[3], second[0], second[1], second[2], second[3],
+        ]
     }
 
     #[derive(Clone, Copy)]
@@ -3294,11 +3336,7 @@ mod native {
         centroids: &[f32; 16],
     ) -> (Option<FourBitTables>, Option<ThreeBitTables>) {
         let offsets = tile_offsets();
-        let tables4 = (BITS == 4).then(|| FourBitTables {
-            table: codebook_bytes(centroids),
-            mask_3c: vdupq_n_u8(0x3c),
-            offsets,
-        });
+        let tables4 = (BITS == 4).then(|| four_bit_tables(centroids));
         let tables3 = (BITS == 3).then(|| ThreeBitTables {
             table: codebook_bytes_3(centroids),
             mask_1c: vdupq_n_u8(0x1c),
@@ -3488,36 +3526,13 @@ mod native {
         let mut low_sums = [[vdupq_n_f64(0.0); H]; R];
         let mut high_sums = [[vdupq_n_f64(0.0); H]; R];
         for chunk_idx in 0..8 {
-            let byte_off = chunk_idx * 16;
             let tile_base = chunk_idx * 8;
             for r in 0..R {
-                // SAFETY: caller ensures every row in `rows` has 128 bytes (`byte_off + 16 <= 128`).
-                let packed_bytes = unsafe { vld1q_u8(rows[r][byte_off..].as_ptr()) };
-                let low_codes = vandq_u8(vshlq_n_u8::<2>(packed_bytes), tables.mask_3c);
-                let high_codes = vandq_u8(vshrq_n_u8::<2>(packed_bytes), tables.mask_3c);
-                let first_16 = expand_4bit_16(
-                    vzip1q_u8(low_codes, high_codes),
-                    tables.table,
-                    tables.offsets,
-                );
-                for (tile_idx, values) in first_16.into_iter().enumerate() {
+                let chunk = &rows[r].as_chunks::<16>().0[chunk_idx];
+                for (tile_idx, values) in lookup_4bit_32(chunk, tables).into_iter().enumerate() {
                     dot_tile_widened(
                         values,
                         &widened[tile_base + tile_idx],
-                        head_start,
-                        &mut low_sums[r],
-                        &mut high_sums[r],
-                    );
-                }
-                let second_16 = expand_4bit_16(
-                    vzip2q_u8(low_codes, high_codes),
-                    tables.table,
-                    tables.offsets,
-                );
-                for (tile_idx, values) in second_16.into_iter().enumerate() {
-                    dot_tile_widened(
-                        values,
-                        &widened[tile_base + 4 + tile_idx],
                         head_start,
                         &mut low_sums[r],
                         &mut high_sums[r],
@@ -3671,37 +3686,9 @@ mod native {
             let Some(tables) = tables4 else {
                 return false;
             };
-            for chunk_idx in 0..8 {
-                let byte_off = chunk_idx * 16;
-                let tile_base = chunk_idx * 8;
-                // SAFETY: caller ensures `row` has 128 bytes (`byte_off + 16 <= 128`).
-                let packed_bytes = unsafe { vld1q_u8(row[byte_off..].as_ptr()) };
-                let low_codes = vandq_u8(vshlq_n_u8::<2>(packed_bytes), tables.mask_3c);
-                let high_codes = vandq_u8(vshrq_n_u8::<2>(packed_bytes), tables.mask_3c);
-                let first_16 = expand_4bit_16(
-                    vzip1q_u8(low_codes, high_codes),
-                    tables.table,
-                    tables.offsets,
-                );
-                for (tile_idx, values) in first_16.into_iter().enumerate() {
-                    let tile = tile_base + tile_idx;
-                    dot_tile_widened_pair(
-                        values,
-                        &widened0[tile],
-                        &widened1[tile],
-                        &mut low0,
-                        &mut high0,
-                        &mut low1,
-                        &mut high1,
-                    );
-                }
-                let second_16 = expand_4bit_16(
-                    vzip2q_u8(low_codes, high_codes),
-                    tables.table,
-                    tables.offsets,
-                );
-                for (tile_idx, values) in second_16.into_iter().enumerate() {
-                    let tile = tile_base + 4 + tile_idx;
+            for (chunk_idx, chunk) in row.as_chunks::<16>().0.iter().take(8).enumerate() {
+                for (tile_idx, values) in lookup_4bit_32(chunk, tables).into_iter().enumerate() {
+                    let tile = chunk_idx * 8 + tile_idx;
                     dot_tile_widened_pair(
                         values,
                         &widened0[tile],
@@ -3754,29 +3741,13 @@ mod native {
             let Some(tables) = tables4 else {
                 return false;
             };
-            for chunk_idx in 0..8 {
-                let byte_off = chunk_idx * 16;
-                let tile_base = chunk_idx * 8;
-                // SAFETY: caller ensures `row` has 128 bytes (`byte_off + 16 <= 128`).
-                let packed_bytes = unsafe { vld1q_u8(row[byte_off..].as_ptr()) };
-                let low_codes = vandq_u8(vshlq_n_u8::<2>(packed_bytes), tables.mask_3c);
-                let high_codes = vandq_u8(vshrq_n_u8::<2>(packed_bytes), tables.mask_3c);
-                let first_16 = expand_4bit_16(
-                    vzip1q_u8(low_codes, high_codes),
-                    tables.table,
-                    tables.offsets,
-                );
-                for (tile_idx, values) in first_16.into_iter().enumerate() {
-                    decoded[tile_base + tile_idx] = values;
-                }
-                let second_16 = expand_4bit_16(
-                    vzip2q_u8(low_codes, high_codes),
-                    tables.table,
-                    tables.offsets,
-                );
-                for (tile_idx, values) in second_16.into_iter().enumerate() {
-                    decoded[tile_base + 4 + tile_idx] = values;
-                }
+            for (chunk, target) in row
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .zip(decoded.as_chunks_mut::<8>().0)
+            {
+                *target = lookup_4bit_32(chunk, tables);
             }
         } else {
             let Some(tables) = tables3 else {
@@ -4155,7 +4126,7 @@ mod native {
             let t4 = tables4?;
             for (row, dst) in rows.iter().zip(out.iter_mut()) {
                 let chunk: &[u8; 16] = row.get(byte_off..byte_off + 16)?.try_into().ok()?;
-                let tiles = unpack_4bit_32(chunk, t4.table, t4.mask_3c, t4.offsets);
+                let tiles = lookup_4bit_32(chunk, t4);
                 for (dst_tile, v) in dst.iter_mut().zip(tiles) {
                     *dst_tile = [vcvt_f64_f32(vget_low_f32(v)), vcvt_high_f64_f32(v)];
                 }
@@ -5377,20 +5348,10 @@ mod native {
     fn unpack_4bit_8(bytes: &[u8], tables: FourBitTables) -> [float32x4_t; 2] {
         let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let packed = vreinterpretq_u8_u32(vdupq_n_u32(word));
-        let low_codes = vandq_u8(vshlq_n_u8::<2>(packed), tables.mask_3c);
-        let high_codes = vandq_u8(vshrq_n_u8::<2>(packed), tables.mask_3c);
-        let interleaved = vzip1q_u8(low_codes, high_codes);
-        let dup = vzip1q_u8(interleaved, interleaved);
-        [
-            vreinterpretq_f32_u8(vqtbl4q_u8(
-                tables.table,
-                vorrq_u8(vzip1q_u8(dup, dup), tables.offsets),
-            )),
-            vreinterpretq_f32_u8(vqtbl4q_u8(
-                tables.table,
-                vorrq_u8(vzip2q_u8(dup, dup), tables.offsets),
-            )),
-        ]
+        let low = vandq_u8(packed, vdupq_n_u8(15));
+        let high = vshrq_n_u8::<4>(packed);
+        let values = lookup_4bit_16(vzip1q_u8(low, high), tables);
+        [values[0], values[1]]
     }
 
     #[inline]
@@ -5400,13 +5361,9 @@ mod native {
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]);
         let packed = vreinterpretq_u8_u64(vdupq_n_u64(word));
-        let low_codes = vandq_u8(vshlq_n_u8::<2>(packed), tables.mask_3c);
-        let high_codes = vandq_u8(vshrq_n_u8::<2>(packed), tables.mask_3c);
-        expand_4bit_16(
-            vzip1q_u8(low_codes, high_codes),
-            tables.table,
-            tables.offsets,
-        )
+        let low = vandq_u8(packed, vdupq_n_u8(15));
+        let high = vshrq_n_u8::<4>(packed);
+        lookup_4bit_16(vzip1q_u8(low, high), tables)
     }
 
     #[inline]
@@ -5653,11 +5610,7 @@ mod native {
         centroids: &[f32; 16],
     ) -> (Option<FourBitTables>, Option<ThreeBitStripTables>) {
         let offsets = tile_offsets();
-        let tables4 = (BITS == 4).then(|| FourBitTables {
-            table: codebook_bytes(centroids),
-            mask_3c: vdupq_n_u8(0x3c),
-            offsets,
-        });
+        let tables4 = (BITS == 4).then(|| four_bit_tables(centroids));
         let tables3 = (BITS == 3).then(|| ThreeBitStripTables {
             table: codebook_bytes_3(centroids),
             // SAFETY: THREE_BIT_UNPACK_SHIFTS_LO is a static 4-element initialized array.
@@ -6325,8 +6278,8 @@ mod native {
     }
 
     #[target_feature(enable = "neon")]
-    fn accumulate_pair_unpacked_strip_heads<const G: usize, const H: usize>(
-        unpacked: &[[float32x4_t; 2]],
+    fn accumulate_pair_strip_heads<const G: usize, const H: usize>(
+        unpacked: impl Iterator<Item = Option<[float32x4_t; 2]>>,
         weighted0: &[[f32; G]],
         weighted1: &[[f32; G]],
         chan_base: usize,
@@ -6347,7 +6300,10 @@ mod native {
                 unsafe { vld1q_f32(outputs[1][head_start + h][chan_base + t * 4..].as_ptr()) }
             })
         });
-        for (tiles, (w0, w1)) in unpacked.iter().zip(weighted0.iter().zip(weighted1.iter())) {
+        for (tiles, (w0, w1)) in unpacked.zip(weighted0.iter().zip(weighted1)) {
+            let Some(tiles) = tiles else {
+                return false;
+            };
             for h in 0..H {
                 let s0_vec = vdupq_n_f32(w0[head_start + h]);
                 acc0[h][0] = vaddq_f32(acc0[h][0], vmulq_f32(s0_vec, tiles[0]));
@@ -6399,7 +6355,7 @@ mod native {
         active_w0: &[[f32; G]],
         active_w1: &[[f32; G]],
         tables: (Option<FourBitTables>, Option<ThreeBitStripTables>),
-        active_unpacked: &mut [[float32x4_t; 2]],
+        strip_buffer: &mut [[float32x4_t; 2]],
         outputs: &mut [[[f32; DIMENSION]; G]; 2],
     ) -> bool {
         const TILES: usize = 2;
@@ -6414,17 +6370,29 @@ mod native {
         for strip in 0..strips {
             let chan_base = strip * strip_chans;
             let byte_off = strip * strip_bytes;
-            for (i, (&offset, dst)) in active_offsets
-                .iter()
-                .zip(active_unpacked.iter_mut())
-                .enumerate()
-            {
+            let decoded = active_offsets.iter().enumerate().map(|(i, &offset)| {
                 if let Some(next) = active_offsets.get(i + 2) {
                     prefetch_l1(packed_rows[next + byte_off..].as_ptr());
                 }
                 let row_off = offset + byte_off;
                 let slice = &packed_rows[row_off..row_off + strip_bytes];
-                let Some(tiles) = unpack_strip_tiles::<BITS, TILES>(slice, tables4, tables3) else {
+                unpack_strip_tiles::<BITS, TILES>(slice, tables4, tables3)
+            });
+            // One head block consumes the strip just once. Stream directly
+            // into both tokens' sums, retaining the two binary32 roundings.
+            if G <= 3 {
+                if !accumulate_pair_strip_heads::<G, G>(
+                    decoded, active_w0, active_w1, chan_base, 0, outputs,
+                ) {
+                    return false;
+                }
+                continue;
+            }
+            // Larger groups still decode once and reuse the strip for each
+            // subsequent head block.
+            let active_unpacked = &mut strip_buffer[..active_offsets.len()];
+            for (tiles, dst) in decoded.zip(active_unpacked.iter_mut()) {
+                let Some(tiles) = tiles else {
                     return false;
                 };
                 *dst = tiles;
@@ -6433,24 +6401,24 @@ mod native {
             while head_start < G {
                 let step = (G - head_start).min(3);
                 let ok = match step {
-                    1 => accumulate_pair_unpacked_strip_heads::<G, 1>(
-                        active_unpacked,
+                    1 => accumulate_pair_strip_heads::<G, 1>(
+                        active_unpacked.iter().copied().map(Some),
                         active_w0,
                         active_w1,
                         chan_base,
                         head_start,
                         outputs,
                     ),
-                    2 => accumulate_pair_unpacked_strip_heads::<G, 2>(
-                        active_unpacked,
+                    2 => accumulate_pair_strip_heads::<G, 2>(
+                        active_unpacked.iter().copied().map(Some),
                         active_w0,
                         active_w1,
                         chan_base,
                         head_start,
                         outputs,
                     ),
-                    _ => accumulate_pair_unpacked_strip_heads::<G, 3>(
-                        active_unpacked,
+                    _ => accumulate_pair_strip_heads::<G, 3>(
+                        active_unpacked.iter().copied().map(Some),
                         active_w0,
                         active_w1,
                         chan_base,
@@ -6482,7 +6450,13 @@ mod native {
         let mut weighted0 = [[0.0_f32; G]; ROWS];
         let mut weighted1 = [[0.0_f32; G]; ROWS];
         let mut active_offsets = [0_usize; ROWS];
-        let mut unpacked = [[vdupq_n_f32(0.0); TILES]; ROWS];
+        let mut storage;
+        let strip_buffer: &mut [_] = if G <= 3 {
+            &mut []
+        } else {
+            storage = [[vdupq_n_f32(0.0); TILES]; ROWS];
+            &mut storage
+        };
         let mut token = 0_usize;
         for &span in spans {
             if span.rows == 0 {
@@ -6527,7 +6501,7 @@ mod native {
                     &weighted0[..active_count],
                     &weighted1[..active_count],
                     tables,
-                    &mut unpacked[..active_count],
+                    strip_buffer,
                     outputs,
                 ) {
                     return false;
@@ -7638,6 +7612,34 @@ mod native {
     }
 
     #[target_feature(enable = "neon")]
+    fn butterfly_sixteen(
+        chunk: &[f32; 16],
+        signs: Option<&[bool; 16]>,
+        indices: [uint8x16_t; 4],
+    ) -> [float32x4_t; 4] {
+        // SAFETY: four-way load reads exactly the sixteen initialized values.
+        let input = unsafe { vld4q_f32(chunk.as_ptr()) };
+        let mut lanes = [input.0, input.1, input.2, input.3];
+        if let Some(signs) = signs {
+            lanes = apply_deinterleaved_signs(lanes, signs, indices);
+        }
+        // Half-widths 1 and 2 run across the four interleaved columns.
+        // Transpose their results to contiguous rows in registers, preserving
+        // the original input order for the half-width-4 and -8 butterflies.
+        let [a, b, c, d] = butterfly_four(lanes);
+        let even_low = vzip1q_f32(a, c);
+        let odd_low = vzip1q_f32(b, d);
+        let even_high = vzip2q_f32(a, c);
+        let odd_high = vzip2q_f32(b, d);
+        butterfly_four([
+            vzip1q_f32(even_low, odd_low),
+            vzip2q_f32(even_low, odd_low),
+            vzip1q_f32(even_high, odd_high),
+            vzip2q_f32(even_high, odd_high),
+        ])
+    }
+
+    #[target_feature(enable = "neon")]
     fn signed_hadamard_neon(
         values: &mut [f32; DIMENSION],
         signs: Option<&[bool; DIMENSION]>,
@@ -7646,34 +7648,18 @@ mod native {
             // SAFETY: each constant index row contains sixteen readable bytes.
             unsafe { vld1q_u8(row.as_ptr()) }
         });
-        // Deinterleaving places the same coordinate from four independent
-        // four-value blocks in each vector. Preserve the first two butterfly
-        // stages in registers, with exactly their original add/subtract order.
-        for (block, chunk) in values.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            // SAFETY: the unique chunk contains sixteen initialized values;
-            // the four-way unaligned load reads exactly those coordinates.
-            let input = unsafe { vld4q_f32(chunk.as_ptr()) };
-            let mut lanes = [input.0, input.1, input.2, input.3];
-            if let Some(signs) = signs {
-                lanes =
-                    apply_deinterleaved_signs(lanes, &signs.as_chunks::<16>().0[block], indices);
-            }
-            let [a, b, c, d] = butterfly_four(lanes);
-            // SAFETY: the same unique sixteen-value chunk admits all four
-            // interleaved result vectors, restoring the original row order.
-            unsafe { vst4q_f32(chunk.as_mut_ptr(), float32x4x4_t(a, b, c, d)) };
-        }
-        // Half-widths 4, 8, 16 and 32 are local to a 64-coordinate tile.
-        // Run the first pair along each row of four vectors, then the second
-        // pair down each column. Only the completed tile goes back to memory.
-        for tile in values.as_chunks_mut::<64>().0 {
+        // Half-widths 1 through 32 are local to each 64-coordinate tile.
+        // Keep four complete 16-point transforms until the next two stages
+        // combine their columns. Write only the completed tile to the row.
+        let masks = signs.map(|row| row.as_chunks::<16>().0);
+        for (block, tile) in values.as_chunks_mut::<64>().0.iter_mut().enumerate() {
             let (rows, _) = tile.as_chunks_mut::<16>();
             let intermediate: [[float32x4_t; 4]; 4] = std::array::from_fn(|row| {
-                let (vectors, _) = rows[row].as_chunks::<4>();
-                butterfly_four(std::array::from_fn(|column| {
-                    // SAFETY: the selected vector contains four initialized f32s.
-                    unsafe { vld1q_f32(vectors[column].as_ptr()) }
-                }))
+                butterfly_sixteen(
+                    &rows[row],
+                    masks.map(|mask| &mask[block * 4 + row]),
+                    indices,
+                )
             });
             for column in 0..4 {
                 let outputs = butterfly_four(intermediate.map(|row| row[column]));
@@ -7687,9 +7673,9 @@ mod native {
         // Feed the half-width-64 sums and differences straight into half-width
         // 128, keeping the original rounding before normalization and storage.
         let normalization = vdupq_n_f32(0.0625);
-        let magnitude = vdupq_n_u32(0x7fff_ffff);
-        let infinity = vdupq_n_u32(0x7f80_0000);
-        let mut finite = vdupq_n_u32(u32::MAX);
+        // Drop the sign and compare the largest shifted magnitude once.
+        // Both infinities and every NaN payload sort at or above 0xff00_0000.
+        let mut maximum = vdupq_n_u32(0);
         let (left, right) = values.split_at_mut(DIMENSION / 2);
         let (a, b) = left.split_at_mut(DIMENSION / 4);
         let (c, d) = right.split_at_mut(DIMENSION / 4);
@@ -7712,17 +7698,18 @@ mod native {
             ] {
                 let sum = vmulq_f32(vaddq_f32(left, right), normalization);
                 let difference = vmulq_f32(vsubq_f32(left, right), normalization);
-                let sum_magnitude = vandq_u32(vreinterpretq_u32_f32(sum), magnitude);
-                let difference_magnitude = vandq_u32(vreinterpretq_u32_f32(difference), magnitude);
-                finite = vandq_u32(finite, vcltq_u32(sum_magnitude, infinity));
-                finite = vandq_u32(finite, vcltq_u32(difference_magnitude, infinity));
+                let magnitudes = vmaxq_u32(
+                    vshlq_n_u32::<1>(vreinterpretq_u32_f32(sum)),
+                    vshlq_n_u32::<1>(vreinterpretq_u32_f32(difference)),
+                );
+                maximum = vmaxq_u32(maximum, magnitudes);
                 // SAFETY: low is an exclusive four-value output chunk.
                 unsafe { vst1q_f32(low.as_mut_ptr(), sum) };
                 // SAFETY: high covers four values in a disjoint quarter.
                 unsafe { vst1q_f32(high.as_mut_ptr(), difference) };
             }
         }
-        vminvq_u32(finite) != 0
+        vmaxvq_u32(maximum) < 0xff00_0000
     }
 
     #[cfg(test)]
@@ -7785,6 +7772,47 @@ mod native {
                     super::dot_group_pair_second_cached(packed, bits, &cache).map(f64::to_bits),
                     expected.1.map(f64::to_bits),
                 );
+            }
+        }
+
+        #[test]
+        fn four_bit_scan_planes_preserve_all_byte_pairs_and_strip_widths() {
+            if !std::arch::is_aarch64_feature_detected!("neon") {
+                return;
+            }
+            let centroids: [f32; 16] = std::array::from_fn(|index| {
+                let code = index.to_le_bytes()[0];
+                f32::from_le_bytes([code, code ^ 0xa5, code ^ 0x5a, code ^ 0x90])
+            });
+            // SAFETY: detected NEON and supplied all sixteen centroids.
+            let tables = unsafe { super::four_bit_tables(&centroids) };
+            for seed in 0..=u8::MAX {
+                let bytes: [u8; 16] = std::array::from_fn(|index| {
+                    seed.wrapping_add(index.to_le_bytes()[0].wrapping_mul(37))
+                });
+                // SAFETY: detected NEON and supplied the full 16-byte chunk.
+                let tiles = unsafe { super::lookup_4bit_32(&bytes, tables) };
+                for (index, &tile) in tiles.iter().enumerate() {
+                    let mut decoded = [0.0_f32; 4];
+                    // SAFETY: the destination has room for four f32 lanes.
+                    unsafe { super::vst1q_f32(decoded.as_mut_ptr(), tile) };
+                    for (lane, value) in decoded.iter().enumerate() {
+                        let byte = bytes[index * 2 + lane / 2];
+                        let code = (byte >> (4 * (lane % 2))) & 15;
+                        assert_eq!(value.to_bits(), centroids[usize::from(code)].to_bits());
+                    }
+                    let mut strip = [0.0_f32; 4];
+                    // SAFETY: each of the four offsets leaves at least four bytes.
+                    let narrow = unsafe { super::unpack_4bit_8(&bytes[index / 2 * 4..], tables) };
+                    // SAFETY: the destination has room for four f32 lanes.
+                    unsafe { super::vst1q_f32(strip.as_mut_ptr(), narrow[index % 2]) };
+                    assert_eq!(strip.map(f32::to_bits), decoded.map(f32::to_bits));
+                    // SAFETY: each of the two offsets leaves at least eight bytes.
+                    let wide = unsafe { super::unpack_4bit_16(&bytes[index / 4 * 8..], tables) };
+                    // SAFETY: the destination has room for four f32 lanes.
+                    unsafe { super::vst1q_f32(strip.as_mut_ptr(), wide[index % 4]) };
+                    assert_eq!(strip.map(f32::to_bits), decoded.map(f32::to_bits));
+                }
             }
         }
 

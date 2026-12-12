@@ -343,3 +343,43 @@ fn x1_provisional_temporal_gdn_rejects_late_overflow_and_retries_dirty_delta() -
     }
     Ok(())
 }
+
+#[test]
+fn x1_provisional_temporal_gdn_remembers_transient_query_overflow() -> Result<()> {
+    for width in [128, 256] {
+        let zeros = vec![0.0; width];
+        let mut query = zeros.clone();
+        query[width - 1] = 2.0;
+        let token = ChunkTokenInput {
+            key: &zeros,
+            query: &zeros,
+            value: &zeros,
+            decay: 1.0,
+            beta: 0.0,
+        };
+        let mut tokens = [token; 4];
+        tokens[1].query = &query;
+        tokens[2].decay = 0.0;
+
+        // Only the middle query overflows. Subsequent dots and the entire
+        // final matrix are finite, so checking the last pass cannot catch it.
+        for row in [14, 15] {
+            let mut previous = vec![0.0; width * width];
+            previous[(row + 1) * width - 1] = f32::MAX;
+            let mut state = vec![f32::NAN; previous.len()];
+            let mut output = vec![f32::NAN; tokens.len() * width];
+            if let Some(result) =
+                try_step_head_tokens_provisional(&previous, &mut state, &tokens, 0.125, &mut output)
+            {
+                let error = result
+                    .err()
+                    .ok_or_else(|| invalid("transient GDN query overflow was accepted"))?;
+                let expected = legacy_head(&previous, &mut state, &tokens, 0.125, &mut output)
+                    .err()
+                    .ok_or_else(|| invalid("defensive query overflow was accepted"))?;
+                assert_eq!(error.to_string(), expected.to_string());
+            }
+        }
+    }
+    Ok(())
+}

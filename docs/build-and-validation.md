@@ -500,7 +500,12 @@ for authorization and hosted execution limits.
 Each successful bundle job emits a distinct artifact ID and its producing
 attempt. A publication rerun uses those original outputs to fetch only that
 archive and checks both receipts against its operation, run and attempt.
-If that artifact expires, rerun the bundle job for the same operation.
+If the archive expires before any bytes have been published, rerun the bundle
+job for the same operation. Publication reuses an exact prerelease and fills
+missing assets only when all existing names, sizes and digests agree. It
+checks the complete inventory before promoting a recovered draft. A changed
+asset, final release or uncertain lookup stops publication. Recover partial
+uploads with the original artifact because rebuilding can change archive bytes.
 
 Foundation's independent source-package matrix verifies normalized archives and
 external scalar/default/parallel-row consumers on Windows ARM64, Windows x64 and

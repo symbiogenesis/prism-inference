@@ -330,6 +330,9 @@ jobs:
     needs: [checks, bundle]
     if: github.ref == 'refs/heads/main' && inputs.publish_release != false
     runs-on: ubuntu-24.04
+    concurrency:
+      group: prism-publication-${{ needs.bundle.outputs.version }}
+      cancel-in-progress: false
     permissions:
       contents: write
       actions: read
@@ -445,28 +448,65 @@ jobs:
           $lockPath = Join-Path $env:BUNDLE_DIR "$stem.lock.json"
           $lock | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $lockPath -Encoding utf8NoBOM
 
-          $existingTag = $null
-          $tagOutput = (& gh api "repos/$($env:GITHUB_REPOSITORY)/git/ref/tags/$tag" --jq '.object.sha' 2>$null)
-          if ($LASTEXITCODE -eq 0 -and $tagOutput) {
-            $existingTag = ($tagOutput | Out-String).Trim()
-            if ($existingTag -cne $env:EXPECTED_REVISION) {
-              throw "Existing GitHub tag $tag points to $existingTag instead of $($env:EXPECTED_REVISION)."
+          # Only successful, complete catalog reads can establish absence. Release
+          # listings include drafts for this contents-write job.
+          $PSNativeCommandUseErrorActionPreference = $true
+          $repository = "repos/$env:GITHUB_REPOSITORY"
+          $files = @(Get-Item -LiteralPath $zipPath, $receiptPath, $lockPath)
+          function Get-PrismCollection([string]$Endpoint) {
+            $pages = & gh api --paginate --slurp "$repository/$Endpoint" | Out-String | ConvertFrom-Json -NoEnumerate
+            if ($pages -isnot [array] -or $pages.Count -eq 0) { throw "Incomplete API result for $Endpoint." }
+            foreach ($page in $pages) {
+              if ($page -isnot [array]) { throw "Invalid API page for $Endpoint." }
+              $page
             }
           }
+          function Get-PrismPublication {
+            $refs = @(Get-PrismCollection "git/matching-refs/tags/$tag" | Where-Object { $_.ref -ceq "refs/tags/$tag" })
+            if ($refs.Count -gt 1 -or ($refs.Count -eq 1 -and
+                ($refs[0].object.type -cne 'commit' -or $refs[0].object.sha -cne $env:EXPECTED_REVISION))) {
+              throw "Tag $tag does not identify the exact reviewed commit."
+            }
+            $releases = @(Get-PrismCollection 'releases?per_page=100' | Where-Object { $_.tag_name -ceq $tag })
+            if ($releases.Count -eq 0) { return }
+            $release = $releases[0]
+            if ($releases.Count -ne 1 -or $release.id -isnot [long] -or $release.id -le 0 -or
+                $release.prerelease -isnot [bool] -or -not $release.prerelease -or $release.draft -isnot [bool] -or
+                $release.target_commitish -cne $env:EXPECTED_REVISION -or (-not $release.draft -and $refs.Count -ne 1) -or
+                $release.assets -isnot [array]) {
+              throw "Refusing an ambiguous, finalized or mismatched release for $tag."
+            }
+            $pending = [Collections.Generic.Dictionary[string,IO.FileInfo]]::new([StringComparer]::Ordinal)
+            foreach ($file in $files) { $pending.Add($file.Name, $file) }
+            foreach ($asset in $release.assets) {
+              if (-not $pending.ContainsKey($asset.name)) { throw "Unexpected or repeated asset on $tag." }
+              $file = $pending[$asset.name]
+              $digest = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($asset.state -cne 'uploaded' -or $asset.size -ne $file.Length -or $asset.digest -cne "sha256:$digest") {
+                throw "Refusing to replace a different or incomplete $($file.Name) on $tag."
+              }
+              [void]$pending.Remove($file.Name)
+            }
+            [pscustomobject]@{ Id = $release.id; Draft = $release.draft; Missing = @($pending.Values | ForEach-Object FullName) }
+          }
 
-          $releaseJson = (& gh release view $tag --repo $env:GITHUB_REPOSITORY --json isPrerelease 2>$null)
-          if ($LASTEXITCODE -eq 0 -and $releaseJson) {
-            $releaseInfo = $releaseJson | ConvertFrom-Json
-            if (-not $releaseInfo.isPrerelease) {
-              throw "Refusing to modify existing finalized release $tag."
-            }
-            & gh release upload $tag $zipPath $receiptPath $lockPath --repo $env:GITHUB_REPOSITORY --clobber
-            if ($LASTEXITCODE -ne 0) {
-              throw "Failed to upload assets to existing prerelease $tag."
-            }
-          } else {
+          $state = Get-PrismPublication
+          if ($null -eq $state) {
             & gh release create $tag $zipPath $receiptPath $lockPath --repo $env:GITHUB_REPOSITORY --prerelease --target $env:EXPECTED_REVISION --title "Prism inference $tag" --notes "Hosted foundation bundle release for Prism inference $tag ($($env:EXPECTED_REVISION))."
-            if ($LASTEXITCODE -ne 0) {
-              throw "Failed to create prerelease $tag."
+            $state = Get-PrismPublication
+          } elseif ($state.Missing.Count) {
+            $releaseId = $state.Id
+            $missing = $state.Missing
+            & gh release upload $tag @missing --repo $env:GITHUB_REPOSITORY
+            $state = Get-PrismPublication
+            if ($null -eq $state -or $state.Id -ne $releaseId) { throw "Release changed during upload for $tag." }
+          }
+          if ($null -eq $state -or $state.Missing.Count) { throw "Incomplete prerelease for $tag." }
+          if ($state.Draft) {
+            $releaseId = $state.Id
+            & gh api --method PATCH "$repository/releases/$releaseId" --field draft=false --silent
+            $state = Get-PrismPublication
+            if ($null -eq $state -or $state.Id -ne $releaseId -or $state.Draft -or $state.Missing.Count) {
+              throw "Could not confirm publication of $tag."
             }
           }

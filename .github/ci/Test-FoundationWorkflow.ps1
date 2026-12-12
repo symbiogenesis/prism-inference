@@ -160,6 +160,15 @@ Assert-ContainsText $download @(
 )
 Assert-OmitsText $download @('pattern:', 'name:')
 
+Assert-ContainsText $publisher @(
+    'group: prism-publication-${{ needs.bundle.outputs.version }}',
+    '$PSNativeCommandUseErrorActionPreference = $true', 'gh api --paginate --slurp',
+    'Get-PrismCollection "git/matching-refs/tags/$tag"', 'Get-PrismCollection ''releases?per_page=100''',
+    '$release.target_commitish -cne $env:EXPECTED_REVISION', '$asset.digest -cne "sha256:$digest"',
+    '$asset.size -ne $file.Length', 'gh release upload $tag @missing', '$state.Id -ne $releaseId'
+)
+Assert-OmitsText $publisher @('--clobber', 'gh release delete', '2>$null')
+
 Assert-ContainsText $cross @(
     'runs-on: ubuntu-24.04', 'CARGO_BUILD_TARGET: aarch64-pc-windows-msvc', 'id: rust',
     'rustup target add --toolchain $toolchain aarch64-pc-windows-msvc',

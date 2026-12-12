@@ -2736,14 +2736,9 @@ fn accumulate_pq2_half_4x4_i8mm(
     acc: &mut [int32x4_t; 4],
 ) {
     let plane_base = half * 4;
+    let paired = pair_pq2_half(raw_rows);
     for plane in 0..4 {
-        let w0 = unpack_pq2_plane_s8(raw_rows[0], plane, mask);
-        let w1 = unpack_pq2_plane_s8(raw_rows[1], plane, mask);
-        let w2 = unpack_pq2_plane_s8(raw_rows[2], plane, mask);
-        let w3 = unpack_pq2_plane_s8(raw_rows[3], plane, mask);
-        let (w01_lo, w01_hi) = pair_s8_lo_hi(w0, w1);
-        let (w23_lo, w23_hi) = pair_s8_lo_hi(w2, w3);
-
+        let (w01_lo, w01_hi, w23_lo, w23_hi) = unpack_pq2_paired_plane(paired, plane, mask);
         let chunk = plane_base + plane;
         let a0 = plane_s8x16(planes[0], chunk);
         let a1 = plane_s8x16(planes[1], chunk);
@@ -2782,31 +2777,46 @@ fn dot_pq2_4x4_stream_i8mm(
 
 #[inline]
 #[target_feature(enable = "neon")]
+// Pair the packed eight-byte segments once per half. Each two-bit extraction
+// acts independently on every byte, so all four planes share this permutation
+// and already have the row order consumed by SMMLA.
+fn pair_pq2_half(raw_rows: [uint8x16_t; 4]) -> [uint8x16_t; 4] {
+    use core::arch::aarch64::{vget_high_u8, vget_low_u8};
+    let [a, b, c, d] = raw_rows;
+    [
+        vcombine_u8(vget_low_u8(a), vget_low_u8(b)),
+        vcombine_u8(vget_high_u8(a), vget_high_u8(b)),
+        vcombine_u8(vget_low_u8(c), vget_low_u8(d)),
+        vcombine_u8(vget_high_u8(c), vget_high_u8(d)),
+    ]
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
 fn unpack_pq2_paired_plane(
-    raw_rows: [uint8x16_t; 4],
+    paired: [uint8x16_t; 4],
     plane: usize,
     mask: uint8x16_t,
 ) -> (int8x16_t, int8x16_t, int8x16_t, int8x16_t) {
-    let w0 = unpack_pq2_plane_s8(raw_rows[0], plane, mask);
-    let w1 = unpack_pq2_plane_s8(raw_rows[1], plane, mask);
-    let w2 = unpack_pq2_plane_s8(raw_rows[2], plane, mask);
-    let w3 = unpack_pq2_plane_s8(raw_rows[3], plane, mask);
-    let (w01_lo, w01_hi) = pair_s8_lo_hi(w0, w1);
-    let (w23_lo, w23_hi) = pair_s8_lo_hi(w2, w3);
-    (w01_lo, w01_hi, w23_lo, w23_hi)
+    (
+        unpack_pq2_plane_s8(paired[0], plane, mask),
+        unpack_pq2_plane_s8(paired[1], plane, mask),
+        unpack_pq2_plane_s8(paired[2], plane, mask),
+        unpack_pq2_plane_s8(paired[3], plane, mask),
+    )
 }
-
 #[inline]
 #[target_feature(enable = "neon")]
 fn unpack_pq2_paired_half(
     raw_rows: [uint8x16_t; 4],
     mask: uint8x16_t,
 ) -> [(int8x16_t, int8x16_t, int8x16_t, int8x16_t); 4] {
+    let paired = pair_pq2_half(raw_rows);
     [
-        unpack_pq2_paired_plane(raw_rows, 0, mask),
-        unpack_pq2_paired_plane(raw_rows, 1, mask),
-        unpack_pq2_paired_plane(raw_rows, 2, mask),
-        unpack_pq2_paired_plane(raw_rows, 3, mask),
+        unpack_pq2_paired_plane(paired, 0, mask),
+        unpack_pq2_paired_plane(paired, 1, mask),
+        unpack_pq2_paired_plane(paired, 2, mask),
+        unpack_pq2_paired_plane(paired, 3, mask),
     ]
 }
 
@@ -3417,8 +3427,9 @@ fn accumulate_pq2_half_4x8_streaming_i8mm(
     acc_hi: &mut [int32x4_t; 4],
 ) {
     let plane_base = half * 4;
+    let paired = pair_pq2_half(raw_rows);
     for plane in 0..4 {
-        let (w01_lo, w01_hi, w23_lo, w23_hi) = unpack_pq2_paired_plane(raw_rows, plane, mask);
+        let (w01_lo, w01_hi, w23_lo, w23_hi) = unpack_pq2_paired_plane(paired, plane, mask);
         let chunk = plane_base + plane;
         let (a01_lo, a01_hi) =
             pair_s8_lo_hi(plane_s8x16(planes[0], chunk), plane_s8x16(planes[1], chunk));
@@ -3675,9 +3686,10 @@ fn unpack_pq2_8rows_block_i8mm(
                 load_u8x16(&blocks[2][2..].as_chunks::<16>().0[half]),
                 load_u8x16(&blocks[3][2..].as_chunks::<16>().0[half]),
             ];
+            let paired = pair_pq2_half(raw_rows);
             for plane in 0..4 {
                 let (w01_lo, w01_hi, w23_lo, w23_hi) =
-                    unpack_pq2_paired_plane(raw_rows, plane, mask);
+                    unpack_pq2_paired_plane(paired, plane, mask);
                 let slot = &mut out_weights[half * 4 + plane];
                 slot.0[rp_base] = w01_lo;
                 slot.0[rp_base + 1] = w23_lo;
@@ -3716,8 +3728,9 @@ fn unpack_pq2_4rows_block_i8mm(
             load_u8x16(&blocks[2][2..].as_chunks::<16>().0[half]),
             load_u8x16(&blocks[3][2..].as_chunks::<16>().0[half]),
         ];
+        let paired = pair_pq2_half(raw_rows);
         for plane in 0..4 {
-            let (w01_lo, w01_hi, w23_lo, w23_hi) = unpack_pq2_paired_plane(raw_rows, plane, mask);
+            let (w01_lo, w01_hi, w23_lo, w23_hi) = unpack_pq2_paired_plane(paired, plane, mask);
             let slot = &mut out_weights[half * 4 + plane];
             slot.0 = [w01_lo, w23_lo];
             slot.1 = [w01_hi, w23_hi];

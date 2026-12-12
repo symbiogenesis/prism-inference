@@ -1920,7 +1920,7 @@ mod tests {
         let storage = backing.as_ptr();
         logits[SwiftSampler::VOCABULARY - 1] = f32::NAN;
         assert!(super::select_wide_logits::<true>(&logits, 129, &[], &mut backing).is_err());
-        assert!(backing.is_empty());
+        assert_eq!(backing.len(), 0);
         assert_eq!(storage, backing.as_ptr());
         Ok(())
     }

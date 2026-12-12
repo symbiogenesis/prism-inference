@@ -1,8 +1,12 @@
 //! Two-row recurrent decode for the 128-column Bonsai state.
 
-use core::arch::aarch64::{float32x4_t, vdupq_n_f32, vfmaq_f32, vget_lane_f32, vmulq_n_f32};
+use core::arch::aarch64::{
+    float32x2_t, float32x4_t, vabsq_f32, vandq_u32, vcltq_f32, vcombine_f32, vdup_n_f32,
+    vdupq_lane_f32, vdupq_n_f32, vfmaq_f32, vget_low_f32, vminvq_u32, vmul_n_f32, vmulq_n_f32,
+    vsub_f32,
+};
 
-use super::{gdn_reduce_row_pair, load_f32x4_neon};
+use super::{gdn_reduce_row_pair, load_f32x2_dup_neon, load_f32x4_neon, store_f32x4_neon};
 
 type Block = [float32x4_t; 4];
 type RowPair = [Block; 2];
@@ -71,7 +75,7 @@ fn update_block(
 /// state may use this path, since its caller checks the completed query dots.
 #[inline]
 #[target_feature(enable = "neon")]
-pub(super) fn step_pair(
+fn step_pair(
     previous: [&[f32; 128]; 2],
     target: [&mut [f32; 128]; 2],
     key: &[f32; 128],
@@ -79,7 +83,7 @@ pub(super) fn step_pair(
     decay: f32,
     values: [f32; 2],
     beta: f32,
-) -> [f32; 2] {
+) -> float32x2_t {
     let [p0, p1] = previous.map(|row| row.as_chunks::<16>().0);
     let [s0, s1] = target.map(|row| row.as_chunks_mut::<16>().0);
     let keys = key.as_chunks::<16>().0;
@@ -99,10 +103,9 @@ pub(super) fn step_pair(
         block(index);
     }
     let dots = gdn_reduce_row_pair(sums[0], sums[1]);
-    let scales = [
-        vdupq_n_f32((values[0] - vget_lane_f32::<0>(dots)) * beta),
-        vdupq_n_f32((values[1] - vget_lane_f32::<1>(dots)) * beta),
-    ];
+    let values = vget_low_f32(load_f32x2_dup_neon(&values));
+    let scales = vmul_n_f32(vsub_f32(values, dots), beta);
+    let scales = [vdupq_lane_f32::<0>(scales), vdupq_lane_f32::<1>(scales)];
 
     let mut sums = zero;
     for (index, pair) in retained.into_iter().enumerate() {
@@ -129,6 +132,47 @@ pub(super) fn step_pair(
             [&mut s0[index], &mut s1[index]],
         );
     }
-    let dots = gdn_reduce_row_pair(sums[0], sums[1]);
-    [vget_lane_f32::<0>(dots), vget_lane_f32::<1>(dots)]
+    gdn_reduce_row_pair(sums[0], sums[1])
+}
+
+/// Only unpublished rows enter this helper. Keep all four result pairs
+/// packed through the one finite check at the eight-row publication boundary.
+#[inline]
+#[target_feature(enable = "neon")]
+pub(super) fn step_group(
+    previous: &[[f32; 128]; 8],
+    states: &mut [[f32; 128]; 8],
+    key: &[f32; 128],
+    query: &[f32; 128],
+    decay: f32,
+    values: [f32; 8],
+    beta: f32,
+) -> Option<[f32; 8]> {
+    let mut pairs = [vdup_n_f32(0.0); 4];
+    for ((([p0, p1], [s0, s1]), value), output) in previous
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(states.as_chunks_mut::<2>().0)
+        .zip(values.as_chunks::<2>().0)
+        .zip(&mut pairs)
+    {
+        *output = step_pair([p0, p1], [s0, s1], key, query, decay, *value, beta);
+    }
+
+    let low = vcombine_f32(pairs[0], pairs[1]);
+    let high = vcombine_f32(pairs[2], pairs[3]);
+    let limit = vdupq_n_f32(f32::INFINITY);
+    let finite = vandq_u32(
+        vcltq_f32(vabsq_f32(low), limit),
+        vcltq_f32(vabsq_f32(high), limit),
+    );
+    if vminvq_u32(finite) == 0 {
+        return None;
+    }
+    let mut outputs = [0.0; 8];
+    let halves = outputs.as_chunks_mut::<4>().0;
+    store_f32x4_neon(low, &mut halves[0]);
+    store_f32x4_neon(high, &mut halves[1]);
+    Some(outputs)
 }

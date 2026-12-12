@@ -13473,26 +13473,11 @@ fn gdn_step_eight_rows_impl<const PROVISIONAL_HEAD: bool>(
     if PROVISIONAL_HEAD && width == 128 {
         let key = key.try_into().ok()?;
         let query = query.try_into().ok()?;
-        let source = previous.as_chunks::<128>().0;
-        let target = states.as_chunks_mut::<128>().0;
-        for ((([p0, p1], [s0, s1]), value), output) in source
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(target.as_chunks_mut::<2>().0)
-            .zip(values.as_chunks::<2>().0)
-            .zip(outputs.as_chunks_mut::<2>().0)
-        {
-            // SAFETY: ARMv8-A supplies baseline NEON. The typed rows cover
-            // both passes and each output state has its own exclusive borrow.
-            let pair =
-                unsafe { gdn128::step_pair([p0, p1], [s0, s1], key, query, decay, *value, beta) };
-            if pair.iter().any(|value| !value.is_finite()) {
-                return None;
-            }
-            *output = pair;
-        }
-        return Some(outputs);
+        let source = previous.as_chunks::<128>().0.try_into().ok()?;
+        let target = states.as_chunks_mut::<128>().0.try_into().ok()?;
+        // SAFETY: ARMv8-A supplies baseline NEON. Typed rows cover both
+        // passes, and only this unpublished group's state may be dirtied.
+        return unsafe { gdn128::step_group(source, target, key, query, decay, values, beta) };
     }
     for (((previous, states), values), output) in previous
         .chunks_exact(width * 2)

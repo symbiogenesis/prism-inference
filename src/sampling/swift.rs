@@ -5,7 +5,7 @@ use super::{
     reasoning_budget::{ReasoningBudget, State as BudgetState},
     upstream::{
         Candidate, Candidates, Config, State, top_k_adjusted_logits, top_k_finite_logits,
-        top_k_logits,
+        top_k_logits, select_wide_logits,
     },
 };
 use crate::{Result, invalid};
@@ -341,11 +341,9 @@ pub struct SwiftSampler {
     penalties: Option<State>,
     dry: Option<State>,
     budget: Option<ReasoningBudget>,
-    top_k_stage: Option<State>,
     min_p_stage: Option<State>,
     temperature_stage: Option<State>,
     backing: Vec<Candidate>,
-    all_backing: Vec<Candidate>,
     confidence_backing: Vec<Candidate>,
     dry_scratch: Vec<(i32, f32)>,
     rep_scratch: Vec<(i32, usize)>,
@@ -362,11 +360,9 @@ impl Clone for SwiftSampler {
             penalties: self.penalties.clone(),
             dry: self.dry.clone(),
             budget: self.budget.clone(),
-            top_k_stage: self.top_k_stage.clone(),
             min_p_stage: self.min_p_stage.clone(),
             temperature_stage: self.temperature_stage.clone(),
             backing: Vec::new(),
-            all_backing: Vec::new(),
             confidence_backing: Vec::new(),
             dry_scratch: Vec::new(),
             rep_scratch: Vec::new(),
@@ -403,11 +399,9 @@ impl SwiftSampler {
             penalties: None,
             dry: None,
             budget: None,
-            top_k_stage: None,
             min_p_stage: None,
             temperature_stage: None,
             backing: Vec::new(),
-            all_backing: Vec::new(),
             confidence_backing: Vec::new(),
             dry_scratch: Vec::new(),
             rep_scratch: Vec::new(),
@@ -447,11 +441,6 @@ impl SwiftSampler {
             probability: config.top_p,
             min_keep: 1,
         })?;
-        let top_k_stage = if config.top_k > 0 {
-            Some(State::new(Config::TopK(i32::try_from(config.top_k)?))?)
-        } else {
-            None
-        };
         let min_p_stage = if config.min_p > 0.0 {
             Some(State::new(Config::MinP {
                 probability: config.min_p,
@@ -513,7 +502,6 @@ impl SwiftSampler {
         };
         self.config = config;
         self.top_p = top_p;
-        self.top_k_stage = top_k_stage;
         self.min_p_stage = min_p_stage;
         self.temperature_stage = temperature_stage;
         self.penalties = penalties;
@@ -821,70 +809,26 @@ impl SwiftSampler {
     }
 
     fn sample_custom<const VALIDATE: bool>(&mut self, logits: &[f32]) -> Result<u32> {
-        // Fast bounded path when top_k is in 1..=128: compute DRY/repetition
-        // penalties sparsely in O(|history|) and select top-k with NEON lane pruning.
-        if self.config.top_k > 0 && self.config.top_k <= 128 {
-            let keep = self.config.top_k;
-            let has_history_stages = self.penalties.is_some() || self.dry.is_some();
-            if has_history_stages {
-                self.build_sparse_adjusted_logits(logits);
-            }
-            let mut backing = std::mem::take(&mut self.backing);
-            let selection = if has_history_stages {
-                top_k_adjusted_logits::<VALIDATE>(
-                    logits,
-                    keep,
-                    &self.adjusted_scratch,
-                    &mut backing,
-                )
-            } else if VALIDATE {
-                top_k_logits(logits, keep, &mut backing)
-            } else {
-                top_k_finite_logits(FiniteLogits::from_validated(logits)?, keep, &mut backing)
-            };
-            if let Err(error) = selection {
-                self.backing = backing;
-                return Err(error);
-            }
-            let mut candidates = Candidates::new(backing, -1, true)?;
-            let result = self.apply_custom_filter_and_draw(&mut candidates);
-            self.backing = candidates.into_backing();
-            return result;
+        let keep = self.config.top_k;
+        let adjusted = if self.penalties.is_some() || self.dry.is_some() {
+            self.build_sparse_adjusted_logits(logits);
+            self.adjusted_scratch.as_slice()
+        } else {
+            &[]
+        };
+        let mut backing = std::mem::take(&mut self.backing);
+        let selection = if (1..=128).contains(&keep) {
+            top_k_adjusted_logits::<VALIDATE>(logits, keep, adjusted, &mut backing)
+        } else {
+            select_wide_logits::<VALIDATE>(logits, keep, adjusted, &mut backing)
+        };
+        if let Err(error) = selection {
+            self.backing = backing;
+            return Err(error);
         }
-
-        // Full-vocabulary path: validate logits if requested, populate reusable buffer,
-        // apply active DRY and repeat/presence/frequency penalties, then filter & draw.
-        let mut backing = std::mem::take(&mut self.all_backing);
-        backing.clear();
-        backing.try_reserve(logits.len())?;
-        for (index, &logit) in logits.iter().enumerate() {
-            if VALIDATE && !logit.is_finite() {
-                backing.clear();
-                self.all_backing = backing;
-                return Err(invalid(
-                    "Swift sampling requires the complete finite pinned vocabulary",
-                ));
-            }
-            backing.push(Candidate {
-                id: i32::try_from(index)?,
-                logit,
-                probability: 0.0,
-            });
-        }
-        let mut candidates = Candidates::new(backing, -1, false)?;
-        let result = (|| {
-            if let Some(dry) = &mut self.dry {
-                dry.apply(&mut candidates)?;
-            }
-            if let Some(penalties) = &mut self.penalties {
-                penalties.apply(&mut candidates)?;
-            }
-            if let Some(top_k) = &mut self.top_k_stage {
-                top_k.apply(&mut candidates)?;
-            }
-            self.apply_custom_filter_and_draw(&mut candidates)
-        })();
-        self.all_backing = candidates.into_backing();
+        let mut candidates = Candidates::new(backing, -1, keep != 0)?;
+        let result = self.apply_custom_filter_and_draw(&mut candidates);
+        self.backing = candidates.into_backing();
         result
     }
 
@@ -1853,7 +1797,7 @@ mod tests {
             let finite_tok = finite_sampler.sample_finite(super::FiniteLogits::new(logits)?)?;
             assert_eq!(sparse_tok, ref_tok);
             assert_eq!(finite_tok, ref_tok);
-            if config.top_k > 0 && config.top_k <= 128 {
+            if config.top_k > 0 {
                 assert_eq!(sparse.backing.len(), config.top_k);
                 assert_eq!(finite_sampler.backing.len(), config.top_k);
                 for (a, e) in sparse.backing.iter().zip(&ref_backing[..config.top_k]) {
@@ -1947,6 +1891,36 @@ mod tests {
                 4,
             )?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_selection_matches_full_sort_across_partitions_and_rejects_late_nan() -> crate::Result<()> {
+        let mut logits = mixed_vocab_logits(SwiftSampler::VOCABULARY);
+        for (index, logit) in logits.iter_mut().enumerate() {
+            if index % 3 != 0 {
+                *logit = if index.is_multiple_of(2) { -0.0 } else { 0.0 };
+            }
+        }
+        for keep in [129, 513, logits.len() / 2, logits.len() - 1, logits.len()] {
+            let config = super::SwiftSamplerConfig {
+                top_k: keep,
+                presence_penalty: -1.0,
+                repeat_penalty: 1.15,
+                min_p: 0.2,
+                temperature: 0.8,
+                ..super::SwiftSamplerConfig::default()
+            };
+            verify_sparse_vs_full_vocab(76, &config, &[], &[1, 5, 259, 512], &logits, 1)?;
+        }
+        let mut backing = Vec::new();
+        super::select_wide_logits::<true>(&logits, 129, &[], &mut backing)?;
+        assert_eq!(backing.len(), 129);
+        let storage = backing.as_ptr();
+        logits[SwiftSampler::VOCABULARY - 1] = f32::NAN;
+        assert!(super::select_wide_logits::<true>(&logits, 129, &[], &mut backing).is_err());
+        assert!(backing.is_empty());
+        assert_eq!(storage, backing.as_ptr());
         Ok(())
     }
 

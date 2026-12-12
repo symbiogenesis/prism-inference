@@ -104,9 +104,7 @@ impl Candidates {
     }
 
     fn sort(&mut self) {
-        self.data_mut().sort_unstable_by(|left, right| {
-            descending(left.logit, right.logit).then_with(|| left.id.cmp(&right.id))
-        });
+        self.data_mut().sort_unstable_by(candidate_order);
         self.sorted = true;
     }
 
@@ -146,6 +144,65 @@ impl Candidates {
             entry.probability /= sum;
         }
     }
+}
+
+fn candidate_order(left: &Candidate, right: &Candidate) -> Ordering {
+    descending(left.logit, right.logit).then_with(|| left.id.cmp(&right.id))
+}
+
+// Above 128 the native chain sorts by logit then token ID, unlike the small
+// heap's traversal-dependent ties. Keep at most two prefixes, partition away
+// the losing half when full, and sort only the final winners. Later IDs cannot
+// displace an equal cutoff, including signed zeros. With k=0 leave the complete
+// vocabulary in token order for the unsorted min-p / top-p path.
+pub(super) fn select_wide_logits<const VALIDATE: bool>(
+    logits: &[f32],
+    keep: usize,
+    mut adjusted: &[(usize, f32)],
+    backing: &mut Vec<Candidate>,
+) -> Result<()> {
+    backing.clear();
+    if logits.is_empty() || logits.len() > MAX_CANDIDATES || keep > logits.len() {
+        return Err(invalid("wide logit top-k extent is invalid"));
+    }
+    let limit = if keep == 0 { logits.len() } else { (2 * keep).min(logits.len()) };
+    backing.try_reserve_exact(limit)?;
+    let mut cutoff = None;
+    for (index, &raw) in logits.iter().enumerate() {
+        if VALIDATE && !raw.is_finite() {
+            backing.clear();
+            return Err(invalid("Swift sampling requires the complete finite pinned vocabulary"));
+        }
+        let logit = if let Some((&(id, value), rest)) = adjusted.split_first()
+            && id == index
+        {
+            adjusted = rest;
+            value
+        } else {
+            raw
+        };
+        if cutoff.is_some_and(|minimum| logit <= minimum) {
+            continue;
+        }
+        backing.push(Candidate {
+            id: i32::try_from(index)?,
+            logit,
+            probability: 0.0,
+        });
+        if keep != 0 && backing.len() == limit && limit < logits.len() {
+            let (_, last, _) = backing.select_nth_unstable_by(keep - 1, candidate_order);
+            cutoff = Some(last.logit);
+            backing.truncate(keep);
+        }
+    }
+    if keep != 0 {
+        if backing.len() > keep {
+            backing.select_nth_unstable_by(keep, candidate_order);
+            backing.truncate(keep);
+        }
+        backing.sort_unstable_by(candidate_order);
+    }
+    Ok(())
 }
 
 fn descending(left: f32, right: f32) -> Ordering {

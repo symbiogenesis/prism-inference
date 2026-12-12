@@ -659,7 +659,7 @@ mod tests {
         assert!(!version_visible(&package, false, || Ok(false), &mut wait)?);
         assert!(version_visible(&package, true, || Ok(true), &mut wait)?);
         assert!(version_visible(&package, true, || Err("yanked".into()), &mut wait).is_err());
-        assert!(waits.is_empty());
+        assert_eq!(waits, [Duration::ZERO; 0]);
 
         let mut observations = [false, false, false, true].into_iter();
         assert!(version_visible(

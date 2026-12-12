@@ -32,15 +32,17 @@ impl<const BLOCKS: usize> PairWork for Pair<BLOCKS> {
     }
 }
 
-impl PairWork for [&mut [[f32; 4]]; 2] {
+// Index whole blocks in the provisional rows. The four lanes now have
+// static extents and share the same block bounds for reads and writes.
+impl PairWork for [&mut [[[f32; 4]; 4]]; 2] {
     #[inline]
     fn read(&self, neon: Neon, row: usize, block: usize, lane: usize) -> f32x4<Neon> {
-        f32x4::from_slice(neon, &self[row][block * 4 + lane])
+        f32x4::from_slice(neon, &self[row][block][lane])
     }
 
     #[inline]
     fn write(&mut self, row: usize, block: usize, lane: usize, value: f32x4<Neon>) {
-        value.store_slice(&mut self[row][block * 4 + lane]);
+        value.store_slice(&mut self[row][block][lane]);
     }
 }
 
@@ -48,6 +50,20 @@ impl PairWork for [&mut [[f32; 4]]; 2] {
 fn reduce(sums: [Block; 2]) -> Option<[f32; 2]> {
     let dots = sums.map(|[a, b, c, d]| ((a + c) + (b + d)).reduce_sum());
     dots.iter().all(|dot| dot.is_finite()).then_some(dots)
+}
+
+// Keep the pinned (0+2)+(1+3) register tree, then sum adjacent lanes twice.
+// The result holds both current query dots and both next key dots in order.
+#[inline]
+fn reduce_four(query: [Block; 2], next: [Block; 2]) -> f32x4<Neon> {
+    let combine = |[a, b, c, d]: Block| (a + c) + (b + d);
+    let adjacent = |pair: [Block; 2]| {
+        let [left, right] = pair.map(combine);
+        left.unzip_low(right) + left.unzip_high(right)
+    };
+    let q = adjacent(query);
+    let k = adjacent(next);
+    q.unzip_low(k) + q.unzip_high(k)
 }
 
 #[inline]
@@ -99,12 +115,13 @@ fn advance_pair<const NEXT: bool, const CHECK_CELLS: bool, W: PairWork>(
     let mut next_sum = [[zero; 4]; 2];
     let scales = scales.map(|scale| f32x4::splat(neon, scale));
     let next_decay = f32x4::splat(neon, next.decay);
-    for (block, (key, query)) in input
+    for (block, ((key, query), next_key)) in input
         .key
         .as_chunks::<16>()
         .0
         .iter()
         .zip(input.query.as_chunks::<16>().0)
+        .zip(next.key.as_chunks::<16>().0)
         .enumerate()
     {
         for (lane, (key, query)) in key
@@ -117,8 +134,7 @@ fn advance_pair<const NEXT: bool, const CHECK_CELLS: bool, W: PairWork>(
             let key = f32x4::from_slice(neon, key);
             let query = f32x4::from_slice(neon, query);
             let next_key = if NEXT {
-                let start = block * 16 + lane * 4;
-                f32x4::from_slice(neon, &next.key[start..start + 4])
+                f32x4::from_slice(neon, &next_key.as_chunks::<4>().0[lane])
             } else {
                 zero
             };
@@ -143,6 +159,16 @@ fn advance_pair<const NEXT: bool, const CHECK_CELLS: bool, W: PairWork>(
                 work.write(row, block, lane, stored);
             }
         }
+    }
+    // Provisional state and output are disposable. Accumulate all four
+    // predicates, including query-only overflow that may disappear on the
+    // next token. Only reduce the mask when this pair finishes. The staged
+    // defensive path retains its immediate dot checks and cell mask.
+    if NEXT && !CHECK_CELLS {
+        let dots = reduce_four(query_sum, next_sum);
+        *finite &= dots.is_finite();
+        let [q0, q1, k0, k1] = dots.to_array();
+        return Some(([q0, q1], [k0, k1]));
     }
     let query_dots = reduce(query_sum)?;
     let next_dots = if NEXT { reduce(next_sum)? } else { [0.0; 2] };
@@ -176,7 +202,7 @@ pub(super) fn run_pair_provisional(
     row: usize,
     stage: impl FnMut(usize, [f32; 2]),
 ) -> bool {
-    let mut work = states.map(|state| state.as_chunks_mut::<4>().0);
+    let mut work = states.map(|state| state.as_chunks_mut::<4>().0.as_chunks_mut::<4>().0);
     run_pair_work::<false, _>(neon, previous, &mut work, inputs, row, stage)
 }
 
@@ -206,5 +232,5 @@ fn run_pair_work<const CHECK_CELLS: bool, W: PairWork>(
         stage(token, query_dots);
         dots = next_dots;
     }
-    !CHECK_CELLS || finite.all_true()
+    finite.all_true()
 }

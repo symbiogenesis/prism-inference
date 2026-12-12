@@ -2812,19 +2812,19 @@ fn portable_hadamard(values: &mut [f32; DIMENSION]) {
 )]
 mod native {
     use core::arch::aarch64::{
-        float32x4_t, float32x4x4_t, float64x2_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x4_t,
+        float32x4_t, float64x2_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint8x16x4_t,
         uint32x4_t, vabdq_f32, vabsq_f32, vaddq_f32, vaddq_u32, vaddvq_u32, vandq_u8, vandq_u32,
         vbslq_f32, vbslq_u32, vceqq_f32, vcgeq_f32, vcgtq_u32, vcleq_f32, vcltq_f32, vcltq_u32,
         vcombine_u16, vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32, vdivq_f32,
         vdivq_f64, vdupq_laneq_f32, vdupq_laneq_f64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8,
         vdupq_n_u32, vdupq_n_u64, veorq_u32, vfmaq_f64, vget_high_u16, vget_low_f32, vget_low_u16,
         vgetq_lane_f64, vld1_u8, vld1q_f32, vld1q_f64, vld1q_s32, vld1q_u8, vld1q_u8_x2,
-        vld1q_u8_x4, vld3q_u8, vld4q_f32, vld4q_u8, vmaxq_u8, vmaxvq_u8, vmaxvq_u32, vminq_u32, vminvq_u32,
+        vld1q_u8_x4, vld3q_u8, vld4q_f32, vld4q_u8, vmaxq_u8, vmaxq_u32, vmaxvq_u8, vmaxvq_u32, vminq_u32, vminvq_u32,
         vmovl_u8, vmovl_u16, vmulq_f32, vmulq_f64, vmulq_u32, vorrq_u8, vorrq_u32, vqmovn_u16,
         vqmovn_u32, vqsubq_u32, vqtbl1q_u8, vqtbl2q_u8, vqtbl4q_u8, vreinterpretq_f32_u8,
         vreinterpretq_f32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64,
         vreinterpretq_u16_u8, vreinterpretq_u32_f32, vreinterpretq_u32_u8, vshlq_n_u8, vshlq_n_u32,
-        vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64, vst1q_u8, vst4q_f32,
+        vshlq_u32, vshrq_n_u8, vsliq_n_u8, vst1_u8, vst1q_f32, vst1q_f64, vst1q_u8,
         vsubq_f32, vsubq_f64, vuzp1q_u8, vuzp2q_u8, vzip1q_f32, vzip1q_u8, vzip1q_u16, vzip1q_u32,
         vzip2q_f32, vzip2q_u8, vzip2q_u16, vzip2q_u32,
     };
@@ -3291,9 +3291,12 @@ mod native {
         let packed = unsafe { vld1q_u8(chunk.as_ptr()) };
         let low = vandq_u8(packed, vdupq_n_u8(15));
         let high = vshrq_n_u8::<4>(packed);
-        let [a, b, c, d] = lookup_4bit_16(vzip1q_u8(low, high), tables);
-        let [e, f, g, h] = lookup_4bit_16(vzip2q_u8(low, high), tables);
-        [a, b, c, d, e, f, g, h]
+        let first = lookup_4bit_16(vzip1q_u8(low, high), tables);
+        let second = lookup_4bit_16(vzip2q_u8(low, high), tables);
+        [
+            first[0], first[1], first[2], first[3],
+            second[0], second[1], second[2], second[3],
+        ]
     }
 
     #[derive(Clone, Copy)]
@@ -7589,6 +7592,34 @@ mod native {
     }
 
     #[target_feature(enable = "neon")]
+    fn butterfly_sixteen(
+        chunk: &[f32; 16],
+        signs: Option<&[bool; 16]>,
+        indices: [uint8x16_t; 4],
+    ) -> [float32x4_t; 4] {
+        // SAFETY: four-way load reads exactly the sixteen initialized values.
+        let input = unsafe { vld4q_f32(chunk.as_ptr()) };
+        let mut lanes = [input.0, input.1, input.2, input.3];
+        if let Some(signs) = signs {
+            lanes = apply_deinterleaved_signs(lanes, signs, indices);
+        }
+        // Half-widths 1 and 2 run across the four interleaved columns.
+        // Transpose their results to contiguous rows in registers, preserving
+        // the original input order for the half-width-4 and -8 butterflies.
+        let [a, b, c, d] = butterfly_four(lanes);
+        let even_low = vzip1q_f32(a, c);
+        let odd_low = vzip1q_f32(b, d);
+        let even_high = vzip2q_f32(a, c);
+        let odd_high = vzip2q_f32(b, d);
+        butterfly_four([
+            vzip1q_f32(even_low, odd_low),
+            vzip2q_f32(even_low, odd_low),
+            vzip1q_f32(even_high, odd_high),
+            vzip2q_f32(even_high, odd_high),
+        ])
+    }
+
+    #[target_feature(enable = "neon")]
     fn signed_hadamard_neon(
         values: &mut [f32; DIMENSION],
         signs: Option<&[bool; DIMENSION]>,
@@ -7597,34 +7628,14 @@ mod native {
             // SAFETY: each constant index row contains sixteen readable bytes.
             unsafe { vld1q_u8(row.as_ptr()) }
         });
-        // Deinterleaving places the same coordinate from four independent
-        // four-value blocks in each vector. Preserve the first two butterfly
-        // stages in registers, with exactly their original add/subtract order.
-        for (block, chunk) in values.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            // SAFETY: the unique chunk contains sixteen initialized values;
-            // the four-way unaligned load reads exactly those coordinates.
-            let input = unsafe { vld4q_f32(chunk.as_ptr()) };
-            let mut lanes = [input.0, input.1, input.2, input.3];
-            if let Some(signs) = signs {
-                lanes =
-                    apply_deinterleaved_signs(lanes, &signs.as_chunks::<16>().0[block], indices);
-            }
-            let [a, b, c, d] = butterfly_four(lanes);
-            // SAFETY: the same unique sixteen-value chunk admits all four
-            // interleaved result vectors, restoring the original row order.
-            unsafe { vst4q_f32(chunk.as_mut_ptr(), float32x4x4_t(a, b, c, d)) };
-        }
-        // Half-widths 4, 8, 16 and 32 are local to a 64-coordinate tile.
-        // Run the first pair along each row of four vectors, then the second
-        // pair down each column. Only the completed tile goes back to memory.
-        for tile in values.as_chunks_mut::<64>().0 {
+        // Half-widths 1 through 32 are local to each 64-coordinate tile.
+        // Keep four complete 16-point transforms until the next two stages
+        // combine their columns. Write only the completed tile to the row.
+        let masks = signs.map(|row| row.as_chunks::<16>().0);
+        for (block, tile) in values.as_chunks_mut::<64>().0.iter_mut().enumerate() {
             let (rows, _) = tile.as_chunks_mut::<16>();
             let intermediate: [[float32x4_t; 4]; 4] = std::array::from_fn(|row| {
-                let (vectors, _) = rows[row].as_chunks::<4>();
-                butterfly_four(std::array::from_fn(|column| {
-                    // SAFETY: the selected vector contains four initialized f32s.
-                    unsafe { vld1q_f32(vectors[column].as_ptr()) }
-                }))
+                butterfly_sixteen(&rows[row], masks.map(|mask| &mask[block * 4 + row]), indices)
             });
             for column in 0..4 {
                 let outputs = butterfly_four(intermediate.map(|row| row[column]));
@@ -7638,9 +7649,9 @@ mod native {
         // Feed the half-width-64 sums and differences straight into half-width
         // 128, keeping the original rounding before normalization and storage.
         let normalization = vdupq_n_f32(0.0625);
-        let magnitude = vdupq_n_u32(0x7fff_ffff);
-        let infinity = vdupq_n_u32(0x7f80_0000);
-        let mut finite = vdupq_n_u32(u32::MAX);
+        // Drop the sign and compare the largest shifted magnitude once.
+        // Both infinities and every NaN payload sort at or above 0xff00_0000.
+        let mut maximum = vdupq_n_u32(0);
         let (left, right) = values.split_at_mut(DIMENSION / 2);
         let (a, b) = left.split_at_mut(DIMENSION / 4);
         let (c, d) = right.split_at_mut(DIMENSION / 4);
@@ -7663,17 +7674,18 @@ mod native {
             ] {
                 let sum = vmulq_f32(vaddq_f32(left, right), normalization);
                 let difference = vmulq_f32(vsubq_f32(left, right), normalization);
-                let sum_magnitude = vandq_u32(vreinterpretq_u32_f32(sum), magnitude);
-                let difference_magnitude = vandq_u32(vreinterpretq_u32_f32(difference), magnitude);
-                finite = vandq_u32(finite, vcltq_u32(sum_magnitude, infinity));
-                finite = vandq_u32(finite, vcltq_u32(difference_magnitude, infinity));
+                let magnitudes = vmaxq_u32(
+                    vshlq_n_u32::<1>(vreinterpretq_u32_f32(sum)),
+                    vshlq_n_u32::<1>(vreinterpretq_u32_f32(difference)),
+                );
+                maximum = vmaxq_u32(maximum, magnitudes);
                 // SAFETY: low is an exclusive four-value output chunk.
                 unsafe { vst1q_f32(low.as_mut_ptr(), sum) };
                 // SAFETY: high covers four values in a disjoint quarter.
                 unsafe { vst1q_f32(high.as_mut_ptr(), difference) };
             }
         }
-        vminvq_u32(finite) != 0
+        vmaxvq_u32(maximum) < 0xff00_0000
     }
 
     #[cfg(test)]

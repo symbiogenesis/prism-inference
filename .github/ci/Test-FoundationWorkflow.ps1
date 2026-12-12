@@ -127,6 +127,18 @@ $impact = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'impact.json') -Raw 
 if ($impact.workflows.foundation.mutations -cne 'mutations') {
     throw 'Foundation must require the independent mutation lane when mutation coverage is selected.'
 }
+# Version bumps change Cargo.lock on every release. Warm download caches remain
+# scoped to the same platform. The primary save key still binds the current lock.
+foreach ($job in @($windows, $package, $cross, (Get-WorkflowJob $bundle 'checks'), (Get-WorkflowJob $bundle 'bundle'),
+        (Get-WorkflowJob (Read-Workflow 'source-checks') 'model-free'), (Get-WorkflowJob (Read-Workflow 'source-checks') 'cross-check'))) {
+    $download = Get-WorkflowStep $job 'Reuse locked Cargo downloads'
+    Assert-ContainsText $download @(
+        'key: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''Cargo.lock'') }}',
+        'restore-keys: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-',
+        '~/.cargo/registry/index', '~/.cargo/registry/cache', '~/.cargo/git/db'
+    )
+    Assert-OmitsText $download @('CARGO_TARGET_DIR', 'credentials', 'registry/src')
+}
 Assert-ContainsText $bundle @('prism-runtime-v2-aarch64-pc-windows-msvc-build-', '--expect-rust-test')
 Assert-OmitsText $bundle @('prism-runtime-v2-aarch64-pc-windows-msvc-correctness-', 'timeout-minutes:')
 

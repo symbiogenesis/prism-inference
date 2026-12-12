@@ -75,6 +75,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Reuse this lane's checks compiler artifacts
         id: target-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -94,7 +95,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
-          cargo +nightly-2026-11-09 build --manifest-path $manifest --locked -p prism-source-sanity --bin prism-ci-command --bin prism-release-check
+          cargo +nightly-2026-11-09 build --manifest-path $manifest --locked -p prism-source-sanity --bin prism-ci-command
           $tools = Join-Path $env:CARGO_TARGET_DIR "$env:CARGO_BUILD_TARGET/debug"
           "PRISM_CI_COMMAND=$(Join-Path $tools 'prism-ci-command.exe')" >> $env:GITHUB_ENV
       - name: Fetch locked Cargo downloads
@@ -186,6 +187,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Reuse this lane's bundle compiler artifacts
         id: target-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

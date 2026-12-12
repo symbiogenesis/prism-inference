@@ -107,6 +107,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Reuse this lane's compiler artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
@@ -553,6 +554,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Reuse only source-package compiler outputs
         id: package-compiler
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -618,6 +620,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: prism-downloads-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Reuse only this cross-target compiler's build outputs
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true

@@ -25,6 +25,7 @@ runs:
         key: prism-ci-policy-v1-${{ steps.rust.outputs.image-identity }}-${{ steps.rust.outputs.compiler-identity }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'rust-toolchain.toml', '.cargo/**', '.github/actions/ci-policy/action.yml', 'tools/source-sanity/**') }}
         restore-keys: |
           prism-ci-policy-v1-${{ steps.rust.outputs.image-identity }}-${{ steps.rust.outputs.compiler-identity }}-${{ hashFiles('Cargo.lock') }}-
+          prism-ci-policy-v1-${{ steps.rust.outputs.image-identity }}-${{ steps.rust.outputs.compiler-identity }}-
     - name: Compile the policy helper outside the checkout
       shell: pwsh
       working-directory: ${{ github.workspace }}

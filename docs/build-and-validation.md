@@ -227,6 +227,13 @@ still validates Markdown. Manual dispatch selects the workflow's complete scope.
 Caches store compiler outputs or verified immutable inputs, never verdicts.
 Every selected check and generated receipt runs afresh.
 
+A release bump changes `Cargo.lock` even when no external dependency changes.
+Foundation, Source checks and the dedicated release bundle first seek an exact
+lockfile cache, then reuse Cargo downloads from the same OS and architecture.
+Cargo still resolves the locked versions and fetches missing inputs. Policy
+builds may also reuse compiler outputs across lock changes on the same image
+and compiler, with content fingerprints and a fresh locked build.
+
 ### Workflow inventory
 
 | Workflow | Responsibility |

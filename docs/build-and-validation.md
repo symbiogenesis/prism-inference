@@ -407,6 +407,26 @@ timings attribute session work; they do not qualify app throughput, model parity
 or service lifecycle. For a controlled multi-arm experiment, use the
 [CPU bundle comparison protocol](cpu-bundle-comparison.md).
 
+### Multi-site FFN recovery
+
+The selective loader accepts either a single schema-2 artifact or a
+schema-3 recovery set in `--ffn-compensation`. Pair the set with the
+exact schema-1 `--compacted-ffn-plan` supplied to Runner's
+`calibration-manifest compose-recovery`. The ordered plan includes every
+omitted layer with its sorted groups and effective recovery rank. Rank-zero
+sites consume no factors. Every positive rank consumes one embedded,
+byte-pinned schema-2 artifact in layer order. The set holds 2–64 artifacts
+up to 8 MiB each, with a 256 MiB aggregate cap. It grants no access to
+additional paths. Plan, factors and ordered sites participate in the same
+selective graph and checkpoint identity as single-site compaction.
+
+For attribution, use the plan alone on the omission arm and both files on
+the compensated arm. Omit both options and create a new session for the
+original graph. Match the primary adapter and request scale to the frozen
+source. The loader checks member consistency and the physical inventory.
+Independent replay, composed drift, application behavior and process memory
+still require their own acceptance evidence.
+
 ### FFN layer attribution
 
 The source-only checker also accepts `ffn-timing` with the same representation,

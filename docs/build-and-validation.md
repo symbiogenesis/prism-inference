@@ -503,6 +503,13 @@ Linux ARM64. Archive hashes, source identity, consumer locks and commands are
 retained in its receipt. Registry publication requires dependency helpers to be
 available first; package and binary verification remain separate gates.
 
+The [crates.io publisher](../.github/workflows/publish-crates.yml) checks every
+publishable version before and after upload. An absent version selects work in
+preparation. After upload, absence gives the index up to four additional reads
+after 2, 4, 8 and 16 seconds. A missing helper, wrong provenance, ambiguous entry
+or yank blocks completion. Resume the same release after a partial upload to
+recheck the entire inventory and prepare only the remaining packages.
+
 The server is not registry-publishable while it depends on unpublished Hexagon
 helpers. Use a verified bundle or exact source checkout. Worker names, readiness
 identity `bonsai-prism-runtime` and library import `bonsai_prism_runtime` are

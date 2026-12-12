@@ -423,6 +423,31 @@ fn publish(root: &Path, packages: &[&Package]) -> Result<()> {
     Ok(())
 }
 
+// Before an upload a missing version selects it for packaging. Afterwards the
+// entire release must be readable, including previously published helpers.
+// Retry only absence, never a malformed, ambiguous or yanked index response.
+fn version_visible(
+    package: &Package,
+    after_upload: bool,
+    mut lookup: impl FnMut() -> Result<bool>,
+    mut wait: impl FnMut(Duration),
+) -> Result<bool> {
+    let visible = lookup()?;
+    if !after_upload || visible {
+        return Ok(visible);
+    }
+    for delay in [2, 4, 8, 16] {
+        wait(Duration::from_secs(delay));
+        if lookup()? {
+            return Ok(true);
+        }
+    }
+    Err(format!(
+        "{}@{} is still absent from the crates.io index after upload. Resume the same release to verify the full inventory.",
+        package.name, package.version
+    ))
+}
+
 fn verify_registry_and_find_pending<'a>(
     root: &Path,
     packages: &[&'a Package],
@@ -437,26 +462,16 @@ fn verify_registry_and_find_pending<'a>(
                 .iter()
                 .map(|&package| {
                     scope.spawn(move || {
-                        let poll_new =
-                            just_published_names.is_some_and(|names| names.contains(&package.name));
-                        let mut visible = registry_index_has_version(package, cargo_home)?;
-                        if poll_new {
-                            for delay in [2, 4] {
-                                if visible {
-                                    break;
-                                }
-                                thread::sleep(Duration::from_secs(delay));
-                                visible = registry_index_has_version(package, cargo_home)?;
-                            }
-                            if !visible {
-                                return Err(format!(
-                                    "Newly published {}@{} is not visible in the crates.io index.",
-                                    package.name, package.version
-                                ));
-                            }
-                        }
+                        let visible = version_visible(
+                            package,
+                            just_published_names.is_some(),
+                            || registry_index_has_version(package, cargo_home),
+                            thread::sleep,
+                        )?;
                         if visible {
-                            let require_exact = package.source_path.is_empty() || poll_new;
+                            let require_exact = package.source_path.is_empty()
+                                || just_published_names
+                                    .is_some_and(|names| names.contains(&package.name));
                             verify_registry_source(
                                 root,
                                 package,
@@ -621,6 +636,41 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_readback_retries_only_after_upload_and_requires_all_versions() -> Result<()> {
+        let package = Package {
+            name: "bonsai-ternary".into(),
+            version: "0.1.18".into(),
+            source_path: "tools/ternary".into(),
+        };
+        let mut waits = Vec::new();
+        let mut wait = |duration| waits.push(duration);
+        assert!(!version_visible(&package, false, || Ok(false), &mut wait)?);
+        assert!(version_visible(&package, true, || Ok(true), &mut wait)?);
+        assert!(version_visible(&package, true, || Err("yanked".into()), &mut wait).is_err());
+        assert!(waits.is_empty());
+
+        let mut observations = [false, false, false, true].into_iter();
+        assert!(version_visible(
+            &package,
+            true,
+            || observations.next().ok_or_else(|| "extra lookup".into()),
+            |duration| waits.push(duration),
+        )?);
+        assert_eq!(waits, [2, 4, 8].map(Duration::from_secs));
+
+        waits.clear();
+        let missing = version_visible(
+            &package,
+            true,
+            || Ok(false),
+            |duration| waits.push(duration),
+        );
+        assert!(missing.is_err_and(|message| message.contains("bonsai-ternary@0.1.18")));
+        assert_eq!(waits, [2, 4, 8, 16].map(Duration::from_secs));
+        Ok(())
+    }
 
     #[test]
     fn upload_selection_requires_verified_source_and_full_inventory() -> Result<()> {

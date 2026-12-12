@@ -268,6 +268,80 @@ mod tests {
     }
 
     #[test]
+    fn loads_multi_site_recovery_and_rejects_mismatched_inventory() -> Result<()> {
+        use bonsai_prism_runtime::graph::weight_patch::load_compacted_ffn_plan_from_paths;
+        fn bytes_hash(bytes: &[u8]) -> Result<String> {
+            let mut hash = Hasher::new()?;
+            hash.update(bytes)?;
+            encode_digest(hash.finish()?)
+        }
+        let rep = Representation::Bonsai25Pq2;
+        let member = |layer: usize| -> Result<Value> {
+            let artifact = compensation_fixture(rep.model_sha256(), layer, &[1, 2])?;
+            Ok(json!({
+                "artifactSha256":bytes_hash(&serde_json::to_vec(&artifact)?)?,
+                "replayReceiptSha256":format!("{layer:064x}"),
+                "artifact":artifact,
+            }))
+        };
+        let directory = std::env::temp_dir().join(format!(
+            "Prism-Ffn-Set-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory)?;
+        let plan_path = directory.join("plan.json");
+        let recovery_path = directory.join("recovery.json");
+        let mut plan = json!({"schemaVersion":1,"weightRepresentation":"PQ2_0","sites":[
+            {"layer":1,"omittedGroups":[1,2],"recoveryRank":1},
+            {"layer":2,"omittedGroups":[2],"recoveryRank":0},
+            {"layer":5,"omittedGroups":[1,2],"recoveryRank":1}
+        ]});
+        let plan_bytes = serde_json::to_vec(&plan)?;
+        std::fs::write(&plan_path, &plan_bytes)?;
+        let mut set = json!({"schemaVersion":3,"kind":"experimental-structured-ffn-recovery-set-v1",
+            "compactedPlanSha256":bytes_hash(&plan_bytes)?,"sites":[member(1)?,member(5)?]});
+        let load = |value: &Value| {
+            std::fs::write(&recovery_path, serde_json::to_vec(value)?)?;
+            load_compacted_ffn_plan_from_paths(&plan_path, Some(&recovery_path), rep)
+        };
+        let loaded = load(&set)?;
+        assert_eq!(loaded.layers().len(), 3);
+        assert!(loaded.layers()[0].compensation.is_some());
+        assert!(loaded.layers()[1].compensation.is_none());
+        assert!(loaded.layers()[2].compensation.is_some());
+        for wrong in [
+            json!([member(1)?]),
+            json!([member(1)?, member(1)?]),
+            json!([member(5)?, member(1)?]),
+            json!([member(1)?, member(5)?, member(6)?]),
+        ] {
+            let mut changed = set.clone();
+            changed["sites"] = wrong;
+            assert!(load(&changed).is_err());
+        }
+        let mut changed = set.clone();
+        changed["sites"][1]["artifact"]["source"]["adapterScaleBits"] = json!("3f800000");
+        assert!(load(&changed).is_err());
+        changed["sites"][1]["artifactSha256"] = json!(bytes_hash(&serde_json::to_vec(
+            &changed["sites"][1]["artifact"]
+        )?)?);
+        assert!(load(&changed).is_err());
+        plan["sites"][0]["recoveryRank"] = json!(2);
+        let plan_bytes = serde_json::to_vec(&plan)?;
+        std::fs::write(&plan_path, &plan_bytes)?;
+        assert!(load(&set).is_err());
+        set["compactedPlanSha256"] = json!(bytes_hash(&plan_bytes)?);
+        assert!(load(&set).is_err());
+        std::fs::remove_file(&plan_path)?;
+        std::fs::remove_file(&recovery_path)?;
+        std::fs::remove_dir(&directory)?;
+        Ok(())
+    }
+
+    #[test]
     fn parses_compensation_v2_and_rejects_model_or_screen_tampering() -> Result<()> {
         let artifact =
             compensation_fixture(Representation::Bonsai25Pq2.model_sha256(), 4, &[0, 16])?;

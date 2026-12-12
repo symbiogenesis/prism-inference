@@ -19,6 +19,7 @@ use crate::{Result, invalid};
 
 const MAX_PLAN_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_COMPENSATION_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_RECOVERY_SET_BYTES: u64 = 256 * 1024 * 1024;
 const SWIFT_HIDDEN_WIDTH: usize = 5_120;
 const SWIFT_DOWN_SIGN_OFFSET: u64 = 11_264;
 const SIGN_PAYLOAD_ARITHMETIC: &str =
@@ -38,13 +39,15 @@ fn read_bounded_regular(path: &Path, limit: u64, label: &str) -> Result<Vec<u8>>
         return Err(invalid(format!("{label} requires an absolute path")));
     }
     let file = File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(invalid(format!("{label} must be a regular file")));
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(invalid(format!("{label} must be a bounded regular file")));
     }
     let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    if u64::try_from(bytes.len())? > limit {
-        return Err(invalid(format!("{label} exceeds its byte bound")));
+    bytes.try_reserve_exact(usize::try_from(metadata.len() + 1)?)?;
+    file.take(metadata.len() + 1).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len())? != metadata.len() {
+        return Err(invalid(format!("{label} changed length during intake")));
     }
     Ok(bytes)
 }
@@ -333,7 +336,16 @@ pub fn parse_ffn_compensation_json(
     bytes: &[u8],
     representation: Representation,
 ) -> Result<(usize, Vec<usize>, FfnCompensation)> {
-    let artifact: CompensationArtifact = serde_json::from_slice(bytes)?;
+    if u64::try_from(bytes.len())? > MAX_COMPENSATION_BYTES {
+        return Err(invalid("FFN site recovery exceeds its byte bound"));
+    }
+    validate_compensation(serde_json::from_slice(bytes)?, representation)
+}
+
+fn validate_compensation(
+    artifact: CompensationArtifact,
+    representation: Representation,
+) -> Result<(usize, Vec<usize>, FfnCompensation)> {
     if artifact.schema_version != 2
         || artifact.kind != "experimental-structured-ffn-compensation-v2"
         || artifact.enabled
@@ -421,7 +433,10 @@ pub fn parse_ffn_compensation_json(
     Ok((layer, omitted_groups, compensation))
 }
 
-/// Reads and validates a compacted FFN plan JSON file and optional compensation JSON file.
+mod recovery_set;
+
+/// Reads and validates a compacted FFN plan and an optional single-site
+/// compensation or plan-bound multi-site recovery set.
 ///
 /// # Errors
 /// Rejects relative/non-regular/oversized files, invalid JSON schemas, or
@@ -436,7 +451,11 @@ pub fn load_compacted_ffn_plan_from_paths(
 
     if let Some(comp_path) = compensation_path {
         let comp_bytes =
-            read_bounded_regular(comp_path, MAX_COMPENSATION_BYTES, "FFN compensation")?;
+            read_bounded_regular(comp_path, MAX_RECOVERY_SET_BYTES, "FFN compensation")?;
+        if !recovery_set::is_single_site(&comp_bytes) {
+            recovery_set::attach(&mut layers, &plan_bytes, &comp_bytes, representation)?;
+            return CompactedFfnPlan::new(layers);
+        }
         let (comp_layer, comp_omitted, compensation) =
             parse_ffn_compensation_json(&comp_bytes, representation)?;
         let target_layer = layers

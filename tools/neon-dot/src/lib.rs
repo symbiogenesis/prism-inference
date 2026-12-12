@@ -3667,6 +3667,46 @@ mod tests {
     }
 
     #[test]
+    fn provisional_gdn_head_128_checks_every_query_lane_before_publication() {
+        let mut previous = vec![0.0; 24 * 128];
+        let mut states = vec![0.0; previous.len()];
+        let mut query = [0.0; 128];
+        query[127] = -2.0;
+        for row in 8..16 {
+            let last = row * 128 + 127;
+            previous[last] = f32::MAX;
+            let mut output = [-7.0_f32; 24];
+            states.fill(-5.0);
+            assert_eq!(
+                gdn_step_head_provisional(
+                    &previous,
+                    &mut states,
+                    &[0.0; 128],
+                    &query,
+                    1.0,
+                    &[0.0; 24],
+                    0.0,
+                    0.5,
+                    &mut output,
+                ),
+                Some(8)
+            );
+            assert!(output[..8].iter().all(|value| value.to_bits() == 0));
+            assert!(
+                output[8..]
+                    .iter()
+                    .all(|value| value.to_bits() == (-7.0_f32).to_bits())
+            );
+            assert!(
+                states[16 * 128..]
+                    .iter()
+                    .all(|value| value.to_bits() == (-5.0_f32).to_bits())
+            );
+            previous[last] = 0.0;
+        }
+    }
+
+    #[test]
     fn provisional_gdn_head_rejects_nonfinite_dot_and_scale_before_group_output() {
         for width in [128, 256] {
             let mut previous = vec![0.0_f32; width * 24];

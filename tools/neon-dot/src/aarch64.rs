@@ -272,6 +272,18 @@ fn extract_trit_s8x16_consts(v: uint8x16_t, c86: uint8x16_t, c171: uint8x16_t) -
     vsubq_s8(lt_86, ge_171)
 }
 
+/// Given `next = (3 * v) mod 256`, the high byte of `3 * v` is
+/// `(v >> 7) + (next < v)`. The first term counts the carry from doubling
+/// and the second counts the carry from adding v to that low byte. Subtract
+/// one by using the complementary comparison's all-ones mask. CMHS and USRA
+/// therefore recover the signed trit wherever we already need both residues.
+#[inline]
+#[target_feature(enable = "neon")]
+fn trit_from_residues(v: uint8x16_t, next: uint8x16_t) -> int8x16_t {
+    use core::arch::aarch64::vsraq_n_u8;
+    vreinterpretq_s8_u8(vsraq_n_u8::<7>(vcgeq_u8(next, v), v))
+}
+
 #[inline]
 #[target_feature(enable = "neon")]
 fn unpack_ptq1_vectors(packed: &[u8; 28]) -> [int8x16_t; 8] {
@@ -283,11 +295,15 @@ fn unpack_ptq1_vectors(packed: &[u8; 28]) -> [int8x16_t; 8] {
     let c86 = vdupq_n_u8(86);
     let c171 = vdupq_n_u8(171);
     let q0 = load_u8x16(&packed[..16].as_chunks::<16>().0[0]);
-    let t0 = extract_trit_s8x16_consts(q0, c86, c171);
-    let t1 = extract_trit_s8x16_consts(vmulq_u8(q0, vdupq_n_u8(3)), c86, c171);
-    let t2 = extract_trit_s8x16_consts(vmulq_u8(q0, vdupq_n_u8(9)), c86, c171);
-    let t3 = extract_trit_s8x16_consts(vmulq_u8(q0, vdupq_n_u8(27)), c86, c171);
-    let t4 = extract_trit_s8x16_consts(vmulq_u8(q0, vdupq_n_u8(81)), c86, c171);
+    let q1 = vmulq_u8(q0, vdupq_n_u8(3));
+    let q2 = vmulq_u8(q0, vdupq_n_u8(9));
+    let q3 = vmulq_u8(q0, vdupq_n_u8(27));
+    let q4 = vmulq_u8(q0, vdupq_n_u8(81));
+    let t0 = trit_from_residues(q0, q1);
+    let t1 = trit_from_residues(q1, q2);
+    let t2 = trit_from_residues(q2, q3);
+    let t3 = trit_from_residues(q3, q4);
+    let t4 = extract_trit_s8x16_consts(q4, c86, c171);
 
     let q_mid_half = load_u8x8(&packed[16..24].as_chunks::<8>().0[0]);
     let q_mid = vcombine_u8(q_mid_half, q_mid_half);
@@ -5697,16 +5713,19 @@ fn unpack_ptq1_group_consts(
     match group {
         0 => {
             let q0 = load_u8x16(&packed[..16].as_chunks::<16>().0[0]);
+            let q1 = vmulq_u8(q0, vdupq_n_u8(3));
             (
-                extract_trit_s8x16_consts(q0, c86, c171),
-                extract_trit_s8x16_consts(vmulq_u8(q0, vdupq_n_u8(3)), c86, c171),
+                trit_from_residues(q0, q1),
+                extract_trit_s8x16_consts(q1, c86, c171),
             )
         }
         1 => {
             let q0 = load_u8x16(&packed[..16].as_chunks::<16>().0[0]);
+            let q2 = vmulq_u8(q0, vdupq_n_u8(9));
+            let q3 = vmulq_u8(q0, vdupq_n_u8(27));
             (
-                extract_trit_s8x16_consts(vmulq_u8(q0, vdupq_n_u8(9)), c86, c171),
-                extract_trit_s8x16_consts(vmulq_u8(q0, vdupq_n_u8(27)), c86, c171),
+                trit_from_residues(q2, q3),
+                extract_trit_s8x16_consts(q3, c86, c171),
             )
         }
         2 => {
@@ -5742,6 +5761,25 @@ const PTQ1_POW3_MID_01: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3,
 const PTQ1_POW3_MID_23: [u8; 16] = [9, 9, 9, 9, 9, 9, 9, 9, 27, 27, 27, 27, 27, 27, 27, 27];
 const PTQ1_POW3_TAIL: [u8; 16] = [81, 81, 81, 81, 81, 81, 81, 81, 1, 1, 3, 3, 9, 9, 27, 27];
 
+// See trit_from_residues. v26 starts at residue 0 or 2 and advances by
+// two digits. v30 holds the intermediate residue. The caller still owns
+// the integer-to-float conversion and the order of floating operations.
+macro_rules! ptq1_residue_pair_asm {
+    ($dst:literal, $lo:literal, $hi:literal) => {
+        concat!(
+            "mul v30.16b, v26.16b, v21.16b\n",
+            "movi ", $dst, ".2d, #0\n",
+            "cmhs v28.16b, v30.16b, v26.16b\n",
+            "usra v28.16b, v26.16b, #7\n",
+            "mul v26.16b, v30.16b, v21.16b\n",
+            "sdot ", $dst, ".4s, v28.16b, ", $lo, ".16b\n",
+            "cmhs v29.16b, v26.16b, v30.16b\n",
+            "usra v29.16b, v30.16b, #7\n",
+            "sdot ", $dst, ".4s, v29.16b, ", $hi, ".16b\n",
+        )
+    };
+}
+
 macro_rules! ptq1_row_pinned_asm {
     ($p:literal, $lane:literal, $rs_reg:literal, $rs_lane:literal, $step4:literal) => {
         concat!(
@@ -5753,32 +5791,12 @@ macro_rules! ptq1_row_pinned_asm {
             ".s[",
             $rs_lane,
             "]\n",
-            "cmhi v28.16b, v19.16b, v26.16b\n",
-            "cmhi v29.16b, v26.16b, v20.16b\n",
-            "mul v30.16b, v26.16b, v21.16b\n",
-            "movi v27.2d, #0\n",
-            "sub v28.16b, v28.16b, v29.16b\n",
-            "cmhi v29.16b, v19.16b, v30.16b\n",
-            "cmhi v31.16b, v30.16b, v20.16b\n",
-            "sdot v27.4s, v28.16b, v8.16b\n",
-            "mul v26.16b, v30.16b, v21.16b\n",
-            "sub v29.16b, v29.16b, v31.16b\n",
-            "sdot v27.4s, v29.16b, v9.16b\n",
+            ptq1_residue_pair_asm!("v27", "v8", "v9"),
             "scvtf v27.4s, v27.4s\n",
             "fmla ",
             $lane,
             ".4s, v27.4s, v25.s[0]\n",
-            "cmhi v28.16b, v19.16b, v26.16b\n",
-            "cmhi v29.16b, v26.16b, v20.16b\n",
-            "mul v30.16b, v26.16b, v21.16b\n",
-            "movi v27.2d, #0\n",
-            "sub v28.16b, v28.16b, v29.16b\n",
-            "cmhi v29.16b, v19.16b, v30.16b\n",
-            "cmhi v31.16b, v30.16b, v20.16b\n",
-            "sdot v27.4s, v28.16b, v10.16b\n",
-            "mul v26.16b, v30.16b, v21.16b\n",
-            "sub v29.16b, v29.16b, v31.16b\n",
-            "sdot v27.4s, v29.16b, v11.16b\n",
+            ptq1_residue_pair_asm!("v27", "v10", "v11"),
             "scvtf v27.4s, v27.4s\n",
             "fmla ",
             $lane,
@@ -5829,28 +5847,8 @@ macro_rules! ptq1_row_source_asm {
     ($p:literal, $dst_vec:literal, $dst_lane:literal, $step4:literal) => {
         concat!(
             "ldr q26, [{", $p, "}], #16\n",
-            "cmhi v28.16b, v19.16b, v26.16b\n",
-            "cmhi v29.16b, v26.16b, v20.16b\n",
-            "mul v30.16b, v26.16b, v21.16b\n",
-            "movi v2.2d, #0\n",
-            "sub v28.16b, v28.16b, v29.16b\n",
-            "cmhi v29.16b, v19.16b, v30.16b\n",
-            "cmhi v31.16b, v30.16b, v20.16b\n",
-            "sdot v2.4s, v28.16b, v8.16b\n",
-            "mul v26.16b, v30.16b, v21.16b\n",
-            "sub v29.16b, v29.16b, v31.16b\n",
-            "sdot v2.4s, v29.16b, v9.16b\n",
-            "cmhi v28.16b, v19.16b, v26.16b\n",
-            "cmhi v29.16b, v26.16b, v20.16b\n",
-            "mul v30.16b, v26.16b, v21.16b\n",
-            "movi v3.2d, #0\n",
-            "sub v28.16b, v28.16b, v29.16b\n",
-            "cmhi v29.16b, v19.16b, v30.16b\n",
-            "cmhi v31.16b, v30.16b, v20.16b\n",
-            "sdot v3.4s, v28.16b, v10.16b\n",
-            "mul v26.16b, v30.16b, v21.16b\n",
-            "sub v29.16b, v29.16b, v31.16b\n",
-            "sdot v3.4s, v29.16b, v11.16b\n",
+            ptq1_residue_pair_asm!("v2", "v8", "v9"),
+            ptq1_residue_pair_asm!("v3", "v10", "v11"),
             "ld1r {{v30.2d}}, [{", $p, "}], #8\n",
             "ld1r {{v31.4h}}, [{", $p, "}], {", $step4, "}\n",
             "cmhi v28.16b, v19.16b, v26.16b\n",
@@ -5875,15 +5873,9 @@ macro_rules! ptq1_row_source_asm {
             "sdot v5.4s, v28.16b, v14.16b\n",
             "sub v29.16b, v29.16b, v31.16b\n",
             "sdot v5.4s, v29.16b, v15.16b\n",
-            "uzp1 v27.4s, v2.4s, v3.4s\n",
-            "uzp2 v28.4s, v2.4s, v3.4s\n",
-            "uzp1 v29.4s, v4.4s, v5.4s\n",
-            "uzp2 v30.4s, v4.4s, v5.4s\n",
-            "add v27.4s, v27.4s, v28.4s\n",
-            "add v29.4s, v29.4s, v30.4s\n",
-            "uzp1 v2.4s, v27.4s, v29.4s\n",
-            "uzp2 v28.4s, v27.4s, v29.4s\n",
-            "add v2.4s, v2.4s, v28.4s\n",
+            "addp v27.4s, v2.4s, v3.4s\n",
+            "addp v29.4s, v4.4s, v5.4s\n",
+            "addp v2.4s, v27.4s, v29.4s\n",
             "scvtf v2.4s, v2.4s\n",
             "fmul v2.4s, v2.4s, v16.4s\n",
             "movi d28, #0\n",
@@ -5927,32 +5919,12 @@ macro_rules! ptq1_row_pinned_v2_asm {
             "fmul v25.4s, v16.4s, v17.s[",
             $lane_idx,
             "]\n",
-            "cmhi v28.16b, v19.16b, v26.16b\n",
-            "cmhi v29.16b, v26.16b, v20.16b\n",
-            "mul v30.16b, v26.16b, v21.16b\n",
-            "movi v27.2d, #0\n",
-            "sub v28.16b, v28.16b, v29.16b\n",
-            "cmhi v29.16b, v19.16b, v30.16b\n",
-            "sdot v27.4s, v28.16b, v8.16b\n",
-            "cmhi v28.16b, v30.16b, v20.16b\n",
-            "mul v26.16b, v30.16b, v21.16b\n",
-            "sub v29.16b, v29.16b, v28.16b\n",
-            "sdot v27.4s, v29.16b, v9.16b\n",
+            ptq1_residue_pair_asm!("v27", "v8", "v9"),
             "scvtf v27.4s, v27.4s\n",
             "fmla ",
             $lane,
             ".4s, v27.4s, v25.s[0]\n",
-            "cmhi v28.16b, v19.16b, v26.16b\n",
-            "cmhi v29.16b, v26.16b, v20.16b\n",
-            "mul v30.16b, v26.16b, v21.16b\n",
-            "movi v27.2d, #0\n",
-            "sub v28.16b, v28.16b, v29.16b\n",
-            "cmhi v29.16b, v19.16b, v30.16b\n",
-            "sdot v27.4s, v28.16b, v10.16b\n",
-            "cmhi v28.16b, v30.16b, v20.16b\n",
-            "mul v26.16b, v30.16b, v21.16b\n",
-            "sub v29.16b, v29.16b, v28.16b\n",
-            "sdot v27.4s, v29.16b, v11.16b\n",
+            ptq1_residue_pair_asm!("v27", "v10", "v11"),
             "scvtf v27.4s, v27.4s\n",
             "fmla ",
             $lane,
@@ -6256,71 +6228,62 @@ macro_rules! ptq1_pair_pinned_interleaved_asm {
             "fmul v26.4s, v16.4s, v17.s[",
             $lane_b,
             "]\n",
-            // Group 0: trit 0 (A, B)
-            "cmhi v30.16b, v19.16b, v27.16b\n",
-            "cmhi v31.16b, v27.16b, v20.16b\n",
-            "movi v7.2d, #0\n",
-            "sub v30.16b, v30.16b, v31.16b\n",
-            "sdot v7.4s, v30.16b, v8.16b\n",
-            "cmhi v30.16b, v19.16b, v28.16b\n",
-            "cmhi v31.16b, v28.16b, v20.16b\n",
-            "movi v29.2d, #0\n",
-            "sub v30.16b, v30.16b, v31.16b\n",
-            "sdot v29.4s, v30.16b, v8.16b\n",
-            // Group 0: trit 1 (A, B)
+            // v27/v28 carry the even residues and v30/v31 the odd
+            // residues for rows A/B. Advance each stream by x9, using
+            // adjacent pairs for CMHS + USRA (see trit_from_residues).
             "mul v30.16b, v27.16b, v21.16b\n",
-            "cmhi v31.16b, v30.16b, v20.16b\n",
-            "cmhi v30.16b, v19.16b, v30.16b\n",
-            "sub v30.16b, v30.16b, v31.16b\n",
             "mul v31.16b, v28.16b, v21.16b\n",
-            "sdot v7.4s, v30.16b, v9.16b\n",
+            "movi v7.2d, #0\n",
+            "movi v29.2d, #0\n",
+            "cmhs v5.16b, v30.16b, v27.16b\n",
+            "cmhs v6.16b, v31.16b, v28.16b\n",
+            "usra v5.16b, v27.16b, #7\n",
+            "usra v6.16b, v28.16b, #7\n",
+            "mul v27.16b, v27.16b, v4.16b\n",
+            "mul v28.16b, v28.16b, v4.16b\n",
+            "sdot v7.4s, v5.16b, v8.16b\n",
+            "sdot v29.4s, v6.16b, v8.16b\n",
+            "cmhs v5.16b, v27.16b, v30.16b\n",
+            "cmhs v6.16b, v28.16b, v31.16b\n",
+            "usra v5.16b, v30.16b, #7\n",
+            "usra v6.16b, v31.16b, #7\n",
+            "mul v30.16b, v30.16b, v4.16b\n",
+            "mul v31.16b, v31.16b, v4.16b\n",
+            "sdot v7.4s, v5.16b, v9.16b\n",
+            "sdot v29.4s, v6.16b, v9.16b\n",
             "scvtf v7.4s, v7.4s\n",
-            "cmhi v30.16b, v31.16b, v20.16b\n",
+            "scvtf v29.4s, v29.4s\n",
+            "cmhs v5.16b, v30.16b, v27.16b\n",
+            "cmhs v6.16b, v31.16b, v28.16b\n",
             "fmla ",
             $l_a,
             ".4s, v7.4s, v25.s[0]\n",
-            "cmhi v31.16b, v19.16b, v31.16b\n",
-            "sub v31.16b, v31.16b, v30.16b\n",
-            "sdot v29.4s, v31.16b, v9.16b\n",
-            "scvtf v29.4s, v29.4s\n",
             "fmla ",
             $l_b,
             ".4s, v29.4s, v26.s[0]\n",
-            // Group 1: trit 2 (A, B)
-            "mul v30.16b, v27.16b, v4.16b\n",
+            "usra v5.16b, v27.16b, #7\n",
+            "usra v6.16b, v28.16b, #7\n",
+            "mul v27.16b, v27.16b, v4.16b\n",
+            "mul v28.16b, v28.16b, v4.16b\n",
             "movi v7.2d, #0\n",
-            "cmhi v31.16b, v30.16b, v20.16b\n",
-            "cmhi v30.16b, v19.16b, v30.16b\n",
-            "sub v30.16b, v30.16b, v31.16b\n",
-            "mul v31.16b, v28.16b, v4.16b\n",
-            "sdot v7.4s, v30.16b, v10.16b\n",
             "movi v29.2d, #0\n",
-            "cmhi v30.16b, v31.16b, v20.16b\n",
-            "cmhi v31.16b, v19.16b, v31.16b\n",
-            "sub v31.16b, v31.16b, v30.16b\n",
-            "mul v30.16b, v27.16b, v5.16b\n",
-            "sdot v29.4s, v31.16b, v10.16b\n",
-            // Group 1: trit 3 (A, B)
-            "cmhi v31.16b, v30.16b, v20.16b\n",
-            "cmhi v30.16b, v19.16b, v30.16b\n",
-            "sub v30.16b, v30.16b, v31.16b\n",
-            "mul v31.16b, v28.16b, v5.16b\n",
-            "sdot v7.4s, v30.16b, v11.16b\n",
+            "sdot v7.4s, v5.16b, v10.16b\n",
+            "sdot v29.4s, v6.16b, v10.16b\n",
+            "cmhs v5.16b, v27.16b, v30.16b\n",
+            "cmhs v6.16b, v28.16b, v31.16b\n",
+            "usra v5.16b, v30.16b, #7\n",
+            "usra v6.16b, v31.16b, #7\n",
+            "sdot v7.4s, v5.16b, v11.16b\n",
+            "sdot v29.4s, v6.16b, v11.16b\n",
             "scvtf v7.4s, v7.4s\n",
-            "cmhi v30.16b, v31.16b, v20.16b\n",
+            "scvtf v29.4s, v29.4s\n",
             "fmla ",
             $l_a,
             ".4s, v7.4s, v25.s[1]\n",
-            "cmhi v31.16b, v19.16b, v31.16b\n",
-            "sub v31.16b, v31.16b, v30.16b\n",
-            "sdot v29.4s, v31.16b, v11.16b\n",
-            "scvtf v29.4s, v29.4s\n",
             "fmla ",
             $l_b,
             ".4s, v29.4s, v26.s[1]\n",
             // Group 2: trit 4 (A, B) + mid01
-            "mul v27.16b, v27.16b, v6.16b\n",
-            "mul v28.16b, v28.16b, v6.16b\n",
             "movi v7.2d, #0\n",
             "movi v29.2d, #0\n",
             "cmhi v30.16b, v19.16b, v27.16b\n",
@@ -6430,8 +6393,6 @@ macro_rules! ptq1_4rows_pinned_interleaved_asm_loop {
     ) => {
         core::arch::asm!(
             "movi v4.16b, #9",
-            "movi v5.16b, #27",
-            "movi v6.16b, #81",
             "movi v19.16b, #86",
             "movi v20.16b, #170",
             "movi v21.16b, #3",

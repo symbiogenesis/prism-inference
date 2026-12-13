@@ -39,11 +39,16 @@ if ($configuration.SchemaVersion -ne 1 -or
     $configuration.NightlyToolchain -notmatch '^nightly-\d{4}-\d{2}-\d{2}-aarch64-pc-windows-msvc$') {
     throw 'The trial requires the stable baseline and a date-pinned Windows ARM64 nightly.'
 }
-if ($Mode -eq 'Compatibility') {
-    if (-not $Toolchain) { $Toolchain = $configuration.NightlyToolchain }
-    if ($Toolchain -cne $configuration.NightlyToolchain) {
-        throw 'Compatibility requires the pinned production nightly; stable is an isolated probe control.'
-    }
+# Check the workspace pin before selecting either compiler or creating evidence.
+$pin = [IO.File]::ReadAllText((Join-Path $repoRoot 'rust-toolchain.toml'))
+$channels = [regex]::Matches($pin, '(?m)^channel = "(?<Channel>nightly-[0-9]{4}-[0-9]{2}-[0-9]{2})"\r?$')
+if ($channels.Count -ne 1 -or
+    $configuration.NightlyToolchain -cne "$($channels[0].Groups['Channel'].Value)-aarch64-pc-windows-msvc") {
+    throw 'The trial nightly must match the production rust-toolchain.toml pin.'
+}
+if (-not $Toolchain) { $Toolchain = $configuration.NightlyToolchain }
+if ($Toolchain -cne $configuration.NightlyToolchain) {
+    throw 'The trial requires the pinned production nightly; stable is an isolated probe control.'
 }
 $candidateProbe = $Mode -eq 'Probe' -and $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch' -and $env:GITHUB_REF -clike 'refs/heads/*'
 if ($FullTests -and ($env:GITHUB_ACTIONS -cne 'true' -or ($env:GITHUB_REF -cne 'refs/heads/main' -and -not $candidateProbe))) {
@@ -131,8 +136,8 @@ try {
         if ([Environment]::GetEnvironmentVariable($name)) { throw "Remove the compiler override before this controlled comparison: $name" }
     }
     foreach ($name in [Environment]::GetEnvironmentVariables().Keys) {
-        if ($name -match '^CARGO_TARGET_.+_RUSTFLAGS$' -and [Environment]::GetEnvironmentVariable($name)) {
-            throw "Remove the target compiler override before this controlled comparison: $name"
+        if ($name -match '^CARGO_(?:TARGET_.+|HOST(?:_.+)?)_RUSTFLAGS$' -and [Environment]::GetEnvironmentVariable($name)) {
+            throw "Remove the host or target compiler override before this controlled comparison: $name"
         }
     }
     $rustc = (Get-Command -Name rustc -CommandType Application -ErrorAction Stop).Source

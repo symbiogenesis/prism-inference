@@ -105,6 +105,8 @@ pub(super) struct PackedBatchReservation {
 pub(super) struct ScheduledWorkItem {
     pub(super) token_start: usize,
     pub(super) token_len: usize,
+    // Logical group index. Short packed tiles can divide a physical KV
+    // head into multiple independently scheduled query groups.
     pub(super) kv_head: usize,
     pub(super) out_len: usize,
 }
@@ -1506,6 +1508,9 @@ struct TileContext<'a> {
     projected: &'a [Vec<f32>],
     base: usize,
     heads_per_kv: usize,
+    // Each scheduled group stays within one physical KV head. The
+    // attention kernel always addresses records using heads_per_kv.
+    heads_per_task: usize,
     scale: f32,
     arithmetic: super::Arithmetic,
 }
@@ -1530,15 +1535,15 @@ impl<'a> TileContext<'a> {
     fn run_single_kv<const G: usize>(
         &self,
         token: usize,
-        kv_head: usize,
+        group: usize,
         output: &mut [f32],
         score_scratch: &mut [f32],
     ) -> std::result::Result<(), (usize, usize, crate::Error)> {
         let input = self
             .attention_at_token(token)
-            .map_err(|err| (token, kv_head, err))?;
+            .map_err(|err| (token, group, err))?;
         let stride = input.history_tokens + 1;
-        let first_query_head = kv_head * self.heads_per_kv;
+        let first_query_head = group * self.heads_per_task;
         let group_elems = G * HEAD_DIM;
         for (group_idx, group_output) in output.chunks_exact_mut(group_elems).enumerate() {
             let group_head = first_query_head + group_idx * G;
@@ -1553,7 +1558,7 @@ impl<'a> TileContext<'a> {
                 )
             };
             if let Err(err) = result {
-                return Err((token, kv_head, err));
+                return Err((token, group, err));
             }
         }
         Ok(())
@@ -1562,12 +1567,12 @@ impl<'a> TileContext<'a> {
     fn run_pair_kv<const G: usize>(
         &self,
         token0: usize,
-        kv_head: usize,
+        group: usize,
         output: &mut [f32],
         score_scratch: &mut [f32],
     ) -> std::result::Result<(), (usize, usize, crate::Error)> {
         let token1 = token0 + 1;
-        let kv_out_len = self.heads_per_kv * HEAD_DIM;
+        let kv_out_len = self.heads_per_task * HEAD_DIM;
         let (out0, out1) = output.split_at_mut(kv_out_len);
         let pair_res = (|| -> Result<()> {
             let input0 = self.attention_at_token(token0)?;
@@ -1583,7 +1588,7 @@ impl<'a> TileContext<'a> {
             let scores1_flat = &mut tail[..needed1];
             let mut score_rows0 = split_mut_slices::<G>(scores0_flat, stride0)?;
             let mut score_rows1 = split_mut_slices::<G>(scores1_flat, stride1)?;
-            let first_query_head = kv_head * self.heads_per_kv;
+            let first_query_head = group * self.heads_per_task;
             let group_elems = G * HEAD_DIM;
             for (group_idx, (out0_group, out1_group)) in out0
                 .chunks_exact_mut(group_elems)
@@ -1606,9 +1611,9 @@ impl<'a> TileContext<'a> {
             Err(pair_err) => {
                 // Re-run tokens singly so an earlier failure in token0 cannot be
                 // shadowed by a later-token failure within the shared pair.
-                self.run_single_kv::<G>(token0, kv_head, out0, score_scratch)?;
-                self.run_single_kv::<G>(token1, kv_head, out1, score_scratch)?;
-                Err((token0, kv_head, pair_err))
+                self.run_single_kv::<G>(token0, group, out0, score_scratch)?;
+                self.run_single_kv::<G>(token1, group, out1, score_scratch)?;
+                Err((token0, group, pair_err))
             }
         }
     }
@@ -1948,6 +1953,33 @@ pub(super) fn attend_tile_with_scratch(
         }
         let kv_heads = keys.heads;
         let heads_per_kv = heads / kv_heads;
+        let num_token_units = count.div_ceil(2);
+        let kv_items = checked_product(&[num_token_units, kv_heads])?;
+        let workers = parallelism.workers().clamp(1, MAX_ROW_WORKERS);
+        let pair_toks = count.min(2);
+        let max_score_elems = MAX_WORKER_SCORE_SCRATCH_BYTES / size_of::<f32>();
+        let row_denom = kv_items
+            .min(workers)
+            .saturating_mul(pair_toks)
+            .saturating_mul(end);
+        let max_unit_rows = (max_score_elems / row_denom).clamp(1, heads_per_kv);
+        let full_unit = grouped_head_unit(heads_per_kv, max_unit_rows);
+
+        // A two-token Swift tile has just four KV items. If the whole
+        // six-head unit fits, split it across idle workers in complete
+        // groups of three or two. Keep both causal tokens together. The
+        // number of score rows is unchanged and smaller worker slices can
+        // reuse at least as much of the caller's buffer.
+        let splits = if heads_per_kv == 6 && full_unit == 6 {
+            (workers / kv_items).clamp(1, 3)
+        } else {
+            1
+        };
+        let unit = full_unit / splits;
+        let groups = kv_heads * splits;
+        let total_items = kv_items * splits;
+        let active_workers = total_items.min(workers);
+        let heads_per_task = heads_per_kv / splits;
         let ctx = TileContext {
             keys,
             values,
@@ -1955,26 +1987,13 @@ pub(super) fn attend_tile_with_scratch(
             projected,
             base,
             heads_per_kv,
+            heads_per_task,
             scale,
             arithmetic,
         };
-        let num_token_units = count.div_ceil(2);
-        let total_items = checked_product(&[num_token_units, kv_heads])?;
-        let kv_out_len = checked_product(&[heads_per_kv, HEAD_DIM])?;
+        let group_len = checked_product(&[heads_per_task, HEAD_DIM])?;
         let total_out_elems = checked_product(&[count, width])?;
         resize_f32s(total_out_elems, &mut tile_scratch.kv_major_outputs)?;
-
-        let active_workers = total_items
-            .min(parallelism.workers().max(1))
-            .min(MAX_ROW_WORKERS);
-        let pair_toks = if count >= 2 { 2 } else { 1 };
-        let max_score_elems = MAX_WORKER_SCORE_SCRATCH_BYTES / size_of::<f32>();
-        let row_denom = active_workers
-            .saturating_mul(pair_toks)
-            .saturating_mul(end)
-            .max(1);
-        let max_unit_rows = (max_score_elems / row_denom).clamp(1, heads_per_kv);
-        let unit = grouped_head_unit(heads_per_kv, max_unit_rows);
         let score_rows_per_worker = checked_product(&[pair_toks, unit])?;
         let worker_score_len = checked_product(&[score_rows_per_worker, end])?;
         // Every complete worker slice in the caller's tile buffer can serve a
@@ -1997,14 +2016,14 @@ pub(super) fn attend_tile_with_scratch(
             for u in 0..num_token_units {
                 let token_start = u * 2;
                 let token_len = (count - token_start).min(2);
-                let chunk_len = token_len * kv_out_len;
-                for kv_head in 0..kv_heads {
+                let chunk_len = token_len * group_len;
+                for group in 0..groups {
                     let (out_slice, tail) = std::mem::take(&mut rem_out).split_at_mut(chunk_len);
                     rem_out = tail;
                     let item = ScheduledWorkItem {
                         token_start,
                         token_len,
-                        kv_head,
+                        kv_head: group,
                         out_len: chunk_len,
                     };
                     if let Err(err) = ctx.run_item(item, out_slice, worker_scores, unit) {
@@ -2025,14 +2044,14 @@ pub(super) fn attend_tile_with_scratch(
             for u in 0..num_token_units {
                 let token_start = u * 2;
                 let token_len = (count - token_start).min(2);
-                let chunk_len = token_len * kv_out_len;
-                for kv_head in 0..kv_heads {
+                let chunk_len = token_len * group_len;
+                for group in 0..groups {
                     let (kv_block, tail) = rem_out.split_at(chunk_len);
                     rem_out = tail;
-                    let dst_offset = kv_head * kv_out_len;
+                    let dst_offset = group * group_len;
                     for local_tok in 0..token_len {
-                        let src = &kv_block[local_tok * kv_out_len..(local_tok + 1) * kv_out_len];
-                        attended[token_start + local_tok][dst_offset..dst_offset + kv_out_len]
+                        let src = &kv_block[local_tok * group_len..(local_tok + 1) * group_len];
+                        attended[token_start + local_tok][dst_offset..dst_offset + group_len]
                             .copy_from_slice(src);
                     }
                 }
@@ -2042,8 +2061,8 @@ pub(super) fn attend_tile_with_scratch(
                 &mut tile_scratch.schedule,
                 count,
                 base,
-                kv_heads,
-                kv_out_len,
+                groups,
+                group_len,
                 active_workers,
             )?;
             let used_workers = summary.used_workers;
@@ -2108,16 +2127,16 @@ pub(super) fn attend_tile_with_scratch(
             for u in 0..num_token_units {
                 let token_start = u * 2;
                 let token_len = (count - token_start).min(2);
-                let chunk_len = token_len * kv_out_len;
-                for kv_head in 0..kv_heads {
+                let chunk_len = token_len * group_len;
+                for group in 0..groups {
                     let out_offset = tile_scratch.schedule.item_offsets[idx];
                     idx += 1;
                     let kv_block =
                         &tile_scratch.kv_major_outputs[out_offset..out_offset + chunk_len];
-                    let dst_offset = kv_head * kv_out_len;
+                    let dst_offset = group * group_len;
                     for local_tok in 0..token_len {
-                        let src = &kv_block[local_tok * kv_out_len..(local_tok + 1) * kv_out_len];
-                        attended[token_start + local_tok][dst_offset..dst_offset + kv_out_len]
+                        let src = &kv_block[local_tok * group_len..(local_tok + 1) * group_len];
+                        attended[token_start + local_tok][dst_offset..dst_offset + group_len]
                             .copy_from_slice(src);
                     }
                 }

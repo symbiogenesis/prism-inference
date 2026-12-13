@@ -1986,7 +1986,7 @@ fn paired_tile_error_fallback_preserves_earliest_token_error() -> Result<()> {
     assert!(serial_err.contains("packed attention output"));
 
     #[cfg(feature = "parallel-rows")]
-    {
+    for workers in [2, 4, 6] {
         let mut parallel_out = vec![vec![13.0_f32; heads * HEAD_DIM]; count];
         let mut parallel_scores = vec![17.0_f32; count * (base + count)];
         let parallel_err = attend_tile(
@@ -2000,7 +2000,7 @@ fn paired_tile_error_fallback_preserves_earliest_token_error() -> Result<()> {
             heads,
             1.0 / 16.0,
             super::super::Arithmetic::PinnedSwift,
-            &RowParallelism::new(2)?,
+            &RowParallelism::new(workers)?,
         )
         .err()
         .ok_or_else(|| invalid("expected parallel token 0 error"))?
@@ -2130,6 +2130,77 @@ fn clone_packed_kv(src: &KvCache, truncate_tokens: Option<usize>) -> Result<KvCa
         dst.len = tokens * src.width;
     }
     Ok(dst)
+}
+
+#[cfg(feature = "parallel-rows")]
+#[test]
+fn packed_short_tiles_use_idle_workers_without_growing_score_storage() -> Result<()> {
+    let base = 63;
+    let width = 24 * HEAD_DIM;
+    let mut scratch = PackedTileScratch::default();
+    let (keys, values) = seeded_kv_pair(KvCachePolicy::Rotated4, 4, base + 4, base + 4)?;
+    for count in [2, 4, 1, 3] {
+        let end = base + count;
+        let keys = clone_packed_kv(&keys, Some(end))?;
+        let values = clone_packed_kv(&values, Some(end))?;
+        let queries = (0..count)
+            .map(|t| input(width, u16::try_from(5 + t)?))
+            .collect::<Result<Vec<_>>>()?;
+        let projected = vec![input(2 * width, 17)?; count];
+        let mut scores = vec![f32::NAN; count * end];
+        let mut expected = vec![vec![0.0; width]; count];
+        attend_tile(
+            &keys,
+            &values,
+            &queries,
+            &projected,
+            &mut expected,
+            &mut scores,
+            base,
+            24,
+            0.0625,
+            super::super::Arithmetic::PinnedSwift,
+            &RowParallelism::default(),
+        )?;
+        for workers in [8, 12, 16] {
+            let mut actual = vec![vec![f32::NAN; width]; count];
+            scores.fill(f32::NAN);
+            scratch.worker_scores.fill(f32::NAN);
+            attend_tile_with_scratch(
+                &keys,
+                &values,
+                &queries,
+                &projected,
+                &mut actual,
+                &mut scores,
+                base,
+                24,
+                0.0625,
+                super::super::Arithmetic::PinnedSwift,
+                &mut scratch,
+                &RowParallelism::new(workers)?,
+            )?;
+            let expected_workers = if count <= 2 {
+                workers.min(12)
+            } else if workers == 16 {
+                16
+            } else {
+                8
+            };
+            let (_, schedule) = scratch
+                .schedule
+                .prepared
+                .as_ref()
+                .ok_or_else(|| invalid("missing schedule"))?;
+            assert_eq!(schedule.used_workers, expected_workers);
+            let score_rows = 24 * count.div_ceil(2) * count.min(2);
+            assert!(scratch.worker_scores.len() <= score_rows * end);
+            for (a, b) in actual.iter().flatten().zip(expected.iter().flatten()) {
+                assert_eq!(a.to_bits(), b.to_bits(), "count={count}, workers={workers}");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "parallel-rows")]

@@ -17,7 +17,7 @@ fn logits_witness_distinguishes_unique_recycled_and_fresh_rows() {
     let (row, detached) = mutable_logits_with_scratch(&mut logits, || pool.pop());
     assert_eq!(row.as_ptr(), recycled);
     assert_eq!(detached, None);
-    assert!(pool.is_empty());
+    assert_eq!(pool.len(), 0);
     assert_eq!(snapshot.as_ptr(), unique);
 
     let snapshot = Arc::clone(&logits);

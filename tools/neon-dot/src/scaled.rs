@@ -1486,6 +1486,62 @@ mod tests {
     }
 
     #[test]
+    fn x1_scaled_pq2_odd_entry_and_even_pairs_cover_every_row_width() {
+        fn check<const ROWS: usize, const FUSED: bool>(
+            cap: crate::Pq2Dotprod,
+            row: &[u8],
+            act: &[Pq2Activation],
+            invalid: bool,
+        ) {
+            let rows = [row; ROWS];
+            let expected = portable::<ROWS, FUSED>(rows, act);
+            assert_eq!(expected.is_none(), invalid);
+            assert_eq!(
+                cap.dot_scaled_rows::<ROWS, FUSED>(rows, act)
+                    .map(|v| v.map(f32::to_bits)),
+                expected.map(|v| v.map(f32::to_bits)),
+            );
+        }
+
+        let Some(cap) = crate::Pq2Dotprod::detect() else {
+            return;
+        };
+        let activations = std::array::from_fn::<_, 7, _>(|block| {
+            let values = std::array::from_fn(|lane| {
+                i8::from_le_bytes([(lane * 37 + block * 19).to_le_bytes()[0]])
+            });
+            Pq2Activation {
+                scale: f32::from_bits(0x3da0_0001),
+                sum: values.iter().map(|&v| i32::from(v)).sum(),
+                values,
+            }
+        });
+        for count in 1..=activations.len() {
+            let act = &activations[..count];
+            let mut bytes = [0_u8; 1 + 7 * 34];
+            let row = &mut bytes[1..=count * 34];
+            for (block, data) in row.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+                data.fill((block * 91 + 7).to_le_bytes()[0]);
+                data[..2].copy_from_slice(&0xfbff_u16.to_le_bytes());
+            }
+            for bad_scale in [None, Some(0x7c00_u16), Some(0xfc01)] {
+                if let Some(bits) = bad_scale {
+                    row[count * 34 - 34..count * 34 - 32].copy_from_slice(&bits.to_le_bytes());
+                }
+                let invalid = bad_scale.is_some();
+                check::<1, true>(cap, row, act, invalid);
+                check::<1, false>(cap, row, act, invalid);
+                check::<4, true>(cap, row, act, invalid);
+                check::<4, false>(cap, row, act, invalid);
+                check::<8, true>(cap, row, act, invalid);
+                check::<8, false>(cap, row, act, invalid);
+                check::<16, true>(cap, row, act, invalid);
+                check::<16, false>(cap, row, act, invalid);
+            }
+        }
+    }
+
+    #[test]
     fn x1_scaled_pq2_quartets_preserve_each_digit_and_signed_extremes() {
         let Some(cap) = crate::Pq2Dotprod::detect() else {
             return;

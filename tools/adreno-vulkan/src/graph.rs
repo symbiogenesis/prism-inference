@@ -40,8 +40,8 @@ use crate::{
         BatchTokenPath, KIND_PQ2, KIND_PTQ1, KIND_Q8_0, MIN_SCRATCH_BYTES,
         PreparedProjectionShaders, PreparedShaderSpec, ProjectionPipelines, Q8_0_WORDS_PER_BLOCK,
         Q8K_4PLANE_WORDS_PER_HALF, ShaderModuleDescriptor, attention_push_constants, checked_grid,
-        ensure_finite_f32, f32_slice_bytes, hadamard_norm_bits, prepare_shader_specs_parallel,
-        repack_coalesced_into_bytes, repack_coalesced_word_count,
+        checked_grid_limits, ensure_finite_f32, f32_slice_bytes, hadamard_norm_bits,
+        prepare_shader_specs_parallel, repack_coalesced_into_bytes, repack_coalesced_word_count,
         should_use_gate_up_swiglu_splitk_limits, supports_32tok_128x32, supports_32tok_gemm,
         supports_splitk_gemv, u32_slice_bytes, validate_matrix,
     },
@@ -618,8 +618,8 @@ impl VulkanLayerPipelines {
             (b"attn_flash_gqa6_decode_uvec4_f16kv", 5, 10, |_, wave64| {
                 spirv::attn_flash_gqa6_decode_uvec4_f16kv_with_subgroup(wave64)
             }),
-            (b"attn_flash_decode_combine", 2, 3, |_, _| {
-                spirv::attn_flash_decode_combine_f32()
+            (b"attn_flash_decode_combine", 3, 3, |_, _| {
+                spirv::attn_flash_decode_combine_with_params_f32()
             }),
             (b"rms_norm_f32", 3, 2, |_, wave64| {
                 spirv::rms_norm_f32_with_subgroup(wave64)
@@ -2237,8 +2237,54 @@ impl TileOutputTarget<'_> {
 struct DecodeCbCacheKey {
     has_active_lora: bool,
     has_active_residual: bool,
-    splitk_bucket: u32,
+    attention: DecodeAttention,
     output_mode: LogitOutputMode,
+}
+
+// Command topology changes once at 64 positions. Within SplitK the indirect
+// grid, partial kernel and combine kernel all read the same live split count.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum DecodeAttention {
+    None,
+    Direct,
+    SplitK,
+}
+
+const fn flash_splits(total_seq: u32) -> u32 {
+    if total_seq < 64 {
+        1
+    } else if total_seq <= 128 {
+        2
+    } else if total_seq >= 64 * spirv::ATTN_FLASH_GQA6_MAX_DECODE_SPLITS {
+        spirv::ATTN_FLASH_GQA6_MAX_DECODE_SPLITS
+    } else {
+        total_seq.div_ceil(64)
+    }
+}
+
+fn decode_parameters(
+    position: usize,
+    flash_geometry: Option<&GraphGeometry>,
+    limits: &crate::VulkanComputeLimits,
+) -> Result<[u32; 6], Error> {
+    let pos = u32::try_from(position)
+        .map_err(|_| Error::ResourceLimit("position exceeds u32".to_owned()))?;
+    let total = pos
+        .checked_add(1)
+        .ok_or_else(|| Error::ResourceLimit("total_seq exceeds u32".to_owned()))?;
+    let [splits, kv_heads, groups] = if let Some(geometry) = flash_geometry {
+        let kv_heads = u32::try_from(geometry.kv_heads)
+            .map_err(|_| Error::ResourceLimit("kv_heads exceeds u32".to_owned()))?;
+        let groups = if geometry.head.is_multiple_of(8) {
+            2
+        } else {
+            1
+        };
+        checked_grid_limits(limits, [flash_splits(total), kv_heads, groups])?
+    } else {
+        [1, 1, 1]
+    };
+    Ok([pos, total, pos, splits, kv_heads, groups])
 }
 
 struct CachedDecodeProgram {
@@ -2289,6 +2335,12 @@ impl<'a> BufferCleanupGuard<'a> {
 
     fn alloc_readback_storage(&mut self, bytes: u64) -> Result<BufferId, Error> {
         let id = self.device.create_readback_storage_buffer(bytes)?;
+        self.buffers.push(id);
+        Ok(id)
+    }
+
+    fn alloc_decode_parameters(&mut self) -> Result<BufferId, Error> {
+        let id = self.device.create_decode_parameters(MIN_SCRATCH_BYTES)?;
         self.buffers.push(id);
         Ok(id)
     }
@@ -4025,69 +4077,57 @@ impl VulkanBatchedGraphExecutor {
         }
 
         self.current_tile_uses_decode_params = tokens.len() == 1 && staged_bank.is_none();
-        if self.current_tile_uses_decode_params {
-            let pos_u32 = u32::try_from(self.position)
-                .map_err(|_| Error::ResourceLimit("position exceeds u32".to_owned()))?;
-            let total_seq = self.position + 1;
-            let total_seq_u32 = u32::try_from(total_seq)
-                .map_err(|_| Error::ResourceLimit("total_seq exceeds u32".to_owned()))?;
-            let num_splits_u32 = if self.can_use_flash_gqa6() && total_seq >= 64 {
-                let max_splits =
-                    usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_DECODE_SPLITS).unwrap_or(32);
-                let num_splits = total_seq.div_ceil(64).min(max_splits).max(2);
-                u32::try_from(num_splits)
-                    .map_err(|_| Error::ResourceLimit("num_splits exceeds u32".to_owned()))?
-            } else {
-                1
-            };
-            self.device.write_buffer_u32(
-                self.scratch.decode_params,
-                &[pos_u32, total_seq_u32, pos_u32, num_splits_u32],
+        let attention = if self.current_tile_uses_decode_params {
+            let can_flash = self.can_use_flash_gqa6();
+            let params = decode_parameters(
+                self.position,
+                can_flash.then_some(&self.geometry),
+                &self.device.capabilities().compute_limits,
             )?;
-        }
+            self.device
+                .write_buffer_u32(self.scratch.decode_params, &params)?;
+            if self.rope_frequency_plan.is_none() {
+                Some(DecodeAttention::None)
+            } else if can_flash {
+                Some(if params[3] == 1 {
+                    DecodeAttention::Direct
+                } else {
+                    DecodeAttention::SplitK
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         Ok(PreparedTileUpload {
             staged_bank,
             has_full_layers: self.rope_frequency_plan.is_some(),
+            attention,
         })
     }
 
     fn decode_cb_cache_key(
         &self,
         prepared: &PreparedTileUpload,
-        t_len: usize,
         drain_at_tile_end: bool,
         output_mode: LogitOutputMode,
-    ) -> Result<Option<DecodeCbCacheKey>, Error> {
-        if t_len != 1 || !drain_at_tile_end || prepared.staged_bank.is_some() {
-            return Ok(None);
+    ) -> Option<DecodeCbCacheKey> {
+        if !drain_at_tile_end {
+            return None;
         }
+        let attention = prepared.attention?;
         let step = self.active_decode_step();
         if self.is_in_withdrawal_taper_window(step) {
-            return Ok(None);
+            return None;
         }
-        let splitk_bucket = if !prepared.has_full_layers {
-            0_u32
-        } else if self.can_use_flash_gqa6() {
-            let total_seq = self.position + 1;
-            if total_seq < 64 {
-                1_u32
-            } else {
-                let max_splits =
-                    usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_DECODE_SPLITS).unwrap_or(32);
-                let num_splits = total_seq.div_ceil(64).min(max_splits).max(2);
-                u32::try_from(num_splits)
-                    .map_err(|_| Error::ResourceLimit("num_splits exceeds u32".to_owned()))?
-            }
-        } else {
-            return Ok(None);
-        };
-        Ok(Some(DecodeCbCacheKey {
+        Some(DecodeCbCacheKey {
             has_active_lora: self.multi_rank_scale.is_some_and(|s| s != 0.0),
             has_active_residual: self.is_residual_steering_active_for_step(step),
-            splitk_bucket,
+            attention,
             output_mode,
-        }))
+        })
     }
 
     fn record_chunk_layers(
@@ -4259,7 +4299,7 @@ impl VulkanBatchedGraphExecutor {
                     }
                 }
             } else if let Some(cache_key) =
-                self.decode_cb_cache_key(&prepared, t_len, drain_at_tile_end, output_mode)?
+                self.decode_cb_cache_key(&prepared, drain_at_tile_end, output_mode)
             {
                 let current_gen = self.device.buffer_free_generation();
                 let mut cache_hit = false;
@@ -6208,11 +6248,7 @@ impl VulkanBatchedGraphExecutor {
             let use_dp = u32::from(self.current_tile_uses_decode_params);
 
             if tokens == 1 && total_seq >= 64 {
-                let max_splits =
-                    usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_DECODE_SPLITS).unwrap_or(32);
-                let num_splits = total_seq.div_ceil(64).min(max_splits).max(2);
-                let num_splits_u32 = u32::try_from(num_splits)
-                    .map_err(|_| Error::ResourceLimit("num_splits exceeds u32".to_owned()))?;
+                let num_splits_u32 = flash_splits(total_seq_u32);
                 let (decode_pipeline, z_groups) = if self.geometry.head.is_multiple_of(8) {
                     (
                         self.pipelines.attn_flash_gqa6_decode_splitk_uvec4_f16kv,
@@ -6221,7 +6257,7 @@ impl VulkanBatchedGraphExecutor {
                 } else {
                     (self.pipelines.attn_flash_gqa6_decode_splitk_f16kv, 1_u32)
                 };
-                self.batch_recorder.push_barrier(
+                self.batch_recorder.push_splitk_decode(
                     decode_pipeline,
                     &[
                         BufferSpan::whole(query_buf),
@@ -6249,8 +6285,13 @@ impl VulkanBatchedGraphExecutor {
                     &[
                         BufferSpan::whole(self.scratch.flash_decode_partials),
                         BufferSpan::whole(attended_buf),
+                        BufferSpan::whole(self.scratch.decode_params),
                     ],
-                    &[num_heads_u32, head_dim_u32, num_splits_u32],
+                    &[
+                        num_heads_u32,
+                        head_dim_u32,
+                        if use_dp == 0 { num_splits_u32 } else { 0 },
+                    ],
                     checked_grid(&self.device, [num_heads_u32, 1, 1])?,
                 );
             } else if tokens == 1 && self.geometry.head.is_multiple_of(8) {
@@ -6281,11 +6322,7 @@ impl VulkanBatchedGraphExecutor {
                 .contains(&tokens)
                 && total_seq >= 64
             {
-                let max_splits =
-                    usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_DECODE_SPLITS).unwrap_or(32);
-                let num_splits = total_seq.div_ceil(64).min(max_splits).max(2);
-                let num_splits_u32 = u32::try_from(num_splits)
-                    .map_err(|_| Error::ResourceLimit("num_splits exceeds u32".to_owned()))?;
+                let num_splits_u32 = flash_splits(total_seq_u32);
                 self.batch_recorder.push_barrier(
                     self.pipelines.attn_flash_gqa6_verify_splitk_f16kv,
                     &[
@@ -10161,6 +10198,7 @@ fn upload_full_attention(
 }
 
 struct PreparedTileUpload {
+    attention: Option<DecodeAttention>,
     staged_bank: Option<usize>,
     has_full_layers: bool,
 }
@@ -10537,7 +10575,7 @@ fn allocate_scratch(
         allocated_tile_tokens: plan.allocated_tile_tokens,
         logits: guard.alloc_readback_storage(logits_bytes)?,
         dummy_state: guard.alloc_storage(sizes[20])?,
-        decode_params: guard.alloc_storage(16_u64.max(MIN_SCRATCH_BYTES))?,
+        decode_params: guard.alloc_decode_parameters()?,
         argmax_partials: guard.alloc_storage(
             u32_slice_bytes(geometry.vocabulary.div_ceil(256).max(1) * 3)?.max(MIN_SCRATCH_BYTES),
         )?,
@@ -12733,6 +12771,87 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Requires live Qualcomm Adreno Vulkan hardware."]
+    fn live_indirect_decode_replays_split_growth_and_rollback() -> Result<(), Error> {
+        let mut dev = AdrenoVulkanDevice::open()?;
+        let wave = dev.capabilities().wave64_subgroup_shuffle;
+        let split = dev.create_compute_pipeline(
+            &spirv::attn_flash_gqa6_decode_splitk_uvec4_f16kv_with_subgroup(wave),
+            5,
+            10,
+        )?;
+        let combine =
+            dev.create_compute_pipeline(&spirv::attn_flash_decode_combine_with_params_f32(), 3, 3)?;
+        let direct = dev.create_compute_pipeline(&spirv::attn_flash_decode_combine_f32(), 2, 3)?;
+        let geometry = GraphGeometry {
+            heads: 6,
+            kv_heads: 1,
+            head: 256,
+            ..bonsai_27b_test_geometry()
+        };
+        let q = dev.create_storage_buffer(6 * 256 * 4)?;
+        let k = dev.create_storage_buffer(2048 * 256 * 2)?;
+        let v = dev.create_storage_buffer(2048 * 256 * 2)?;
+        let partial = dev.create_storage_buffer(32 * 6 * 258 * 4)?;
+        let output = dev.create_readback_storage_buffer(6 * 256 * 4)?;
+        let params = dev.create_decode_parameters(24)?;
+        dev.fill_buffer_zero(q, 0, dev.buffer_size_bytes(q)?)?;
+        dev.fill_buffer_zero(k, 0, dev.buffer_size_bytes(k)?)?;
+        let values: Vec<u32> = (0..2048_u32)
+            .flat_map(|i| std::iter::repeat_n((0x3000 + i) * 0x0001_0001, 128))
+            .collect();
+        dev.write_buffer_u32(v, &values)?;
+        let scale = (1.0_f32 / 16.0).to_bits();
+        let mut batch = CommandBatchRecorder::new();
+        let bindings = [q, k, v, partial, params];
+        batch.push_splitk_decode(
+            split,
+            &bindings.map(BufferSpan::whole),
+            &[1, 64, 63, 6, 1, 256, scale, 1, 2, 1],
+            [2, 1, 2],
+        );
+        batch.push_barrier(
+            combine,
+            &[partial, output, params].map(BufferSpan::whole),
+            &[6, 256, 0],
+            [6, 1, 1],
+        );
+        let upload = |dev: &AdrenoVulkanDevice, pos| {
+            let words =
+                decode_parameters(pos, Some(&geometry), &dev.capabilities().compute_limits)?;
+            dev.write_buffer_u32(params, &words)?;
+            Ok::<_, Error>(words)
+        };
+        upload(&dev, 63)?;
+        let cached = dev
+            .submit_and_record_cached_batches(&batch, 2, true, &|| Ok(()))?
+            .ok_or_else(|| {
+                Error::ResourceLimit("indirect test requires reusable commands".to_owned())
+            })?;
+        for pos in [128, 2047, 64, 192] {
+            let [past, total, _, count, y, z] = upload(&dev, pos)?;
+            dev.fill_buffer_zero(partial, 0, dev.buffer_size_bytes(partial)?)?;
+            for chunk in &cached {
+                dev.submit_cached_chunk(chunk)?;
+            }
+            let mut actual = [0_u8; 6 * 256 * 4];
+            dev.read_buffer_bytes(output, &mut actual)?;
+            dev.submit_compute(
+                split,
+                &bindings,
+                &[1, total, past, 6, 1, 256, scale, 1, count, 0],
+                [count, y, z],
+            )?;
+            dev.submit_compute(direct, &[partial, output], &[6, 256, count], [6, 1, 1])?;
+            let mut expected = [0_u8; 6 * 256 * 4];
+            dev.read_buffer_bytes(output, &mut expected)?;
+            assert!(actual == expected, "stale split count at position {pos}");
+        }
+        dev.free_cached_chunks(cached);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires live Vulkan compute hardware (Adreno)"]
     #[expect(
         clippy::too_many_lines,
@@ -14179,11 +14298,54 @@ mod tests {
     }
 
     #[test]
+    fn indirect_decode_grid_preserves_splits_and_checks_each_upload() -> Result<(), Error> {
+        let mut limits = crate::VulkanComputeLimits {
+            max_compute_shared_memory_size: 16_384,
+            max_compute_work_group_count: [32, 4, 2],
+            max_compute_work_group_invocations: 512,
+            max_compute_work_group_size: [256, 2, 1],
+            max_storage_buffer_range: 1 << 30,
+            max_push_constants_size: 128,
+        };
+        let mut geometry = bonsai_27b_test_geometry();
+        for pos in 0..4096_u32 {
+            let total = pos + 1;
+            let expected = if total < 64 {
+                1
+            } else {
+                total.div_ceil(64).clamp(2, 32)
+            };
+            assert_eq!(
+                decode_parameters(usize::try_from(pos).unwrap_or(0), Some(&geometry), &limits)?,
+                [pos, total, pos, expected, 4, 2]
+            );
+        }
+        assert_eq!(
+            decode_parameters(128, None, &limits)?,
+            [128, 129, 128, 1, 1, 1]
+        );
+        assert!(decode_parameters(usize::MAX, Some(&geometry), &limits).is_err());
+        limits.max_compute_work_group_count = [2, 4, 2];
+        assert!(decode_parameters(127, Some(&geometry), &limits).is_ok());
+        assert!(decode_parameters(128, Some(&geometry), &limits).is_err());
+        limits.max_compute_work_group_count = [32, 4, 1];
+        assert!(decode_parameters(128, Some(&geometry), &limits).is_err());
+        geometry.head = 130;
+        assert_eq!(
+            decode_parameters(128, Some(&geometry), &limits)?,
+            [128, 129, 128, 3, 4, 1]
+        );
+        limits.max_compute_work_group_count[1] = 3;
+        assert!(decode_parameters(128, Some(&geometry), &limits).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn compact_decode_program_reuses_exact_key_and_bounds_replacements() {
         let plain = DecodeCbCacheKey {
             has_active_lora: false,
             has_active_residual: false,
-            splitk_bucket: 1,
+            attention: DecodeAttention::Direct,
             output_mode: LogitOutputMode::Logits,
         };
         let program = |generation| CachedDecodeProgram {
@@ -14206,7 +14368,7 @@ mod tests {
             ..first
         };
         let split = DecodeCbCacheKey {
-            splitk_bucket: 2,
+            attention: DecodeAttention::SplitK,
             ..cutoff
         };
         let lora = DecodeCbCacheKey {
@@ -14270,6 +14432,12 @@ mod tests {
         assert_eq!(direct_decode.num_buffers, 5);
         assert_eq!(direct_decode.push_u32s, 10);
         assert_eq!(spirv::extract_local_size(&direct_decode.words)?, [64, 1, 1]);
+        let combine = by_tag[b"attn_flash_decode_combine".as_slice()];
+        assert_eq!((combine.num_buffers, combine.push_u32s), (3, 3));
+        assert_eq!(
+            combine.words,
+            spirv::attn_flash_decode_combine_with_params_f32()
+        );
 
         let limits = crate::VulkanComputeLimits {
             max_compute_shared_memory_size: 8_224,
@@ -14295,19 +14463,19 @@ mod tests {
         let k_direct = DecodeCbCacheKey {
             has_active_lora: false,
             has_active_residual: false,
-            splitk_bucket: 1,
+            attention: DecodeAttention::Direct,
             output_mode: LogitOutputMode::Logits,
         };
         let k_split2 = DecodeCbCacheKey {
             has_active_lora: false,
             has_active_residual: false,
-            splitk_bucket: 2,
+            attention: DecodeAttention::SplitK,
             output_mode: LogitOutputMode::Logits,
         };
         let k_lora = DecodeCbCacheKey {
             has_active_lora: true,
             has_active_residual: false,
-            splitk_bucket: 1,
+            attention: DecodeAttention::Direct,
             output_mode: LogitOutputMode::Logits,
         };
         assert_ne!(k_direct, k_split2);

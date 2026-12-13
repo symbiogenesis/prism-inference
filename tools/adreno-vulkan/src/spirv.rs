@@ -12228,7 +12228,14 @@ fn emit_attn_flash_gqa6_decode_splitk(
 /// Dispatch: `(num_heads, 1, 1)`.
 #[must_use]
 pub fn attn_flash_decode_combine_f32() -> Vec<u32> {
-    emit_attn_flash_combine_f32(false)
+    emit_attn_flash_combine_f32(FlashCombine::Decode)
+}
+
+// For the batched graph, a zero split push constant selects the live count
+// from the same host buffer as the indirect partial dispatch. Staged tiles
+// still specify the exact count directly without modifying that buffer.
+pub(crate) fn attn_flash_decode_combine_with_params_f32() -> Vec<u32> {
+    emit_attn_flash_combine_f32(FlashCombine::DecodeParameters)
 }
 
 /// Emits multi-token speculative-verify `FlashDecoding` partial combination (`F32` accumulators).
@@ -12238,7 +12245,7 @@ pub fn attn_flash_decode_combine_f32() -> Vec<u32> {
 /// Dispatch: `(num_heads, query_len, 1)`.
 #[must_use]
 pub fn attn_flash_verify_combine_f32() -> Vec<u32> {
-    emit_attn_flash_combine_f32(true)
+    emit_attn_flash_combine_f32(FlashCombine::Verify)
 }
 
 /// Emits Split-K GQA-6 speculative-verify `FlashDecoding` partial kernel (`N = 1..=8`, packed FP16 KV).
@@ -12365,15 +12372,24 @@ pub fn attn_flash_gqa6_verify_splitk_f16kv_with_subgroup(use_subgroup_shuffle: b
     b.finish()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlashCombine {
+    Decode,
+    DecodeParameters,
+    Verify,
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Precomputes per-split softmax scales in LDS and combines partial outputs via vec4 or scalar paths."
 )]
-fn emit_attn_flash_combine_f32(multi_token: bool) -> Vec<u32> {
+fn emit_attn_flash_combine_f32(mode: FlashCombine) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(false, 3);
     let push_var = push_var.unwrap_or(0);
     let partial_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadOnly);
     let out_buf = b.storage_buffer(1, ElemType::F32, AccessMode::ReadWrite);
+    let params = (mode == FlashCombine::DecodeParameters)
+        .then(|| b.storage_buffer(2, ElemType::U32, AccessMode::ReadOnly));
     // [0..MAX_DECODE_SPLITS): scale_s, [MAX_DECODE_SPLITS..2*MAX_DECODE_SPLITS): l_s * scale_s.
     let smem_scale = b.workgroup_f32_array(ATTN_FLASH_GQA6_MAX_DECODE_SPLITS * 2);
 
@@ -12381,11 +12397,18 @@ fn emit_attn_flash_combine_f32(multi_token: bool) -> Vec<u32> {
     let wid_vec = b.workgroup_id();
     let lid = b.load_input_component(lid_vec, 0);
     let head = b.load_input_component(wid_vec, 0);
-    let tok = multi_token.then(|| b.load_input_component(wid_vec, 1));
+    let tok = (mode == FlashCombine::Verify).then(|| b.load_input_component(wid_vec, 1));
 
     let num_heads = b.load_push(push_var, 0);
     let head_dim = b.load_push(push_var, 1);
-    let num_splits = b.load_push(push_var, 2);
+    let pushed_splits = b.load_push(push_var, 2);
+    let num_splits = params.map_or(pushed_splits, |buf| {
+        let zero = b.const_u32(0);
+        let split_index = b.const_u32(3);
+        let dynamic = b.u_eq(pushed_splits, zero);
+        let live = b.load_sb_u32(buf, split_index);
+        b.select(b.u32_t, dynamic, live, pushed_splits)
+    });
 
     let head_ok = b.u_lt(head, num_heads);
     b.emit_if(head_ok, |b| {
@@ -21073,6 +21096,7 @@ mod tests {
             attn_flash_gqa6_decode_splitk_uvec4_f16kv_with_subgroup(false),
             attn_flash_gqa6_decode_splitk_uvec4_f16kv_with_subgroup(true),
             attn_flash_decode_combine_f32(),
+            attn_flash_decode_combine_with_params_f32(),
             conv1d_silu_tap_major_f32(),
             conv1d_silu_offset_tap_major_f32(),
             conv1d_silu_batched_inplace_tap_major_f32(),
@@ -21112,6 +21136,10 @@ mod tests {
             0
         );
         assert_eq!(count_barriers(&attn_flash_decode_combine_f32()), 1);
+        assert_eq!(
+            count_barriers(&attn_flash_decode_combine_with_params_f32()),
+            1
+        );
         Ok(())
     }
 

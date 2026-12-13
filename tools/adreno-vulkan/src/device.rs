@@ -40,6 +40,10 @@ const MAX_PIPELINE_CACHE_BLOB_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_STAGE_BINDINGS: usize = 12;
 const MAX_PUSH_BYTES: usize = 128;
 const MAX_TRACKED_WRITE_RANGES: usize = 16;
+// The host writes [position, total_seq, past_len, splits, kv_heads, head_groups]
+// before queue submission. The final three words are a VkDispatchIndirectCommand.
+const DECODE_GRID_OFFSET: u64 = 12;
+const DECODE_PARAMETERS_BYTES: u64 = DECODE_GRID_OFFSET + 12;
 const MAX_STAGE_PUSH_U32S: usize = MAX_PUSH_BYTES / 4;
 const PIPELINED_COMMAND_SLOT_COUNT: usize = 16;
 const PERSISTENT_MAX_SETS: u32 = 8192;
@@ -231,6 +235,8 @@ pub struct OwnedComputeStage {
     /// Whether an intra-batch compute memory dependency is emitted before this
     /// stage when it is not the first dispatch in a command buffer submission.
     pub barrier_before: bool,
+    // Only reusable split-K commands read their grid at execution time.
+    indirect_decode: bool,
 }
 
 impl OwnedComputeStage {
@@ -262,6 +268,7 @@ impl OwnedComputeStage {
             push_len,
             workgroups,
             barrier_before,
+            indirect_decode: false,
         }
     }
 
@@ -297,6 +304,7 @@ impl PartialEq for OwnedComputeStage {
         self.pipeline == other.pipeline
             && self.workgroups == other.workgroups
             && self.barrier_before == other.barrier_before
+            && self.indirect_decode == other.indirect_decode
             && self.buffer_len == other.buffer_len
             && self.push_len == other.push_len
             && self.buffers() == other.buffers()
@@ -359,6 +367,20 @@ impl CommandBatchRecorder {
         workgroups: [u32; 3],
     ) {
         self.push(pipeline, buffers, push_u32s, workgroups, true);
+    }
+
+    // Binding 4 is the read-only host-uploaded parameter buffer. Transient
+    // commands use the current direct grid even if descriptor caching fails.
+    pub(crate) fn push_splitk_decode(
+        &mut self,
+        pipeline: PipelineId,
+        buffers: &[BufferSpan; 5],
+        push_u32s: &[u32; 10],
+        workgroups: [u32; 3],
+    ) {
+        let mut stage = OwnedComputeStage::new(pipeline, buffers, push_u32s, workgroups, true);
+        stage.indirect_decode = push_u32s[9] != 0;
+        self.stages.push(stage);
     }
 
     /// Appends a compute dispatch stage that runs concurrently with immediately preceding siblings.
@@ -435,7 +457,8 @@ impl CommandBatchRecorder {
         hash_usize(&mut hasher, self.stages.len())?;
         for stage in &self.stages {
             hash_usize(&mut hasher, stage.pipeline.0)?;
-            hash_bytes(&mut hasher, &[u8::from(stage.barrier_before)])?;
+            let flags = u8::from(stage.barrier_before) | (u8::from(stage.indirect_decode) << 1);
+            hash_bytes(&mut hasher, &[flags])?;
             for wg in stage.workgroups {
                 hash_u32(&mut hasher, wg)?;
             }
@@ -762,7 +785,14 @@ struct OwnedBuffer {
     size_bytes: u64,
     allocation_size: u64,
     host_coherent: bool,
+    indirect: bool,
     mapped: MappedPtr,
+}
+
+#[derive(Clone, Copy)]
+enum DispatchGrid {
+    Direct([u32; 3]),
+    Decode(BufferId),
 }
 
 fn destroy_owned_buffer(device: &ash::Device, buf: &OwnedBuffer) {
@@ -1634,6 +1664,15 @@ impl AdrenoVulkanDevice {
         self.create_storage_buffer_with_preference(
             size_bytes,
             BufferMemoryPreference::DeviceDefault,
+            false,
+        )
+    }
+
+    pub(crate) fn create_decode_parameters(&mut self, size_bytes: u64) -> Result<BufferId, Error> {
+        self.create_storage_buffer_with_preference(
+            size_bytes.max(DECODE_PARAMETERS_BYTES),
+            BufferMemoryPreference::DeviceDefault,
+            true,
         )
     }
 
@@ -1713,6 +1752,7 @@ impl AdrenoVulkanDevice {
         self.create_storage_buffer_with_preference(
             size_bytes,
             BufferMemoryPreference::HostCachedReadback,
+            false,
         )
     }
 
@@ -1720,12 +1760,17 @@ impl AdrenoVulkanDevice {
         &mut self,
         size_bytes: u64,
         preference: BufferMemoryPreference,
+        indirect: bool,
     ) -> Result<BufferId, Error> {
         self.ensure_healthy()?;
         let size = size_bytes.max(4);
+        let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        if indirect {
+            usage |= vk::BufferUsageFlags::INDIRECT_BUFFER;
+        }
         let buf_info = vk::BufferCreateInfo::default()
             .size(size)
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: Creating `vk::Buffer` on live device.
         let buffer = unsafe { self.device.create_buffer(&buf_info, None) }
@@ -1794,6 +1839,7 @@ impl AdrenoVulkanDevice {
             size_bytes: size,
             allocation_size: reqs.size,
             host_coherent,
+            indirect,
             mapped,
         };
         if let Some((empty_idx, empty_slot)) = self
@@ -2850,6 +2896,18 @@ impl AdrenoVulkanDevice {
             )?;
             total_descriptors += stage.binding_count();
             self.validate_buffer_spans(stage.buffers())?;
+            if stage.indirect_decode {
+                let span = stage.buffers[4];
+                if span != BufferSpan::whole(span.buffer)
+                    || !self.buffers[span.buffer.0].as_ref().is_some_and(|buffer| {
+                        buffer.indirect && buffer.size_bytes >= DECODE_PARAMETERS_BYTES
+                    })
+                {
+                    return Err(Error::InvalidInput(
+                        "invalid indirect decode buffer".to_owned(),
+                    ));
+                }
+            }
         }
         if enforce_single_submit_bounds && total_descriptors > MAX_DESCRIPTORS_PER_SUBMIT {
             return Err(Error::ResourceLimit(format!(
@@ -3416,9 +3474,14 @@ impl AdrenoVulkanDevice {
         )?;
         self.record_and_submit_slot(
             slot_idx,
-            stages
-                .iter()
-                .map(|s| (s.pipeline, s.push_u32s, s.workgroups, true)),
+            stages.iter().map(|s| {
+                (
+                    s.pipeline,
+                    s.push_u32s,
+                    DispatchGrid::Direct(s.workgroups),
+                    true,
+                )
+            }),
             true,
         )
     }
@@ -3433,9 +3496,14 @@ impl AdrenoVulkanDevice {
         )?;
         self.record_and_submit_slot(
             slot_idx,
-            stages
-                .iter()
-                .map(|s| (s.pipeline, s.push_u32s, s.workgroups, true)),
+            stages.iter().map(|s| {
+                (
+                    s.pipeline,
+                    s.push_u32s,
+                    DispatchGrid::Direct(s.workgroups),
+                    true,
+                )
+            }),
             true,
         )
     }
@@ -3454,9 +3522,14 @@ impl AdrenoVulkanDevice {
         )?;
         self.record_and_submit_slot(
             slot_idx,
-            stages
-                .iter()
-                .map(|s| (s.pipeline, s.push_u32s(), s.workgroups, s.barrier_before)),
+            stages.iter().map(|s| {
+                (
+                    s.pipeline,
+                    s.push_u32s(),
+                    DispatchGrid::Direct(s.workgroups),
+                    s.barrier_before,
+                )
+            }),
             is_final_chunk,
         )
     }
@@ -3464,7 +3537,7 @@ impl AdrenoVulkanDevice {
     fn record_command_buffer_stages<'a>(
         &self,
         cmd_buf: vk::CommandBuffer,
-        stages: impl Iterator<Item = (PipelineId, &'a [u32], [u32; 3], bool)>,
+        stages: impl Iterator<Item = (PipelineId, &'a [u32], DispatchGrid, bool)>,
         descriptor_sets: &[vk::DescriptorSet],
         is_final_chunk: bool,
         usage_flags: vk::CommandBufferUsageFlags,
@@ -3523,7 +3596,14 @@ impl AdrenoVulkanDevice {
             }
             let bind_pipeline = last_pipeline != Some(pipe_id);
             last_pipeline = Some(pipe_id);
-            self.record_stage_dispatch(cmd_buf, pipe_id, set, push_u32s, workgroups, bind_pipeline);
+            self.record_stage_dispatch(
+                cmd_buf,
+                pipe_id,
+                set,
+                push_u32s,
+                workgroups,
+                bind_pipeline,
+            )?;
         }
 
         let (dst_stage, dst_access) = if is_final_chunk {
@@ -3583,9 +3663,14 @@ impl AdrenoVulkanDevice {
             .map_err(|err| Error::Vulkan(format!("allocate_command_buffers: {err:?}")))?[0];
         if let Err(err) = self.record_command_buffer_stages(
             cmd_buf,
-            stages
-                .iter()
-                .map(|s| (s.pipeline, s.push_u32s(), s.workgroups, s.barrier_before)),
+            stages.iter().map(|s| {
+                let grid = if s.indirect_decode {
+                    DispatchGrid::Decode(s.buffers[4].buffer)
+                } else {
+                    DispatchGrid::Direct(s.workgroups)
+                };
+                (s.pipeline, s.push_u32s(), grid, s.barrier_before)
+            }),
             descriptor_sets,
             is_final_chunk,
             vk::CommandBufferUsageFlags::empty(),
@@ -3607,7 +3692,7 @@ impl AdrenoVulkanDevice {
     fn record_and_submit_slot<'a>(
         &mut self,
         slot_idx: usize,
-        stages: impl Iterator<Item = (PipelineId, &'a [u32], [u32; 3], bool)>,
+        stages: impl Iterator<Item = (PipelineId, &'a [u32], DispatchGrid, bool)>,
         is_final_chunk: bool,
     ) -> Result<(), Error> {
         let cmd_buf = self.command_slots[slot_idx].command_buffer;
@@ -3642,9 +3727,9 @@ impl AdrenoVulkanDevice {
         pipe_id: PipelineId,
         set: vk::DescriptorSet,
         push_u32s: &[u32],
-        workgroups: [u32; 3],
+        grid: DispatchGrid,
         bind_pipeline: bool,
-    ) {
+    ) -> Result<(), Error> {
         let pipe = &self.pipelines[pipe_id.0];
         if bind_pipeline {
             // SAFETY: Binding compute pipeline when changed from preceding dispatch in this CB.
@@ -3690,11 +3775,26 @@ impl AdrenoVulkanDevice {
                 );
             }
         }
-        // SAFETY: Dispatching bounded workgroups.
-        unsafe {
-            self.device
-                .cmd_dispatch(cmd_buf, workgroups[0], workgroups[1], workgroups[2]);
+        match grid {
+            DispatchGrid::Direct([x, y, z]) => {
+                // SAFETY: Dispatching bounded workgroups.
+                unsafe { self.device.cmd_dispatch(cmd_buf, x, y, z) };
+            }
+            DispatchGrid::Decode(id) => {
+                let params = self.buffers[id.0].as_ref().ok_or_else(|| {
+                    Error::InvalidInput("missing indirect decode buffer".to_owned())
+                })?;
+                // SAFETY: Owned-stage validation checks indirect usage and extent.
+                // The graph validates all three counts on every upload, flushes
+                // before submission, and waits for a drain before reuse. No shader
+                // writes these arguments. Buffer release invalidates cached CBs.
+                unsafe {
+                    self.device
+                        .cmd_dispatch_indirect(cmd_buf, params.buffer, DECODE_GRID_OFFSET);
+                }
+            }
         }
+        Ok(())
     }
 
     fn submit_raw_command_buffer(
@@ -4819,6 +4919,28 @@ mod tests {
             validate_buffer_span_limits(whole_past_end, 2048, 256, 4096),
             Err(Error::InvalidInput(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn indirect_decode_is_exclusive_to_reusable_parameter_driven_splitk() -> Result<(), Error> {
+        let buffers = [0, 1, 2, 3, 4].map(|id| BufferSpan::whole(BufferId(id)));
+        let pipe = PipelineId(3);
+        let grid = [2, 4, 2];
+        let mut push = [1, 64, 63, 24, 4, 256, 0, 1, 2, 0];
+        let mut staged = CommandBatchRecorder::new();
+        staged.push_splitk_decode(pipe, &buffers, &push, grid);
+        assert!(!staged.stages()[0].indirect_decode);
+        push[9] = 1;
+        let mut cached = CommandBatchRecorder::new();
+        cached.push_splitk_decode(pipe, &buffers, &push, grid);
+        let mut direct = CommandBatchRecorder::new();
+        direct.push_barrier(pipe, &buffers, &push, grid);
+        assert!(cached.stages()[0].indirect_decode);
+        assert_ne!(direct, cached);
+        assert_ne!(direct.identity_sha256()?, cached.identity_sha256()?);
+        assert_eq!(DECODE_GRID_OFFSET, 3 * 4);
+        assert_eq!(DECODE_PARAMETERS_BYTES, 6 * 4);
         Ok(())
     }
 

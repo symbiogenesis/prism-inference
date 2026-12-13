@@ -9835,7 +9835,7 @@ mod tests {
             -0.25,
             &mut scores.each_mut().map(<[f32; 7]>::as_mut_slice),
         ));
-        for (idx, (row, scale)) in bytes.chunks_exact(131).zip(scales).enumerate() {
+        for (idx, (row, scale)) in bytes.as_chunks::<131>().0.iter().zip(scales).enumerate() {
             for (query, actual) in queries.iter().zip(&scores) {
                 let unscaled =
                     super::finite_binary32(super::portable_dot(&row[3..], 4, &centroids, query))

@@ -122,7 +122,9 @@ impl TdrChunkPolicy {
     /// # Errors
     /// Returns [`Error::InvalidInput`] if `self` fails validation.
     pub fn layer_chunk_ranges(&self, total_layers: usize) -> Result<Vec<Range<usize>>, Error> {
-        self.layer_chunk_ranges_with_limit(total_layers, self.layers_per_submit)
+        Ok(self
+            .layer_chunk_ranges_with_limit(total_layers, self.layers_per_submit)?
+            .collect())
     }
 
     /// Returns the effective layers per submit for a batch of `tokens` tokens.
@@ -141,27 +143,24 @@ impl TdrChunkPolicy {
     }
 
     fn layer_chunk_ranges_for_tokens(
-        &self,
+        self,
         total_layers: usize,
         tokens: usize,
-    ) -> Result<Vec<Range<usize>>, Error> {
+    ) -> Result<impl ExactSizeIterator<Item = Range<usize>>, Error> {
         self.layer_chunk_ranges_with_limit(total_layers, self.effective_layers_per_submit(tokens))
     }
 
+    // A decode program hit needs no ranges. Keep the schedule lazy so even
+    // ordinary prefill and cache misses can record directly without a Vec.
     fn layer_chunk_ranges_with_limit(
-        &self,
+        self,
         total_layers: usize,
         per_submit: usize,
-    ) -> Result<Vec<Range<usize>>, Error> {
+    ) -> Result<impl ExactSizeIterator<Item = Range<usize>>, Error> {
         self.validate()?;
-        let mut ranges = Vec::with_capacity(total_layers.div_ceil(per_submit));
-        let mut start = 0_usize;
-        while start < total_layers {
-            let end = start.saturating_add(per_submit).min(total_layers);
-            ranges.push(start..end);
-            start = end;
-        }
-        Ok(ranges)
+        Ok((0..total_layers)
+            .step_by(per_submit)
+            .map(move |start| start..start.saturating_add(per_submit).min(total_layers)))
     }
 
     /// Returns the expected number of layer-chunk submissions for `total_layers` assuming each
@@ -170,7 +169,9 @@ impl TdrChunkPolicy {
     /// # Errors
     /// Returns [`Error::InvalidInput`] if `self` fails validation.
     pub fn expected_submits_for_layers(&self, total_layers: usize) -> Result<usize, Error> {
-        Ok(self.layer_chunk_ranges(total_layers)?.len())
+        Ok(self
+            .layer_chunk_ranges_with_limit(total_layers, self.layers_per_submit)?
+            .len())
     }
 }
 
@@ -4192,7 +4193,8 @@ impl VulkanBatchedGraphExecutor {
             let chunks = self
                 .config
                 .tdr_policy
-                .layer_chunk_ranges_for_tokens(self.layers.len(), t_len)?;
+                .layer_chunk_ranges_for_tokens(total_layers, t_len)?;
+            let chunk_count = chunks.len();
             let record_tile_prologue = |this: &mut Self| -> Result<(), Error> {
                 if let Some(bank) = prepared.staged_bank {
                     let total_embed_u32 =
@@ -4236,7 +4238,7 @@ impl VulkanBatchedGraphExecutor {
             if t_len == 1 && self.is_in_withdrawal_taper_window(self.active_decode_step()) {
                 self.invalidate_decode_cb_cache();
             }
-            if chunks.is_empty() {
+            if chunk_count == 0 {
                 if need_logits || prepared.staged_bank.is_some() {
                     self.batch_recorder.clear();
                     record_tile_prologue(self)?;
@@ -4298,10 +4300,10 @@ impl VulkanBatchedGraphExecutor {
                         }
                     }
                     let mut recorded_layers: Vec<Vec<CachedComputeChunk>> =
-                        Vec::with_capacity(chunks.len());
+                        Vec::with_capacity(chunk_count);
                     let mut all_cacheable = true;
                     let miss_res = (|| -> Result<(), Error> {
-                        for (chunk_idx, range) in chunks.iter().enumerate() {
+                        for (chunk_idx, range) in chunks.enumerate() {
                             if chunk_idx > 0 {
                                 check()?;
                             }
@@ -4309,9 +4311,9 @@ impl VulkanBatchedGraphExecutor {
                             if chunk_idx == 0 {
                                 record_tile_prologue(self)?;
                             }
-                            let is_final_chunk = chunk_idx + 1 == chunks.len();
+                            let is_final_chunk = chunk_idx + 1 == chunk_count;
                             self.record_chunk_layers(
-                                range.clone(),
+                                range,
                                 t_len,
                                 total_layers,
                                 output_mode,
@@ -4383,7 +4385,7 @@ impl VulkanBatchedGraphExecutor {
                     }
                 }
             } else {
-                for (chunk_idx, range) in chunks.iter().enumerate() {
+                for (chunk_idx, range) in chunks.enumerate() {
                     if chunk_idx > 0 {
                         check()?;
                     }
@@ -4391,9 +4393,9 @@ impl VulkanBatchedGraphExecutor {
                     if chunk_idx == 0 {
                         record_tile_prologue(self)?;
                     }
-                    let is_final_chunk = chunk_idx + 1 == chunks.len();
+                    let is_final_chunk = chunk_idx + 1 == chunk_count;
                     self.record_chunk_layers(
-                        range.clone(),
+                        range,
                         t_len,
                         total_layers,
                         output_mode,
@@ -11099,6 +11101,10 @@ mod tests {
         assert_eq!(default_policy.expected_submits_for_layers(64)?, 8);
         assert_eq!(default_policy.expected_submits_for_layers(65)?, 9);
         assert_eq!(default_policy.expected_submits_for_layers(0)?, 0);
+        assert_eq!(
+            default_policy.expected_submits_for_layers(usize::MAX)?,
+            usize::MAX.div_ceil(8)
+        );
 
         let ranges = default_policy.layer_chunk_ranges(19)?;
         assert_eq!(ranges, vec![0..8, 8..16, 16..19]);
@@ -11938,20 +11944,29 @@ mod tests {
         let default_policy = TdrChunkPolicy::default();
         assert_eq!(default_policy.effective_layers_per_submit(1), 64);
         assert_eq!(default_policy.effective_layers_per_submit(32), 8);
-        assert_eq!(
-            default_policy.layer_chunk_ranges_for_tokens(36, 1)?,
-            vec![0..36]
-        );
-        assert_eq!(
-            default_policy.layer_chunk_ranges_for_tokens(36, 32)?,
-            vec![0..8, 8..16, 16..24, 24..32, 32..36]
+        let mut decode = default_policy.layer_chunk_ranges_for_tokens(36, 1)?;
+        assert_eq!(decode.len(), 1);
+        assert_eq!(decode.next(), Some(0..36));
+        assert_eq!(decode.next(), None);
+        assert!(default_policy.layer_chunk_ranges_for_tokens(36, 32)?.eq([
+            0..8,
+            8..16,
+            16..24,
+            24..32,
+            32..36
+        ]));
+        assert!(
+            default_policy
+                .layer_chunk_ranges_for_tokens(65, 1)?
+                .eq([0..64, 64..65])
         );
 
         let explicit_one = TdrChunkPolicy::new(1, 1024)?;
         assert_eq!(explicit_one.effective_layers_per_submit(1), 1);
-        assert_eq!(
-            explicit_one.layer_chunk_ranges_for_tokens(3, 1)?,
-            vec![0..1, 1..2, 2..3]
+        assert!(
+            explicit_one
+                .layer_chunk_ranges_for_tokens(3, 1)?
+                .eq([0..1, 1..2, 2..3])
         );
         Ok(())
     }

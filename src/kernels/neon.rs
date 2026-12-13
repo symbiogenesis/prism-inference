@@ -658,11 +658,9 @@ pub(super) fn q8k_block<const PINNED: bool>(
     block.scale = 1.0 / inverse_scale;
     let iscale = f32x4::splat(neon, inverse_scale);
     let magic = f32x4::splat(neon, 12_582_912.0);
-    let mask_mant = u32x4::splat(neon, 0x007f_ffff);
-    let bias = i32x4::splat(neon, 0x0040_0000);
-    let max_code = i32x4::splat(neon, 127);
-    let min_code = i32x4::splat(neon, if PINNED { -128 } else { -127 });
-    let mut valid_mask = iscale.is_finite();
+    let bias = magic.bitcast::<i32x4<Neon>>();
+    let mut minima = [bias; 4];
+    let mut maxima = [bias; 4];
     for ((group, dst_values), dst_sum) in chunk
         .as_chunks::<16>()
         .0
@@ -690,26 +688,29 @@ pub(super) fn q8k_block<const PINNED: bool>(
                 (v3 * iscale) + magic,
             )
         };
-        let i0 = ((r0.bitcast::<u32x4<Neon>>() & mask_mant).bitcast::<i32x4<Neon>>() - bias)
-            .min(max_code);
-        let i1 = ((r1.bitcast::<u32x4<Neon>>() & mask_mant).bitcast::<i32x4<Neon>>() - bias)
-            .min(max_code);
-        let i2 = ((r2.bitcast::<u32x4<Neon>>() & mask_mant).bitcast::<i32x4<Neon>>() - bias)
-            .min(max_code);
-        let i3 = ((r3.bitcast::<u32x4<Neon>>() & mask_mant).bitcast::<i32x4<Neon>>() - bias)
-            .min(max_code);
-        valid_mask &= (r0.is_finite() & r1.is_finite())
-            & (r2.is_finite() & r3.is_finite())
-            & (i0.simd_ge(min_code) & i1.simd_ge(min_code))
-            & (i2.simd_ge(min_code) & i3.simd_ge(min_code));
-        // The original i32 lanes determine validity before narrowing. Every
-        // accepted sum of sixteen signed bytes fits in an i16 lane.
+        // Around 12_582_912.0 (0x4b40_0000) the binary32 spacing is one.
+        // For a rounded code k, the raw bits are 0x4b40_0000 + k. The low
+        // halfword and byte already hold the signed code. Keep the full
+        // words for a block-wide range check before publishing any bytes.
+        let words = [r0, r1, r2, r3].map(|v| v.bitcast::<i32x4<Neon>>());
+        for (lane, word) in words.into_iter().enumerate() {
+            minima[lane] = minima[lane].min(word);
+            maxima[lane] = maxima[lane].max(word);
+        }
+        let [i0, i1, i2, i3] = words;
         let low16 = i0.narrow(i1);
         let high16 = i2.narrow(i3);
         low16.narrow(high16).store_slice(dst_values);
         *dst_sum = (low16 + high16).reduce_sum();
     }
-    if !valid_mask.all_true() {
+    // The interval also excludes every NaN and infinity of either sign.
+    // Defer any outlier to the scalar path, including its upper clamp.
+    let [a, b, c, d] = minima;
+    let lower = a.min(b).min(c.min(d)).reduce_min();
+    let [a, b, c, d] = maxima;
+    let upper = a.max(b).max(c.max(d)).reduce_max();
+    let min_code = if PINNED { -128 } else { -127 };
+    if lower < 0x4b40_0000 + min_code || upper > 0x4b40_0000 + 127 {
         return None;
     }
     Some(Ok(block))
@@ -8049,6 +8050,31 @@ mod tests {
         let mut malformed = [1.0; 256];
         malformed[255] = f32::NAN;
         assert!(matches!(super::q8k_block::<true>(&malformed), Some(Err(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn simd_neon_q8k_preserves_extreme_signed_halfwords_and_group_sums() -> TestResult {
+        let small = f32::MIN_POSITIVE * 128.0;
+        for maximum in [f32::MAX, -f32::MAX, small, -small] {
+            let input = std::array::from_fn(|i| match i / 16 % 4 {
+                0 => maximum,
+                1 => -maximum,
+                2 => -0.0,
+                _ => 0.0,
+            });
+            for actual in [
+                super::q8k_block::<true>(&input),
+                super::q8k_block::<false>(&input),
+            ] {
+                let block = actual.ok_or("NEON Q8_K declined a finite extreme")??;
+                for (group, codes) in block.values.as_chunks::<16>().0.iter().enumerate() {
+                    let expected = [-127_i8, 127, 0, 0][group % 4];
+                    assert_eq!(codes, &[expected; 16]);
+                    assert_eq!(block.sums[group], i16::from(expected) * 16);
+                }
+            }
+        }
         Ok(())
     }
 

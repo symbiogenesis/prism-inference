@@ -5174,6 +5174,7 @@ pub enum ResidualCaptureSite {
 }
 
 /// Activations across selected layers and prompt positions (`SB2CAP01`).
+///
 /// The original wire format does not encode the site. Retain it with the
 /// capture's producer metadata to distinguish writers from post-block rows.
 #[derive(Clone, Debug, PartialEq)]

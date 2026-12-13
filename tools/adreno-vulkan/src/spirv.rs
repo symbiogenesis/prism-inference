@@ -3448,16 +3448,31 @@ fn dot_pq2_4digits_acc_words(
     init_sum: u32,
     use_sdot: bool,
 ) -> u32 {
-    let mut sum = init_sum;
-    for (&q_word, &plane) in q.iter().zip(&plane_words) {
-        let dot = if use_sdot {
-            b.sdot_packed(q_word, plane)
+    // A block has 128 products bounded by 3 * 128, so every partial sum
+    // fits in i32. Form independent plane pairs before consuming the prior
+    // word. This cuts 32 dependent adds to 10 without reordering any float.
+    let dots: [u32; 4] = std::array::from_fn(|i| {
+        if use_sdot {
+            b.sdot_packed(q[i], plane_words[i])
         } else {
-            portable_dot4_u8_packed4_s8(b, q_word, plane)
-        };
-        sum = b.iadd(sum, dot);
-    }
-    sum
+            portable_dot4_u8_packed4_s8(b, q[i], plane_words[i])
+        }
+    });
+    let low = b.iadd(dots[0], dots[1]);
+    let high = b.iadd(dots[2], dots[3]);
+    let word = b.iadd(low, high);
+    b.iadd(init_sum, word)
+}
+
+fn dot_pq2_4digits_acc_vec(
+    b: &mut ShaderBuilder,
+    q: [u32; 4],
+    plane_vec: u32,
+    init_sum: u32,
+    use_sdot: bool,
+) -> u32 {
+    let planes = [0, 1, 2, 3].map(|i| b.composite_extract(b.u32_t, plane_vec, i));
+    dot_pq2_4digits_acc_words(b, q, planes, init_sum, use_sdot)
 }
 
 fn dot_pq2_4digits_acc_from_loader<L>(
@@ -5616,6 +5631,10 @@ fn emit_double_buffered_uvec4_k_loop<const K: usize, F>(
     let tok_act_vec_bases =
         clamp_n_token_bases_from_tks(b, ids.tks, ids.tokens, act_vecs_per_token);
 
+    // Each local Y lane owns a consecutive pair or quartet. Fully inactive
+    // lanes still stage every weight and participate in both barriers.
+    let has_tokens = b.u_lt(ids.tks[0], ids.tokens);
+    let computes = b.logical_and(has_tokens, ids.row_ok);
     let has_any_blk = b.u_lt(c0, ids.blocks_per_row);
     b.emit_if(has_any_blk, |b| {
         load_uvec4_to_smem(
@@ -5642,11 +5661,12 @@ fn emit_double_buffered_uvec4_k_loop<const K: usize, F>(
                 prefetch_uvec4_to_var(b, weights_buf, next_vec_base, ids.tid, tile_vecs, w_pre);
             });
 
-            let w_cur_base = b.umul(cur_buf, w_cur_stride);
-            let act_vec_off = b.umul(blk, act_blk_vecs_c);
-            let act_blk_vec_bases = tok_act_vec_bases.map(|base| b.uadd(base, act_vec_off));
-
-            emit_block(b, w_cur_base, act_blk_vec_bases);
+            b.emit_if(computes, |b| {
+                let w_cur_base = b.umul(cur_buf, w_cur_stride);
+                let act_vec_off = b.umul(blk, act_blk_vecs_c);
+                let act_blk_vec_bases = tok_act_vec_bases.map(|base| b.uadd(base, act_vec_off));
+                emit_block(b, w_cur_base, act_blk_vec_bases);
+            });
 
             b.emit_if(has_next, |b| {
                 let w_next_base = b.umul(next_buf, w_tile_vecs);
@@ -5786,7 +5806,7 @@ fn emit_double_buffered_128_uvec4_k_loop<F>(
     act_blk_vecs: u32,
     mut emit_block: F,
 ) where
-    F: FnMut(&mut ShaderBuilder, u32, [u32; 4]),
+    F: FnMut(&mut ShaderBuilder, [u32; 2], [u32; 4]),
 {
     let w_pre = b.local_uvec4_var();
     let c0 = b.const_u32(0);
@@ -5809,6 +5829,11 @@ fn emit_double_buffered_128_uvec4_k_loop<F>(
     let local_vec = b.select(b.u32_t, is_b, tid_sub_136, ids.tid);
     let src_rg_base = b.select(b.u32_t, is_b, ids.rg_b_vec_base, ids.rg_a_vec_base);
 
+    // If A is past the last matrix row then B is also past it. Absent B
+    // groups alias A in LDS so masked results never read unstaged memory.
+    let has_tokens = b.u_lt(ids.tks[0], ids.tokens);
+    let computes = b.logical_and(has_tokens, ids.row_a_ok);
+    let b_offset = b.select(b.u32_t, ids.has_rg_b, c136, c0);
     let has_any_blk = b.u_lt(c0, ids.blocks_per_row);
     b.emit_if(has_any_blk, |b| {
         b.emit_if(load_ok, |b| {
@@ -5834,11 +5859,13 @@ fn emit_double_buffered_128_uvec4_k_loop<F>(
                 });
             });
 
-            let w_cur_base = b.umul(cur_buf, c272);
-            let act_vec_off = b.umul(blk, act_blk_vecs_c);
-            let act_blk_vec_bases = tok_act_vec_bases.map(|base| b.uadd(base, act_vec_off));
-
-            emit_block(b, w_cur_base, act_blk_vec_bases);
+            b.emit_if(computes, |b| {
+                let w_a = b.umul(cur_buf, c272);
+                let w_b = b.uadd(w_a, b_offset);
+                let act_vec_off = b.umul(blk, act_blk_vecs_c);
+                let act_blk_vec_bases = tok_act_vec_bases.map(|base| b.uadd(base, act_vec_off));
+                emit_block(b, [w_a, w_b], act_blk_vec_bases);
+            });
 
             b.emit_if(has_next, |b| {
                 b.emit_if(load_ok, |b| {
@@ -5881,16 +5908,7 @@ fn emit_pq2_q8k_ntok_block<const K: usize>(
         for (&a_base, isum) in act_blk_vec_bases.iter().zip(&mut isums) {
             let p_idx = b.uadd(a_base, plane_vec_off);
             let plane_vec = b.load_sb_uvec4(act_buf, p_idx);
-            for (digit, &q_word) in q.iter().enumerate() {
-                let comp = u32::try_from(digit).unwrap_or(0);
-                let plane = b.composite_extract(b.u32_t, plane_vec, comp);
-                let dot = if use_sdot {
-                    b.sdot_packed(q_word, plane)
-                } else {
-                    portable_dot4_u8_packed4_s8(b, q_word, plane)
-                };
-                *isum = b.iadd(*isum, dot);
-            }
+            *isum = dot_pq2_4digits_acc_vec(b, q, plane_vec, *isum, use_sdot);
         }
     }
 
@@ -5993,7 +6011,7 @@ fn emit_pq2_q8k_128x32_block(
     b: &mut ShaderBuilder,
     smem_w: u32,
     act_buf: u32,
-    w_cur_base: u32,
+    [w_cur_base, w_b_base]: [u32; 2],
     coords: &Coalesced544LaneCoords,
     act_blk_vec_bases: [u32; 4],
     acc_a: [u32; 4],
@@ -6001,8 +6019,6 @@ fn emit_pq2_q8k_128x32_block(
     use_sdot: bool,
     fused: bool,
 ) {
-    let c136 = b.const_u32(136);
-    let w_b_base = b.uadd(w_cur_base, c136);
     let (w_scale_a, w_vec0_a, w_vec1_a) =
         coalesced_544_scale_and_vecs_from_wg(b, smem_w, w_cur_base, coords);
     let (w_scale_b, w_vec0_b, w_vec1_b) =
@@ -6242,7 +6258,7 @@ fn emit_q8_0_q8_0_128x32_block(
     b: &mut ShaderBuilder,
     smem_w: u32,
     act_buf: u32,
-    w_cur_base: u32,
+    [w_cur_base, w_b_base]: [u32; 2],
     coords: &Coalesced544LaneCoords,
     act_blk_vec_bases: [u32; 4],
     acc_a: [u32; 4],
@@ -6251,8 +6267,6 @@ fn emit_q8_0_q8_0_128x32_block(
 ) {
     let c1 = b.const_u32(1);
     let c2 = b.const_u32(2);
-    let c136 = b.const_u32(136);
-    let w_b_base = b.uadd(w_cur_base, c136);
     let (w_scale_a, w_vec0_a, w_vec1_a) =
         coalesced_544_scale_and_vecs_from_wg(b, smem_w, w_cur_base, coords);
     let (w_scale_b, w_vec0_b, w_vec1_b) =
@@ -6531,7 +6545,7 @@ fn emit_pq2_q8_0_128x32_block(
     b: &mut ShaderBuilder,
     smem_w: u32,
     act_buf: u32,
-    w_cur_base: u32,
+    [w_cur_base, w_b_base]: [u32; 2],
     coords: &Coalesced544LaneCoords,
     act_blk_vec_bases: [u32; 4],
     acc_a: [u32; 4],
@@ -6542,8 +6556,6 @@ fn emit_pq2_q8_0_128x32_block(
     let c8 = b.const_u32(8);
     let c16 = b.const_u32(16);
     let c24 = b.const_u32(24);
-    let c_tile_vecs = b.const_u32(136);
-    let w_b_base = b.uadd(w_cur_base, c_tile_vecs);
     let (w_scale_a, w_vec0_a, w_vec1_a) =
         coalesced_544_scale_and_vecs_from_wg(b, smem_w, w_cur_base, coords);
     let (w_scale_b, w_vec0_b, w_vec1_b) =
@@ -12228,7 +12240,14 @@ fn emit_attn_flash_gqa6_decode_splitk(
 /// Dispatch: `(num_heads, 1, 1)`.
 #[must_use]
 pub fn attn_flash_decode_combine_f32() -> Vec<u32> {
-    emit_attn_flash_combine_f32(false)
+    emit_attn_flash_combine_f32(FlashCombine::Decode)
+}
+
+// For the batched graph, a zero split push constant selects the live count
+// from the same host buffer as the indirect partial dispatch. Staged tiles
+// still specify the exact count directly without modifying that buffer.
+pub(crate) fn attn_flash_decode_combine_with_params_f32() -> Vec<u32> {
+    emit_attn_flash_combine_f32(FlashCombine::DecodeParameters)
 }
 
 /// Emits multi-token speculative-verify `FlashDecoding` partial combination (`F32` accumulators).
@@ -12238,7 +12257,7 @@ pub fn attn_flash_decode_combine_f32() -> Vec<u32> {
 /// Dispatch: `(num_heads, query_len, 1)`.
 #[must_use]
 pub fn attn_flash_verify_combine_f32() -> Vec<u32> {
-    emit_attn_flash_combine_f32(true)
+    emit_attn_flash_combine_f32(FlashCombine::Verify)
 }
 
 /// Emits Split-K GQA-6 speculative-verify `FlashDecoding` partial kernel (`N = 1..=8`, packed FP16 KV).
@@ -12365,15 +12384,24 @@ pub fn attn_flash_gqa6_verify_splitk_f16kv_with_subgroup(use_subgroup_shuffle: b
     b.finish()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlashCombine {
+    Decode,
+    DecodeParameters,
+    Verify,
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Precomputes per-split softmax scales in LDS and combines partial outputs via vec4 or scalar paths."
 )]
-fn emit_attn_flash_combine_f32(multi_token: bool) -> Vec<u32> {
+fn emit_attn_flash_combine_f32(mode: FlashCombine) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(false, 3);
     let push_var = push_var.unwrap_or(0);
     let partial_buf = b.storage_buffer(0, ElemType::F32, AccessMode::ReadOnly);
     let out_buf = b.storage_buffer(1, ElemType::F32, AccessMode::ReadWrite);
+    let params = (mode == FlashCombine::DecodeParameters)
+        .then(|| b.storage_buffer(2, ElemType::U32, AccessMode::ReadOnly));
     // [0..MAX_DECODE_SPLITS): scale_s, [MAX_DECODE_SPLITS..2*MAX_DECODE_SPLITS): l_s * scale_s.
     let smem_scale = b.workgroup_f32_array(ATTN_FLASH_GQA6_MAX_DECODE_SPLITS * 2);
 
@@ -12381,11 +12409,18 @@ fn emit_attn_flash_combine_f32(multi_token: bool) -> Vec<u32> {
     let wid_vec = b.workgroup_id();
     let lid = b.load_input_component(lid_vec, 0);
     let head = b.load_input_component(wid_vec, 0);
-    let tok = multi_token.then(|| b.load_input_component(wid_vec, 1));
+    let tok = (mode == FlashCombine::Verify).then(|| b.load_input_component(wid_vec, 1));
 
     let num_heads = b.load_push(push_var, 0);
     let head_dim = b.load_push(push_var, 1);
-    let num_splits = b.load_push(push_var, 2);
+    let pushed_splits = b.load_push(push_var, 2);
+    let num_splits = params.map_or(pushed_splits, |buf| {
+        let zero = b.const_u32(0);
+        let split_index = b.const_u32(3);
+        let dynamic = b.u_eq(pushed_splits, zero);
+        let live = b.load_sb_u32(buf, split_index);
+        b.select(b.u32_t, dynamic, live, pushed_splits)
+    });
 
     let head_ok = b.u_lt(head, num_heads);
     b.emit_if(head_ok, |b| {
@@ -19371,16 +19406,8 @@ pub fn pq2_q8k_verify_mcr_gemv(
                 for (t_idx, &a_base) in act_blk_bases.iter().enumerate() {
                     let p_idx = b.uadd(a_base, p_off);
                     let plane_vec = b.load_sb_uvec4(act_buf, p_idx);
-                    for (digit, &q_word) in q.iter().enumerate() {
-                        let comp = u32::try_from(digit).unwrap_or(0);
-                        let plane = b.composite_extract(b.u32_t, plane_vec, comp);
-                        let dot = if use_sdot {
-                            b.sdot_packed(q_word, plane)
-                        } else {
-                            portable_dot4_u8_packed4_s8(b, q_word, plane)
-                        };
-                        int_sums[t_idx] = b.iadd(int_sums[t_idx], dot);
-                    }
+                    int_sums[t_idx] =
+                        dot_pq2_4digits_acc_vec(b, q, plane_vec, int_sums[t_idx], use_sdot);
                 }
             }
 
@@ -21073,6 +21100,7 @@ mod tests {
             attn_flash_gqa6_decode_splitk_uvec4_f16kv_with_subgroup(false),
             attn_flash_gqa6_decode_splitk_uvec4_f16kv_with_subgroup(true),
             attn_flash_decode_combine_f32(),
+            attn_flash_decode_combine_with_params_f32(),
             conv1d_silu_tap_major_f32(),
             conv1d_silu_offset_tap_major_f32(),
             conv1d_silu_batched_inplace_tap_major_f32(),
@@ -21112,6 +21140,10 @@ mod tests {
             0
         );
         assert_eq!(count_barriers(&attn_flash_decode_combine_f32()), 1);
+        assert_eq!(
+            count_barriers(&attn_flash_decode_combine_with_params_f32()),
+            1
+        );
         Ok(())
     }
 
@@ -21491,6 +21523,57 @@ mod tests {
     }
 
     #[test]
+    fn pq2_integer_trees_cover_all_dots_before_each_half_sum() {
+        for words in [
+            pq2_q8k_gemv_coalesced(true, true, false),
+            pq2_q8k_gemv_splitk(true, false, false),
+            pq2_q8k_gate_up_swiglu_gemv_coalesced(true, true, true),
+            pq2_q8k_gate_up_swiglu_gemv_splitk(true, false, false),
+            pq2_q8k_gate_up_swiglu_4tok_coalesced(true, true, true),
+            pq2_q8k_gemm_4tok_coalesced(true, false, false),
+            pq2_q8k_gemm_16tok_coalesced(true, true, true),
+            pq2_q8k_gemm_32tok_coalesced(true, false, false),
+            pq2_q8k_gemm_32tok_128x32_coalesced(true, true, true),
+            pq2_q8k_verify_mcr_gemv(true, false, false, 2, 8),
+        ] {
+            assert_valid_spirv_structure(&words, Some(true));
+            // Each dot result is consumed exactly once. Track the number of
+            // leaves and longest integer addition path to each half-sum fixup.
+            let mut pending = BTreeMap::<u32, (usize, usize)>::new();
+            let mut offset = 5;
+            let mut blocks = 0;
+            while offset < words.len() {
+                let header = words[offset];
+                let len = usize::try_from(header >> 16).unwrap_or(0);
+                let ops = &words[offset + 1..offset + len];
+                match spirv::Op::from_u32(header & 0xffff) {
+                    Some(spirv::Op::SDot) => {
+                        pending.insert(ops[1], (1, 0));
+                    }
+                    Some(spirv::Op::IAdd) => {
+                        let (na, da) = pending.remove(&ops[2]).unwrap_or_default();
+                        let (nb, db) = pending.remove(&ops[3]).unwrap_or_default();
+                        if na + nb != 0 {
+                            pending.insert(ops[1], (na + nb, 1 + da.max(db)));
+                        }
+                    }
+                    Some(spirv::Op::ISub) => {
+                        if let Some(tree) = pending.remove(&ops[2]) {
+                            assert_eq!(tree, (32, 10));
+                            blocks += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                offset += len;
+            }
+            assert!(pending.is_empty());
+            assert!(blocks > 0);
+            assert_eq!(blocks * 32, count_opcode(&words, spirv::Op::SDot));
+        }
+    }
+
+    #[test]
     fn decode_pq2_gemvs_and_4tok_swiglu_are_valid_spirv() -> Result<(), Error> {
         for use_sdot in [false, true] {
             for &fused in &[false, true] {
@@ -21862,6 +21945,50 @@ mod tests {
     }
 
     type GemmSmemSpec = (Vec<u32>, bool, Vec<u32>, Vec<u32>);
+
+    #[test]
+    fn prefill_tail_predicate_skips_dots_but_keeps_staging_barriers() {
+        use spirv::Op;
+        for words in [
+            pq2_q8k_gemm_16tok_coalesced(true, true, false),
+            pq2_q8k_gemm_32tok_coalesced(true, false, true),
+            pq2_q8k_gemm_32tok_128x32_coalesced(true, true, false),
+            ptq1_q8_0_gemm_16tok_coalesced(true, true),
+            ptq1_q8_0_gemm_32tok_coalesced(true, false),
+            pq2_q8_0_gemm_32tok_128x32_coalesced(true),
+            q8_0_q8_0_gemm_32tok_128x32_coalesced(true),
+        ] {
+            assert_valid_spirv_structure(&words, Some(true));
+            let mut offset = 5;
+            let mut barriers = 0;
+            let mut active_merge = None;
+            let mut predicates = BTreeSet::new();
+            while offset < words.len() {
+                let header = words[offset];
+                let len = usize::try_from(header >> 16).unwrap_or(0);
+                let ops = &words[offset + 1..offset + len];
+                match spirv::Op::from_u32(header & 0xffff) {
+                    Some(Op::LogicalAnd) if barriers == 0 => {
+                        predicates.insert(ops[1]);
+                    }
+                    Some(Op::BranchConditional)
+                        if barriers == 1 && predicates.contains(&ops[0]) =>
+                    {
+                        assert!(active_merge.replace(ops[2]).is_none());
+                    }
+                    Some(Op::Label) if active_merge == Some(ops[0]) => active_merge = None,
+                    Some(Op::SDot) => assert!(active_merge.is_some()),
+                    Some(Op::ControlBarrier) => {
+                        assert!(active_merge.is_none());
+                        barriers += 1;
+                    }
+                    _ => {}
+                }
+                offset += len;
+            }
+            assert_eq!(barriers, 2);
+        }
+    }
 
     #[test]
     fn x1_double_buffered_16tok_gemm_spirv_contracts() -> Result<(), Error> {

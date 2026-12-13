@@ -3448,16 +3448,31 @@ fn dot_pq2_4digits_acc_words(
     init_sum: u32,
     use_sdot: bool,
 ) -> u32 {
-    let mut sum = init_sum;
-    for (&q_word, &plane) in q.iter().zip(&plane_words) {
-        let dot = if use_sdot {
-            b.sdot_packed(q_word, plane)
+    // A block has 128 products bounded by 3 * 128, so every partial sum
+    // fits in i32. Form independent plane pairs before consuming the prior
+    // word. This cuts 32 dependent adds to 10 without reordering any float.
+    let dots: [u32; 4] = std::array::from_fn(|i| {
+        if use_sdot {
+            b.sdot_packed(q[i], plane_words[i])
         } else {
-            portable_dot4_u8_packed4_s8(b, q_word, plane)
-        };
-        sum = b.iadd(sum, dot);
-    }
-    sum
+            portable_dot4_u8_packed4_s8(b, q[i], plane_words[i])
+        }
+    });
+    let low = b.iadd(dots[0], dots[1]);
+    let high = b.iadd(dots[2], dots[3]);
+    let word = b.iadd(low, high);
+    b.iadd(init_sum, word)
+}
+
+fn dot_pq2_4digits_acc_vec(
+    b: &mut ShaderBuilder,
+    q: [u32; 4],
+    plane_vec: u32,
+    init_sum: u32,
+    use_sdot: bool,
+) -> u32 {
+    let planes = [0, 1, 2, 3].map(|i| b.composite_extract(b.u32_t, plane_vec, i));
+    dot_pq2_4digits_acc_words(b, q, planes, init_sum, use_sdot)
 }
 
 fn dot_pq2_4digits_acc_from_loader<L>(
@@ -5881,16 +5896,7 @@ fn emit_pq2_q8k_ntok_block<const K: usize>(
         for (&a_base, isum) in act_blk_vec_bases.iter().zip(&mut isums) {
             let p_idx = b.uadd(a_base, plane_vec_off);
             let plane_vec = b.load_sb_uvec4(act_buf, p_idx);
-            for (digit, &q_word) in q.iter().enumerate() {
-                let comp = u32::try_from(digit).unwrap_or(0);
-                let plane = b.composite_extract(b.u32_t, plane_vec, comp);
-                let dot = if use_sdot {
-                    b.sdot_packed(q_word, plane)
-                } else {
-                    portable_dot4_u8_packed4_s8(b, q_word, plane)
-                };
-                *isum = b.iadd(*isum, dot);
-            }
+            *isum = dot_pq2_4digits_acc_vec(b, q, plane_vec, *isum, use_sdot);
         }
     }
 
@@ -19394,16 +19400,8 @@ pub fn pq2_q8k_verify_mcr_gemv(
                 for (t_idx, &a_base) in act_blk_bases.iter().enumerate() {
                     let p_idx = b.uadd(a_base, p_off);
                     let plane_vec = b.load_sb_uvec4(act_buf, p_idx);
-                    for (digit, &q_word) in q.iter().enumerate() {
-                        let comp = u32::try_from(digit).unwrap_or(0);
-                        let plane = b.composite_extract(b.u32_t, plane_vec, comp);
-                        let dot = if use_sdot {
-                            b.sdot_packed(q_word, plane)
-                        } else {
-                            portable_dot4_u8_packed4_s8(b, q_word, plane)
-                        };
-                        int_sums[t_idx] = b.iadd(int_sums[t_idx], dot);
-                    }
+                    int_sums[t_idx] =
+                        dot_pq2_4digits_acc_vec(b, q, plane_vec, int_sums[t_idx], use_sdot);
                 }
             }
 
@@ -21516,6 +21514,57 @@ mod tests {
             offset += wc;
         }
         count
+    }
+
+    #[test]
+    fn pq2_integer_trees_cover_all_dots_before_each_half_sum() {
+        for words in [
+            pq2_q8k_gemv_coalesced(true, true, false),
+            pq2_q8k_gemv_splitk(true, false, false),
+            pq2_q8k_gate_up_swiglu_gemv_coalesced(true, true, true),
+            pq2_q8k_gate_up_swiglu_gemv_splitk(true, false, false),
+            pq2_q8k_gate_up_swiglu_4tok_coalesced(true, true, true),
+            pq2_q8k_gemm_4tok_coalesced(true, false, false),
+            pq2_q8k_gemm_16tok_coalesced(true, true, true),
+            pq2_q8k_gemm_32tok_coalesced(true, false, false),
+            pq2_q8k_gemm_32tok_128x32_coalesced(true, true, true),
+            pq2_q8k_verify_mcr_gemv(true, false, false, 2, 8),
+        ] {
+            assert_valid_spirv_structure(&words, Some(true));
+            // Each dot result is consumed exactly once. Track the number of
+            // leaves and longest integer addition path to each half-sum fixup.
+            let mut pending = BTreeMap::<u32, (usize, usize)>::new();
+            let mut offset = 5;
+            let mut blocks = 0;
+            while offset < words.len() {
+                let header = words[offset];
+                let len = usize::try_from(header >> 16).unwrap_or(0);
+                let ops = &words[offset + 1..offset + len];
+                match spirv::Op::from_u32(header & 0xffff) {
+                    Some(spirv::Op::SDot) => {
+                        pending.insert(ops[1], (1, 0));
+                    }
+                    Some(spirv::Op::IAdd) => {
+                        let (na, da) = pending.remove(&ops[2]).unwrap_or_default();
+                        let (nb, db) = pending.remove(&ops[3]).unwrap_or_default();
+                        if na + nb != 0 {
+                            pending.insert(ops[1], (na + nb, 1 + da.max(db)));
+                        }
+                    }
+                    Some(spirv::Op::ISub) => {
+                        if let Some(tree) = pending.remove(&ops[2]) {
+                            assert_eq!(tree, (32, 10));
+                            blocks += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                offset += len;
+            }
+            assert!(pending.is_empty());
+            assert!(blocks > 0);
+            assert_eq!(blocks * 32, count_opcode(&words, spirv::Op::SDot));
+        }
     }
 
     #[test]

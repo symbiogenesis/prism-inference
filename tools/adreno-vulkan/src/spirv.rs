@@ -5631,6 +5631,10 @@ fn emit_double_buffered_uvec4_k_loop<const K: usize, F>(
     let tok_act_vec_bases =
         clamp_n_token_bases_from_tks(b, ids.tks, ids.tokens, act_vecs_per_token);
 
+    // Each local Y lane owns a consecutive pair or quartet. Fully inactive
+    // lanes still stage every weight and participate in both barriers.
+    let has_tokens = b.u_lt(ids.tks[0], ids.tokens);
+    let computes = b.logical_and(has_tokens, ids.row_ok);
     let has_any_blk = b.u_lt(c0, ids.blocks_per_row);
     b.emit_if(has_any_blk, |b| {
         load_uvec4_to_smem(
@@ -5657,11 +5661,12 @@ fn emit_double_buffered_uvec4_k_loop<const K: usize, F>(
                 prefetch_uvec4_to_var(b, weights_buf, next_vec_base, ids.tid, tile_vecs, w_pre);
             });
 
-            let w_cur_base = b.umul(cur_buf, w_cur_stride);
-            let act_vec_off = b.umul(blk, act_blk_vecs_c);
-            let act_blk_vec_bases = tok_act_vec_bases.map(|base| b.uadd(base, act_vec_off));
-
-            emit_block(b, w_cur_base, act_blk_vec_bases);
+            b.emit_if(computes, |b| {
+                let w_cur_base = b.umul(cur_buf, w_cur_stride);
+                let act_vec_off = b.umul(blk, act_blk_vecs_c);
+                let act_blk_vec_bases = tok_act_vec_bases.map(|base| b.uadd(base, act_vec_off));
+                emit_block(b, w_cur_base, act_blk_vec_bases);
+            });
 
             b.emit_if(has_next, |b| {
                 let w_next_base = b.umul(next_buf, w_tile_vecs);
@@ -5801,7 +5806,7 @@ fn emit_double_buffered_128_uvec4_k_loop<F>(
     act_blk_vecs: u32,
     mut emit_block: F,
 ) where
-    F: FnMut(&mut ShaderBuilder, u32, [u32; 4]),
+    F: FnMut(&mut ShaderBuilder, [u32; 2], [u32; 4]),
 {
     let w_pre = b.local_uvec4_var();
     let c0 = b.const_u32(0);
@@ -5824,6 +5829,11 @@ fn emit_double_buffered_128_uvec4_k_loop<F>(
     let local_vec = b.select(b.u32_t, is_b, tid_sub_136, ids.tid);
     let src_rg_base = b.select(b.u32_t, is_b, ids.rg_b_vec_base, ids.rg_a_vec_base);
 
+    // If A is past the last matrix row then B is also past it. Absent B
+    // groups alias A in LDS so masked results never read unstaged memory.
+    let has_tokens = b.u_lt(ids.tks[0], ids.tokens);
+    let computes = b.logical_and(has_tokens, ids.row_a_ok);
+    let b_offset = b.select(b.u32_t, ids.has_rg_b, c136, c0);
     let has_any_blk = b.u_lt(c0, ids.blocks_per_row);
     b.emit_if(has_any_blk, |b| {
         b.emit_if(load_ok, |b| {
@@ -5849,11 +5859,13 @@ fn emit_double_buffered_128_uvec4_k_loop<F>(
                 });
             });
 
-            let w_cur_base = b.umul(cur_buf, c272);
-            let act_vec_off = b.umul(blk, act_blk_vecs_c);
-            let act_blk_vec_bases = tok_act_vec_bases.map(|base| b.uadd(base, act_vec_off));
-
-            emit_block(b, w_cur_base, act_blk_vec_bases);
+            b.emit_if(computes, |b| {
+                let w_a = b.umul(cur_buf, c272);
+                let w_b = b.uadd(w_a, b_offset);
+                let act_vec_off = b.umul(blk, act_blk_vecs_c);
+                let act_blk_vec_bases = tok_act_vec_bases.map(|base| b.uadd(base, act_vec_off));
+                emit_block(b, [w_a, w_b], act_blk_vec_bases);
+            });
 
             b.emit_if(has_next, |b| {
                 b.emit_if(load_ok, |b| {
@@ -5999,7 +6011,7 @@ fn emit_pq2_q8k_128x32_block(
     b: &mut ShaderBuilder,
     smem_w: u32,
     act_buf: u32,
-    w_cur_base: u32,
+    [w_cur_base, w_b_base]: [u32; 2],
     coords: &Coalesced544LaneCoords,
     act_blk_vec_bases: [u32; 4],
     acc_a: [u32; 4],
@@ -6007,8 +6019,6 @@ fn emit_pq2_q8k_128x32_block(
     use_sdot: bool,
     fused: bool,
 ) {
-    let c136 = b.const_u32(136);
-    let w_b_base = b.uadd(w_cur_base, c136);
     let (w_scale_a, w_vec0_a, w_vec1_a) =
         coalesced_544_scale_and_vecs_from_wg(b, smem_w, w_cur_base, coords);
     let (w_scale_b, w_vec0_b, w_vec1_b) =
@@ -6248,7 +6258,7 @@ fn emit_q8_0_q8_0_128x32_block(
     b: &mut ShaderBuilder,
     smem_w: u32,
     act_buf: u32,
-    w_cur_base: u32,
+    [w_cur_base, w_b_base]: [u32; 2],
     coords: &Coalesced544LaneCoords,
     act_blk_vec_bases: [u32; 4],
     acc_a: [u32; 4],
@@ -6257,8 +6267,6 @@ fn emit_q8_0_q8_0_128x32_block(
 ) {
     let c1 = b.const_u32(1);
     let c2 = b.const_u32(2);
-    let c136 = b.const_u32(136);
-    let w_b_base = b.uadd(w_cur_base, c136);
     let (w_scale_a, w_vec0_a, w_vec1_a) =
         coalesced_544_scale_and_vecs_from_wg(b, smem_w, w_cur_base, coords);
     let (w_scale_b, w_vec0_b, w_vec1_b) =
@@ -6537,7 +6545,7 @@ fn emit_pq2_q8_0_128x32_block(
     b: &mut ShaderBuilder,
     smem_w: u32,
     act_buf: u32,
-    w_cur_base: u32,
+    [w_cur_base, w_b_base]: [u32; 2],
     coords: &Coalesced544LaneCoords,
     act_blk_vec_bases: [u32; 4],
     acc_a: [u32; 4],
@@ -6548,8 +6556,6 @@ fn emit_pq2_q8_0_128x32_block(
     let c8 = b.const_u32(8);
     let c16 = b.const_u32(16);
     let c24 = b.const_u32(24);
-    let c_tile_vecs = b.const_u32(136);
-    let w_b_base = b.uadd(w_cur_base, c_tile_vecs);
     let (w_scale_a, w_vec0_a, w_vec1_a) =
         coalesced_544_scale_and_vecs_from_wg(b, smem_w, w_cur_base, coords);
     let (w_scale_b, w_vec0_b, w_vec1_b) =
@@ -21939,6 +21945,50 @@ mod tests {
     }
 
     type GemmSmemSpec = (Vec<u32>, bool, Vec<u32>, Vec<u32>);
+
+    #[test]
+    fn prefill_tail_predicate_skips_dots_but_keeps_staging_barriers() {
+        use spirv::Op;
+        for words in [
+            pq2_q8k_gemm_16tok_coalesced(true, true, false),
+            pq2_q8k_gemm_32tok_coalesced(true, false, true),
+            pq2_q8k_gemm_32tok_128x32_coalesced(true, true, false),
+            ptq1_q8_0_gemm_16tok_coalesced(true, true),
+            ptq1_q8_0_gemm_32tok_coalesced(true, false),
+            pq2_q8_0_gemm_32tok_128x32_coalesced(true),
+            q8_0_q8_0_gemm_32tok_128x32_coalesced(true),
+        ] {
+            assert_valid_spirv_structure(&words, Some(true));
+            let mut offset = 5;
+            let mut barriers = 0;
+            let mut active_merge = None;
+            let mut predicates = BTreeSet::new();
+            while offset < words.len() {
+                let header = words[offset];
+                let len = usize::try_from(header >> 16).unwrap_or(0);
+                let ops = &words[offset + 1..offset + len];
+                match spirv::Op::from_u32(header & 0xffff) {
+                    Some(Op::LogicalAnd) if barriers == 0 => {
+                        predicates.insert(ops[1]);
+                    }
+                    Some(Op::BranchConditional)
+                        if barriers == 1 && predicates.contains(&ops[0]) =>
+                    {
+                        assert!(active_merge.replace(ops[2]).is_none());
+                    }
+                    Some(Op::Label) if active_merge == Some(ops[0]) => active_merge = None,
+                    Some(Op::SDot) => assert!(active_merge.is_some()),
+                    Some(Op::ControlBarrier) => {
+                        assert!(active_merge.is_none());
+                        barriers += 1;
+                    }
+                    _ => {}
+                }
+                offset += len;
+            }
+            assert_eq!(barriers, 2);
+        }
+    }
 
     #[test]
     fn x1_double_buffered_16tok_gemm_spirv_contracts() -> Result<(), Error> {

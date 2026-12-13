@@ -2495,7 +2495,7 @@ fn verify_pq2_executor_tokens_zero_ulp(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Tests coalesced 16-tok shared-memory PQ2 and Q8_0 variants against 1-tok GEMV at 0 ULP."
+    reason = "Tests coalesced shared-memory PQ2 and Q8_0 variants against 1-tok GEMV at 0 ULP."
 )]
 fn verify_coalesced_16tok_and_ptq1_for_mode(
     dev: &mut AdrenoVulkanDevice,
@@ -2530,6 +2530,11 @@ fn verify_coalesced_16tok_and_ptq1_for_mode(
             4,
             4,
         )?;
+        let p_32 = dev.create_compute_pipeline(
+            &spirv::pq2_q8k_gemm_32tok_128x32_coalesced(use_sdot, fused, true),
+            4,
+            4,
+        )?;
         for &t in &[1_u32, 3, 8, 15, 16, 17] {
             let count = usize::try_from(t)? * rows;
             let mut ref_out = vec![0.0_f32; count];
@@ -2547,6 +2552,12 @@ fn verify_coalesced_16tok_and_ptq1_for_mode(
                     push_u32s: &[rows_u32, blk_128, t, act_w_k],
                     workgroups: [row_tiles, t.div_ceil(16), 1],
                 },
+                ComputeStage {
+                    pipeline: p_32,
+                    buffers: &[b_pq2, b_act_k, b_out_4, b_res],
+                    push_u32s: &[rows_u32, blk_128, t, act_w_k],
+                    workgroups: [t.div_ceil(32), rows_u32.div_ceil(128), 1],
+                },
             ])?;
             dev.read_buffer_f32(b_out_ref, &mut ref_out)?;
             dev.read_buffer_f32(b_out_16, &mut g16_out)?;
@@ -2554,6 +2565,12 @@ fn verify_coalesced_16tok_and_ptq1_for_mode(
                 &g16_out,
                 &ref_out,
                 &format!("pq2_q8k 16tok res sdot={use_sdot} fused={fused} T={t}"),
+            );
+            dev.read_buffer_f32(b_out_4, &mut g16_out)?;
+            assert_bits_eq(
+                &g16_out,
+                &ref_out,
+                &format!("pq2_q8k 128x32 res sdot={use_sdot} fused={fused} T={t}"),
             );
         }
     }

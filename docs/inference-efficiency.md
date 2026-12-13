@@ -41,6 +41,13 @@ and complete-dot absolute bound 32,768. Derived payload for `C` columns is
 `C + 4 * C / 128` bytes: 5,280 bytes at width 5,120, additional to Q8_K scratch.
 Capacity remains at its high water; weights are neither repacked nor expanded.
 
+Tiled sibling projections use the largest eligible sibling's row count to
+decide whether to prepare shared PQ2 data. A short first sibling can therefore
+share preparation with a later eight-row kernel. CPU feature detection still
+gates SDOT and I8MM. Batched row scheduling keeps complete eight-row groups
+together even when there are more workers than groups. Each worker splits
+only the active token outputs and binds its weight range once.
+
 ## Packed KV validation
 
 Packed-row encoding checks each input coordinate during the existing ordered
@@ -57,6 +64,13 @@ either signed zero, including product underflow. Its initial positive-zero sum
 and separate finite binary32 additions cannot create a negative-zero accumulator.
 Public accumulation retains its ordinary arithmetic for caller-owned negative
 zero. Corrupt zero-probability rows still reject and poison the private scan.
+
+On ARM64, grouped K3/K4 scoring converts the current key directly to binary64
+in the same loop used for cached keys. Heads and paired prompt queries share
+that conversion. Each head retains its own sum and overflow result. For V4,
+two active eight-channel strips fill one 16-code NEON lookup. Offsets identify
+the next active rows even across gaps. An odd final row uses the single-row
+decoder. Products and sums round separately in the original row order.
 
 These source reductions require exact record/arithmetic and failure controls,
 complete-model state/adapters/cancellation acceptance and matched whole-request
@@ -263,6 +277,19 @@ checked around proposal/verification/correction, and request rollback includes
 sampler state. [Sampled suffix verification](cpu-tiled-prefill.md#explicit-sampled-suffix-consumer)
 defines the separate target-sampling contract.
 
+## Adreno decode submissions
+
+An eligible single-token decode can reuse one compact top-k Vulkan command
+program. Its cutoff, attention split count, adapter and residual activity and
+buffer generation must still match. Changing the cutoff or split replaces
+the compact program after pending work drains. Staged uploads, undrained
+tiles and adapter withdrawal taper steps bypass reuse. Full logits and
+argmax keep their existing cache entries.
+
+Layer ranges are generated as needed. Host transfers on non-coherent memory
+flush or invalidate the transferred range rounded out to device atom
+boundaries and capped at the allocation end.
+
 ## Native-Q2 prefill packets
 
 Resident native-Q2 parameters are solved at preparation and reused by immutable
@@ -276,7 +303,15 @@ Only 1/2/3/4/8 are accepted; other values choose scalar submission without probi
 and retry. Resident tiles batch ordered `N=1` operations across prompt tokens.
 Groups of eight use `submit_resident_multi8`; tails use four/three/two/one.
 
-For `T` weight tiles and `n` tokens, queue writes are
+Resident sibling projections reuse the validated weight slots for each
+group. Pairs and triples fill packets in token-major order, including across
+token boundaries when the submitter supports four or eight inputs. For
+example, six tokens with three projections each use packets of 8, 8 and 2
+operations on an eight-operation submitter. Smaller or unknown multi-input
+limits keep each shared-input group together.
+
+For a single projection with eight-operation support, `T` weight tiles and
+`n` tokens, queue writes are
 `T * (n / 8 + ceil((n % 8) / 4))` (integer division), while logical operations
 remain `T * n`. Each token preserves column-tile addition order. Transient weights
 pack once per token tile but retain single-operation queue submission.
@@ -303,8 +338,10 @@ reordered or partial evidence cannot waive checks. Nonfinite reported success
 rejects as `native-rpc-contract-failed`, clears output and publishes no successful
 counters. Submission errors preserve their own diagnostics.
 
-Transient, multitoken, fused-FFN and partial-row paths retain independent
-validation. Fake-arena/queue controls do not open a driver or execute a DSP graph.
+The same evidence checks apply when the last one to three operations of a
+sibling tile share a single token. Multi-input packets, transient weights,
+fused FFN and partial rows retain independent validation. Fake-arena/queue
+controls do not open a driver or execute a DSP graph.
 
 ## Exact hosted correctness gate
 

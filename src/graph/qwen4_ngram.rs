@@ -6,11 +6,13 @@
 use bonsai_gguf::{Metadata, MetadataArray};
 
 use super::{array, integer, metadata_usize, optional_array, string};
-use crate::{Result, invalid};
+use crate::model::{Tensor, TensorBytes};
+use crate::{Result, invalid, kernels};
 
 const LAYERS: &str = "qwen4exp.ple.layers";
 const MAX_NGRAM_SIZE: usize = 8;
 const MAX_HEADS: usize = 64;
+const MAX_LOOKAHEAD_TOKENS: usize = 32;
 const MAX_ROW_END: u64 = 2_147_483_647;
 
 /// Geometry and hash constants for one text per-layer embedding table.
@@ -20,6 +22,7 @@ pub struct Qwen4Ngram {
     head_width: usize,
     minimum_rows: usize,
     convolution_history: usize,
+    vocab_size: usize,
     eos: u32,
     heads_per_order: usize,
     multipliers: Vec<u64>,
@@ -117,6 +120,7 @@ impl Qwen4Ngram {
             head_width,
             minimum_rows,
             convolution_history,
+            vocab_size,
             eos,
             heads_per_order: per_order,
             multipliers: owned_multipliers,
@@ -178,13 +182,65 @@ impl Qwen4Ngram {
     /// # Errors
     /// Rejects an output length other than [`Self::head_count`].
     pub fn rows_into(&self, token: u32, previous: &[u32], rows: &mut [usize]) -> Result<()> {
+        self.row_layout().lookup(token, previous, rows)
+    }
+
+    /// Prepare the exact rows of a known prompt tile before evaluating its first layer.
+    ///
+    /// Supply the verified PLE tensor and up to 32 consecutive token IDs. The
+    /// caller retains the row IDs in token and head order for [`kernels::row_into`].
+    /// Only a scratch copy is reordered for page hints. This neither advances
+    /// the causal history nor requires the hints to succeed.
+    ///
+    /// Returns the number of mapped ranges offered to the OS, zero for owned
+    /// storage or skipped hints. This count says nothing about residency.
+    ///
+    /// # Errors
+    /// Rejects a wrong tensor, invalid token IDs, an empty or oversized tile,
+    /// or a row buffer whose length differs from tokens times heads.
+    pub fn prefetch_tile_into(
+        &self,
+        table: &Tensor,
+        tokens: &[u32],
+        previous: &[u32],
+        rows: &mut [usize],
+    ) -> Result<usize> {
+        if table.name != "per_layer_token_embd.weight" {
+            return Err(invalid("expected the Qwen 4 PLE embedding table"));
+        }
+        self.validate_table_dimensions(&table.dimensions)?;
+        kernels::validate_tensor_dimensions(table)?;
+        let history = previous
+            .iter()
+            .rev()
+            .take(self.token_history())
+            .take_while(|&&id| id != self.eos);
+        if tokens.len() > MAX_LOOKAHEAD_TOKENS {
+            return Err(invalid("Qwen 4 PLE lookahead exceeds 32 tokens"));
+        }
+        for &token in tokens.iter().chain(history) {
+            if usize::try_from(token)? >= self.vocab_size {
+                return Err(invalid("Qwen 4 PLE token outside the vocabulary"));
+            }
+        }
+        self.row_layout().lookup_tile(tokens, previous, rows)?;
+        let TensorBytes::Mapped(mapped) = &table.data else {
+            return Ok(0);
+        };
+        let row_bytes = mapped.len() / table.dimensions[1];
+        let mut scratch = [0; MAX_LOOKAHEAD_TOKENS * MAX_HEADS];
+        let ordered = &mut scratch[..rows.len()];
+        ordered.copy_from_slice(rows);
+        Ok(mapped.prefetch_rows(ordered, row_bytes))
+    }
+
+    fn row_layout(&self) -> NgramRows<'_> {
         NgramRows {
             eos: self.eos,
             heads_per_order: self.heads_per_order,
             multipliers: &self.multipliers,
             heads: &self.heads,
         }
-        .lookup(token, previous, rows)
     }
 }
 
@@ -211,16 +267,40 @@ pub(super) struct NgramRows<'a> {
 }
 
 impl NgramRows<'_> {
+    pub(super) fn lookup_tile(
+        &self,
+        tokens: &[u32],
+        previous: &[u32],
+        rows: &mut [usize],
+    ) -> Result<()> {
+        if tokens.is_empty() || tokens.len().checked_mul(self.heads.len()) != Some(rows.len()) {
+            return Err(invalid(
+                "Qwen 4 PLE tile must have one row per token and head",
+            ));
+        }
+        for (index, out) in rows.chunks_exact_mut(self.heads.len()).enumerate() {
+            let history = tokens[..index].iter().rev().chain(previous.iter().rev());
+            self.lookup_from(tokens[index], history.copied(), out)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn lookup(&self, token: u32, previous: &[u32], rows: &mut [usize]) -> Result<()> {
+        self.lookup_from(token, previous.iter().rev().copied(), rows)
+    }
+
+    fn lookup_from(
+        &self,
+        token: u32,
+        predecessors: impl Iterator<Item = u32>,
+        rows: &mut [usize],
+    ) -> Result<()> {
         if rows.len() != self.heads.len() {
             return Err(invalid(
                 "Qwen 4 PLE row output length must match the head count",
             ));
         }
-        let history = previous
-            .iter()
-            .rev()
-            .copied()
+        let history = predecessors
             .take_while(|&token| token != self.eos)
             .chain(std::iter::repeat(self.eos));
         let per_order = self.heads_per_order;

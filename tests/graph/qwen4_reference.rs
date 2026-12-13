@@ -338,6 +338,118 @@ fn qwen4_reference_ngram_lookup_respects_history_offsets_and_eos() -> Result<()>
 }
 
 #[test]
+fn qwen4_ngram_tile_preserves_gather_order_and_history() -> Result<()> {
+    use std::fs::File;
+    use std::io::Write;
+
+    use bonsai_native_hash::mmap::MappedReadOnlyFile;
+    use bonsai_prism_runtime::kernels;
+
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let layout = Qwen4Ngram::from_metadata(&ngram_metadata(vec![3, 5, 7]), &[true, true], 10)?
+        .ok_or_else(|| std::io::Error::other("missing PLE layer"))?;
+    let values = (0_u16..120).map(f32::from).collect::<Vec<_>>();
+    let table = super::weight("per_layer_token_embd.weight", &[2, 60], &values);
+    let tokens = [2, 4, 9, 6, 8, 3];
+    let mut scalar = [[0; 4]; 6];
+    for (i, row) in scalar.iter_mut().enumerate() {
+        layout.rows_into(tokens[i], &tokens[..i], row)?;
+    }
+    for split in 0..tokens.len() {
+        let mut rows = [[0; 4]; 6];
+        let tile = &mut rows[split..];
+        assert_eq!(
+            layout.prefetch_tile_into(
+                &table,
+                &tokens[split..],
+                &tokens[..split],
+                tile.as_flattened_mut()
+            )?,
+            0
+        );
+        assert_eq!(tile, &scalar[split..]);
+    }
+
+    // A non-page-aligned slice with repeated rows still needs only one hint.
+    let path = std::env::temp_dir().join(format!("qwen4-ple-{}.bin", std::process::id()));
+    let mut file = File::create_new(&path)?;
+    let fixture = Fixture(path);
+    file.write_all(&[0; 37])?;
+    file.write_all(&table.data)?;
+    drop(file);
+    let file = File::open(&fixture.0)?;
+    if let Some(mapping) = MappedReadOnlyFile::try_map(&file, file.metadata()?.len())? {
+        let mut mapped = table.clone();
+        mapped.data = mapping.slice(37, table.data.len())?.into();
+        let mut rows = [[0; 4]; 6];
+        assert_eq!(
+            layout.prefetch_tile_into(&mapped, &tokens, &[], rows.as_flattened_mut())?,
+            1
+        );
+        assert_eq!(rows, scalar);
+        for &row in rows.as_flattened() {
+            assert_eq!(kernels::row(&mapped, row)?, values[2 * row..2 * row + 2]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qwen4_ngram_tile_checks_extents_before_writing_rows() -> Result<()> {
+    let layout = Qwen4Ngram::from_metadata(&ngram_metadata(vec![3, 5, 7]), &[true, true], 10)?
+        .ok_or_else(|| std::io::Error::other("missing PLE layer"))?;
+    let mut table = super::weight("per_layer_token_embd.weight", &[2, 60], &[0.0; 120]);
+    let mut rows = [usize::MAX; 4];
+    assert!(
+        layout
+            .prefetch_tile_into(&table, &[], &[], &mut [])
+            .is_err()
+    );
+    assert!(
+        layout
+            .prefetch_tile_into(&table, &[2, 4], &[], &mut rows)
+            .is_err()
+    );
+    assert!(
+        layout
+            .prefetch_tile_into(&table, &[10], &[], &mut rows)
+            .is_err()
+    );
+    assert!(
+        layout
+            .prefetch_tile_into(&table, &[2], &[10], &mut rows)
+            .is_err()
+    );
+    assert!(
+        layout
+            .prefetch_tile_into(&table, &[2; 33], &[], &mut [0; 132])
+            .is_err()
+    );
+    layout.prefetch_tile_into(&table, &[2; 32], &[], &mut [0; 128])?;
+    table.dimensions[1] = 61;
+    assert!(
+        layout
+            .prefetch_tile_into(&table, &[2], &[], &mut rows)
+            .is_err()
+    );
+    table.dimensions[1] = 60;
+    table.name = "output.weight".into();
+    assert!(
+        layout
+            .prefetch_tile_into(&table, &[2], &[], &mut rows)
+            .is_err()
+    );
+    assert_eq!(rows, [usize::MAX; 4]);
+    Ok(())
+}
+
+#[test]
 fn qwen4_reference_ngram_preserves_unsigned_wrapping_multipliers() -> Result<()> {
     let layout =
         Qwen4Ngram::from_metadata(&ngram_metadata(vec![u64::MAX, 5, 7]), &[true, true], 10)?

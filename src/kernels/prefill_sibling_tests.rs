@@ -341,7 +341,7 @@ fn tiled_q8_siblings_preserve_pinned_lanes_reuse_and_failure_atomicity() -> Resu
             q8_tensor(kind, columns, 13, 0x44)?,
         ];
         assert!(ProjectionTile::supports_siblings(&tensors.each_ref()));
-        for count in [1, 9, 32] {
+        for count in [1, 8, 9, 16, 17, 32] {
             let inputs: Vec<Vec<f32>> = (0..count)
                 .map(|token| {
                     (0..columns)

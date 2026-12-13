@@ -23,6 +23,16 @@ use crate::{Result, invalid, model::Tensor};
 #[path = "prefill_dot.rs"]
 mod dot;
 
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[path = "prefill_prepared.rs"]
+mod prepared;
+
 pub(crate) const MAX_TILE_TOKENS: usize = 64;
 pub(crate) const ROW_TASK_SCRATCH_BYTES: usize = 32 * 1024;
 
@@ -1451,44 +1461,6 @@ impl ProjectionTile {
                     target_env = "msvc",
                     target_feature = "neon"
                 ))]
-                if let Some(prepared) = pq2_prepared.as_ref() {
-                    let sums = if pinned {
-                        prepared.dot_rows::<MAX_TILE_TOKENS, true>(rows8)
-                    } else {
-                        prepared.dot_rows::<MAX_TILE_TOKENS, false>(rows8)
-                    }
-                    .ok_or_else(|| invalid("nonfinite tensor or activation value"))?;
-                    let block_count_u64 = u64::try_from(pq2_block_count)?;
-                    *decoded_blocks =
-                        decoded_blocks.saturating_add(block_count_u64.saturating_mul(8));
-                    return Ok(sums);
-                }
-                #[cfg(all(
-                    feature = "experimental-neon",
-                    target_arch = "aarch64",
-                    target_os = "windows",
-                    target_env = "msvc",
-                    target_feature = "neon"
-                ))]
-                if let Some(prepared) = ptq1_prepared.as_ref() {
-                    let sums = if pinned {
-                        prepared.dot_rows::<MAX_TILE_TOKENS, true>(rows8)
-                    } else {
-                        prepared.dot_rows::<MAX_TILE_TOKENS, false>(rows8)
-                    }
-                    .ok_or_else(|| invalid("nonfinite tensor or activation value"))?;
-                    let block_count_u64 = u64::try_from(pq2_block_count)?;
-                    *decoded_blocks =
-                        decoded_blocks.saturating_add(block_count_u64.saturating_mul(8));
-                    return Ok(sums);
-                }
-                #[cfg(all(
-                    feature = "experimental-neon",
-                    target_arch = "aarch64",
-                    target_os = "windows",
-                    target_env = "msvc",
-                    target_feature = "neon"
-                ))]
                 if tensor.kind == PQ2
                     && !columns.is_multiple_of(256)
                     && backend != MatvecBackend::Scalar
@@ -1548,6 +1520,35 @@ impl ProjectionTile {
                     dot_one(rows4[3], decoded_blocks)?,
                 ])
             };
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            if let Some(prepared) = pq2_prepared
+                .as_ref()
+                .map(prepared::Prepared::Pq2)
+                .or_else(|| ptq1_prepared.as_ref().map(prepared::Prepared::Ptq1))
+            {
+                let rows = prepared::Rows {
+                    prepared,
+                    parallelism: &self.row_parallelism,
+                    tensors,
+                    row_bytes: block_bytes,
+                    blocks: pq2_block_count,
+                    pinned,
+                };
+                let decoded = &mut self.decoded_blocks;
+                return match inputs.len() {
+                    1..=8 => rows.fill::<8>(all_outputs, decoded, check, &dot_four, &dot_one),
+                    9..=16 => rows.fill::<16>(all_outputs, decoded, check, &dot_four, &dot_one),
+                    _ => rows.fill::<MAX_TILE_TOKENS>(
+                        all_outputs, decoded, check, &dot_four, &dot_one,
+                    ),
+                };
+            }
             if tensors.len() == 1 {
                 return self.row_parallelism.fill_tile_four_rows(
                     &tensor.data,

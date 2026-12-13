@@ -1142,6 +1142,13 @@ macro_rules! pq2_16rows_block_asm {
     };
 }
 
+// Reuse the second half of the unrolled loop for an odd leading block.
+// For 2n+1 blocks the first subtraction leaves 2n-1, followed by n pairs.
+// SUBS / B.HI ends on either 2 - 2 (zero) or 1 - 2 (borrow), so the final
+// wrapped counter never drives a load. Every kernel rejects zero on entry.
+// UMAXV zeroes the unused bits, leaving the largest shifted half magnitude.
+const PQ2_NONFINITE_MAGNITUDE: usize = 0x7c00 << 1;
+
 #[target_feature(enable = "neon,dotprod")]
 fn pq2_scaled_1row_asm<const FUSED: bool>(
     row: &[u8],
@@ -1155,8 +1162,7 @@ fn pq2_scaled_1row_asm<const FUSED: bool>(
     let mut sum0 = vdupq_n_f32(0.0);
     let p0 = row.as_ptr();
     let act = activation.as_ptr();
-    let cnt = block_count;
-    let ok: usize;
+    let max_magnitude: usize;
     macro_rules! run_1row_asm {
         ($fused:ident) => {
             // SAFETY: Caller verified `row` covers `block_count * 34` bytes and
@@ -1167,30 +1173,21 @@ fn pq2_scaled_1row_asm<const FUSED: bool>(
                     "movi v5.16b, #3",
                     "movi v26.16b, #12",
                     "movi v27.16b, #48",
-                    "tst {cnt}, #1",
-                    "b.eq 1f",
-                    pq2_1row_block_asm!($fused),
-                    "sub {cnt}, {cnt}, #1",
-                    "cbz {cnt}, 2f",
+                    "tbnz {cnt}, #0, 2f",
                     "1:",
                     "prfm pldl1keep, [{p0}, #136]",
                     "prfm pldl1keep, [{act}, #272]",
                     "prfm pldl1keep, [{act}, #336]",
                     pq2_1row_block_asm!($fused),
+                    "2:",
                     pq2_1row_block_asm!($fused),
                     "subs {cnt}, {cnt}, #2",
-                    "b.ne 1b",
-                    "2:",
+                    "b.hi 1b",
                     "umaxv h28, v4.4h",
-                    "fmov {t0:w}, s28",
-                    "lsr {t0:w}, {t0:w}, #11",
-                    "cmp {t0:w}, #30",
-                    "cset {ok}, ls",
+                    "fmov {cnt:w}, s28",
                     p0 = inout(reg) p0 => _,
                     act = inout(reg) act => _,
-                    cnt = inout(reg) cnt => _,
-                    t0 = out(reg) _,
-                    ok = out(reg) ok,
+                    cnt = inout(reg) block_count => max_magnitude,
                     inout("v0") sum0,
                     out("v4") _,
                     out("v5") _,
@@ -1223,7 +1220,7 @@ fn pq2_scaled_1row_asm<const FUSED: bool>(
     } else {
         run_1row_asm!(nonfused);
     }
-    if ok == 0 {
+    if max_magnitude >= PQ2_NONFINITE_MAGNITUDE {
         return None;
     }
     let out = vgetq_lane_f32::<0>(sum0);
@@ -1278,8 +1275,7 @@ fn pq2_scaled_4rows_asm<const FUSED: bool>(
     let p2 = rows[2].as_ptr();
     let p3 = rows[3].as_ptr();
     let act = activation.as_ptr();
-    let cnt = block_count;
-    let ok: usize;
+    let max_magnitude: usize;
     macro_rules! run_4rows_asm {
         ($fused:ident) => {
             // SAFETY: Caller verified every row covers `block_count * 34` bytes and
@@ -1290,11 +1286,7 @@ fn pq2_scaled_4rows_asm<const FUSED: bool>(
                     "movi v5.16b, #3",
                     "movi v26.16b, #12",
                     "movi v27.16b, #48",
-                    "tst {cnt}, #1",
-                    "b.eq 1f",
-                    pq2_4rows_block_asm!($fused),
-                    "sub {cnt}, {cnt}, #1",
-                    "cbz {cnt}, 2f",
+                    "tbnz {cnt}, #0, 2f",
                     "1:",
                     "prfm pldl1keep, [{p0}, #136]",
                     "prfm pldl1keep, [{p1}, #136]",
@@ -1303,23 +1295,18 @@ fn pq2_scaled_4rows_asm<const FUSED: bool>(
                     "prfm pldl1keep, [{act}, #272]",
                     "prfm pldl1keep, [{act}, #336]",
                     pq2_4rows_block_asm!($fused),
+                    "2:",
                     pq2_4rows_block_asm!($fused),
                     "subs {cnt}, {cnt}, #2",
-                    "b.ne 1b",
-                    "2:",
+                    "b.hi 1b",
                     "umaxv h28, v4.4h",
-                    "fmov {t0:w}, s28",
-                    "lsr {t0:w}, {t0:w}, #11",
-                    "cmp {t0:w}, #30",
-                    "cset {ok}, ls",
+                    "fmov {cnt:w}, s28",
                     p0 = inout(reg) p0 => _,
                     p1 = inout(reg) p1 => _,
                     p2 = inout(reg) p2 => _,
                     p3 = inout(reg) p3 => _,
                     act = inout(reg) act => _,
-                    cnt = inout(reg) cnt => _,
-                    t0 = out(reg) _,
-                    ok = out(reg) ok,
+                    cnt = inout(reg) block_count => max_magnitude,
                     inout("v0") sum0,
                     out("v4") _,
                     out("v5") _,
@@ -1356,16 +1343,12 @@ fn pq2_scaled_4rows_asm<const FUSED: bool>(
     } else {
         run_4rows_asm!(nonfused);
     }
-    if ok == 0 {
+    if max_magnitude >= PQ2_NONFINITE_MAGNITUDE {
         return None;
     }
     finish_sdot_rows(&[sum0])
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Zero-spill 8-row PQ2 inline-asm decode kernel keeps activation.values in v8..v15 across 2x K-unroll."
-)]
 #[target_feature(enable = "neon,dotprod")]
 fn pq2_scaled_8rows_asm<const FUSED: bool>(
     rows: [&[u8]; 8],
@@ -1388,8 +1371,7 @@ fn pq2_scaled_8rows_asm<const FUSED: bool>(
     let p6 = rows[6].as_ptr();
     let p7 = rows[7].as_ptr();
     let act = activation.as_ptr();
-    let cnt = block_count;
-    let ok: usize;
+    let max_magnitude: usize;
     macro_rules! run_8rows_asm {
         ($fused:ident) => {
             // SAFETY: Caller verified every row covers `block_count * 34` bytes and
@@ -1400,11 +1382,7 @@ fn pq2_scaled_8rows_asm<const FUSED: bool>(
                     "movi v5.16b, #3",
                     "movi v26.16b, #12",
                     "movi v27.16b, #48",
-                    "tst {cnt}, #1",
-                    "b.eq 1f",
-                    pq2_8rows_block_asm!($fused),
-                    "sub {cnt}, {cnt}, #1",
-                    "cbz {cnt}, 2f",
+                    "tbnz {cnt}, #0, 2f",
                     "1:",
                     "prfm pldl1keep, [{p0}, #136]",
                     "prfm pldl1keep, [{p1}, #136]",
@@ -1417,15 +1395,12 @@ fn pq2_scaled_8rows_asm<const FUSED: bool>(
                     "prfm pldl1keep, [{act}, #272]",
                     "prfm pldl1keep, [{act}, #336]",
                     pq2_8rows_block_asm!($fused),
+                    "2:",
                     pq2_8rows_block_asm!($fused),
                     "subs {cnt}, {cnt}, #2",
-                    "b.ne 1b",
-                    "2:",
+                    "b.hi 1b",
                     "umaxv h28, v4.8h",
-                    "fmov {t0:w}, s28",
-                    "lsr {t0:w}, {t0:w}, #11",
-                    "cmp {t0:w}, #30",
-                    "cset {ok}, ls",
+                    "fmov {cnt:w}, s28",
                     p0 = inout(reg) p0 => _,
                     p1 = inout(reg) p1 => _,
                     p2 = inout(reg) p2 => _,
@@ -1435,9 +1410,7 @@ fn pq2_scaled_8rows_asm<const FUSED: bool>(
                     p6 = inout(reg) p6 => _,
                     p7 = inout(reg) p7 => _,
                     act = inout(reg) act => _,
-                    cnt = inout(reg) cnt => _,
-                    t0 = out(reg) _,
-                    ok = out(reg) ok,
+                    cnt = inout(reg) block_count => max_magnitude,
                     inout("v0") sum0,
                     inout("v1") sum1,
                     out("v4") _,
@@ -1456,10 +1429,7 @@ fn pq2_scaled_8rows_asm<const FUSED: bool>(
                     out("v17") _,
                     out("v18") _,
                     out("v19") _,
-                    out("v20") _,
-                    out("v21") _,
-                    out("v22") _,
-                    out("v23") _,
+                    out("v20") _, out("v21") _, out("v22") _, out("v23") _,
                     out("v24") _,
                     out("v25") _,
                     out("v26") _,
@@ -1478,7 +1448,7 @@ fn pq2_scaled_8rows_asm<const FUSED: bool>(
     } else {
         run_8rows_asm!(nonfused);
     }
-    if ok == 0 {
+    if max_magnitude >= PQ2_NONFINITE_MAGNITUDE {
         return None;
     }
     finish_sdot_rows(&[sum0, sum1])
@@ -1520,8 +1490,7 @@ fn pq2_scaled_16rows_asm<const FUSED: bool>(
     let p14 = rows[14].as_ptr();
     let p15 = rows[15].as_ptr();
     let act = activation.as_ptr();
-    let cnt = block_count;
-    let ok: usize;
+    let max_magnitude: usize;
     macro_rules! run_16rows_asm {
         ($fused:ident) => {
             // SAFETY: Caller verified every row covers `block_count * 34` bytes and
@@ -1532,11 +1501,7 @@ fn pq2_scaled_16rows_asm<const FUSED: bool>(
                     "movi v5.16b, #3",
                     "movi v26.16b, #12",
                     "movi v27.16b, #48",
-                    "tst {cnt}, #1",
-                    "b.eq 1f",
-                    pq2_16rows_block_asm!($fused),
-                    "sub {cnt}, {cnt}, #1",
-                    "cbz {cnt}, 2f",
+                    "tbnz {cnt}, #0, 2f",
                     "1:",
                     "prfm pldl1keep, [{p0}, #136]",
                     "prfm pldl1keep, [{p1}, #136]",
@@ -1557,15 +1522,12 @@ fn pq2_scaled_16rows_asm<const FUSED: bool>(
                     "prfm pldl1keep, [{act}, #272]",
                     "prfm pldl1keep, [{act}, #336]",
                     pq2_16rows_block_asm!($fused),
+                    "2:",
                     pq2_16rows_block_asm!($fused),
                     "subs {cnt}, {cnt}, #2",
-                    "b.ne 1b",
-                    "2:",
+                    "b.hi 1b",
                     "umaxv h28, v4.8h",
-                    "fmov {t0:w}, s28",
-                    "lsr {t0:w}, {t0:w}, #11",
-                    "cmp {t0:w}, #30",
-                    "cset {ok}, ls",
+                    "fmov {cnt:w}, s28",
                     p0 = inout(reg) p0 => _,
                     p1 = inout(reg) p1 => _,
                     p2 = inout(reg) p2 => _,
@@ -1583,9 +1545,7 @@ fn pq2_scaled_16rows_asm<const FUSED: bool>(
                     p14 = inout(reg) p14 => _,
                     p15 = inout(reg) p15 => _,
                     act = inout(reg) act => _,
-                    cnt = inout(reg) cnt => _,
-                    t0 = out(reg) _,
-                    ok = out(reg) ok,
+                    cnt = inout(reg) block_count => max_magnitude,
                     inout("v0") sum0,
                     inout("v1") sum1,
                     inout("v2") sum2,
@@ -1628,7 +1588,7 @@ fn pq2_scaled_16rows_asm<const FUSED: bool>(
     } else {
         run_16rows_asm!(nonfused);
     }
-    if ok == 0 {
+    if max_magnitude >= PQ2_NONFINITE_MAGNITUDE {
         return None;
     }
     finish_sdot_rows(&[sum0, sum1, sum2, sum3])

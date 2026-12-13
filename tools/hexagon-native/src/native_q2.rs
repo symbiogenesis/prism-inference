@@ -859,9 +859,10 @@ pub trait NativeQ2Submitter {
 
     /// Largest resident token group executed in exactly one queue write.
     ///
-    /// Return 1, 2, 3, 4 or 8. Each supported group size (2, 3, 4, 8) at or
-    /// below that limit must have a real single-packet implementation. Other values select
-    /// the conservative scalar path, as does the default for arbitrary submitters.
+    /// Return 1, 2, 3, 4, 8 or 10. The original 2, 3, 4 and 8 widths through
+    /// that limit must each have a single-packet implementation. A limit of 10
+    /// additionally opts into both 6 and 10. Other values select the conservative
+    /// scalar path, as does the default for arbitrary submitters.
     fn maximum_resident_token_batch(&self) -> usize {
         1
     }
@@ -915,6 +916,38 @@ pub trait NativeQ2Submitter {
         mut outputs: [&mut [f32]; 4],
     ) -> Result<(), Error> {
         for output in &mut outputs {
+            output.fill(f32::NAN);
+        }
+        Err(Error::Contract)
+    }
+
+    /// Submit six independent resident projections in one packet.
+    ///
+    /// # Errors
+    /// Rejects unsupported sessions, invalid members and failed submissions.
+    fn submit_resident_multi6(
+        &mut self,
+        _handles: [&NativeQ2WeightHandle; 6],
+        _activations: [&[f32]; 6],
+        outputs: [&mut [f32]; 6],
+    ) -> Result<(), Error> {
+        for output in outputs {
+            output.fill(f32::NAN);
+        }
+        Err(Error::Contract)
+    }
+
+    /// Submit ten independent resident projections in one packet.
+    ///
+    /// # Errors
+    /// Rejects unsupported sessions, invalid members and failed submissions.
+    fn submit_resident_multi10(
+        &mut self,
+        _handles: [&NativeQ2WeightHandle; 10],
+        _activations: [&[f32]; 10],
+        outputs: [&mut [f32]; 10],
+    ) -> Result<(), Error> {
+        for output in outputs {
             output.fill(f32::NAN);
         }
         Err(Error::Contract)
@@ -1245,6 +1278,24 @@ impl<S: NativeQ2Submitter + ?Sized> NativeQ2Submitter for &mut S {
         (**self).submit_resident_multi8(handles, activations, outputs)
     }
 
+    fn submit_resident_multi6(
+        &mut self,
+        handles: [&NativeQ2WeightHandle; 6],
+        activations: [&[f32]; 6],
+        outputs: [&mut [f32]; 6],
+    ) -> Result<(), Error> {
+        (**self).submit_resident_multi6(handles, activations, outputs)
+    }
+
+    fn submit_resident_multi10(
+        &mut self,
+        handles: [&NativeQ2WeightHandle; 10],
+        activations: [&[f32]; 10],
+        outputs: [&mut [f32]; 10],
+    ) -> Result<(), Error> {
+        (**self).submit_resident_multi10(handles, activations, outputs)
+    }
+
     fn submit_resident_ffn_swiglu(
         &mut self,
         gate_handle: &NativeQ2WeightHandle,
@@ -1369,6 +1420,17 @@ pub(crate) const fn working_allocation(columns: usize, rows: usize) -> usize {
         NATIVE_Q2_MAX_WORKING_BYTES
     } else {
         required
+    }
+}
+
+// Ten members need up to six buffer descriptors and 10 * (3 * 56 + 232)
+// command bytes. All activation and output extents are 128-byte multiples.
+// Preserve the admitted mapping, even on small shapes with less headroom.
+pub(crate) const fn resident_packet_limit(columns: usize, rows: usize) -> usize {
+    if working_allocation(columns, rows) >= 8192 + 10 * (columns + rows) * 4 {
+        10
+    } else {
+        8
     }
 }
 
@@ -1796,10 +1858,12 @@ pub(crate) fn image_multi_resident<const B: usize>(
     handles: [&NativeQ2WeightHandle; B],
     activations: [&[f32]; B],
 ) -> Result<BatchLayout<B>, Error> {
-    if !matches!(B, 2..=4 | 8) {
-        return Err(Error::Contract);
-    }
-    let cmd_pad = if B > 4 { 4096 } else { 2048 };
+    let cmd_pad = match B {
+        2..=4 => 2048,
+        6 | 8 => 4096,
+        10 => 8192,
+        _ => return Err(Error::Contract),
+    };
     image_multi_resident_with_pad(
         abi_version,
         bytes,
@@ -1829,7 +1893,7 @@ fn image_multi_resident_with_pad<const B: usize>(
     activations: [&[f32]; B],
     cmd_pad: usize,
 ) -> Result<BatchLayout<B>, Error> {
-    if !matches!(B, 2..=4 | 8) || !matches!(cmd_pad, 2048 | 4096) {
+    if !matches!(B, 2..=4 | 6 | 8 | 10) || !matches!(cmd_pad, 2048 | 4096 | 8192) {
         return Err(Error::Contract);
     }
     let allocation = bytes.len();
@@ -1912,6 +1976,9 @@ fn image_multi_resident_with_pad<const B: usize>(
         return Err(Error::Contract);
     }
     let n_bufs_usize = 1 + extra_buf_count;
+    if n_bufs_usize * 24 + B * (3 * 56 + 232) > cmd_pad {
+        return Err(Error::Contract);
+    }
     let n_bufs = u32::try_from(n_bufs_usize).map_err(|_| Error::Contract)?;
     working[..cmd_pad].fill(0);
     write_u64_le(working, 0, base);
@@ -3817,7 +3884,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let arena_start = 256 * 1024;
+        let arena_start = 320 * 1024;
         for fixture_count in [1, 2, 3, 4] {
             let handles: [&NativeQ2WeightHandle; B] =
                 std::array::from_fn(|member| &fixtures[member % fixture_count]);
@@ -3861,9 +3928,19 @@ mod tests {
             compare_reused_packet::<3>(columns, 2048)?;
             compare_reused_packet::<4>(columns, 2048)?;
             compare_reused_packet::<4>(columns, 4096)?;
+            compare_reused_packet::<6>(columns, 4096)?;
             compare_reused_packet::<8>(columns, 4096)?;
+            compare_reused_packet::<10>(columns, 8192)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn native_q2_extended_packets_fit_only_the_admitted_mapping() {
+        assert_eq!(resident_packet_limit(128, 96), 8);
+        for (columns, rows) in [(128, 32), (5120, 17_408), (17_408, 5120), (17_408, 17_408)] {
+            assert_eq!(resident_packet_limit(columns, rows), 10);
+        }
     }
 
     #[test]

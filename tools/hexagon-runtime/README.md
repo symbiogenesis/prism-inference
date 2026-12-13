@@ -107,17 +107,27 @@ preparation and completion contracts.
 
 ## Prefill packets
 
-Native resident dispatch batches up to eight ordered operations per packet and
+Native resident dispatch batches up to ten ordered operations per packet and
 uses paired-token FFN chains when the submitter explicitly supports them.
 Pair and triple projections fill packets in token-major order, including
-across sibling boundaries. On an eight-operation submitter a six-token triple
-uses three queue writes (8 + 8 + 2). Four-operation submitters use at most
+across sibling boundaries. A six-token triple takes two queue writes (10 + 8)
+on a ten-operation session and three (8 + 8 + 2) on an eight-operation session.
+The ten-operation capability also admits six-operation tails. A sixteen-token
+triple takes five writes (10 + 10 + 10 + 10 + 8). Single projections and
+multi-tile calls honor the same limits. Four-operation submitters use at most
 four operations per multi-input packet. Smaller or unknown multi-input limits
 retain one shared-activation sibling group per token. Single-input tails bind
 finite-output evidence to the original destinations.
 Member/token order, arithmetic and lifetime operation charges remain unchanged.
 Failure or nonfinite output clears the complete tile and closes admission.
 Transient/custom submitters retain their declared scalar capabilities.
+
+Decode and singleton prefill also combine consecutive resident weight tiles
+with equal input widths. A narrow column tail ends the current packet. The
+executor reuses the caller's provisional output allocation, validates padding
+and accumulates partial results in the original row and column order. Ten
+padded partial outputs use at most the existing packed-weight and partial-output
+reservation after packing scratch has been released.
 
 These are ordered `N=1` projections, not true multi-token matrix multiplication.
 See the [native packet contract](../hexagon-native/README.md#resident-weights-and-fused-packets)

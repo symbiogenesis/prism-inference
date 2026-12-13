@@ -85,6 +85,24 @@ impl NativeQ2Submitter for TileSubmitter {
         self.batch_limit
     }
 
+    fn submit_resident_multi6(
+        &mut self,
+        handles: [&NativeQ2WeightHandle; 6],
+        activations: [&[f32]; 6],
+        outputs: [&mut [f32]; 6],
+    ) -> std::result::Result<(), NativeError> {
+        self.batch(handles, activations, outputs)
+    }
+
+    fn submit_resident_multi10(
+        &mut self,
+        handles: [&NativeQ2WeightHandle; 10],
+        activations: [&[f32]; 10],
+        outputs: [&mut [f32]; 10],
+    ) -> std::result::Result<(), NativeError> {
+        self.batch(handles, activations, outputs)
+    }
+
     fn submit_resident_multi2(
         &mut self,
         handles: [&NativeQ2WeightHandle; 2],
@@ -445,9 +463,93 @@ fn native_q2_multitile_tokens_reject_invalid_input_before_submission() -> Result
 }
 
 #[test]
+fn native_q2_resident_decode_batches_keep_tile_order_and_output_storage() -> Result<()> {
+    let inputs = activations(1);
+    for (rows, width, limit, packets, writes) in [
+        (49, 128, 10, vec![6], 1),
+        (49, 128, 8, vec![4, 2], 2),
+        (49, 128, 3, vec![3, 3], 2),
+        (49, 128, 7, vec![], 6),
+        (81, 128, 8, vec![8], 2),
+        (81, 256, 10, vec![], 6),
+        (81, 384, 10, vec![3], 1),
+    ] {
+        let tensor = tensor(rows);
+        let mut executor = executor(&tensor, width, true)?;
+        executor.submitter.batch_limit = limit;
+        let mut output = vec![91.0; rows];
+        let address = output.as_ptr();
+        let expected = oracle(&tensor, &inputs[0], width);
+        let operations = rows.div_ceil(32) * 384_usize.div_ceil(width);
+        for step in 1..=2 {
+            if step == 1 {
+                executor.project_f32(&tensor, &inputs[0], true, &mut output)?;
+            } else {
+                executor.project_f32_tokens(
+                    &tensor,
+                    &inputs,
+                    true,
+                    std::slice::from_mut(&mut output),
+                )?;
+            }
+            assert_eq!(output.as_ptr(), address);
+            assert!(
+                expected
+                    .iter()
+                    .zip(&output)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            assert_eq!(executor.submitter.packets, packets);
+            executor.submitter.packets.clear();
+            assert_eq!(executor.queue_writes_completed(), step * writes);
+            assert_eq!(
+                executor.statistics().operations_completed,
+                step * u64::try_from(operations)?
+            );
+            assert_eq!(executor.statistics().projections_completed, step);
+            assert_eq!(executor.residency_statistics().cache_hits, step - 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn native_q2_resident_decode_rejects_late_invalid_and_padded_lanes() -> Result<()> {
+    let tensor = tensor(49);
+    let inputs = activations(1);
+    for (limit, completed) in [(10, 0), (8, 4)] {
+        for failure in 0..3 {
+            let mut executor = executor(&tensor, 128, true)?;
+            executor.submitter.batch_limit = limit;
+            executor.submitter.fail_at = Some(6);
+            executor.submitter.failure = failure;
+            let mut output = vec![1.0; 49];
+            assert!(
+                executor
+                    .project_f32(&tensor, &inputs[0], true, &mut output)
+                    .is_err()
+            );
+            assert!(output.is_empty());
+            assert!(executor.is_faulted());
+            assert_eq!(executor.statistics().operations_attempted, 6);
+            assert_eq!(executor.statistics().operations_completed, completed);
+            assert_eq!(executor.statistics().projections_completed, 0);
+            assert_eq!(executor.queue_writes_completed(), u64::from(completed > 0));
+            assert!(
+                executor
+                    .project_f32(&tensor, &inputs[0], true, &mut output)
+                    .is_err()
+            );
+            assert_eq!(executor.submitter.resident_calls, 6);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn native_q2_resident_multitile_batches_match_original_tiles_and_queue_counts() -> Result<()> {
     let tensor = tensor(49);
-    for batch_limit in [1, 4, 8] {
+    for batch_limit in [1, 4, 8, 10] {
         for tokens in [2, 3, 5, 7, 8, 9, 16, 32] {
             let mut executor = executor(&tensor, 256, true)?;
             executor.submitter.batch_limit = batch_limit;
@@ -468,11 +570,20 @@ fn native_q2_resident_multitile_batches_match_original_tiles_and_queue_counts() 
                         .collect::<Vec<_>>()
                 );
             }
-            // Independent packet-count oracle: 8-op groups, then a <=4 tail.
-            let groups = if batch_limit == 8 {
-                tokens / 8 + (tokens % 8).div_ceil(4)
-            } else {
-                tokens.div_ceil(batch_limit)
+            // Count full packets plus the exact tail and any scalar remainder.
+            let (groups, scalar) = match batch_limit {
+                1 => (tokens, tokens),
+                10 => {
+                    let tail = tokens % 10;
+                    (
+                        tokens.div_ceil(10) + usize::from(matches!(tail, 5 | 7 | 9)),
+                        usize::from(matches!(tail, 1 | 5 | 7 | 9)),
+                    )
+                }
+                _ => (
+                    tokens / batch_limit + (tokens % batch_limit).div_ceil(4),
+                    usize::from(tokens % 4 == 1),
+                ),
             };
             assert_eq!(
                 executor.queue_writes_completed(),
@@ -491,14 +602,7 @@ fn native_q2_resident_multitile_batches_match_original_tiles_and_queue_counts() 
                 u64::try_from(tokens)?
             );
             assert_eq!(executor.submitter.resident_calls, 4 * tokens);
-            assert_eq!(
-                executor.submitter.packets.len(),
-                if batch_limit == 1 {
-                    0
-                } else {
-                    4 * groups - 4 * usize::from(tokens % 4 == 1)
-                }
-            );
+            assert_eq!(executor.submitter.packets.len(), 4 * (groups - scalar));
             for (tile, actual) in executor
                 .submitter
                 .activations

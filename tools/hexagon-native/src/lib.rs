@@ -924,6 +924,24 @@ macro_rules! impl_native_q2_session_forwarding {
                 $dispatch!(self, submit_resident_multi4(handles, activations, outputs))
             }
 
+            fn submit_resident_multi6(
+                &mut self,
+                handles: [&NativeQ2WeightHandle; 6],
+                activations: [&[f32]; 6],
+                outputs: [&mut [f32]; 6],
+            ) -> Result<(), Error> {
+                $dispatch!(self, submit_resident_multi6(handles, activations, outputs))
+            }
+
+            fn submit_resident_multi10(
+                &mut self,
+                handles: [&NativeQ2WeightHandle; 10],
+                activations: [&[f32]; 10],
+                outputs: [&mut [f32]; 10],
+            ) -> Result<(), Error> {
+                $dispatch!(self, submit_resident_multi10(handles, activations, outputs))
+            }
+
             fn submit_resident_multi8(
                 &mut self,
                 handles: [&NativeQ2WeightHandle; 8],

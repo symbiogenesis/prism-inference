@@ -2549,8 +2549,10 @@ impl<P: ProgressSink> NativeQ2Submitter for Session<'_, P> {
     }
 
     fn maximum_resident_token_batch(&self) -> usize {
-        if !self.failed && self.mode.is_native_q2() {
-            8
+        if !self.failed
+            && let Mode::NativeQ2 { columns } = self.mode
+        {
+            native_q2::resident_packet_limit(columns, self.limits.rows)
         } else {
             1
         }
@@ -2581,6 +2583,24 @@ impl<P: ProgressSink> NativeQ2Submitter for Session<'_, P> {
         outputs: [&mut [f32]; 4],
     ) -> Result<(), Error> {
         self.submit_native_resident_multi::<4>(handles, activations, outputs)
+    }
+
+    fn submit_resident_multi6(
+        &mut self,
+        handles: [&NativeQ2WeightHandle; 6],
+        activations: [&[f32]; 6],
+        outputs: [&mut [f32]; 6],
+    ) -> Result<(), Error> {
+        self.submit_native_resident_multi(handles, activations, outputs)
+    }
+
+    fn submit_resident_multi10(
+        &mut self,
+        handles: [&NativeQ2WeightHandle; 10],
+        activations: [&[f32]; 10],
+        outputs: [&mut [f32]; 10],
+    ) -> Result<(), Error> {
+        self.submit_native_resident_multi(handles, activations, outputs)
     }
 
     fn submit_resident_multi8(
@@ -3312,7 +3332,11 @@ impl NativeQ2Submitter for NativeQ2Session {
     }
 
     fn maximum_resident_token_batch(&self) -> usize {
-        if self.failed { 1 } else { 8 }
+        if self.failed {
+            1
+        } else {
+            native_q2::resident_packet_limit(self.columns, self.limits.rows)
+        }
     }
 
     fn submit_resident_multi2(
@@ -3345,6 +3369,28 @@ impl NativeQ2Submitter for NativeQ2Session {
     ) -> Result<(), Error> {
         self.with_session(|session| {
             NativeQ2Submitter::submit_resident_multi4(session, handles, activations, outputs)
+        })
+    }
+
+    fn submit_resident_multi6(
+        &mut self,
+        handles: [&NativeQ2WeightHandle; 6],
+        activations: [&[f32]; 6],
+        outputs: [&mut [f32]; 6],
+    ) -> Result<(), Error> {
+        self.with_session(|session| {
+            NativeQ2Submitter::submit_resident_multi6(session, handles, activations, outputs)
+        })
+    }
+
+    fn submit_resident_multi10(
+        &mut self,
+        handles: [&NativeQ2WeightHandle; 10],
+        activations: [&[f32]; 10],
+        outputs: [&mut [f32]; 10],
+    ) -> Result<(), Error> {
+        self.with_session(|session| {
+            NativeQ2Submitter::submit_resident_multi10(session, handles, activations, outputs)
         })
     }
 
@@ -5630,7 +5676,7 @@ mod tests {
     #[test]
     #[expect(
         clippy::too_many_lines,
-        reason = "Keep real 4/8-op transport, fused chains and complete packet-cap refusal together"
+        reason = "Keep the native packet widths, fused chains and complete packet-cap refusal together"
     )]
     fn resident_native_q2_multi4_executes_four_operations_in_single_queue_write()
     -> Result<(), Error> {
@@ -5649,7 +5695,7 @@ mod tests {
             state.bad_numeric = false;
             state.bad_member = None;
         }
-        let limits = NativeQ2ProjectionLimits::new(256, 32, 18, Duration::from_secs(4))?
+        let limits = NativeQ2ProjectionLimits::new(256, 32, 34, Duration::from_secs(4))?
             .with_resident_weights(4096)?;
         let mut memory = vec![0_u8; limits.allocation_bytes()];
         let pointer = memory.as_mut_ptr().cast::<c_void>();
@@ -5722,7 +5768,10 @@ mod tests {
         assert_eq!(session.report.operations_completed, 10);
         assert_eq!(session.report.queue_writes_completed, 2);
         assert_eq!(session.report.resident_submissions, 8);
-        assert_eq!(NativeQ2Submitter::maximum_resident_token_batch(&session), 8);
+        assert_eq!(
+            NativeQ2Submitter::maximum_resident_token_batch(&session),
+            10
+        );
         let activations = [&act0, &act1, &act0, &act1, &act0, &act1, &act0, &act1];
         let mut outputs = [[99.0_f32; 32]; 8];
         NativeQ2Submitter::submit_resident_multi8(
@@ -5737,6 +5786,28 @@ mod tests {
         }
         assert_eq!(session.report.operations_completed, 18);
         assert_eq!(session.report.queue_writes_completed, 3);
+        let mut six = [[f32::NAN; 32]; 6];
+        NativeQ2Submitter::submit_resident_multi6(
+            &mut session,
+            [&h_a, &h_b, &h_a, &h_b, &h_a, &h_b],
+            [&act0, &act0, &act1, &act1, &act0, &act0],
+            six.each_mut().map(<[f32; 32]>::as_mut_slice),
+        )?;
+        let mut ten = [[f32::NAN; 32]; 10];
+        NativeQ2Submitter::submit_resident_multi10(
+            &mut session,
+            [&h_b; 10],
+            [&act1; 10],
+            ten.each_mut().map(<[f32; 32]>::as_mut_slice),
+        )?;
+        for packet in [six.as_slice(), ten.as_slice()] {
+            for (member, output) in packet.iter().enumerate() {
+                let step = u8::try_from(member).map_err(|_| Error::Contract)?;
+                assert_eq!(*output, [7.0 + f32::from(step); 32]);
+            }
+        }
+        assert_eq!(session.report.operations_completed, 34);
+        assert_eq!(session.report.queue_writes_completed, 5);
         let writes = STATE.lock().map_err(|_| Error::Contract)?.writes;
         assert!(
             NativeQ2Submitter::submit_resident_multi8(
@@ -5749,7 +5820,7 @@ mod tests {
         );
         assert!(outputs.iter().flatten().all(|value| value.is_nan()));
         assert_eq!(STATE.lock().map_err(|_| Error::Contract)?.writes, writes);
-        assert_eq!(session.report.operations_completed, 18);
+        assert_eq!(session.report.operations_completed, 34);
         assert_eq!(NativeQ2Submitter::maximum_resident_token_batch(&session), 1);
         Ok(())
     }

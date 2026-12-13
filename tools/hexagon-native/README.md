@@ -148,7 +148,12 @@ one host staging extent. All resident packet members validate before any sibling
 can import and seal a secondary arena.
 
 Borrowed and owned `NativeQ2Session` forward direct in-place weight preparation,
-eight-operation packets, fused SwiGLU and complete FFN chains. The single-token
+resident packets, fused SwiGLU and complete FFN chains. The session advertises
+six- and ten-operation Q2 packets together when its existing working allocation
+holds the 8 KiB command area and ten maximum-size input/output pairs. The
+smaller packet types remain available. Each packet uses the existing signed
+single-row solver, response counts, active-prefix flush and terminal fault rules.
+The single-token
 chain is gate/up, SwiGLU, optional plain Hadamard, down and optional residual add.
 Its supported `(operations, tensors)` pairs are `(4,12)`, `(5,14)`, `(5,15)` and
 `(6,17)`. Adapters and grouped rotations disable it; down Hadamard requires every

@@ -3534,6 +3534,39 @@ mod native {
     ) -> bool {
         let mut low_sums = [[vdupq_n_f64(0.0); H]; R];
         let mut high_sums = [[vdupq_n_f64(0.0); H]; R];
+        // For two and four active keys, consume corresponding 16-channel
+        // strips together. The same two widened query vectors feed both
+        // rows. Keep each row's four binary64 lanes in channel order.
+        if R.is_multiple_of(2) {
+            for (pair, &[first, second]) in rows.as_chunks::<2>().0.iter().enumerate() {
+                let left = pair * 2;
+                let right = left + 1;
+                for ((a, b), query) in first
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .zip(second.as_chunks::<8>().0)
+                    .zip(widened.as_chunks::<4>().0)
+                {
+                    let first = unpack_4bit_16(a, tables);
+                    let second = unpack_4bit_16(b, tables);
+                    for ((a, b), tile) in first.into_iter().zip(second).zip(query) {
+                        let a_low = vcvt_f64_f32(vget_low_f32(a));
+                        let a_high = vcvt_high_f64_f32(a);
+                        let b_low = vcvt_f64_f32(vget_low_f32(b));
+                        let b_high = vcvt_high_f64_f32(b);
+                        for h in 0..H {
+                            let [lo, hi] = tile[head_start + h];
+                            low_sums[left][h] = vfmaq_f64(low_sums[left][h], a_low, lo);
+                            low_sums[right][h] = vfmaq_f64(low_sums[right][h], b_low, lo);
+                            high_sums[left][h] = vfmaq_f64(high_sums[left][h], a_high, hi);
+                            high_sums[right][h] = vfmaq_f64(high_sums[right][h], b_high, hi);
+                        }
+                    }
+                }
+            }
+            return store_reduced_rows(&low_sums, &high_sums, head_start, target);
+        }
         for chunk_idx in 0..8 {
             let tile_base = chunk_idx * 8;
             for r in 0..R {
@@ -9770,6 +9803,51 @@ mod tests {
         verify_strided_zero_scale_overflow_guard::<G>(bits, &fixture)?;
         verify_strided_value_accumulation_parity::<G>(bits, &centroids, &fixture)?;
         verify_strided_non_finite_rejection::<G>(bits, &centroids, &fixture)?;
+        Ok(())
+    }
+
+    #[test]
+    fn k4_interleaved_keys_match_independent_dots_with_gaps_and_tails() -> Result<(), &'static str>
+    {
+        let centroids = std::array::from_fn(|i: usize| {
+            let magnitude =
+                f32::from_bits(0x3e80_0001 + u32::from(i.to_le_bytes()[0]) * 0x0005_4321);
+            if i.is_multiple_of(2) {
+                magnitude
+            } else {
+                -magnitude
+            }
+        });
+        let queries: [[f32; DIMENSION]; 3] =
+            std::array::from_fn(|h| std::array::from_fn(|i| centroids[(i * 7 + i / 8 + h) % 16]));
+        let group = super::PreparedQueryGroup::new(4, &centroids, queries.each_ref())
+            .ok_or("finite three-head query")?;
+        let scanner = group.scanner();
+        let scales = [0.125_f32, -0.0, 0.75, -0.375, 0.0, 0.0625, 1.0];
+        let bytes: [u8; 131 * 7] =
+            std::array::from_fn(|i| i.to_le_bytes()[0].wrapping_mul(37).wrapping_add(11));
+        let mut scores = [[f32::NAN; 7]; 3];
+        assert!(scanner.score_strided_rows(
+            &bytes,
+            131,
+            3,
+            &scales,
+            -0.25,
+            &mut scores.each_mut().map(<[f32; 7]>::as_mut_slice),
+        ));
+        for (idx, (row, scale)) in bytes.chunks_exact(131).zip(scales).enumerate() {
+            for (query, actual) in queries.iter().zip(&scores) {
+                let unscaled =
+                    super::finite_binary32(super::portable_dot(&row[3..], 4, &centroids, query))
+                        .ok_or("finite reference dot")?;
+                let expected = if scale == 0.0 {
+                    -0.0
+                } else {
+                    unscaled * scale * -0.25
+                };
+                assert_eq!(actual[idx].to_bits(), expected.to_bits());
+            }
+        }
         Ok(())
     }
 

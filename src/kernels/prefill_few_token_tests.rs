@@ -118,7 +118,7 @@ fn few_token_projection_tails_preserve_scalar_bits_and_failure_recovery() -> Res
             kind,
             data: Arc::<[u8]>::from(data).into(),
         };
-        for count in [2, 3, 7, 9, 17, 24] {
+        for count in [2, 3, 7, 8, 9, 16, 17, 24] {
             let inputs: Vec<Vec<f32>> = (0..count)
                 .map(|token| {
                     (0..columns)

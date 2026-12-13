@@ -123,14 +123,47 @@ impl<'a, A, P> Tile<'a, A, P> {
         }
         let mut sums = [[0.0; TOKENS]; 8];
         let count = self.tokens / 8;
+        if TOKENS == 8 {
+            // The microkernel's eight rows already have the destination
+            // stride. Borrow that storage directly, including partial tiles.
+            let output = sums
+                .as_flattened_mut()
+                .as_chunks_mut::<8>()
+                .0
+                .first_chunk_mut::<8>()?;
+            if count == 1 {
+                dot_chunks(
+                    &self.chunks[..1],
+                    self.has_panels.then_some(&self.panel_chunks[..1]),
+                    std::slice::from_mut(output),
+                )?;
+            } else {
+                dot_tail(
+                    &self.tail[..self.tokens],
+                    self.has_panels
+                        .then_some(&self.tail_panels[..self.tokens / 2]),
+                    output,
+                )?;
+                for row in output {
+                    row[self.tokens..].fill(0.0);
+                }
+            }
+            return Some(sums);
+        }
         if count != 0 {
-            let mut outputs = [[[0.0; 8]; 8]; 8];
+            // The common 16-token prompt tile needs just two chunks.
+            // Larger public output strides still have at most 64 tokens.
+            let outputs = if TOKENS <= 16 {
+                &mut [[[0.0; 8]; 8]; 2][..count]
+            } else {
+                &mut [[[0.0; 8]; 8]; 8][..count]
+            };
             dot_chunks(
                 &self.chunks[..count],
                 self.has_panels.then_some(&self.panel_chunks[..count]),
-                &mut outputs[..count],
+                outputs,
             )?;
-            for (chunk, values) in outputs[..count].iter().enumerate() {
+            for (chunk, values) in outputs.iter().enumerate() {
                 for (dest, source) in sums.iter_mut().zip(values) {
                     dest[chunk * 8..chunk * 8 + 8].copy_from_slice(source);
                 }
@@ -508,6 +541,20 @@ mod pq2_tests {
             actual.map(|row| row.map(f32::to_bits)),
             expected.map(|row| row.map(f32::to_bits))
         );
+        assert_eq!(
+            prepared
+                .dot_rows::<8, FUSED>(rows)
+                .map(|tile| tile.map(|row| row.map(f32::to_bits))),
+            (tokens.len() <= 8)
+                .then(|| expected.map(|row| std::array::from_fn(|i| row[i].to_bits())))
+        );
+        assert_eq!(
+            prepared
+                .dot_rows::<16, FUSED>(rows)
+                .map(|tile| tile.map(|row| row.map(f32::to_bits))),
+            (tokens.len() <= 16)
+                .then(|| expected.map(|row| std::array::from_fn(|i| row[i].to_bits())))
+        );
         assert!(prepared.dot_rows::<0, FUSED>(rows).is_none());
         let mut wrong_rows = rows;
         wrong_rows[7] = &wrong_rows[7][..101];
@@ -537,7 +584,7 @@ mod pq2_tests {
                 .ok_or("valid pair panels")?;
         }
         for cap in caps {
-            for count in [1, 2, 7, 8, 9, 17, 24, 63, 64] {
+            for count in [1, 2, 7, 8, 9, 15, 16, 17, 24, 63, 64] {
                 let tokens = &refs[..count];
                 check_tile::<true>(cap, rows, tokens, None)?;
                 check_tile::<false>(cap, rows, tokens, None)?;

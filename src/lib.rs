@@ -173,15 +173,7 @@ pub trait Decoder {
             output.clear();
             return Err(error);
         }
-        if output.len() != self.vocab_size()
-            || output.is_empty()
-            || output.len() > 1_048_576
-            || !kernels::is_finite_slice(output)
-        {
-            output.clear();
-            return Err(invalid("native decoder returned invalid logits"));
-        }
-        sampling::FiniteLogits::from_validated(output)
+        sampling::checked_decoder_output(output, self.vocab_size())
     }
     /// Whether single-token evaluation overwrites every initialized logit.
     ///
@@ -386,15 +378,7 @@ pub trait Decoder {
             output.clear();
             return Err(error);
         }
-        if output.len() != self.vocab_size()
-            || output.is_empty()
-            || output.len() > 1_048_576
-            || !kernels::is_finite_slice(output)
-        {
-            output.clear();
-            return Err(invalid("native decoder returned invalid logits"));
-        }
-        sampling::FiniteLogits::from_validated(output)
+        sampling::checked_decoder_output(output, self.vocab_size())
     }
     /// Maximum token count supported by an explicitly selected, weight-sharing
     /// evaluation path, or zero when that path is unavailable.

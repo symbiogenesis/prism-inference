@@ -29,13 +29,16 @@ impl<'a> FiniteLogits<'a> {
     /// # Errors
     /// Rejects empty, oversized (more than 1,048,576), or nonfinite logits.
     pub fn new(logits: &'a [f32]) -> Result<Self> {
-        let view = Self::from_validated(logits)?;
-        if !crate::kernels::is_finite_slice(logits) {
-            return Err(invalid(
-                "finite logits require a bounded nonempty finite vocabulary",
-            ));
-        }
-        Ok(view)
+        Self::checked(logits)
+            .ok_or_else(|| invalid("finite logits require a bounded nonempty finite vocabulary"))
+    }
+
+    const fn bounded(logits: &[f32]) -> bool {
+        !logits.is_empty() && logits.len() <= 1_048_576
+    }
+
+    fn checked(logits: &'a [f32]) -> Option<Self> {
+        (Self::bounded(logits) && crate::kernels::is_finite_slice(logits)).then_some(Self(logits))
     }
 
     /// Borrow the original finite values in vocabulary order.
@@ -50,13 +53,28 @@ impl<'a> FiniteLogits<'a> {
     // of that validated output. Keep the O(1) bounds check here: a custom
     // Decoder may change its reported vocabulary size after Runtime::new.
     pub(crate) fn from_validated(logits: &'a [f32]) -> Result<Self> {
-        if logits.is_empty() || logits.len() > 1_048_576 {
+        if !Self::bounded(logits) {
             return Err(invalid(
                 "finite logits require a bounded nonempty finite vocabulary",
             ));
         }
         Ok(Self(logits))
     }
+}
+
+// Polonius lends the validated row only on success, leaving the buffer
+// available to clear on every invalid custom decoder output.
+pub(crate) fn checked_decoder_output(
+    output: &mut Vec<f32>,
+    vocab_size: usize,
+) -> Result<FiniteLogits<'_>> {
+    if output.len() == vocab_size
+        && let Some(view) = FiniteLogits::checked(output)
+    {
+        return Ok(view);
+    }
+    output.clear();
+    Err(invalid("native decoder returned invalid logits"))
 }
 
 /// Select a token from the complete next-token logits.
@@ -466,7 +484,7 @@ fn populate_streaming_top_k(
 
 impl Sampler for ReferenceSampler {
     fn sample(&mut self, logits: &[f32]) -> Result<u32> {
-        if logits.is_empty() || logits.len() > 1_048_576 {
+        if !FiniteLogits::bounded(logits) {
             return Err(invalid(
                 "reference sampling requires bounded nonempty finite logits",
             ));

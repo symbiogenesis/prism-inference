@@ -17,7 +17,7 @@ use crate::Sha256;
 use crate::mmap_windows::MappingOwner;
 
 const HASH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const PREFETCH_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(windows)]
 const MIN_PIPELINED_HASH_BYTES: usize = 4 * PREFETCH_WINDOW_BYTES;
@@ -102,6 +102,61 @@ pub(crate) const fn inward_align_range(
     } else {
         (aligned_first, aligned_last)
     }
+}
+
+#[cfg(any(windows, test))]
+fn hint_rows(
+    offset: usize,
+    len: usize,
+    rows: &mut [usize],
+    row_bytes: usize,
+    page_size: usize,
+    mut hint: impl FnMut(usize, usize),
+) -> usize {
+    let Some(limit) = offset.checked_add(len) else {
+        return 0;
+    };
+    if rows.len() > 2048 || !page_size.is_power_of_two() || row_bytes == 0 {
+        return 0;
+    }
+    let row_count = len / row_bytes;
+    if !len.is_multiple_of(row_bytes) || rows.iter().any(|&row| row >= row_count) {
+        return 0;
+    }
+    rows.sort_unstable();
+    let Some((&first, rest)) = rows.split_first() else {
+        return 0;
+    };
+
+    // All complete rows fit below limit. Count whole pages in file coordinates,
+    // including partial pages shared with the tensors on either side.
+    let pages = |row: usize| {
+        let start = offset + row * row_bytes;
+        start / page_size..(start + row_bytes).div_ceil(page_size)
+    };
+    let mut remaining = PREFETCH_WINDOW_BYTES / page_size;
+    let mut count = 0;
+    let mut offer = |range: std::ops::Range<usize>| {
+        if range.len() <= remaining {
+            remaining -= range.len();
+            let start = (range.start * page_size).max(offset);
+            let end = range.end.saturating_mul(page_size).min(limit);
+            hint(start, end - start);
+            count += 1;
+        }
+    };
+    let mut pending = pages(first);
+    for &row in rest {
+        let next = pages(row);
+        if next.start > pending.end {
+            offer(pending);
+            pending = next;
+        } else {
+            pending.end = next.end;
+        }
+    }
+    offer(pending);
+    count
 }
 
 /// Returns whether read-only file mapping is available on this platform.
@@ -314,6 +369,31 @@ impl MappedReadOnlyFile {
 }
 
 impl MappedSlice {
+    /// Offer the pages of fixed-width rows as merged, slice-bounded prefetch hints.
+    ///
+    /// The scratch row IDs may be sorted in place. Invalid rows, incomplete
+    /// tables, more than 2,048 IDs or unsupported mappings yield no hints.
+    /// Skip ranges that would exceed 16 MiB of pages per call. The returned
+    /// count measures ranges offered, with no guarantee of residency.
+    pub fn prefetch_rows(&self, rows: &mut [usize], row_bytes: usize) -> usize {
+        #[cfg(windows)]
+        {
+            hint_rows(
+                self.offset,
+                self.len,
+                rows,
+                row_bytes,
+                crate::mmap_windows::system_page_size(),
+                |offset, len| self.owner.prefetch_range(offset, len),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (rows, row_bytes);
+            0
+        }
+    }
+
     /// Returns the immutable byte slice covered by this view.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
@@ -441,6 +521,84 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn mapped_row_hints_merge_in_file_pages_and_clip_to_unaligned_slice() {
+        let boundary = 1_usize << 32;
+        let mut hints = Vec::new();
+        let count = hint_rows(
+            boundary - 512,
+            30 * 512,
+            &mut [29, 1, 0, 9, 1],
+            512,
+            4096,
+            |offset, len| hints.push(offset..offset + len),
+        );
+        assert_eq!(count, 2);
+        assert_eq!(
+            hints,
+            [
+                boundary - 512..boundary + 8192,
+                boundary + 12_288..boundary + 14_848,
+            ]
+        );
+        hints.clear();
+        hint_rows(3900, 3 * 1536, &mut [0], 1536, 4096, |offset, len| {
+            hints.push(offset..offset + len);
+        });
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0], 3900..8192);
+    }
+
+    #[test]
+    fn mapped_row_hints_validate_before_issuing_and_limit_page_traffic() {
+        let mut hints = Vec::new();
+        let mut record = |offset, len| hints.push((offset, len));
+        for (offset, len, width, row) in [
+            (0, 8192, 1, usize::MAX),
+            (0, 8192, 1, 8192),
+            (usize::MAX, 8192, 1, 1),
+            (0, 8192, 0, 1),
+            (0, 8192, 3, 1),
+            (1, PREFETCH_WINDOW_BYTES, PREFETCH_WINDOW_BYTES, 0),
+        ] {
+            assert_eq!(
+                hint_rows(offset, len, &mut [0, row], width, 4096, &mut record),
+                0
+            );
+        }
+        let mut oversized = vec![0; 2049];
+        assert_eq!(hint_rows(0, 4096, &mut oversized, 1, 4096, &mut record), 0);
+        assert_eq!(hint_rows(0, 4096, &mut [], 1, 4096, &mut record), 0);
+        assert_eq!(hint_rows(0, 4096, &mut [0], 1, 0, &mut record), 0);
+        let width = PREFETCH_WINDOW_BYTES;
+        assert_eq!(hint_rows(0, 3 * width, &mut [0, 2], width, 4096, record), 1);
+        assert_eq!(hints, [(0, width)]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn mapped_row_hints_leave_the_entire_slice_readable() -> io::Result<()> {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "bonsai-native-hash-rows-{}-{id}.bin",
+            std::process::id()
+        ));
+        let _guard = TempFile(path.clone());
+        let page = crate::mmap_windows::system_page_size();
+        let payload = vec![0x47; 6 * page + 1];
+        std::fs::write(&path, &payload)?;
+        let file = File::open(&path)?;
+        let mapped = MappedReadOnlyFile::try_map(&file, file.metadata()?.len())?
+            .ok_or_else(|| io::Error::other("expected Windows file mapping"))?;
+        let table = mapped.slice(1, 6 * page)?;
+        drop(mapped);
+        assert_eq!(table.prefetch_rows(&mut [5, 0, 5], page), 2);
+        assert_eq!(table.prefetch_rows(&mut [0, 6], page), 0);
+        assert_eq!(&*table, &payload[1..]);
+        Ok(())
     }
 
     #[test]

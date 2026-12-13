@@ -3444,6 +3444,9 @@ mod native {
     }
 
     enum ScoreOutputTarget<'a, 'b, const G: usize> {
+        // A single current key returns independent dots. Leave binary32
+        // rounding and per-head overflow rejection to the scanner.
+        Current(&'a mut [f64; G]),
         RowMajor(&'a mut [[f32; G]]),
         HeadMajor {
             out: &'a mut [&'b mut [f32]; G],
@@ -3474,6 +3477,12 @@ mod native {
         target: &mut ScoreOutputTarget<'_, '_, G>,
     ) -> bool {
         match target {
+            ScoreOutputTarget::Current(out) => {
+                debug_assert_eq!(R, 1);
+                for h in 0..H {
+                    out[head_start + h] = reduce_pair_lane(low_sums[0][h], high_sums[0][h]);
+                }
+            }
             ScoreOutputTarget::RowMajor(out) => {
                 for r in 0..R {
                     for h in 0..H {
@@ -3864,26 +3873,24 @@ mod native {
     }
 
     #[target_feature(enable = "neon")]
-    fn dot_group_cached_neon<const BITS: u8, const G: usize>(
+    fn dot_current_neon<const BITS: u8, const G: usize>(
         packed: &[u8],
-        cache: &GroupScanCache<G>,
+        tables4: Option<FourBitTables>,
+        tables3: Option<ThreeBitTables>,
+        widened: &[[[float64x2_t; 2]; G]; 64],
     ) -> [f64; G] {
-        let mut decoded = [vdupq_n_f32(0.0); 64];
-        if !decode_row_tiles::<BITS>(packed, cache.tables4, cache.tables3, &mut decoded) {
-            return [f64::NAN; G];
-        }
-        std::array::from_fn(|head| {
-            let mut low = vdupq_n_f64(0.0);
-            let mut high = vdupq_n_f64(0.0);
-            for (tile_idx, &values) in decoded.iter().enumerate() {
-                let values_low = vcvt_f64_f32(vget_low_f32(values));
-                let values_high = vcvt_high_f64_f32(values);
-                let [q_lo, q_hi] = cache.widened[tile_idx][head];
-                low = vfmaq_f64(low, values_low, q_lo);
-                high = vfmaq_f64(high, values_high, q_hi);
-            }
-            reduce_pair_lane(low, high)
-        })
+        // As in the history scan, widen each decoded four-channel tile
+        // once and reuse it across heads. No expanded key row is needed.
+        let mut dots = [f64::NAN; G];
+        score_rows_for_head_range::<BITS, G, 1, G>(
+            [packed],
+            tables4,
+            tables3,
+            widened,
+            0,
+            &mut ScoreOutputTarget::Current(&mut dots),
+        );
+        dots
     }
 
     pub(super) fn dot_group_cached<const G: usize>(
@@ -3893,10 +3900,14 @@ mod native {
     ) -> [f64; G] {
         if bits == 4 {
             // SAFETY: caller verified NEON and cached 4-bit tables/queries with valid 128-byte row.
-            unsafe { dot_group_cached_neon::<4, G>(packed, cache) }
+            unsafe {
+                dot_current_neon::<4, G>(packed, cache.tables4, cache.tables3, &cache.widened)
+            }
         } else {
             // SAFETY: caller verified NEON and cached 3-bit tables/queries with valid 96-byte row.
-            unsafe { dot_group_cached_neon::<3, G>(packed, cache) }
+            unsafe {
+                dot_current_neon::<3, G>(packed, cache.tables4, cache.tables3, &cache.widened)
+            }
         }
     }
 
@@ -3905,34 +3916,17 @@ mod native {
         packed: &[u8],
         cache: &PairScanCache<G>,
     ) -> ([f64; G], [f64; G]) {
-        let mut decoded = [vdupq_n_f32(0.0); 64];
-        if !decode_row_tiles::<BITS>(packed, cache.tables4, cache.tables3, &mut decoded) {
-            return ([f64::NAN; G], [f64::NAN; G]);
-        }
-        let first = std::array::from_fn(|head| {
-            let mut low = vdupq_n_f64(0.0);
-            let mut high = vdupq_n_f64(0.0);
-            for (tile_idx, &values) in decoded.iter().enumerate() {
-                let values_low = vcvt_f64_f32(vget_low_f32(values));
-                let values_high = vcvt_high_f64_f32(values);
-                let [q_lo, q_hi] = cache.widened0[tile_idx][head];
-                low = vfmaq_f64(low, values_low, q_lo);
-                high = vfmaq_f64(high, values_high, q_hi);
-            }
-            reduce_pair_lane(low, high)
-        });
-        let second = std::array::from_fn(|head| {
-            let mut low = vdupq_n_f64(0.0);
-            let mut high = vdupq_n_f64(0.0);
-            for (tile_idx, &values) in decoded.iter().enumerate() {
-                let values_low = vcvt_f64_f32(vget_low_f32(values));
-                let values_high = vcvt_high_f64_f32(values);
-                let [q_lo, q_hi] = cache.widened1[tile_idx][head];
-                low = vfmaq_f64(low, values_low, q_lo);
-                high = vfmaq_f64(high, values_high, q_hi);
-            }
-            reduce_pair_lane(low, high)
-        });
+        let mut first = [f64::NAN; G];
+        let mut second = [f64::NAN; G];
+        score_row_pair_direct::<BITS, G>(
+            packed,
+            cache.tables4,
+            cache.tables3,
+            &cache.widened0,
+            &cache.widened1,
+            &mut ScoreOutputTarget::Current(&mut first),
+            &mut ScoreOutputTarget::Current(&mut second),
+        );
         (first, second)
     }
 
@@ -3950,29 +3944,6 @@ mod native {
         }
     }
 
-    #[target_feature(enable = "neon")]
-    fn dot_group_pair_second_cached_neon<const BITS: u8, const G: usize>(
-        packed: &[u8],
-        cache: &PairScanCache<G>,
-    ) -> [f64; G] {
-        let mut decoded = [vdupq_n_f32(0.0); 64];
-        if !decode_row_tiles::<BITS>(packed, cache.tables4, cache.tables3, &mut decoded) {
-            return [f64::NAN; G];
-        }
-        std::array::from_fn(|head| {
-            let mut low = vdupq_n_f64(0.0);
-            let mut high = vdupq_n_f64(0.0);
-            for (tile_idx, &values) in decoded.iter().enumerate() {
-                let values_low = vcvt_f64_f32(vget_low_f32(values));
-                let values_high = vcvt_high_f64_f32(values);
-                let [q_lo, q_hi] = cache.widened1[tile_idx][head];
-                low = vfmaq_f64(low, values_low, q_lo);
-                high = vfmaq_f64(high, values_high, q_hi);
-            }
-            reduce_pair_lane(low, high)
-        })
-    }
-
     pub(super) fn dot_group_pair_second_cached<const G: usize>(
         packed: &[u8],
         bits: u8,
@@ -3980,10 +3951,14 @@ mod native {
     ) -> [f64; G] {
         if bits == 4 {
             // SAFETY: caller verified NEON and cached 4-bit tables/queries with valid 128-byte row.
-            unsafe { dot_group_pair_second_cached_neon::<4, G>(packed, cache) }
+            unsafe {
+                dot_current_neon::<4, G>(packed, cache.tables4, cache.tables3, &cache.widened1)
+            }
         } else {
             // SAFETY: caller verified NEON and cached 3-bit tables/queries with valid 96-byte row.
-            unsafe { dot_group_pair_second_cached_neon::<3, G>(packed, cache) }
+            unsafe {
+                dot_current_neon::<3, G>(packed, cache.tables4, cache.tables3, &cache.widened1)
+            }
         }
     }
 
@@ -8500,6 +8475,40 @@ mod tests {
                 }
             })
         })
+    }
+
+    #[test]
+    fn current_key_scanners_preserve_independent_overflow_and_causal_tail()
+    -> Result<(), &'static str> {
+        use super::{PreparedQueryGroup, PreparedQueryPair};
+
+        let book = [2.0; 16];
+        let ordinary = [0.125; DIMENSION];
+        let mut overflow = ordinary;
+        overflow[DIMENSION - 1] = f32::MAX;
+        let mut cancellation = [-0.125; DIMENSION];
+        cancellation[DIMENSION - 1] = 0.0;
+        let first = [&ordinary, &overflow, &cancellation];
+        let second = [&overflow, &cancellation, &ordinary];
+        let expected0 = [Some(64.0_f32), None, Some(-63.75)];
+        let expected1 = [None, Some(-63.75_f32), Some(64.0)];
+        for bits in [3_u8, 4] {
+            let bytes = [0xa5; 129];
+            let packed = &bytes[1..=DIMENSION * usize::from(bits) / 8];
+            let group = PreparedQueryGroup::new(bits, &book, first)
+                .ok_or("group")?
+                .scanner();
+            let pair = PreparedQueryPair::new(bits, &book, first, second)
+                .ok_or("pair")?
+                .scanner();
+            assert_eq!(group.dot(packed), expected0);
+            assert_eq!(pair.dot_both(packed), (expected0, expected1));
+            assert_eq!(pair.dot_second(packed), expected1);
+            assert_eq!(group.dot(&packed[1..]), [None; 3]);
+            assert_eq!(pair.dot_both(&packed[1..]), ([None; 3], [None; 3]));
+            assert_eq!(pair.dot_second(&packed[1..]), [None; 3]);
+        }
+        Ok(())
     }
 
     fn verify_pair_bit_exact<const G: usize>(bits: u8) -> Result<(), &'static str> {

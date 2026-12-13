@@ -66,25 +66,20 @@ pub(crate) fn value_pair_tile_gated<'a>(
 pub(crate) fn value_pair_tile_packed_gated<'a>(
     past: impl Iterator<Item = &'a [u16]>,
     current: [&[f32]; 2],
-    weights: [&[[u16; 6]]; 2],
+    weights: [super::PackedWeights<'_, 6>; 2],
     offset: usize,
     outputs: [[&mut [f32]; 6]; 2],
     gates: [[&[f32]; 6]; 2],
 ) -> Result<()> {
     let width = current[0].len();
+    let weights = weights.map(|w| w.0);
     let first_count = weights[0].len();
     if width == 0
         || width > PAIR_VALUE_TILE
         || current[1].len() != width
-        || first_count == 0
-        || first_count >= crate::model::swift::CONTEXT_TOKENS
         || weights[1].len() != first_count + 1
         || outputs.iter().flatten().any(|row| row.len() != width)
         || gates.iter().flatten().any(|row| row.len() != width)
-        || weights
-            .iter()
-            .flat_map(|rows| rows.iter().flatten())
-            .any(|&bits| (bits & 0x7c00) == 0x7c00)
         || current
             .iter()
             .any(|row| row.iter().any(|value| !value.is_finite()))

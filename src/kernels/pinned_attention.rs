@@ -1218,6 +1218,7 @@ fn softmax_with_rounding<const ROUND_F16: bool>(
 ///
 /// # Errors
 /// Rejects empty, oversized or nonfinite input before mutation.
+#[cfg(test)]
 pub(crate) fn softmax(scores: &mut [f32]) -> Result<()> {
     softmax_with_rounding::<false>(scores, crate::model::swift::CONTEXT_TOKENS)
 }

@@ -209,6 +209,26 @@ pub(crate) fn value_tile_gated<'a>(
     value_tile_scalar(past, current, weights, &(offset..end), outputs, gates)
 }
 
+/// Finite packed probabilities shared by all channel tiles of one causal group.
+/// The borrow prevents repacking scratch until every consumer has finished.
+#[derive(Clone, Copy)]
+pub(crate) struct PackedWeights<'a, const HEADS: usize>(&'a [[u16; HEADS]]);
+
+impl<'a, const HEADS: usize> PackedWeights<'a, HEADS> {
+    pub(crate) fn new(weights: &'a [[u16; HEADS]]) -> Result<Self> {
+        if weights.is_empty()
+            || weights.len() > crate::model::swift::CONTEXT_TOKENS
+            || weights
+                .as_flattened()
+                .iter()
+                .any(|bits| bits & 0x7c00 == 0x7c00)
+        {
+            return Err(invalid("invalid pinned packed attention probabilities"));
+        }
+        Ok(Self(weights))
+    }
+}
+
 /// Reduces one KV head for `HEADS` query heads (`HEADS` in `{2, 3, 6}`) using
 /// `[token][head]` packed binary16 weights, then applies original gates.
 ///
@@ -218,24 +238,17 @@ pub(crate) fn value_tile_gated<'a>(
 pub(crate) fn value_tile_group_packed_gated<'a, const HEADS: usize>(
     past: impl Iterator<Item = &'a [u16]>,
     current: &[f32],
-    weights: &[[u16; HEADS]],
+    PackedWeights(weights): PackedWeights<'_, HEADS>,
     offset: usize,
     mut outputs: [&mut [f32]; HEADS],
     gates: [&[f32]; HEADS],
 ) -> Result<()> {
     let width = current.len();
-    let count = weights.len();
     if !matches!(HEADS, 2 | 3 | 6)
         || width == 0
         || width > VALUE_TILE
-        || count == 0
-        || count > crate::model::swift::CONTEXT_TOKENS
         || outputs.iter().any(|output| output.len() != width)
         || gates.iter().any(|gate| gate.len() != width)
-        || weights
-            .iter()
-            .flatten()
-            .any(|&bits| (bits & 0x7c00) == 0x7c00)
         || current.iter().any(|value| !value.is_finite())
     {
         return Err(invalid("invalid pinned group attention value tile"));

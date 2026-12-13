@@ -4,6 +4,7 @@ use std::cell::Cell;
 
 use bonsai_ternary::half_to_float;
 
+use super::super::PackedWeights;
 use super::{
     scalar, scalar_from_scores, scalar_packed, value_pair_tile_from_scores_gated,
     value_pair_tile_gated, value_pair_tile_packed_gated,
@@ -291,7 +292,10 @@ fn check_paired_packed_case(count: usize, width: usize) -> crate::Result<()> {
             row.as_slice()
         }),
         fixture.current.each_ref().map(Vec::as_slice),
-        [&fixture.packed0, &fixture.packed1],
+        [
+            PackedWeights::new(&fixture.packed0)?,
+            PackedWeights::new(&fixture.packed1)?,
+        ],
         offset,
         outputs(&mut actual_packed),
         borrowed_gates,
@@ -355,7 +359,8 @@ fn paired_packed_and_chunked_score_values_match_f32_oracle_across_chunks() -> cr
 }
 
 #[test]
-fn paired_packed_and_chunked_score_values_reject_malformed_before_publication() {
+fn paired_packed_and_chunked_score_values_reject_malformed_before_publication() -> crate::Result<()>
+{
     let packed0 = [[0x3c00_u16; 6]; 16];
     let packed1 = [[0x3c00_u16; 6]; 17];
     let scores0 = [1.0_f32; 16];
@@ -371,7 +376,7 @@ fn paired_packed_and_chunked_score_values_reject_malformed_before_publication() 
             value_pair_tile_packed_gated(
                 rows[..count].iter().map(<[u16; 4]>::as_slice),
                 [&[1.0; 4]; 2],
-                [&packed0, &packed1],
+                [PackedWeights::new(&packed0)?, PackedWeights::new(&packed1)?],
                 0,
                 outputs(&mut actual),
                 gates,
@@ -395,17 +400,7 @@ fn paired_packed_and_chunked_score_values_reject_malformed_before_publication() 
 
     let mut bad_packed = packed1;
     bad_packed[16][5] = 0x7c00;
-    assert!(
-        value_pair_tile_packed_gated(
-            rows[..16].iter().map(<[u16; 4]>::as_slice),
-            [&[1.0; 4]; 2],
-            [&packed0, &bad_packed],
-            0,
-            outputs(&mut actual),
-            gates,
-        )
-        .is_err()
-    );
+    assert!(PackedWeights::new(&bad_packed).is_err());
     assert_eq!(actual, retained);
 
     let mut overflow_scores = scores1;
@@ -424,4 +419,5 @@ fn paired_packed_and_chunked_score_values_reject_malformed_before_publication() 
         .is_err()
     );
     assert_eq!(actual, retained);
+    Ok(())
 }

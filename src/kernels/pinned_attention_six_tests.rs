@@ -369,7 +369,7 @@ fn check_group_packed<const HEADS: usize>() -> crate::Result<()> {
             value_tile_group_packed_gated(
                 rows.iter().map(Vec::as_slice),
                 &current,
-                &packed,
+                super::PackedWeights::new(&packed)?,
                 offset,
                 out_slices,
                 gates.each_ref().map(Vec::as_slice),
@@ -402,7 +402,7 @@ fn group_scores_and_packed_values_match_six_head_oracle() -> crate::Result<()> {
         value_tile_group_packed_gated::<4>(
             std::iter::empty(),
             &[1.0; 4],
-            &[[0x3c00; 4]],
+            super::PackedWeights::new(&[[0x3c00; 4]])?,
             0,
             [o0, o1, o2, o3],
             [&[0.0; 4]; 4],
@@ -413,7 +413,23 @@ fn group_scores_and_packed_values_match_six_head_oracle() -> crate::Result<()> {
 }
 
 #[test]
-fn six_head_streaming_rejects_late_row_faults_without_publication() {
+fn packed_weight_admission_checks_all_lanes_and_reused_storage() -> crate::Result<()> {
+    let mut packed = [[0x3c00_u16; 6]; 257];
+    assert!(super::PackedWeights::new(&packed[..0]).is_err());
+    for head in 0..6 {
+        for invalid in [0x7c00, 0xfc00, 0x7e01, 0xffff] {
+            packed[256][head] = invalid;
+            assert!(super::PackedWeights::new(&packed).is_err());
+            super::PackedWeights::new(&packed[..256])?;
+            packed[256][head] = 0x8001;
+            super::PackedWeights::new(&packed)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn six_head_streaming_rejects_late_row_faults_without_publication() -> crate::Result<()> {
     let row = [0x3c00_u16; 67];
     let mut poisoned = row;
     poisoned[66] = 0x7e00;
@@ -430,7 +446,7 @@ fn six_head_streaming_rejects_late_row_faults_without_publication() {
             value_tile_group_packed_gated(
                 rows,
                 &current,
-                &weights,
+                super::PackedWeights::new(&weights)?,
                 3,
                 out.each_mut().map(<[f32; 64]>::as_mut_slice),
                 [&current; 6],
@@ -444,10 +460,11 @@ fn six_head_streaming_rejects_late_row_faults_without_publication() {
                 .all(|v| v.to_bits() == 19.0_f32.to_bits())
         );
     }
+    Ok(())
 }
 
 #[test]
-fn small_group_packed_values_reject_invalid_rows_before_publishing() {
+fn small_group_packed_values_reject_invalid_rows_before_publishing() -> crate::Result<()> {
     let valid = [0x3c00_u16; 68];
     let mut poison = valid;
     poison[67] = 0x7c00;
@@ -463,7 +480,7 @@ fn small_group_packed_values_reject_invalid_rows_before_publishing() {
             value_tile_group_packed_gated(
                 rows.iter().copied(),
                 &current,
-                &weights,
+                super::PackedWeights::new(&weights)?,
                 4,
                 output.each_mut().map(<[f32; 64]>::as_mut_slice),
                 gates,
@@ -477,6 +494,7 @@ fn small_group_packed_values_reject_invalid_rows_before_publishing() {
                 .all(|value| value.to_bits() == 19.0_f32.to_bits())
         );
     }
+    Ok(())
 }
 
 fn assert_partial_head_two_keys(key0: &[u16], key1: &[u16], q0: [&[f32]; 6]) -> crate::Result<()> {
@@ -630,7 +648,7 @@ fn six_head_packed_values_preserve_zero_ulp_across_pack_chunk_boundaries() -> cr
         value_tile_group_packed_gated::<6>(
             rows.iter().map(Vec::as_slice),
             &current,
-            &packed,
+            super::PackedWeights::new(&packed)?,
             0,
             outputs(&mut packed_out),
             gates.each_ref().map(Vec::as_slice),

@@ -4,10 +4,7 @@ use super::RowParallelism;
 use crate::{Result, invalid};
 
 #[cfg(feature = "parallel-rows")]
-use super::{
-    DECODE_CHUNK_WORK_FACTOR, MAX_ROW_WORKERS, PREFILL_CHUNK_WORK_FACTOR, PREFILL_ROW_ALIGN, Task,
-    aligned_chunk_rows_with_factor, fill_tile_task,
-};
+use super::{MAX_ROW_WORKERS, PREFILL_CHUNK_WORK_FACTOR, Task, fill_tile_task, tile_chunk_rows};
 
 #[cfg(feature = "parallel-rows")]
 struct SiblingTask<'a, const TOKENS: usize> {
@@ -52,17 +49,7 @@ impl RowParallelism {
                 sum.checked_add(bytes.len() / row_bytes)
                     .ok_or_else(|| invalid("sibling tile row count overflow"))
             })?;
-            let work_factor = if tokens >= 8 {
-                PREFILL_CHUNK_WORK_FACTOR
-            } else {
-                DECODE_CHUNK_WORK_FACTOR
-            };
-            let task_rows = aligned_chunk_rows_with_factor(
-                total_rows,
-                self.workers(),
-                PREFILL_ROW_ALIGN,
-                work_factor,
-            );
+            let task_rows = tile_chunk_rows::<true>(total_rows, self.workers(), tokens);
             // ceil(a/t) + ceil(b/t) + ceil(c/t) <= PREFILL_CHUNK_WORK_FACTOR * workers + 2.
             // Token-slice task owners remain stack-scoped for work-stealing across
             // Prime/Performance cores; there is no heap task vector or weight copy.
@@ -163,6 +150,55 @@ mod work_factor_tests {
     };
     use super::RowParallelism;
     use crate::{Result, invalid};
+
+    #[test]
+    fn short_prefill_dispatch_keeps_complete_eight_row_tiles() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let policy = RowParallelism::new(4)?;
+        let octets = AtomicUsize::new(0);
+        let dot8 = |_: [&[u8]; 8], _: &mut u64| {
+            octets.fetch_add(1, Ordering::Relaxed);
+            Ok([[8.0; 16]; 8])
+        };
+        let dot4 = |_: [&[u8]; 4], _: &mut u64| Ok([[4.0; 16]; 4]);
+        let dot1 = |_: &[u8], _: &mut u64| Ok([1.0; 16]);
+        for tokens in [1, 7, 8, 16] {
+            let mut blocks = 0;
+            let mut outputs = [3, 9, 13].map(|rows| vec![vec![f32::NAN; rows]; tokens]);
+            let [a, b, c] = &mut outputs;
+            policy.fill_tile_siblings_four_rows(
+                &[&[0; 3], &[0; 9], &[0; 13]],
+                1,
+                &mut [a, b, c.as_mut_slice()],
+                &mut blocks,
+                &|| Ok(()),
+                dot8,
+                dot4,
+                dot1,
+            )?;
+            assert_eq!(octets.swap(0, Ordering::Relaxed), 2);
+            for row in c.iter() {
+                assert!(row[..8].iter().all(|v| v.to_bits() == 8.0_f32.to_bits()));
+                assert!(row[8..12].iter().all(|v| v.to_bits() == 4.0_f32.to_bits()));
+                assert_eq!(row[12].to_bits(), 1.0_f32.to_bits());
+            }
+            policy.fill_tile_four_rows(
+                &[0; 24],
+                1,
+                c,
+                &mut blocks,
+                &|| Ok(()),
+                dot8,
+                dot4,
+                dot1,
+            )?;
+            assert_eq!(octets.swap(0, Ordering::Relaxed), 3);
+            assert!(c.iter().all(|row| row.len() == 24));
+            assert!(c.iter().flatten().all(|v| v.to_bits() == 8.0_f32.to_bits()));
+        }
+        Ok(())
+    }
 
     #[test]
     fn sibling_prefill_uses_four_x_chunks_while_small_tiles_stay_static() -> Result<()> {

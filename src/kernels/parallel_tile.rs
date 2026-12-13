@@ -13,6 +13,24 @@ use super::{
 const PREFILL_ROW_ALIGN: usize = 8;
 
 #[cfg(feature = "parallel-rows")]
+const fn tile_chunk_rows<const BATCHED: bool>(rows: usize, workers: usize, tokens: usize) -> usize {
+    let work_factor = if tokens >= 8 {
+        PREFILL_CHUNK_WORK_FACTOR
+    } else {
+        DECODE_CHUNK_WORK_FACTOR
+    };
+    let chunk = aligned_chunk_rows_with_factor(rows, workers, PREFILL_ROW_ALIGN, work_factor);
+    // With fewer than eight rows per worker the general scheduler divides
+    // complete SIMD tiles into small tails. Keep the native eight-row route
+    // reachable and let the pool use only as many workers as there are tiles.
+    if BATCHED && rows >= PREFILL_ROW_ALIGN && chunk < PREFILL_ROW_ALIGN {
+        PREFILL_ROW_ALIGN
+    } else {
+        chunk
+    }
+}
+
+#[cfg(feature = "parallel-rows")]
 struct Task<'a, const TOKENS: usize> {
     outputs: [&'a mut [f32]; TOKENS],
     error: Option<crate::Error>,
@@ -24,7 +42,7 @@ struct Task<'a, const TOKENS: usize> {
     clippy::too_many_arguments,
     reason = "Shared bounded stack tile-chunk dispatcher for single-row and 8/4/1-row tile kernels."
 )]
-fn dispatch_tile_chunks<const TOKENS: usize>(
+fn dispatch_tile_chunks<const TOKENS: usize, const BATCHED: bool>(
     pool: &bonsai_native_hash::row_pool::NativeRowPool,
     workers: usize,
     rows: usize,
@@ -36,12 +54,7 @@ fn dispatch_tile_chunks<const TOKENS: usize>(
 ) -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let work_factor = if outputs.len() >= 8 {
-        PREFILL_CHUNK_WORK_FACTOR
-    } else {
-        DECODE_CHUNK_WORK_FACTOR
-    };
-    let task_rows = aligned_chunk_rows_with_factor(rows, workers, PREFILL_ROW_ALIGN, work_factor);
+    let task_rows = tile_chunk_rows::<BATCHED>(rows, workers, outputs.len());
     let task_count = rows.div_ceil(task_rows);
     // At most 72 * 64 mutable slice descriptors and one error/count per chunk,
     // all stack-scoped for dynamic work-stealing across Prime/Performance cores.
@@ -262,7 +275,7 @@ impl RowParallelism {
         {
             use std::sync::atomic::Ordering;
 
-            return dispatch_tile_chunks::<TOKENS>(
+            return dispatch_tile_chunks::<TOKENS, false>(
                 pool,
                 self.workers(),
                 rows,
@@ -354,7 +367,7 @@ impl RowParallelism {
         if let Some(pool) = &self.pool
             && self.uses_pool(rows)
         {
-            return dispatch_tile_chunks::<TOKENS>(
+            return dispatch_tile_chunks::<TOKENS, true>(
                 pool,
                 self.workers(),
                 rows,
@@ -638,7 +651,7 @@ mod tests {
                 let mut blocks = 0;
                 let chunks = AtomicUsize::new(0);
                 let unaligned_non_final = AtomicUsize::new(0);
-                dispatch_tile_chunks::<64>(
+                dispatch_tile_chunks::<64, true>(
                     pool,
                     workers,
                     rows,

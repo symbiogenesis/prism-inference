@@ -184,7 +184,7 @@ where
 {
     for token in tokens {
         let row = source.evaluate(token);
-        if row.first().is_some_and(|&first| first > 1.0) {
+        if matches!(row, [first, ..] if *first > 1.0) {
             return Some(row);
         }
     }

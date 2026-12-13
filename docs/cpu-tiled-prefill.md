@@ -120,10 +120,14 @@ PQ2 preserves its +2 fourth symbol, Q8_K preparation and per-128 scale/FMA order
 odd-group PQ2 uses Q8_0. PTQ1 preserves quantization and pinned four-lane
 FMA/reduction order. Adapters consume original inputs. No expanded matrix persists.
 
-Eligible Windows ARM64 baseline NEON reuses sixteen decoded vectors across dots;
-signed products widen before summation. A stack-scoped 256-byte decoded block
-adds no retained storage. Scalar forcing/unsupported targets use scalar reductions;
-DOTPROD/I8MM are not selected. Packed tasks share the existing
+Windows ARM64 baseline NEON reuses sixteen decoded vectors across dots and
+widens signed products before summation. Eligible processors can also use
+[SDOT and I8MM](inference-efficiency.md#packed-pq2-consumption-layout).
+Scalar forcing and unsupported targets use scalar reductions.
+Prepared PQ2 and PTQ1 eight-row results and task descriptors use 8, 16 or
+64 token slots. The first two sizes reduce each result from 2,048 bytes to
+256 or 512 bytes. An eight-slot result can receive the microkernel output
+directly. Partial tiles clear unused columns. Packed tasks share the existing
 [row-worker pool](parallel-rows.md), borrowing activations and writing disjoint
 rows. Other unsupported floating formats retain their existing fallback.
 
@@ -169,13 +173,14 @@ each current row uses the ordinary interleaved key/value-head codec order before
 provisional append. A token reads only its preceding encoded rows and its own
 current row, including across sealed pages. Each token evaluates its KV-head
 query groups via bit-exact `PreparedQueryGroup` and `ValueGroupAccumulator`
-(`G in {2, 3, 6}`, decoding each shared packed K/V record once across all
-grouped query heads while preserving per-head query rotation, score/softmax,
+(`G in {2, 3, 6}`, decoding shared packed K/V records within each
+[scheduled group](quantized-kv.md#short-packed-tiles) while preserving
+per-head query rotation, score/softmax,
 packed-value accumulation, inverse transform and output-gate arithmetic).
 Future tile rows cannot enter an earlier token's scores or value sum. There is no expanded K/V
 history, second pool or nested head-worker submission. A failed attention task
 joins workers and clears every tile output; Runtime retains whole-request
-state rollback. One-token tiles and a single worker keep ordinary attention.
+state rollback.
 
 This source change covers explicit exact tiled K4/V4, fitted-value K4/V4 and
 K4/V3 profiles; it changes no default or precision identity. Serial-consumer
@@ -197,6 +202,12 @@ Outputs combine `P_t*S0*q_t` with causal deltas; final state combines
 `P_last*S0` with all deltas. Products avoid cumulative-product division, including
 zero/underflowed decay. Decays and sigmoid updates must lie in `[0,1]`.
 No inverse-state rollback or reduced precision is used.
+
+For each complete triple of input tokens the pinned NEON path computes
+six initial-state products in two passes over a pair of state rows. The
+first pass handles K0, Q0 and K1. The second handles Q1, K2 and Q2. The
+last one or two tokens keep the ordinary key/query pairs. Each dot retains
+its original four accumulators, reduction tree and scalar tail.
 
 This changes floating order. Initial complete-logit/state tolerance is
 `1e-3 + 1e-3 * abs(reference)`; long-prefix, adapter and restored-continuation

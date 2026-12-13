@@ -14,6 +14,12 @@ validation precedes mutation. Its borrowed proof permits Q8_K/Q8_0/pinned PTQ1
 maximum scans to omit repeated finite predicates; scale/code/rounding checks
 remain. Standalone encoders validate their own input.
 
+The NEON Q8_K path adds the rounding constant 12,582,912. Its binary32
+encoding ends in 16 zero bits and its spacing is one. The low byte of each
+rounded word therefore holds the signed code. A block-wide extrema check on
+the complete words guards publication, with scalar fallback for outliers.
+Pinned and source paths retain their fused and separate operations.
+
 BF16 projection reads immutable two-byte weights after geometry validation.
 Activation rounding, separately rounded F32 products, F64 accumulation and final
 F32 rounding retain their order. Every stored weight receives a finite check;
@@ -48,9 +54,19 @@ gates SDOT and I8MM. Batched row scheduling keeps complete eight-row groups
 together even when there are more workers than groups. Each worker splits
 only the active token outputs and binds its weight range once.
 
-On I8MM, eight-row PQ2 prompt kernels stream decoded row pairs into the
-eight- and sixteen-token panel dots. This removes the 4 KiB expanded weight
-scratch from those paths. An eligible singleton PQ2 or Q8_0 tail uses the
+The PQ2 SDOT kernels enter the second half of their two-block loop for odd
+counts. This shares the instruction body while preserving the number and
+order of weight reads. PTQ1 recovers the first four trits from adjacent
+base-three residues. For byte `v` and `n = (3 * v) mod 256`, the trit is
+`(v >> 7) + (n < v) - 1`. The two terms count carries from doubling and
+adding. The last trit keeps its threshold comparisons.
+
+On I8MM, eight-row PQ2 kernels stream decoded row pairs into two- through
+eight-token and sixteen-token panel dots. Each integer dot starts with the
+negated activation sum modulo 2³². The native row and token pairs stay
+together across blocks until final storage. Larger groups of complete
+eight-token chunks retain their shared expanded weight tile.
+An eligible singleton PQ2 or Q8_0 tail uses the
 SDOT row path. Sixteen-row Q8_0 dots load each activation block once for
 both groups of eight, following the supplied views even for nonadjacent
 blocks. Scale application and finite-result checks still cover every lane.

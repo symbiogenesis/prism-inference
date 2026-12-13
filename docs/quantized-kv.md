@@ -53,11 +53,21 @@ Tasks borrow packed records, own disjoint score/output slices and join before
 returning the earliest head-chunk error. In both decode and tiled prefill,
 `kv_quant` (`PreparedQueryGroup<'a, const G: usize>` and
 `ValueGroupAccumulator<'a, const G: usize>` for `G in {2, 3, 6}`, backed by
-`bonsai-neon-dot` and portable paths) decodes each shared packed K/V record once
-per KV head across all `G` query heads (`6:1` for Swift's 24 query / 4 KV heads)
+`bonsai-neon-dot` and portable paths) shares each packed K/V record within a
+group of `G` query heads (Swift has 24 query heads and four KV heads)
 while preserving bit-exact `f32`/`f64` rounding and reduction order across worker
-counts. No additional pool is created; cancellation remains at synchronous
-token boundaries.
+counts. Cancellation remains at synchronous token boundaries.
+
+### Short packed tiles
+
+If each six-head group fits the score budget and enough workers are idle,
+the scheduler divides each group into two triples or three pairs. This raises
+the worker count for a two-token Swift tile from 4 to 8 or 12, and for a
+four-token tile from 8 to 16. Each task keeps both causal tokens and addresses the
+original physical KV head. Total score rows stay fixed. Each subgroup scans
+the record again, so long histories need separate timing. If a task fails,
+the caller joins all workers and replays the first failing token and physical
+head in the original six-head order before clearing the tile.
 
 ## Selection, identity and recovery
 

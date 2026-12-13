@@ -109,6 +109,12 @@ preparation and completion contracts.
 
 Native resident dispatch batches up to eight ordered operations per packet and
 uses paired-token FFN chains when the submitter explicitly supports them.
+Pair and triple projections fill packets in token-major order, including
+across sibling boundaries. On an eight-operation submitter a six-token triple
+uses three queue writes (8 + 8 + 2). Four-operation submitters use at most
+four operations per multi-input packet. Smaller or unknown multi-input limits
+retain one shared-activation sibling group per token. Single-input tails bind
+finite-output evidence to the original destinations.
 Member/token order, arithmetic and lifetime operation charges remain unchanged.
 Failure or nonfinite output clears the complete tile and closes admission.
 Transient/custom submitters retain their declared scalar capabilities.

@@ -13,6 +13,24 @@ use super::{
 const PREFILL_ROW_ALIGN: usize = 8;
 
 #[cfg(feature = "parallel-rows")]
+const fn tile_chunk_rows<const BATCHED: bool>(rows: usize, workers: usize, tokens: usize) -> usize {
+    let work_factor = if tokens >= 8 {
+        PREFILL_CHUNK_WORK_FACTOR
+    } else {
+        DECODE_CHUNK_WORK_FACTOR
+    };
+    let chunk = aligned_chunk_rows_with_factor(rows, workers, PREFILL_ROW_ALIGN, work_factor);
+    // With fewer than eight rows per worker the general scheduler divides
+    // complete SIMD tiles into small tails. Keep the native eight-row route
+    // reachable and let the pool use only as many workers as there are tiles.
+    if BATCHED && rows >= PREFILL_ROW_ALIGN && chunk < PREFILL_ROW_ALIGN {
+        PREFILL_ROW_ALIGN
+    } else {
+        chunk
+    }
+}
+
+#[cfg(feature = "parallel-rows")]
 struct Task<'a, const TOKENS: usize> {
     outputs: [&'a mut [f32]; TOKENS],
     error: Option<crate::Error>,
@@ -24,7 +42,7 @@ struct Task<'a, const TOKENS: usize> {
     clippy::too_many_arguments,
     reason = "Shared bounded stack tile-chunk dispatcher for single-row and 8/4/1-row tile kernels."
 )]
-fn dispatch_tile_chunks<const TOKENS: usize>(
+fn dispatch_tile_chunks<const TOKENS: usize, const BATCHED: bool>(
     pool: &bonsai_native_hash::row_pool::NativeRowPool,
     workers: usize,
     rows: usize,
@@ -36,23 +54,14 @@ fn dispatch_tile_chunks<const TOKENS: usize>(
 ) -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let work_factor = if outputs.len() >= 8 {
-        PREFILL_CHUNK_WORK_FACTOR
-    } else {
-        DECODE_CHUNK_WORK_FACTOR
-    };
-    let task_rows = aligned_chunk_rows_with_factor(rows, workers, PREFILL_ROW_ALIGN, work_factor);
+    let task_rows = tile_chunk_rows::<BATCHED>(rows, workers, outputs.len());
     let task_count = rows.div_ceil(task_rows);
     // At most 72 * 64 mutable slice descriptors and one error/count per chunk,
     // all stack-scoped for dynamic work-stealing across Prime/Performance cores.
     // Existing output capacities were reserved fallibly by the caller; no second
     // matrix or result transpose exists.
     let mut tasks: [Task<'_, TOKENS>; PREFILL_CHUNK_WORK_FACTOR * MAX_ROW_WORKERS] =
-        std::array::from_fn(|_| Task {
-            outputs: std::array::from_fn(|_| -> &mut [f32] { &mut [] }),
-            error: None,
-            decoded_blocks: 0,
-        });
+        std::array::from_fn(|_| Task::default());
     for (token, output) in outputs.iter_mut().enumerate() {
         output.resize(rows, 0.0);
         for (task, chunk) in tasks[..task_count]
@@ -97,14 +106,72 @@ fn dispatch_tile_chunks<const TOKENS: usize>(
 }
 
 #[cfg(feature = "parallel-rows")]
+impl<const TOKENS: usize> Default for Task<'_, TOKENS> {
+    fn default() -> Self {
+        Self {
+            outputs: std::array::from_fn(|_| -> &mut [f32] { &mut [] }),
+            error: None,
+            decoded_blocks: 0,
+        }
+    }
+}
+
+#[cfg(feature = "parallel-rows")]
+impl<const TOKENS: usize> Task<'_, TOKENS> {
+    // The caller validated this token extent before installing disjoint
+    // outputs. Inactive slots are empty sentinels, never result destinations.
+    fn fill_single_rows(
+        &mut self,
+        bytes: &[u8],
+        row_bytes: usize,
+        tokens: usize,
+        start_row: usize,
+        cancelled: &std::sync::atomic::AtomicBool,
+        dot: &(impl Fn(&[u8], &mut u64) -> Result<[f32; TOKENS]> + ?Sized),
+    ) -> bool {
+        let outputs = &mut self.outputs[..tokens];
+        for (offset, single) in bytes.chunks_exact(row_bytes).enumerate() {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            match dot(single, &mut self.decoded_blocks) {
+                Ok(values) => {
+                    for (output, value) in outputs.iter_mut().zip(values) {
+                        output[start_row + offset] = value;
+                    }
+                }
+                Err(error) => {
+                    self.error = Some(error);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn store_rows<const ROWS: usize>(
+        &mut self,
+        tokens: usize,
+        row: usize,
+        values: &[[f32; TOKENS]; ROWS],
+    ) {
+        for (token, output) in self.outputs[..tokens].iter_mut().enumerate() {
+            let group: [f32; ROWS] = std::array::from_fn(|r| values[r][token]);
+            output[row..row + ROWS].copy_from_slice(&group);
+        }
+    }
+}
+
+#[cfg(feature = "parallel-rows")]
 #[expect(
-    clippy::too_many_lines,
-    reason = "Share the existing exact 8/4/1-row worker and ordered failure replay across single and sibling tiles."
+    clippy::too_many_arguments,
+    reason = "Share checked token and row extents with the three typed row kernels."
 )]
 fn fill_tile_task<const TOKENS: usize>(
     task: &mut Task<'_, TOKENS>,
     bytes: &[u8],
     row_bytes: usize,
+    tokens: usize,
     cancelled: &std::sync::atomic::AtomicBool,
     dot_eight: &(impl Fn([&[u8]; 8], &mut u64) -> Result<[[f32; TOKENS]; 8]> + Sync + ?Sized),
     dot_four: &(impl Fn([&[u8]; 4], &mut u64) -> Result<[[f32; TOKENS]; 4]> + Sync + ?Sized),
@@ -116,114 +183,41 @@ fn fill_tile_task<const TOKENS: usize>(
     let mut chunks8 = bytes.chunks_exact(row_bytes * 8);
     for chunk in chunks8.by_ref() {
         if cancelled.load(Ordering::Acquire) {
-            break;
+            return;
         }
-        let rows8: [&[u8]; 8] =
-            std::array::from_fn(|idx| &chunk[idx * row_bytes..(idx + 1) * row_bytes]);
+        let rows8 = std::array::from_fn(|idx| &chunk[idx * row_bytes..(idx + 1) * row_bytes]);
         let before_blocks = task.decoded_blocks;
         if let Ok(out8) = dot_eight(rows8, &mut task.decoded_blocks) {
-            for (tok, output) in task.outputs.iter_mut().enumerate() {
-                if !output.is_empty() {
-                    for r in 0..8 {
-                        output[row + r] = out8[r][tok];
-                    }
-                }
-            }
-            row += 8;
+            task.store_rows(tokens, row, &out8);
         } else {
+            // Replay in row order to recover the first error and count only
+            // completed single rows, including after a failed SIMD attempt.
             task.decoded_blocks = before_blocks;
-            for single in rows8 {
-                if cancelled.load(Ordering::Acquire) {
-                    break;
-                }
-                match dot(single, &mut task.decoded_blocks) {
-                    Ok(values) => {
-                        for (output, value) in task.outputs.iter_mut().zip(values) {
-                            if !output.is_empty() {
-                                output[row] = value;
-                            }
-                        }
-                        row += 1;
-                    }
-                    Err(error) => {
-                        task.error = Some(error);
-                        break;
-                    }
-                }
-            }
-            if task.error.is_some() {
-                break;
+            if !task.fill_single_rows(chunk, row_bytes, tokens, row, cancelled, dot) {
+                return;
             }
         }
+        row += 8;
     }
     let mut chunks4 = chunks8.remainder().chunks_exact(row_bytes * 4);
-    if task.error.is_none() && !cancelled.load(Ordering::Acquire) {
-        for chunk in chunks4.by_ref() {
-            if cancelled.load(Ordering::Acquire) {
-                break;
-            }
-            let r0 = &chunk[..row_bytes];
-            let r1 = &chunk[row_bytes..row_bytes * 2];
-            let r2 = &chunk[row_bytes * 2..row_bytes * 3];
-            let r3 = &chunk[row_bytes * 3..];
-            let before_blocks = task.decoded_blocks;
-            if let Ok(rows4) = dot_four([r0, r1, r2, r3], &mut task.decoded_blocks) {
-                for (tok, output) in task.outputs.iter_mut().enumerate() {
-                    if !output.is_empty() {
-                        output[row] = rows4[0][tok];
-                        output[row + 1] = rows4[1][tok];
-                        output[row + 2] = rows4[2][tok];
-                        output[row + 3] = rows4[3][tok];
-                    }
-                }
-                row += 4;
-            } else {
-                task.decoded_blocks = before_blocks;
-                for single in [r0, r1, r2, r3] {
-                    if cancelled.load(Ordering::Acquire) {
-                        break;
-                    }
-                    match dot(single, &mut task.decoded_blocks) {
-                        Ok(values) => {
-                            for (output, value) in task.outputs.iter_mut().zip(values) {
-                                if !output.is_empty() {
-                                    output[row] = value;
-                                }
-                            }
-                            row += 1;
-                        }
-                        Err(error) => {
-                            task.error = Some(error);
-                            break;
-                        }
-                    }
-                }
-                if task.error.is_some() {
-                    break;
-                }
+    if let Some(chunk) = chunks4.next() {
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let rows4 = std::array::from_fn(|idx| &chunk[idx * row_bytes..(idx + 1) * row_bytes]);
+        let before_blocks = task.decoded_blocks;
+        if let Ok(out4) = dot_four(rows4, &mut task.decoded_blocks) {
+            task.store_rows(tokens, row, &out4);
+        } else {
+            task.decoded_blocks = before_blocks;
+            if !task.fill_single_rows(chunk, row_bytes, tokens, row, cancelled, dot) {
+                return;
             }
         }
+        row += 4;
     }
-    if task.error.is_none() && !cancelled.load(Ordering::Acquire) {
-        for single in chunks4.remainder().chunks_exact(row_bytes) {
-            if cancelled.load(Ordering::Acquire) {
-                break;
-            }
-            match dot(single, &mut task.decoded_blocks) {
-                Ok(values) => {
-                    for (output, value) in task.outputs.iter_mut().zip(values) {
-                        if !output.is_empty() {
-                            output[row] = value;
-                        }
-                    }
-                    row += 1;
-                }
-                Err(error) => {
-                    task.error = Some(error);
-                    break;
-                }
-            }
-        }
+    if !chunks4.remainder().is_empty() {
+        task.fill_single_rows(chunks4.remainder(), row_bytes, tokens, row, cancelled, dot);
     }
 }
 
@@ -260,9 +254,8 @@ impl RowParallelism {
         if let Some(pool) = &self.pool
             && self.uses_pool(rows)
         {
-            use std::sync::atomic::Ordering;
-
-            return dispatch_tile_chunks::<TOKENS>(
+            let tokens = outputs.len();
+            return dispatch_tile_chunks::<TOKENS, false>(
                 pool,
                 self.workers(),
                 rows,
@@ -272,24 +265,7 @@ impl RowParallelism {
                 check,
                 |start, task, cancelled| {
                     let bytes = &data[start..start + task.outputs[0].len() * row_bytes];
-                    for (row, bytes) in bytes.chunks_exact(row_bytes).enumerate() {
-                        if cancelled.load(Ordering::Acquire) {
-                            break;
-                        }
-                        match dot(bytes, &mut task.decoded_blocks) {
-                            Ok(values) => {
-                                for (output, value) in task.outputs.iter_mut().zip(values) {
-                                    if !output.is_empty() {
-                                        output[row] = value;
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                task.error = Some(error);
-                                break;
-                            }
-                        }
-                    }
+                    task.fill_single_rows(bytes, row_bytes, tokens, 0, cancelled, &dot);
                 },
             );
         }
@@ -354,7 +330,8 @@ impl RowParallelism {
         if let Some(pool) = &self.pool
             && self.uses_pool(rows)
         {
-            return dispatch_tile_chunks::<TOKENS>(
+            let tokens = outputs.len();
+            return dispatch_tile_chunks::<TOKENS, true>(
                 pool,
                 self.workers(),
                 rows,
@@ -365,7 +342,7 @@ impl RowParallelism {
                 |start, task, cancelled| {
                     let bytes = &data[start..start + task.outputs[0].len() * row_bytes];
                     fill_tile_task(
-                        task, bytes, row_bytes, cancelled, &dot_eight, &dot_four, &dot,
+                        task, bytes, row_bytes, tokens, cancelled, &dot_eight, &dot_four, &dot,
                     );
                 },
             );
@@ -467,8 +444,59 @@ mod tests {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{MAX_ROW_WORKERS, RowParallelism, Task};
+    use super::{MAX_ROW_WORKERS, RowParallelism, Task, fill_tile_task};
     use crate::{Result, invalid};
+
+    #[test]
+    fn short_prefill_writes_only_active_tokens_including_row_replay() {
+        let data: [u8; 15] = std::array::from_fn(|row| u8::try_from(row).unwrap_or(0));
+        for replay in [true, false] {
+            let mut storage = [[-1.0_f32; 15]; 64];
+            let mut task = Task {
+                outputs: storage.each_mut().map(<[f32; 15]>::as_mut_slice),
+                ..Task::default()
+            };
+            fill_tile_task(
+                &mut task,
+                &data,
+                1,
+                3,
+                &AtomicBool::new(false),
+                &|rows, count| {
+                    *count += 8;
+                    if replay {
+                        return Err(invalid("replay octet"));
+                    }
+                    Ok(rows.map(|row| [f32::from(row[0]); 64]))
+                },
+                &|rows, count| {
+                    *count += 4;
+                    if replay {
+                        return Err(invalid("replay quartet"));
+                    }
+                    Ok(rows.map(|row| [f32::from(row[0]); 64]))
+                },
+                &|row, count| {
+                    *count += 1;
+                    Ok([f32::from(row[0]); 64])
+                },
+            );
+            assert_eq!(task.decoded_blocks, 15);
+            assert!(task.error.is_none());
+            for active in &storage[..3] {
+                assert_eq!(
+                    active.map(f32::to_bits),
+                    data.map(f32::from).map(f32::to_bits)
+                );
+            }
+            assert!(
+                storage[3..]
+                    .iter()
+                    .flatten()
+                    .all(|v| v.to_bits() == (-1.0_f32).to_bits())
+            );
+        }
+    }
 
     #[test]
     fn tiled_parallel_rows_borrow_outputs_and_keep_callback_on_caller() -> Result<()> {
@@ -638,7 +666,7 @@ mod tests {
                 let mut blocks = 0;
                 let chunks = AtomicUsize::new(0);
                 let unaligned_non_final = AtomicUsize::new(0);
-                dispatch_tile_chunks::<64>(
+                dispatch_tile_chunks::<64, true>(
                     pool,
                     workers,
                     rows,

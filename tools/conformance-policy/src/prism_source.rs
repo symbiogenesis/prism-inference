@@ -45,6 +45,14 @@ fn require_array<'a>(value: &'a Value, name: &str) -> Result<&'a Vec<Value>> {
         .ok_or_else(|| format!("Prism source field {name} must be an array."))
 }
 
+fn take_array(value: &mut Value, name: &str) -> Result<Vec<Value>> {
+    value
+        .get_mut(name)
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .ok_or_else(|| format!("Prism source field {name} must be an array."))
+}
+
 fn validate_lower_hex(value: &str, length: usize) -> Result<()> {
     require(
         value.len() == length
@@ -398,7 +406,7 @@ fn merge_partition_reports(request: &Value) -> Result<Value> {
     for index in 0..4 {
         let directory = root.join(format!("prism-ordinary-results-{index}"));
         let bytes = inputs.read_artifact(&directory.join("receipt.json"), RECEIPT_LIMIT)?;
-        let receipt = parse_json_artifact(&bytes)?;
+        let mut receipt = parse_json_artifact(&bytes)?;
         validate_receipt(&receipt, request, index)?;
         let digest = const_hex::encode(hash_bytes(&bytes).map_err(|error| error.to_string())?);
         let expected: BTreeSet<_> = ids
@@ -407,23 +415,23 @@ fn merge_partition_reports(request: &Value) -> Result<Value> {
             .filter(|id| source_partition(id) == index)
             .collect();
         for (target, result) in ["cpp", "rust"].into_iter().zip(&mut results) {
-            let report = parse_json_artifact(&inputs.read_artifact(
+            let mut report = parse_json_artifact(&inputs.read_artifact(
                 &directory.join(format!("{target}-results.json")),
                 REPORT_LIMIT,
             )?)?;
-            let cases = require_array(&report, "Cases")?;
+            let cases = take_array(&mut report, "Cases")?;
             require(
                 report["SchemaVersion"].as_u64() == Some(1)
                     && require_string(&report, "UpstreamCommit")? == upstream
                     && cases.len() == expected.len(),
                 "Ordinary Prism source result identity or count differs.",
             )?;
-            let mut remaining = expected.clone();
             for case in cases {
-                require_object(case)?;
-                let id = require_string(case, "Id")?;
+                require_object(&case)?;
+                // Borrow the canonical ID from the catalog so the full case can move.
+                let id = expected.get(require_string(&case, "Id")?).copied();
                 require(
-                    remaining.remove(id) && result.insert(id.to_owned(), case.clone()).is_none(),
+                    id.is_some_and(|id| result.insert(id, case).is_none()),
                     "Ordinary Prism source partition contains a duplicate or misplaced source.",
                 )?;
             }
@@ -432,7 +440,7 @@ fn merge_partition_reports(request: &Value) -> Result<Value> {
             "Index":index, "SourceCount":expected.len(), "HarnessSha256":require_string(&receipt,"HarnessSha256")?,
             "ReceiptSha256":digest, "CaseRuns":receipt["CaseRuns"]
         }));
-        case_runs.extend(require_array(&receipt, "CaseRuns")?.iter().cloned());
+        case_runs.extend(take_array(&mut receipt, "CaseRuns")?);
         if index == 0 {
             combined = receipt;
         }
@@ -440,7 +448,8 @@ fn merge_partition_reports(request: &Value) -> Result<Value> {
     combined["SourcePartition"] = json!(-1);
     combined["SourcePartitions"] = Value::Array(receipts);
     combined["CaseRuns"] = Value::Array(case_runs);
-    let mut merged = json!({"Receipt":combined});
+    let mut merged = Value::Object(Map::new());
+    merged["Receipt"] = combined;
     for (target, mut result) in ["cpp", "rust"].into_iter().zip(results) {
         let cases: Result<Vec<_>> = ids
             .iter()
@@ -450,7 +459,8 @@ fn merge_partition_reports(request: &Value) -> Result<Value> {
                     .ok_or_else(|| "Missing ordinary Prism source result.".into())
             })
             .collect();
-        merged[target] = json!({"SchemaVersion":1, "UpstreamCommit":upstream, "Cases":cases?});
+        merged[target] = json!({"SchemaVersion":1, "UpstreamCommit":upstream});
+        merged[target]["Cases"] = Value::Array(cases?);
     }
     Ok(merged)
 }

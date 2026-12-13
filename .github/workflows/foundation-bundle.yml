@@ -122,6 +122,22 @@ jobs:
           & $command --label bundle-source-format -- cargo +nightly-2026-11-09 fmt --manifest-path $manifest --all -- --check
           & $command --label bundle-parallel-rows-clippy -- cargo +nightly-2026-11-09 clippy --manifest-path $manifest --locked --offline --release -p prism-inference -p prism-inference-server -p bonsai-hexagon-native -p bonsai-hexagon-runtime --all-targets --features prism-inference/parallel-rows,prism-inference-server/parallel-rows -- -D warnings
           & $command --label bundle-no-default-features-check -- cargo +nightly-2026-11-09 check --manifest-path $manifest --locked --offline --release -p prism-inference --lib --no-default-features
+      - name: Verify the seven named runtime unwind, drain and context controls
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
+          $command = $env:PRISM_CI_COMMAND
+          & $command --label bundle-panic-control --expect-rust-test tiled_parallel_rows_worker_panic_cannot_strand_caller -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls tiled_parallel_rows_worker_panic_cannot_strand_caller -- --exact
+          & $command --label bundle-drain-control --expect-rust-test failed_worker_group_drains_before_the_plan_is_reused -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls failed_worker_group_drains_before_the_plan_is_reused -- --exact
+          & $command --label bundle-geometry-control --expect-rust-test full_context_state_scope_is_geometry_derived_and_preserves_generic_cap -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls full_context_state_scope_is_geometry_derived_and_preserves_generic_cap -- --exact
+          & $command --label bundle-identity-control --expect-rust-test state_scope_rejects_changed_counts_recurrence_and_mtp -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls state_scope_rejects_changed_counts_recurrence_and_mtp -- --exact
+          & $command --label bundle-bounds-control --expect-rust-test generic_constructors_and_excess_selected_budgets_reject_before_tensor_loading -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls generic_constructors_and_excess_selected_budgets_reject_before_tensor_loading -- --exact
+          & $command --label bundle-capacity-control --expect-rust-test selected_cache_capacity_covers_packed_geometry_and_staged_windows -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls selected_cache_capacity_covers_packed_geometry_and_staged_windows -- --exact
+          & $command --label bundle-checkpoint-control --expect-rust-test selected_cache_speculation_reserves_full_scaled_checkpoint -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls selected_cache_speculation_reserves_full_scaled_checkpoint -- --exact
       - name: Retain check failure logs
         if: failure() && env.PRISM_CHECK_EVIDENCE != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -241,7 +257,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: ${{ steps.downloads-cache.outputs.cache-primary-key }}
-      - name: Verify only named unwind, drain and scoped context controls
+      - name: Verify the server cache-selection ordering control
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
@@ -250,13 +266,6 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
           $command = $env:PRISM_CI_COMMAND
-          & $command --label bundle-panic-control --expect-rust-test tiled_parallel_rows_worker_panic_cannot_strand_caller -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls tiled_parallel_rows_worker_panic_cannot_strand_caller -- --exact
-          & $command --label bundle-drain-control --expect-rust-test failed_worker_group_drains_before_the_plan_is_reused -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls failed_worker_group_drains_before_the_plan_is_reused -- --exact
-          & $command --label bundle-geometry-control --expect-rust-test full_context_state_scope_is_geometry_derived_and_preserves_generic_cap -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls full_context_state_scope_is_geometry_derived_and_preserves_generic_cap -- --exact
-          & $command --label bundle-identity-control --expect-rust-test state_scope_rejects_changed_counts_recurrence_and_mtp -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls state_scope_rejects_changed_counts_recurrence_and_mtp -- --exact
-          & $command --label bundle-bounds-control --expect-rust-test generic_constructors_and_excess_selected_budgets_reject_before_tensor_loading -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls generic_constructors_and_excess_selected_budgets_reject_before_tensor_loading -- --exact
-          & $command --label bundle-capacity-control --expect-rust-test selected_cache_capacity_covers_packed_geometry_and_staged_windows -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls selected_cache_capacity_covers_packed_geometry_and_staged_windows -- --exact
-          & $command --label bundle-checkpoint-control --expect-rust-test selected_cache_speculation_reserves_full_scaled_checkpoint -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference --features parallel-rows --test bundle_controls selected_cache_speculation_reserves_full_scaled_checkpoint -- --exact
           & $command --label bundle-ordering-control --expect-rust-test native_child_capacity_uses_final_cache_selection_in_either_argument_order -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p prism-inference-server --features parallel-rows --test bundle_controls native_child_capacity_uses_final_cache_selection_in_either_argument_order -- --exact
       - name: Build and package only the five release executables
         shell: pwsh
@@ -276,7 +285,7 @@ jobs:
           $output = Join-Path $env:RUNNER_TEMP ('PrismInference-ShortBundle-' + [guid]::NewGuid().ToString('N'))
           & (Join-Path $env:GITHUB_WORKSPACE 'scripts/New-ReleaseBundle.ps1') -BuildDirectory $build -OutputDirectory $output -Target $target -SourceRevision $env:GITHUB_SHA -Version $env:PRISM_VERSION -Toolchain "nightly-2026-11-09-$target" -ReleaseCheckPath $env:PRISM_RELEASE_CHECK -RequireStaticRuntime | ConvertTo-Json -Depth 8
           [ordered]@{
-            SchemaVersion = 1
+            SchemaVersion = 2
             Kind = 'hosted-foundation-bundle-only'
             OperationId = $env:PRISM_OPERATION_ID
             SourceRevision = $env:GITHUB_SHA
@@ -284,11 +293,15 @@ jobs:
             Target = $target
             RunId = $env:GITHUB_RUN_ID
             RunAttempt = $env:GITHUB_RUN_ATTEMPT
-            ReceiptControlsPassed = 9
-            PeImportControlsPassed = 5
-            StaticRuntimeUnwindControlsPassed = 2
-            ScopedContextControlsPassed = 6
-            FinalSourceChecksPassed = $true
+            # The checks job may still be running when this artifact is uploaded.
+            RequiredChecks = [ordered]@{
+              EfficiencyReceiptControls = 6
+              ReleaseCheckControls = 8
+              StaticRuntimeUnwindControls = 2
+              ScopedContextControls = 5
+              FinalSourceChecks = $true
+            }
+            ServerOrderingControlPassed = $true
             ProductionLinkingPassed = $true
             ExternalVcRuntimeImportsAbsent = $true
             FullFoundationQualified = $false
@@ -296,7 +309,7 @@ jobs:
             PerformanceQualified = $false
           } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $output 'bundle-scope.json') -Encoding utf8NoBOM
           "PRISM_BUNDLE_DIRECTORY=$output" >> $env:GITHUB_ENV
-          'This hosted release build uses the GitHub job cap without a repository-imposed build deadline. It checks selected source policies, analyzers and portable compilation, then links and packages five executables. Full Foundation correctness, model acceptance and performance remain separate pending gates.' >> $env:GITHUB_STEP_SUMMARY
+          'This hosted release build uses the GitHub job cap without a repository-imposed build deadline. This job checked server cache ordering and packaged five executables. Publication also requires the parallel source and runtime checks to pass. Full Foundation correctness, model acceptance and performance remain separate pending gates.' >> $env:GITHUB_STEP_SUMMARY
       - name: Retain the source-bound bundle and explicit limited scope
         id: archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -389,7 +402,11 @@ jobs:
           }
           $scope = Get-Content -LiteralPath (Join-Path $env:BUNDLE_DIR 'bundle-scope.json') -Raw | ConvertFrom-Json
           if ($receipt.SchemaVersion -ne 1 -or $receipt.Repository -cne "https://github.com/$env:GITHUB_REPOSITORY" -or
-              $receipt.Archive.Name -cne "$stem.zip" -or $scope.SchemaVersion -ne 1 -or
+              $receipt.Archive.Name -cne "$stem.zip" -or $scope.SchemaVersion -ne 2 -or
+              $scope.ServerOrderingControlPassed -isnot [bool] -or -not $scope.ServerOrderingControlPassed -or
+              $scope.RequiredChecks.EfficiencyReceiptControls -ne 6 -or $scope.RequiredChecks.ReleaseCheckControls -ne 8 -or
+              $scope.RequiredChecks.StaticRuntimeUnwindControls -ne 2 -or $scope.RequiredChecks.ScopedContextControls -ne 5 -or
+              $scope.RequiredChecks.FinalSourceChecks -isnot [bool] -or -not $scope.RequiredChecks.FinalSourceChecks -or
               $scope.Kind -cne 'hosted-foundation-bundle-only' -or $scope.OperationId -cne $env:OPERATION_ID -or
               $scope.SourceRevision -cne $env:EXPECTED_REVISION -or $scope.Version -cne $version -or $scope.Target -cne $target -or
               $receipt.RunId -cne $env:GITHUB_RUN_ID -or $receipt.RunAttempt -cne $env:BUNDLE_ATTEMPT -or

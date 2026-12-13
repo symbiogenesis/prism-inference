@@ -214,9 +214,14 @@ mod version_tests {
 
     #[test]
     fn hosted_bundle_keeps_exact_source_controls_and_github_job_cap() -> Result<()> {
-        release_bundle_contract::verify(
-            include_str!("../../../../.github/workflows/foundation-bundle.yml"),
-            include_str!("../../../../Cargo.toml"),
-        )
+        let workflow = include_str!("../../../../.github/workflows/foundation-bundle.yml")
+            .replace("\r\n", "\n");
+        let manifest = include_str!("../../../../Cargo.toml");
+        release_bundle_contract::verify(&workflow, manifest)?;
+        let serialized = workflow.replace("\n  bundle:\n", "\n  bundle:\n    needs: checks\n");
+        assert!(release_bundle_contract::verify(&serialized, manifest).is_err());
+        let ungated = workflow.replace("needs: [checks, bundle]", "needs: bundle");
+        assert!(release_bundle_contract::verify(&ungated, manifest).is_err());
+        Ok(())
     }
 }

@@ -14,11 +14,13 @@ const REQUIRED_WORKFLOW: &[&str] = &[
     "--release -p prism-inference --lib --no-default-features",
     "scripts/New-ReleaseBundle.ps1",
     "-RequireStaticRuntime | ConvertTo-Json",
-    "ReceiptControlsPassed = 9",
-    "PeImportControlsPassed = 5",
-    "StaticRuntimeUnwindControlsPassed = 2",
-    "ScopedContextControlsPassed = 6",
-    "FinalSourceChecksPassed = $true",
+    "RequiredChecks = [ordered]@{",
+    "EfficiencyReceiptControls = 6",
+    "ReleaseCheckControls = 8",
+    "StaticRuntimeUnwindControls = 2",
+    "ScopedContextControls = 5",
+    "FinalSourceChecks = $true",
+    "ServerOrderingControlPassed = $true",
     "ExternalVcRuntimeImportsAbsent = $true",
     "FullFoundationQualified = $false",
     "if: failure() && env.PRISM_CHECK_EVIDENCE != ''",
@@ -141,6 +143,22 @@ pub(super) fn verify(workflow: &str, manifest: &str) -> Result<(), String> {
         return Err(
             "Workflow publish job must require checks and bundle and uniquely own contents: write."
                 .into(),
+        );
+    }
+    let (checks, remainder) = job_section
+        .split_once("\n  bundle:\n")
+        .ok_or("Missing bundle job.")?;
+    let (bundle, _) = remainder
+        .split_once("\n  publish:\n")
+        .ok_or("Missing publish job.")?;
+    if checks.contains("\n    needs:")
+        || bundle.contains("\n    needs:")
+        || checks.matches(" --expect-rust-test ").count() != 7
+        || bundle.matches(" --expect-rust-test ").count() != 1
+        || !bundle.contains(" --label bundle-ordering-control ")
+    {
+        return Err(
+            "Run seven runtime controls in parallel with the server and bundle build.".into(),
         );
     }
     let actual: Vec<_> = commands()

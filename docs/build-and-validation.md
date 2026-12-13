@@ -491,10 +491,14 @@ still depends on the reviewed hosted build.
 The [Foundation bundle workflow](../.github/workflows/foundation-bundle.yml)
 requires the exact main revision and a unique 1–48-character operation ID:
 letters, digits, underscores or hyphens, starting with a letter or digit.
-It runs packaging controls, strict analyzers, scalar compilation and named
-unwind/context regressions before linking the five executables. Its
-`bundle-scope.json` records that complete Foundation, model acceptance and
-performance remain unqualified. Follow [CI ownership](../AGENTS.md#ci-ownership-and-completion)
+The checks job runs packaging controls, strict analyzers, scalar compilation
+and seven named unwind, drain and context regressions. In parallel, the
+bundle job verifies server cache ordering, then links and packages the five
+executables. Publication requires both jobs to pass. The internal
+`bundle-scope.json` (schema 2) distinguishes required companion checks from
+results observed by the bundle job. The published receipt and lock retain
+schema 1. Complete Foundation, model acceptance and performance remain
+unqualified. Follow [CI ownership](../AGENTS.md#ci-ownership-and-completion)
 for authorization and hosted execution limits.
 
 Each successful bundle job emits a distinct artifact ID and its producing

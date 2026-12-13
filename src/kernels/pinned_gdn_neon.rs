@@ -217,79 +217,48 @@ fn dot_pair_two_rows(
     results
 }
 
-/// Computes `dot(st[r], vecs[t])` across two state rows and two input vectors in one
-/// contiguous 16-float pass (`16` accumulators + `4` state + `4` vector = `24` NEON
-/// registers, zero spill), preserving exact `0 ULP` FMA and reduction order.
+/// Two rows and three vectors use 24 independent accumulators. Load one
+/// four-channel lane of each operand at a time to leave room for all five
+/// inputs. Each dot keeps the pinned four-register tree and its FMA order.
 #[inline]
 #[expect(
     clippy::suboptimal_flops,
     reason = "Pinned scalar remainder retains separate multiply/add rounding."
 )]
-fn dot_two_rows_two_tokens(
+fn dot_two_rows_three_vectors(
     neon: Neon,
-    st0: &[f32],
-    st1: &[f32],
-    vecs: [&[f32]; 2],
-) -> [[f32; 2]; 2] {
-    let len = st0
-        .len()
-        .min(st1.len())
-        .min(vecs[0].len())
-        .min(vecs[1].len());
-    let vectorized = len / 16 * 16;
-    let st0_chunks = st0[..vectorized].as_chunks::<16>().0;
-    let st1_chunks = st1[..vectorized].as_chunks::<16>().0;
-    let v0_chunks = vecs[0][..vectorized].as_chunks::<16>().0;
-    let v1_chunks = vecs[1][..vectorized].as_chunks::<16>().0;
-    let mut acc = [[[f32x4::splat(neon, 0.0); 4]; 2]; 2];
-
-    for (((st0_block, st1_block), v0_block), v1_block) in st0_chunks
-        .iter()
-        .zip(st1_chunks)
-        .zip(v0_chunks)
-        .zip(v1_chunks)
-    {
-        for (r, st_block) in [(0_usize, st0_block), (1_usize, st1_block)] {
-            let s0 = f32x4::from_slice(neon, &st_block[0..4]);
-            let s1 = f32x4::from_slice(neon, &st_block[4..8]);
-            let s2 = f32x4::from_slice(neon, &st_block[8..12]);
-            let s3 = f32x4::from_slice(neon, &st_block[12..16]);
-            for (t, vb) in [(0_usize, v0_block), (1_usize, v1_block)] {
-                let x0 = f32x4::from_slice(neon, &vb[0..4]);
-                let x1 = f32x4::from_slice(neon, &vb[4..8]);
-                let x2 = f32x4::from_slice(neon, &vb[8..12]);
-                let x3 = f32x4::from_slice(neon, &vb[12..16]);
-                acc[r][t][0] = s0.mul_add_precise(x0, acc[r][t][0]);
-                acc[r][t][1] = s1.mul_add_precise(x1, acc[r][t][1]);
-                acc[r][t][2] = s2.mul_add_precise(x2, acc[r][t][2]);
-                acc[r][t][3] = s3.mul_add_precise(x3, acc[r][t][3]);
+    states: [&[f32]; 2],
+    vectors: [&[f32]; 3],
+) -> [[f32; 3]; 2] {
+    // The caller has checked all five lengths. Each block supplies one
+    // update to each of the four independent sums in every dot.
+    let [left, right] = states.map(|row| row.as_chunks::<16>());
+    let [a, b, c] = vectors.map(|row| row.as_chunks::<16>());
+    let mut sums = [[[f32x4::splat(neon, 0.0); 4]; 3]; 2];
+    for ((((left, right), a), b), c) in left.0.iter().zip(right.0).zip(a.0).zip(b.0).zip(c.0) {
+        for lane in 0..4 {
+            let load = |row: &[f32; 16]| f32x4::from_slice(neon, &row[lane * 4..lane * 4 + 4]);
+            let rows = [load(left), load(right)];
+            for (col, input) in [load(a), load(b), load(c)].into_iter().enumerate() {
+                for (row, state) in rows.into_iter().enumerate() {
+                    let sum = &mut sums[row][col][lane];
+                    *sum = state.mul_add_precise(input, *sum);
+                }
             }
         }
     }
-
-    let mut out: [[f32; 2]; 2] = std::array::from_fn(|r| {
-        std::array::from_fn(|t| {
-            ((acc[r][t][0] + acc[r][t][2]) + (acc[r][t][1] + acc[r][t][3])).reduce_sum()
-        })
-    });
-
-    for (((&a, &b), &x0), &x1) in st0[vectorized..len]
-        .iter()
-        .zip(&st1[vectorized..len])
-        .zip(&vecs[0][vectorized..len])
-        .zip(&vecs[1][vectorized..len])
-    {
-        out[0][0] += a * x0;
-        out[0][1] += a * x1;
-        out[1][0] += b * x0;
-        out[1][1] += b * x1;
+    let mut dots = sums.map(|row| row.map(|[p, q, r, s]| ((p + r) + (q + s)).reduce_sum()));
+    for (i, (&x, &y)) in left.1.iter().zip(right.1).enumerate() {
+        for (col, input) in [a.1[i], b.1[i], c.1[i]].into_iter().enumerate() {
+            dots[0][col] += x * input;
+            dots[1][col] += y * input;
+        }
     }
-    out
+    dots
 }
 
-/// Computes `(dot(states[r], key_t), dot(states[r], query_t))` across eight state rows for up
-/// to 32 tokens, batching two state rows by two tokens over contiguous 16-float blocks and
-/// writing `[token][row]` slices. Results are bit-exact with `dot_pair_eight_rows`.
+/// Compute both state products for three tokens in two passes over the
+/// state rows. One or two trailing tokens use the ordinary paired kernel.
 #[inline]
 pub(super) fn dot_pair_eight_rows_token_major(
     states: [&[f32]; 8],
@@ -300,25 +269,27 @@ pub(super) fn dot_pair_eight_rows_token_major(
     let Some(neon) = fearless_simd::Level::baseline().as_neon() else {
         return false;
     };
-    let (chunks2, remainder) = tokens.as_chunks::<2>();
-    for (chunk_idx, chunk) in chunks2.iter().enumerate() {
-        let base_t = chunk_idx * 2;
-        let keys = [chunk[0].0, chunk[1].0];
-        let queries = [chunk[0].1, chunk[1].1];
-        for pair in 0..4 {
-            let r0 = pair * 2;
-            let out_k = dot_two_rows_two_tokens(neon, states[r0], states[r0 + 1], keys);
-            let out_q = dot_two_rows_two_tokens(neon, states[r0], states[r0 + 1], queries);
-            for t in 0..2 {
-                let token = base_t + t;
-                key_dots[token][r0] = out_k[0][t];
-                query_dots[token][r0] = out_q[0][t];
-                key_dots[token][r0 + 1] = out_k[1][t];
-                query_dots[token][r0 + 1] = out_q[1][t];
+    let (triples, remainder) = tokens.as_chunks::<3>();
+    for (chunk_idx, triple) in triples.iter().enumerate() {
+        let base = chunk_idx * 3;
+        let [(k0, q0), (k1, q1), (k2, q2)] = *triple;
+        for (pair, &rows) in states.as_chunks::<2>().0.iter().enumerate() {
+            let first = dot_two_rows_three_vectors(neon, rows, [k0, q0, k1]);
+            let second = dot_two_rows_three_vectors(neon, rows, [q1, k2, q2]);
+            for (offset, ([key0, query0, key1], [query1, key2, query2])) in
+                first.into_iter().zip(second).enumerate()
+            {
+                let row = pair * 2 + offset;
+                key_dots[base][row] = key0;
+                query_dots[base][row] = query0;
+                key_dots[base + 1][row] = key1;
+                query_dots[base + 1][row] = query1;
+                key_dots[base + 2][row] = key2;
+                query_dots[base + 2][row] = query2;
             }
         }
     }
-    let rem_base = chunks2.len() * 2;
+    let rem_base = triples.len() * 3;
     for (offset, &(first, second)) in remainder.iter().enumerate() {
         let token = rem_base + offset;
         let Some(pairs) = dot_pair_eight_rows(states, first, second) else {
@@ -2589,7 +2560,7 @@ mod pinned_gdn_neon_tokens_zero_ulp_tests {
                 .map(|(k, q)| (k.as_slice(), q.as_slice()))
                 .collect();
 
-            for count in [1_usize, 2, 3, 4, 5, 7, 13, 16, 29, 32] {
+            for count in [1_usize, 2, 3, 4, 5, 6, 7, 13, 15, 16, 17, 29, 30, 31, 32] {
                 let mut tok_major_k = [[f32::NAN; 8]; 32];
                 let mut tok_major_q = [[f32::NAN; 8]; 32];
                 assert!(dot_pair_eight_rows_token_major(
@@ -2598,6 +2569,13 @@ mod pinned_gdn_neon_tokens_zero_ulp_tests {
                     &mut tok_major_k,
                     &mut tok_major_q,
                 ));
+                assert!(
+                    tok_major_k[count..]
+                        .iter()
+                        .chain(&tok_major_q[count..])
+                        .flatten()
+                        .all(|value| value.is_nan())
+                );
 
                 for token in 0..count {
                     let single = dot_pair_eight_rows(states, &keys[token], &queries[token])

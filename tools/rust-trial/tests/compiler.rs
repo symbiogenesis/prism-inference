@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 
-use bonsai_rust_trial::{LogitsCache, SupportsLogitsView, with_logits};
+use bonsai_rust_trial::{LogitsCache, LogitsSource, SupportsLogitsView, with_logits};
 
 // Flow-sensitive lending: the first borrow escapes only on the occupied path.
 // https://blog.rust-lang.org/2026/08/04/enabling-polonius-alpha-on-nightly/
@@ -174,4 +174,31 @@ fn next_solver_normalizes_higher_ranked_logits_views() {
     let head: for<'a> fn(&'a [f32]) -> Option<f32> = first_logit;
     let mut pair = (cache, head);
     assert_eq!(pair.apply(5), Some(5.0));
+}
+
+// Next-gen trait solver: normalize the output to a slice for every reborrow.
+// Polonius lets only the matching row escape the loop, even after a miss.
+fn first_matching_logits<S>(source: &mut S, tokens: impl IntoIterator<Item = u16>) -> Option<&[f32]>
+where
+    S: ?Sized + for<'a> LogitsSource<Output<'a> = &'a [f32]>,
+{
+    for token in tokens {
+        let row = source.evaluate(token);
+        if row.first().is_some_and(|&first| first > 1.0) {
+            return Some(row);
+        }
+    }
+    None
+}
+
+#[test]
+fn next_solver_lends_the_first_matching_logits_without_copying() {
+    let mut cache = LogitsCache::new(2);
+    let storage = cache.evaluate(0).as_ptr();
+    let row = first_matching_logits(&mut cache, [0, 1, 2, 3]);
+    assert_eq!(row, Some([2.0, 2.5].as_slice()));
+    assert_eq!(row.map(<[f32]>::as_ptr), Some(storage));
+    assert_eq!(cache.refills(), 3);
+    assert_eq!(first_matching_logits(&mut cache, [1, 0]), None);
+    assert_eq!(cache.refills(), 5);
 }

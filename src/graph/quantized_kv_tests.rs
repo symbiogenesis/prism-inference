@@ -2134,6 +2134,43 @@ fn clone_packed_kv(src: &KvCache, truncate_tokens: Option<usize>) -> Result<KvCa
 
 #[cfg(feature = "parallel-rows")]
 #[test]
+fn packed_short_tiles_replay_the_first_failing_physical_head() -> Result<()> {
+    let width = 6 * HEAD_DIM;
+    let (keys, values) = seeded_kv_pair(KvCachePolicy::Rotated4, 1, 2, 2)?;
+    let mut queries = vec![input(width, 7)?; 2];
+    let mut projected = vec![input(2 * width, 5)?; 2];
+    // Across two subgroups the first gate fails in the earlier task,
+    // but the unsplit kernel checks every query before evaluating gates.
+    projected[0][HEAD_DIM] = f32::NAN;
+    queries[0][5 * HEAD_DIM] = f32::NAN;
+    let run = |workers| -> Result<String> {
+        let mut output = vec![vec![0.0; width]; 2];
+        let err = attend_tile(
+            &keys,
+            &values,
+            &queries,
+            &projected,
+            &mut output,
+            &mut [0.0; 4],
+            0,
+            6,
+            0.0625,
+            super::super::Arithmetic::PinnedSwift,
+            &RowParallelism::new(workers)?,
+        )
+        .err()
+        .ok_or_else(|| invalid("expected rejected attention"))?;
+        assert!(output.iter().all(Vec::is_empty));
+        Ok(err.to_string())
+    };
+    let reference = run(1)?;
+    assert_eq!(run(2)?, reference);
+    assert_eq!(run(3)?, reference);
+    Ok(())
+}
+
+#[cfg(feature = "parallel-rows")]
+#[test]
 fn packed_short_tiles_use_idle_workers_without_growing_score_storage() -> Result<()> {
     let base = 63;
     let width = 24 * HEAD_DIM;

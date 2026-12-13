@@ -2119,7 +2119,24 @@ pub(super) fn attend_tile_with_scratch(
                 .iter_mut()
                 .filter_map(|task| task.as_mut().and_then(|t| t.error.take()))
                 .min_by_key(|(tok, kh, _)| (*tok, *kh));
-            if let Some((_, _, err)) = earliest {
+            if let Some((token, group, err)) = earliest {
+                if splits > 1 {
+                    // A later query can fail before an earlier gate in the
+                    // original six-head order. Replay only the failing token
+                    // and physical head after joining. The split workers
+                    // together reserved six rows per KV item and token.
+                    let full = TileContext {
+                        heads_per_task: heads_per_kv,
+                        ..ctx
+                    };
+                    let output = &mut tile_scratch.kv_major_outputs[..6 * HEAD_DIM];
+                    let replay_scores = &mut tile_scratch.worker_scores;
+                    if let Err((_, _, original)) =
+                        full.run_single_kv::<6>(token, group / splits, output, replay_scores)
+                    {
+                        return Err(original);
+                    }
+                }
                 return Err(err);
             }
 

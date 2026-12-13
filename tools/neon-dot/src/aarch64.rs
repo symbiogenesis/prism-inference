@@ -4584,71 +4584,21 @@ fn dot_scaled_8x_tokens_i8mm<const FUSED: bool>(
     }
 }
 
+// A singleton prompt tail has the same dot and scale contract as decode.
+// Publish the completed row values only after the decode kernel succeeds.
+#[inline]
+fn singleton_columns(column: [f32; 8]) -> [[f32; 8]; 8] {
+    column.map(|value| [value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+}
+
 #[target_feature(enable = "neon,dotprod")]
 fn dot_scaled_8x_1_dotprod<const FUSED: bool>(
     rows: [&[u8]; 8],
     activation: &[super::Pq2Activation],
     out: &mut [[f32; 8]; 8],
 ) -> Option<()> {
-    use core::arch::aarch64::{vaddq_f32, vcvtq_f32_s32, vdupq_n_f32, vfmaq_f32, vmulq_f32};
-    let mask = vdupq_n_u8(3);
-    let row_chunks = rows.map(|row| row.as_chunks::<34>().0);
-    let mut sum_lo = vdupq_n_f32(0.0);
-    let mut sum_hi = vdupq_n_f32(0.0);
-    for (block_idx, act) in activation.iter().enumerate() {
-        let blocks: [&[u8; 34]; 8] = std::array::from_fn(|r| &row_chunks[r][block_idx]);
-        let [scales_lo_arr, scales_hi_arr] = widen_row_scales_f16(&blocks)?;
-        let act_scale = vdupq_n_f32(act.scale);
-        let d_lo = vmulq_f32(load_f32x4_neon(&scales_lo_arr), act_scale);
-        let d_hi = vmulq_f32(load_f32x4_neon(&scales_hi_arr), act_scale);
-        let mut acc = [vdupq_n_s32(0); 8];
-        for (half, values) in act.values.as_chunks::<64>().0.iter().enumerate() {
-            let planes = values.as_chunks::<16>().0;
-            let p0 = load_s8x16(&planes[0]);
-            let p1 = load_s8x16(&planes[1]);
-            let p2 = load_s8x16(&planes[2]);
-            let p3 = load_s8x16(&planes[3]);
-            for (r, acc_slot) in acc.iter_mut().enumerate() {
-                let [_, _, ref packed @ ..] = *blocks[r];
-                let bytes = &packed.as_chunks::<16>().0[half];
-                *acc_slot = pq2_half_unsigned_sdot_masked(
-                    *acc_slot,
-                    load_u8x16(bytes),
-                    p0,
-                    p1,
-                    p2,
-                    p3,
-                    mask,
-                );
-            }
-        }
-        let correction = vdupq_n_s32(act.sum);
-        let dot_lo = vcvtq_f32_s32(vsubq_s32(
-            reduce4_s32x4_addp(acc[0], acc[1], acc[2], acc[3]),
-            correction,
-        ));
-        let dot_hi = vcvtq_f32_s32(vsubq_s32(
-            reduce4_s32x4_addp(acc[4], acc[5], acc[6], acc[7]),
-            correction,
-        ));
-        if FUSED {
-            sum_lo = vfmaq_f32(sum_lo, d_lo, dot_lo);
-            sum_hi = vfmaq_f32(sum_hi, d_hi, dot_hi);
-        } else {
-            sum_lo = vaddq_f32(sum_lo, vmulq_f32(d_lo, dot_lo));
-            sum_hi = vaddq_f32(sum_hi, vmulq_f32(d_hi, dot_hi));
-        }
-    }
-    *out = [[0.0_f32; 8]; 8];
-    let mut lo_arr = [0.0_f32; 4];
-    let mut hi_arr = [0.0_f32; 4];
-    store_f32x4_neon(sum_lo, &mut lo_arr);
-    store_f32x4_neon(sum_hi, &mut hi_arr);
-    for r in 0..4 {
-        out[r][0] = lo_arr[r];
-        out[r + 4][0] = hi_arr[r];
-    }
-    out.iter().flatten().all(|v| v.is_finite()).then_some(())
+    *out = singleton_columns(pq2_scaled_8rows_asm::<FUSED>(rows, activation)?);
+    Some(())
 }
 
 #[inline]
@@ -8941,11 +8891,7 @@ fn ptq1_scaled_8x_tokens_i8mm<const PINNED: bool, A: super::Q8ActivationView>(
     out: &mut [[f32; 8]; 8],
 ) -> Option<()> {
     if tokens.len() == 1 {
-        let col = ptq1_scaled_rows_dotprod::<8, PINNED, A>(rows, tokens[0])?;
-        *out = [[0.0_f32; 8]; 8];
-        for (dst, &val) in out.iter_mut().zip(col.iter()) {
-            dst[0] = val;
-        }
+        *out = singleton_columns(ptq1_scaled_rows_dotprod::<8, PINNED, A>(rows, tokens[0])?);
         return Some(());
     }
     if PINNED {
@@ -8979,11 +8925,7 @@ fn ptq1_scaled_8x_tokens_dotprod<const PINNED: bool, A: super::Q8ActivationView>
     out: &mut [[f32; 8]; 8],
 ) -> Option<()> {
     if tokens.len() == 1 {
-        let col = ptq1_scaled_rows_dotprod::<8, PINNED, A>(rows, tokens[0])?;
-        *out = [[0.0_f32; 8]; 8];
-        for (dst, &val) in out.iter_mut().zip(col.iter()) {
-            dst[0] = val;
-        }
+        *out = singleton_columns(ptq1_scaled_rows_dotprod::<8, PINNED, A>(rows, tokens[0])?);
         return Some(());
     }
     if PINNED {
@@ -10400,7 +10342,10 @@ fn q8_0_scaled_8x_tokens_dotprod<A: super::Q8ActivationView>(
     out: &mut [[f32; 8]; 8],
 ) -> Option<()> {
     match tokens.len() {
-        1 => q8_0_scaled_8x_n_dotprod::<1, A>(rows, tokens, out),
+        1 => {
+            *out = singleton_columns(q8_0_octets_sdot(rows, tokens[0])?);
+            Some(())
+        }
         2 => q8_0_scaled_8x_n_dotprod::<2, A>(rows, tokens, out),
         3 => q8_0_scaled_8x_n_dotprod::<3, A>(rows, tokens, out),
         4 => q8_0_scaled_8x_n_dotprod::<4, A>(rows, tokens, out),

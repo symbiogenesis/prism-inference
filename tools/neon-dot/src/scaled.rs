@@ -2093,6 +2093,35 @@ mod tests {
     }
 
     #[test]
+    fn x1_pq2_8x_tokens_panels_singleton_rejects_overflow_before_publication() {
+        let Some(cap) = crate::Pq2Dotprod::detect() else {
+            return;
+        };
+        let mut rows = [[0_u8; 34 * 3]; 8];
+        rows[7][68..70].copy_from_slice(&0x3c00_u16.to_le_bytes());
+        let views = rows.each_ref().map(<[u8; 34 * 3]>::as_slice);
+        let token: [Pq2Activation; 3] = std::array::from_fn(|k| Pq2Activation {
+            scale: if k == 2 { f32::MAX } else { 0.5 },
+            values: [127; 128],
+            sum: 128 * 127,
+        });
+        let mut out = [[42.5_f32; 8]; 8];
+        assert!(
+            cap.dot_scaled_8x_tokens_with_panels::<true>(views, &[&token], &[], &mut out,)
+                .is_none()
+        );
+        assert!(
+            cap.dot_scaled_8x_tokens_with_panels::<false>(views, &[&token], &[], &mut out,)
+                .is_none()
+        );
+        assert!(
+            out.iter()
+                .flatten()
+                .all(|v| v.to_bits() == 42.5_f32.to_bits())
+        );
+    }
+
+    #[test]
     fn x1_pq2_8x_tokens_panels_reject_bad_inputs() {
         #[cfg(target_arch = "aarch64")]
         let Some(detected) = crate::Pq2Dotprod::detect() else {

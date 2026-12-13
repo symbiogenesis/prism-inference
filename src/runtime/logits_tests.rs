@@ -2,6 +2,30 @@
 
 use super::*;
 
+#[test]
+fn logits_witness_distinguishes_unique_recycled_and_fresh_rows() {
+    let mut logits = Arc::new(vec![1.0; 8]);
+    let mut pool = vec![Vec::with_capacity(8)];
+    let unique = logits.as_ptr();
+    let recycled = pool[0].as_ptr();
+    let (row, detached) = mutable_logits_with_scratch(&mut logits, || pool.pop());
+    assert_eq!(row.as_ptr(), unique);
+    assert_eq!(detached, None);
+    assert_eq!(pool.len(), 1);
+
+    let snapshot = Arc::clone(&logits);
+    let (row, detached) = mutable_logits_with_scratch(&mut logits, || pool.pop());
+    assert_eq!(row.as_ptr(), recycled);
+    assert_eq!(detached, None);
+    assert!(pool.is_empty());
+    assert_eq!(snapshot.as_ptr(), unique);
+
+    let snapshot = Arc::clone(&logits);
+    let (row, detached) = mutable_logits_with_scratch(&mut logits, || pool.pop());
+    assert_eq!(row.capacity(), 0);
+    assert_eq!(detached, Some(snapshot.capacity()));
+}
+
 #[derive(Clone, Copy)]
 enum Failure {
     None,

@@ -310,6 +310,18 @@ pub struct ReallocationWitness {
     pub reused_preparations: u64,
 }
 
+impl ReallocationWitness {
+    fn record_logits(&mut self, before: usize, after: usize, detached: Option<usize>) {
+        if after > 0 && detached == Some(after) {
+            self.same_size_reallocations = self.same_size_reallocations.saturating_add(1);
+        } else if after > before {
+            self.growth_reallocations = self.growth_reallocations.saturating_add(1);
+        } else if after > 0 {
+            self.reused_preparations = self.reused_preparations.saturating_add(1);
+        }
+    }
+}
+
 /// Cumulative prefix-cache reuse, miss, and utility-driven eviction counters for [`Runtime`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PrefixCacheStats {
@@ -2313,10 +2325,8 @@ impl<D: Decoder> Runtime<D> {
                 .growth_reallocations
                 .saturating_add(1);
         }
-        let shared = Arc::strong_count(&self.logits) > 1;
-        let reused_from_pool = shared && !self.batch_logits.is_empty();
-        let prev_logits_cap = self.logits.capacity();
-        let output = mutable_logits_with_scratch(&mut self.logits, &mut self.batch_logits);
+        let (output, detached) =
+            mutable_logits_with_scratch(&mut self.logits, || self.batch_logits.pop());
         let output_cap_before = output.capacity();
         if let Err(error) = check() {
             output.clear();
@@ -2341,24 +2351,8 @@ impl<D: Decoder> Runtime<D> {
                 }
                 check()
             });
-        let output_cap_after = output.capacity();
-        if shared && !reused_from_pool && prev_logits_cap > 0 && output_cap_after == prev_logits_cap
-        {
-            self.reallocation_witness.same_size_reallocations = self
-                .reallocation_witness
-                .same_size_reallocations
-                .saturating_add(1);
-        } else if output_cap_after > output_cap_before {
-            self.reallocation_witness.growth_reallocations = self
-                .reallocation_witness
-                .growth_reallocations
-                .saturating_add(1);
-        } else if output_cap_after > 0 {
-            self.reallocation_witness.reused_preparations = self
-                .reallocation_witness
-                .reused_preparations
-                .saturating_add(1);
-        }
+        self.reallocation_witness
+            .record_logits(output_cap_before, output.capacity(), detached);
         if let Err(error) = result {
             output.clear();
             return Err(error);
@@ -2463,10 +2457,8 @@ impl<D: Decoder> Runtime<D> {
         }
         self.media_spans.try_reserve(1)?;
         if want_logits {
-            let shared = Arc::strong_count(&self.logits) > 1;
-            let reused_from_pool = shared && !self.batch_logits.is_empty();
-            let prev_logits_cap = self.logits.capacity();
-            let output = mutable_logits_with_scratch(&mut self.logits, &mut self.batch_logits);
+            let (output, detached) =
+                mutable_logits_with_scratch(&mut self.logits, || self.batch_logits.pop());
             let output_cap_before = output.capacity();
             output.clear();
             check()?;
@@ -2489,27 +2481,8 @@ impl<D: Decoder> Runtime<D> {
                     }
                     check()
                 });
-            let output_cap_after = output.capacity();
-            if shared
-                && !reused_from_pool
-                && prev_logits_cap > 0
-                && output_cap_after == prev_logits_cap
-            {
-                self.reallocation_witness.same_size_reallocations = self
-                    .reallocation_witness
-                    .same_size_reallocations
-                    .saturating_add(1);
-            } else if output_cap_after > output_cap_before {
-                self.reallocation_witness.growth_reallocations = self
-                    .reallocation_witness
-                    .growth_reallocations
-                    .saturating_add(1);
-            } else if output_cap_after > 0 {
-                self.reallocation_witness.reused_preparations = self
-                    .reallocation_witness
-                    .reused_preparations
-                    .saturating_add(1);
-            }
+            self.reallocation_witness
+                .record_logits(output_cap_before, output.capacity(), detached);
             if let Err(error) = result {
                 output.clear();
                 return Err(error);
@@ -3652,27 +3625,23 @@ fn check_deadline(
     Ok(())
 }
 
-// A snapshot owns only an immutable Arc. Before writing a new distribution,
-// detach shared output without cloning values that will immediately be cleared.
-// The fresh allocation then remains unique and reusable across decoder steps.
-fn mutable_logits_with_scratch<'a>(
-    logits: &'a mut Arc<Vec<f32>>,
-    scratch: &mut Vec<Vec<f32>>,
-) -> &'a mut Vec<f32> {
+// Polonius lends a unique row immediately. Only the detach path needs to
+// consult the scratch pool or remember a capacity for the allocation witness.
+fn mutable_logits_with_scratch(
+    logits: &mut Arc<Vec<f32>>,
+    scratch: impl FnOnce() -> Option<Vec<f32>>,
+) -> (&mut Vec<f32>, Option<usize>) {
     if let Some(values) = Arc::get_mut(logits) {
-        return values;
+        return (values, None);
     }
-    let next = scratch.pop().unwrap_or_default();
-    *logits = Arc::new(next);
-    Arc::make_mut(logits)
+    let next = scratch();
+    let detached = next.is_none().then(|| logits.capacity());
+    *logits = Arc::new(next.unwrap_or_default());
+    (Arc::make_mut(logits), detached)
 }
 
 fn mutable_logits(logits: &mut Arc<Vec<f32>>) -> &mut Vec<f32> {
-    if let Some(values) = Arc::get_mut(logits) {
-        return values;
-    }
-    *logits = Arc::new(Vec::new());
-    Arc::make_mut(logits)
+    mutable_logits_with_scratch(logits, || None).0
 }
 
 fn try_copy_slice<T: Copy>(source: &[T]) -> Result<Vec<T>> {

@@ -3858,7 +3858,12 @@ mod tests {
         // integer. Its representation is unique, even for noncanonical bytes,
         // and every intermediate integer is exactly representable in f32.
         let mut values = [0_i8; 128];
-        for (chunk, power) in values.chunks_exact_mut(16).zip([1, 3, 9, 27, 81]) {
+        for (chunk, power) in values
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip([1, 3, 9, 27, 81])
+        {
             chunk[0] = power;
         }
         let activations = [Ptq1CompactActivation::new([1.0; 4], values)];

@@ -673,26 +673,26 @@ pub(super) fn q8k_block<const PINNED: bool>(
         let v1 = f32x4::from_slice(neon, &subs[1]);
         let v2 = f32x4::from_slice(neon, &subs[2]);
         let v3 = f32x4::from_slice(neon, &subs[3]);
-        let (r0, r1, r2, r3) = if PINNED {
-            (
+        let rounded = if PINNED {
+            [
                 iscale.mul_add(v0, magic),
                 iscale.mul_add(v1, magic),
                 iscale.mul_add(v2, magic),
                 iscale.mul_add(v3, magic),
-            )
+            ]
         } else {
-            (
+            [
                 (v0 * iscale) + magic,
                 (v1 * iscale) + magic,
                 (v2 * iscale) + magic,
                 (v3 * iscale) + magic,
-            )
+            ]
         };
         // Around 12_582_912.0 (0x4b40_0000) the binary32 spacing is one.
         // For a rounded code k, the raw bits are 0x4b40_0000 + k. The low
         // halfword and byte already hold the signed code. Keep the full
         // words for a block-wide range check before publishing any bytes.
-        let words = [r0, r1, r2, r3].map(|v| v.bitcast::<i32x4<Neon>>());
+        let words = rounded.map(Bytes::bitcast::<i32x4<Neon>>);
         for (lane, word) in words.into_iter().enumerate() {
             minima[lane] = minima[lane].min(word);
             maxima[lane] = maxima[lane].max(word);

@@ -3925,10 +3925,10 @@ fn pq2_scale_panel<const FUSED: bool>(
     sums: &mut [core::arch::aarch64::float32x4_t; 2],
     dots: [int32x4_t; 2],
     rows: [core::arch::aarch64::float32x4_t; 2],
-    scales: &[f32; 2],
+    scales: [f32; 2],
 ) {
     use core::arch::aarch64::{vcvtq_f32_s32, vmulq_f32};
-    let tokens = load_f32x2_dup_neon(scales);
+    let tokens = load_f32x2_dup_neon(&scales);
     for ((sum, dot), row) in sums.iter_mut().zip(dots).zip(rows) {
         *sum = f32x4_scale_step::<FUSED>(*sum, vmulq_f32(tokens, row), vcvtq_f32_s32(dot));
     }
@@ -3987,10 +3987,10 @@ fn dot_scaled_8x8_stream_panels_i8mm<const FUSED: bool, const PAIRS: usize, cons
             let scales = vcvt_f32_f16(vreinterpret_f16_u16(bits));
             let paired = [vzip1q_f32(scales, scales), vzip2q_f32(scales, scales)];
             for ((acc, dot), panel) in sums.iter_mut().zip(dots).zip(active) {
-                pq2_scale_panel::<FUSED>(acc, dot, paired, &panel.scales);
+                pq2_scale_panel::<FUSED>(acc, dot, paired, panel.scales);
             }
             if HAS_ODD {
-                pq2_scale_panel::<FUSED>(&mut odd_sums, odd_dots, paired, &[tail[k].scale, 0.0]);
+                pq2_scale_panel::<FUSED>(&mut odd_sums, odd_dots, paired, [tail[k].scale, 0.0]);
             }
         }
         if !projection_quads_finite(sums.as_flattened())

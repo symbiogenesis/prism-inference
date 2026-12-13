@@ -3612,6 +3612,67 @@ mod tests {
     }
 
     #[test]
+    fn x1_q8_0_scaled_rows_follow_each_activation_view_and_share_octets() {
+        use super::{Q8ActivationBlock, Q8ActivationView};
+        use std::cell::Cell;
+
+        struct AlternatingView {
+            blocks: [Q8ActivationBlock; 2],
+            index: usize,
+            reads: Cell<usize>,
+        }
+
+        impl Q8ActivationView for AlternatingView {
+            fn scale(&self) -> f32 {
+                self.blocks[self.index].scale
+            }
+
+            fn values(&self) -> &[i8; 32] {
+                self.reads.set(self.reads.get() + 1);
+                &self.blocks[self.index].values
+            }
+
+            fn scale_ref(&self) -> Option<&f32> {
+                Some(&self.blocks[self.index].scale)
+            }
+        }
+
+        let (weights, acts) = sample_q8_0_rows16_fixture(17, 53);
+        let rows = weights.each_ref().map(Vec::as_slice);
+        let views: Vec<_> = acts
+            .iter()
+            .enumerate()
+            .map(|(k, &block)| {
+                let mut blocks = [Q8ActivationBlock {
+                    scale: f32::NAN,
+                    values: [0; 32],
+                }; 2];
+                blocks[k % 2] = block;
+                AlternatingView {
+                    blocks,
+                    index: k % 2,
+                    reads: Cell::new(0),
+                }
+            })
+            .collect();
+        let expected = super::portable_q8_0_rows_validated(rows, &acts);
+        assert!(expected.is_some());
+        assert_eq!(
+            crate::dot_q8_0_scaled_rows_view(rows, &views).map(|v| v.map(f32::to_bits)),
+            expected.map(|v| v.map(f32::to_bits))
+        );
+        #[cfg(target_arch = "aarch64")]
+        if crate::has_dotprod() {
+            assert!(views.iter().all(|view| view.reads.get() == 1));
+        }
+        let first: [&[u8]; 8] = std::array::from_fn(|r| rows[r]);
+        assert_eq!(
+            crate::dot_q8_0_scaled_rows_view(first, &views).map(|v| v.map(f32::to_bits)),
+            super::portable_q8_0_rows_validated(first, &acts).map(|v| v.map(f32::to_bits))
+        );
+    }
+
+    #[test]
     fn x1_q8_0_scaled_rows_unaligned_half_lanes_reject_late_nonfinite() {
         let (mut rows, acts) = sample_q8_0_rows16_fixture(7, 31);
         for row in &mut rows {

@@ -2,7 +2,9 @@
 
 This dependency-free crate compares stable 1.99.1 with the nightly pinned in
 [configuration](../../config/rust-nightly-trial.json). The workspace nightly enables
-Polonius Alpha and the next trait solver; stable is the probe control.
+Polonius Alpha and the next trait solver. Stable is the probe control.
+The trial checks that the configured ARM64 nightly matches the
+[workspace pin](../../rust-toolchain.toml) before creating evidence.
 
 ## Borrowing fixtures
 
@@ -12,6 +14,10 @@ on changed tokens/invalidation. Its token-only key is a fixture, not a productio
 decoder-state key. `maximum_logit` releases the view before reevaluation;
 `with_logits` permits borrowed inputs and consumers returning a valid view.
 `SupportsLogitsView` exercises higher-ranked associated-view normalization.
+
+The [Cargo compiler tests](tests/compiler.rs) also combine the two analyses.
+A loop skips unmatched logits and returns the first matching slice from reusable
+storage. The test checks its address and refill count on hits and misses.
 
 The regressions compare independent numerical output, cache hits, invalidation,
 empty vocabulary and stable storage address/capacity. They establish ownership and
@@ -42,7 +48,7 @@ Supply a fresh absolute evidence directory outside Git:
 ./tests/Test-RustNightly.ps1 -Mode Probe -ProbeCase Polonius -EvidenceDirectory C:/absolute/temp/rust-trial-evidence
 ```
 
-`-Mode Compatibility -PackageGroup Runtime` or `Broker` selects formatting and
+`-Mode Compatibility -PackageGroup Runtime` selects runtime packages for formatting and
 Release Clippy/documentation; the default selects all packages. Full correctness
 and the complete compiler matrix require hosted `-FullTests`.
 [Source checks](../../.github/workflows/source-checks.yml) requires successful

@@ -122,6 +122,13 @@ Member/token order, arithmetic and lifetime operation charges remain unchanged.
 Failure or nonfinite output clears the complete tile and closes admission.
 Transient/custom submitters retain their declared scalar capabilities.
 
+Decode and singleton prefill also combine consecutive resident weight tiles
+with equal input widths. A narrow column tail ends the current packet. The
+executor reuses the caller's provisional output allocation, validates padding
+and accumulates partial results in the original row and column order. Ten
+padded partial outputs use at most the existing packed-weight and partial-output
+reservation after packing scratch has been released.
+
 These are ordered `N=1` projections, not true multi-token matrix multiplication.
 See the [native packet contract](../hexagon-native/README.md#resident-weights-and-fused-packets)
 for supported chains, command/resource bounds and publication rules.

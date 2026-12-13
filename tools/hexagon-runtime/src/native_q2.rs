@@ -1090,10 +1090,6 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep resident cache lookup, pre-warmed first-hit evaluation and fallback tiling auditable together."
-    )]
     fn project_f32_inner(
         &mut self,
         tensor: &Tensor,
@@ -1154,66 +1150,143 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                 output,
             );
         }
-        let mut pending = try_filled_vec(rows, 0.0_f32)?;
-        let mut chunk_output = try_filled_vec(max_mapped_rows, 0.0_f32)?;
-        let mut operation = 0;
-        for row_start in (0..rows).step_by(self.maximum_rows) {
-            let active_rows = (rows - row_start).min(self.maximum_rows);
-            let mapped_rows = active_rows.next_multiple_of(32);
+        // This output remains provisional until the public wrapper succeeds.
+        // Reuse the caller's allocation instead of replacing it every decode.
+        output.clear();
+        output
+            .try_reserve(rows)
+            .map_err(|_| invalid("native Q2 output allocation failed"))?;
+        output.resize(rows, 0.0);
+        if let Some(index) = resident {
+            // The ten padded partials use the existing weight-plus-output
+            // reservation only after retiring both possible packing buffers.
+            drop(weights);
+            self.scratch_weights = Vec::new();
+            self.project_resident_decode_tiles(index, activation, output)?;
+        } else {
+            self.project_transient_decode_tiles(tensor, activation, output, &mut weights)?;
+        }
+        self.statistics.projections_completed =
+            self.statistics.projections_completed.saturating_add(1);
+        Ok(())
+    }
+
+    fn project_resident_decode_tiles(
+        &mut self,
+        index: usize,
+        activation: &[f32],
+        output: &mut [f32],
+    ) -> Result<()> {
+        let cache = self
+            .residency
+            .as_ref()
+            .ok_or_else(|| invalid("native Q2 resident cache is unavailable"))?;
+        let first = cache.projections[index].first_handle;
+        let col_tiles = activation.len().div_ceil(self.maximum_columns);
+        let row_tiles = output.len().div_ceil(self.maximum_rows);
+        let operations = col_tiles * row_tiles;
+        // Preparation checked this product and appended exactly one handle
+        // per tile in row-major order, including the padded final row tile.
+        let handles = &cache.handles[first..first + operations];
+        let limit = resident_batch_limit(self.submitter.maximum_resident_token_batch());
+        let stride = output.len().min(self.maximum_rows).next_multiple_of(32);
+        let mut scratch = try_filled_vec(stride * limit.min(operations), f32::NAN)?;
+        let mut start = 0;
+        while start < operations {
+            // The packet ABI requires one K. Stop at a narrow column tail,
+            // allowing different row counts and shared activation slices.
+            let candidates = &handles[start..(start + limit).min(operations)];
+            let same_width = candidates
+                .iter()
+                .take_while(|handle| handle.columns() == candidates[0].columns())
+                .count();
+            let count = packet_size(limit, same_width);
+            let packet = &candidates[..count];
+            let mut slots = <[&mut [f32]; 10]>::default();
+            for ((slot, partial), handle) in slots
+                .iter_mut()
+                .zip(scratch.chunks_exact_mut(stride))
+                .zip(packet)
+            {
+                *slot = &mut partial[..handle.rows()];
+                slot.fill(f32::NAN);
+            }
+            let attempts = u64::try_from(count)?;
+            self.statistics.operations_attempted = self
+                .statistics
+                .operations_attempted
+                .saturating_add(attempts);
+            self.queue_writes_attempted = self.queue_writes_attempted.saturating_add(1);
+            submit_multi_packet(
+                &mut self.submitter,
+                |lane| &packet[lane],
+                |lane| {
+                    let column = ((start + lane) % col_tiles) * self.maximum_columns;
+                    &activation[column..column + packet[lane].columns()]
+                },
+                &mut slots[..count],
+            )?;
+            for (lane, partial) in slots[..count].iter().enumerate() {
+                let row = ((start + lane) / col_tiles) * self.maximum_rows;
+                let end = (row + self.maximum_rows).min(output.len());
+                accumulate_tile_output(&mut output[row..end], partial)?;
+            }
+            self.statistics.operations_completed = self
+                .statistics
+                .operations_completed
+                .saturating_add(attempts);
+            self.queue_writes_completed = self.queue_writes_completed.saturating_add(1);
+            start += count;
+        }
+        Ok(())
+    }
+
+    fn project_transient_decode_tiles(
+        &mut self,
+        tensor: &Tensor,
+        activation: &[f32],
+        output: &mut [f32],
+        weights: &mut [u8],
+    ) -> Result<()> {
+        let max_mapped_rows = output.len().min(self.maximum_rows).next_multiple_of(32);
+        let mut chunk_output = try_filled_vec(max_mapped_rows, f32::NAN)?;
+        for (row_tile, destination) in output.chunks_mut(self.maximum_rows).enumerate() {
+            let mapped_rows = destination.len().next_multiple_of(32);
             let out_slice = &mut chunk_output[..mapped_rows];
-            for col_start in (0..columns).step_by(self.maximum_columns) {
-                let active_cols = (columns - col_start).min(self.maximum_columns);
-                let act_slice = &activation[col_start..col_start + active_cols];
+            for (col_tile, act_slice) in activation.chunks(self.maximum_columns).enumerate() {
                 out_slice.fill(f32::NAN);
                 self.statistics.operations_attempted =
                     self.statistics.operations_attempted.saturating_add(1);
                 self.queue_writes_attempted = self.queue_writes_attempted.saturating_add(1);
-                if let Some(index) = resident {
-                    let cache = self
-                        .residency
-                        .as_ref()
-                        .ok_or_else(|| invalid("native Q2 resident cache is unavailable"))?;
-                    let handle = &cache.handles[cache.projections[index].first_handle + operation];
-                    self.submitter
-                        .submit_resident(handle, act_slice, out_slice)?;
-                } else {
-                    let chunk_blocks = active_cols / 128;
-                    let geom = ChunkGeometry {
-                        kind: tensor.kind,
-                        total_blocks: columns / 128,
-                        row_start,
-                        active_rows,
-                        block_start: col_start / 128,
-                        chunk_blocks,
-                    };
-                    let chunk_weights = &mut weights[..mapped_rows * 36 * chunk_blocks];
-                    pack_native_chunk(
-                        &tensor.data,
-                        geom,
-                        chunk_weights,
-                        self.row_parallelism.as_ref(),
-                    )?;
-                    self.submitter.submit(
-                        active_cols,
-                        mapped_rows,
-                        chunk_weights,
-                        act_slice,
-                        out_slice,
-                    )?;
-                }
-                operation += 1;
-                accumulate_tile_output(
-                    &mut pending[row_start..row_start + active_rows],
+                let chunk_blocks = act_slice.len() / 128;
+                let geom = ChunkGeometry {
+                    kind: tensor.kind,
+                    total_blocks: activation.len() / 128,
+                    row_start: row_tile * self.maximum_rows,
+                    active_rows: destination.len(),
+                    block_start: col_tile * self.maximum_columns / 128,
+                    chunk_blocks,
+                };
+                let chunk_weights = &mut weights[..mapped_rows * 36 * chunk_blocks];
+                pack_native_chunk(
+                    &tensor.data,
+                    geom,
+                    chunk_weights,
+                    self.row_parallelism.as_ref(),
+                )?;
+                self.submitter.submit(
+                    act_slice.len(),
+                    mapped_rows,
+                    chunk_weights,
+                    act_slice,
                     out_slice,
                 )?;
+                accumulate_tile_output(destination, out_slice)?;
                 self.statistics.operations_completed =
                     self.statistics.operations_completed.saturating_add(1);
                 self.queue_writes_completed = self.queue_writes_completed.saturating_add(1);
             }
         }
-        self.statistics.projections_completed =
-            self.statistics.projections_completed.saturating_add(1);
-        *output = pending;
         Ok(())
     }
 
@@ -1414,6 +1487,9 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         }
         if activations.is_empty() {
             return Ok(());
+        }
+        if let ([activation], [output]) = (activations, &mut *outputs) {
+            return self.project_f32_inner(tensor, activation, output);
         }
         let Some(F32ProjectionBinding {
             columns,

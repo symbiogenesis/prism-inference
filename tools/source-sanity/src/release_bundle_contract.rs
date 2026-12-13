@@ -151,8 +151,9 @@ pub(super) fn verify(workflow: &str, manifest: &str) -> Result<(), String> {
     let (bundle, _) = remainder
         .split_once("\n  publish:\n")
         .ok_or("Missing publish job.")?;
-    if checks.contains("\n    needs:")
-        || bundle.contains("\n    needs:")
+    let waits_on_job = |section: &str| section.lines().any(|line| line.starts_with("    needs:"));
+    if waits_on_job(checks)
+        || waits_on_job(bundle)
         || checks.matches(" --expect-rust-test ").count() != 7
         || bundle.matches(" --expect-rust-test ").count() != 1
         || !bundle.contains(" --label bundle-ordering-control ")

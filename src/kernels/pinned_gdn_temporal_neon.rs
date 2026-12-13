@@ -32,17 +32,31 @@ impl<const BLOCKS: usize> PairWork for Pair<BLOCKS> {
     }
 }
 
-// Index whole blocks in the provisional rows. The four lanes now have
-// static extents and share the same block bounds for reads and writes.
-impl PairWork for [&mut [[[f32; 4]; 4]]; 2] {
+// Keep one 16-cell block per row across temporal steps. Only the other
+// blocks use the caller's provisional matrix as inter-token workspace.
+// The first key pass initializes every retained lane from committed rows.
+struct ProvisionalPair<'a> {
+    first: [Block; 2],
+    rows: [&'a mut [[[f32; 4]; 4]]; 2],
+}
+
+impl PairWork for ProvisionalPair<'_> {
     #[inline]
     fn read(&self, neon: Neon, row: usize, block: usize, lane: usize) -> f32x4<Neon> {
-        f32x4::from_slice(neon, &self[row][block][lane])
+        if block == 0 {
+            self.first[row][lane]
+        } else {
+            f32x4::from_slice(neon, &self.rows[row][block][lane])
+        }
     }
 
     #[inline]
     fn write(&mut self, row: usize, block: usize, lane: usize, value: f32x4<Neon>) {
-        value.store_slice(&mut self[row][block][lane]);
+        if block == 0 {
+            self.first[row][lane] = value;
+        } else {
+            value.store_slice(&mut self.rows[row][block][lane]);
+        }
     }
 }
 
@@ -115,15 +129,14 @@ fn advance_pair<const NEXT: bool, const CHECK_CELLS: bool, W: PairWork>(
     let mut next_sum = [[zero; 4]; 2];
     let scales = scales.map(|scale| f32x4::splat(neon, scale));
     let next_decay = f32x4::splat(neon, next.decay);
-    for (block, ((key, query), next_key)) in input
+    let mut blocks = input
         .key
         .as_chunks::<16>()
         .0
         .iter()
         .zip(input.query.as_chunks::<16>().0)
-        .zip(next.key.as_chunks::<16>().0)
-        .enumerate()
-    {
+        .zip(next.key.as_chunks::<16>().0);
+    let mut advance = |block: usize, key: &[f32; 16], query: &[f32; 16], next_key: &[f32; 16]| {
         for (lane, (key, query)) in key
             .as_chunks::<4>()
             .0
@@ -159,6 +172,15 @@ fn advance_pair<const NEXT: bool, const CHECK_CELLS: bool, W: PairWork>(
                 work.write(row, block, lane, stored);
             }
         }
+    };
+    // Peel the retained block so neither storage selection nor a first-block
+    // comparison is needed inside the remaining vector loop.
+    if !CHECK_CELLS {
+        let ((key, query), next_key) = blocks.next()?;
+        advance(0, key, query, next_key);
+    }
+    for (index, ((key, query), next_key)) in blocks.enumerate() {
+        advance(index + usize::from(!CHECK_CELLS), key, query, next_key);
     }
     // Provisional state and output are disposable. Accumulate all four
     // predicates, including query-only overflow that may disappear on the
@@ -202,8 +224,19 @@ pub(super) fn run_pair_provisional(
     row: usize,
     stage: impl FnMut(usize, [f32; 2]),
 ) -> bool {
-    let mut work = states.map(|state| state.as_chunks_mut::<4>().0.as_chunks_mut::<4>().0);
-    run_pair_work::<false, _>(neon, previous, &mut work, inputs, row, stage)
+    let mut work = ProvisionalPair {
+        first: [[f32x4::splat(neon, 0.0); 4]; 2],
+        rows: states.map(|state| state.as_chunks_mut::<4>().0.as_chunks_mut::<4>().0),
+    };
+    if !run_pair_work::<false, _>(neon, previous, &mut work, inputs, row, stage) {
+        return false;
+    }
+    for (first, dest) in work.first.into_iter().zip(work.rows) {
+        for (value, slot) in first.into_iter().zip(&mut dest[0]) {
+            value.store_slice(slot);
+        }
+    }
+    true
 }
 
 #[inline]

@@ -209,7 +209,7 @@ fn x1_provisional_temporal_gdn_tiles_match_independent_scalar_bits() -> Result<(
         previous[1] = f32::from_bits(1);
         previous[width + 1] = -f32::MIN_POSITIVE;
         let before = bits(&previous);
-        for count in [1, 3, 16, 64] {
+        for count in [1, 2, 3, 16, 64] {
             let key_rows = values(count * width);
             let mut query_rows = key_rows.clone();
             query_rows.reverse();
@@ -350,6 +350,7 @@ fn x1_provisional_temporal_gdn_remembers_transient_query_overflow() -> Result<()
         let zeros = vec![0.0; width];
         let mut query = zeros.clone();
         query[width - 1] = 2.0;
+        query[15] = 2.0;
         let token = ChunkTokenInput {
             key: &zeros,
             query: &zeros,
@@ -363,9 +364,9 @@ fn x1_provisional_temporal_gdn_remembers_transient_query_overflow() -> Result<()
 
         // Only the middle query overflows. Subsequent dots and the entire
         // final matrix are finite, so checking the last pass cannot catch it.
-        for row in [14, 15] {
+        for (row, column) in [(14, 15), (15, 15), (14, width - 1), (15, width - 1)] {
             let mut previous = vec![0.0; width * width];
-            previous[(row + 1) * width - 1] = f32::MAX;
+            previous[row * width + column] = f32::MAX;
             let mut state = vec![f32::NAN; previous.len()];
             let mut output = vec![f32::NAN; tokens.len() * width];
             if let Some(result) =

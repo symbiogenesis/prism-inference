@@ -421,17 +421,71 @@ impl ResidentCache {
     }
 }
 
-// Split one bounded owned scratch allocation into disjoint native destinations.
-fn token_outputs<const B: usize>(scratch: &mut [f32], rows: usize) -> [&mut [f32]; B] {
-    let mut tail = scratch;
-    std::array::from_fn(|_| {
-        let (output, rest) = std::mem::take(&mut tail).split_at_mut(rows);
-        tail = rest;
-        output
-    })
+// The original 8-op submitters only promise widths 1..=4 and 8. The
+// extended native capability explicitly adds 6 and 10. Never split a logical
+// queue attempt inside the submitter or call an unadvertised packet size.
+const fn resident_batch_limit(limit: usize) -> usize {
+    match limit {
+        2..=4 | 8 | 10 => limit,
+        _ => 1,
+    }
 }
 
-fn submit_sibling_packet<S: NativeQ2Submitter, const N: usize>(
+fn packet_size(limit: usize, remaining: usize) -> usize {
+    match (limit, remaining) {
+        (10, 10..) => 10,
+        (8 | 10, 8..) => 8,
+        (10, 6..) => 6,
+        _ => remaining.min(limit.min(4)),
+    }
+}
+
+// The caller either validates the complete packet or checks every value
+// (including padded rows) during ordered accumulation.
+fn submit_multi_packet<'a, S: NativeQ2Submitter>(
+    submitter: &mut S,
+    handle: impl Fn(usize) -> &'a NativeQ2WeightHandle,
+    input: impl Fn(usize) -> &'a [f32],
+    outputs: &mut [&mut [f32]],
+) -> Result<()> {
+    match outputs {
+        [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9] => submitter.submit_resident_multi10(
+            std::array::from_fn(handle),
+            std::array::from_fn(input),
+            [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9],
+        )?,
+        [o0, o1, o2, o3, o4, o5, o6, o7] => submitter.submit_resident_multi8(
+            std::array::from_fn(handle),
+            std::array::from_fn(input),
+            [o0, o1, o2, o3, o4, o5, o6, o7],
+        )?,
+        [o0, o1, o2, o3, o4, o5] => submitter.submit_resident_multi6(
+            std::array::from_fn(handle),
+            std::array::from_fn(input),
+            [o0, o1, o2, o3, o4, o5],
+        )?,
+        [a, b, c, d] => submitter.submit_resident_multi4(
+            std::array::from_fn(handle),
+            std::array::from_fn(input),
+            [a, b, c, d],
+        )?,
+        [a, b, c] => submitter.submit_resident_multi3(
+            std::array::from_fn(handle),
+            std::array::from_fn(input),
+            [a, b, c],
+        )?,
+        [a, b] => submitter.submit_resident_multi2(
+            std::array::from_fn(handle),
+            std::array::from_fn(input),
+            [a, b],
+        )?,
+        [a] => submitter.submit_resident(handle(0), input(0), a)?,
+        _ => return Err(invalid("invalid native Q2 resident packet size")),
+    }
+    Ok(())
+}
+
+fn submit_token_packet<S: NativeQ2Submitter, const N: usize>(
     submitter: &mut S,
     handles: [&NativeQ2WeightHandle; N],
     activations: &[Vec<f32>],
@@ -441,16 +495,6 @@ fn submit_sibling_packet<S: NativeQ2Submitter, const N: usize>(
     let handle = |lane: usize| handles[(start + lane) % N];
     let input = |lane: usize| activations[(start + lane) / N].as_slice();
     match outputs {
-        [o0, o1, o2, o3, o4, o5, o6, o7] => submitter.submit_resident_multi8(
-            std::array::from_fn(handle),
-            std::array::from_fn(input),
-            [o0, o1, o2, o3, o4, o5, o6, o7],
-        )?,
-        [a, b, c, d] => submitter.submit_resident_multi4(
-            std::array::from_fn(handle),
-            std::array::from_fn(input),
-            [a, b, c, d],
-        )?,
         [a, b, c] if N == 3 => {
             let destinations = [
                 (a.as_ptr(), a.len()),
@@ -460,61 +504,25 @@ fn submit_sibling_packet<S: NativeQ2Submitter, const N: usize>(
             submitter
                 .submit_resident_batch3_validated(std::array::from_fn(handle), input(0), [a, b, c])?
                 .validate_destinations(destinations)?;
-            return Ok(());
         }
-        [a, b] => {
+        [a, b] if N >= 2 => {
             let destinations = [(a.as_ptr(), a.len()), (b.as_ptr(), b.len())];
             submitter
                 .submit_resident_batch2_validated(std::array::from_fn(handle), input(0), [a, b])?
                 .validate_destinations(destinations)?;
-            return Ok(());
         }
         [a] => {
             let destination = (a.as_ptr(), a.len());
             submitter
                 .submit_resident_validated(handle(0), input(0), a)?
                 .validate_destinations([destination])?;
-            return Ok(());
         }
-        _ => return Err(invalid("invalid sibling token packet size")),
-    }
-    for output in outputs {
-        finite_slice(output)?;
-    }
-    Ok(())
-}
-
-fn submit_resident_token_tile<S: NativeQ2Submitter>(
-    submitter: &mut S,
-    handle: &NativeQ2WeightHandle,
-    activations: &[Vec<f32>],
-    columns: std::ops::Range<usize>,
-    scratch: &mut [f32],
-    rows: usize,
-) -> Result<()> {
-    match activations.len() {
-        8 => submitter.submit_resident_multi8(
-            [handle; 8],
-            std::array::from_fn(|token| &activations[token][columns.clone()]),
-            token_outputs::<8>(scratch, rows),
-        )?,
-        4 => submitter.submit_resident_multi4(
-            [handle; 4],
-            std::array::from_fn(|token| &activations[token][columns.clone()]),
-            token_outputs::<4>(scratch, rows),
-        )?,
-        3 => submitter.submit_resident_multi3(
-            [handle; 3],
-            std::array::from_fn(|token| &activations[token][columns.clone()]),
-            token_outputs::<3>(scratch, rows),
-        )?,
-        2 => submitter.submit_resident_multi2(
-            [handle; 2],
-            std::array::from_fn(|token| &activations[token][columns.clone()]),
-            token_outputs::<2>(scratch, rows),
-        )?,
-        1 => submitter.submit_resident(handle, &activations[0][columns], scratch)?,
-        _ => return Err(invalid("invalid native Q2 resident token batch")),
+        _ => {
+            submit_multi_packet(submitter, handle, input, outputs)?;
+            for output in outputs {
+                finite_slice(output)?;
+            }
+        }
     }
     Ok(())
 }
@@ -1388,7 +1396,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "Keep multi-token 4/3/2/1-op resident dispatch and fallback together."
+        reason = "Keep multi-token resident dispatch, counters and transient fallback together."
     )]
     fn project_f32_tokens_inner(
         &mut self,
@@ -1478,14 +1486,11 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             .as_ref()
             .ok_or_else(|| invalid("native Q2 resident cache is unavailable"))?;
         let handle = &cache.handles[cache.projections[resident_index].first_handle];
+        let batch_limit = resident_batch_limit(self.submitter.maximum_resident_token_batch());
         let mut rem_act = activations;
         let mut rem_out = outputs;
         while !rem_act.is_empty() {
-            let chunk_len = if rem_act.len() >= 8 {
-                8
-            } else {
-                rem_act.len().min(4)
-            };
+            let chunk_len = packet_size(batch_limit, rem_act.len());
             let (act_chunk, next_act) = rem_act.split_at(chunk_len);
             let (out_chunk, next_out) = rem_out.split_at_mut(chunk_len);
             rem_act = next_act;
@@ -1496,81 +1501,17 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                 .operations_attempted
                 .saturating_add(chunk_u64);
             self.queue_writes_attempted = self.queue_writes_attempted.saturating_add(1);
-            match out_chunk {
-                [o0, o1, o2, o3, o4, o5, o6, o7] => {
-                    self.submitter.submit_resident_multi8(
-                        [
-                            handle, handle, handle, handle, handle, handle, handle, handle,
-                        ],
-                        [
-                            act_chunk[0].as_slice(),
-                            act_chunk[1].as_slice(),
-                            act_chunk[2].as_slice(),
-                            act_chunk[3].as_slice(),
-                            act_chunk[4].as_slice(),
-                            act_chunk[5].as_slice(),
-                            act_chunk[6].as_slice(),
-                            act_chunk[7].as_slice(),
-                        ],
-                        [
-                            o0.as_mut_slice(),
-                            o1.as_mut_slice(),
-                            o2.as_mut_slice(),
-                            o3.as_mut_slice(),
-                            o4.as_mut_slice(),
-                            o5.as_mut_slice(),
-                            o6.as_mut_slice(),
-                            o7.as_mut_slice(),
-                        ],
-                    )?;
-                }
-                [o0, o1, o2, o3] => {
-                    self.submitter.submit_resident_multi4(
-                        [handle, handle, handle, handle],
-                        [
-                            act_chunk[0].as_slice(),
-                            act_chunk[1].as_slice(),
-                            act_chunk[2].as_slice(),
-                            act_chunk[3].as_slice(),
-                        ],
-                        [
-                            o0.as_mut_slice(),
-                            o1.as_mut_slice(),
-                            o2.as_mut_slice(),
-                            o3.as_mut_slice(),
-                        ],
-                    )?;
-                }
-                [o0, o1, o2] => {
-                    self.submitter.submit_resident_multi3(
-                        [handle, handle, handle],
-                        [
-                            act_chunk[0].as_slice(),
-                            act_chunk[1].as_slice(),
-                            act_chunk[2].as_slice(),
-                        ],
-                        [o0.as_mut_slice(), o1.as_mut_slice(), o2.as_mut_slice()],
-                    )?;
-                }
-                [o0, o1] => {
-                    self.submitter.submit_resident_multi2(
-                        [handle, handle],
-                        [act_chunk[0].as_slice(), act_chunk[1].as_slice()],
-                        [o0.as_mut_slice(), o1.as_mut_slice()],
-                    )?;
-                }
-                [o0] => {
-                    self.submitter.submit_resident(
-                        handle,
-                        act_chunk[0].as_slice(),
-                        o0.as_mut_slice(),
-                    )?;
-                }
-                _ => return Err(invalid("unexpected token batch chunk size")),
+            let mut slots = <[&mut [f32]; 10]>::default();
+            for (slot, output) in slots.iter_mut().zip(out_chunk) {
+                *slot = output;
             }
-            for output in out_chunk.iter() {
-                finite_slice(output)?;
-            }
+            submit_token_packet(
+                &mut self.submitter,
+                [handle],
+                act_chunk,
+                0,
+                &mut slots[..chunk_len],
+            )?;
             self.statistics.operations_completed = self
                 .statistics
                 .operations_completed
@@ -1638,16 +1579,15 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                 max_mapped_rows * 36 * (columns.min(self.maximum_columns) / 128),
             )?;
         }
-        // Resident tiles need no packing buffer after preparation. Eight
-        // padded outputs cost 32 bytes/row, within the existing reservation
+        // Resident tiles need no packing buffer after preparation. Ten
+        // padded outputs cost 40 bytes/row, within the existing reservation
         // of at least 36 packed-weight bytes plus four output bytes per row.
         // Keep that full conservative reservation; do not lower admission.
         let batch_limit = if resident.is_some() {
             self.scratch_weights = Vec::new();
             // Release packing storage before charging the batched output buffer.
             drop(std::mem::take(&mut weights));
-            let limit = self.submitter.maximum_resident_token_batch();
-            if matches!(limit, 2..=4 | 8) { limit } else { 1 }
+            resident_batch_limit(self.submitter.maximum_resident_token_batch())
         } else {
             1
         };
@@ -1692,11 +1632,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                 let mut token = 0;
                 while token < activations.len() {
                     let remaining = activations.len() - token;
-                    let batch = if remaining >= 8 && batch_limit == 8 {
-                        8
-                    } else {
-                        remaining.min(batch_limit.min(4))
-                    };
+                    let batch = packet_size(batch_limit, remaining);
                     let out_slice = &mut chunk_output[..batch * mapped_rows];
                     out_slice.fill(f32::NAN);
                     let batch_u64 = u64::try_from(batch)?;
@@ -1712,13 +1648,18 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                             .ok_or_else(|| invalid("native Q2 resident cache is unavailable"))?;
                         let handle =
                             &cache.handles[cache.projections[index].first_handle + operation];
-                        submit_resident_token_tile(
+                        let mut slots = <[&mut [f32]; 10]>::default();
+                        for (slot, out) in slots
+                            .iter_mut()
+                            .zip(out_slice.chunks_exact_mut(mapped_rows))
+                        {
+                            *slot = out;
+                        }
+                        submit_multi_packet(
                             &mut self.submitter,
-                            handle,
-                            &activations[token..token + batch],
-                            col_start..col_start + active_cols,
-                            out_slice,
-                            mapped_rows,
+                            |_| handle,
+                            |lane| &activations[token + lane][col_start..col_start + active_cols],
+                            &mut slots[..batch],
                         )?;
                     } else {
                         self.submitter.submit(
@@ -1872,18 +1813,17 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         let handles = indices.map(|index| &cache.handles[cache.projections[index].first_handle]);
         let mut destinations = outputs.map(<[Vec<f32>]>::iter_mut);
         let operations = activations.len() * N;
-        let limit = self.submitter.maximum_resident_token_batch();
+        let limit = resident_batch_limit(self.submitter.maximum_resident_token_batch());
         let mut start = 0;
         while start < operations {
             // Pack the operation stream across token boundaries. The final
             // one to three operations always share the last token's RHS.
             let remaining = operations - start;
             let count = match limit {
-                8 if remaining >= 8 => 8,
-                4 | 8 => remaining.min(4),
+                4 | 8 | 10 => packet_size(limit, remaining),
                 _ => N, // one shared-input sibling group
             };
-            let mut slots = <[&mut [f32]; 8]>::default();
+            let mut slots = <[&mut [f32]; 10]>::default();
             let packet = &mut slots[..count];
             for (lane, slot) in packet.iter_mut().enumerate() {
                 *slot = destinations[(start + lane) % N]
@@ -1896,7 +1836,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                 .operations_attempted
                 .saturating_add(attempts);
             self.queue_writes_attempted = self.queue_writes_attempted.saturating_add(1);
-            submit_sibling_packet(&mut self.submitter, handles, activations, start, packet)?;
+            submit_token_packet(&mut self.submitter, handles, activations, start, packet)?;
             self.statistics.operations_completed = self
                 .statistics
                 .operations_completed
@@ -5122,6 +5062,24 @@ mod tests {
             self.packet_limit
         }
 
+        fn submit_resident_multi6(
+            &mut self,
+            handles: [&NativeQ2WeightHandle; 6],
+            activations: [&[f32]; 6],
+            outputs: [&mut [f32]; 6],
+        ) -> std::result::Result<(), hexagon_native_rpc::Error> {
+            self.capture(handles, activations, outputs)
+        }
+
+        fn submit_resident_multi10(
+            &mut self,
+            handles: [&NativeQ2WeightHandle; 10],
+            activations: [&[f32]; 10],
+            outputs: [&mut [f32]; 10],
+        ) -> std::result::Result<(), hexagon_native_rpc::Error> {
+            self.capture(handles, activations, outputs)
+        }
+
         fn submit_resident_multi2(
             &mut self,
             handles: [&NativeQ2WeightHandle; 2],
@@ -5480,6 +5438,77 @@ mod tests {
     }
 
     #[test]
+    fn native_q2_resident_single_projection_obeys_packet_limits_and_lane_order() -> Result<()> {
+        let tensor = lazy_tensor("first", 128, 32);
+        let activations: Vec<_> = (0..16_u8).map(|i| vec![f32::from(i); 128]).collect();
+        for (limit, expected) in [
+            (10, vec![10, 6]),
+            (8, vec![8, 8]),
+            (4, vec![4; 4]),
+            (3, vec![3, 3, 3, 3, 3, 1]),
+            (2, vec![2; 8]),
+            (1, vec![1; 16]),
+            (7, vec![1; 16]),
+        ] {
+            let mut executor = resident_token_executor()?;
+            executor.submitter.packet_limit = limit;
+            let mut outputs = vec![Vec::new(); 16];
+            executor.project_f32_tokens(&tensor, &activations, true, &mut outputs)?;
+            assert_eq!(
+                executor
+                    .submitter
+                    .batches
+                    .iter()
+                    .map(Vec::len)
+                    .collect::<Vec<_>>(),
+                expected,
+            );
+            assert_eq!(
+                executor.queue_writes_completed(),
+                u64::try_from(expected.len())?
+            );
+            assert_eq!(executor.statistics().operations_completed, 16);
+            for (token, output) in (0..16_u8).zip(&outputs) {
+                assert_eq!(output, &[f32::from(token) + 32.0; 32]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_q2_extended_packet_failure_clears_all_outputs() -> Result<()> {
+        let tensor = lazy_tensor("first", 128, 32);
+        let activations = vec![vec![1.0; 128]; 16];
+        for (fail_at, completed) in [(1, 0), (2, 10)] {
+            for nonfinite in [true, false] {
+                let mut executor = resident_token_executor()?;
+                executor.submitter.packet_limit = 10;
+                if nonfinite {
+                    executor.submitter.nonfinite_at = Some(fail_at);
+                } else {
+                    executor.submitter.fail_at = Some(fail_at);
+                }
+                let mut outputs = vec![vec![123.0; 32]; 16];
+                assert!(
+                    executor
+                        .project_f32_tokens(&tensor, &activations, true, &mut outputs)
+                        .is_err()
+                );
+                assert!(outputs.iter().all(Vec::is_empty));
+                assert!(executor.is_faulted());
+                assert_eq!(executor.statistics().operations_completed, completed);
+                assert_eq!(executor.queue_writes_attempted(), u64::try_from(fail_at)?);
+                assert_eq!(
+                    executor.queue_writes_completed(),
+                    u64::try_from(fail_at - 1)?
+                );
+                assert_eq!(executor.submitter.batches.len(), fail_at);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_q2_resident_sibling_packet_limits_keep_shared_input_tails() -> Result<()> {
         let tensors = [
             lazy_tensor("first", 128, 32),
@@ -5488,6 +5517,7 @@ mod tests {
         ];
         let activations: Vec<_> = (0..6_u8).map(|i| vec![f32::from(i); 128]).collect();
         for (limit, expected) in [
+            (10, vec![10, 8]),
             (8, vec![8, 8, 2]),
             (4, vec![4, 4, 4, 4, 2]),
             (3, vec![3; 6]),

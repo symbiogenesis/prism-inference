@@ -85,6 +85,24 @@ impl NativeQ2Submitter for TileSubmitter {
         self.batch_limit
     }
 
+    fn submit_resident_multi6(
+        &mut self,
+        handles: [&NativeQ2WeightHandle; 6],
+        activations: [&[f32]; 6],
+        outputs: [&mut [f32]; 6],
+    ) -> std::result::Result<(), NativeError> {
+        self.batch(handles, activations, outputs)
+    }
+
+    fn submit_resident_multi10(
+        &mut self,
+        handles: [&NativeQ2WeightHandle; 10],
+        activations: [&[f32]; 10],
+        outputs: [&mut [f32]; 10],
+    ) -> std::result::Result<(), NativeError> {
+        self.batch(handles, activations, outputs)
+    }
+
     fn submit_resident_multi2(
         &mut self,
         handles: [&NativeQ2WeightHandle; 2],
@@ -447,7 +465,7 @@ fn native_q2_multitile_tokens_reject_invalid_input_before_submission() -> Result
 #[test]
 fn native_q2_resident_multitile_batches_match_original_tiles_and_queue_counts() -> Result<()> {
     let tensor = tensor(49);
-    for batch_limit in [1, 4, 8] {
+    for batch_limit in [1, 4, 8, 10] {
         for tokens in [2, 3, 5, 7, 8, 9, 16, 32] {
             let mut executor = executor(&tensor, 256, true)?;
             executor.submitter.batch_limit = batch_limit;
@@ -468,11 +486,20 @@ fn native_q2_resident_multitile_batches_match_original_tiles_and_queue_counts() 
                         .collect::<Vec<_>>()
                 );
             }
-            // Independent packet-count oracle: 8-op groups, then a <=4 tail.
-            let groups = if batch_limit == 8 {
-                tokens / 8 + (tokens % 8).div_ceil(4)
-            } else {
-                tokens.div_ceil(batch_limit)
+            // Count full packets plus the exact tail and any scalar remainder.
+            let (groups, scalar) = match batch_limit {
+                1 => (tokens, tokens),
+                10 => {
+                    let tail = tokens % 10;
+                    (
+                        tokens.div_ceil(10) + usize::from(matches!(tail, 5 | 7 | 9)),
+                        usize::from(matches!(tail, 1 | 5 | 7 | 9)),
+                    )
+                }
+                _ => (
+                    tokens / batch_limit + (tokens % batch_limit).div_ceil(4),
+                    usize::from(tokens % 4 == 1),
+                ),
             };
             assert_eq!(
                 executor.queue_writes_completed(),
@@ -491,14 +518,7 @@ fn native_q2_resident_multitile_batches_match_original_tiles_and_queue_counts() 
                 u64::try_from(tokens)?
             );
             assert_eq!(executor.submitter.resident_calls, 4 * tokens);
-            assert_eq!(
-                executor.submitter.packets.len(),
-                if batch_limit == 1 {
-                    0
-                } else {
-                    4 * groups - 4 * usize::from(tokens % 4 == 1)
-                }
-            );
+            assert_eq!(executor.submitter.packets.len(), 4 * (groups - scalar));
             for (tile, actual) in executor
                 .submitter
                 .activations

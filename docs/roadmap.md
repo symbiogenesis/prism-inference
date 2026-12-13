@@ -27,7 +27,7 @@ for performance by its availability alone.
 | Sampling | Broaden production sampler and RNG comparisons |
 | Adapters | Qualify native residual writers, scale-zero/nonzero behavior, grouped SSM basis, scale changes and service lifecycle under the [adapter contract](rank-one-adapter.md) |
 | CPU execution | Qualify zero-copy `MappedSlice` GGUF loading + parallel payload validation, spin-then-park `NativeRowPool`, bit-exact `G in {2, 3, 6}` grouped GQA packed-KV decode/tile attention, packed prefill tiles, attention scoring, bounded score-scratch growth, parallel transforms and [work/storage reductions](inference-efficiency.md) with full-model parity and matched whole-request measurements |
-| Accelerators | Qualify the explicit Hexagon FFN/SwiGLU chains (including `adapter_affects_any` per-layer LoRA gating), rank-1 `ffn_down` side-branches, and investigate Adreno after defining execution and ownership contracts |
+| Accelerators | Qualify the explicit Hexagon FFN/SwiGLU chains (including `adapter_affects_any` per-layer LoRA gating), rank-1 `ffn_down` side-branches and resident Q2 packets. Verify Adreno split-K replay across context growth and rollback, partial prefill tiles, device ownership and complete-request performance on X1 and X2. |
 | Service ownership | Complete process/OS, cancellation, recovery, daily-service and device lifecycle acceptance |
 | Devices | Establish correctness, quality, throughput, memory and security on each intended target |
 

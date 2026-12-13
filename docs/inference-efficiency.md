@@ -48,6 +48,13 @@ gates SDOT and I8MM. Batched row scheduling keeps complete eight-row groups
 together even when there are more workers than groups. Each worker splits
 only the active token outputs and binds its weight range once.
 
+On I8MM, eight-row PQ2 prompt kernels stream decoded row pairs into the
+eight- and sixteen-token panel dots. This removes the 4 KiB expanded weight
+scratch from those paths. An eligible singleton PQ2 or Q8_0 tail uses the
+SDOT row path. Sixteen-row Q8_0 dots load each activation block once for
+both groups of eight, following the supplied views even for nonadjacent
+blocks. Scale application and finite-result checks still cover every lane.
+
 ## Packed KV validation
 
 Packed-row encoding checks each input coordinate during the existing ordered
@@ -67,7 +74,9 @@ zero. Corrupt zero-probability rows still reject and poison the private scan.
 
 On ARM64, grouped K3/K4 scoring converts the current key directly to binary64
 in the same loop used for cached keys. Heads and paired prompt queries share
-that conversion. Each head retains its own sum and overflow result. For V4,
+that conversion. For two or four active K4 keys the scanner processes pairs
+of 16-channel strips with one load of each widened query vector. Each key
+and head retains its own sum and overflow result. For V4,
 two active eight-channel strips fill one 16-code NEON lookup. Offsets identify
 the next active rows even across gaps. An odd final row uses the single-row
 decoder. Products and sums round separately in the original row order.
@@ -106,6 +115,10 @@ larger policies retain finer partitions. Each group shares cached key conversion
 and value traversal. Other geometries/source arithmetic use their own dispatch.
 
 Six-head values use 64-channel tiles and 24 KiB of temporal accumulators.
+The NEON packed path streams each cache row once per tile, widening two
+rows of six probabilities together. It needs no context-sized list of row
+references. Prompt softmax writes packed FP16 probabilities directly, and
+the group checks their finiteness once before traversing channel tiles.
 Paired prompt tokens use twelve 32-channel rows with the same payload. They share
 the common FP16 prefix, while token one uses its F32 current value and token two
 sees that position through committed FP16 plus its own F32 current value.
@@ -212,6 +225,12 @@ failed group replays the existing defensive row-major path from committed source
 prior successful groups retain their ordinary publication. Source arithmetic,
 unsupported geometry and feature-disabled targets retain their existing grouping.
 
+For a multi-token provisional head the NEON kernel works through each group
+in row pairs. It retains the first 16 cells of each row across steps, writes
+the remaining blocks into the unpublished matrix, and flushes the retained
+cells at the end. An intermediate overflow still triggers defensive replay
+from committed state, even if a later step would yield a finite result.
+
 ### GDN Q/K normalization identity
 
 Recurrent query and key normalization (`l2_norm_in_place` in
@@ -280,17 +299,24 @@ defines the separate target-sampling contract.
 ## Adreno decode submissions
 
 An eligible single-token decode can reuse one compact top-k Vulkan command
-program. Its cutoff, attention split count, adapter and residual activity and
-buffer generation must still match. Changing the cutoff or split replaces
-the compact program after pending work drains. Staged uploads, undrained
-tiles and adapter withdrawal taper steps bypass reuse. Full logits and
-argmax keep their existing cache entries.
+program. Its cutoff, attention path, adapter and residual activity and buffer
+generation must still match. Flash decode switches from direct to split-K at
+64 positions. From two through 32 splits, reusable commands read the checked
+dispatch grid from the same per-token parameters as the partial and combine
+kernels. Growth and rollback within that range reuse the recorded program.
+Staged uploads use direct dispatch. Undrained tiles and adapter withdrawal
+taper steps bypass reuse. Full logits and argmax retain separate entries.
+
+Packed PQ2 shaders reduce independent integer dot products before applying
+each half-block scale. Partial 16- and 32-token prefill tiles predicate the
+inactive rows' dot products while keeping staging and both workgroup barriers
+uniform across the workgroup.
 
 Layer ranges are generated as needed. Host transfers on non-coherent memory
 flush or invalidate the transferred range rounded out to device atom
 boundaries and capped at the allocation end.
 
-## Native-Q2 prefill packets
+## Native-Q2 prefill and decode packets
 
 Resident native-Q2 parameters are solved at preparation and reused by immutable
 handles. Packet construction serializes each distinct resident geometry once,
@@ -298,17 +324,17 @@ then relocates member offsets/indices. Validation, activation deduplication,
 output poisoning and operation order remain mandatory.
 
 `NativeQ2Submitter::maximum_resident_token_batch` advertises single-packet
-support: default one for arbitrary submitters, eight for a healthy native session.
-Only 1/2/3/4/8 are accepted; other values choose scalar submission without probing
-and retry. Resident tiles batch ordered `N=1` operations across prompt tokens.
-Groups of eight use `submit_resident_multi8`; tails use four/three/two/one.
+support. The default is one. Native sessions advertise ten when the existing
+mapping fits the extended packet and eight otherwise. Accepted limits are
+1/2/3/4/8/10. Unknown values select scalar submission without probing.
+Only a limit of ten admits six- and ten-operation packets.
 
 Resident sibling projections reuse the validated weight slots for each
 group. Pairs and triples fill packets in token-major order, including across
-token boundaries when the submitter supports four or eight inputs. For
-example, six tokens with three projections each use packets of 8, 8 and 2
-operations on an eight-operation submitter. Smaller or unknown multi-input
-limits keep each shared-input group together.
+token boundaries when the submitter supports four or more inputs. Six tokens
+with three projections each use packets of 10 and 8 operations on an extended
+session or 8, 8 and 2 on an eight-operation submitter. Smaller or unknown
+multi-input limits keep each shared-input group together.
 
 For a single projection with eight-operation support, `T` weight tiles and
 `n` tokens, queue writes are
@@ -316,9 +342,12 @@ For a single projection with eight-operation support, `T` weight tiles and
 remain `T * n`. Each token preserves column-tile addition order. Transient weights
 pack once per token tile but retain single-operation queue submission.
 
-Preparation releases packed scratch before allocating up to eight padded
-output rows: at most `32 * P` bytes for padded extent `P`, within the existing
-`36 * P + 4 * P` conservative reservation. Caller output/metadata remain charged.
+Decode and singleton prefill batch consecutive resident weight tiles of
+equal input width. A narrow column tail starts a new packet. The executor
+reuses the caller's provisional output and preserves tile addition order.
+Preparation releases packed scratch before allocating up to ten padded
+output rows. For padded extent `P`, the resulting `40 * P` bytes fit the
+existing `36 * P + 4 * P` reservation. Caller output and metadata remain charged.
 Native descriptors validate dimensions, registry ownership, operation capacity,
 sequence, ranges and finite output. Runtime checks padding and partial sums.
 Counters advance only after packet validation/accumulation; later failure clears

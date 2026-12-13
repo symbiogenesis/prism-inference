@@ -6305,11 +6305,12 @@ mod native {
         }
     }
 
+    #[derive(Clone, Copy)]
     enum PairStrip<'a> {
         Packed {
             rows: &'a [u8],
             offsets: &'a [usize],
-            tables: (Option<FourBitTables>, Option<ThreeBitStripTables>),
+            tables: &'a (Option<FourBitTables>, Option<ThreeBitStripTables>),
         },
         Buffered(&'a [[float32x4_t; 2]]),
     }
@@ -6356,7 +6357,7 @@ mod native {
                 offsets,
                 tables,
             } => {
-                if !visit_value_strips::<BITS, 2>(rows, offsets, chan_base / 8, tables, consume) {
+                if !visit_value_strips::<BITS, 2>(rows, offsets, chan_base / 8, *tables, consume) {
                     return false;
                 }
             }
@@ -6422,7 +6423,7 @@ mod native {
                 let source = PairStrip::Packed {
                     rows: packed_rows,
                     offsets: active_offsets,
-                    tables,
+                    tables: &tables,
                 };
                 if !accumulate_pair_strip_heads::<BITS, G, G>(
                     source, active_w0, active_w1, chan_base, 0, outputs,

@@ -2245,6 +2245,23 @@ struct CachedDecodeProgram {
     layer_chunks: Vec<Vec<CachedComputeChunk>>,
 }
 
+// The compact reduction's cutoff, grid and merge count are recorded commands.
+// Keep only the most recent compact program across all cutoffs and split counts.
+// Ordinary logits, argmax and ingest programs retain their existing lifetimes.
+fn take_superseded_compact_program(
+    programs: &mut HashMap<DecodeCbCacheKey, CachedDecodeProgram>,
+    requested: DecodeCbCacheKey,
+) -> Option<CachedDecodeProgram> {
+    if !matches!(requested.output_mode, LogitOutputMode::TopK(_)) {
+        return None;
+    }
+    let previous = programs
+        .keys()
+        .copied()
+        .find(|key| matches!(key.output_mode, LogitOutputMode::TopK(_)) && *key != requested)?;
+    programs.remove(&previous)
+}
+
 struct BufferCleanupGuard<'a> {
     device: &'a mut AdrenoVulkanDevice,
     arena: WeightArena,
@@ -4041,13 +4058,7 @@ impl VulkanBatchedGraphExecutor {
         drain_at_tile_end: bool,
         output_mode: LogitOutputMode,
     ) -> Result<Option<DecodeCbCacheKey>, Error> {
-        // Wider compact cutoffs may vary per request. Do not grow the recorded
-        // command cache by one entry per cutoff and attention split geometry.
-        if t_len != 1
-            || !drain_at_tile_end
-            || prepared.staged_bank.is_some()
-            || matches!(output_mode, LogitOutputMode::TopK(_))
-        {
+        if t_len != 1 || !drain_at_tile_end || prepared.staged_bank.is_some() {
             return Ok(None);
         }
         let step = self.active_decode_step();
@@ -4277,6 +4288,15 @@ impl VulkanBatchedGraphExecutor {
                     }
                 }
                 if !cache_hit {
+                    // An unstaged decode has drained earlier work. Release the
+                    // old program before allocating any replacement commands.
+                    if let Some(old) =
+                        take_superseded_compact_program(&mut self.decode_cb_cache, cache_key)
+                    {
+                        for chunks in old.layer_chunks {
+                            self.device.free_cached_chunks(chunks);
+                        }
+                    }
                     let mut recorded_layers: Vec<Vec<CachedComputeChunk>> =
                         Vec::with_capacity(chunks.len());
                     let mut all_cacheable = true;
@@ -14140,6 +14160,53 @@ mod tests {
                     av.cast_signed()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn compact_decode_program_reuses_exact_key_and_bounds_replacements() {
+        let plain = DecodeCbCacheKey {
+            has_active_lora: false,
+            has_active_residual: false,
+            splitk_bucket: 1,
+            output_mode: LogitOutputMode::Logits,
+        };
+        let program = |generation| CachedDecodeProgram {
+            generation,
+            layer_chunks: Vec::new(),
+        };
+        let mut programs = HashMap::from([(plain, program(0))]);
+        let first = DecodeCbCacheKey {
+            output_mode: LogitOutputMode::TopK(21),
+            ..plain
+        };
+        assert!(take_superseded_compact_program(&mut programs, first).is_none());
+        programs.insert(first, program(1));
+        assert!(take_superseded_compact_program(&mut programs, first).is_none());
+        assert!(take_superseded_compact_program(&mut programs, plain).is_none());
+        assert_eq!(programs[&first].generation, 1);
+
+        let cutoff = DecodeCbCacheKey {
+            output_mode: LogitOutputMode::TopK(3),
+            ..first
+        };
+        let split = DecodeCbCacheKey {
+            splitk_bucket: 2,
+            ..cutoff
+        };
+        let lora = DecodeCbCacheKey {
+            has_active_lora: true,
+            ..split
+        };
+        let residual = DecodeCbCacheKey {
+            has_active_residual: true,
+            ..lora
+        };
+        for key in [cutoff, split, lora, residual, first] {
+            assert!(take_superseded_compact_program(&mut programs, key).is_some());
+            assert_eq!(programs.len(), 1);
+            assert_eq!(programs[&plain].generation, 0);
+            assert!(programs.insert(key, program(2)).is_none());
         }
     }
 

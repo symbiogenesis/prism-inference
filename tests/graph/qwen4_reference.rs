@@ -702,3 +702,86 @@ fn qwen4_reduced_decoder_prefills_decodes_and_restores_a_short_causal_prefix() -
     check_logits(&output, tokens.len());
     Ok(())
 }
+
+#[test]
+fn qwen4_grouped_experts_match_serial_verification_and_rollback() -> Result<()> {
+    let tokens = [2, 4, 9, 6, 8, 3, 2, 2];
+    let mut serial = ReducedQwen4::default();
+    let mut grouped = ReducedQwen4::with_grouped_experts()?;
+    let mut output = vec![vec![f32::NAN]; CONTEXT_TOKENS + 1];
+    assert_eq!(serial.batched_evaluation_capacity(), 0);
+    assert_eq!(grouped.batched_evaluation_capacity(), CONTEXT_TOKENS);
+    assert!(
+        serial
+            .evaluate_batch_into(&tokens, &mut output, &|| Ok(()))
+            .is_err()
+    );
+    assert_eq!(output, Vec::<Vec<f32>>::new());
+
+    let expected = tokens
+        .iter()
+        .map(|&token| serial.evaluate(token))
+        .collect::<Result<Vec<_>>>()?;
+    let same_bits = |a: &[f32], b: &[f32]| {
+        assert!(
+            a.iter()
+                .map(|x| x.to_bits())
+                .eq(b.iter().map(|x| x.to_bits()))
+        );
+    };
+    let start = grouped.checkpoint()?;
+    for width in 1..=CONTEXT_TOKENS {
+        grouped.restore(&start)?;
+        grouped.evaluate_batch_into(&tokens[..width], &mut output, &|| Ok(()))?;
+        assert_eq!(output.len(), width);
+        for (row, reference) in output.iter().zip(&expected) {
+            same_bits(row, reference);
+        }
+        if width < CONTEXT_TOKENS {
+            same_bits(&grouped.evaluate(tokens[width])?, &expected[width]);
+        }
+    }
+
+    grouped.reset()?;
+    grouped.ingest_block(&tokens[..2], &|| Ok(()))?;
+    let prefix = grouped.checkpoint()?;
+    grouped.evaluate_batch_into(&[7, 1, 5], &mut output, &|| Ok(()))?;
+    grouped.restore(&prefix)?;
+    for invalid in [
+        &[][..],
+        &[6, u32::MAX],
+        &tokens[..],
+        &[0; CONTEXT_TOKENS + 1],
+    ] {
+        output.push(vec![f32::NAN]);
+        assert!(
+            grouped
+                .evaluate_batch_into(invalid, &mut output, &|| Ok(()))
+                .is_err()
+        );
+        assert_eq!(output, Vec::<Vec<f32>>::new());
+    }
+
+    // Cancel after staging the causal prefix, before loading the first expert.
+    let block = &tokens[2..];
+    let checks = std::cell::Cell::new(0);
+    output.push(vec![f32::NAN]);
+    assert!(
+        grouped
+            .evaluate_batch_into(block, &mut output, &|| {
+                checks.set(checks.get() + 1);
+                if checks.get() > block.len() + 1 {
+                    return Err(std::io::Error::other("cancelled").into());
+                }
+                Ok(())
+            })
+            .is_err()
+    );
+    assert_eq!(output, Vec::<Vec<f32>>::new());
+    grouped.evaluate_batch_into(block, &mut output, &|| Ok(()))?;
+    assert_eq!(output.len(), block.len());
+    for (row, reference) in output.iter().zip(&expected[2..]) {
+        same_bits(row, reference);
+    }
+    Ok(())
+}

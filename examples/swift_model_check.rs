@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use bonsai_native_hash::Hasher;
-use bonsai_prism_runtime::graph::{KvCachePolicy, Qwen35, StateComponent};
+use bonsai_prism_runtime::graph::{KvCachePolicy, Qwen35, ResidualCaptureSite, StateComponent};
 use bonsai_prism_runtime::kernels::{MAX_ROW_WORKERS, MatvecBackend, RowParallelism};
 use bonsai_prism_runtime::model::Model;
 use bonsai_prism_runtime::model::lora::{
@@ -51,12 +51,13 @@ const USAGE: &str = concat!(
     "       swift_model_check trajectory <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <absolute-prompt-ids.json> <greedy-steps>\n",
     "       swift_model_check rollback <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <id,id,...>\n",
     "       swift_model_check direction-probe <absolute-model> <absolute-direction-bin> <scalar|auto|neon> <id,id,...>\n",
-    "       swift_model_check residual-capture <absolute-model> <scalar|auto|neon> <output-abs-path> <all|min-max|l1,l2,...> <id,id,...>\n",
+    "       swift_model_check residual-capture <absolute-model> <scalar|auto|neon> <output-abs-path> [site@]<all|min-max|l1,l2,...> <id,id,...>\n",
+    "Capture sites are post-block (default), attention (attn_output or ssm_out) and ffn-down. Writer captures precede steering and residual addition. Keep the captureSite event field with SB2CAP01 bytes.\n",
     "       swift_model_check request-timing <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <absolute-messages.json> <output-1..16> <absolute-deadline-unix-ms> <source-commit>\n",
     "       swift_model_check ffn-timing <absolute-model> <absolute-evidence-directory> <scalar|auto|neon> <absolute-token-ids.json> <absolute-deadline-unix-ms> <source-commit>\n",
     "       swift_model_check site-sensitivity <absolute-model> <scalar|auto|neon> [<output-abs-path>] <id,id,...>\n",
     "Prefix any mode with --bonsai-2-5 <pq2|ptq1> (Ternary Bonsai 2.5 27B; pq2 is default) or --nariq <2.5bpw|3.0bpw|2.0bpw> (opt-in NariQ trellis artifact; mutually exclusive prefixes).\n",
-    "For load/forward/trajectory/rollback/request-timing/ffn-timing, --row-workers <1..18> follows any representation prefix and precedes any adapter prefix. Default: 1; larger counts require a parallel-rows build.\n",
+    "For load/forward/trajectory/rollback/residual-capture/request-timing/ffn-timing, --row-workers <1..18> follows any representation prefix and precedes any adapter prefix. Default: 1; larger counts require a parallel-rows build.\n",
     "For load/forward/trajectory/rollback/residual-capture/request-timing/ffn-timing/site-sensitivity, optionally prefix --multi-rank-adapter <absolute-gguf>[:<scale-0..2>] (default scale 0.0; NpuFriendly policy), --multi-rank-adapter-sparse-a, repeatable --multi-rank-adapter-exclude-site <target>, and/or --compacted-ffn-plan <absolute-plan-json> [--ffn-compensation <absolute-compensation-json>].\n",
     "For load/forward/trajectory/rollback/residual-capture/site-sensitivity, optionally prefix --residual-direction <absolute-bin>[:<alpha-0..2>[:np[:<min>-<max>][:tau=<0..1000>]]].\n",
     "forward permits 1..16 exact supplied token IDs and retains its per-token snapshots.\n",
@@ -1155,6 +1156,28 @@ fn parse_backend_label(raw: &str) -> Result<MatvecBackend> {
     }
 }
 
+fn split_capture_site(spec: &str) -> Result<(ResidualCaptureSite, &str)> {
+    let (site, layers) = spec.split_once('@').unwrap_or(("post-block", spec));
+    let site = match site {
+        "post-block" => ResidualCaptureSite::PostBlock,
+        "attention" => ResidualCaptureSite::Attention,
+        "ffn-down" => ResidualCaptureSite::FfnDown,
+        _ => return Err(reject("unknown residual-capture site")),
+    };
+    if layers.is_empty() || layers.contains('@') {
+        return Err(reject("expected one residual-capture layer selection"));
+    }
+    Ok((site, layers))
+}
+
+const fn capture_site_label(site: ResidualCaptureSite) -> &'static str {
+    match site {
+        ResidualCaptureSite::PostBlock => "post-block",
+        ResidualCaptureSite::Attention => "attention",
+        ResidualCaptureSite::FfnDown => "ffn-down",
+    }
+}
+
 fn parse_capture_layers(spec: &str, num_layers: usize) -> Result<Vec<usize>> {
     if num_layers == 0 {
         return Err(reject("model has zero layers"));
@@ -1245,6 +1268,7 @@ fn residual_capture(
     }
     let backend = parse_backend_label(&arguments[0])?;
     let output_path = validate_expanded_abs_path(&arguments[1], "residual-capture output path")?;
+    let (site, layers) = split_capture_site(&arguments[2])?;
     let tokens = arguments[3]
         .split(',')
         .map(str::parse::<u32>)
@@ -1263,9 +1287,13 @@ fn residual_capture(
         compacted_ffn,
         row_workers,
     )?;
-    let layer_indices = parse_capture_layers(&arguments[2], graph.layer_count())?;
-    let capture =
-        graph.forward_with_residual_capture(&tokens, &layer_indices, &[tokens.len() - 1])?;
+    let layer_indices = parse_capture_layers(layers, graph.layer_count())?;
+    let capture = graph.forward_with_residual_capture_at(
+        &tokens,
+        &layer_indices,
+        &[tokens.len() - 1],
+        site,
+    )?;
     let bytes = capture.to_bytes()?;
     let mut hasher = Hasher::new()?;
     hasher.update(&bytes)?;
@@ -1287,6 +1315,7 @@ fn residual_capture(
 
     emit(&json!({
         "event": "residual-capture",
+        "captureSite": capture_site_label(site),
         "weight_representation": representation.name(),
         "model_sha256": representation.model_sha256(),
         "identity": graph.identity(),
@@ -1479,9 +1508,9 @@ fn report(event: &str, receipt: swift::LoadReceipt, representation: Representati
 mod tests {
     use super::{
         MultiRankMetadata, ParsedCommand, Representation, ResidualProjectionConfig, Result,
-        attach_trajectory_multi_rank, model_budget_for, parse_capture_layers, parse_cli,
-        select_multi_rank_adapter, select_representation, select_row_workers,
-        split_residual_direction_spec, write_values,
+        attach_trajectory_multi_rank, capture_site_label, model_budget_for, parse_capture_layers,
+        parse_cli, select_multi_rank_adapter, select_representation, select_row_workers,
+        split_capture_site, split_residual_direction_spec, write_values,
     };
 
     #[test]
@@ -2104,6 +2133,20 @@ mod tests {
 
     #[test]
     fn residual_capture_cli_and_layer_parse() -> Result<()> {
+        for (spec, label, expected) in [
+            ("all", "post-block", vec![0, 1, 2, 3]),
+            ("post-block@1-2", "post-block", vec![1, 2]),
+            ("attention@all", "attention", vec![0, 1, 2, 3]),
+            ("ffn-down@1-3", "ffn-down", vec![1, 2, 3]),
+            ("ffn-down@0,3", "ffn-down", vec![0, 3]),
+        ] {
+            let (site, layers) = split_capture_site(spec)?;
+            assert_eq!(capture_site_label(site), label);
+            assert_eq!(parse_capture_layers(layers, 4)?, expected);
+        }
+        for spec in ["@all", "foo@1", "ffn-down@", "attention@ffn-down@0", ""] {
+            assert!(split_capture_site(spec).is_err());
+        }
         assert_eq!(parse_capture_layers("all", 4)?, vec![0, 1, 2, 3]);
         assert_eq!(parse_capture_layers("1-3", 4)?, vec![1, 2, 3]);
         assert_eq!(parse_capture_layers("0,2,3", 4)?, vec![0, 2, 3]);

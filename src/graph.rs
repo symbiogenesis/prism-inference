@@ -5161,7 +5161,21 @@ const CAPTURE_MAGIC: &[u8; 8] = b"SB2CAP01";
 const CAPTURE_VERSION: u32 = 1;
 const CAPTURE_HEADER_BYTES: usize = 28;
 
-/// Post-block hidden-state capture across selected layers and prompt positions (`SB2CAP01`).
+/// Activation to observe while decoding. Writer captures include any weight
+/// corrections and precede both residual steering and addition to the stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResidualCaptureSite {
+    /// Hidden state after the complete block (the original capture behavior).
+    PostBlock,
+    /// Full-attention output or recurrent GDN output, according to the layer.
+    Attention,
+    /// Feed-forward down projection, including any compaction compensation.
+    FfnDown,
+}
+
+/// Activations across selected layers and prompt positions (`SB2CAP01`).
+/// The original wire format does not encode the site. Retain it with the
+/// capture's producer metadata to distinguish writers from post-block rows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResidualCapture {
     dim: usize,
@@ -5377,6 +5391,7 @@ fn validate_strictly_ascending_bounds(indices: &[usize], limit: usize, label: &s
 }
 
 struct ResidualCaptureCollector<'a> {
+    site: ResidualCaptureSite,
     layer_indices: &'a [usize],
     dim: usize,
     layer_cursor: usize,
@@ -5384,8 +5399,14 @@ struct ResidualCaptureCollector<'a> {
 }
 
 impl<'a> ResidualCaptureCollector<'a> {
-    const fn new(layer_indices: &'a [usize], dim: usize, token_slice: &'a mut [f32]) -> Self {
+    const fn new(
+        site: ResidualCaptureSite,
+        layer_indices: &'a [usize],
+        dim: usize,
+        token_slice: &'a mut [f32],
+    ) -> Self {
         Self {
+            site,
             layer_indices,
             dim,
             layer_cursor: 0,
@@ -5448,8 +5469,10 @@ impl ResidualObserver<'_, '_> {
     ) -> Result<()> {
         match self {
             Self::Alignment(collector) => collector.record_residual(hidden, pending),
-            Self::Capture(collector) => collector.record_residual(layer_idx, hidden, pending),
-            Self::PreHead(_) => Ok(()),
+            Self::Capture(collector) if collector.site == ResidualCaptureSite::PostBlock => {
+                collector.record_residual(layer_idx, hidden, pending)
+            }
+            Self::Capture(_) | Self::PreHead(_) => Ok(()),
         }
     }
 }
@@ -5593,6 +5616,29 @@ impl Qwen35 {
         layer_indices: &[usize],
         capture_token_positions: &[usize],
     ) -> Result<ResidualCapture> {
+        self.forward_with_residual_capture_at(
+            tokens,
+            layer_indices,
+            capture_token_positions,
+            ResidualCaptureSite::PostBlock,
+        )
+    }
+
+    /// Captures the selected activation at each requested token and layer.
+    /// Writer observations are taken immediately before the site's steering
+    /// operation. Earlier sites still execute with the configured graph.
+    /// The site must be kept separately from the `SB2CAP01` byte stream.
+    ///
+    /// # Errors
+    /// Same validation and sequential state semantics as
+    /// [`Self::forward_with_residual_capture`].
+    pub fn forward_with_residual_capture_at(
+        &mut self,
+        tokens: &[u32],
+        layer_indices: &[usize],
+        capture_token_positions: &[usize],
+        site: ResidualCaptureSite,
+    ) -> Result<ResidualCapture> {
         if self.has_pending_folded_verification() {
             return Err(invalid(
                 "folded verification state must be committed or flushed before residual capture",
@@ -5649,6 +5695,7 @@ impl Qwen35 {
                 let token_idx = usize::try_from(token)?;
                 self.embed_token_hidden(token_idx)?;
                 let mut collector = ResidualCaptureCollector::new(
+                    site,
                     layer_indices,
                     dim,
                     &mut vectors[slice_start..slice_end],
@@ -6043,7 +6090,7 @@ impl Qwen35 {
                 }
                 continue;
             }
-            match (&layer.attention, state) {
+            let attention_site = match (&layer.attention, state) {
                 (Attention::Full(weights), LayerState::Full { keys, values }) => {
                     evaluation.full_attention(
                         weights,
@@ -6054,11 +6101,7 @@ impl Qwen35 {
                         delta,
                         attention,
                     )?;
-                    evaluation.adapters.apply_residual_layer(
-                        layer_idx,
-                        ResidualProjectionSite::AttnOutput,
-                        attention,
-                    )?;
+                    ResidualProjectionSite::AttnOutput
                 }
                 (
                     Attention::Recurrent(weights),
@@ -6076,14 +6119,23 @@ impl Qwen35 {
                         delta,
                         attention,
                     )?;
-                    evaluation.adapters.apply_residual_layer(
-                        layer_idx,
-                        ResidualProjectionSite::SsmOut,
-                        attention,
-                    )?;
+                    ResidualProjectionSite::SsmOut
                 }
                 _ => return Err(invalid("decoder layer/cache kind mismatch")),
+            };
+            let mut capture_down = None;
+            if let Some(ResidualObserver::Capture(collector)) = observer.as_mut()
+                && collector.layer_indices.get(collector.layer_cursor) == Some(&layer_idx)
+            {
+                match collector.site {
+                    ResidualCaptureSite::Attention => {
+                        collector.record_residual(layer_idx, attention, None)?;
+                    }
+                    ResidualCaptureSite::FfnDown => capture_down = Some(collector),
+                    ResidualCaptureSite::PostBlock => {}
+                }
             }
+            adapters.apply_residual_layer(layer_idx, attention_site, attention)?;
             timing::complete(attention_timer);
             let ffn_timer = timings.as_deref_mut().map(|record| record.ffn(layer_idx));
             evaluation.add_normalize_for_into(
@@ -6099,9 +6151,16 @@ impl Qwen35 {
             let gate = &mut attention_scratch.gate;
             let selected_probe = probe.as_mut().filter(|probe| probe.layer == layer_idx);
             let compacted_layer = evaluation.transforms.is_compacted_layer(layer_idx);
-            let project_ffn_residual = evaluation
-                .adapters
-                .applies_residual_to_layer(layer_idx, ResidualProjectionSite::FfnDown);
+            // Fused executors must return the branch itself for an observed
+            // writer. Defer only the addition, just as for active steering.
+            let defer_ffn_add = capture_down.is_some()
+                || adapters.applies_residual_to_layer(layer_idx, ResidualProjectionSite::FfnDown);
+            let steer_down = |writer: &mut [f32]| {
+                if let Some(collector) = capture_down {
+                    collector.record_residual(layer_idx, writer, None)?;
+                }
+                adapters.apply_residual_layer(layer_idx, ResidualProjectionSite::FfnDown, writer)
+            };
             if selected_probe.is_none()
                 && !compacted_layer
                 && evaluation.try_project_ffn_chain_into(
@@ -6109,16 +6168,12 @@ impl Qwen35 {
                     &layer.up,
                     &layer.down,
                     normalized,
-                    (!project_ffn_residual).then_some(hidden.as_slice()),
+                    (!defer_ffn_add).then_some(hidden.as_slice()),
                     attention,
                 )?
             {
-                if project_ffn_residual {
-                    evaluation.adapters.apply_residual_layer(
-                        layer_idx,
-                        ResidualProjectionSite::FfnDown,
-                        attention,
-                    )?;
+                if defer_ffn_add {
+                    steer_down(attention)?;
                     finite(attention, "decoder layer branch output")?;
                     pending_residual = true;
                 } else {
@@ -6167,11 +6222,7 @@ impl Qwen35 {
                     probe
                         .sink
                         .record_surrogate(layer_idx, normalized, attention)?;
-                    evaluation.adapters.apply_residual_layer(
-                        layer_idx,
-                        ResidualProjectionSite::FfnDown,
-                        attention,
-                    )?;
+                    steer_down(attention)?;
                     add_finite(hidden, attention, "decoder layer output")?;
                     probe.sink.record_ffn(weight_patch::FfnObservation {
                         layer: layer_idx,
@@ -6189,11 +6240,7 @@ impl Qwen35 {
                 {
                     compensation.apply(normalized, attention)?;
                 }
-                evaluation.adapters.apply_residual_layer(
-                    layer_idx,
-                    ResidualProjectionSite::FfnDown,
-                    attention,
-                )?;
+                steer_down(attention)?;
                 pending_residual = true;
             }
             timing::complete(ffn_timer);

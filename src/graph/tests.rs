@@ -5276,6 +5276,116 @@ fn qwen35_residual_projection_forward_capture_sb2cap01_roundtrip() -> Result<()>
 }
 
 #[test]
+fn qwen35_residual_capture_writers_reconstruct_blocks_and_preserve_state() -> Result<()> {
+    use super::{Qwen35, ResidualCapture, ResidualCaptureSite};
+    use crate::Decoder as _;
+
+    let make_graph = || {
+        Qwen35::with_adapters_and_kv(
+            build_four_layer_trellis_test_models(false)?.0,
+            32,
+            MAX_STATE_BYTES,
+            super::MatvecBackend::Auto,
+            None,
+            super::KvCachePolicy::Rotated4,
+        )
+    };
+    let state_bits = |decoder: &Qwen35| -> Result<Vec<u32>> {
+        let mut bits = Vec::new();
+        decoder.visit_state(&mut |_, _, row| {
+            bits.extend(row.iter().map(|v| v.to_bits()));
+            Ok(())
+        })?;
+        Ok(bits)
+    };
+    let tokens = [2, 7, 13];
+    let layers = [0, 1, 2, 3];
+    let positions = [0, 2];
+    let mut baseline = make_graph()?;
+    for token in tokens {
+        baseline.ingest(token)?;
+    }
+    let expected = state_bits(&baseline)?;
+    let continuation = baseline.evaluate(11)?;
+    let capture = |site| -> Result<ResidualCapture> {
+        let mut decoder = make_graph()?;
+        let rows = decoder.forward_with_residual_capture_at(&tokens, &layers, &positions, site)?;
+        assert_eq!(rows, ResidualCapture::from_bytes(&rows.to_bytes()?)?);
+        assert_eq!(decoder.position, tokens.len());
+        assert_eq!(state_bits(&decoder)?, expected);
+        assert_eq!(decoder.evaluate(11)?, continuation);
+        Ok(rows)
+    };
+    let attention = capture(ResidualCaptureSite::Attention)?;
+    let down = capture(ResidualCaptureSite::FfnDown)?;
+    let post = capture(ResidualCaptureSite::PostBlock)?;
+    let mut reference = make_graph()?;
+    assert_eq!(
+        post,
+        reference.forward_with_residual_capture(&tokens, &layers, &positions)?
+    );
+    for (slot, pos) in positions.into_iter().enumerate() {
+        reference.embed_token_hidden(usize::try_from(tokens[pos])?)?;
+        let mut input = reference.workspace.hidden.as_slice();
+        for layer in layers {
+            let a = attention
+                .vector(slot, layer)
+                .ok_or_else(|| crate::invalid("missing attention writer"))?;
+            let f = down
+                .vector(slot, layer)
+                .ok_or_else(|| crate::invalid("missing FFN writer"))?;
+            let output = post
+                .vector(slot, layer)
+                .ok_or_else(|| crate::invalid("missing output"))?;
+            for i in 0..input.len() {
+                assert_eq!((input[i] + a[i] + f[i]).to_bits(), output[i].to_bits());
+            }
+            input = output;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qwen35_residual_capture_writers_precede_their_own_steering() -> Result<()> {
+    use super::{Qwen35, ResidualCaptureSite};
+    use crate::model::lora::{
+        ResidualProjection, ResidualProjectionConfig, ResidualProjectionSites,
+    };
+
+    let make_graph = || Qwen35::new(build_four_layer_trellis_test_models(false)?.0, 32);
+    for (site, mask, layer) in [
+        (ResidualCaptureSite::Attention, 4, 0),
+        (ResidualCaptureSite::Attention, 2, 3),
+        (ResidualCaptureSite::FfnDown, 8, 3),
+    ] {
+        let config = ResidualProjectionConfig {
+            alpha: 1.0,
+            sites: ResidualProjectionSites::from_mask(mask)?,
+            layer_min: Some(layer),
+            layer_max: Some(layer),
+            ..ResidualProjectionConfig::disabled()
+        };
+        let baseline =
+            make_graph()?.forward_with_residual_capture_at(&[5], &[layer], &[0], site)?;
+        let index = baseline
+            .vectors()
+            .iter()
+            .position(|&v| v != 0.0)
+            .ok_or_else(|| crate::invalid("no nonzero writer coordinate"))?;
+        let mut axis = [0_u8; 32 * 4];
+        axis[4 * index..4 * index + 4].copy_from_slice(&1.0_f32.to_le_bytes());
+        let direction = ResidualProjection::from_bytes(&axis, 32)?;
+        let mut steered = make_graph()?.with_residual_projection(direction, config)?;
+        assert_eq!(
+            steered.forward_with_residual_capture_at(&[5], &[layer], &[0], site)?,
+            baseline
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "Verifies decode 48-head fused post-GDN grouped Hadamard matches unfused path bit-for-bit, reuses transform buffer, and clears state on nonfinite input."

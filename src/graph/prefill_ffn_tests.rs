@@ -3207,6 +3207,54 @@ fn build_five_family_full_graph_adapter(base: &Model) -> Result<MultiRankAdapter
     MultiRankAdapter::from_model(base, &mr_model, MultiRankPolicy::NpuFriendly)
 }
 
+#[test]
+fn residual_capture_deferred_ffn_writers_match_unfused_and_keep_external_chain() -> Result<()> {
+    use super::super::{KvCachePolicy, Qwen35, ResidualCaptureSite};
+    use crate::Decoder as _;
+
+    let make_graph = || {
+        Qwen35::with_adapters_and_kv(
+            build_sparse_heterogeneous_four_layer_pq2_model(),
+            32,
+            64 * 1024 * 1024,
+            MatvecBackend::Scalar,
+            None,
+            KvCachePolicy::F16,
+        )
+    };
+    let mut cpu = make_graph()?;
+    let mut fused = make_graph()?;
+    let geometry = fused.geometry.clone();
+    let model = build_sparse_heterogeneous_four_layer_pq2_model();
+    fused.set_projection_executor(Some(Box::new(RecordingFfnExecutor {
+        arithmetic: Arithmetic::Source,
+        transforms: Transforms::read(&model, &geometry, 4, 4)?,
+        geometry,
+        allow_chain_lora: true,
+        chain_calls: 0,
+        swiglu_calls: 0,
+        project_calls: 0,
+    })));
+    let capture = |graph: &mut Qwen35| {
+        graph.forward_with_residual_capture_at(&[0], &[0, 3], &[0], ResidualCaptureSite::FfnDown)
+    };
+    assert_eq!(
+        capture(&mut cpu)?.to_bytes()?,
+        capture(&mut fused)?.to_bytes()?
+    );
+    assert_eq!(fused.fusion_statistics().external_ffn_chain.completed, 4);
+    assert_eq!(
+        snapshot_graph_state_bits(&cpu)?,
+        snapshot_graph_state_bits(&fused)?
+    );
+    same_bits(
+        &cpu.evaluate(1)?,
+        &fused.evaluate(1)?,
+        "continuation after writer capture",
+    );
+    Ok(())
+}
+
 fn snapshot_graph_state_bits(
     graph: &super::super::Qwen35,
 ) -> Result<Vec<(usize, super::super::StateComponent, Vec<u32>)>> {

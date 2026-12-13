@@ -5959,6 +5959,68 @@ mod native {
         }
     }
 
+    // Six-head value scans operate on eight channels at a time. Use both
+    // halves of the 16-code NEON lookup for consecutive *active* rows.
+    // Offsets can be unaligned and nonadjacent after dropping zero products.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn unpack_4bit_row_pair(
+        packed: &[u8],
+        offsets: [usize; 2],
+        byte_off: usize,
+        tables: FourBitTables,
+    ) -> [[float32x4_t; 2]; 2] {
+        let [a, b] = offsets.map(|offset| {
+            let bytes = &packed[offset + byte_off..];
+            [bytes[0], bytes[1], bytes[2], bytes[3]]
+        });
+        let [a0, a1, b0, b1] = unpack_4bit_16([a, b].as_flattened(), tables);
+        [[a0, a1], [b0, b1]]
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn visit_value_strips<const BITS: u8, const TILES: usize>(
+        packed: &[u8],
+        offsets: &[usize],
+        strip: usize,
+        tables: (Option<FourBitTables>, Option<ThreeBitStripTables>),
+        mut consume: impl FnMut(usize, [float32x4_t; TILES]),
+    ) -> bool {
+        let strip_bytes = TILES * usize::from(BITS) / 2;
+        let byte_off = strip * strip_bytes;
+        let mut start = 0;
+        if BITS == 4 && TILES == 2 {
+            let Some(table) = tables.0 else { return false };
+            for &pair in offsets.as_chunks::<2>().0 {
+                if let Some(next) = offsets
+                    .get(start + 2..)
+                    .and_then(|tail| tail.first_chunk::<2>())
+                {
+                    for &offset in next {
+                        prefetch_l1(packed[offset + byte_off..].as_ptr());
+                    }
+                }
+                for tiles in unpack_4bit_row_pair(packed, pair, byte_off, table) {
+                    consume(start, std::array::from_fn(|t| tiles[t]));
+                    start += 1;
+                }
+            }
+        }
+        // Odd active count, V3, and the already full-width V4 lookup.
+        for (index, &offset) in offsets.iter().enumerate().skip(start) {
+            if let Some(next) = offsets.get(index + 2) {
+                prefetch_l1(packed[next + byte_off..].as_ptr());
+            }
+            let slice = &packed[offset + byte_off..][..strip_bytes];
+            let Some(tiles) = unpack_strip_tiles::<BITS, TILES>(slice, tables.0, tables.1) else {
+                return false;
+            };
+            consume(index, tiles);
+        }
+        true
+    }
+
     #[derive(Clone, Copy)]
     struct PreparedGroupWindow<'a, const G: usize> {
         packed_rows: &'a [u8],
@@ -5999,43 +6061,34 @@ mod native {
         tables: (Option<FourBitTables>, Option<ThreeBitStripTables>),
         outputs: &mut [[f32; DIMENSION]; G],
     ) -> bool {
-        let (tables4, tables3) = tables;
         let strip_chans = TILES * 4;
-        let strip_bytes = if BITS == 4 {
-            strip_chans / 2
-        } else {
-            (strip_chans * 3) / 8
-        };
         let strips = DIMENSION / strip_chans;
         let magnitude = vdupq_n_u32(0x7fff_ffff);
         let infinity = vdupq_n_u32(0x7f80_0000);
         for strip in 0..strips {
             let chan_base = strip * strip_chans;
-            let byte_off = strip * strip_bytes;
             let mut acc: [[float32x4_t; TILES]; H] = std::array::from_fn(|h| {
                 std::array::from_fn(|t| {
                     // SAFETY: chan_base + t * 4 + 4 <= DIMENSION.
                     unsafe { vld1q_f32(outputs[head_start + h][chan_base + t * 4..].as_ptr()) }
                 })
             });
-            for (index, (&offset, weights)) in
-                window.code_offsets.iter().zip(window.weighted).enumerate()
-            {
-                if let Some(next) = window.code_offsets.get(index + 2) {
-                    prefetch_l1(window.packed_rows[next + byte_off..].as_ptr());
-                }
-                let start = offset + byte_off;
-                let slice = &window.packed_rows[start..start + strip_bytes];
-                let Some(tiles) = unpack_strip_tiles::<BITS, TILES>(slice, tables4, tables3) else {
-                    return false;
-                };
-                for (head_acc, &weight) in acc.iter_mut().zip(&weights[head_start..head_start + H])
-                {
-                    let scale_vec = vdupq_n_f32(weight);
-                    for (sum, tile) in head_acc.iter_mut().zip(tiles) {
-                        *sum = vaddq_f32(*sum, vmulq_f32(scale_vec, tile));
+            if !visit_value_strips::<BITS, TILES>(
+                window.packed_rows,
+                window.code_offsets,
+                strip,
+                tables,
+                |index, tiles| {
+                    let weights = &window.weighted[index][head_start..head_start + H];
+                    for (head_acc, &weight) in acc.iter_mut().zip(weights) {
+                        let scale_vec = vdupq_n_f32(weight);
+                        for (sum, tile) in head_acc.iter_mut().zip(tiles) {
+                            *sum = vaddq_f32(*sum, vmulq_f32(scale_vec, tile));
+                        }
                     }
-                }
+                },
+            ) {
+                return false;
             }
             let mut strip_finite = vdupq_n_u32(u32::MAX);
             for head_acc in &acc {
@@ -6252,9 +6305,19 @@ mod native {
         }
     }
 
+    enum PairStrip<'a> {
+        Packed {
+            rows: &'a [u8],
+            offsets: &'a [usize],
+            tables: (Option<FourBitTables>, Option<ThreeBitStripTables>),
+        },
+        Buffered(&'a [[float32x4_t; 2]]),
+    }
+
+    #[inline]
     #[target_feature(enable = "neon")]
-    fn accumulate_pair_strip_heads<const G: usize, const H: usize>(
-        unpacked: impl Iterator<Item = Option<[float32x4_t; 2]>>,
+    fn accumulate_pair_strip_heads<const BITS: u8, const G: usize, const H: usize>(
+        source: PairStrip<'_>,
         weighted0: &[[f32; G]],
         weighted1: &[[f32; G]],
         chan_base: usize,
@@ -6275,10 +6338,9 @@ mod native {
                 unsafe { vld1q_f32(outputs[1][head_start + h][chan_base + t * 4..].as_ptr()) }
             })
         });
-        for (tiles, (w0, w1)) in unpacked.zip(weighted0.iter().zip(weighted1)) {
-            let Some(tiles) = tiles else {
-                return false;
-            };
+        let mut consume = |index: usize, tiles: [float32x4_t; 2]| {
+            let w0 = &weighted0[index];
+            let w1 = &weighted1[index];
             for h in 0..H {
                 let s0_vec = vdupq_n_f32(w0[head_start + h]);
                 acc0[h][0] = vaddq_f32(acc0[h][0], vmulq_f32(s0_vec, tiles[0]));
@@ -6286,6 +6348,22 @@ mod native {
                 let s1_vec = vdupq_n_f32(w1[head_start + h]);
                 acc1[h][0] = vaddq_f32(acc1[h][0], vmulq_f32(s1_vec, tiles[0]));
                 acc1[h][1] = vaddq_f32(acc1[h][1], vmulq_f32(s1_vec, tiles[1]));
+            }
+        };
+        match source {
+            PairStrip::Packed {
+                rows,
+                offsets,
+                tables,
+            } => {
+                if !visit_value_strips::<BITS, 2>(rows, offsets, chan_base / 8, tables, consume) {
+                    return false;
+                }
+            }
+            PairStrip::Buffered(tiles) => {
+                for (index, &tile) in tiles.iter().enumerate() {
+                    consume(index, tile);
+                }
             }
         }
         let mut strip_finite = vdupq_n_u32(u32::MAX);
@@ -6334,30 +6412,20 @@ mod native {
         outputs: &mut [[[f32; DIMENSION]; G]; 2],
     ) -> bool {
         const TILES: usize = 2;
-        let (tables4, tables3) = tables;
         let strip_chans = TILES * 4;
-        let strip_bytes = if BITS == 4 {
-            strip_chans / 2
-        } else {
-            (strip_chans * 3) / 8
-        };
         let strips = DIMENSION / strip_chans;
         for strip in 0..strips {
             let chan_base = strip * strip_chans;
-            let byte_off = strip * strip_bytes;
-            let decoded = active_offsets.iter().enumerate().map(|(i, &offset)| {
-                if let Some(next) = active_offsets.get(i + 2) {
-                    prefetch_l1(packed_rows[next + byte_off..].as_ptr());
-                }
-                let row_off = offset + byte_off;
-                let slice = &packed_rows[row_off..row_off + strip_bytes];
-                unpack_strip_tiles::<BITS, TILES>(slice, tables4, tables3)
-            });
             // One head block consumes the strip just once. Stream directly
             // into both tokens' sums, retaining the two binary32 roundings.
             if G <= 3 {
-                if !accumulate_pair_strip_heads::<G, G>(
-                    decoded, active_w0, active_w1, chan_base, 0, outputs,
+                let source = PairStrip::Packed {
+                    rows: packed_rows,
+                    offsets: active_offsets,
+                    tables,
+                };
+                if !accumulate_pair_strip_heads::<BITS, G, G>(
+                    source, active_w0, active_w1, chan_base, 0, outputs,
                 ) {
                     return false;
                 }
@@ -6366,34 +6434,37 @@ mod native {
             // Larger groups still decode once and reuse the strip for each
             // subsequent head block.
             let active_unpacked = &mut strip_buffer[..active_offsets.len()];
-            for (tiles, dst) in decoded.zip(active_unpacked.iter_mut()) {
-                let Some(tiles) = tiles else {
-                    return false;
-                };
-                *dst = tiles;
+            if !visit_value_strips::<BITS, TILES>(
+                packed_rows,
+                active_offsets,
+                strip,
+                tables,
+                |index, tiles| active_unpacked[index] = tiles,
+            ) {
+                return false;
             }
             let mut head_start = 0_usize;
             while head_start < G {
                 let step = (G - head_start).min(3);
                 let ok = match step {
-                    1 => accumulate_pair_strip_heads::<G, 1>(
-                        active_unpacked.iter().copied().map(Some),
+                    1 => accumulate_pair_strip_heads::<BITS, G, 1>(
+                        PairStrip::Buffered(active_unpacked),
                         active_w0,
                         active_w1,
                         chan_base,
                         head_start,
                         outputs,
                     ),
-                    2 => accumulate_pair_strip_heads::<G, 2>(
-                        active_unpacked.iter().copied().map(Some),
+                    2 => accumulate_pair_strip_heads::<BITS, G, 2>(
+                        PairStrip::Buffered(active_unpacked),
                         active_w0,
                         active_w1,
                         chan_base,
                         head_start,
                         outputs,
                     ),
-                    _ => accumulate_pair_strip_heads::<G, 3>(
-                        active_unpacked.iter().copied().map(Some),
+                    _ => accumulate_pair_strip_heads::<BITS, G, 3>(
+                        PairStrip::Buffered(active_unpacked),
                         active_w0,
                         active_w1,
                         chan_base,
@@ -7747,6 +7818,52 @@ mod native {
                     super::dot_group_pair_second_cached(packed, bits, &cache).map(f64::to_bits),
                     expected.1.map(f64::to_bits),
                 );
+            }
+        }
+
+        #[test]
+        fn four_bit_strips_fill_both_lookup_halves_in_active_row_order() {
+            if !std::arch::is_aarch64_feature_detected!("neon") {
+                return;
+            }
+            let centroids = std::array::from_fn(|i: usize| {
+                f32::from_bits(0x3f00_0000 | (u32::from(i.to_le_bytes()[0]) * 0x0001_0101))
+            });
+            let packed: [u8; 660] = std::array::from_fn(|i| i.to_le_bytes()[0].wrapping_mul(37));
+            // Skip inactive records, vary alignment, and end exactly at the final byte.
+            let offsets = [1, 134, 399, 532];
+            // SAFETY: NEON was detected and the table holds all sixteen centroids.
+            let tables = unsafe { super::build_strip_tables::<4>(&centroids) };
+            for len in 0..=offsets.len() {
+                for strip in 0..32 {
+                    let mut visited = 0;
+                    let check = |index: usize, tiles: [super::float32x4_t; 2]| {
+                        assert_eq!(index, visited);
+                        visited += 1;
+                        for (tile, values) in tiles.into_iter().enumerate() {
+                            let mut result = [0.0; 4];
+                            // SAFETY: NEON is present and four writable lanes are available.
+                            unsafe { super::vst1q_f32(result.as_mut_ptr(), values) };
+                            for (lane, value) in result.iter().enumerate() {
+                                let byte = packed[offsets[index] + strip * 4 + tile * 2 + lane / 2];
+                                let code = (byte >> (4 * (lane % 2))) & 15;
+                                assert_eq!(value.to_bits(), centroids[usize::from(code)].to_bits());
+                            }
+                        }
+                    };
+                    // SAFETY: NEON was detected and every offset spans a full V4 record.
+                    let ok = unsafe {
+                        super::visit_value_strips::<4, 2>(
+                            &packed,
+                            &offsets[..len],
+                            strip,
+                            tables,
+                            check,
+                        )
+                    };
+                    assert!(ok);
+                    assert_eq!(visited, len);
+                }
             }
         }
 

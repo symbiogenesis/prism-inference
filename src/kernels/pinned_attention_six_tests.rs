@@ -413,6 +413,40 @@ fn group_scores_and_packed_values_match_six_head_oracle() -> crate::Result<()> {
 }
 
 #[test]
+fn six_head_streaming_rejects_late_row_faults_without_publication() {
+    let row = [0x3c00_u16; 67];
+    let mut poisoned = row;
+    poisoned[66] = 0x7e00;
+    let weights = [[0x3400_u16; 6]; 259];
+    let current = [1.0; 64];
+    let extra = [&row[..]; 2];
+    for tail in [&[][..], &[&row[..66]], &[&poisoned[..]], &extra] {
+        let mut out = [[19.0; 64]; 6];
+        let visits = Cell::new(0);
+        let rows = std::iter::repeat_n(&row[..], 257)
+            .chain(tail.iter().copied())
+            .inspect(|_| visits.set(visits.get() + 1));
+        assert!(
+            value_tile_group_packed_gated(
+                rows,
+                &current,
+                &weights,
+                3,
+                out.each_mut().map(<[f32; 64]>::as_mut_slice),
+                [&current; 6],
+            )
+            .is_err()
+        );
+        assert_eq!(visits.get(), 257 + tail.len());
+        assert!(
+            out.iter()
+                .flatten()
+                .all(|v| v.to_bits() == 19.0_f32.to_bits())
+        );
+    }
+}
+
+#[test]
 fn small_group_packed_values_reject_invalid_rows_before_publishing() {
     let valid = [0x3c00_u16; 68];
     let mut poison = valid;

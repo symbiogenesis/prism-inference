@@ -504,13 +504,6 @@ fn decode_six_single_neon(neon: fearless_simd::Neon, weights: [u16; 6]) -> [f32;
     target_env = "msvc",
     target_feature = "neon"
 ))]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Retain chunked-score NEON pair decode helper for direct parity tests."
-    )
-)]
 #[inline]
 fn decode_six_pair_neon(
     neon: fearless_simd::Neon,

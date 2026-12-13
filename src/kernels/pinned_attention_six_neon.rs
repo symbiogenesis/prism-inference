@@ -213,111 +213,6 @@ fn finish_dot_registers<const HEADS: usize>(
     Ok(output)
 }
 
-const STACK_PAST_ROWS: usize = 256;
-
-fn collect_past_rows<'a, 'b>(
-    mut past: impl Iterator<Item = &'a [u16]>,
-    past_len: usize,
-    range: &std::ops::Range<usize>,
-    stack: &'b mut [&'a [u16]; STACK_PAST_ROWS],
-    heap: &'b mut Vec<&'a [u16]>,
-) -> Result<&'b [&'a [u16]]> {
-    let rows: &'b [&'a [u16]] = if past_len <= STACK_PAST_ROWS {
-        for slot in &mut stack[..past_len] {
-            *slot = past
-                .next()
-                .and_then(|row| row.get(range.start..range.end))
-                .ok_or_else(|| invalid("pinned attention value row is short"))?;
-        }
-        &stack[..past_len]
-    } else {
-        heap.try_reserve_exact(past_len)?;
-        for _ in 0..past_len {
-            let row = past
-                .next()
-                .and_then(|row| row.get(range.start..range.end))
-                .ok_or_else(|| invalid("pinned attention value row is short"))?;
-            heap.push(row);
-        }
-        heap.as_slice()
-    };
-    if past.next().is_some() {
-        return Err(invalid("pinned attention value row is long"));
-    }
-    Ok(rows)
-}
-
-#[inline]
-fn pad_pair_sums<const HEADS: usize>(
-    neon: Neon,
-    sums: &mut [[[f32x4<Neon>; HEADS]; 2]; 16],
-    valid_tokens: usize,
-    padded_end: usize,
-) {
-    let zero = f32x4::splat(neon, 0.0);
-    for token in valid_tokens..padded_end {
-        for slot in &mut sums[token % 16] {
-            for sum in slot {
-                *sum = zero.mul_add_precise(zero, *sum);
-            }
-        }
-    }
-}
-
-#[inline]
-fn pad_tail_sums<const HEADS: usize>(
-    neon: Neon,
-    sums: &mut [[f32x4<Neon>; HEADS]; 16],
-    valid_tokens: usize,
-    padded_end: usize,
-) {
-    let zero = f32x4::splat(neon, 0.0);
-    for token in valid_tokens..padded_end {
-        for sum in &mut sums[token % 16] {
-            *sum = zero.mul_add_precise(zero, *sum);
-        }
-    }
-}
-
-#[inline]
-fn reduce_pair_sums<const HEADS: usize>(
-    sums: &[[[f32x4<Neon>; HEADS]; 2]; 16],
-    pair_idx: usize,
-    staged: &mut [[f32x4<Neon>; super::VALUE_TILE / 4]; HEADS],
-    finite: &mut fearless_simd::mask32x4<Neon>,
-) {
-    for slot in 0..2 {
-        let group = pair_idx * 2 + slot;
-        for head in 0..HEADS {
-            let lanes: [f32x4<Neon>; 4] = std::array::from_fn(|lane| {
-                (sums[lane][slot][head] + sums[8 + lane][slot][head])
-                    + (sums[4 + lane][slot][head] + sums[12 + lane][slot][head])
-            });
-            let result = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
-            *finite &= result.is_finite();
-            staged[head][group] = result;
-        }
-    }
-}
-
-#[inline]
-fn reduce_tail_sums<const HEADS: usize>(
-    sums: &[[f32x4<Neon>; HEADS]; 16],
-    group: usize,
-    staged: &mut [[f32x4<Neon>; super::VALUE_TILE / 4]; HEADS],
-    finite: &mut fearless_simd::mask32x4<Neon>,
-) {
-    for head in 0..HEADS {
-        let lanes: [f32x4<Neon>; 4] = std::array::from_fn(|lane| {
-            (sums[lane][head] + sums[8 + lane][head])
-                + (sums[4 + lane][head] + sums[12 + lane][head])
-        });
-        let result = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
-        *finite &= result.is_finite();
-        staged[head][group] = result;
-    }
-}
-
 fn gate_and_store<const HEADS: usize>(
     neon: Neon,
     staged: &[[f32x4<Neon>; super::VALUE_TILE / 4]; HEADS],
@@ -339,83 +234,6 @@ fn gate_and_store<const HEADS: usize>(
         }
     }
     Ok(())
-}
-
-pub(super) fn value_tile_neon<'a>(
-    neon: Neon,
-    past: impl Iterator<Item = &'a [u16]>,
-    current: &[f32],
-    weights: [&[f32]; 6],
-    range: &std::ops::Range<usize>,
-    outputs: [&mut [f32]; 6],
-    gates: [&[f32]; 6],
-) -> Result<()> {
-    let zero = f32x4::splat(neon, 0.0);
-    let groups = current.len() / 4;
-    let num_pairs = groups / 2;
-    let last = weights[0].len() - 1;
-    let mut stack_rows = [&[][..]; STACK_PAST_ROWS];
-    let mut heap_rows = Vec::new();
-    let past_rows = collect_past_rows(past, last, range, &mut stack_rows, &mut heap_rows)?;
-    let padded_end = padded_dot_steps(last + 1);
-    let mut staged = [[zero; super::VALUE_TILE / 4]; 6];
-    let mut finite = zero.is_finite();
-    let last_lane = last % 16;
-    let w_last: [f32x4<Neon>; 6] =
-        std::array::from_fn(|head| f32x4::splat(neon, weights[head][last]));
-
-    for pair_idx in 0..num_pairs {
-        let mut sums = [[[zero; 6]; 2]; 16];
-        let ch_base = pair_idx * 8;
-        for (token, &row) in past_rows.iter().enumerate() {
-            let lane = token % 16;
-            let (first, second) =
-                crate::kernels::neon::f16_bits_to_f32_x8(neon, &row.as_chunks::<8>().0[pair_idx]);
-            for head in 0..6 {
-                let w = f32x4::splat(neon, weights[head][token]);
-                sums[lane][0][head] = first.mul_add_precise(w, sums[lane][0][head]);
-                sums[lane][1][head] = second.mul_add_precise(w, sums[lane][1][head]);
-            }
-        }
-        let c0 = f32x4::from_slice(neon, &current[ch_base..ch_base + 4]);
-        let c1 = f32x4::from_slice(neon, &current[ch_base + 4..ch_base + 8]);
-        for head in 0..6 {
-            sums[last_lane][0][head] = c0.mul_add_precise(w_last[head], sums[last_lane][0][head]);
-            sums[last_lane][1][head] = c1.mul_add_precise(w_last[head], sums[last_lane][1][head]);
-        }
-        pad_pair_sums(neon, &mut sums, last + 1, padded_end);
-        reduce_pair_sums(&sums, pair_idx, &mut staged, &mut finite);
-    }
-
-    if !groups.is_multiple_of(2) {
-        let g = groups - 1;
-        let ch_base = g * 4;
-        let mut sums = [[zero; 6]; 16];
-        for (token, &row) in past_rows.iter().enumerate() {
-            let lane = token % 16;
-            let value = crate::kernels::neon::f16_bits_to_f32_x4(
-                neon,
-                [
-                    row[ch_base],
-                    row[ch_base + 1],
-                    row[ch_base + 2],
-                    row[ch_base + 3],
-                ],
-            );
-            for head in 0..6 {
-                let w = f32x4::splat(neon, weights[head][token]);
-                sums[lane][head] = value.mul_add_precise(w, sums[lane][head]);
-            }
-        }
-        let c = f32x4::from_slice(neon, &current[ch_base..ch_base + 4]);
-        for head in 0..6 {
-            sums[last_lane][head] = c.mul_add_precise(w_last[head], sums[last_lane][head]);
-        }
-        pad_tail_sums(neon, &mut sums, last + 1, padded_end);
-        reduce_tail_sums(&sums, g, &mut staged, &mut finite);
-    }
-
-    gate_and_store(neon, &staged, finite, outputs, gates)
 }
 
 #[inline]
@@ -458,10 +276,14 @@ fn decode_pair_group_weights<const HEADS: usize>(
             std::array::from_fn(|head| second_arr[head]),
         );
     }
-    (
-        decode_single_group_weights(neon, w0),
-        decode_single_group_weights(neon, w1),
-    )
+    // The remaining admitted shape is six heads. Two rows occupy exactly
+    // twelve halves. Widen eight plus four without padding either row.
+    let (a, b) = super::decode_six_pair_neon(
+        neon,
+        std::array::from_fn(|i| w0[i]),
+        std::array::from_fn(|i| w1[i]),
+    );
+    (std::array::from_fn(|i| a[i]), std::array::from_fn(|i| b[i]))
 }
 
 type ChannelSums<const HEADS: usize> = [[f32x4<Neon>; HEADS]; super::VALUE_TILE / 4];
@@ -497,9 +319,47 @@ fn accumulate_cached_channels<const HEADS: usize>(
     }
 }
 
-// Three heads occupy 12 KiB of temporal accumulators across the full tile.
-// Keep the compact channel-major path for complete six-head groups.
-fn value_tile_small_group_neon<'a, const HEADS: usize>(
+#[expect(
+    clippy::large_stack_arrays,
+    reason = "The fixed six-head temporal accumulator is bounded to 24 KiB."
+)]
+pub(super) fn value_tile_neon<'a>(
+    neon: Neon,
+    mut past: impl Iterator<Item = &'a [u16]>,
+    current: &[f32],
+    weights: [&[f32]; 6],
+    range: &std::ops::Range<usize>,
+    outputs: [&mut [f32]; 6],
+    gates: [&[f32]; 6],
+) -> Result<()> {
+    let zero = f32x4::splat(neon, 0.0);
+    let mut sums: [ChannelSums<6>; 16] = [[[zero; 6]; super::VALUE_TILE / 4]; 16];
+    let past_len = weights[0].len() - 1;
+    for token in 0..past_len {
+        let row = past
+            .next()
+            .and_then(|row| row.get(range.clone()))
+            .ok_or_else(|| invalid("pinned attention value row is short"))?;
+        accumulate_cached_channels(neon, row, weights.map(|w| w[token]), &mut sums[token % 16]);
+    }
+    if past.next().is_some() {
+        return Err(invalid("pinned attention value row is long"));
+    }
+    finish_channels(
+        neon,
+        &mut sums,
+        current,
+        weights.map(|w| w[past_len]),
+        past_len,
+        outputs,
+        gates,
+    )
+}
+
+// Stream the entire tile in token order. Even a six-head group fits the
+// existing 24 KiB temporal budget. Each row and probability is read once
+// regardless of context length, with no directory of borrowed rows.
+pub(super) fn value_tile_group_packed_neon<'a, const HEADS: usize>(
     neon: Neon,
     mut past: impl Iterator<Item = &'a [u16]>,
     current: &[f32],
@@ -532,8 +392,21 @@ fn value_tile_small_group_neon<'a, const HEADS: usize>(
         return Err(invalid("pinned attention value row is long"));
     }
 
-    let current_weights =
-        decode_single_group_weights(neon, weights[past_len]).map(|value| f32x4::splat(neon, value));
+    let last = decode_single_group_weights(neon, weights[past_len]);
+    finish_channels(neon, &mut sums, current, last, past_len, outputs, gates)
+}
+
+fn finish_channels<const HEADS: usize>(
+    neon: Neon,
+    sums: &mut [ChannelSums<HEADS>; 16],
+    current: &[f32],
+    last: [f32; HEADS],
+    past_len: usize,
+    outputs: [&mut [f32]; HEADS],
+    gates: [&[f32]; HEADS],
+) -> Result<()> {
+    let zero = f32x4::splat(neon, 0.0);
+    let current_weights = last.map(|value| f32x4::splat(neon, value));
     let (current, _) = current.as_chunks::<4>();
     for (chunk, channels) in current.iter().zip(&mut sums[past_len % 16]) {
         accumulate_channels(channels, f32x4::load_array(neon, *chunk), &current_weights);
@@ -555,183 +428,6 @@ fn value_tile_small_group_neon<'a, const HEADS: usize>(
             *result = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
             finite &= result.is_finite();
         }
-    }
-    gate_and_store(neon, &staged, finite, outputs, gates)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep channel-pair accumulation separated from tail handling cleanly."
-)]
-fn accumulate_packed_pair<const HEADS: usize>(
-    neon: Neon,
-    pair_idx: usize,
-    weight_pairs: &[[[u16; HEADS]; 2]],
-    weight_tail: &[[u16; HEADS]],
-    row_pairs: &[[&[u16]; 2]],
-    row_tail: &[&[u16]],
-    current: &[f32],
-    w_last: [f32x4<Neon>; HEADS],
-    past_len: usize,
-    padded_end: usize,
-    staged: &mut [[f32x4<Neon>; super::VALUE_TILE / 4]; HEADS],
-    finite: &mut fearless_simd::mask32x4<Neon>,
-) {
-    let zero = f32x4::splat(neon, 0.0);
-    let mut sums = [[[zero; HEADS]; 2]; 16];
-    let ch_base = pair_idx * 8;
-    let mut token = 0;
-    for (&[w0_bits, w1_bits], &[row0, row1]) in weight_pairs.iter().zip(row_pairs) {
-        let (w0, w1) = decode_pair_group_weights(neon, w0_bits, w1_bits);
-        let w0_splat = w0.map(|weight| f32x4::splat(neon, weight));
-        let w1_splat = w1.map(|weight| f32x4::splat(neon, weight));
-        let lane0 = token % 16;
-        let lane1 = (token + 1) % 16;
-        token += 2;
-        let (v0_0, v0_1) =
-            crate::kernels::neon::f16_bits_to_f32_x8(neon, &row0.as_chunks::<8>().0[pair_idx]);
-        let (v1_0, v1_1) =
-            crate::kernels::neon::f16_bits_to_f32_x8(neon, &row1.as_chunks::<8>().0[pair_idx]);
-        for h in 0..HEADS {
-            sums[lane0][0][h] = v0_0.mul_add_precise(w0_splat[h], sums[lane0][0][h]);
-            sums[lane0][1][h] = v0_1.mul_add_precise(w0_splat[h], sums[lane0][1][h]);
-            sums[lane1][0][h] = v1_0.mul_add_precise(w1_splat[h], sums[lane1][0][h]);
-            sums[lane1][1][h] = v1_1.mul_add_precise(w1_splat[h], sums[lane1][1][h]);
-        }
-    }
-    if let (Some(&tail_bits), Some(&row)) = (weight_tail.first(), row_tail.first()) {
-        let w_tail = decode_single_group_weights(neon, tail_bits).map(|w| f32x4::splat(neon, w));
-        let lane = token % 16;
-        let (v0, v1) =
-            crate::kernels::neon::f16_bits_to_f32_x8(neon, &row.as_chunks::<8>().0[pair_idx]);
-        for h in 0..HEADS {
-            sums[lane][0][h] = v0.mul_add_precise(w_tail[h], sums[lane][0][h]);
-            sums[lane][1][h] = v1.mul_add_precise(w_tail[h], sums[lane][1][h]);
-        }
-    }
-    let last_lane = past_len % 16;
-    let c0 = f32x4::from_slice(neon, &current[ch_base..ch_base + 4]);
-    let c1 = f32x4::from_slice(neon, &current[ch_base + 4..ch_base + 8]);
-    for h in 0..HEADS {
-        sums[last_lane][0][h] = c0.mul_add_precise(w_last[h], sums[last_lane][0][h]);
-        sums[last_lane][1][h] = c1.mul_add_precise(w_last[h], sums[last_lane][1][h]);
-    }
-    pad_pair_sums(neon, &mut sums, past_len + 1, padded_end);
-    reduce_pair_sums(&sums, pair_idx, staged, finite);
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep odd 4-channel tail accumulation separated cleanly."
-)]
-fn accumulate_packed_tail<const HEADS: usize>(
-    neon: Neon,
-    group: usize,
-    weight_pairs: &[[[u16; HEADS]; 2]],
-    weight_tail: &[[u16; HEADS]],
-    row_pairs: &[[&[u16]; 2]],
-    row_tail: &[&[u16]],
-    current: &[f32],
-    w_last: [f32x4<Neon>; HEADS],
-    past_len: usize,
-    padded_end: usize,
-    staged: &mut [[f32x4<Neon>; super::VALUE_TILE / 4]; HEADS],
-    finite: &mut fearless_simd::mask32x4<Neon>,
-) {
-    let zero = f32x4::splat(neon, 0.0);
-    let ch_base = group * 4;
-    let mut sums = [[zero; HEADS]; 16];
-    let mut token = 0;
-    for (&[w0_bits, w1_bits], &[row0, row1]) in weight_pairs.iter().zip(row_pairs) {
-        let (w0, w1) = decode_pair_group_weights(neon, w0_bits, w1_bits);
-        let w0_splat = w0.map(|weight| f32x4::splat(neon, weight));
-        let w1_splat = w1.map(|weight| f32x4::splat(neon, weight));
-        let lane0 = token % 16;
-        let lane1 = (token + 1) % 16;
-        token += 2;
-        let v0 = crate::kernels::neon::f16_bits_to_f32_x4(neon, row0.as_chunks::<4>().0[group]);
-        let v1 = crate::kernels::neon::f16_bits_to_f32_x4(neon, row1.as_chunks::<4>().0[group]);
-        for h in 0..HEADS {
-            sums[lane0][h] = v0.mul_add_precise(w0_splat[h], sums[lane0][h]);
-            sums[lane1][h] = v1.mul_add_precise(w1_splat[h], sums[lane1][h]);
-        }
-    }
-    if let (Some(&tail_bits), Some(&row)) = (weight_tail.first(), row_tail.first()) {
-        let w_tail = decode_single_group_weights(neon, tail_bits).map(|w| f32x4::splat(neon, w));
-        let lane = token % 16;
-        let v = crate::kernels::neon::f16_bits_to_f32_x4(neon, row.as_chunks::<4>().0[group]);
-        for h in 0..HEADS {
-            sums[lane][h] = v.mul_add_precise(w_tail[h], sums[lane][h]);
-        }
-    }
-    let last_lane = past_len % 16;
-    let c = f32x4::from_slice(neon, &current[ch_base..ch_base + 4]);
-    for h in 0..HEADS {
-        sums[last_lane][h] = c.mul_add_precise(w_last[h], sums[last_lane][h]);
-    }
-    pad_tail_sums(neon, &mut sums, past_len + 1, padded_end);
-    reduce_tail_sums(&sums, group, staged, finite);
-}
-
-pub(super) fn value_tile_group_packed_neon<'a, const HEADS: usize>(
-    neon: Neon,
-    past: impl Iterator<Item = &'a [u16]>,
-    current: &[f32],
-    weights: &[[u16; HEADS]],
-    range: &std::ops::Range<usize>,
-    outputs: [&mut [f32]; HEADS],
-    gates: [&[f32]; HEADS],
-) -> Result<()> {
-    if matches!(HEADS, 2 | 3) {
-        // Widen each row's probabilities once and consume its contiguous
-        // channels in order without collecting cache-row references.
-        return value_tile_small_group_neon(neon, past, current, weights, range, outputs, gates);
-    }
-    let zero = f32x4::splat(neon, 0.0);
-    let groups = outputs[0].len() / 4;
-    let num_pairs = groups / 2;
-    let past_len = weights.len() - 1;
-    let mut stack_rows = [&[][..]; STACK_PAST_ROWS];
-    let mut heap_rows = Vec::new();
-    let past_rows = collect_past_rows(past, past_len, range, &mut stack_rows, &mut heap_rows)?;
-    let padded_end = padded_dot_steps(past_len + 1);
-    let mut staged = [[zero; super::VALUE_TILE / 4]; HEADS];
-    let mut finite = zero.is_finite();
-    let (weight_pairs, weight_tail) = weights[..past_len].as_chunks::<2>();
-    let (row_pairs, row_tail) = past_rows.as_chunks::<2>();
-    let w_last =
-        decode_single_group_weights(neon, weights[past_len]).map(|w| f32x4::splat(neon, w));
-    for pair_idx in 0..num_pairs {
-        accumulate_packed_pair(
-            neon,
-            pair_idx,
-            weight_pairs,
-            weight_tail,
-            row_pairs,
-            row_tail,
-            current,
-            w_last,
-            past_len,
-            padded_end,
-            &mut staged,
-            &mut finite,
-        );
-    }
-    if !groups.is_multiple_of(2) {
-        accumulate_packed_tail(
-            neon,
-            groups - 1,
-            weight_pairs,
-            weight_tail,
-            row_pairs,
-            row_tail,
-            current,
-            w_last,
-            past_len,
-            padded_end,
-            &mut staged,
-            &mut finite,
-        );
     }
     gate_and_store(neon, &staged, finite, outputs, gates)
 }

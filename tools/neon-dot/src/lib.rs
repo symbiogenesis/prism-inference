@@ -3862,7 +3862,9 @@ mod tests {
             chunk[0] = power;
         }
         let activations = [Ptq1CompactActivation::new([1.0; 4], values)];
-        let prepared = dot.prepare_compact(&activations).ok_or("PTQ1 preparation")?;
+        let prepared = dot
+            .prepare_compact(&activations)
+            .ok_or("PTQ1 preparation")?;
         for byte in 0..=u8::MAX {
             let blocks: [[u8; 28]; 16] = std::array::from_fn(|row| {
                 let mut block = [0_u8; 28];
@@ -3880,18 +3882,24 @@ mod tests {
                 f32::from(sum).to_bits()
             });
             assert_eq!(
-                prepared.dot_scaled_rows::<16, true>(rows).map(|v| v.map(f32::to_bits)),
+                prepared
+                    .dot_scaled_rows::<16, true>(rows)
+                    .map(|v| v.map(f32::to_bits)),
                 Some(expected),
                 "pinned byte={byte}"
             );
             assert_eq!(
-                prepared.dot_scaled_rows::<16, false>(rows).map(|v| v.map(f32::to_bits)),
+                prepared
+                    .dot_scaled_rows::<16, false>(rows)
+                    .map(|v| v.map(f32::to_bits)),
                 Some(expected),
                 "source byte={byte}"
             );
             let first = std::array::from_fn(|r| rows[r]);
             assert_eq!(
-                prepared.dot_scaled_rows::<8, true>(first).map(|v| v.map(f32::to_bits)),
+                prepared
+                    .dot_scaled_rows::<8, true>(first)
+                    .map(|v| v.map(f32::to_bits)),
                 Some(std::array::from_fn(|r| expected[r])),
                 "pinned tail byte={byte}"
             );

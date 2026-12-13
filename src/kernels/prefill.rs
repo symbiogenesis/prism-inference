@@ -1545,7 +1545,11 @@ impl ProjectionTile {
                     1..=8 => rows.fill::<8>(all_outputs, decoded, check, &dot_four, &dot_one),
                     9..=16 => rows.fill::<16>(all_outputs, decoded, check, &dot_four, &dot_one),
                     _ => rows.fill::<MAX_TILE_TOKENS>(
-                        all_outputs, decoded, check, &dot_four, &dot_one,
+                        all_outputs,
+                        decoded,
+                        check,
+                        &dot_four,
+                        &dot_one,
                     ),
                 };
             }

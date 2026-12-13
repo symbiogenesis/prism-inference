@@ -4016,10 +4016,16 @@ fn dot_scaled_8x8_chunks_panels_i8mm<const FUSED: bool>(
 ) -> Option<()> {
     match panels.len() {
         1 => dot_scaled_8x8_stream_panels_i8mm::<FUSED, 4, false>(
-            rows, panels.as_flattened().first_chunk()?, &[], outputs,
+            rows,
+            panels.as_flattened().first_chunk()?,
+            &[],
+            outputs,
         ),
         2 => dot_scaled_8x8_stream_panels_i8mm::<FUSED, 8, false>(
-            rows, panels.as_flattened().first_chunk()?, &[], outputs,
+            rows,
+            panels.as_flattened().first_chunk()?,
+            &[],
+            outputs,
         ),
         _ => dot_scaled_8x8_tiled_panels_i8mm::<FUSED>(rows, panels, outputs),
     }
@@ -4731,25 +4737,46 @@ fn dot_scaled_8x_tokens_panels_dispatch_i8mm<const FUSED: bool>(
     match tokens.len() {
         1 => return dot_scaled_8x_1_dotprod::<FUSED>(rows, tokens[0], out),
         2 => dot_scaled_8x8_stream_panels_i8mm::<FUSED, 1, false>(
-            rows, panels.first_chunk()?, &[], &mut buffer,
+            rows,
+            panels.first_chunk()?,
+            &[],
+            &mut buffer,
         ),
         3 => dot_scaled_8x8_stream_panels_i8mm::<FUSED, 1, true>(
-            rows, panels.first_chunk()?, tokens[2], &mut buffer,
+            rows,
+            panels.first_chunk()?,
+            tokens[2],
+            &mut buffer,
         ),
         4 => dot_scaled_8x8_stream_panels_i8mm::<FUSED, 2, false>(
-            rows, panels.first_chunk()?, &[], &mut buffer,
+            rows,
+            panels.first_chunk()?,
+            &[],
+            &mut buffer,
         ),
         5 => dot_scaled_8x8_stream_panels_i8mm::<FUSED, 2, true>(
-            rows, panels.first_chunk()?, tokens[4], &mut buffer,
+            rows,
+            panels.first_chunk()?,
+            tokens[4],
+            &mut buffer,
         ),
         6 => dot_scaled_8x8_stream_panels_i8mm::<FUSED, 3, false>(
-            rows, panels.first_chunk()?, &[], &mut buffer,
+            rows,
+            panels.first_chunk()?,
+            &[],
+            &mut buffer,
         ),
         7 => dot_scaled_8x8_stream_panels_i8mm::<FUSED, 3, true>(
-            rows, panels.first_chunk()?, tokens[6], &mut buffer,
+            rows,
+            panels.first_chunk()?,
+            tokens[6],
+            &mut buffer,
         ),
         8 => dot_scaled_8x8_stream_panels_i8mm::<FUSED, 4, false>(
-            rows, panels.first_chunk()?, &[], &mut buffer,
+            rows,
+            panels.first_chunk()?,
+            &[],
+            &mut buffer,
         ),
         _ => return None,
     }?;
@@ -5768,14 +5795,24 @@ macro_rules! ptq1_residue_pair_asm {
     ($dst:literal, $lo:literal, $hi:literal) => {
         concat!(
             "mul v30.16b, v26.16b, v21.16b\n",
-            "movi ", $dst, ".2d, #0\n",
+            "movi ",
+            $dst,
+            ".2d, #0\n",
             "cmhs v28.16b, v30.16b, v26.16b\n",
             "usra v28.16b, v26.16b, #7\n",
             "mul v26.16b, v30.16b, v21.16b\n",
-            "sdot ", $dst, ".4s, v28.16b, ", $lo, ".16b\n",
+            "sdot ",
+            $dst,
+            ".4s, v28.16b, ",
+            $lo,
+            ".16b\n",
             "cmhs v29.16b, v26.16b, v30.16b\n",
             "usra v29.16b, v30.16b, #7\n",
-            "sdot ", $dst, ".4s, v29.16b, ", $hi, ".16b\n",
+            "sdot ",
+            $dst,
+            ".4s, v29.16b, ",
+            $hi,
+            ".16b\n",
         )
     };
 }
@@ -5846,11 +5883,19 @@ macro_rules! ptq1_row_pinned_asm {
 macro_rules! ptq1_row_source_asm {
     ($p:literal, $dst_vec:literal, $dst_lane:literal, $step4:literal) => {
         concat!(
-            "ldr q26, [{", $p, "}], #16\n",
+            "ldr q26, [{",
+            $p,
+            "}], #16\n",
             ptq1_residue_pair_asm!("v2", "v8", "v9"),
             ptq1_residue_pair_asm!("v3", "v10", "v11"),
-            "ld1r {{v30.2d}}, [{", $p, "}], #8\n",
-            "ld1r {{v31.4h}}, [{", $p, "}], {", $step4, "}\n",
+            "ld1r {{v30.2d}}, [{",
+            $p,
+            "}], #8\n",
+            "ld1r {{v31.4h}}, [{",
+            $p,
+            "}], {",
+            $step4,
+            "}\n",
             "cmhi v28.16b, v19.16b, v26.16b\n",
             "cmhi v29.16b, v26.16b, v20.16b\n",
             "mul v26.16b, v30.16b, v22.16b\n",
@@ -5886,7 +5931,11 @@ macro_rules! ptq1_row_source_asm {
             "fadd s28, s28, s29\n",
             "dup s29, v2.s[3]\n",
             "fadd s28, s28, s29\n",
-            "mov ", $dst_vec, ".s[", $dst_lane, "], v28.s[0]\n",
+            "mov ",
+            $dst_vec,
+            ".s[",
+            $dst_lane,
+            "], v28.s[0]\n",
         )
     };
 }

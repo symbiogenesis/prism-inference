@@ -7,6 +7,7 @@ use crate::{Result, invalid};
 use super::{MAX_ROW_WORKERS, PREFILL_CHUNK_WORK_FACTOR, Task, fill_tile_task, tile_chunk_rows};
 
 #[cfg(feature = "parallel-rows")]
+#[derive(Default)]
 struct SiblingTask<'a, const TOKENS: usize> {
     bytes: &'a [u8],
     rows: Task<'a, TOKENS>,
@@ -15,7 +16,6 @@ struct SiblingTask<'a, const TOKENS: usize> {
 impl RowParallelism {
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "Keep bounded sibling borrows, joined cancellation and ordered failures together."
     )]
     pub(in crate::kernels) fn fill_tile_siblings_four_rows<const TOKENS: usize>(
@@ -55,27 +55,18 @@ impl RowParallelism {
             // Prime/Performance cores; there is no heap task vector or weight copy.
             let mut tasks: [SiblingTask<'_, TOKENS>;
                 PREFILL_CHUNK_WORK_FACTOR * MAX_ROW_WORKERS + 2] =
-                std::array::from_fn(|_| SiblingTask {
-                    bytes: &[],
-                    rows: Task {
-                        outputs: std::array::from_fn(|_| -> &mut [f32] { &mut [] }),
-                        error: None,
-                        decoded_blocks: 0,
-                    },
-                });
+                std::array::from_fn(|_| SiblingTask::default());
             let mut task_count = 0;
             for (bytes, group) in data.iter().zip(outputs.iter_mut()) {
                 let rows = bytes.len() / row_bytes;
                 let count = rows.div_ceil(task_rows);
+                let slots = &mut tasks[task_count..task_count + count];
+                for (task, weights) in slots.iter_mut().zip(bytes.chunks(task_rows * row_bytes)) {
+                    task.bytes = weights;
+                }
                 for (token, output) in group.iter_mut().enumerate() {
                     output.resize(rows, 0.0);
-                    for (index, (task, chunk)) in tasks[task_count..task_count + count]
-                        .iter_mut()
-                        .zip(output.chunks_mut(task_rows))
-                        .enumerate()
-                    {
-                        let start = index * task_rows * row_bytes;
-                        task.bytes = &bytes[start..start + chunk.len() * row_bytes];
+                    for (task, chunk) in slots.iter_mut().zip(output.chunks_mut(task_rows)) {
                         task.rows.outputs[token] = chunk;
                     }
                 }
@@ -91,6 +82,7 @@ impl RowParallelism {
                         &mut task.rows,
                         task.bytes,
                         row_bytes,
+                        tokens,
                         &cancelled,
                         &dot_eight,
                         &dot_four,

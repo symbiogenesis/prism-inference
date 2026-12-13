@@ -3846,6 +3846,60 @@ mod tests {
     }
 
     #[test]
+    fn exhaustive_ptq1_residues_survive_scaled_sdot_rows() -> Result<(), &'static str> {
+        #[cfg(target_arch = "aarch64")]
+        let Some(dot) = Ptq1Dotprod::detect() else {
+            return Ok(());
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let dot = Ptq1Dotprod { _detected: () };
+
+        // Read the five trits of a single packed byte as a balanced ternary
+        // integer. Its representation is unique, even for noncanonical bytes,
+        // and every intermediate integer is exactly representable in f32.
+        let mut values = [0_i8; 128];
+        for (chunk, power) in values.chunks_exact_mut(16).zip([1, 3, 9, 27, 81]) {
+            chunk[0] = power;
+        }
+        let activations = [Ptq1CompactActivation::new([1.0; 4], values)];
+        let prepared = dot.prepare_compact(&activations).ok_or("PTQ1 preparation")?;
+        for byte in 0..=u8::MAX {
+            let blocks: [[u8; 28]; 16] = std::array::from_fn(|row| {
+                let mut block = [0_u8; 28];
+                block[0] = byte.wrapping_add(row.to_le_bytes()[0].wrapping_mul(31));
+                block[26..].copy_from_slice(&0x3c00_u16.to_le_bytes());
+                block
+            });
+            let rows = blocks.each_ref().map(<[u8; 28]>::as_slice);
+            let expected = blocks.map(|block| {
+                let sum: i16 = reference_ptq1_trits(&block)
+                    .into_iter()
+                    .zip(values)
+                    .map(|(t, v)| i16::from(t) * i16::from(v))
+                    .sum();
+                f32::from(sum).to_bits()
+            });
+            assert_eq!(
+                prepared.dot_scaled_rows::<16, true>(rows).map(|v| v.map(f32::to_bits)),
+                Some(expected),
+                "pinned byte={byte}"
+            );
+            assert_eq!(
+                prepared.dot_scaled_rows::<16, false>(rows).map(|v| v.map(f32::to_bits)),
+                Some(expected),
+                "source byte={byte}"
+            );
+            let first = std::array::from_fn(|r| rows[r]);
+            assert_eq!(
+                prepared.dot_scaled_rows::<8, true>(first).map(|v| v.map(f32::to_bits)),
+                Some(std::array::from_fn(|r| expected[r])),
+                "pinned tail byte={byte}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sdot_and_smmla_match_scalar_reference() {
         let r0: [i8; 32] = std::array::from_fn(|i| {
             i8::from_ne_bytes([i.to_le_bytes()[0].wrapping_mul(53).wrapping_add(11)])

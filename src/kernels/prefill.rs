@@ -399,11 +399,31 @@ impl ProjectionTile {
         let mut reused_batch = false;
         let result = (|| {
             let (columns, rows, block_bytes) = dimensions(tensor)?;
+            // A short first sibling still shares this preparation with all
+            // later four-row NEON and eight-row DOTPROD/I8MM consumers.
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            let mut max_rows = rows;
             for (sibling, outputs) in tensors.iter().zip(all_outputs.iter_mut()).skip(1) {
                 if outputs.len() != inputs.len() {
                     return Err(invalid("invalid bounded projection tile"));
                 }
                 let (_, sibling_rows, _) = dimensions(sibling)?;
+                #[cfg(all(
+                    feature = "experimental-neon",
+                    target_arch = "aarch64",
+                    target_os = "windows",
+                    target_env = "msvc",
+                    target_feature = "neon"
+                ))]
+                {
+                    max_rows = max_rows.max(sibling_rows);
+                }
                 for output in outputs.iter_mut() {
                     output.try_reserve_exact(sibling_rows.saturating_sub(output.len()))?;
                 }
@@ -444,6 +464,17 @@ impl ProjectionTile {
                     MatvecScratch::with_backend(self.backend)
                 });
             }
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            let prepare_pq2 = tensor.kind == PQ2
+                && max_rows >= 4
+                && columns.is_multiple_of(256)
+                && !matches!(self.backend, MatvecBackend::Scalar);
             let parallel_prepare = !reuse_prepared && self.row_parallelism.uses_pool(inputs.len());
             for ((scratch, input), output) in self
                 .preparations
@@ -464,28 +495,13 @@ impl ProjectionTile {
                         target_env = "msvc",
                         target_feature = "neon"
                     ))]
-                    if tensor.kind == PQ2
-                        && rows >= 4
-                        && columns.is_multiple_of(256)
-                        && !matches!(self.backend, MatvecBackend::Scalar)
-                    {
+                    if prepare_pq2 {
                         scratch.prepare_pq2_consumption()?;
                     }
                 }
                 output.try_reserve_exact(rows.saturating_sub(output.len()))?;
             }
             if parallel_prepare {
-                #[cfg(all(
-                    feature = "experimental-neon",
-                    target_arch = "aarch64",
-                    target_os = "windows",
-                    target_env = "msvc",
-                    target_feature = "neon"
-                ))]
-                let prepare_pq2 = tensor.kind == PQ2
-                    && rows >= 4
-                    && columns.is_multiple_of(256)
-                    && !matches!(self.backend, MatvecBackend::Scalar);
                 self.row_parallelism.update_chunks(
                     &mut self.preparations[..inputs.len()],
                     1,
@@ -514,12 +530,7 @@ impl ProjectionTile {
                 target_env = "msvc",
                 target_feature = "neon"
             ))]
-            if reuse_prepared
-                && tensor.kind == PQ2
-                && rows >= 4
-                && columns.is_multiple_of(256)
-                && !matches!(self.backend, MatvecBackend::Scalar)
-            {
+            if reuse_prepared && prepare_pq2 {
                 for scratch in &mut self.preparations[..inputs.len()] {
                     if scratch.pq2_consumption.is_empty() {
                         scratch.prepare_pq2_consumption()?;
@@ -545,15 +556,7 @@ impl ProjectionTile {
                 target_env = "msvc",
                 target_feature = "neon"
             ))]
-            if tensor.kind == PQ2
-                && inputs.len() >= 2
-                && columns.is_multiple_of(256)
-                && !matches!(self.backend, MatvecBackend::Scalar)
-                && (rows >= 8
-                    || tensors[1..]
-                        .iter()
-                        .any(|t| dimensions(t).is_ok_and(|(_, r, _)| r >= 8)))
-            {
+            if prepare_pq2 && inputs.len() >= 2 && max_rows >= 8 {
                 let block_count = columns / 128;
                 if self.preparations[..inputs.len()]
                     .iter()
@@ -598,10 +601,7 @@ impl ProjectionTile {
                 && inputs.len() >= 2
                 && columns.is_multiple_of(128)
                 && !matches!(self.backend, MatvecBackend::Scalar)
-                && (rows >= 8
-                    || tensors[1..]
-                        .iter()
-                        .any(|t| dimensions(t).is_ok_and(|(_, r, _)| r >= 8)))
+                && max_rows >= 8
             {
                 let q8_len = columns / 32;
                 if self.preparations[..inputs.len()]
@@ -647,10 +647,7 @@ impl ProjectionTile {
                 && inputs.len() >= 2
                 && columns.is_multiple_of(32)
                 && !matches!(self.backend, MatvecBackend::Scalar)
-                && (rows >= 8
-                    || tensors[1..]
-                        .iter()
-                        .any(|t| dimensions(t).is_ok_and(|(_, r, _)| r >= 8)))
+                && max_rows >= 8
             {
                 let q8_blocks = columns / 32;
                 if self.preparations[..inputs.len()]

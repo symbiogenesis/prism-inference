@@ -28,6 +28,57 @@ fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|value| value.to_bits()).collect()
 }
 
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[test]
+fn short_first_pq2_sibling_keeps_later_neon_tiles_eligible() -> Result<()> {
+    let short = tensor(256, 3, 0x19);
+    let inputs = vec![vec![1.0; 256]; 9];
+    for rows in [3, 4, 8, 13] {
+        let sibling = tensor(256, rows, 0xe4);
+        for reuse in [false, true] {
+            let mut tile = ProjectionTile::with_backend(MatvecBackend::Auto);
+            #[cfg(feature = "parallel-rows")]
+            tile.set_row_parallelism(RowParallelism::new(4)?);
+            let mut a = vec![Vec::new(); inputs.len()];
+            let mut b = a.clone();
+            if reuse {
+                tile.project(&short, &inputs, &mut a, true, &|| Ok(()))?;
+            }
+            tile.project_siblings_with_previous(
+                reuse.then_some(&short),
+                &[&short, &sibling],
+                &inputs,
+                &mut [&mut a, &mut b],
+                true,
+                &|| Ok(()),
+            )?;
+            for scratch in &tile.preparations {
+                assert_eq!(scratch.preparation_count(), 1);
+                assert_eq!(scratch.pq2_consumption.len(), if rows >= 4 { 2 } else { 0 });
+            }
+            assert_eq!(
+                tile.pq2_panels_valid,
+                rows >= 8
+                    && bonsai_neon_dot::Pq2Dotprod::detect()
+                        .is_some_and(bonsai_neon_dot::Pq2Dotprod::has_i8mm)
+            );
+            let mut scalar = MatvecScratch::with_pinned_backend(MatvecBackend::Scalar);
+            let mut expected = Vec::new();
+            matvec_into(&sibling, &inputs[0], &mut expected, &mut scalar)?;
+            for output in b {
+                assert_eq!(bits(&output), bits(&expected));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn bf16_tensor(columns: usize, rows: usize) -> Tensor {
     let data: Vec<u8> = [0x3f80_u16, 0xc000, 0x8000, 0x0080, 0x3eaa, 0x4000, 0x0001]
         .into_iter()

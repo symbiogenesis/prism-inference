@@ -272,6 +272,18 @@ fn extract_trit_s8x16_consts(v: uint8x16_t, c86: uint8x16_t, c171: uint8x16_t) -
     vsubq_s8(lt_86, ge_171)
 }
 
+/// Given `next = (3 * v) mod 256`, the high byte of `3 * v` is
+/// `(v >> 7) + (next < v)`. The first term counts the carry from doubling
+/// and the second counts the carry from adding v to that low byte. Subtract
+/// one by using the complementary comparison's all-ones mask. CMHS and USRA
+/// therefore recover the signed trit wherever we already need both residues.
+#[inline]
+#[target_feature(enable = "neon")]
+fn trit_from_residues(v: uint8x16_t, next: uint8x16_t) -> int8x16_t {
+    use core::arch::aarch64::vsraq_n_u8;
+    vreinterpretq_s8_u8(vsraq_n_u8::<7>(vcgeq_u8(next, v), v))
+}
+
 #[inline]
 #[target_feature(enable = "neon")]
 fn unpack_ptq1_vectors(packed: &[u8; 28]) -> [int8x16_t; 8] {
@@ -283,11 +295,15 @@ fn unpack_ptq1_vectors(packed: &[u8; 28]) -> [int8x16_t; 8] {
     let c86 = vdupq_n_u8(86);
     let c171 = vdupq_n_u8(171);
     let q0 = load_u8x16(&packed[..16].as_chunks::<16>().0[0]);
-    let t0 = extract_trit_s8x16_consts(q0, c86, c171);
-    let t1 = extract_trit_s8x16_consts(vmulq_u8(q0, vdupq_n_u8(3)), c86, c171);
-    let t2 = extract_trit_s8x16_consts(vmulq_u8(q0, vdupq_n_u8(9)), c86, c171);
-    let t3 = extract_trit_s8x16_consts(vmulq_u8(q0, vdupq_n_u8(27)), c86, c171);
-    let t4 = extract_trit_s8x16_consts(vmulq_u8(q0, vdupq_n_u8(81)), c86, c171);
+    let q1 = vmulq_u8(q0, vdupq_n_u8(3));
+    let q2 = vmulq_u8(q0, vdupq_n_u8(9));
+    let q3 = vmulq_u8(q0, vdupq_n_u8(27));
+    let q4 = vmulq_u8(q0, vdupq_n_u8(81));
+    let t0 = trit_from_residues(q0, q1);
+    let t1 = trit_from_residues(q1, q2);
+    let t2 = trit_from_residues(q2, q3);
+    let t3 = trit_from_residues(q3, q4);
+    let t4 = extract_trit_s8x16_consts(q4, c86, c171);
 
     let q_mid_half = load_u8x8(&packed[16..24].as_chunks::<8>().0[0]);
     let q_mid = vcombine_u8(q_mid_half, q_mid_half);
@@ -6050,16 +6066,19 @@ fn unpack_ptq1_group_consts(
     match group {
         0 => {
             let q0 = load_u8x16(&packed[..16].as_chunks::<16>().0[0]);
+            let q1 = vmulq_u8(q0, vdupq_n_u8(3));
             (
-                extract_trit_s8x16_consts(q0, c86, c171),
-                extract_trit_s8x16_consts(vmulq_u8(q0, vdupq_n_u8(3)), c86, c171),
+                trit_from_residues(q0, q1),
+                extract_trit_s8x16_consts(q1, c86, c171),
             )
         }
         1 => {
             let q0 = load_u8x16(&packed[..16].as_chunks::<16>().0[0]);
+            let q2 = vmulq_u8(q0, vdupq_n_u8(9));
+            let q3 = vmulq_u8(q0, vdupq_n_u8(27));
             (
-                extract_trit_s8x16_consts(vmulq_u8(q0, vdupq_n_u8(9)), c86, c171),
-                extract_trit_s8x16_consts(vmulq_u8(q0, vdupq_n_u8(27)), c86, c171),
+                trit_from_residues(q2, q3),
+                extract_trit_s8x16_consts(q3, c86, c171),
             )
         }
         2 => {

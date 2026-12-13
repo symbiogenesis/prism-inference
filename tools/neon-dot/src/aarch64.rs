@@ -999,7 +999,8 @@ macro_rules! pq2_quad_sdot_asm {
 }
 
 // PQ2 and Q8_0 both store a half scale before each 32-byte payload. Load
-// directly into the conversion lanes, leaving each pointer at its payload.
+// independent low/high quartets, leaving each pointer at its payload. Only the
+// final lane insert depends on both chains of halfword loads.
 // The shifted magnitude in v31 compares against 0xf800 for either sign.
 macro_rules! load_scale_octet_asm {
     ($p0:literal, $p1:literal, $p2:literal, $p3:literal,
@@ -1008,27 +1009,28 @@ macro_rules! load_scale_octet_asm {
             "ldr h30, [{",
             $p0,
             "}], #2\n",
+            "ldr h31, [{",
+            $p4,
+            "}], #2\n",
             "ld1 {{v30.h}}[1], [{",
             $p1,
+            "}], #2\n",
+            "ld1 {{v31.h}}[1], [{",
+            $p5,
             "}], #2\n",
             "ld1 {{v30.h}}[2], [{",
             $p2,
             "}], #2\n",
+            "ld1 {{v31.h}}[2], [{",
+            $p6,
+            "}], #2\n",
             "ld1 {{v30.h}}[3], [{",
             $p3,
             "}], #2\n",
-            "ld1 {{v30.h}}[4], [{",
-            $p4,
-            "}], #2\n",
-            "ld1 {{v30.h}}[5], [{",
-            $p5,
-            "}], #2\n",
-            "ld1 {{v30.h}}[6], [{",
-            $p6,
-            "}], #2\n",
-            "ld1 {{v30.h}}[7], [{",
+            "ld1 {{v31.h}}[3], [{",
             $p7,
             "}], #2\n",
+            "ins v30.d[1], v31.d[0]\n",
             "shl v31.8h, v30.8h, #1\n",
         )
     };
@@ -1228,6 +1230,37 @@ fn pq2_scaled_1row_asm<const FUSED: bool>(
     out.is_finite().then_some([out])
 }
 
+// Dropping the sign bit by shifting left preserves unsigned IEEE magnitude
+// ordering. Both signs of infinity and every NaN exceed all finite magnitudes.
+#[inline]
+#[target_feature(enable = "neon")]
+fn projection_quads_finite(sums: &[core::arch::aarch64::float32x4_t]) -> bool {
+    use core::arch::aarch64::{
+        vdupq_n_u32, vmaxq_u32, vmaxvq_u32, vreinterpretq_u32_f32, vshlq_n_u32,
+    };
+    let mut largest = vdupq_n_u32(0);
+    for &sum in sums {
+        largest = vmaxq_u32(largest, vshlq_n_u32::<1>(vreinterpretq_u32_f32(sum)));
+    }
+    vmaxvq_u32(largest) < (f32::INFINITY.to_bits() << 1)
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn finish_sdot_rows<const ROWS: usize>(
+    sums: &[core::arch::aarch64::float32x4_t],
+) -> Option<[f32; ROWS]> {
+    let mut output = [0.0; ROWS];
+    let (quads, tail) = output.as_chunks_mut::<4>();
+    if !tail.is_empty() || quads.len() != sums.len() || !projection_quads_finite(sums) {
+        return None;
+    }
+    for (dst, &sum) in quads.iter_mut().zip(sums) {
+        store_f32x4_neon(sum, dst);
+    }
+    Some(output)
+}
+
 #[target_feature(enable = "neon,dotprod")]
 fn pq2_scaled_4rows_asm<const FUSED: bool>(
     rows: [&[u8]; 4],
@@ -1326,9 +1359,7 @@ fn pq2_scaled_4rows_asm<const FUSED: bool>(
     if ok == 0 {
         return None;
     }
-    let mut output = [0.0_f32; 4];
-    store_f32x4_neon(sum0, &mut output);
-    output.iter().all(|v| v.is_finite()).then_some(output)
+    finish_sdot_rows(&[sum0])
 }
 
 #[expect(
@@ -1450,12 +1481,7 @@ fn pq2_scaled_8rows_asm<const FUSED: bool>(
     if ok == 0 {
         return None;
     }
-    let mut lo = [0.0_f32; 4];
-    let mut hi = [0.0_f32; 4];
-    store_f32x4_neon(sum0, &mut lo);
-    store_f32x4_neon(sum1, &mut hi);
-    let output = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
-    output.iter().all(|v| v.is_finite()).then_some(output)
+    finish_sdot_rows(&[sum0, sum1])
 }
 
 #[expect(
@@ -1605,19 +1631,7 @@ fn pq2_scaled_16rows_asm<const FUSED: bool>(
     if ok == 0 {
         return None;
     }
-    let mut q0 = [0.0_f32; 4];
-    let mut q1 = [0.0_f32; 4];
-    let mut q2 = [0.0_f32; 4];
-    let mut q3 = [0.0_f32; 4];
-    store_f32x4_neon(sum0, &mut q0);
-    store_f32x4_neon(sum1, &mut q1);
-    store_f32x4_neon(sum2, &mut q2);
-    store_f32x4_neon(sum3, &mut q3);
-    let output = [
-        q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3], q2[0], q2[1], q2[2], q2[3], q3[0],
-        q3[1], q3[2], q3[3],
-    ];
-    output.iter().all(|v| v.is_finite()).then_some(output)
+    finish_sdot_rows(&[sum0, sum1, sum2, sum3])
 }
 
 /// The caller checked activation scales. Each selected kernel checks its row extents.
@@ -4066,12 +4080,14 @@ fn dot_scaled_8x8_stream_panels_i8mm<const FUSED: bool, const CHUNKS: usize>(
                 }
             }
         }
+        if !projection_quads_finite(sums.as_flattened().as_flattened()) {
+            return None;
+        }
         for (acc, out) in sums.iter().zip(outputs.iter_mut()) {
             store_pq2_f_acc_4x8(acc, &mut out.as_chunks_mut::<4>().0[half]);
         }
     }
-    (vmaxv_u16(max_scale) < 0x7c00 && outputs.iter().flatten().flatten().all(|v| v.is_finite()))
-        .then_some(())
+    (vmaxv_u16(max_scale) < 0x7c00).then_some(())
 }
 
 #[target_feature(enable = "neon,i8mm")]
@@ -4148,19 +4164,14 @@ fn dot_scaled_8x8_tiled_panels_i8mm<const FUSED: bool>(
                         &mut f_acc,
                     );
                 }
+                if k_end == block_count && !projection_quads_finite(f_acc.as_flattened()) {
+                    return None;
+                }
                 store_pq2_f_acc_4x8(&f_acc, &mut out_halves[row_half]);
             }
         }
     }
-    if vmaxv_u16(umax_scales) >= 0x7c00 {
-        return None;
-    }
-    outputs
-        .iter()
-        .flatten()
-        .flatten()
-        .all(|v| v.is_finite())
-        .then_some(())
+    (vmaxv_u16(umax_scales) < 0x7c00).then_some(())
 }
 
 #[inline]
@@ -10690,19 +10701,7 @@ fn q8_0_octets_sdot<const ROWS: usize, A: super::Q8ActivationView>(
     if vmaxvq_u16(max_scale) >= 0xf800 {
         return None;
     }
-    let mut output = [0.0; ROWS];
-    for (dst, sum) in output
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(sums.iter().flatten())
-    {
-        store_f32x4_neon(*sum, dst);
-    }
-    output
-        .iter()
-        .all(|value| value.is_finite())
-        .then_some(output)
+    finish_sdot_rows(&sums.as_flattened()[..ROWS / 4])
 }
 
 #[inline]

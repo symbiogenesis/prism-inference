@@ -1529,6 +1529,47 @@ mod tests {
     }
 
     #[test]
+    fn x1_scaled_pq2_rows_accept_max_finite_and_reject_each_overflow_lane() {
+        let Some(cap) = crate::Pq2Dotprod::detect() else {
+            return;
+        };
+        let mut values = [0; 128];
+        values[0] = 1;
+        let acts = [Pq2Activation {
+            values,
+            scale: f32::MAX,
+            sum: 1,
+        }];
+        let mut rows = [[0_u8; 35]; 16];
+        for (index, row) in rows.iter_mut().enumerate() {
+            let scale = if index.is_multiple_of(2) {
+                0x3c00_u16
+            } else {
+                0xbc00
+            };
+            row[1..3].copy_from_slice(&scale.to_le_bytes());
+            row[3] = 2;
+        }
+        let views = rows.each_ref().map(|row| &row[1..]);
+        let expected = portable::<16, true>(views, &acts);
+        assert!(expected.is_some());
+        assert_eq!(
+            cap.dot_scaled_rows::<16, true>(views, &acts)
+                .map(|v| v.map(f32::to_bits)),
+            expected.map(|v| v.map(f32::to_bits))
+        );
+        for lane in 0..16 {
+            // Change a single signed weight from +1 to +2 to force overflow
+            // of either sign. Every scale and every input remains finite.
+            rows[lane][3] = 3;
+            let views = rows.each_ref().map(|row| &row[1..]);
+            assert!(cap.dot_scaled_rows::<16, true>(views, &acts).is_none());
+            assert!(cap.dot_scaled_rows::<16, false>(views, &acts).is_none());
+            rows[lane][3] = 2;
+        }
+    }
+
+    #[test]
     fn x1_scaled_pq2_rows_preserve_16_row_parity_and_errors() {
         let mut raw_values = [[0_i8; 128]; 2];
         for (block_idx, block) in raw_values.iter_mut().enumerate() {

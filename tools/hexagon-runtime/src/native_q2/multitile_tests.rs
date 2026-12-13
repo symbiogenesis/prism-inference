@@ -529,7 +529,7 @@ fn native_q2_resident_decode_rejects_late_invalid_and_padded_lanes() -> Result<(
                     .project_f32(&tensor, &inputs[0], true, &mut output)
                     .is_err()
             );
-            assert!(output.is_empty());
+            assert_eq!(output, Vec::<f32>::new());
             assert!(executor.is_faulted());
             assert_eq!(executor.statistics().operations_attempted, 6);
             assert_eq!(executor.statistics().operations_completed, completed);

@@ -238,7 +238,7 @@ fn synthetic_hybrid_qwen35_model_with_layout(
     ffn: usize,
     context_length: u32,
 ) -> ModelResult {
-    synthetic_hybrid_qwen35_model_with_vocab(identity, embd, ffn, context_length, 16)
+    synthetic_hybrid_qwen35_model_with_vocab(identity, embd, ffn, context_length, 16, 4)
 }
 
 #[expect(
@@ -251,8 +251,8 @@ fn synthetic_hybrid_qwen35_model_with_vocab(
     ffn: usize,
     context_length: u32,
     vocab: usize,
+    heads: usize,
 ) -> ModelResult {
-    let heads = 4_usize;
     let kv_heads = 2_usize;
     let head = 64_usize;
     let rope = 64_usize;
@@ -3710,7 +3710,16 @@ fn live_gpu_vocab_argmax_matches_cpu_greedy_and_rejects_nonfinite() -> TestResul
 #[test]
 #[ignore = "Requires physical Qualcomm Adreno Vulkan Windows ARM64 hardware"]
 fn live_compact_top_k_matches_full_logits_across_vocabulary_tiles() -> TestResult {
-    let model = synthetic_hybrid_qwen35_model_with_vocab("live-vocab-top-k", 256, 256, 32, 4097)?;
+    // Exercise both the ordinary attention path and cacheable 12:2 GQA.
+    for heads in [4, 12] {
+        check_compact_top_k_against_full_logits(heads)?;
+    }
+    Ok(())
+}
+
+fn check_compact_top_k_against_full_logits(heads: usize) -> TestResult {
+    let model =
+        synthetic_hybrid_qwen35_model_with_vocab("live-vocab-top-k", 256, 256, 80, 4097, heads)?;
     let mut full = VulkanBatchedGraphExecutor::open(&model, VulkanBatchedConfig::default())?;
     let config = VulkanBatchedConfig {
         compact_sampled_top_k: true,
@@ -3719,7 +3728,23 @@ fn live_compact_top_k_matches_full_logits_across_vocabulary_tiles() -> TestResul
     let mut compact = VulkanBatchedGraphExecutor::open(&model, config)?;
     assert_eq!(full.max_compact_top_k(), 1);
     assert_eq!(compact.max_compact_top_k(), 20);
-    for (token, count) in [(0, 3), (1, 9), (2, 21)] {
+    if heads == 12 {
+        // Reuse direct decode twice, switch to split-K at 64 and reuse
+        // that program before replacing the cutoff and switching back.
+        let prompt = [1; 61];
+        full.ingest_tokens_batched(&prompt)?;
+        compact.ingest_tokens_batched(&prompt)?;
+    }
+    for (token, count) in [
+        (0, 3),
+        (1, 3),
+        (2, 3),
+        (3, 3),
+        (4, 9),
+        (5, 21),
+        (6, 21),
+        (7, 3),
+    ] {
         let expected = full.evaluate_token(token)?;
         let mut ranked: Vec<_> = expected.iter().copied().enumerate().collect();
         ranked.sort_unstable_by(|(left_id, left), (right_id, right)| {

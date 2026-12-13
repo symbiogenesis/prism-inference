@@ -122,7 +122,9 @@ impl TdrChunkPolicy {
     /// # Errors
     /// Returns [`Error::InvalidInput`] if `self` fails validation.
     pub fn layer_chunk_ranges(&self, total_layers: usize) -> Result<Vec<Range<usize>>, Error> {
-        self.layer_chunk_ranges_with_limit(total_layers, self.layers_per_submit)
+        Ok(self
+            .layer_chunk_ranges_with_limit(total_layers, self.layers_per_submit)?
+            .collect())
     }
 
     /// Returns the effective layers per submit for a batch of `tokens` tokens.
@@ -141,27 +143,24 @@ impl TdrChunkPolicy {
     }
 
     fn layer_chunk_ranges_for_tokens(
-        &self,
+        self,
         total_layers: usize,
         tokens: usize,
-    ) -> Result<Vec<Range<usize>>, Error> {
+    ) -> Result<impl ExactSizeIterator<Item = Range<usize>>, Error> {
         self.layer_chunk_ranges_with_limit(total_layers, self.effective_layers_per_submit(tokens))
     }
 
+    // A decode program hit needs no ranges. Keep the schedule lazy so even
+    // ordinary prefill and cache misses can record directly without a Vec.
     fn layer_chunk_ranges_with_limit(
-        &self,
+        self,
         total_layers: usize,
         per_submit: usize,
-    ) -> Result<Vec<Range<usize>>, Error> {
+    ) -> Result<impl ExactSizeIterator<Item = Range<usize>>, Error> {
         self.validate()?;
-        let mut ranges = Vec::with_capacity(total_layers.div_ceil(per_submit));
-        let mut start = 0_usize;
-        while start < total_layers {
-            let end = start.saturating_add(per_submit).min(total_layers);
-            ranges.push(start..end);
-            start = end;
-        }
-        Ok(ranges)
+        Ok((0..total_layers)
+            .step_by(per_submit)
+            .map(move |start| start..start.saturating_add(per_submit).min(total_layers)))
     }
 
     /// Returns the expected number of layer-chunk submissions for `total_layers` assuming each
@@ -170,7 +169,9 @@ impl TdrChunkPolicy {
     /// # Errors
     /// Returns [`Error::InvalidInput`] if `self` fails validation.
     pub fn expected_submits_for_layers(&self, total_layers: usize) -> Result<usize, Error> {
-        Ok(self.layer_chunk_ranges(total_layers)?.len())
+        Ok(self
+            .layer_chunk_ranges_with_limit(total_layers, self.layers_per_submit)?
+            .len())
     }
 }
 
@@ -2245,6 +2246,23 @@ struct CachedDecodeProgram {
     layer_chunks: Vec<Vec<CachedComputeChunk>>,
 }
 
+// The compact reduction's cutoff, grid and merge count are recorded commands.
+// Keep only the most recent compact program across all cutoffs and split counts.
+// Ordinary logits, argmax and ingest programs retain their existing lifetimes.
+fn take_superseded_compact_program(
+    programs: &mut HashMap<DecodeCbCacheKey, CachedDecodeProgram>,
+    requested: DecodeCbCacheKey,
+) -> Option<CachedDecodeProgram> {
+    if !matches!(requested.output_mode, LogitOutputMode::TopK(_)) {
+        return None;
+    }
+    let previous = programs
+        .keys()
+        .copied()
+        .find(|key| matches!(key.output_mode, LogitOutputMode::TopK(_)) && *key != requested)?;
+    programs.remove(&previous)
+}
+
 struct BufferCleanupGuard<'a> {
     device: &'a mut AdrenoVulkanDevice,
     arena: WeightArena,
@@ -4041,13 +4059,7 @@ impl VulkanBatchedGraphExecutor {
         drain_at_tile_end: bool,
         output_mode: LogitOutputMode,
     ) -> Result<Option<DecodeCbCacheKey>, Error> {
-        // Wider compact cutoffs may vary per request. Do not grow the recorded
-        // command cache by one entry per cutoff and attention split geometry.
-        if t_len != 1
-            || !drain_at_tile_end
-            || prepared.staged_bank.is_some()
-            || matches!(output_mode, LogitOutputMode::TopK(_))
-        {
+        if t_len != 1 || !drain_at_tile_end || prepared.staged_bank.is_some() {
             return Ok(None);
         }
         let step = self.active_decode_step();
@@ -4181,7 +4193,8 @@ impl VulkanBatchedGraphExecutor {
             let chunks = self
                 .config
                 .tdr_policy
-                .layer_chunk_ranges_for_tokens(self.layers.len(), t_len)?;
+                .layer_chunk_ranges_for_tokens(total_layers, t_len)?;
+            let chunk_count = chunks.len();
             let record_tile_prologue = |this: &mut Self| -> Result<(), Error> {
                 if let Some(bank) = prepared.staged_bank {
                     let total_embed_u32 =
@@ -4225,7 +4238,7 @@ impl VulkanBatchedGraphExecutor {
             if t_len == 1 && self.is_in_withdrawal_taper_window(self.active_decode_step()) {
                 self.invalidate_decode_cb_cache();
             }
-            if chunks.is_empty() {
+            if chunk_count == 0 {
                 if need_logits || prepared.staged_bank.is_some() {
                     self.batch_recorder.clear();
                     record_tile_prologue(self)?;
@@ -4277,11 +4290,20 @@ impl VulkanBatchedGraphExecutor {
                     }
                 }
                 if !cache_hit {
+                    // An unstaged decode has drained earlier work. Release the
+                    // old program before allocating any replacement commands.
+                    if let Some(old) =
+                        take_superseded_compact_program(&mut self.decode_cb_cache, cache_key)
+                    {
+                        for chunks in old.layer_chunks {
+                            self.device.free_cached_chunks(chunks);
+                        }
+                    }
                     let mut recorded_layers: Vec<Vec<CachedComputeChunk>> =
-                        Vec::with_capacity(chunks.len());
+                        Vec::with_capacity(chunk_count);
                     let mut all_cacheable = true;
                     let miss_res = (|| -> Result<(), Error> {
-                        for (chunk_idx, range) in chunks.iter().enumerate() {
+                        for (chunk_idx, range) in chunks.enumerate() {
                             if chunk_idx > 0 {
                                 check()?;
                             }
@@ -4289,9 +4311,9 @@ impl VulkanBatchedGraphExecutor {
                             if chunk_idx == 0 {
                                 record_tile_prologue(self)?;
                             }
-                            let is_final_chunk = chunk_idx + 1 == chunks.len();
+                            let is_final_chunk = chunk_idx + 1 == chunk_count;
                             self.record_chunk_layers(
-                                range.clone(),
+                                range,
                                 t_len,
                                 total_layers,
                                 output_mode,
@@ -4363,7 +4385,7 @@ impl VulkanBatchedGraphExecutor {
                     }
                 }
             } else {
-                for (chunk_idx, range) in chunks.iter().enumerate() {
+                for (chunk_idx, range) in chunks.enumerate() {
                     if chunk_idx > 0 {
                         check()?;
                     }
@@ -4371,9 +4393,9 @@ impl VulkanBatchedGraphExecutor {
                     if chunk_idx == 0 {
                         record_tile_prologue(self)?;
                     }
-                    let is_final_chunk = chunk_idx + 1 == chunks.len();
+                    let is_final_chunk = chunk_idx + 1 == chunk_count;
                     self.record_chunk_layers(
-                        range.clone(),
+                        range,
                         t_len,
                         total_layers,
                         output_mode,
@@ -11079,6 +11101,10 @@ mod tests {
         assert_eq!(default_policy.expected_submits_for_layers(64)?, 8);
         assert_eq!(default_policy.expected_submits_for_layers(65)?, 9);
         assert_eq!(default_policy.expected_submits_for_layers(0)?, 0);
+        assert_eq!(
+            default_policy.expected_submits_for_layers(usize::MAX)?,
+            usize::MAX.div_ceil(8)
+        );
 
         let ranges = default_policy.layer_chunk_ranges(19)?;
         assert_eq!(ranges, vec![0..8, 8..16, 16..19]);
@@ -11918,20 +11944,29 @@ mod tests {
         let default_policy = TdrChunkPolicy::default();
         assert_eq!(default_policy.effective_layers_per_submit(1), 64);
         assert_eq!(default_policy.effective_layers_per_submit(32), 8);
-        assert_eq!(
-            default_policy.layer_chunk_ranges_for_tokens(36, 1)?,
-            vec![0..36]
-        );
-        assert_eq!(
-            default_policy.layer_chunk_ranges_for_tokens(36, 32)?,
-            vec![0..8, 8..16, 16..24, 24..32, 32..36]
+        let mut decode = default_policy.layer_chunk_ranges_for_tokens(36, 1)?;
+        assert_eq!(decode.len(), 1);
+        assert_eq!(decode.next(), Some(0..36));
+        assert_eq!(decode.next(), None);
+        assert!(default_policy.layer_chunk_ranges_for_tokens(36, 32)?.eq([
+            0..8,
+            8..16,
+            16..24,
+            24..32,
+            32..36
+        ]));
+        assert!(
+            default_policy
+                .layer_chunk_ranges_for_tokens(65, 1)?
+                .eq([0..64, 64..65])
         );
 
         let explicit_one = TdrChunkPolicy::new(1, 1024)?;
         assert_eq!(explicit_one.effective_layers_per_submit(1), 1);
-        assert_eq!(
-            explicit_one.layer_chunk_ranges_for_tokens(3, 1)?,
-            vec![0..1, 1..2, 2..3]
+        assert!(
+            explicit_one
+                .layer_chunk_ranges_for_tokens(3, 1)?
+                .eq([0..1, 1..2, 2..3])
         );
         Ok(())
     }
@@ -14140,6 +14175,53 @@ mod tests {
                     av.cast_signed()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn compact_decode_program_reuses_exact_key_and_bounds_replacements() {
+        let plain = DecodeCbCacheKey {
+            has_active_lora: false,
+            has_active_residual: false,
+            splitk_bucket: 1,
+            output_mode: LogitOutputMode::Logits,
+        };
+        let program = |generation| CachedDecodeProgram {
+            generation,
+            layer_chunks: Vec::new(),
+        };
+        let mut programs = HashMap::from([(plain, program(0))]);
+        let first = DecodeCbCacheKey {
+            output_mode: LogitOutputMode::TopK(21),
+            ..plain
+        };
+        assert!(take_superseded_compact_program(&mut programs, first).is_none());
+        programs.insert(first, program(1));
+        assert!(take_superseded_compact_program(&mut programs, first).is_none());
+        assert!(take_superseded_compact_program(&mut programs, plain).is_none());
+        assert_eq!(programs[&first].generation, 1);
+
+        let cutoff = DecodeCbCacheKey {
+            output_mode: LogitOutputMode::TopK(3),
+            ..first
+        };
+        let split = DecodeCbCacheKey {
+            splitk_bucket: 2,
+            ..cutoff
+        };
+        let lora = DecodeCbCacheKey {
+            has_active_lora: true,
+            ..split
+        };
+        let residual = DecodeCbCacheKey {
+            has_active_residual: true,
+            ..lora
+        };
+        for key in [cutoff, split, lora, residual, first] {
+            assert!(take_superseded_compact_program(&mut programs, key).is_some());
+            assert_eq!(programs.len(), 1);
+            assert_eq!(programs[&plain].generation, 0);
+            assert!(programs.insert(key, program(2)).is_none());
         }
     }
 

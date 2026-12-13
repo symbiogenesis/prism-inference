@@ -1811,30 +1811,45 @@ impl AdrenoVulkanDevice {
         }
     }
 
-    fn invalidate_whole_memory(&self, memory: vk::DeviceMemory) -> Result<(), Error> {
-        let range = [vk::MappedMemoryRange::default()
-            .memory(memory)
-            .offset(0)
-            .size(vk::WHOLE_SIZE)];
+    // The caller checked a nonempty transfer against the logical buffer.
+    // Round only to the cache atoms it touches, including allocation padding.
+    fn mapped_transfer_range(
+        &self,
+        entry: &OwnedBuffer,
+        byte_offset: u64,
+        byte_len: u64,
+    ) -> vk::MappedMemoryRange<'static> {
+        let (offset, size) = compute_non_coherent_range(
+            byte_offset,
+            byte_len,
+            entry.allocation_size,
+            self.non_coherent_atom_size,
+        );
+        vk::MappedMemoryRange::default()
+            .memory(entry.memory)
+            .offset(offset)
+            .size(size)
+    }
+
+    fn invalidate_memory_range(
+        &self,
+        entry: &OwnedBuffer,
+        byte_offset: u64,
+        byte_len: u64,
+    ) -> Result<(), Error> {
+        let range = [self.mapped_transfer_range(entry, byte_offset, byte_len)];
         // SAFETY: Invalidating persistently mapped non-coherent range before host readback.
         unsafe { self.device.invalidate_mapped_memory_ranges(&range) }
             .map_err(|err| Error::Vulkan(format!("invalidate_mapped_memory_ranges: {err:?}")))
     }
 
-    fn flush_whole_memory(&self, memory: vk::DeviceMemory) -> Result<(), Error> {
-        self.flush_memory_range(memory, 0, vk::WHOLE_SIZE)
-    }
-
     fn flush_memory_range(
         &self,
-        memory: vk::DeviceMemory,
-        offset: u64,
-        size: u64,
+        entry: &OwnedBuffer,
+        byte_offset: u64,
+        byte_len: u64,
     ) -> Result<(), Error> {
-        let range = [vk::MappedMemoryRange::default()
-            .memory(memory)
-            .offset(offset)
-            .size(size)];
+        let range = [self.mapped_transfer_range(entry, byte_offset, byte_len)];
         // SAFETY: Flushing persistently mapped non-coherent range after host write.
         unsafe { self.device.flush_mapped_memory_ranges(&range) }
             .map_err(|err| Error::Vulkan(format!("flush_mapped_memory_ranges: {err:?}")))
@@ -1880,14 +1895,14 @@ impl AdrenoVulkanDevice {
             .map_err(|_| Error::InvalidInput("buffer size overflow".to_owned()))?;
         let _timer = self.time_operation(|timings| &mut timings.mapped_transfer);
         if matches!(access, MappedAccess::Read | MappedAccess::ReadWrite) && !entry.host_coherent {
-            self.invalidate_whole_memory(entry.memory)?;
+            self.invalidate_memory_range(entry, byte_offset, byte_len_u64)?;
         }
         // SAFETY: The mapping is valid for `total_usize` bytes. Either the queue
         // is idle or the staging owner has excluded all pending uses of this allocation.
         let whole = unsafe { slice::from_raw_parts_mut(entry.mapped.0.as_ptr(), total_usize) };
         visit(&mut whole[off_usize..off_usize + byte_len]);
         if !matches!(access, MappedAccess::Read) && !entry.host_coherent {
-            self.flush_whole_memory(entry.memory)?;
+            self.flush_memory_range(entry, byte_offset, byte_len_u64)?;
         }
         Ok(())
     }
@@ -1969,13 +1984,7 @@ impl AdrenoVulkanDevice {
         let whole = unsafe { slice::from_raw_parts_mut(entry.mapped.0.as_ptr(), total_usize) };
         writer(&mut whole[off_usize..off_usize + byte_len])?;
         if !entry.host_coherent {
-            let (flush_offset, flush_size) = compute_non_coherent_flush_range(
-                byte_offset,
-                byte_len_u64,
-                entry.allocation_size,
-                self.non_coherent_atom_size,
-            );
-            self.flush_memory_range(entry.memory, flush_offset, flush_size)?;
+            self.flush_memory_range(entry, byte_offset, byte_len_u64)?;
         }
         Ok(())
     }
@@ -2295,11 +2304,20 @@ impl AdrenoVulkanDevice {
         let dst_off_u = usize::try_from(dst_offset)
             .map_err(|_| Error::InvalidInput("destination offset overflow".to_owned()))?;
         if src == dst {
-            let total_u = usize::try_from(src_entry.size_bytes)
-                .map_err(|_| Error::InvalidInput("buffer size overflow".to_owned()))?;
-            return self.with_mapped_slice_mut(src, 0, total_u, MappedAccess::ReadWrite, |whole| {
-                whole.copy_within(src_off_u..src_off_u + len_u, dst_off_u);
-            });
+            let first = src_offset.min(dst_offset);
+            let span = usize::try_from(src_end.max(dst_end) - first)
+                .map_err(|_| Error::InvalidInput("copy span overflow".to_owned()))?;
+            let from = src_off_u.saturating_sub(dst_off_u);
+            let to = dst_off_u.saturating_sub(src_off_u);
+            return self.with_mapped_slice_mut(
+                src,
+                first,
+                span,
+                MappedAccess::ReadWrite,
+                |region| {
+                    region.copy_within(from..from + len_u, to);
+                },
+            );
         }
         let src_total_u = usize::try_from(src_entry.size_bytes)
             .map_err(|_| Error::InvalidInput("source buffer size overflow".to_owned()))?;
@@ -2307,7 +2325,7 @@ impl AdrenoVulkanDevice {
             .map_err(|_| Error::InvalidInput("destination buffer size overflow".to_owned()))?;
         let _timer = self.time_operation(|timings| &mut timings.mapped_transfer);
         if !src_entry.host_coherent {
-            self.invalidate_whole_memory(src_entry.memory)?;
+            self.invalidate_memory_range(src_entry, src_offset, byte_len)?;
         }
         // SAFETY: `src_entry.mapped` is persistently mapped for `src_total_u` bytes while queue is idle.
         let src_whole = unsafe { slice::from_raw_parts(src_entry.mapped.0.as_ptr(), src_total_u) };
@@ -2317,7 +2335,7 @@ impl AdrenoVulkanDevice {
         dst_whole[dst_off_u..dst_off_u + len_u]
             .copy_from_slice(&src_whole[src_off_u..src_off_u + len_u]);
         if !dst_entry.host_coherent {
-            self.flush_whole_memory(dst_entry.memory)?;
+            self.flush_memory_range(dst_entry, dst_offset, byte_len)?;
         }
         Ok(())
     }
@@ -3930,7 +3948,7 @@ fn cstr_to_string_lossy(raw: &[std::ffi::c_char]) -> Result<String, Error> {
     Ok(text.to_owned())
 }
 
-const fn compute_non_coherent_flush_range(
+const fn compute_non_coherent_range(
     byte_offset: u64,
     byte_len: u64,
     allocation_size: u64,
@@ -3943,12 +3961,12 @@ const fn compute_non_coherent_flush_range(
         Some(v) => (v / atom) * atom,
         None => allocation_size,
     };
-    let flush_size = if aligned_end >= allocation_size {
+    let size = if aligned_end >= allocation_size {
         vk::WHOLE_SIZE
     } else {
         aligned_end - aligned_start
     };
-    (aligned_start, flush_size)
+    (aligned_start, size)
 }
 
 #[cfg(windows)]
@@ -5146,6 +5164,16 @@ mod tests {
             copied.map(f32::to_bits),
             [1.0, 1.0, 2.0, 3.0].map(f32::to_bits)
         );
+        device.copy_buffer_bytes(output, 8, output, 4, 8)?;
+        device.copy_buffer_bytes(output, 4, staging, 8, 8)?;
+        device.read_buffer_f32(output, &mut copied)?;
+        assert_eq!(
+            copied.map(f32::to_bits),
+            [1.0, 2.0, 3.0, 3.0].map(f32::to_bits)
+        );
+        let mut pair = [0.0; 2];
+        device.read_buffer_f32_at(staging, 8, &mut pair)?;
+        assert_eq!(pair.map(f32::to_bits), [2.0, 3.0].map(f32::to_bits));
         Ok(())
     }
 
@@ -5272,18 +5300,35 @@ mod tests {
 
     #[test]
     fn non_coherent_flush_range_aligns_to_atom_size_and_clamps_to_whole_size() {
-        assert_eq!(compute_non_coherent_flush_range(0, 256, 4096, 64), (0, 256));
+        assert_eq!(compute_non_coherent_range(0, 256, 4096, 64), (0, 256));
+        assert_eq!(compute_non_coherent_range(100, 128, 4096, 64), (64, 192));
         assert_eq!(
-            compute_non_coherent_flush_range(100, 128, 4096, 64),
-            (64, 192)
-        );
-        assert_eq!(
-            compute_non_coherent_flush_range(3968, 100, 4096, 64),
+            compute_non_coherent_range(3968, 100, 4096, 64),
             (3968, vk::WHOLE_SIZE)
         );
         assert_eq!(
-            compute_non_coherent_flush_range(4000, 96, 4096, 64),
+            compute_non_coherent_range(4000, 96, 4096, 64),
             (3968, vk::WHOLE_SIZE)
+        );
+    }
+
+    #[test]
+    fn non_coherent_transfer_ranges_cover_only_touched_atoms() {
+        // A decode input uses one row of a 32-token staging buffer.
+        let row = 5120 * 4;
+        assert_eq!(compute_non_coherent_range(0, row, 32 * row, 256), (0, row));
+        // Reading a single row from the multi-row verifier's logit storage.
+        let logits = 248_320 * 4;
+        assert_eq!(
+            compute_non_coherent_range(logits, logits, 8 * logits, 128),
+            (logits, logits)
+        );
+        // A compact candidate list and an unaligned checkpoint range.
+        assert_eq!(compute_non_coherent_range(0, 21 * 8, 4096, 64), (0, 192));
+        assert_eq!(compute_non_coherent_range(511, 2, 4096, 256), (256, 512));
+        assert_eq!(
+            compute_non_coherent_range(512, 4, 516, 256),
+            (512, vk::WHOLE_SIZE)
         );
     }
 

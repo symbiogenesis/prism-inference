@@ -21967,7 +21967,7 @@ mod tests {
                 let header = words[offset];
                 let len = usize::try_from(header >> 16).unwrap_or(0);
                 let ops = &words[offset + 1..offset + len];
-                match spirv::Op::from_u32(header & 0xffff) {
+                match Op::from_u32(header & 0xffff) {
                     Some(Op::LogicalAnd) if barriers == 0 => {
                         predicates.insert(ops[1]);
                     }

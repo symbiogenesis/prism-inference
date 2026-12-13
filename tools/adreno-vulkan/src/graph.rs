@@ -12829,7 +12829,7 @@ mod tests {
                 Error::ResourceLimit("indirect test requires reusable commands".to_owned())
             })?;
         for pos in [128, 2047, 64, 192] {
-            let [past, total, _, count, y, z] = upload(&dev, pos)?;
+            let [past, total, _, count, heads, groups] = upload(&dev, pos)?;
             dev.fill_buffer_zero(partial, 0, dev.buffer_size_bytes(partial)?)?;
             for chunk in &cached {
                 dev.submit_cached_chunk(chunk)?;
@@ -12840,7 +12840,7 @@ mod tests {
                 split,
                 &bindings,
                 &[1, total, past, 6, 1, 256, scale, 1, count, 0],
-                [count, y, z],
+                [count, heads, groups],
             )?;
             dev.submit_compute(direct, &[partial, output], &[6, 256, count], [6, 1, 1])?;
             let mut expected = [0_u8; 6 * 256 * 4];

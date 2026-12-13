@@ -1354,13 +1354,17 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         if activations.is_empty() {
             return Ok(());
         }
-        let (columns, rows) = self.tensor_dimensions(tensor)?;
-        if !self.supports_f32(tensor) {
+        let Some(F32ProjectionBinding {
+            columns,
+            rows,
+            resident_index: cached,
+        }) = self.admit_f32_projection(tensor)
+        else {
+            self.tensor_dimensions(tensor)?;
             return Err(invalid("unsupported native Q2 Hexagon projection contract"));
-        }
+        };
         let single_op =
             columns <= self.maximum_columns && rows <= self.maximum_rows && rows.is_multiple_of(32);
-        let cached = self.residency.as_ref().and_then(|cache| cache.find(tensor));
         if !single_op {
             return self.project_multitile_tokens(
                 tensor,
@@ -1792,29 +1796,11 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             }
             finite_slice(activation)?;
         }
-        let mut weights = Vec::new();
-        for (member, &tensor) in tensors.iter().enumerate() {
-            if cached_indices[member].is_none() {
-                self.prepare_resident(tensor, &mut weights, false)?
-                    .ok_or_else(|| invalid("native Q2 resident preparation failed"))?;
-            }
-        }
-        let mut indices = [0_usize; 2];
-        if let Some(cache) = &mut self.residency {
-            for (member, &tensor) in tensors.iter().enumerate() {
-                let idx = cache
-                    .find(tensor)
-                    .ok_or_else(|| invalid("native Q2 resident preparation failed"))?;
-                let hits = if cache.projections[idx].evaluated {
-                    u64::try_from(activations.len())?
-                } else {
-                    cache.projections[idx].evaluated = true;
-                    u64::try_from(activations.len().saturating_sub(1))?
-                };
-                cache.statistics.cache_hits = cache.statistics.cache_hits.saturating_add(hits);
-                indices[member] = idx;
-            }
-        }
+        let indices = self.prepare_group_residency(
+            tensors,
+            cached_indices,
+            u64::try_from(activations.len())?,
+        )?;
         for output in outputs_a.iter_mut() {
             let rows = rows_per_member[0];
             if output.len() != rows {
@@ -1989,29 +1975,11 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             }
             finite_slice(activation)?;
         }
-        let mut weights = Vec::new();
-        for (member, &tensor) in tensors.iter().enumerate() {
-            if cached_indices[member].is_none() {
-                self.prepare_resident(tensor, &mut weights, false)?
-                    .ok_or_else(|| invalid("native Q2 resident preparation failed"))?;
-            }
-        }
-        let mut indices = [0_usize; 3];
-        if let Some(cache) = &mut self.residency {
-            for (member, &tensor) in tensors.iter().enumerate() {
-                let idx = cache
-                    .find(tensor)
-                    .ok_or_else(|| invalid("native Q2 resident preparation failed"))?;
-                let hits = if cache.projections[idx].evaluated {
-                    u64::try_from(activations.len())?
-                } else {
-                    cache.projections[idx].evaluated = true;
-                    u64::try_from(activations.len().saturating_sub(1))?
-                };
-                cache.statistics.cache_hits = cache.statistics.cache_hits.saturating_add(hits);
-                indices[member] = idx;
-            }
-        }
+        let indices = self.prepare_group_residency(
+            tensors,
+            cached_indices,
+            u64::try_from(activations.len())?,
+        )?;
         for (member, outputs) in [&mut *outputs_a, &mut *outputs_b, &mut *outputs_c]
             .into_iter()
             .enumerate()
@@ -2331,27 +2299,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             return Err(invalid("unsupported native Q2 Hexagon projection contract"));
         }
         finite_slice(activation)?;
-        let mut weights = Vec::new();
-        for (member, &tensor) in tensors.iter().enumerate() {
-            if cached_indices[member].is_none() {
-                self.prepare_resident(tensor, &mut weights, false)?
-                    .ok_or_else(|| invalid("native Q2 resident preparation failed"))?;
-            }
-        }
-        let mut indices = [0_usize; 2];
-        if let Some(cache) = &mut self.residency {
-            for (member, &tensor) in tensors.iter().enumerate() {
-                let idx = cache
-                    .find(tensor)
-                    .ok_or_else(|| invalid("native Q2 resident preparation failed"))?;
-                if cache.projections[idx].evaluated {
-                    cache.statistics.cache_hits = cache.statistics.cache_hits.saturating_add(1);
-                } else {
-                    cache.projections[idx].evaluated = true;
-                }
-                indices[member] = idx;
-            }
-        }
+        let indices = self.prepare_group_residency(tensors, cached_indices, 1)?;
         if output.len() != rows {
             output.clear();
             output
@@ -2440,10 +2388,6 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         result
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep 2-token 6-op fused FFN SwiGLU resident dispatch and odd-tail handling together."
-    )]
     fn project_f32_ffn_swiglu_tokens_inner(
         &mut self,
         gate: &Tensor,
@@ -2481,29 +2425,11 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             }
             finite_slice(activation)?;
         }
-        let mut weights = Vec::new();
-        for (member, &tensor) in tensors.iter().enumerate() {
-            if cached_indices[member].is_none() {
-                self.prepare_resident(tensor, &mut weights, false)?
-                    .ok_or_else(|| invalid("native Q2 resident preparation failed"))?;
-            }
-        }
-        let mut indices = [0_usize; 2];
-        if let Some(cache) = &mut self.residency {
-            for (member, &tensor) in tensors.iter().enumerate() {
-                let idx = cache
-                    .find(tensor)
-                    .ok_or_else(|| invalid("native Q2 resident preparation failed"))?;
-                let hits = if cache.projections[idx].evaluated {
-                    u64::try_from(activations.len())?
-                } else {
-                    cache.projections[idx].evaluated = true;
-                    u64::try_from(activations.len().saturating_sub(1))?
-                };
-                cache.statistics.cache_hits = cache.statistics.cache_hits.saturating_add(hits);
-                indices[member] = idx;
-            }
-        }
+        let indices = self.prepare_group_residency(
+            tensors,
+            cached_indices,
+            u64::try_from(activations.len())?,
+        )?;
         for output in outputs.iter_mut() {
             if output.len() != rows {
                 output.clear();
@@ -2519,54 +2445,40 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             .ok_or_else(|| invalid("native Q2 resident cache is unavailable"))?;
         let gate_handle = &cache.handles[cache.projections[indices[0]].first_handle];
         let up_handle = &cache.handles[cache.projections[indices[1]].first_handle];
-        let mut rem_act = activations;
-        let mut rem_out = outputs;
-        while !rem_act.is_empty() {
-            if rem_act.len() >= 2 {
-                let (act_chunk, next_act) = rem_act.split_at(2);
-                let (out_chunk, next_out) = rem_out.split_at_mut(2);
-                rem_act = next_act;
-                rem_out = next_out;
-                let [o0, o1] = out_chunk else {
-                    return Err(invalid("unexpected FFN SwiGLU token slice"));
-                };
-                self.statistics.operations_attempted =
-                    self.statistics.operations_attempted.saturating_add(6);
-                self.queue_writes_attempted = self.queue_writes_attempted.saturating_add(1);
-                self.submitter.submit_resident_ffn_swiglu_multi2(
+        for (inputs, batch) in activations.chunks(2).zip(outputs.chunks_mut(2)) {
+            let tokens = u64::try_from(batch.len())?;
+            self.statistics.operations_attempted = self
+                .statistics
+                .operations_attempted
+                .saturating_add(3 * tokens);
+            self.queue_writes_attempted = self.queue_writes_attempted.saturating_add(1);
+            match batch {
+                [o0, o1] => self.submitter.submit_resident_ffn_swiglu_multi2(
                     gate_handle,
                     up_handle,
-                    [act_chunk[0].as_slice(), act_chunk[1].as_slice()],
+                    [&inputs[0], &inputs[1]],
                     [o0.as_mut_slice(), o1.as_mut_slice()],
-                )?;
-                finite_slice(o0)?;
-                finite_slice(o1)?;
-                self.statistics.operations_completed =
-                    self.statistics.operations_completed.saturating_add(6);
-                self.queue_writes_completed = self.queue_writes_completed.saturating_add(1);
-                self.statistics.projections_completed =
-                    self.statistics.projections_completed.saturating_add(4);
-            } else {
-                let a0 = rem_act[0].as_slice();
-                let o0 = &mut rem_out[0];
-                rem_act = &[];
-                rem_out = &mut [];
-                self.statistics.operations_attempted =
-                    self.statistics.operations_attempted.saturating_add(3);
-                self.queue_writes_attempted = self.queue_writes_attempted.saturating_add(1);
-                self.submitter.submit_resident_ffn_swiglu(
+                )?,
+                [o0] => self.submitter.submit_resident_ffn_swiglu(
                     gate_handle,
                     up_handle,
-                    a0,
+                    &inputs[0],
                     o0.as_mut_slice(),
-                )?;
-                finite_slice(o0)?;
-                self.statistics.operations_completed =
-                    self.statistics.operations_completed.saturating_add(3);
-                self.queue_writes_completed = self.queue_writes_completed.saturating_add(1);
-                self.statistics.projections_completed =
-                    self.statistics.projections_completed.saturating_add(2);
+                )?,
+                _ => return Err(invalid("unexpected FFN SwiGLU token slice")),
             }
+            for output in batch {
+                finite_slice(output)?;
+            }
+            self.statistics.operations_completed = self
+                .statistics
+                .operations_completed
+                .saturating_add(3 * tokens);
+            self.queue_writes_completed = self.queue_writes_completed.saturating_add(1);
+            self.statistics.projections_completed = self
+                .statistics
+                .projections_completed
+                .saturating_add(2 * tokens);
         }
         Ok(())
     }
@@ -2691,14 +2603,14 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         }
     }
 
-    fn prepare_ffn_chain_residency(
+    fn prepare_group_residency<const N: usize>(
         &mut self,
-        tensors: [&Tensor; 3],
+        tensors: [&Tensor; N],
         cached: [Option<usize>; 3],
         token_count: u64,
-    ) -> Result<[usize; 3]> {
+    ) -> Result<[usize; N]> {
         let mut weights = Vec::new();
-        let mut indices = [0; 3];
+        let mut indices = [0; N];
         for (member, tensor) in tensors.into_iter().enumerate() {
             indices[member] = if let Some(index) = cached[member] {
                 index
@@ -2709,7 +2621,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         }
 
         // Preparation appends projections without moving their indices. Count
-        // evaluations only after every chain member has a resident handle.
+        // evaluations only after every group member has a resident handle.
         let cache = self
             .residency
             .as_mut()
@@ -2786,7 +2698,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             }
         }
         finite_slice(activation)?;
-        let indices = self.prepare_ffn_chain_residency(tensors, cached, 1)?;
+        let indices = self.prepare_group_residency(tensors, cached, 1)?;
         if output.len() != hidden {
             output.clear();
             output
@@ -2903,7 +2815,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             finite_slice(activation)?;
         }
         let indices =
-            self.prepare_ffn_chain_residency(tensors, cached, u64::try_from(activations.len())?)?;
+            self.prepare_group_residency(tensors, cached, u64::try_from(activations.len())?)?;
         for output in outputs.iter_mut() {
             if output.len() != hidden {
                 output.clear();
@@ -5833,6 +5745,41 @@ mod tests {
             );
             assert_eq!(executor.submitter.inner.batches.len(), 1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_q2_resident_tile_reuses_mixed_and_aliased_bindings() -> Result<()> {
+        let mut executor = resident_token_executor()?;
+        let first = lazy_tensor("first", 128, 32);
+        let second = lazy_tensor("second", 128, 64);
+        let mut alias = second.clone();
+        alias.name = "alias".into();
+        let activations = [vec![1.0; 128], vec![2.0; 128], vec![3.0; 128]];
+        let mut a = vec![Vec::new(); 3];
+        let mut b = a.clone();
+        let mut c = a.clone();
+        executor.project_f32_tokens(&first, &activations[..1], true, &mut a[..1])?;
+        assert_eq!(executor.residency_statistics().cache_hits, 0);
+        executor.project_f32_triple_tokens(
+            [&second, &first, &alias],
+            &activations,
+            true,
+            &mut a,
+            &mut b,
+            &mut c,
+        )?;
+        assert_eq!(a, c);
+        assert_eq!(a[2], [67.0; 64]);
+        assert_eq!(b[2], [35.0; 32]);
+        assert_eq!(executor.residency_statistics().tensors_prepared, 2);
+        assert_eq!(executor.residency_statistics().cache_hits, 8);
+        executor.project_f32_pair_tokens([&first, &alias], &activations, true, &mut a, &mut b)?;
+        assert_eq!(a[0], [33.0; 32]);
+        assert_eq!(b, c);
+        assert_eq!(executor.residency_statistics().tensors_prepared, 2);
+        assert_eq!(executor.residency_statistics().cache_hits, 14);
+        assert_eq!(executor.statistics().operations_completed, 16);
         Ok(())
     }
 

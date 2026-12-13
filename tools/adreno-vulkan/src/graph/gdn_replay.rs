@@ -206,7 +206,7 @@ mod tests {
         const CHANNELS: u32 = 4 * 128;
         let channels = usize::try_from(CHANNELS)
             .map_err(|_| Error::InvalidInput("test channel count overflow".to_owned()))?;
-        assert!(!raw_projection.is_empty());
+        assert!(raw_projection.len() >= channels);
         assert!(raw_projection.len().is_multiple_of(channels));
         let tokens = u32::try_from(raw_projection.len() / channels)
             .map_err(|_| Error::InvalidInput("test token count overflow".to_owned()))?;

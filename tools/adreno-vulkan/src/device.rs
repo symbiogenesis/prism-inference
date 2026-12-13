@@ -5,8 +5,8 @@
 //! layered drivers, queries full Adreno compute capabilities, inserts explicit pipeline
 //! barriers, and latches unrecoverable faults with uncertain-buffer retention until teardown.
 
-#[cfg(windows)]
 use std::cell::Cell;
+#[cfg(windows)]
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 #[cfg(windows)]
@@ -20,10 +20,11 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use bonsai_native_hash::Hasher;
 
-use crate::{
-    AdrenoFamily, CoopMatShape, Error, MemoryHeapBudget, VulkanComputeLimits,
-    VulkanDeviceCapabilities, hash_bytes, hash_u32, hash_u64, hash_usize,
-};
+#[cfg(windows)]
+use crate::MemoryHeapBudget;
+#[cfg(any(windows, test))]
+use crate::{AdrenoFamily, CoopMatShape, VulkanComputeLimits};
+use crate::{Error, VulkanDeviceCapabilities, hash_bytes, hash_u32, hash_u64, hash_usize};
 
 static QGLC_PIPELINE_COMPILE_LOCK: Mutex<()> = Mutex::new(());
 

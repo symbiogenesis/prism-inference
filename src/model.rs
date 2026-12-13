@@ -74,12 +74,13 @@ impl TensorBytes {
     /// Ensures mutable access by detaching any shared or mapped storage into a
     /// uniquely owned mutable byte slice.
     pub fn make_mut(this: &mut Self) -> &mut [u8] {
-        if let Self::Mapped(mapped) = this {
-            *this = Self::Shared(Arc::from(mapped.as_slice()));
-        }
-        match this {
-            Self::Shared(arc) => Arc::make_mut(arc),
-            Self::Mapped(_) => &mut [],
+        // Polonius lends shared storage on return and releases the mapping
+        // borrow before replacing it on the only other path.
+        loop {
+            match this {
+                Self::Shared(arc) => return Arc::make_mut(arc),
+                Self::Mapped(mapped) => *this = Self::Shared(Arc::from(mapped.as_slice())),
+            }
         }
     }
 
@@ -1624,6 +1625,13 @@ mod tests {
         assert!(!shared.is_mapped());
         assert_eq!(shared.release_mapped(), 0);
         assert_eq!(shared.len(), 64);
+        let mut copy = shared.clone();
+        TensorBytes::make_mut(&mut copy)[0] = 1;
+        assert_eq!(shared[0], 7);
+        let allocation = copy.as_ptr();
+        TensorBytes::make_mut(&mut copy)[1] = 2;
+        assert_eq!(copy.as_ptr(), allocation);
+        assert_eq!(&copy[..2], &[1, 2]);
 
         let id = NEXT_TEST_GGUF.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -1639,6 +1647,12 @@ mod tests {
             let mut mapped = TensorBytes::from(slice);
             assert!(mapped.is_mapped());
             assert_eq!(mapped.len(), 256);
+            let mut detached = mapped.clone();
+            TensorBytes::make_mut(&mut detached)[0] = 1;
+            assert!(!detached.is_mapped());
+            assert_eq!(detached[0], 1);
+            assert_eq!(&detached[1..], &mapped[1..]);
+            assert_eq!(mapped[0], 0x3c);
             assert_eq!(mapped.release_mapped(), 256);
             assert!(!mapped.is_mapped());
             assert!(mapped.is_empty());

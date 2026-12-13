@@ -999,7 +999,8 @@ macro_rules! pq2_quad_sdot_asm {
 }
 
 // PQ2 and Q8_0 both store a half scale before each 32-byte payload. Load
-// directly into the conversion lanes, leaving each pointer at its payload.
+// independent low/high quartets, leaving each pointer at its payload. Only the
+// final lane insert depends on both chains of halfword loads.
 // The shifted magnitude in v31 compares against 0xf800 for either sign.
 macro_rules! load_scale_octet_asm {
     ($p0:literal, $p1:literal, $p2:literal, $p3:literal,
@@ -1008,27 +1009,28 @@ macro_rules! load_scale_octet_asm {
             "ldr h30, [{",
             $p0,
             "}], #2\n",
+            "ldr h31, [{",
+            $p4,
+            "}], #2\n",
             "ld1 {{v30.h}}[1], [{",
             $p1,
+            "}], #2\n",
+            "ld1 {{v31.h}}[1], [{",
+            $p5,
             "}], #2\n",
             "ld1 {{v30.h}}[2], [{",
             $p2,
             "}], #2\n",
+            "ld1 {{v31.h}}[2], [{",
+            $p6,
+            "}], #2\n",
             "ld1 {{v30.h}}[3], [{",
             $p3,
             "}], #2\n",
-            "ld1 {{v30.h}}[4], [{",
-            $p4,
-            "}], #2\n",
-            "ld1 {{v30.h}}[5], [{",
-            $p5,
-            "}], #2\n",
-            "ld1 {{v30.h}}[6], [{",
-            $p6,
-            "}], #2\n",
-            "ld1 {{v30.h}}[7], [{",
+            "ld1 {{v31.h}}[3], [{",
             $p7,
             "}], #2\n",
+            "ins v30.d[1], v31.d[0]\n",
             "shl v31.8h, v30.8h, #1\n",
         )
     };
@@ -1228,6 +1230,37 @@ fn pq2_scaled_1row_asm<const FUSED: bool>(
     out.is_finite().then_some([out])
 }
 
+// Dropping the sign bit by shifting left preserves unsigned IEEE magnitude
+// ordering. Both signs of infinity and every NaN exceed all finite magnitudes.
+#[inline]
+#[target_feature(enable = "neon")]
+fn projection_quads_finite(sums: &[core::arch::aarch64::float32x4_t]) -> bool {
+    use core::arch::aarch64::{
+        vdupq_n_u32, vmaxq_u32, vmaxvq_u32, vreinterpretq_u32_f32, vshlq_n_u32,
+    };
+    let mut largest = vdupq_n_u32(0);
+    for &sum in sums {
+        largest = vmaxq_u32(largest, vshlq_n_u32::<1>(vreinterpretq_u32_f32(sum)));
+    }
+    vmaxvq_u32(largest) < (f32::INFINITY.to_bits() << 1)
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn finish_sdot_rows<const ROWS: usize>(
+    sums: &[core::arch::aarch64::float32x4_t],
+) -> Option<[f32; ROWS]> {
+    let mut output = [0.0; ROWS];
+    let (quads, tail) = output.as_chunks_mut::<4>();
+    if !tail.is_empty() || quads.len() != sums.len() || !projection_quads_finite(sums) {
+        return None;
+    }
+    for (dst, &sum) in quads.iter_mut().zip(sums) {
+        store_f32x4_neon(sum, dst);
+    }
+    Some(output)
+}
+
 #[target_feature(enable = "neon,dotprod")]
 fn pq2_scaled_4rows_asm<const FUSED: bool>(
     rows: [&[u8]; 4],
@@ -1326,9 +1359,7 @@ fn pq2_scaled_4rows_asm<const FUSED: bool>(
     if ok == 0 {
         return None;
     }
-    let mut output = [0.0_f32; 4];
-    store_f32x4_neon(sum0, &mut output);
-    output.iter().all(|v| v.is_finite()).then_some(output)
+    finish_sdot_rows(&[sum0])
 }
 
 #[expect(
@@ -1450,12 +1481,7 @@ fn pq2_scaled_8rows_asm<const FUSED: bool>(
     if ok == 0 {
         return None;
     }
-    let mut lo = [0.0_f32; 4];
-    let mut hi = [0.0_f32; 4];
-    store_f32x4_neon(sum0, &mut lo);
-    store_f32x4_neon(sum1, &mut hi);
-    let output = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
-    output.iter().all(|v| v.is_finite()).then_some(output)
+    finish_sdot_rows(&[sum0, sum1])
 }
 
 #[expect(
@@ -1605,19 +1631,7 @@ fn pq2_scaled_16rows_asm<const FUSED: bool>(
     if ok == 0 {
         return None;
     }
-    let mut q0 = [0.0_f32; 4];
-    let mut q1 = [0.0_f32; 4];
-    let mut q2 = [0.0_f32; 4];
-    let mut q3 = [0.0_f32; 4];
-    store_f32x4_neon(sum0, &mut q0);
-    store_f32x4_neon(sum1, &mut q1);
-    store_f32x4_neon(sum2, &mut q2);
-    store_f32x4_neon(sum3, &mut q3);
-    let output = [
-        q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3], q2[0], q2[1], q2[2], q2[3], q3[0],
-        q3[1], q3[2], q3[3],
-    ];
-    output.iter().all(|v| v.is_finite()).then_some(output)
+    finish_sdot_rows(&[sum0, sum1, sum2, sum3])
 }
 
 /// The caller checked activation scales. Each selected kernel checks its row extents.
@@ -3994,8 +4008,103 @@ fn pq2_4x_panel_8tok_i8mm_step<const FUSED: bool, const HI_PAIRS: usize, const H
     }
 }
 
+// One or two complete chunks fit in eight or sixteen independent SMMLA
+// accumulators. Consume a packed plane across every token pair before decoding
+// the next plane, without staging a K tile of expanded weight bytes.
+#[inline]
+#[target_feature(enable = "neon,i8mm")]
+fn pq2_stream_panel_dots<const CHUNKS: usize>(
+    blocks: [&[u8; 34]; 4],
+    active: &[[&super::Pq2I8mmPairBlock; 4]; CHUNKS],
+) -> [[[int32x4_t; 4]; 2]; CHUNKS] {
+    let mut dots = [[[vdupq_n_s32(0); 4]; 2]; CHUNKS];
+    let mask = vdupq_n_u8(3);
+    for half in 0..2 {
+        let paired =
+            pair_pq2_half(blocks.map(|block| load_u8x16(&block[2..].as_chunks::<16>().0[half])));
+        for plane in 0..4 {
+            let (w01_lo, w01_hi, w23_lo, w23_hi) = unpack_pq2_paired_plane(paired, plane, mask);
+            let index = half * 4 + plane;
+            for (acc, pairs) in dots.iter_mut().zip(active) {
+                for (quad, pair) in acc.iter_mut().zip(pairs.as_chunks::<2>().0) {
+                    for (lane, panel) in pair.iter().enumerate() {
+                        let (low, high) = &panel.planes[index];
+                        let lo = load_s8x16(low);
+                        let hi = load_s8x16(high);
+                        quad[lane] = smmla_s32(smmla_s32(quad[lane], w01_lo, lo), w01_hi, hi);
+                        quad[lane + 2] =
+                            smmla_s32(smmla_s32(quad[lane + 2], w23_lo, lo), w23_hi, hi);
+                    }
+                }
+            }
+        }
+    }
+    dots
+}
+
+#[target_feature(enable = "neon,i8mm")]
+fn dot_scaled_8x8_stream_panels_i8mm<const FUSED: bool, const CHUNKS: usize>(
+    rows: [&[u8]; 8],
+    panels: &[[&[super::Pq2I8mmPairBlock]; 4]; CHUNKS],
+    outputs: &mut [[[f32; 8]; 8]],
+) -> Option<()> {
+    use core::arch::aarch64::{
+        vand_u16, vcvt_f32_f16, vdup_n_u16, vdupq_n_f32, vmax_u16, vmaxv_u16, vreinterpret_f16_u16,
+    };
+    let count = panels[0][0].len();
+    let rows = rows.map(|row| row.as_chunks::<34>().0);
+    let mut max_scale = vdup_n_u16(0);
+    for (half, group) in rows.as_chunks::<4>().0.iter().enumerate() {
+        let mut sums = [[[vdupq_n_f32(0.0); 2]; 4]; CHUNKS];
+        for k in 0..count {
+            prefetch_row_blocks(group, k, count);
+            let blocks = group.map(|row| &row[k]);
+            let bits = load_f16_scales_x4_pq2(blocks);
+            max_scale = vmax_u16(max_scale, vand_u16(bits, vdup_n_u16(0x7fff)));
+            let active = panels.map(|pairs| pairs.map(|pair| &pair[k]));
+            let dots = pq2_stream_panel_dots(blocks, &active);
+            let scales = vcvt_f32_f16(vreinterpret_f16_u16(bits));
+            for ((acc, chunk), pairs) in sums.iter_mut().zip(dots).zip(active) {
+                for (quad, [a, b]) in pairs.as_chunks::<2>().0.iter().enumerate() {
+                    let correction = load_s32x4(&[a.sums[0], a.sums[1], b.sums[0], b.sums[1]]);
+                    let act_scales =
+                        load_f32x4_neon(&[a.scales[0], a.scales[1], b.scales[0], b.scales[1]]);
+                    finish_reg_scaled_4x4_i8mm::<FUSED>(
+                        chunk[quad],
+                        correction,
+                        scales,
+                        act_scales,
+                        acc,
+                        quad,
+                    );
+                }
+            }
+        }
+        if !projection_quads_finite(sums.as_flattened().as_flattened()) {
+            return None;
+        }
+        for (acc, out) in sums.iter().zip(outputs.iter_mut()) {
+            store_pq2_f_acc_4x8(acc, &mut out.as_chunks_mut::<4>().0[half]);
+        }
+    }
+    (vmaxv_u16(max_scale) < 0x7c00).then_some(())
+}
+
 #[target_feature(enable = "neon,i8mm")]
 fn dot_scaled_8x8_chunks_panels_i8mm<const FUSED: bool>(
+    rows: [&[u8]; 8],
+    panels: &[[&[super::Pq2I8mmPairBlock]; 4]],
+    outputs: &mut [[[f32; 8]; 8]],
+) -> Option<()> {
+    match panels.len() {
+        1 => dot_scaled_8x8_stream_panels_i8mm::<FUSED, 1>(rows, panels.first_chunk()?, outputs),
+        2 => dot_scaled_8x8_stream_panels_i8mm::<FUSED, 2>(rows, panels.first_chunk()?, outputs),
+        _ => dot_scaled_8x8_tiled_panels_i8mm::<FUSED>(rows, panels, outputs),
+    }
+}
+
+#[target_feature(enable = "neon,i8mm")]
+fn dot_scaled_8x8_tiled_panels_i8mm<const FUSED: bool>(
     rows: [&[u8]; 8],
     panels: &[[&[super::Pq2I8mmPairBlock]; 4]],
     outputs: &mut [[[f32; 8]; 8]],
@@ -4055,19 +4164,14 @@ fn dot_scaled_8x8_chunks_panels_i8mm<const FUSED: bool>(
                         &mut f_acc,
                     );
                 }
+                if k_end == block_count && !projection_quads_finite(f_acc.as_flattened()) {
+                    return None;
+                }
                 store_pq2_f_acc_4x8(&f_acc, &mut out_halves[row_half]);
             }
         }
     }
-    if vmaxv_u16(umax_scales) >= 0x7c00 {
-        return None;
-    }
-    outputs
-        .iter()
-        .flatten()
-        .flatten()
-        .all(|v| v.is_finite())
-        .then_some(())
+    (vmaxv_u16(umax_scales) < 0x7c00).then_some(())
 }
 
 #[inline]
@@ -4491,71 +4595,21 @@ fn dot_scaled_8x_tokens_i8mm<const FUSED: bool>(
     }
 }
 
+// A singleton prompt tail has the same dot and scale contract as decode.
+// Publish the completed row values only after the decode kernel succeeds.
+#[inline]
+fn singleton_columns(column: [f32; 8]) -> [[f32; 8]; 8] {
+    column.map(|value| [value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+}
+
 #[target_feature(enable = "neon,dotprod")]
 fn dot_scaled_8x_1_dotprod<const FUSED: bool>(
     rows: [&[u8]; 8],
     activation: &[super::Pq2Activation],
     out: &mut [[f32; 8]; 8],
 ) -> Option<()> {
-    use core::arch::aarch64::{vaddq_f32, vcvtq_f32_s32, vdupq_n_f32, vfmaq_f32, vmulq_f32};
-    let mask = vdupq_n_u8(3);
-    let row_chunks = rows.map(|row| row.as_chunks::<34>().0);
-    let mut sum_lo = vdupq_n_f32(0.0);
-    let mut sum_hi = vdupq_n_f32(0.0);
-    for (block_idx, act) in activation.iter().enumerate() {
-        let blocks: [&[u8; 34]; 8] = std::array::from_fn(|r| &row_chunks[r][block_idx]);
-        let [scales_lo_arr, scales_hi_arr] = widen_row_scales_f16(&blocks)?;
-        let act_scale = vdupq_n_f32(act.scale);
-        let d_lo = vmulq_f32(load_f32x4_neon(&scales_lo_arr), act_scale);
-        let d_hi = vmulq_f32(load_f32x4_neon(&scales_hi_arr), act_scale);
-        let mut acc = [vdupq_n_s32(0); 8];
-        for (half, values) in act.values.as_chunks::<64>().0.iter().enumerate() {
-            let planes = values.as_chunks::<16>().0;
-            let p0 = load_s8x16(&planes[0]);
-            let p1 = load_s8x16(&planes[1]);
-            let p2 = load_s8x16(&planes[2]);
-            let p3 = load_s8x16(&planes[3]);
-            for (r, acc_slot) in acc.iter_mut().enumerate() {
-                let [_, _, ref packed @ ..] = *blocks[r];
-                let bytes = &packed.as_chunks::<16>().0[half];
-                *acc_slot = pq2_half_unsigned_sdot_masked(
-                    *acc_slot,
-                    load_u8x16(bytes),
-                    p0,
-                    p1,
-                    p2,
-                    p3,
-                    mask,
-                );
-            }
-        }
-        let correction = vdupq_n_s32(act.sum);
-        let dot_lo = vcvtq_f32_s32(vsubq_s32(
-            reduce4_s32x4_addp(acc[0], acc[1], acc[2], acc[3]),
-            correction,
-        ));
-        let dot_hi = vcvtq_f32_s32(vsubq_s32(
-            reduce4_s32x4_addp(acc[4], acc[5], acc[6], acc[7]),
-            correction,
-        ));
-        if FUSED {
-            sum_lo = vfmaq_f32(sum_lo, d_lo, dot_lo);
-            sum_hi = vfmaq_f32(sum_hi, d_hi, dot_hi);
-        } else {
-            sum_lo = vaddq_f32(sum_lo, vmulq_f32(d_lo, dot_lo));
-            sum_hi = vaddq_f32(sum_hi, vmulq_f32(d_hi, dot_hi));
-        }
-    }
-    *out = [[0.0_f32; 8]; 8];
-    let mut lo_arr = [0.0_f32; 4];
-    let mut hi_arr = [0.0_f32; 4];
-    store_f32x4_neon(sum_lo, &mut lo_arr);
-    store_f32x4_neon(sum_hi, &mut hi_arr);
-    for r in 0..4 {
-        out[r][0] = lo_arr[r];
-        out[r + 4][0] = hi_arr[r];
-    }
-    out.iter().flatten().all(|v| v.is_finite()).then_some(())
+    *out = singleton_columns(pq2_scaled_8rows_asm::<FUSED>(rows, activation)?);
+    Some(())
 }
 
 #[inline]
@@ -5031,8 +5085,10 @@ fn dot_scaled_8x_tokens_panels_dispatch_i8mm<const FUSED: bool>(
         7 => dot_scaled_8x_tokens_panels_i8mm::<FUSED, 7, 2, false, 1, true>(
             rows, tokens, panels, out,
         ),
-        8 => dot_scaled_8x_tokens_panels_i8mm::<FUSED, 8, 2, false, 2, false>(
-            rows, tokens, panels, out,
+        8 => dot_scaled_8x8_stream_panels_i8mm::<FUSED, 1>(
+            rows,
+            &[panels.try_into().ok()?],
+            std::slice::from_mut(out),
         ),
         _ => None,
     }
@@ -8846,11 +8902,7 @@ fn ptq1_scaled_8x_tokens_i8mm<const PINNED: bool, A: super::Q8ActivationView>(
     out: &mut [[f32; 8]; 8],
 ) -> Option<()> {
     if tokens.len() == 1 {
-        let col = ptq1_scaled_rows_dotprod::<8, PINNED, A>(rows, tokens[0])?;
-        *out = [[0.0_f32; 8]; 8];
-        for (dst, &val) in out.iter_mut().zip(col.iter()) {
-            dst[0] = val;
-        }
+        *out = singleton_columns(ptq1_scaled_rows_dotprod::<8, PINNED, A>(rows, tokens[0])?);
         return Some(());
     }
     if PINNED {
@@ -8884,11 +8936,7 @@ fn ptq1_scaled_8x_tokens_dotprod<const PINNED: bool, A: super::Q8ActivationView>
     out: &mut [[f32; 8]; 8],
 ) -> Option<()> {
     if tokens.len() == 1 {
-        let col = ptq1_scaled_rows_dotprod::<8, PINNED, A>(rows, tokens[0])?;
-        *out = [[0.0_f32; 8]; 8];
-        for (dst, &val) in out.iter_mut().zip(col.iter()) {
-            dst[0] = val;
-        }
+        *out = singleton_columns(ptq1_scaled_rows_dotprod::<8, PINNED, A>(rows, tokens[0])?);
         return Some(());
     }
     if PINNED {
@@ -10305,7 +10353,10 @@ fn q8_0_scaled_8x_tokens_dotprod<A: super::Q8ActivationView>(
     out: &mut [[f32; 8]; 8],
 ) -> Option<()> {
     match tokens.len() {
-        1 => q8_0_scaled_8x_n_dotprod::<1, A>(rows, tokens, out),
+        1 => {
+            *out = singleton_columns(q8_0_octets_sdot(rows, tokens[0])?);
+            Some(())
+        }
         2 => q8_0_scaled_8x_n_dotprod::<2, A>(rows, tokens, out),
         3 => q8_0_scaled_8x_n_dotprod::<3, A>(rows, tokens, out),
         4 => q8_0_scaled_8x_n_dotprod::<4, A>(rows, tokens, out),
@@ -10527,74 +10578,6 @@ fn q8_0_4rows_sdot_full<A: super::Q8ActivationView>(
     out.iter().all(|v| v.is_finite()).then_some(out)
 }
 
-#[inline]
-#[target_feature(enable = "neon,dotprod")]
-fn q8_0_8rows_step<A: super::Q8ActivationView>(
-    blocks: [&[u8; 34]; 8],
-    act: &A,
-    mask_7fff: core::arch::aarch64::uint16x8_t,
-    sum0: core::arch::aarch64::float32x4_t,
-    sum1: core::arch::aarch64::float32x4_t,
-) -> Option<(
-    core::arch::aarch64::float32x4_t,
-    core::arch::aarch64::float32x4_t,
-)> {
-    use core::arch::aarch64::{
-        vandq_u16, vcombine_u16, vcvt_f32_f16, vcvt_high_f32_f16, vdupq_n_f32, vget_low_u16,
-        vmaxvq_u16, vreinterpret_f16_u16, vreinterpretq_f16_u16,
-    };
-    let s0 = vcombine_u16(
-        load_f16_scales_x4([blocks[0], blocks[1], blocks[2], blocks[3]]),
-        load_f16_scales_x4([blocks[4], blocks[5], blocks[6], blocks[7]]),
-    );
-    if vmaxvq_u16(vandq_u16(s0, mask_7fff)) >= 0x7c00 {
-        return None;
-    }
-    let rs_lo = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(s0)));
-    let rs_hi = vcvt_high_f32_f16(vreinterpretq_f16_u16(s0));
-    let a_h = act.values().as_chunks::<16>().0;
-    let a0 = load_s8x16(&a_h[0]);
-    let a1 = load_s8x16(&a_h[1]);
-    let act_scale = vdupq_n_f32(act.scale());
-    Some((
-        q8_0_quad_sdot_step(
-            [blocks[0], blocks[1], blocks[2], blocks[3]],
-            a0,
-            a1,
-            rs_lo,
-            act_scale,
-            sum0,
-        ),
-        q8_0_quad_sdot_step(
-            [blocks[4], blocks[5], blocks[6], blocks[7]],
-            a0,
-            a1,
-            rs_hi,
-            act_scale,
-            sum1,
-        ),
-    ))
-}
-
-#[inline]
-fn q8_activation_offsets<A: super::Q8ActivationView>(
-    activation: &[A],
-) -> Option<(usize, usize, usize)> {
-    let first = activation.first()?;
-    let scale_ref = first.scale_ref()?;
-    let base = core::ptr::from_ref(first).addr();
-    let val_off = core::ptr::from_ref(first.values())
-        .addr()
-        .checked_sub(base)?;
-    let scale_off = core::ptr::from_ref(scale_ref).addr().checked_sub(base)?;
-    let stride = size_of::<A>();
-    if val_off.checked_add(32)? <= stride && scale_off.checked_add(4)? <= stride {
-        Some((stride, val_off, scale_off))
-    } else {
-        None
-    }
-}
-
 macro_rules! q8_0_row_sdot_asm {
     ($p:literal, $acc:literal) => {
         concat!(
@@ -10617,10 +10600,6 @@ macro_rules! q8_0_row_sdot_asm {
 macro_rules! q8_0_8rows_block_asm {
     () => {
         concat!(
-            "ldr q4, [{act}, {val_off}]\n",
-            "ldr q5, [{act}, {val_off_hi}]\n",
-            "ldr s3, [{act}, {scale_off}]\n",
-            "add {act}, {act}, {stride}\n",
             load_scale_octet_asm!("p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"),
             "umax v2.8h, v2.8h, v31.8h\n",
             "fcvtl v16.4s, v30.4h\n",
@@ -10640,176 +10619,89 @@ macro_rules! q8_0_8rows_block_asm {
             "addp v20.4s, v20.4s, v22.4s\n",
             "scvtf v20.4s, v20.4s\n",
             "fmul v20.4s, v16.4s, v20.4s\n",
-            "fadd v0.4s, v0.4s, v20.4s\n",
+            "fadd {sum0:v}.4s, {sum0:v}.4s, v20.4s\n",
             "addp v24.4s, v24.4s, v25.4s\n",
             "addp v26.4s, v26.4s, v27.4s\n",
             "addp v24.4s, v24.4s, v26.4s\n",
             "scvtf v24.4s, v24.4s\n",
             "fmul v24.4s, v17.4s, v24.4s\n",
-            "fadd v1.4s, v1.4s, v24.4s\n",
+            "fadd {sum1:v}.4s, {sum1:v}.4s, v24.4s\n",
         )
     };
 }
 
+// Decode one activation block once for both octets. The view may supply
+// different field locations on each call, so only the fixed-size weight rows
+// use advancing assembly pointers. Activation values enter as typed registers.
 #[target_feature(enable = "neon,dotprod")]
-fn q8_0_8rows_sdot<A: super::Q8ActivationView>(
-    rows: [&[u8]; 8],
+fn q8_0_octets_sdot<const ROWS: usize, A: super::Q8ActivationView>(
+    rows: [&[u8]; ROWS],
     activation: &[A],
-    stride: usize,
-    val_off: usize,
-    scale_off: usize,
-) -> Option<[f32; 8]> {
-    use core::arch::aarch64::vdupq_n_f32;
-    let block_count = activation.len();
-    let expected = block_count.checked_mul(34)?;
-    if block_count == 0 || rows.iter().any(|r| r.len() != expected) {
+) -> Option<[f32; ROWS]> {
+    use core::arch::aarch64::{vdupq_n_f32, vdupq_n_u16, vmaxvq_u16};
+    let expected = activation.len().checked_mul(34)?;
+    if !matches!(ROWS, 8 | 16) || expected == 0 || rows.iter().any(|r| r.len() != expected) {
         return None;
     }
-    let mut sum0 = vdupq_n_f32(0.0);
-    let mut sum1 = vdupq_n_f32(0.0);
-    let p0 = rows[0].as_ptr();
-    let p1 = rows[1].as_ptr();
-    let p2 = rows[2].as_ptr();
-    let p3 = rows[3].as_ptr();
-    let p4 = rows[4].as_ptr();
-    let p5 = rows[5].as_ptr();
-    let p6 = rows[6].as_ptr();
-    let p7 = rows[7].as_ptr();
-    let act = activation.as_ptr().cast::<u8>();
-    let val_off_hi = val_off + 16;
-    let cnt = block_count;
-    let ok: usize;
-    // SAFETY: Caller verified every row covers `block_count * 34` bytes,
-    // `activation` covers `block_count` elements of `A`, and `val_off..+32` /
-    // `scale_off..+4` lie within `size_of::<A>()`.
-    unsafe {
-        core::arch::asm!(
-            "movi v2.2d, #0",
-            "tst {cnt}, #1",
-            "b.eq 1f",
-            q8_0_8rows_block_asm!(),
-            "sub {cnt}, {cnt}, #1",
-            "cbz {cnt}, 2f",
-            "1:",
-            "prfm pldl1keep, [{p0}, #136]",
-            "prfm pldl1keep, [{p1}, #136]",
-            "prfm pldl1keep, [{p2}, #136]",
-            "prfm pldl1keep, [{p3}, #136]",
-            "prfm pldl1keep, [{p4}, #136]",
-            "prfm pldl1keep, [{p5}, #136]",
-            "prfm pldl1keep, [{p6}, #136]",
-            "prfm pldl1keep, [{p7}, #136]",
-            "prfm pldl1keep, [{act}, #128]",
-            q8_0_8rows_block_asm!(),
-            q8_0_8rows_block_asm!(),
-            "subs {cnt}, {cnt}, #2",
-            "b.ne 1b",
-            "2:",
-            "umaxv h28, v2.8h",
-            "fmov {ok:w}, s28",
-            "lsr {ok:w}, {ok:w}, #11",
-            "cmp {ok:w}, #30",
-            "cset {ok}, ls",
-            p0 = inout(reg) p0 => _,
-            p1 = inout(reg) p1 => _,
-            p2 = inout(reg) p2 => _,
-            p3 = inout(reg) p3 => _,
-            p4 = inout(reg) p4 => _,
-            p5 = inout(reg) p5 => _,
-            p6 = inout(reg) p6 => _,
-            p7 = inout(reg) p7 => _,
-            act = inout(reg) act => _,
-            stride = in(reg) stride,
-            val_off = in(reg) val_off,
-            val_off_hi = in(reg) val_off_hi,
-            scale_off = in(reg) scale_off,
-            cnt = inout(reg) cnt => _,
-            ok = out(reg) ok,
-            inout("v0") sum0,
-            inout("v1") sum1,
-            out("v2") _,
-            out("v3") _,
-            out("v4") _,
-            out("v5") _,
-            out("v16") _,
-            out("v17") _,
-            out("v20") _,
-            out("v21") _,
-            out("v22") _,
-            out("v23") _,
-            out("v24") _,
-            out("v25") _,
-            out("v26") _,
-            out("v27") _,
-            out("v28") _,
-            out("v29") _,
-            out("v30") _,
-            out("v31") _,
-            options(nostack, readonly),
-        );
+    let mut ptrs = rows.map(<[u8]>::as_ptr);
+    let mut sums = [[vdupq_n_f32(0.0); 2]; 2];
+    let mut max_scale = vdupq_n_u16(0);
+    for (index, act) in activation.iter().enumerate() {
+        if index.is_multiple_of(2) && index + 4 < activation.len() {
+            for ptr in &ptrs {
+                prefetch_l1(ptr.wrapping_add(136));
+            }
+        }
+        let planes = act.values().as_chunks::<16>().0;
+        let lo = load_s8x16(&planes[0]);
+        let hi = load_s8x16(&planes[1]);
+        let scale = act.scale();
+        for ([p0, p1, p2, p3, p4, p5, p6, p7], [sum0, sum1]) in
+            ptrs.as_chunks_mut::<8>().0.iter_mut().zip(&mut sums)
+        {
+            // SAFETY: Every pointer starts at a checked row of exactly
+            // activation.len() * 34 bytes. Each iteration reads and advances
+            // 2 + 32 bytes once per row. No activation address enters asm.
+            unsafe {
+                core::arch::asm!(
+                    q8_0_8rows_block_asm!(),
+                    p0 = inout(reg) *p0,
+                    p1 = inout(reg) *p1,
+                    p2 = inout(reg) *p2,
+                    p3 = inout(reg) *p3,
+                    p4 = inout(reg) *p4,
+                    p5 = inout(reg) *p5,
+                    p6 = inout(reg) *p6,
+                    p7 = inout(reg) *p7,
+                    sum0 = inout(vreg) *sum0,
+                    sum1 = inout(vreg) *sum1,
+                    inout("v2") max_scale,
+                    in("v3") scale,
+                    in("v4") lo,
+                    in("v5") hi,
+                    out("v16") _,
+                    out("v17") _,
+                    out("v20") _,
+                    out("v21") _,
+                    out("v22") _,
+                    out("v23") _,
+                    out("v24") _,
+                    out("v25") _,
+                    out("v26") _,
+                    out("v27") _,
+                    out("v28") _,
+                    out("v29") _,
+                    out("v30") _,
+                    out("v31") _,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+        }
     }
-    if ok == 0 {
+    if vmaxvq_u16(max_scale) >= 0xf800 {
         return None;
     }
-    let mut lo = [0.0_f32; 4];
-    let mut hi = [0.0_f32; 4];
-    store_f32x4_neon(sum0, &mut lo);
-    store_f32x4_neon(sum1, &mut hi);
-    let out = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
-    out.iter().all(|v| v.is_finite()).then_some(out)
-}
-
-#[target_feature(enable = "neon,dotprod")]
-fn q8_0_8rows_sdot_full<A: super::Q8ActivationView>(
-    rows: [&[u8]; 8],
-    activation: &[A],
-) -> Option<[f32; 8]> {
-    use core::arch::aarch64::{vdupq_n_f32, vdupq_n_u16};
-    if let Some((stride, val_off, scale_off)) = q8_activation_offsets(activation) {
-        return q8_0_8rows_sdot(rows, activation, stride, val_off, scale_off);
-    }
-    let block_count = activation.len();
-    let row_chunks: [&[[u8; 34]]; 8] = rows.map(|row| row.as_chunks::<34>().0);
-    if block_count == 0 || row_chunks.iter().any(|c| c.len() != block_count) {
-        return None;
-    }
-    let mut sum0 = vdupq_n_f32(0.0);
-    let mut sum1 = vdupq_n_f32(0.0);
-    let mask_7fff = vdupq_n_u16(0x7fff);
-    for (block_idx, act) in activation.iter().enumerate() {
-        prefetch_row_blocks(&row_chunks, block_idx, block_count);
-        let blocks: [&[u8; 34]; 8] = std::array::from_fn(|r| &row_chunks[r][block_idx]);
-        (sum0, sum1) = q8_0_8rows_step(blocks, act, mask_7fff, sum0, sum1)?;
-    }
-    let mut lo = [0.0_f32; 4];
-    let mut hi = [0.0_f32; 4];
-    store_f32x4_neon(sum0, &mut lo);
-    store_f32x4_neon(sum1, &mut hi);
-    let out = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
-    out.iter().all(|v| v.is_finite()).then_some(out)
-}
-
-#[target_feature(enable = "neon,dotprod")]
-fn q8_0_16rows_sdot_full<A: super::Q8ActivationView>(
-    rows: [&[u8]; 16],
-    activation: &[A],
-) -> Option<[f32; 16]> {
-    let lo = q8_0_8rows_sdot_full(
-        [
-            rows[0], rows[1], rows[2], rows[3], rows[4], rows[5], rows[6], rows[7],
-        ],
-        activation,
-    )?;
-    let hi = q8_0_8rows_sdot_full(
-        [
-            rows[8], rows[9], rows[10], rows[11], rows[12], rows[13], rows[14], rows[15],
-        ],
-        activation,
-    )?;
-    Some([
-        lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7], hi[0], hi[1], hi[2], hi[3], hi[4],
-        hi[5], hi[6], hi[7],
-    ])
+    finish_sdot_rows(&sums.as_flattened()[..ROWS / 4])
 }
 
 #[inline]
@@ -10836,19 +10728,10 @@ pub(super) fn q8_0_detected_dot_scaled_rows<const ROWS: usize, A: super::Q8Activ
             let res = unsafe { q8_0_4rows_sdot_full::<A>(r4, activation)? };
             res.as_slice().try_into().ok()
         }
-        8 => {
-            let r8: [&[u8]; 8] = rows.as_slice().try_into().ok()?;
+        8 | 16 => {
             // SAFETY: `detected.dotprod` was established by `has_dotprod()` and baseline `neon`
             // on AArch64; the safe caller validated row/activation extents and finite scales.
-            let res = unsafe { q8_0_8rows_sdot_full::<A>(r8, activation)? };
-            res.as_slice().try_into().ok()
-        }
-        16 => {
-            let r16: [&[u8]; 16] = rows.as_slice().try_into().ok()?;
-            // SAFETY: `detected.dotprod` was established by `has_dotprod()` and baseline `neon`
-            // on AArch64; the safe caller validated row/activation extents and finite scales.
-            let res = unsafe { q8_0_16rows_sdot_full::<A>(r16, activation)? };
-            res.as_slice().try_into().ok()
+            unsafe { q8_0_octets_sdot(rows, activation) }
         }
         _ => None,
     }

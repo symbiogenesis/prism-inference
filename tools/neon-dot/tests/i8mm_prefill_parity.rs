@@ -314,6 +314,67 @@ fn pq2_i8mm_chunks_and_tokens_zero_ulp_parity() -> Result<(), &'static str> {
 }
 
 #[test]
+fn pq2_i8mm_stream_unaligned_order_and_last_lane_overflow() -> Result<(), &'static str> {
+    let Some(cap) = Pq2Dotprod::detect() else {
+        return Ok(());
+    };
+    // Use irregular scale mantissas to distinguish the fused and split
+    // roundings, and force unaligned loads through a complete 5,120-wide row.
+    let (mut rows, mut acts) = make_pq2_fixture(40, 27);
+    for row in &mut rows {
+        row.insert(0, 0xa5);
+    }
+    for token in &mut acts {
+        for (block, act) in token.iter_mut().enumerate() {
+            act.scale = if block.is_multiple_of(2) {
+                0.123_456_7
+            } else {
+                -0.987_654_3
+            };
+        }
+    }
+    let rows = rows.each_ref().map(|row| &row[1..]);
+    let chunks: [[&[Pq2Activation]; 8]; 2] =
+        std::array::from_fn(|c| std::array::from_fn(|t| acts[c * 8 + t].as_slice()));
+    for n in [1, 2] {
+        check_pq2_chunks_for_count::<false>(cap, rows, &chunks[..n], 40)?;
+        check_pq2_chunks_for_count::<true>(cap, rows, &chunks[..n], 40)?;
+    }
+
+    // Every operand and scale is finite. Only the last token and final row
+    // overflow at the last block.
+    for count in [8, 16] {
+        let mut tokens: [[Pq2Activation; 9]; 16] = std::array::from_fn(|_| {
+            std::array::from_fn(|_| Pq2Activation {
+                scale: 1.0,
+                values: [1; 128],
+                sum: 128,
+            })
+        });
+        tokens[count - 1][8].scale = f32::MAX;
+        let refs = tokens.each_ref().map(<[Pq2Activation; 9]>::as_slice);
+        let refs = &refs[..count];
+        let mut panels = Vec::new();
+        for [left, right] in refs.as_chunks::<2>().0 {
+            cap.append_i8mm_pair_blocks(left, right, &mut panels)
+                .ok_or("valid panel inputs")?;
+        }
+        let prepared = cap
+            .prepare_prefill(refs, Some(&panels))
+            .ok_or("valid prefill")?;
+        let mut weights = [[0_u8; 34 * 9]; 8];
+        weights[7][34 * 8..34 * 8 + 2].copy_from_slice(&0x3c00_u16.to_le_bytes());
+        let row_refs = weights.each_ref().map(<[u8; 34 * 9]>::as_slice);
+        assert!(prepared.dot_rows::<16, true>(row_refs).is_none());
+        assert!(prepared.dot_rows::<16, false>(row_refs).is_none());
+        weights[7].fill(0);
+        let row_refs = weights.each_ref().map(<[u8; 34 * 9]>::as_slice);
+        assert!(prepared.dot_rows::<16, true>(row_refs).is_some());
+    }
+    Ok(())
+}
+
+#[test]
 fn ptq1_pinned_i8mm_chunks_zero_ulp_parity() -> Result<(), &'static str> {
     let Some(cap) = Ptq1Dotprod::detect() else {
         return Ok(());

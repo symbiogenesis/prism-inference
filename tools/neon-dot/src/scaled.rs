@@ -1529,6 +1529,47 @@ mod tests {
     }
 
     #[test]
+    fn x1_scaled_pq2_rows_accept_max_finite_and_reject_each_overflow_lane() {
+        let Some(cap) = crate::Pq2Dotprod::detect() else {
+            return;
+        };
+        let mut values = [0; 128];
+        values[0] = 1;
+        let acts = [Pq2Activation {
+            values,
+            scale: f32::MAX,
+            sum: 1,
+        }];
+        let mut rows = [[0_u8; 35]; 16];
+        for (index, row) in rows.iter_mut().enumerate() {
+            let scale = if index.is_multiple_of(2) {
+                0x3c00_u16
+            } else {
+                0xbc00
+            };
+            row[1..3].copy_from_slice(&scale.to_le_bytes());
+            row[3] = 2;
+        }
+        let views = rows.each_ref().map(|row| &row[1..]);
+        let expected = portable::<16, true>(views, &acts);
+        assert!(expected.is_some());
+        assert_eq!(
+            cap.dot_scaled_rows::<16, true>(views, &acts)
+                .map(|v| v.map(f32::to_bits)),
+            expected.map(|v| v.map(f32::to_bits))
+        );
+        for lane in 0..16 {
+            // Change a single signed weight from +1 to +2 to force overflow
+            // of either sign. Every scale and every input remains finite.
+            rows[lane][3] = 3;
+            let views = rows.each_ref().map(|row| &row[1..]);
+            assert!(cap.dot_scaled_rows::<16, true>(views, &acts).is_none());
+            assert!(cap.dot_scaled_rows::<16, false>(views, &acts).is_none());
+            rows[lane][3] = 2;
+        }
+    }
+
+    #[test]
     fn x1_scaled_pq2_rows_preserve_16_row_parity_and_errors() {
         let mut raw_values = [[0_i8; 128]; 2];
         for (block_idx, block) in raw_values.iter_mut().enumerate() {
@@ -2090,6 +2131,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn x1_pq2_8x_tokens_panels_singleton_rejects_overflow_before_publication() {
+        let Some(cap) = crate::Pq2Dotprod::detect() else {
+            return;
+        };
+        let mut rows = [[0_u8; 34 * 3]; 8];
+        rows[7][68..70].copy_from_slice(&0x3c00_u16.to_le_bytes());
+        let views = rows.each_ref().map(<[u8; 34 * 3]>::as_slice);
+        let token: [Pq2Activation; 3] = std::array::from_fn(|k| Pq2Activation {
+            scale: if k == 2 { f32::MAX } else { 0.5 },
+            values: [127; 128],
+            sum: 128 * 127,
+        });
+        let mut out = [[42.5_f32; 8]; 8];
+        assert!(
+            cap.dot_scaled_8x_tokens_with_panels::<true>(views, &[&token], &[], &mut out,)
+                .is_none()
+        );
+        assert!(
+            cap.dot_scaled_8x_tokens_with_panels::<false>(views, &[&token], &[], &mut out,)
+                .is_none()
+        );
+        assert!(
+            out.iter()
+                .flatten()
+                .all(|v| v.to_bits() == 42.5_f32.to_bits())
+        );
     }
 
     #[test]
@@ -3609,6 +3679,67 @@ mod tests {
             })
             .collect();
         (rows, acts)
+    }
+
+    #[test]
+    fn x1_q8_0_scaled_rows_follow_each_activation_view_and_share_octets() {
+        use super::{Q8ActivationBlock, Q8ActivationView};
+        use std::cell::Cell;
+
+        struct AlternatingView {
+            blocks: [Q8ActivationBlock; 2],
+            index: usize,
+            reads: Cell<usize>,
+        }
+
+        impl Q8ActivationView for AlternatingView {
+            fn scale(&self) -> f32 {
+                self.blocks[self.index].scale
+            }
+
+            fn values(&self) -> &[i8; 32] {
+                self.reads.set(self.reads.get() + 1);
+                &self.blocks[self.index].values
+            }
+
+            fn scale_ref(&self) -> Option<&f32> {
+                Some(&self.blocks[self.index].scale)
+            }
+        }
+
+        let (weights, acts) = sample_q8_0_rows16_fixture(17, 53);
+        let rows = weights.each_ref().map(Vec::as_slice);
+        let views: Vec<_> = acts
+            .iter()
+            .enumerate()
+            .map(|(k, &block)| {
+                let mut blocks = [Q8ActivationBlock {
+                    scale: f32::NAN,
+                    values: [0; 32],
+                }; 2];
+                blocks[k % 2] = block;
+                AlternatingView {
+                    blocks,
+                    index: k % 2,
+                    reads: Cell::new(0),
+                }
+            })
+            .collect();
+        let expected = super::portable_q8_0_rows_validated(rows, &acts);
+        assert!(expected.is_some());
+        assert_eq!(
+            crate::dot_q8_0_scaled_rows_view(rows, &views).map(|v| v.map(f32::to_bits)),
+            expected.map(|v| v.map(f32::to_bits))
+        );
+        #[cfg(target_arch = "aarch64")]
+        if crate::has_dotprod() {
+            assert!(views.iter().all(|view| view.reads.get() == 1));
+        }
+        let first: [&[u8]; 8] = std::array::from_fn(|r| rows[r]);
+        assert_eq!(
+            crate::dot_q8_0_scaled_rows_view(first, &views).map(|v| v.map(f32::to_bits)),
+            super::portable_q8_0_rows_validated(first, &acts).map(|v| v.map(f32::to_bits))
+        );
     }
 
     #[test]

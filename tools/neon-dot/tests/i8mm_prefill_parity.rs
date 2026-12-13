@@ -343,7 +343,7 @@ fn pq2_i8mm_stream_unaligned_order_and_last_lane_overflow() -> Result<(), &'stat
 
     // Every operand and scale is finite. Only the last token and final row
     // overflow at the last block.
-    for count in [8, 16] {
+    for count in [2, 3, 4, 5, 6, 7, 8, 16] {
         let mut tokens: [[Pq2Activation; 9]; 16] = std::array::from_fn(|_| {
             std::array::from_fn(|_| Pq2Activation {
                 scale: 1.0,
@@ -370,6 +370,51 @@ fn pq2_i8mm_stream_unaligned_order_and_last_lane_overflow() -> Result<(), &'stat
         weights[7].fill(0);
         let row_refs = weights.each_ref().map(<[u8; 34 * 9]>::as_slice);
         assert!(prepared.dot_rows::<16, true>(row_refs).is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn pq2_i8mm_stream_preserves_wrapping_corrections_before_float_conversion()
+-> Result<(), &'static str> {
+    let Some(cap) = Pq2Dotprod::detect().filter(|cap| cap.has_i8mm()) else {
+        return Ok(());
+    };
+    let (rows, mut acts) = make_pq2_fixture(9, 41);
+    let rows = rows.each_ref().map(Vec::as_slice);
+    for (index, token) in acts.iter_mut().enumerate() {
+        for (k, block) in token.iter_mut().enumerate() {
+            // The sum is supplied by the caller. Exercise wrap in both
+            // directions, including an odd final token on a partial tile.
+            let positive = (index + k).is_multiple_of(2);
+            block.sum = if positive { i32::MIN } else { i32::MAX };
+            block.values.fill(if positive { i8::MAX } else { i8::MIN });
+            block.scale = if positive { 0.123_456_7 } else { -0.987_654_3 };
+        }
+    }
+    let refs: Vec<_> = acts.iter().map(Vec::as_slice).collect();
+    let mut panels = Vec::new();
+    for [left, right] in refs.as_chunks::<2>().0 {
+        cap.append_i8mm_pair_blocks(left, right, &mut panels)
+            .ok_or("valid correction panel")?;
+    }
+    for count in [2, 3, 4, 5, 6, 7, 8, 13, 16] {
+        let prepared = cap
+            .prepare_prefill(&refs[..count], Some(&panels[..(count / 2) * 9]))
+            .ok_or("valid corrected tokens")?;
+        let fused = prepared.dot_rows::<16, true>(rows).ok_or("fused")?;
+        let split = prepared.dot_rows::<16, false>(rows).ok_or("split")?;
+        for (r, row) in rows.iter().enumerate() {
+            for (t, token) in refs[..count].iter().enumerate() {
+                let a = scalar_pq2_row::<true>(row, token).ok_or("finite fused")?;
+                let b = scalar_pq2_row::<false>(row, token).ok_or("finite split")?;
+                assert_eq!(fused[r][t].to_bits(), a.to_bits());
+                assert_eq!(split[r][t].to_bits(), b.to_bits());
+            }
+            for value in fused[r][count..].iter().chain(&split[r][count..]) {
+                assert_eq!(value.to_bits(), 0);
+            }
+        }
     }
     Ok(())
 }

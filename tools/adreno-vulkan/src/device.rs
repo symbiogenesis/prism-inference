@@ -2045,11 +2045,38 @@ impl AdrenoVulkanDevice {
         byte_offset: u64,
         words: &[u32],
     ) -> Result<(), Error> {
+        self.write_mapped_u32(id, byte_offset, words, MappedAccess::Write)
+    }
+
+    /// Uploads a slice of `u32` words into a storage buffer starting at byte offset `0`.
+    ///
+    /// # Errors
+    /// Propagates [`Self::write_buffer_u32_at`] errors.
+    pub fn write_buffer_u32(&self, id: BufferId, words: &[u32]) -> Result<(), Error> {
+        self.write_buffer_u32_at(id, 0, words)
+    }
+
+    /// Uploads `u32` words to a graph staging allocation whose last submission has completed.
+    pub(crate) fn write_disjoint_staging_u32(
+        &self,
+        staging: crate::graph::IdleStagingBuffer,
+        words: &[u32],
+    ) -> Result<(), Error> {
+        self.write_mapped_u32(staging.id(), 0, words, MappedAccess::DisjointStagingWrite)
+    }
+
+    fn write_mapped_u32(
+        &self,
+        id: BufferId,
+        byte_offset: u64,
+        words: &[u32],
+        access: MappedAccess,
+    ) -> Result<(), Error> {
         let byte_len = words
             .len()
             .checked_mul(4)
             .ok_or_else(|| Error::InvalidInput("u32 byte count overflow".to_owned()))?;
-        self.with_mapped_slice_mut(id, byte_offset, byte_len, MappedAccess::Write, |dst| {
+        self.with_mapped_slice_mut(id, byte_offset, byte_len, access, |dst| {
             #[cfg(target_endian = "little")]
             // SAFETY: `words` is a valid initialized `u32` slice of `byte_len` bytes, non-overlapping with `dst`.
             unsafe {
@@ -2064,14 +2091,6 @@ impl AdrenoVulkanDevice {
                 *slot = word.to_le_bytes();
             }
         })
-    }
-
-    /// Uploads a slice of `u32` words into a storage buffer starting at byte offset `0`.
-    ///
-    /// # Errors
-    /// Propagates [`Self::write_buffer_u32_at`] errors.
-    pub fn write_buffer_u32(&self, id: BufferId, words: &[u32]) -> Result<(), Error> {
-        self.write_buffer_u32_at(id, 0, words)
     }
 
     /// Writes `values` into a persistently mapped storage buffer starting at `byte_offset`.

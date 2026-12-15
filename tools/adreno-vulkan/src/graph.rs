@@ -2058,6 +2058,7 @@ struct GpuGraphScratch {
     logits: BufferId,
     dummy_state: BufferId,
     decode_params: BufferId,
+    decode_params_staging: [BufferId; 2],
     argmax_partials: BufferId,
     argmax_out: BufferId,
     compact_vocab: Option<CompactVocabScratch>,
@@ -2103,7 +2104,7 @@ impl CompactVocabLayout {
 }
 
 impl GpuGraphScratch {
-    const fn all_buffer_ids(&self) -> [BufferId; 31] {
+    const fn all_buffer_ids(&self) -> [BufferId; 33] {
         [
             self.hidden,
             self.hidden_staging[0],
@@ -2135,6 +2136,8 @@ impl GpuGraphScratch {
             self.logits,
             self.dummy_state,
             self.decode_params,
+            self.decode_params_staging[0],
+            self.decode_params_staging[1],
             self.argmax_partials,
         ]
     }
@@ -2249,6 +2252,35 @@ struct DecodeCbCacheKey {
     has_active_residual: bool,
     attention: DecodeAttention,
     output_mode: LogitOutputMode,
+    staged_bank: Option<usize>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Computes the decode command-buffer cache key from tile upload, adapter, and taper state."
+)]
+const fn resolve_decode_cb_cache_key(
+    attention: Option<DecodeAttention>,
+    drain_at_tile_end: bool,
+    staged_bank: Option<usize>,
+    in_withdrawal_taper: bool,
+    has_active_lora: bool,
+    has_active_residual: bool,
+    output_mode: LogitOutputMode,
+) -> Option<DecodeCbCacheKey> {
+    if !drain_at_tile_end || in_withdrawal_taper {
+        return None;
+    }
+    let Some(attention) = attention else {
+        return None;
+    };
+    Some(DecodeCbCacheKey {
+        has_active_lora,
+        has_active_residual,
+        attention,
+        output_mode,
+        staged_bank,
+    })
 }
 
 // Command topology changes once at 64 positions. Within SplitK the indirect
@@ -2405,6 +2437,7 @@ pub struct VulkanBatchedGraphExecutor {
     batch_recorder: CommandBatchRecorder,
     decode_cb_cache: HashMap<DecodeCbCacheKey, CachedDecodeProgram>,
     current_tile_uses_decode_params: bool,
+    current_decode_params: BufferId,
     host_embed_scratch: Vec<f32>,
     host_embed_tile_scratch: Vec<f32>,
     rope_frequency_plan: Option<RopeFrequencyPlan>,
@@ -2781,6 +2814,7 @@ impl VulkanBatchedGraphExecutor {
             .as_ref()
             .map_or_else(Vec::new, |_| vec![0.0_f32; alloc_tile * geometry.rope]);
         let host_embed_tile_scratch = Vec::with_capacity(alloc_tile * geometry.embedding);
+        let decode_params = scratch.decode_params;
         Ok(Self {
             device,
             pipelines,
@@ -2800,6 +2834,7 @@ impl VulkanBatchedGraphExecutor {
             batch_recorder: CommandBatchRecorder::with_capacity(256),
             decode_cb_cache: HashMap::new(),
             current_tile_uses_decode_params: false,
+            current_decode_params: decode_params,
             host_embed_scratch: Vec::with_capacity(geometry.embedding),
             host_embed_tile_scratch,
             rope_frequency_plan,
@@ -4087,7 +4122,7 @@ impl VulkanBatchedGraphExecutor {
             upload(rope_dst, &self.host_rope_freqs[..rope_end])?;
         }
 
-        self.current_tile_uses_decode_params = tokens.len() == 1 && staged_bank.is_none();
+        self.current_tile_uses_decode_params = tokens.len() == 1;
         let attention = if self.current_tile_uses_decode_params {
             let can_flash = self.can_use_flash_gqa6();
             let params = decode_parameters(
@@ -4095,8 +4130,16 @@ impl VulkanBatchedGraphExecutor {
                 can_flash.then_some(&self.geometry),
                 &self.device.capabilities().compute_limits,
             )?;
-            self.device
-                .write_buffer_u32(self.scratch.decode_params, &params)?;
+            if let Some(bank) = staged_bank {
+                let buf = self.scratch.decode_params_staging[bank];
+                self.device
+                    .write_disjoint_staging_u32(IdleStagingBuffer(buf), &params)?;
+                self.current_decode_params = buf;
+            } else {
+                self.device
+                    .write_buffer_u32(self.scratch.decode_params, &params)?;
+                self.current_decode_params = self.scratch.decode_params;
+            }
             if self.rope_frequency_plan.is_none() {
                 Some(DecodeAttention::None)
             } else if can_flash {
@@ -4109,6 +4152,7 @@ impl VulkanBatchedGraphExecutor {
                 None
             }
         } else {
+            self.current_decode_params = self.scratch.decode_params;
             None
         };
 
@@ -4125,20 +4169,16 @@ impl VulkanBatchedGraphExecutor {
         drain_at_tile_end: bool,
         output_mode: LogitOutputMode,
     ) -> Option<DecodeCbCacheKey> {
-        if !drain_at_tile_end {
-            return None;
-        }
-        let attention = prepared.attention?;
         let step = self.active_decode_step();
-        if self.is_in_withdrawal_taper_window(step) {
-            return None;
-        }
-        Some(DecodeCbCacheKey {
-            has_active_lora: self.multi_rank_scale.is_some_and(|s| s != 0.0),
-            has_active_residual: self.is_residual_steering_active_for_step(step),
-            attention,
+        resolve_decode_cb_cache_key(
+            prepared.attention,
+            drain_at_tile_end,
+            prepared.staged_bank,
+            self.is_in_withdrawal_taper_window(step),
+            self.multi_rank_scale.is_some_and(|s| s != 0.0),
+            self.is_residual_steering_active_for_step(step),
             output_mode,
-        })
+        )
     }
 
     fn record_chunk_layers(
@@ -4317,6 +4357,9 @@ impl VulkanBatchedGraphExecutor {
                 if let Some(cached) = self.decode_cb_cache.get(&cache_key) {
                     if cached.generation == current_gen {
                         cache_hit = true;
+                        if let Some(bank) = prepared.staged_bank {
+                            self.staging_bank_in_flight[bank] = true;
+                        }
                         for (chunk_idx, cb_chunks) in cached.layer_chunks.iter().enumerate() {
                             if chunk_idx > 0 {
                                 check()?;
@@ -5908,7 +5951,7 @@ impl VulkanBatchedGraphExecutor {
                     BufferSpan::whole(key_norm_w),
                     BufferSpan::whole(self.scratch.rope_freqs),
                     BufferSpan::whole(k_cache),
-                    BufferSpan::whole(self.scratch.decode_params),
+                    BufferSpan::whole(self.current_decode_params),
                 ],
                 &[
                     kv_heads_u32,
@@ -6318,7 +6361,7 @@ impl VulkanBatchedGraphExecutor {
                         BufferSpan::whole(k_cache),
                         BufferSpan::whole(v_cache),
                         BufferSpan::whole(self.scratch.flash_decode_partials),
-                        BufferSpan::whole(self.scratch.decode_params),
+                        BufferSpan::whole(self.current_decode_params),
                     ],
                     &[
                         query_len_u32,
@@ -6339,7 +6382,7 @@ impl VulkanBatchedGraphExecutor {
                     &[
                         BufferSpan::whole(self.scratch.flash_decode_partials),
                         BufferSpan::whole(attended_buf),
-                        BufferSpan::whole(self.scratch.decode_params),
+                        BufferSpan::whole(self.current_decode_params),
                     ],
                     &[
                         num_heads_u32,
@@ -6356,7 +6399,7 @@ impl VulkanBatchedGraphExecutor {
                         BufferSpan::whole(k_cache),
                         BufferSpan::whole(v_cache),
                         BufferSpan::whole(attended_buf),
-                        BufferSpan::whole(self.scratch.decode_params),
+                        BufferSpan::whole(self.current_decode_params),
                     ],
                     &[
                         query_len_u32,
@@ -6435,7 +6478,7 @@ impl VulkanBatchedGraphExecutor {
                         BufferSpan::whole(k_cache),
                         BufferSpan::whole(v_cache),
                         BufferSpan::whole(attended_buf),
-                        BufferSpan::whole(self.scratch.decode_params),
+                        BufferSpan::whole(self.current_decode_params),
                     ],
                     &[
                         query_len_u32,
@@ -6757,7 +6800,7 @@ impl VulkanBatchedGraphExecutor {
                 &[
                     BufferSpan::whole(src_buf),
                     BufferSpan::whole(cache_buf),
-                    BufferSpan::whole(self.scratch.decode_params),
+                    BufferSpan::whole(self.current_decode_params),
                 ],
                 &[kv_width_u32, pos_u32, use_dp],
                 grid,
@@ -11084,6 +11127,10 @@ fn allocate_scratch(
         logits: guard.alloc_readback_storage(logits_bytes)?,
         dummy_state: guard.alloc_storage(sizes[20])?,
         decode_params: guard.alloc_decode_parameters()?,
+        decode_params_staging: [
+            guard.alloc_decode_parameters()?,
+            guard.alloc_decode_parameters()?,
+        ],
         argmax_partials: guard.alloc_storage(
             u32_slice_bytes(geometry.vocabulary.div_ceil(256).max(1) * 3)?.max(MIN_SCRATCH_BYTES),
         )?,
@@ -14156,6 +14203,7 @@ mod tests {
             logits: BufferId(127),
             dummy_state: BufferId(128),
             decode_params: BufferId(129),
+            decode_params_staging: [BufferId(132), BufferId(133)],
             argmax_partials: BufferId(130),
             argmax_out: BufferId(131),
             compact_vocab: None,
@@ -14867,6 +14915,7 @@ mod tests {
             has_active_residual: false,
             attention: DecodeAttention::Direct,
             output_mode: LogitOutputMode::Logits,
+            staged_bank: None,
         };
         let program = |generation| CachedDecodeProgram {
             generation,
@@ -14985,18 +15034,21 @@ mod tests {
             has_active_residual: false,
             attention: DecodeAttention::Direct,
             output_mode: LogitOutputMode::Logits,
+            staged_bank: None,
         };
         let k_split2 = DecodeCbCacheKey {
             has_active_lora: false,
             has_active_residual: false,
             attention: DecodeAttention::SplitK,
             output_mode: LogitOutputMode::Logits,
+            staged_bank: None,
         };
         let k_lora = DecodeCbCacheKey {
             has_active_lora: true,
             has_active_residual: false,
             attention: DecodeAttention::Direct,
             output_mode: LogitOutputMode::Logits,
+            staged_bank: None,
         };
         assert_ne!(k_direct, k_split2);
         assert_ne!(k_direct, k_lora);

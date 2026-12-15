@@ -15148,8 +15148,8 @@ mod tests {
 
     const fn test_coopmat_pipelines() -> CoopMatPipelines {
         CoopMatPipelines {
-            pack_b_f16: PipelineId(90),
-            pq2_q8k_gemm: PipelineId(91),
+            pack_b_f16: PipelineId::from_test_index(90),
+            pq2_q8k_gemm: PipelineId::from_test_index(91),
             m_tile: 16,
             n_tile: 16,
             k_tile: 16,
@@ -15389,17 +15389,17 @@ mod tests {
 
     const fn test_lora_dispatch_pipelines() -> LoraDispatchPipelines {
         LoraDispatchPipelines {
-            f32_matvec: PipelineId(20),
-            f32_matvec_vec4: PipelineId(21),
-            f32_gemm_batched: PipelineId(22),
-            f32_gemm_batched_vec4: PipelineId(23),
-            f32_gemm_32tok_vec4: PipelineId(24),
-            f16_matvec: PipelineId(25),
-            f16_gemm_batched: PipelineId(26),
-            lora_b_accum: PipelineId(27),
-            lora_b_accum_batched: PipelineId(28),
-            lora_b_accum_f16: PipelineId(29),
-            lora_b_accum_batched_f16: PipelineId(30),
+            f32_matvec: PipelineId::from_test_index(20),
+            f32_matvec_vec4: PipelineId::from_test_index(21),
+            f32_gemm_batched: PipelineId::from_test_index(22),
+            f32_gemm_batched_vec4: PipelineId::from_test_index(23),
+            f32_gemm_32tok_vec4: PipelineId::from_test_index(24),
+            f16_matvec: PipelineId::from_test_index(25),
+            f16_gemm_batched: PipelineId::from_test_index(26),
+            lora_b_accum: PipelineId::from_test_index(27),
+            lora_b_accum_batched: PipelineId::from_test_index(28),
+            lora_b_accum_f16: PipelineId::from_test_index(29),
+            lora_b_accum_batched_f16: PipelineId::from_test_index(30),
             supports_32tok_gemm: true,
         }
     }

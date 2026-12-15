@@ -440,8 +440,7 @@ fn adjusted_logit_at(
     {
         *adjustment_index += 1;
     }
-    if *adjustment_index < chunk_adjusted.len()
-        && chunk_adjusted[*adjustment_index].0 == token_idx
+    if *adjustment_index < chunk_adjusted.len() && chunk_adjusted[*adjustment_index].0 == token_idx
     {
         let adj = chunk_adjusted[*adjustment_index].1;
         *adjustment_index += 1;
@@ -1069,46 +1068,45 @@ impl SwiftSampler {
                 }
             }
         }
-        let token = if let Some(forced) =
-            self.budget.as_ref().and_then(ReasoningBudget::forced_token)
-        {
-            let forced_idx = usize::try_from(forced)?;
-            let forced_logit = *logits
-                .get(forced_idx)
-                .ok_or_else(|| invalid("Swift forced reasoning token out of bounds"))?;
-            let mut backing = std::mem::take(&mut self.backing);
-            backing.clear();
-            backing.push(Candidate {
-                id: forced,
-                logit: forced_logit,
-                probability: 0.0,
-            });
-            let mut candidates = Candidates::new(backing, -1, true)?;
-            let selected = (|| -> Result<u32> {
-                self.distribution.apply(&mut candidates)?;
-                let idx = usize::try_from(candidates.selected())?;
-                let token = candidates
-                    .data()
-                    .get(idx)
-                    .ok_or_else(|| invalid("Swift sampler selected an invalid candidate"))?;
-                Ok(u32::try_from(token.id)?)
-            })();
-            self.backing = candidates.into_backing();
-            selected?
-        } else if self.config.is_canonical_default_sampling() {
-            let parallelism = self.row_parallelism.clone();
-            self.sample_selected(|backing| {
-                select_top_k_with_parallelism::<VALIDATE>(
-                    logits,
-                    Self::TOP_K,
-                    &[],
-                    backing,
-                    &parallelism,
-                )
-            })?
-        } else {
-            self.sample_custom::<VALIDATE>(logits)?
-        };
+        let token =
+            if let Some(forced) = self.budget.as_ref().and_then(ReasoningBudget::forced_token) {
+                let forced_idx = usize::try_from(forced)?;
+                let forced_logit = *logits
+                    .get(forced_idx)
+                    .ok_or_else(|| invalid("Swift forced reasoning token out of bounds"))?;
+                let mut backing = std::mem::take(&mut self.backing);
+                backing.clear();
+                backing.push(Candidate {
+                    id: forced,
+                    logit: forced_logit,
+                    probability: 0.0,
+                });
+                let mut candidates = Candidates::new(backing, -1, true)?;
+                let selected = (|| -> Result<u32> {
+                    self.distribution.apply(&mut candidates)?;
+                    let idx = usize::try_from(candidates.selected())?;
+                    let token = candidates
+                        .data()
+                        .get(idx)
+                        .ok_or_else(|| invalid("Swift sampler selected an invalid candidate"))?;
+                    Ok(u32::try_from(token.id)?)
+                })();
+                self.backing = candidates.into_backing();
+                selected?
+            } else if self.config.is_canonical_default_sampling() {
+                let parallelism = self.row_parallelism.clone();
+                self.sample_selected(|backing| {
+                    select_top_k_with_parallelism::<VALIDATE>(
+                        logits,
+                        Self::TOP_K,
+                        &[],
+                        backing,
+                        &parallelism,
+                    )
+                })?
+            } else {
+                self.sample_custom::<VALIDATE>(logits)?
+            };
         if let Some(top_k_logprobs) = self.config.top_logprobs {
             let confidence = compute_token_confidence::<false>(
                 logits,

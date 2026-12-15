@@ -979,9 +979,7 @@ pub(super) const fn decode_chunk_rows(rows: usize, workers: usize) -> usize {
     if rows >= workers * DECODE_ROW_ALIGN && rows.is_multiple_of(DECODE_ROW_ALIGN) {
         rows.div_ceil(workers).div_ceil(DECODE_ROW_ALIGN) * DECODE_ROW_ALIGN
     } else if rows >= workers * DECODE_ROW_ALIGN_FALLBACK {
-        rows.div_ceil(workers)
-            .div_ceil(DECODE_ROW_ALIGN_FALLBACK)
-            * DECODE_ROW_ALIGN_FALLBACK
+        rows.div_ceil(workers).div_ceil(DECODE_ROW_ALIGN_FALLBACK) * DECODE_ROW_ALIGN_FALLBACK
     } else {
         rows.div_ceil(workers)
     }

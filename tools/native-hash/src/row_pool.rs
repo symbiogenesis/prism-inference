@@ -548,7 +548,12 @@ impl NativeRowPool {
         self.dispatch_mut_internal::<true, _, _, _>(slots, max_workers, task, on_wait);
     }
 
-    fn dispatch_mut_internal<const HAS_WAIT: bool, T: Send, F: Fn(usize, &mut T) + Sync, W: FnMut()>(
+    fn dispatch_mut_internal<
+        const HAS_WAIT: bool,
+        T: Send,
+        F: Fn(usize, &mut T) + Sync,
+        W: FnMut(),
+    >(
         &self,
         slots: &mut [T],
         max_workers: usize,

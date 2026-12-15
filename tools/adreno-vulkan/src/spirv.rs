@@ -8881,8 +8881,10 @@ pub fn pq2_q8k_gate_up_swiglu_gemv_splitk(
     emit_pq2_q8k_gate_up_swiglu_gemv(use_sdot, fused, pinned_swiglu, GateUpGemvDispatch::SplitK)
 }
 
-/// Emits fused coalesced 64-row × 4-token `PQ2_0` × 4-plane `Q8_K` `gate + up + SwiGLU` GEMM SPIR-V 1.6 words.
+/// Emits fused coalesced 64-row × 4-token-tiled `PQ2_0` × 4-plane `Q8_K` `gate + up + SwiGLU` GEMM SPIR-V 1.6 words.
 ///
+/// Supports multi-tile prefill (`grid.y = tokens.div_ceil(4)` with `tok_base = wg_y * 4`,
+/// clamped activation loads, and `tok < tokens` output store predication).
 /// Bindings: `0` read-only `gate_weights`, `1` read-only `up_weights`, `2` read-only `act_q8k`,
 /// `3` writable `output` (`f32`). Dispatch grid: `(rows.div_ceil(64), tokens.div_ceil(4), 1)`.
 #[must_use]
@@ -9302,8 +9304,10 @@ fn pq2_q8_0_gate_up_4tok_group_step(
     }
 }
 
-/// Emits fused coalesced 64-row × 4-token `PQ2_0` × `Q8_0` `gate + up + SwiGLU` GEMM SPIR-V 1.6 words.
+/// Emits fused coalesced 64-row × 4-token-tiled `PQ2_0` × `Q8_0` `gate + up + SwiGLU` GEMM SPIR-V 1.6 words.
 ///
+/// Supports multi-tile prefill (`grid.y = tokens.div_ceil(4)` with `tok_base = wg_y * 4`,
+/// clamped activation loads, and `tok < tokens` output store predication).
 /// Bindings: `0` read-only `gate_weights`, `1` read-only `up_weights`, `2` read-only `act_q8_0`
 /// (`3` `uvec4`/32-elem group), `3` writable `output` (`f32`). Dispatch grid: `(rows.div_ceil(64), tokens.div_ceil(4), 1)`.
 #[must_use]
@@ -9762,8 +9766,10 @@ fn emit_ptq1_q8_0_dual_4tok_stream_block(
     }
 }
 
-/// Emits fused coalesced 64-row × 4-token `PTQ1_0` × `Q8_0` `gate + up + SwiGLU` GEMM SPIR-V 1.6 words.
+/// Emits fused coalesced 64-row × 4-token-tiled `PTQ1_0` × `Q8_0` `gate + up + SwiGLU` GEMM SPIR-V 1.6 words.
 ///
+/// Supports multi-tile prefill (`grid.y = tokens.div_ceil(4)` with `tok_base = wg_y * 4`,
+/// clamped activation loads, and `tok < tokens` output store predication).
 /// Bindings: `0` read-only `gate_weights`, `1` read-only `up_weights`, `2` read-only `act_q8_0`
 /// (`3` `uvec4`/32-elem block), `3` writable `output` (`f32`). Dispatch grid: `(rows.div_ceil(64), tokens.div_ceil(4), 1)`.
 #[must_use]
@@ -21606,9 +21612,13 @@ mod tests {
             }
 
             for &pinned_swiglu in &[false, true] {
-                let module = pq2_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot, pinned_swiglu);
-                assert_valid_spirv_structure(&module, Some(use_sdot));
-                assert_eq!(shader_digest(&module)?.len(), 64);
+                for module in [
+                    pq2_q8_0_gate_up_swiglu_gemv_coalesced(use_sdot, pinned_swiglu),
+                    pq2_q8_0_gate_up_swiglu_4tok_coalesced(use_sdot, pinned_swiglu),
+                ] {
+                    assert_valid_spirv_structure(&module, Some(use_sdot));
+                    assert_eq!(shader_digest(&module)?.len(), 64);
+                }
             }
         }
         assert!(

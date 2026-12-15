@@ -56,6 +56,7 @@ const MAX_GRAPH_WIDTH: usize = 1_048_576;
 const MIN_NORM_OR_BIAS_BYTES: u64 = 16;
 const VOCAB_SORT_TILE: u32 = 256;
 const COMPACT_PAIR_BYTES: usize = 2 * size_of::<u32>();
+const FUSED_FFN_GATE_UP_SWIGLU_MAX_TOKENS: usize = 32;
 
 /// Explicit Windows WDDM Timeout Detection and Recovery (`TDR`) chunking policy.
 ///
@@ -7110,19 +7111,14 @@ impl VulkanBatchedGraphExecutor {
     ) -> bool {
         let lora_active = self.multi_rank_scale.is_some_and(|scale| scale != 0.0)
             && (ffn_gate.multi_rank.is_some() || ffn_up.multi_rank.is_some());
-        (1..=4).contains(&tokens)
-            && !lora_active
-            && ffn_gate.encoding == ffn_up.encoding
-            && matches!(
-                ffn_gate.encoding,
-                WeightEncoding::Pq2Q8k | WeightEncoding::Pq2Q8_0 | WeightEncoding::Ptq1Q8_0
-            )
-            && ffn_gate.basis() == ffn_up.basis()
-            && ffn_gate.rows == ffn_up.rows
-            && ffn_gate.cols == ffn_up.cols
-            && ffn_gate.rows > 0
-            && ffn_gate.cols > 0
-            && ffn_gate.cols.is_multiple_of(128)
+        fused_ffn_gate_up_swiglu_grid_limits(
+            &self.device.capabilities().compute_limits,
+            ffn_gate,
+            ffn_up,
+            tokens,
+            lora_active,
+        )
+        .is_some()
     }
 
     fn try_record_fused_ffn_gate_up_swiglu(
@@ -7136,18 +7132,15 @@ impl VulkanBatchedGraphExecutor {
     ) -> Result<bool, Error> {
         let lora_active = self.multi_rank_scale.is_some_and(|scale| scale != 0.0)
             && (ffn_gate.multi_rank.is_some() || ffn_up.multi_rank.is_some());
-        if !(1..=4).contains(&tokens)
-            || lora_active
-            || ffn_gate.encoding != ffn_up.encoding
-            || ffn_gate.basis() != ffn_up.basis()
-            || ffn_gate.rows != ffn_up.rows
-            || ffn_gate.cols != ffn_up.cols
-            || ffn_gate.rows == 0
-            || ffn_gate.cols == 0
-            || !ffn_gate.cols.is_multiple_of(128)
-        {
+        let Some(grid) = fused_ffn_gate_up_swiglu_grid_limits(
+            &self.device.capabilities().compute_limits,
+            ffn_gate,
+            ffn_up,
+            tokens,
+            lora_active,
+        ) else {
             return Ok(false);
-        }
+        };
         let blocks_per_row = ffn_gate.cols / 128;
         let splitk = should_use_gate_up_swiglu_splitk_limits(
             &self.device.capabilities().compute_limits,
@@ -7176,7 +7169,6 @@ impl VulkanBatchedGraphExecutor {
         };
         let act_words = u32::try_from(words_per_token)
             .map_err(|_| Error::ResourceLimit("act_words exceed u32".to_owned()))?;
-        let tok_tiles_y = tokens_u32.div_ceil(4);
         self.batch_recorder.push_barrier(
             pipe,
             &[
@@ -7186,10 +7178,7 @@ impl VulkanBatchedGraphExecutor {
                 BufferSpan::whole(mid_buf),
             ],
             &[rows_u32, blocks_u32, tokens_u32, act_words],
-            checked_grid(
-                &self.device,
-                [rows_u32.div_ceil(WORKGROUP_X), tok_tiles_y, 1],
-            )?,
+            grid,
         );
         Ok(true)
     }
@@ -7546,6 +7535,35 @@ where
         |&(weight, out_buf)| weight.multi_rank.map(|lora| (lora, out_buf)),
         f,
     )
+}
+
+fn fused_ffn_gate_up_swiglu_grid_limits(
+    limits: &crate::VulkanComputeLimits,
+    ffn_gate: GpuMatrixWeight,
+    ffn_up: GpuMatrixWeight,
+    tokens: usize,
+    lora_active: bool,
+) -> Option<[u32; 3]> {
+    if !(1..=FUSED_FFN_GATE_UP_SWIGLU_MAX_TOKENS).contains(&tokens)
+        || lora_active
+        || ffn_gate.encoding != ffn_up.encoding
+        || !matches!(
+            ffn_gate.encoding,
+            WeightEncoding::Pq2Q8k | WeightEncoding::Pq2Q8_0 | WeightEncoding::Ptq1Q8_0
+        )
+        || ffn_gate.basis() != ffn_up.basis()
+        || ffn_gate.rows != ffn_up.rows
+        || ffn_gate.cols != ffn_up.cols
+        || ffn_gate.rows == 0
+        || ffn_gate.cols == 0
+        || !ffn_gate.cols.is_multiple_of(128)
+    {
+        return None;
+    }
+    let rows_u32 = u32::try_from(ffn_gate.rows).ok()?;
+    let tokens_u32 = u32::try_from(tokens).ok()?;
+    let grid = [rows_u32.div_ceil(WORKGROUP_X), tokens_u32.div_ceil(4), 1];
+    checked_grid_limits(limits, grid).ok()
 }
 
 #[expect(

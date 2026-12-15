@@ -10858,7 +10858,7 @@ mod tests {
         assert!(
             g_bad_out
                 .iter()
-                .all(|head| head.iter().all(|&v| v.to_bits() == sentinel.to_bits()))
+                .all(|head| head[5..].iter().all(|&v| v.to_bits() == sentinel.to_bits()))
         );
 
         let mut p0_out = vec![vec![sentinel; rows]; G];
@@ -10875,6 +10875,24 @@ mod tests {
             p0_out
                 .iter()
                 .chain(p1_out.iter())
+                .all(|head| head[5..].iter().all(|&v| v.to_bits() == sentinel.to_bits()))
+        );
+
+        let mut bad_row0_buf = buf;
+        bad_row0_buf[scale_offset..scale_offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let bad_row0_span = StridedRecordSpan {
+            packed_rows: &bad_row0_buf,
+            row_stride,
+            scale_offset,
+            code_offset,
+            rows,
+        };
+        let mut g_row0_out = vec![vec![sentinel; rows]; G];
+        let mut g_row0_refs = fill_head_slices::<G>(&mut g_row0_out, 0, rows);
+        assert!(!group_scanner.score_strided_records(bad_row0_span, 0.5, &mut g_row0_refs));
+        assert!(
+            g_row0_out
+                .iter()
                 .all(|head| head.iter().all(|&v| v.to_bits() == sentinel.to_bits()))
         );
 

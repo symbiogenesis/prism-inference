@@ -8504,8 +8504,8 @@ mod gdn_decode_fusion_tests {
     use std::sync::Arc;
 
     use super::{
-        ActiveAdapters, AdapterScratch, Arithmetic, AttentionScratch, Geometry, LayerDelta,
-        ProjectionScratch, RecurrentAttention, Tensor, Transforms,
+        ActiveAdapters, AdapterScratch, Arithmetic, AttentionScratch, Evaluation, Geometry,
+        LayerDelta, ProjectionScratch, RecurrentAttention, Tensor, Transforms,
     };
     use crate::Result;
     use crate::kernels::RowParallelism;

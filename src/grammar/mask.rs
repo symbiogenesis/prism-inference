@@ -377,7 +377,8 @@ impl GrammarMaskCache {
             return Err(invalid("allowed bitmask shorter than logits vocabulary"));
         }
         let (full_blocks, tail) = logits.as_chunks_mut::<64>();
-        for (block, &word) in full_blocks.iter_mut().zip(&bitmask[..full_blocks.len()]) {
+        let block_count = full_blocks.len();
+        for (block, &word) in full_blocks.iter_mut().zip(&bitmask[..block_count]) {
             if word == u64::MAX {
                 continue;
             }

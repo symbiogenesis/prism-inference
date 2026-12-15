@@ -11,9 +11,7 @@
 
 mod prefill;
 mod q8_prepare;
-pub use q8_prepare::{
-    q8_max_abs, q8k_signed_max, quantize_pq2_activation_pair, quantize_q8_codes,
-};
+pub use q8_prepare::{q8_max_abs, q8k_signed_max, quantize_pq2_activation_pair, quantize_q8_codes};
 mod scaled;
 pub use prefill::{Pq2Prefill, Ptq1Prefill, Q8Prefill};
 pub use scaled::{
@@ -3615,7 +3613,12 @@ fn gdn_step_temporal_head_portable(
                 .enumerate()
             {
                 let mut sums = [[0.0_f32; 4]; 4];
-                for (st_blk, key_blk) in state_row.as_chunks_mut::<16>().0.iter_mut().zip(key.as_chunks::<16>().0) {
+                for (st_blk, key_blk) in state_row
+                    .as_chunks_mut::<16>()
+                    .0
+                    .iter_mut()
+                    .zip(key.as_chunks::<16>().0)
+                {
                     for (reg, sum_reg) in sums.iter_mut().enumerate() {
                         for (lane, sum) in sum_reg.iter_mut().enumerate() {
                             let idx = reg * 4 + lane;
@@ -3636,11 +3639,13 @@ fn gdn_step_temporal_head_portable(
                     return Some(completed);
                 }
                 let mut qsums = [[0.0_f32; 4]; 4];
-                for (st_blk, (key_blk, query_blk)) in state_row
-                    .as_chunks_mut::<16>()
-                    .0
-                    .iter_mut()
-                    .zip(key.as_chunks::<16>().0.iter().zip(query.as_chunks::<16>().0))
+                for (st_blk, (key_blk, query_blk)) in
+                    state_row.as_chunks_mut::<16>().0.iter_mut().zip(
+                        key.as_chunks::<16>()
+                            .0
+                            .iter()
+                            .zip(query.as_chunks::<16>().0),
+                    )
                 {
                     for (reg, qsum_reg) in qsums.iter_mut().enumerate() {
                         for (lane, qsum) in qsum_reg.iter_mut().enumerate() {

@@ -8299,7 +8299,8 @@ fn run_fused_conv_gdn_task<'a>(
 
     for v_slot in &mut task.v_heads {
         let value_conv_head = 2 * g.ssm_keys + v_slot.v_head;
-        let value_history = &history[value_conv_head * head_hist..(value_conv_head + 1) * head_hist];
+        let value_history =
+            &history[value_conv_head * head_hist..(value_conv_head + 1) * head_hist];
         let value_coeffs = layer
             .convolution
             .range(value_conv_head * head_coeff..(value_conv_head + 1) * head_coeff);
@@ -8763,8 +8764,14 @@ mod gdn_decode_fusion_tests {
             else {
                 return Err(super::invalid("expected recurrent delta"));
             };
-            assert_eq!(fc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), ref_conv_bits);
-            assert_eq!(fm.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), ref_mat_bits);
+            assert_eq!(
+                fc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_conv_bits
+            );
+            assert_eq!(
+                fm.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_mat_bits
+            );
 
             // 4) `recurrent_attention_state` path also matches 0 ULP.
             fused_eval.project_group_into(
@@ -8803,12 +8810,24 @@ mod gdn_decode_fusion_tests {
             else {
                 return Err(super::invalid("expected recurrent delta"));
             };
-            assert_eq!(sc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), ref_conv_bits);
-            assert_eq!(sm.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), ref_mat_bits);
+            assert_eq!(
+                sc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_conv_bits
+            );
+            assert_eq!(
+                sm.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_mat_bits
+            );
         }
 
-        assert_eq!(history.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), history_bits);
-        assert_eq!(previous.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), previous_bits);
+        assert_eq!(
+            history.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            history_bits
+        );
+        assert_eq!(
+            previous.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            previous_bits
+        );
         Ok(())
     }
 }

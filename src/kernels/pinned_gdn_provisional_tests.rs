@@ -590,11 +590,7 @@ fn gdn_temporal_128_provisional_matches_scalar_across_tokens_and_overflow() -> R
         target_env = "msvc"
     ))]
     {
-        let key_refs = [
-            zeros.as_slice(),
-            key_overflow.as_slice(),
-            zeros.as_slice(),
-        ];
+        let key_refs = [zeros.as_slice(), key_overflow.as_slice(), zeros.as_slice()];
         let query_refs = [zeros.as_slice(); 3];
         let val_refs = [
             good_vals.as_slice(),

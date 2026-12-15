@@ -267,8 +267,8 @@ pub fn pack_ptq1_row_group_neon(
 mod aarch64 {
     use core::arch::aarch64::{
         uint8x8_t, uint8x16_t, uint32x4_t, vaddq_u16, vandq_u16, vandq_u64, vdupq_n_u16,
-        vdupq_n_u32, vdupq_n_u64, veorq_u64, vget_high_u8, vget_low_u8, vget_lane_u32,
-        vgetq_lane_u32, vld1_u8, vld1q_u32, vld1q_u8, vmovl_u8, vmovn_u16, vorrq_u32,
+        vdupq_n_u32, vdupq_n_u64, veorq_u64, vget_high_u8, vget_lane_u32, vget_low_u8,
+        vgetq_lane_u32, vld1_u8, vld1q_u8, vld1q_u32, vmovl_u8, vmovn_u16, vorrq_u32,
         vreinterpret_u32_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u64, vreinterpretq_u32_u64,
         vreinterpretq_u64_u8, vreinterpretq_u64_u32, vshlq_n_u16, vshlq_n_u32, vshlq_n_u64,
         vshrq_n_u16, vshrq_n_u64, vst1q_u8, vtrn1q_u32, vtrn1q_u64, vtrn2q_u32, vtrn2q_u64,
@@ -354,12 +354,14 @@ mod aarch64 {
     #[target_feature(enable = "neon")]
     fn pq2_block_planes(codes: &[u8; 32]) -> [uint32x4_t; 2] {
         let (lo_bytes, hi_bytes) = codes.split_at(16);
-        let lo = lo_bytes
-            .first_chunk::<16>()
-            .map_or_else(|| vdupq_n_u32(0), |chunk| transpose_pq2_16(load_u8x16(chunk)));
-        let hi = hi_bytes
-            .first_chunk::<16>()
-            .map_or_else(|| vdupq_n_u32(0), |chunk| transpose_pq2_16(load_u8x16(chunk)));
+        let lo = lo_bytes.first_chunk::<16>().map_or_else(
+            || vdupq_n_u32(0),
+            |chunk| transpose_pq2_16(load_u8x16(chunk)),
+        );
+        let hi = hi_bytes.first_chunk::<16>().map_or_else(
+            || vdupq_n_u32(0),
+            |chunk| transpose_pq2_16(load_u8x16(chunk)),
+        );
         [lo, hi]
     }
 
@@ -535,8 +537,14 @@ mod aarch64 {
         let [lo, hi] = pq2_block_planes(codes);
         let mut lo_bytes = [0_u8; 16];
         let mut hi_bytes = [0_u8; 16];
-        store_u8x16(&mut lo_bytes, vreinterpretq_u8_u64(vreinterpretq_u64_u32(lo)));
-        store_u8x16(&mut hi_bytes, vreinterpretq_u8_u64(vreinterpretq_u64_u32(hi)));
+        store_u8x16(
+            &mut lo_bytes,
+            vreinterpretq_u8_u64(vreinterpretq_u64_u32(lo)),
+        );
+        store_u8x16(
+            &mut hi_bytes,
+            vreinterpretq_u8_u64(vreinterpretq_u64_u32(hi)),
+        );
         write_row_planes(pair_buf, row_in_tile, scale_bytes, lo_bytes, hi_bytes);
         Ok(())
     }
@@ -555,8 +563,14 @@ mod aarch64 {
         let [lo, hi] = ptq1_block_planes(original);
         let mut lo_bytes = [0_u8; 16];
         let mut hi_bytes = [0_u8; 16];
-        store_u8x16(&mut lo_bytes, vreinterpretq_u8_u64(vreinterpretq_u64_u32(lo)));
-        store_u8x16(&mut hi_bytes, vreinterpretq_u8_u64(vreinterpretq_u64_u32(hi)));
+        store_u8x16(
+            &mut lo_bytes,
+            vreinterpretq_u8_u64(vreinterpretq_u64_u32(lo)),
+        );
+        store_u8x16(
+            &mut hi_bytes,
+            vreinterpretq_u8_u64(vreinterpretq_u64_u32(hi)),
+        );
         write_row_planes(pair_buf, row_in_tile, scale_bytes, lo_bytes, hi_bytes);
         Ok(())
     }

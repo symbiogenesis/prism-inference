@@ -240,8 +240,7 @@ pub(super) fn prepare_from_f32(
                         } else {
                             super::quantized((value * inverse_scale).round_ties_even().min(127.0))?
                         };
-                        let dst_idx =
-                            (src_idx & 64) | ((src_idx & 3) << 4) | ((src_idx >> 2) & 15);
+                        let dst_idx = (src_idx & 64) | ((src_idx & 3) << 4) | ((src_idx >> 2) & 15);
                         values[dst_idx] = code;
                     }
                     output.blocks.push(Activation { scale, values });

@@ -85,7 +85,10 @@ pub fn quantize_q8_codes<const PINNED: bool>(
 /// Rejects nonfinite inputs, scale overflow, and out-of-range codes.
 #[inline]
 #[must_use]
-pub fn quantize_pq2_activation_pair(values: &[f32; 256], pinned: bool) -> Option<[Pq2Activation; 2]> {
+pub fn quantize_pq2_activation_pair(
+    values: &[f32; 256],
+    pinned: bool,
+) -> Option<[Pq2Activation; 2]> {
     let maximum = q8k_signed_max(values)?;
     if maximum == 0.0 {
         return Some([

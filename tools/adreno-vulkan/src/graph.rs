@@ -6292,14 +6292,8 @@ impl VulkanBatchedGraphExecutor {
         if can_use_coopmat_prefill(self.device.capabilities(), tokens, rows, cols).is_none() {
             return Ok(false);
         }
-        let (k_padded, n_padded) = self.push_pack_b_f16_coopmat(
-            cm,
-            src_f32_buf,
-            b_f16_scratch,
-            cols,
-            tokens,
-            true,
-        )?;
+        let (k_padded, n_padded) =
+            self.push_pack_b_f16_coopmat(cm, src_f32_buf, b_f16_scratch, cols, tokens, true)?;
         self.push_pq2_coopmat_gemm(
             cm,
             weight_span,
@@ -7671,14 +7665,10 @@ fn push_f32_projection_to_batch(
         .map_err(|_| Error::ResourceLimit("projection cols exceed u32".to_owned()))?;
     let rows_u32 = u32::try_from(rows)
         .map_err(|_| Error::ResourceLimit("projection rows exceed u32".to_owned()))?;
-    let tokens_u32 = u32::try_from(tokens)
-        .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
-    let (kind, tok_tiles_y) = select_f32_gemm_dispatch(
-        tokens,
-        cols,
-        weight_span.offset,
-        pipes.supports_32tok_gemm,
-    );
+    let tokens_u32 =
+        u32::try_from(tokens).map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
+    let (kind, tok_tiles_y) =
+        select_f32_gemm_dispatch(tokens, cols, weight_span.offset, pipes.supports_32tok_gemm);
     let pipe = match kind {
         F32GemmKernel::MatvecScalar => pipes.f32_matvec,
         F32GemmKernel::MatvecVec4 => pipes.f32_matvec_vec4,
@@ -7738,8 +7728,8 @@ fn push_linear_lora_a_to_batch(
         .map_err(|_| Error::ResourceLimit("LoRA in_features exceeds u32".to_owned()))?;
     let rank_u32 = u32::try_from(lora.rank)
         .map_err(|_| Error::ResourceLimit("LoRA rank exceeds u32".to_owned()))?;
-    let tokens_u32 = u32::try_from(tokens)
-        .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
+    let tokens_u32 =
+        u32::try_from(tokens).map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
 
     // `src_buf` holds unrotated original activations across the whole projection group.
     if tokens == 1 {
@@ -7796,8 +7786,8 @@ fn push_linear_lora_b_to_batch(
         .map_err(|_| Error::ResourceLimit("LoRA out_features exceeds u32".to_owned()))?;
     let rank_u32 = u32::try_from(lora.rank)
         .map_err(|_| Error::ResourceLimit("LoRA rank exceeds u32".to_owned()))?;
-    let tokens_u32 = u32::try_from(tokens)
-        .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
+    let tokens_u32 =
+        u32::try_from(tokens).map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
     let grid_x = if lora.is_f16 {
         out_u32.div_ceil(2).div_ceil(WORKGROUP_X)
     } else {
@@ -10860,15 +10850,18 @@ fn check_tile_scratch_limits(
             "extra scratch buffer size {extra_scratch_bytes} exceeds maxStorageBufferRange {max_storage_range}"
         )));
     }
-    let total_scratch: u64 = plan.sizes.iter().try_fold(extra_scratch_bytes, |acc, &sz| {
-        if sz > range_u64 {
-            return Err(Error::ResourceLimit(format!(
-                "scratch buffer size {sz} exceeds maxStorageBufferRange {max_storage_range}"
-            )));
-        }
-        acc.checked_add(sz)
-            .ok_or_else(|| Error::ResourceLimit("total scratch size overflow".to_owned()))
-    })?;
+    let total_scratch: u64 = plan
+        .sizes
+        .iter()
+        .try_fold(extra_scratch_bytes, |acc, &sz| {
+            if sz > range_u64 {
+                return Err(Error::ResourceLimit(format!(
+                    "scratch buffer size {sz} exceeds maxStorageBufferRange {max_storage_range}"
+                )));
+            }
+            acc.checked_add(sz)
+                .ok_or_else(|| Error::ResourceLimit("total scratch size overflow".to_owned()))
+        })?;
     if scratch_budget_bytes > 0 && total_scratch > scratch_budget_bytes {
         return Err(Error::ResourceLimit(format!(
             "total GPU graph scratch {total_scratch} exceeds budget {scratch_budget_bytes}"
@@ -15227,20 +15220,41 @@ mod tests {
             (make_w(2, WeightEncoding::F32), BufferId(21)),
         ];
         assert!(
-            coopmat_prefill_dispatch_plan(&caps, false, Some(cm), Some(BufferId(12)), &qkv_group, 32)
-                .is_none()
+            coopmat_prefill_dispatch_plan(
+                &caps,
+                false,
+                Some(cm),
+                Some(BufferId(12)),
+                &qkv_group,
+                32
+            )
+            .is_none()
         );
         assert!(
             coopmat_prefill_dispatch_plan(&caps, true, Some(cm), Some(BufferId(12)), &qkv_group, 8)
                 .is_none()
         );
         assert!(
-            coopmat_prefill_dispatch_plan(&caps, true, Some(cm), Some(BufferId(12)), &mixed_group, 32)
-                .is_none()
+            coopmat_prefill_dispatch_plan(
+                &caps,
+                true,
+                Some(cm),
+                Some(BufferId(12)),
+                &mixed_group,
+                32
+            )
+            .is_none()
         );
         assert!(
-            coopmat_prefill_dispatch_plan(&caps, true, Some(cm), Some(BufferId(12)), &qkv_group, 32)
-                .is_some()
+            coopmat_prefill_dispatch_plan(
+                &caps,
+                true,
+                Some(cm),
+                Some(BufferId(12)),
+                &qkv_group,
+                32
+            )
+            .is_some()
         );
 
         let mut batch = CommandBatchRecorder::new();
@@ -15260,22 +15274,55 @@ mod tests {
         assert!(sync.src_barrier_emitted && sync.used_b_f16);
         let stages = batch.stages();
         assert_eq!(stages.len(), 4);
-        assert_eq!((stages[0].pipeline, stages[0].barrier_before), (cm.pack_b_f16, true));
+        assert_eq!(
+            (stages[0].pipeline, stages[0].barrier_before),
+            (cm.pack_b_f16, true)
+        );
         assert_eq!(stages[0].workgroups, [(256 * 32) / 64, 1, 1]);
-        assert_eq!((stages[1].pipeline, stages[1].barrier_before), (cm.pq2_q8k_gemm, true));
+        assert_eq!(
+            (stages[1].pipeline, stages[1].barrier_before),
+            (cm.pq2_q8k_gemm, true)
+        );
         assert_eq!(stages[1].workgroups, [128 / 16, 32 / 16, 1]);
-        assert_eq!((stages[2].pipeline, stages[2].barrier_before), (cm.pq2_q8k_gemm, false));
-        assert_eq!((stages[3].pipeline, stages[3].barrier_before), (cm.pq2_q8k_gemm, false));
+        assert_eq!(
+            (stages[2].pipeline, stages[2].barrier_before),
+            (cm.pq2_q8k_gemm, false)
+        );
+        assert_eq!(
+            (stages[3].pipeline, stages[3].barrier_before),
+            (cm.pq2_q8k_gemm, false)
+        );
 
         let geometry = test_graph_geometry();
         let (_, no_b_f16) = plan_tile_scratch_with_coopmat(
-            &geometry, 8, 32, 64 * 1024 * 1024, u32::MAX, [65_535; 3], true, None,
+            &geometry,
+            8,
+            32,
+            64 * 1024 * 1024,
+            u32::MAX,
+            [65_535; 3],
+            true,
+            None,
         )?;
         let (_, small_tile) = plan_tile_scratch_with_coopmat(
-            &geometry, 8, 8, 64 * 1024 * 1024, u32::MAX, [65_535; 3], true, Some([16, 16]),
+            &geometry,
+            8,
+            8,
+            64 * 1024 * 1024,
+            u32::MAX,
+            [65_535; 3],
+            true,
+            Some([16, 16]),
         )?;
         let (_, some_b_f16) = plan_tile_scratch_with_coopmat(
-            &geometry, 8, 32, 64 * 1024 * 1024, u32::MAX, [65_535; 3], true, Some([16, 16]),
+            &geometry,
+            8,
+            32,
+            64 * 1024 * 1024,
+            u32::MAX,
+            [65_535; 3],
+            true,
+            Some([16, 16]),
         )?;
         assert!(no_b_f16.is_none() && small_tile.is_none());
         assert_eq!(some_b_f16, Some(1024 * 32 * 2));
@@ -15418,7 +15465,9 @@ mod tests {
         let barrier_flags: Vec<bool> = batch.stages().iter().map(|s| s.barrier_before).collect();
         assert_eq!(
             barrier_flags,
-            [true, true, false, false, false, false, false, true, false, false]
+            [
+                true, true, false, false, false, false, false, true, false, false
+            ]
         );
 
         let five_targets = [
@@ -15446,7 +15495,9 @@ mod tests {
             .collect();
         assert_eq!(
             chunked_flags,
-            [false, false, false, false, true, false, false, false, true, true]
+            [
+                false, false, false, false, true, false, false, false, true, true
+            ]
         );
         Ok(())
     }

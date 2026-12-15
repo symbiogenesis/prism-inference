@@ -10658,8 +10658,10 @@ mod tests {
             };
             let row_slice = &mut buf[r * row_stride..(r + 1) * row_stride];
             row_slice[scale_offset..scale_offset + 4].copy_from_slice(&row_scale.to_le_bytes());
-            let row_codes =
-                packed(&codes(bits, u8::try_from((r * 7 + 1) & 0xff).unwrap_or(0)), bits);
+            let row_codes = packed(
+                &codes(bits, u8::try_from((r * 7 + 1) & 0xff).unwrap_or(0)),
+                bits,
+            );
             row_slice[code_offset..code_offset + code_bytes].copy_from_slice(&row_codes);
         }
         (buf, row_stride, scale_offset, code_offset)
@@ -10892,8 +10894,8 @@ mod tests {
     }
 
     #[test]
-    fn kv_quant_strided_prefetch_matches_portable_0_ulp_and_rejects_corrupt() -> Result<(), &'static str>
-    {
+    fn kv_quant_strided_prefetch_matches_portable_0_ulp_and_rejects_corrupt()
+    -> Result<(), &'static str> {
         let centroids = codebook();
         for rows in [1_usize, 2, 3, 4, 5, 7, 65, 130] {
             verify_k4_v4_prefetch_parity::<2>(&centroids, rows)?;

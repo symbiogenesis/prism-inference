@@ -9444,7 +9444,8 @@ fn ptq1_scaled_8x8_chunks_pinned_panels_i8mm<const CHUNKS: usize, const K_TILE: 
                         for (dp, pair_slice) in chunk_panels[p_base..p_base + 2].iter().enumerate()
                         {
                             if k_off + 1 < tile_len {
-                                let next_ptr = pair_slice[act_base + 4].planes.as_ptr().cast::<u8>();
+                                let next_ptr =
+                                    pair_slice[act_base + 4].planes.as_ptr().cast::<u8>();
                                 prefetch_l1(next_ptr);
                                 prefetch_l1(next_ptr.wrapping_add(64));
                                 prefetch_l1(next_ptr.wrapping_add(128));

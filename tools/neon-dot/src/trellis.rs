@@ -415,10 +415,9 @@ mod tests {
                         .map(|t| {
                             (0..cols)
                                 .map(|c| {
-                                    let signed =
-                                        i16::try_from((c * 11 + t * 17 + bits * 5) % 41)
-                                            .unwrap_or(0)
-                                            - 20;
+                                    let signed = i16::try_from((c * 11 + t * 17 + bits * 5) % 41)
+                                        .unwrap_or(0)
+                                        - 20;
                                     f32::from(signed) * 0.0625
                                 })
                                 .collect()

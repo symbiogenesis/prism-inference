@@ -5010,8 +5010,7 @@ mod tests {
     }
 
     #[test]
-    fn ffn_chain_multi_lora_encodes_all_ranks_and_default_submitter_rejects() -> Result<(), Error>
-    {
+    fn ffn_chain_multi_lora_encodes_all_ranks_and_default_submitter_rejects() -> Result<(), Error> {
         struct DefaultSubmitter;
         impl NativeQ2Submitter for DefaultSubmitter {
             fn submit(
@@ -5115,9 +5114,7 @@ mod tests {
         let mut bad_rows = rows.clone();
         bad_rows[15][7] = f32::INFINITY;
         let bad_refs: Vec<&[f32]> = bad_rows.iter().map(Vec::as_slice).collect();
-        assert!(
-            FfnChainInputs::new_multi_lora(&h_gate, [&activation], [None], &bad_refs).is_err()
-        );
+        assert!(FfnChainInputs::new_multi_lora(&h_gate, [&activation], [None], &bad_refs).is_err());
         Ok(())
     }
 }

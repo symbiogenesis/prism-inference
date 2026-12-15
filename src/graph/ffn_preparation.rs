@@ -154,12 +154,12 @@ impl Arithmetic {
         out: &mut [f32],
     ) -> Result<()> {
         match self {
-            Self::Source => crate::kernels::swiglu_hadamard_block_read_into::<false>(
-                gate, up, signs, out,
-            ),
-            Self::PinnedSwift => crate::kernels::swiglu_hadamard_block_read_into::<true>(
-                gate, up, signs, out,
-            ),
+            Self::Source => {
+                crate::kernels::swiglu_hadamard_block_read_into::<false>(gate, up, signs, out)
+            }
+            Self::PinnedSwift => {
+                crate::kernels::swiglu_hadamard_block_read_into::<true>(gate, up, signs, out)
+            }
         }
     }
 
@@ -465,9 +465,7 @@ impl Arithmetic {
                 });
             }
             for ((up_out, gate_out), target) in up.iter().zip(gate).zip(&mut *transformed) {
-                self.swiglu_hadamard_read_block_range(
-                    gate_out, up_out, target, 0, block, signs,
-                )?;
+                self.swiglu_hadamard_read_block_range(gate_out, up_out, target, 0, block, signs)?;
             }
             Ok(())
         })();
@@ -517,7 +515,11 @@ mod tests {
         assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
         assert_eq!(
             actual.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
-            expected.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+            expected
+                .iter()
+                .copied()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>(),
             "{label}: bit mismatch",
         );
     }
@@ -599,12 +601,7 @@ mod tests {
                     for count in [1_usize, 2, 3, 5] {
                         for with_signs in [false, true] {
                             verify_single_pass_case(
-                                arithmetic,
-                                workers,
-                                width,
-                                block,
-                                count,
-                                with_signs,
+                                arithmetic, workers, width, block, count, with_signs,
                             )?;
                         }
                     }

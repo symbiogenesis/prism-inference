@@ -8642,10 +8642,10 @@ mod tests {
     #[test]
     fn resident_host_weight_release_interoperates_with_prepared_matvec() -> Result<()> {
         use bonsai_neon_dot::hexagon_pack::{
-    HexagonPackError, HexagonRowGroupGeometry, pack_pq2_row_group_neon, pack_ptq1_row_group_neon,
-    pack_ptq1_tile_neon,
-};
-use bonsai_prism_runtime::{kernels::MatvecScratch, model::TensorBytes};
+            HexagonPackError, HexagonRowGroupGeometry, pack_pq2_row_group_neon,
+            pack_ptq1_row_group_neon, pack_ptq1_tile_neon,
+        };
+        use bonsai_prism_runtime::{kernels::MatvecScratch, model::TensorBytes};
 
         let limits = NativeQ2ProjectionLimits::new(128, 128, 256, Duration::from_secs(10))
             .map_err(|_| invalid("limits"))?
@@ -9022,8 +9022,8 @@ use bonsai_prism_runtime::{kernels::MatvecScratch, model::TensorBytes};
         // 2. Nonfinite dot output returned from DSP -> error + atomic poisoning.
         let mut poison_sub = MultiLoraTestSubmitter::new(4 * 1024 * 1024)?;
         poison_sub.poison_dot_index = Some(3);
-        let mut poison_exec =
-            NativeQ2Executor::new(poison_sub, limits, 8 * 1024 * 1024).with_resident_weights(4096)?;
+        let mut poison_exec = NativeQ2Executor::new(poison_sub, limits, 8 * 1024 * 1024)
+            .with_resident_weights(4096)?;
         assert!(
             poison_exec
                 .project_f32_ffn_chain_multi_lora(

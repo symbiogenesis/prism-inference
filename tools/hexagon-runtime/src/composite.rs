@@ -383,7 +383,9 @@ impl<N: Pq2ProjectionExecutor, G: Pq2ProjectionExecutor> OwnedCompositeProjectio
     /// Current status of the active overlapped prefill session, if any.
     #[must_use]
     pub fn overlapped_prefill_status(&self) -> Option<OverlapStatus> {
-        self.overlapped_prefill.as_ref().map(OverlappedPrefill::status)
+        self.overlapped_prefill
+            .as_ref()
+            .map(OverlappedPrefill::status)
     }
 
     /// Completed logical microbatches per stage for the active overlapped prefill session.
@@ -434,9 +436,7 @@ fn dispatch_native_q2_multi_lora<S: hexagon_native_rpc::NativeQ2Submitter>(
             target == RouteTarget::Npu
                 && npu.supports_f32_ffn_chain_multi_lora(tensors, lora_a_rows.len())
         })
-        .ok_or_else(|| {
-            invalid("unavailable composite F32 FFN chain multi-rank LoRA placement")
-        })?;
+        .ok_or_else(|| invalid("unavailable composite F32 FFN chain multi-rank LoRA placement"))?;
     let result = npu.project_f32_ffn_chain_multi_lora(
         tensors,
         activation,
@@ -3421,7 +3421,10 @@ mod tests {
             composite.overlapped_prefill_status(),
             Some(OverlapStatus::Complete)
         );
-        assert_eq!(composite.overlapped_prefill_completed_stages(), Some([3, 3]));
+        assert_eq!(
+            composite.overlapped_prefill_completed_stages(),
+            Some([3, 3])
+        );
         assert!(composite.cancel_overlapped_prefill().is_err());
         assert_eq!(
             composite.finish_overlapped_prefill()?,
@@ -3530,7 +3533,10 @@ mod tests {
         );
         assert!(composite.finish_overlapped_prefill().is_err());
         composite.record_overlap_terminal(g3_s0, overlap_completed_outcome(g3_s0))?;
-        assert_eq!(composite.finish_overlapped_prefill()?, OverlapStatus::Failed);
+        assert_eq!(
+            composite.finish_overlapped_prefill()?,
+            OverlapStatus::Failed
+        );
         assert!(
             composite
                 .begin_overlapped_prefill(OverlapAdmission {

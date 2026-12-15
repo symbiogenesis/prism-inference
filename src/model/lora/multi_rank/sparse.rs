@@ -357,7 +357,8 @@ fn eval_sparse_a_tokens_into_slice(
             continue;
         };
         for (row_idx, row) in a_rows.iter().enumerate() {
-            let dots = sparse_dot_f64_to_f32_four_tokens(&row.indices, &row.values, [t0, t1, t2, t3])?;
+            let dots =
+                sparse_dot_f64_to_f32_four_tokens(&row.indices, &row.values, [t0, t1, t2, t3])?;
             out_quad[row_idx] = dots[0];
             out_quad[rank + row_idx] = dots[1];
             out_quad[2 * rank + row_idx] = dots[2];

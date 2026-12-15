@@ -12325,6 +12325,294 @@ fn quant_gemm_q6_k_4x2_i8mm(
 
 #[inline]
 #[target_feature(enable = "neon")]
+fn load_u32x4_at(slice: &[u32]) -> core::arch::aarch64::uint32x4_t {
+    // SAFETY: Caller supplies a contiguous slice of at least 4 `u32` elements and `vld1q_u32` requires no alignment.
+    unsafe { core::arch::aarch64::vld1q_u32(slice.as_ptr()) }
+}
+
+#[inline]
+fn prefetch_trellis_tile(row_tiles: &[u8], tile_idx: usize, tile_cols: usize, per_tile: usize) {
+    if tile_idx + 2 < tile_cols {
+        let next_tile = row_tiles[(tile_idx + 2) * per_tile..].as_ptr();
+        prefetch_l1(next_tile);
+        if per_tile > 64 {
+            prefetch_l1(next_tile.wrapping_add(64));
+        }
+        if per_tile > 128 {
+            prefetch_l1(next_tile.wrapping_add(128));
+        }
+    }
+}
+
+struct TrellisConstSched<const BITS: usize, const IDX: usize>;
+
+impl<const BITS: usize, const IDX: usize> TrellisConstSched<BITS, IDX> {
+    const SCHED: super::trellis::ColHalfSchedule = super::trellis::SCHEDULES[BITS - 1][IDX];
+}
+
+#[inline]
+fn scatter_tile_planar_const<const BITS: usize>(tile: &[u8], planar: &mut [[u32; 16]; BITS]) {
+    let (words, _) = tile.as_chunks::<4>();
+    for q in 0..8 {
+        for (rem, plane) in planar.iter_mut().enumerate() {
+            let val = u32::from_le_bytes(words[q * BITS + rem]);
+            plane[q] = val;
+            plane[q + 8] = val;
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn trellis_shift0_imm(
+    v: core::arch::aarch64::uint32x4_t,
+    shift0: i32,
+) -> core::arch::aarch64::uint32x4_t {
+    use core::arch::aarch64::{vshlq_n_u32, vshrq_n_u32};
+    match shift0 {
+        1 => vshlq_n_u32::<1>(v),
+        2 => vshlq_n_u32::<2>(v),
+        3 => vshlq_n_u32::<3>(v),
+        4 => vshlq_n_u32::<4>(v),
+        5 => vshlq_n_u32::<5>(v),
+        6 => vshlq_n_u32::<6>(v),
+        7 => vshlq_n_u32::<7>(v),
+        8 => vshlq_n_u32::<8>(v),
+        9 => vshlq_n_u32::<9>(v),
+        10 => vshlq_n_u32::<10>(v),
+        11 => vshlq_n_u32::<11>(v),
+        12 => vshlq_n_u32::<12>(v),
+        13 => vshlq_n_u32::<13>(v),
+        14 => vshlq_n_u32::<14>(v),
+        15 => vshlq_n_u32::<15>(v),
+        -1 => vshrq_n_u32::<1>(v),
+        -2 => vshrq_n_u32::<2>(v),
+        -3 => vshrq_n_u32::<3>(v),
+        -4 => vshrq_n_u32::<4>(v),
+        -5 => vshrq_n_u32::<5>(v),
+        -6 => vshrq_n_u32::<6>(v),
+        -7 => vshrq_n_u32::<7>(v),
+        -8 => vshrq_n_u32::<8>(v),
+        -9 => vshrq_n_u32::<9>(v),
+        -10 => vshrq_n_u32::<10>(v),
+        -11 => vshrq_n_u32::<11>(v),
+        -12 => vshrq_n_u32::<12>(v),
+        -13 => vshrq_n_u32::<13>(v),
+        -14 => vshrq_n_u32::<14>(v),
+        -15 => vshrq_n_u32::<15>(v),
+        -16 => vshrq_n_u32::<16>(v),
+        _ => v,
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn trellis_shift1_imm(
+    v: core::arch::aarch64::uint32x4_t,
+    shift1: i32,
+) -> core::arch::aarch64::uint32x4_t {
+    use core::arch::aarch64::vshrq_n_u32;
+    match shift1 {
+        -17 => vshrq_n_u32::<17>(v),
+        -18 => vshrq_n_u32::<18>(v),
+        -19 => vshrq_n_u32::<19>(v),
+        -20 => vshrq_n_u32::<20>(v),
+        -21 => vshrq_n_u32::<21>(v),
+        -22 => vshrq_n_u32::<22>(v),
+        -23 => vshrq_n_u32::<23>(v),
+        -24 => vshrq_n_u32::<24>(v),
+        -25 => vshrq_n_u32::<25>(v),
+        -26 => vshrq_n_u32::<26>(v),
+        -27 => vshrq_n_u32::<27>(v),
+        -28 => vshrq_n_u32::<28>(v),
+        -29 => vshrq_n_u32::<29>(v),
+        -30 => vshrq_n_u32::<30>(v),
+        -31 => vshrq_n_u32::<31>(v),
+        _ => v,
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn trellis_extract_state_const<const BITS: usize, const IDX: usize>(
+    planar: &[[u32; 16]; BITS],
+    row_offset: usize,
+    low16: core::arch::aarch64::uint32x4_t,
+) -> core::arch::aarch64::uint32x4_t {
+    use core::arch::aarch64::{vandq_u32, vorrq_u32};
+    let sched = TrellisConstSched::<BITS, IDX>::SCHED;
+    let w0 = load_u32x4_at(&planar[sched.w0_rem][sched.w0_q + row_offset..]);
+    let part0 = trellis_shift0_imm(w0, sched.shift0);
+    let combined = if sched.mask1 != 0 {
+        let w1 = load_u32x4_at(&planar[sched.w1_rem][sched.w1_q + row_offset..]);
+        let part1 = trellis_shift1_imm(w1, sched.shift1);
+        vorrq_u32(part0, part1)
+    } else {
+        part0
+    };
+    vandq_u32(combined, low16)
+}
+
+#[inline]
+#[target_feature(enable = "neon,dotprod")]
+fn trellis_decode_half_col_const_dotprod<const BITS: usize, const IDX: usize>(
+    planar: &[[u32; 16]; BITS],
+    low16: core::arch::aarch64::uint32x4_t,
+    lcg: core::arch::aarch64::uint32x4_t,
+    bias_neg126: int32x4_t,
+    ones: int8x16_t,
+) -> (
+    core::arch::aarch64::float32x4_t,
+    core::arch::aarch64::float32x4_t,
+) {
+    use core::arch::aarch64::{vcvtq_f32_s32, vmulq_u32, vreinterpretq_u8_u32};
+    let decode_four = |row_offset: usize| {
+        let state = trellis_extract_state_const::<BITS, IDX>(planar, row_offset, low16);
+        let x = vmulq_u32(state, lcg);
+        let bytes = vreinterpretq_s8_u8(vshrq_n_u8::<2>(vreinterpretq_u8_u32(x)));
+        vcvtq_f32_s32(vdotq_s32(bias_neg126, bytes, ones))
+    };
+    (decode_four(0), decode_four(4))
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn trellis_decode_half_col_const_neon<const BITS: usize, const IDX: usize>(
+    planar: &[[u32; 16]; BITS],
+    low16: core::arch::aarch64::uint32x4_t,
+    lcg: core::arch::aarch64::uint32x4_t,
+    mask63: core::arch::aarch64::uint32x4_t,
+    bias126: int32x4_t,
+) -> (
+    core::arch::aarch64::float32x4_t,
+    core::arch::aarch64::float32x4_t,
+) {
+    use core::arch::aarch64::{
+        vaddq_u32, vandq_u32, vcvtq_f32_s32, vmulq_u32, vreinterpretq_s32_u32, vshrq_n_u32,
+    };
+    let decode_four = |row_offset: usize| {
+        let state = trellis_extract_state_const::<BITS, IDX>(planar, row_offset, low16);
+        let x = vmulq_u32(state, lcg);
+        let b0 = vandq_u32(vshrq_n_u32::<2>(x), mask63);
+        let b1 = vandq_u32(vshrq_n_u32::<10>(x), mask63);
+        let b2 = vandq_u32(vshrq_n_u32::<18>(x), mask63);
+        let b3 = vandq_u32(vshrq_n_u32::<26>(x), mask63);
+        let sum = vaddq_u32(vaddq_u32(b0, b1), vaddq_u32(b2, b3));
+        vcvtq_f32_s32(vsubq_s32(vreinterpretq_s32_u32(sum), bias126))
+    };
+    (decode_four(0), decode_four(4))
+}
+
+#[inline]
+#[target_feature(enable = "neon,dotprod")]
+fn trellis_decode_col_const_dotprod<const BITS: usize, const IDX0: usize, const IDX1: usize>(
+    planar: &[[u32; 16]; BITS],
+    low16: core::arch::aarch64::uint32x4_t,
+    lcg: core::arch::aarch64::uint32x4_t,
+    bias_neg126: int32x4_t,
+    ones: int8x16_t,
+) -> [core::arch::aarch64::float32x4_t; 4] {
+    let (w0, w1) =
+        trellis_decode_half_col_const_dotprod::<BITS, IDX0>(planar, low16, lcg, bias_neg126, ones);
+    let (w2, w3) =
+        trellis_decode_half_col_const_dotprod::<BITS, IDX1>(planar, low16, lcg, bias_neg126, ones);
+    [w0, w1, w2, w3]
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn trellis_decode_col_const_neon<const BITS: usize, const IDX0: usize, const IDX1: usize>(
+    planar: &[[u32; 16]; BITS],
+    low16: core::arch::aarch64::uint32x4_t,
+    lcg: core::arch::aarch64::uint32x4_t,
+    mask63: core::arch::aarch64::uint32x4_t,
+    bias126: int32x4_t,
+) -> [core::arch::aarch64::float32x4_t; 4] {
+    let (w0, w1) =
+        trellis_decode_half_col_const_neon::<BITS, IDX0>(planar, low16, lcg, mask63, bias126);
+    let (w2, w3) =
+        trellis_decode_half_col_const_neon::<BITS, IDX1>(planar, low16, lcg, mask63, bias126);
+    [w0, w1, w2, w3]
+}
+
+#[inline]
+#[target_feature(enable = "neon,dotprod")]
+fn trellis_decode_tile_const_dotprod<const BITS: usize>(
+    planar: &[[u32; 16]; BITS],
+) -> [[core::arch::aarch64::float32x4_t; 4]; 16] {
+    use core::arch::aarch64::{vdupq_n_s8, vdupq_n_u32};
+    let low16 = vdupq_n_u32(0xffff);
+    let lcg = vdupq_n_u32(super::trellis::LCG_MULTIPLIER);
+    let bias_neg126 = vdupq_n_s32(-126);
+    let ones = vdupq_n_s8(1);
+    macro_rules! col {
+        ($i0:expr, $i1:expr) => {
+            trellis_decode_col_const_dotprod::<BITS, $i0, $i1>(
+                planar,
+                low16,
+                lcg,
+                bias_neg126,
+                ones,
+            )
+        };
+    }
+    [
+        col!(0, 1),
+        col!(2, 3),
+        col!(4, 5),
+        col!(6, 7),
+        col!(8, 9),
+        col!(10, 11),
+        col!(12, 13),
+        col!(14, 15),
+        col!(16, 17),
+        col!(18, 19),
+        col!(20, 21),
+        col!(22, 23),
+        col!(24, 25),
+        col!(26, 27),
+        col!(28, 29),
+        col!(30, 31),
+    ]
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn trellis_decode_tile_const_neon<const BITS: usize>(
+    planar: &[[u32; 16]; BITS],
+) -> [[core::arch::aarch64::float32x4_t; 4]; 16] {
+    use core::arch::aarch64::vdupq_n_u32;
+    let low16 = vdupq_n_u32(0xffff);
+    let lcg = vdupq_n_u32(super::trellis::LCG_MULTIPLIER);
+    let mask63 = vdupq_n_u32(63);
+    let bias126 = vdupq_n_s32(126);
+    macro_rules! col {
+        ($i0:expr, $i1:expr) => {
+            trellis_decode_col_const_neon::<BITS, $i0, $i1>(planar, low16, lcg, mask63, bias126)
+        };
+    }
+    [
+        col!(0, 1),
+        col!(2, 3),
+        col!(4, 5),
+        col!(6, 7),
+        col!(8, 9),
+        col!(10, 11),
+        col!(12, 13),
+        col!(14, 15),
+        col!(16, 17),
+        col!(18, 19),
+        col!(20, 21),
+        col!(22, 23),
+        col!(24, 25),
+        col!(26, 27),
+        col!(28, 29),
+        col!(30, 31),
+    ]
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
 fn load_u32x4(values: &[u32; 4]) -> core::arch::aarch64::uint32x4_t {
     // SAFETY: `values` is a valid 4-element `u32` array reference and `vld1q_u32` requires no alignment.
     unsafe { core::arch::aarch64::vld1q_u32(values.as_ptr()) }
@@ -12458,6 +12746,143 @@ fn trellis_decode_tile_dotprod(
 
 #[inline]
 #[target_feature(enable = "neon")]
+fn trellis_accumulate_tile_8tokens(
+    w_cols: &[[core::arch::aarch64::float32x4_t; 4]; 16],
+    x_inputs: [&[f32]; 8],
+    out_batch: &mut [&mut [f32; 16]],
+) {
+    use core::arch::aarch64::{vdupq_n_f32, vfmaq_f32};
+
+    let [o0, o1, o2, o3, o4, o5, o6, o7] = out_batch else {
+        return;
+    };
+    let q0 = o0.as_chunks_mut::<4>().0;
+    let q1 = o1.as_chunks_mut::<4>().0;
+    let q2 = o2.as_chunks_mut::<4>().0;
+    let q3 = o3.as_chunks_mut::<4>().0;
+    let q4 = o4.as_chunks_mut::<4>().0;
+    let q5 = o5.as_chunks_mut::<4>().0;
+    let q6 = o6.as_chunks_mut::<4>().0;
+    let q7 = o7.as_chunks_mut::<4>().0;
+    for row_half in 0..2 {
+        let qb = row_half * 2;
+        let mut a0 = [load_f32x4_neon(&q0[qb]), load_f32x4_neon(&q0[qb + 1])];
+        let mut a1 = [load_f32x4_neon(&q1[qb]), load_f32x4_neon(&q1[qb + 1])];
+        let mut a2 = [load_f32x4_neon(&q2[qb]), load_f32x4_neon(&q2[qb + 1])];
+        let mut a3 = [load_f32x4_neon(&q3[qb]), load_f32x4_neon(&q3[qb + 1])];
+        let mut a4 = [load_f32x4_neon(&q4[qb]), load_f32x4_neon(&q4[qb + 1])];
+        let mut a5 = [load_f32x4_neon(&q5[qb]), load_f32x4_neon(&q5[qb + 1])];
+        let mut a6 = [load_f32x4_neon(&q6[qb]), load_f32x4_neon(&q6[qb + 1])];
+        let mut a7 = [load_f32x4_neon(&q7[qb]), load_f32x4_neon(&q7[qb + 1])];
+        for (c, w) in w_cols.iter().enumerate() {
+            let w_lo = w[qb];
+            let w_hi = w[qb + 1];
+            let xt0 = vdupq_n_f32(x_inputs[0][c]);
+            let xt1 = vdupq_n_f32(x_inputs[1][c]);
+            let xt2 = vdupq_n_f32(x_inputs[2][c]);
+            let xt3 = vdupq_n_f32(x_inputs[3][c]);
+            let xt4 = vdupq_n_f32(x_inputs[4][c]);
+            let xt5 = vdupq_n_f32(x_inputs[5][c]);
+            let xt6 = vdupq_n_f32(x_inputs[6][c]);
+            let xt7 = vdupq_n_f32(x_inputs[7][c]);
+            a0[0] = vfmaq_f32(a0[0], w_lo, xt0);
+            a0[1] = vfmaq_f32(a0[1], w_hi, xt0);
+            a1[0] = vfmaq_f32(a1[0], w_lo, xt1);
+            a1[1] = vfmaq_f32(a1[1], w_hi, xt1);
+            a2[0] = vfmaq_f32(a2[0], w_lo, xt2);
+            a2[1] = vfmaq_f32(a2[1], w_hi, xt2);
+            a3[0] = vfmaq_f32(a3[0], w_lo, xt3);
+            a3[1] = vfmaq_f32(a3[1], w_hi, xt3);
+            a4[0] = vfmaq_f32(a4[0], w_lo, xt4);
+            a4[1] = vfmaq_f32(a4[1], w_hi, xt4);
+            a5[0] = vfmaq_f32(a5[0], w_lo, xt5);
+            a5[1] = vfmaq_f32(a5[1], w_hi, xt5);
+            a6[0] = vfmaq_f32(a6[0], w_lo, xt6);
+            a6[1] = vfmaq_f32(a6[1], w_hi, xt6);
+            a7[0] = vfmaq_f32(a7[0], w_lo, xt7);
+            a7[1] = vfmaq_f32(a7[1], w_hi, xt7);
+        }
+        store_f32x4_neon(a0[0], &mut q0[qb]);
+        store_f32x4_neon(a0[1], &mut q0[qb + 1]);
+        store_f32x4_neon(a1[0], &mut q1[qb]);
+        store_f32x4_neon(a1[1], &mut q1[qb + 1]);
+        store_f32x4_neon(a2[0], &mut q2[qb]);
+        store_f32x4_neon(a2[1], &mut q2[qb + 1]);
+        store_f32x4_neon(a3[0], &mut q3[qb]);
+        store_f32x4_neon(a3[1], &mut q3[qb + 1]);
+        store_f32x4_neon(a4[0], &mut q4[qb]);
+        store_f32x4_neon(a4[1], &mut q4[qb + 1]);
+        store_f32x4_neon(a5[0], &mut q5[qb]);
+        store_f32x4_neon(a5[1], &mut q5[qb + 1]);
+        store_f32x4_neon(a6[0], &mut q6[qb]);
+        store_f32x4_neon(a6[1], &mut q6[qb + 1]);
+        store_f32x4_neon(a7[0], &mut q7[qb]);
+        store_f32x4_neon(a7[1], &mut q7[qb + 1]);
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn trellis_accumulate_tile_4tokens(
+    w_cols: &[[core::arch::aarch64::float32x4_t; 4]; 16],
+    x_inputs: [&[f32]; 4],
+    out_batch: &mut [&mut [f32; 16]],
+) {
+    use core::arch::aarch64::{vdupq_n_f32, vfmaq_f32};
+
+    let [o0, o1, o2, o3] = out_batch else {
+        return;
+    };
+    let q0 = o0.as_chunks_mut::<4>().0;
+    let q1 = o1.as_chunks_mut::<4>().0;
+    let q2 = o2.as_chunks_mut::<4>().0;
+    let q3 = o3.as_chunks_mut::<4>().0;
+    let mut a0 = [
+        load_f32x4_neon(&q0[0]),
+        load_f32x4_neon(&q0[1]),
+        load_f32x4_neon(&q0[2]),
+        load_f32x4_neon(&q0[3]),
+    ];
+    let mut a1 = [
+        load_f32x4_neon(&q1[0]),
+        load_f32x4_neon(&q1[1]),
+        load_f32x4_neon(&q1[2]),
+        load_f32x4_neon(&q1[3]),
+    ];
+    let mut a2 = [
+        load_f32x4_neon(&q2[0]),
+        load_f32x4_neon(&q2[1]),
+        load_f32x4_neon(&q2[2]),
+        load_f32x4_neon(&q2[3]),
+    ];
+    let mut a3 = [
+        load_f32x4_neon(&q3[0]),
+        load_f32x4_neon(&q3[1]),
+        load_f32x4_neon(&q3[2]),
+        load_f32x4_neon(&q3[3]),
+    ];
+    for (c, w) in w_cols.iter().enumerate() {
+        let xt0 = vdupq_n_f32(x_inputs[0][c]);
+        let xt1 = vdupq_n_f32(x_inputs[1][c]);
+        let xt2 = vdupq_n_f32(x_inputs[2][c]);
+        let xt3 = vdupq_n_f32(x_inputs[3][c]);
+        for q in 0..4 {
+            a0[q] = vfmaq_f32(a0[q], w[q], xt0);
+            a1[q] = vfmaq_f32(a1[q], w[q], xt1);
+            a2[q] = vfmaq_f32(a2[q], w[q], xt2);
+            a3[q] = vfmaq_f32(a3[q], w[q], xt3);
+        }
+    }
+    for q in 0..4 {
+        store_f32x4_neon(a0[q], &mut q0[q]);
+        store_f32x4_neon(a1[q], &mut q1[q]);
+        store_f32x4_neon(a2[q], &mut q2[q]);
+        store_f32x4_neon(a3[q], &mut q3[q]);
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
 fn trellis_accumulate_tile_tokens(
     w_cols: &[[core::arch::aarch64::float32x4_t; 4]; 16],
     x_base: usize,
@@ -12467,60 +12892,28 @@ fn trellis_accumulate_tile_tokens(
     use core::arch::aarch64::{vdupq_n_f32, vfmaq_f32};
 
     let mut t = 0_usize;
+    while t + 8 <= x_tokens.len() {
+        let x_inputs = [
+            &x_tokens[t][x_base..x_base + 16],
+            &x_tokens[t + 1][x_base..x_base + 16],
+            &x_tokens[t + 2][x_base..x_base + 16],
+            &x_tokens[t + 3][x_base..x_base + 16],
+            &x_tokens[t + 4][x_base..x_base + 16],
+            &x_tokens[t + 5][x_base..x_base + 16],
+            &x_tokens[t + 6][x_base..x_base + 16],
+            &x_tokens[t + 7][x_base..x_base + 16],
+        ];
+        trellis_accumulate_tile_8tokens(w_cols, x_inputs, &mut out_tokens[t..t + 8]);
+        t += 8;
+    }
     while t + 4 <= x_tokens.len() {
-        let [o0, o1, o2, o3] = &mut out_tokens[t..t + 4] else {
-            break;
-        };
-        let q0 = o0.as_chunks_mut::<4>().0;
-        let q1 = o1.as_chunks_mut::<4>().0;
-        let q2 = o2.as_chunks_mut::<4>().0;
-        let q3 = o3.as_chunks_mut::<4>().0;
-        let mut a0 = [
-            load_f32x4_neon(&q0[0]),
-            load_f32x4_neon(&q0[1]),
-            load_f32x4_neon(&q0[2]),
-            load_f32x4_neon(&q0[3]),
+        let x_inputs = [
+            &x_tokens[t][x_base..x_base + 16],
+            &x_tokens[t + 1][x_base..x_base + 16],
+            &x_tokens[t + 2][x_base..x_base + 16],
+            &x_tokens[t + 3][x_base..x_base + 16],
         ];
-        let mut a1 = [
-            load_f32x4_neon(&q1[0]),
-            load_f32x4_neon(&q1[1]),
-            load_f32x4_neon(&q1[2]),
-            load_f32x4_neon(&q1[3]),
-        ];
-        let mut a2 = [
-            load_f32x4_neon(&q2[0]),
-            load_f32x4_neon(&q2[1]),
-            load_f32x4_neon(&q2[2]),
-            load_f32x4_neon(&q2[3]),
-        ];
-        let mut a3 = [
-            load_f32x4_neon(&q3[0]),
-            load_f32x4_neon(&q3[1]),
-            load_f32x4_neon(&q3[2]),
-            load_f32x4_neon(&q3[3]),
-        ];
-        let x0 = &x_tokens[t][x_base..x_base + 16];
-        let x1 = &x_tokens[t + 1][x_base..x_base + 16];
-        let x2 = &x_tokens[t + 2][x_base..x_base + 16];
-        let x3 = &x_tokens[t + 3][x_base..x_base + 16];
-        for (c, w) in w_cols.iter().enumerate() {
-            let xt0 = vdupq_n_f32(x0[c]);
-            let xt1 = vdupq_n_f32(x1[c]);
-            let xt2 = vdupq_n_f32(x2[c]);
-            let xt3 = vdupq_n_f32(x3[c]);
-            for q in 0..4 {
-                a0[q] = vfmaq_f32(a0[q], w[q], xt0);
-                a1[q] = vfmaq_f32(a1[q], w[q], xt1);
-                a2[q] = vfmaq_f32(a2[q], w[q], xt2);
-                a3[q] = vfmaq_f32(a3[q], w[q], xt3);
-            }
-        }
-        for q in 0..4 {
-            store_f32x4_neon(a0[q], &mut q0[q]);
-            store_f32x4_neon(a1[q], &mut q1[q]);
-            store_f32x4_neon(a2[q], &mut q2[q]);
-            store_f32x4_neon(a3[q], &mut q3[q]);
-        }
+        trellis_accumulate_tile_4tokens(w_cols, x_inputs, &mut out_tokens[t..t + 4]);
         t += 4;
     }
     while t < x_tokens.len() {
@@ -12545,6 +12938,272 @@ fn trellis_accumulate_tile_tokens(
     }
 }
 
+#[target_feature(enable = "neon")]
+fn trellis_matvec_const_neon<const BITS: usize>(
+    row_tiles: &[u8],
+    per_tile: usize,
+    x_scaled: &[f32],
+    out: &mut [f32; 16],
+) {
+    use core::arch::aarch64::{vdupq_n_f32, vdupq_n_u32, vfmaq_f32};
+
+    let mut planar = [[0_u32; 16]; BITS];
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
+    let low16 = vdupq_n_u32(0xffff);
+    let lcg = vdupq_n_u32(super::trellis::LCG_MULTIPLIER);
+    let mask63 = vdupq_n_u32(63);
+    let bias126 = vdupq_n_s32(126);
+    let tile_cols = x_scaled.len() / 16;
+
+    for tile_idx in 0..tile_cols {
+        prefetch_trellis_tile(row_tiles, tile_idx, tile_cols, per_tile);
+        if tile_idx + 2 < tile_cols {
+            prefetch_l1(x_scaled[(tile_idx + 2) * 16..].as_ptr().cast::<u8>());
+        }
+        let tile = &row_tiles[tile_idx * per_tile..(tile_idx + 1) * per_tile];
+        scatter_tile_planar_const::<BITS>(tile, &mut planar);
+        let x_tile = &x_scaled[tile_idx * 16..(tile_idx + 1) * 16];
+        macro_rules! step_col {
+            ($c:expr, $i0:expr, $i1:expr) => {{
+                let [w0, w1, w2, w3] = trellis_decode_col_const_neon::<BITS, $i0, $i1>(
+                    &planar, low16, lcg, mask63, bias126,
+                );
+                let xc = vdupq_n_f32(x_tile[$c]);
+                acc0 = vfmaq_f32(acc0, w0, xc);
+                acc1 = vfmaq_f32(acc1, w1, xc);
+                acc2 = vfmaq_f32(acc2, w2, xc);
+                acc3 = vfmaq_f32(acc3, w3, xc);
+            }};
+        }
+        step_col!(0, 0, 1);
+        step_col!(1, 2, 3);
+        step_col!(2, 4, 5);
+        step_col!(3, 6, 7);
+        step_col!(4, 8, 9);
+        step_col!(5, 10, 11);
+        step_col!(6, 12, 13);
+        step_col!(7, 14, 15);
+        step_col!(8, 16, 17);
+        step_col!(9, 18, 19);
+        step_col!(10, 20, 21);
+        step_col!(11, 22, 23);
+        step_col!(12, 24, 25);
+        step_col!(13, 26, 27);
+        step_col!(14, 28, 29);
+        step_col!(15, 30, 31);
+    }
+
+    let quads = out.as_chunks_mut::<4>().0;
+    store_f32x4_neon(acc0, &mut quads[0]);
+    store_f32x4_neon(acc1, &mut quads[1]);
+    store_f32x4_neon(acc2, &mut quads[2]);
+    store_f32x4_neon(acc3, &mut quads[3]);
+}
+
+#[target_feature(enable = "neon,dotprod")]
+fn trellis_matvec_const_dotprod<const BITS: usize>(
+    row_tiles: &[u8],
+    per_tile: usize,
+    x_scaled: &[f32],
+    out: &mut [f32; 16],
+) {
+    use core::arch::aarch64::{vdupq_n_f32, vdupq_n_s8, vdupq_n_u32, vfmaq_f32};
+
+    let mut planar = [[0_u32; 16]; BITS];
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
+    let low16 = vdupq_n_u32(0xffff);
+    let lcg = vdupq_n_u32(super::trellis::LCG_MULTIPLIER);
+    let bias_neg126 = vdupq_n_s32(-126);
+    let ones = vdupq_n_s8(1);
+    let tile_cols = x_scaled.len() / 16;
+
+    for tile_idx in 0..tile_cols {
+        prefetch_trellis_tile(row_tiles, tile_idx, tile_cols, per_tile);
+        if tile_idx + 2 < tile_cols {
+            prefetch_l1(x_scaled[(tile_idx + 2) * 16..].as_ptr().cast::<u8>());
+        }
+        let tile = &row_tiles[tile_idx * per_tile..(tile_idx + 1) * per_tile];
+        scatter_tile_planar_const::<BITS>(tile, &mut planar);
+        let x_tile = &x_scaled[tile_idx * 16..(tile_idx + 1) * 16];
+        macro_rules! step_col {
+            ($c:expr, $i0:expr, $i1:expr) => {{
+                let [w0, w1, w2, w3] = trellis_decode_col_const_dotprod::<BITS, $i0, $i1>(
+                    &planar,
+                    low16,
+                    lcg,
+                    bias_neg126,
+                    ones,
+                );
+                let xc = vdupq_n_f32(x_tile[$c]);
+                acc0 = vfmaq_f32(acc0, w0, xc);
+                acc1 = vfmaq_f32(acc1, w1, xc);
+                acc2 = vfmaq_f32(acc2, w2, xc);
+                acc3 = vfmaq_f32(acc3, w3, xc);
+            }};
+        }
+        step_col!(0, 0, 1);
+        step_col!(1, 2, 3);
+        step_col!(2, 4, 5);
+        step_col!(3, 6, 7);
+        step_col!(4, 8, 9);
+        step_col!(5, 10, 11);
+        step_col!(6, 12, 13);
+        step_col!(7, 14, 15);
+        step_col!(8, 16, 17);
+        step_col!(9, 18, 19);
+        step_col!(10, 20, 21);
+        step_col!(11, 22, 23);
+        step_col!(12, 24, 25);
+        step_col!(13, 26, 27);
+        step_col!(14, 28, 29);
+        step_col!(15, 30, 31);
+    }
+
+    let quads = out.as_chunks_mut::<4>().0;
+    store_f32x4_neon(acc0, &mut quads[0]);
+    store_f32x4_neon(acc1, &mut quads[1]);
+    store_f32x4_neon(acc2, &mut quads[2]);
+    store_f32x4_neon(acc3, &mut quads[3]);
+}
+
+#[target_feature(enable = "neon")]
+fn trellis_matmul_tokens_const_neon<const BITS: usize>(
+    row_tiles: &[u8],
+    per_tile: usize,
+    cols: usize,
+    x_tokens: &[&[f32]],
+    out_tokens: &mut [&mut [f32; 16]],
+) {
+    let mut planar = [[0_u32; 16]; BITS];
+    for out in out_tokens.iter_mut() {
+        **out = [0.0_f32; 16];
+    }
+    let tile_cols = cols / 16;
+    for tile_idx in 0..tile_cols {
+        prefetch_trellis_tile(row_tiles, tile_idx, tile_cols, per_tile);
+        let tile = &row_tiles[tile_idx * per_tile..(tile_idx + 1) * per_tile];
+        scatter_tile_planar_const::<BITS>(tile, &mut planar);
+        let w_cols = trellis_decode_tile_const_neon::<BITS>(&planar);
+        trellis_accumulate_tile_tokens(&w_cols, tile_idx * 16, x_tokens, out_tokens);
+    }
+}
+
+#[target_feature(enable = "neon,dotprod")]
+fn trellis_matmul_tokens_const_dotprod<const BITS: usize>(
+    row_tiles: &[u8],
+    per_tile: usize,
+    cols: usize,
+    x_tokens: &[&[f32]],
+    out_tokens: &mut [&mut [f32; 16]],
+) {
+    let mut planar = [[0_u32; 16]; BITS];
+    for out in out_tokens.iter_mut() {
+        **out = [0.0_f32; 16];
+    }
+    let tile_cols = cols / 16;
+    for tile_idx in 0..tile_cols {
+        prefetch_trellis_tile(row_tiles, tile_idx, tile_cols, per_tile);
+        let tile = &row_tiles[tile_idx * per_tile..(tile_idx + 1) * per_tile];
+        scatter_tile_planar_const::<BITS>(tile, &mut planar);
+        let w_cols = trellis_decode_tile_const_dotprod::<BITS>(&planar);
+        trellis_accumulate_tile_tokens(&w_cols, tile_idx * 16, x_tokens, out_tokens);
+    }
+}
+
+#[target_feature(enable = "neon")]
+fn trellis_matvec_generic_neon(
+    row_tiles: &[u8],
+    bits: usize,
+    per_tile: usize,
+    x_scaled: &[f32],
+    out: &mut [f32; 16],
+) {
+    use core::arch::aarch64::{vdupq_n_f32, vfmaq_f32};
+
+    let schedule = super::trellis::schedule_for(bits);
+    let mut planar = [[0_u32; 16]; 6];
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
+    let tile_cols = x_scaled.len() / 16;
+
+    for tile_idx in 0..tile_cols {
+        prefetch_trellis_tile(row_tiles, tile_idx, tile_cols, per_tile);
+        if tile_idx + 2 < tile_cols {
+            prefetch_l1(x_scaled[(tile_idx + 2) * 16..].as_ptr().cast::<u8>());
+        }
+        let tile = &row_tiles[tile_idx * per_tile..(tile_idx + 1) * per_tile];
+        super::trellis::scatter_tile_planar(tile, bits, &mut planar);
+        let x_base = tile_idx * 16;
+        for c in 0..16 {
+            let xc = vdupq_n_f32(x_scaled[x_base + c]);
+            let (w0, w1) = trellis_decode_half_column(&planar, &schedule[c * 2]);
+            let (w2, w3) = trellis_decode_half_column(&planar, &schedule[c * 2 + 1]);
+            acc0 = vfmaq_f32(acc0, w0, xc);
+            acc1 = vfmaq_f32(acc1, w1, xc);
+            acc2 = vfmaq_f32(acc2, w2, xc);
+            acc3 = vfmaq_f32(acc3, w3, xc);
+        }
+    }
+
+    let quads = out.as_chunks_mut::<4>().0;
+    store_f32x4_neon(acc0, &mut quads[0]);
+    store_f32x4_neon(acc1, &mut quads[1]);
+    store_f32x4_neon(acc2, &mut quads[2]);
+    store_f32x4_neon(acc3, &mut quads[3]);
+}
+
+#[target_feature(enable = "neon,dotprod")]
+fn trellis_matvec_generic_dotprod(
+    row_tiles: &[u8],
+    bits: usize,
+    per_tile: usize,
+    x_scaled: &[f32],
+    out: &mut [f32; 16],
+) {
+    use core::arch::aarch64::{vdupq_n_f32, vfmaq_f32};
+
+    let schedule = super::trellis::schedule_for(bits);
+    let mut planar = [[0_u32; 16]; 6];
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
+    let tile_cols = x_scaled.len() / 16;
+
+    for tile_idx in 0..tile_cols {
+        prefetch_trellis_tile(row_tiles, tile_idx, tile_cols, per_tile);
+        if tile_idx + 2 < tile_cols {
+            prefetch_l1(x_scaled[(tile_idx + 2) * 16..].as_ptr().cast::<u8>());
+        }
+        let tile = &row_tiles[tile_idx * per_tile..(tile_idx + 1) * per_tile];
+        super::trellis::scatter_tile_planar(tile, bits, &mut planar);
+        let x_base = tile_idx * 16;
+        for c in 0..16 {
+            let xc = vdupq_n_f32(x_scaled[x_base + c]);
+            let (w0, w1) = trellis_decode_half_column_dotprod(&planar, &schedule[c * 2]);
+            let (w2, w3) = trellis_decode_half_column_dotprod(&planar, &schedule[c * 2 + 1]);
+            acc0 = vfmaq_f32(acc0, w0, xc);
+            acc1 = vfmaq_f32(acc1, w1, xc);
+            acc2 = vfmaq_f32(acc2, w2, xc);
+            acc3 = vfmaq_f32(acc3, w3, xc);
+        }
+    }
+
+    let quads = out.as_chunks_mut::<4>().0;
+    store_f32x4_neon(acc0, &mut quads[0]);
+    store_f32x4_neon(acc1, &mut quads[1]);
+    store_f32x4_neon(acc2, &mut quads[2]);
+    store_f32x4_neon(acc3, &mut quads[3]);
+}
+
 /// Evaluates one `16`-row `NariQ` trellis strip against a single `s16`-scaled activation vector.
 pub(crate) fn trellis_tile_row_matvec(
     row_tiles: &[u8],
@@ -12553,97 +13212,83 @@ pub(crate) fn trellis_tile_row_matvec(
     x_scaled: &[f32],
     out: &mut [f32; 16],
 ) {
-    #[target_feature(enable = "neon")]
-    fn inner_neon(
-        row_tiles: &[u8],
-        bits: usize,
-        per_tile: usize,
-        x_scaled: &[f32],
-        out: &mut [f32; 16],
-    ) {
-        use core::arch::aarch64::{vdupq_n_f32, vfmaq_f32};
-
-        let schedule = super::trellis::schedule_for(bits);
-        let mut planar = [[0_u32; 16]; 6];
-        let mut acc0 = vdupq_n_f32(0.0);
-        let mut acc1 = vdupq_n_f32(0.0);
-        let mut acc2 = vdupq_n_f32(0.0);
-        let mut acc3 = vdupq_n_f32(0.0);
-        let tile_cols = x_scaled.len() / 16;
-
-        for tile_idx in 0..tile_cols {
-            let tile = &row_tiles[tile_idx * per_tile..(tile_idx + 1) * per_tile];
-            super::trellis::scatter_tile_planar(tile, bits, &mut planar);
-            let x_base = tile_idx * 16;
-            for c in 0..16 {
-                let xc = vdupq_n_f32(x_scaled[x_base + c]);
-                let (w0, w1) = trellis_decode_half_column(&planar, &schedule[c * 2]);
-                let (w2, w3) = trellis_decode_half_column(&planar, &schedule[c * 2 + 1]);
-                acc0 = vfmaq_f32(acc0, w0, xc);
-                acc1 = vfmaq_f32(acc1, w1, xc);
-                acc2 = vfmaq_f32(acc2, w2, xc);
-                acc3 = vfmaq_f32(acc3, w3, xc);
-            }
-        }
-
-        let quads = out.as_chunks_mut::<4>().0;
-        store_f32x4_neon(acc0, &mut quads[0]);
-        store_f32x4_neon(acc1, &mut quads[1]);
-        store_f32x4_neon(acc2, &mut quads[2]);
-        store_f32x4_neon(acc3, &mut quads[3]);
-    }
-
-    #[target_feature(enable = "neon,dotprod")]
-    fn inner_dotprod(
-        row_tiles: &[u8],
-        bits: usize,
-        per_tile: usize,
-        x_scaled: &[f32],
-        out: &mut [f32; 16],
-    ) {
-        use core::arch::aarch64::{vdupq_n_f32, vfmaq_f32};
-
-        let schedule = super::trellis::schedule_for(bits);
-        let mut planar = [[0_u32; 16]; 6];
-        let mut acc0 = vdupq_n_f32(0.0);
-        let mut acc1 = vdupq_n_f32(0.0);
-        let mut acc2 = vdupq_n_f32(0.0);
-        let mut acc3 = vdupq_n_f32(0.0);
-        let tile_cols = x_scaled.len() / 16;
-
-        for tile_idx in 0..tile_cols {
-            let tile = &row_tiles[tile_idx * per_tile..(tile_idx + 1) * per_tile];
-            super::trellis::scatter_tile_planar(tile, bits, &mut planar);
-            let x_base = tile_idx * 16;
-            for c in 0..16 {
-                let xc = vdupq_n_f32(x_scaled[x_base + c]);
-                let (w0, w1) = trellis_decode_half_column_dotprod(&planar, &schedule[c * 2]);
-                let (w2, w3) = trellis_decode_half_column_dotprod(&planar, &schedule[c * 2 + 1]);
-                acc0 = vfmaq_f32(acc0, w0, xc);
-                acc1 = vfmaq_f32(acc1, w1, xc);
-                acc2 = vfmaq_f32(acc2, w2, xc);
-                acc3 = vfmaq_f32(acc3, w3, xc);
-            }
-        }
-
-        let quads = out.as_chunks_mut::<4>().0;
-        store_f32x4_neon(acc0, &mut quads[0]);
-        store_f32x4_neon(acc1, &mut quads[1]);
-        store_f32x4_neon(acc2, &mut quads[2]);
-        store_f32x4_neon(acc3, &mut quads[3]);
-    }
-
     if has_dotprod() {
-        // SAFETY: `has_dotprod()` verified CPU/OS `dotprod` and baseline `neon`.
-        unsafe { inner_dotprod(row_tiles, bits, per_tile, x_scaled, out) };
+        match bits {
+            // SAFETY: `has_dotprod()` verified CPU/OS `dotprod` and baseline `neon`.
+            2 => unsafe { trellis_matvec_const_dotprod::<2>(row_tiles, per_tile, x_scaled, out) },
+            // SAFETY: `has_dotprod()` verified CPU/OS `dotprod` and baseline `neon`.
+            3 => unsafe { trellis_matvec_const_dotprod::<3>(row_tiles, per_tile, x_scaled, out) },
+            // SAFETY: `has_dotprod()` verified CPU/OS `dotprod` and baseline `neon`.
+            4 => unsafe { trellis_matvec_const_dotprod::<4>(row_tiles, per_tile, x_scaled, out) },
+            // SAFETY: `has_dotprod()` verified CPU/OS `dotprod` and baseline `neon`.
+            _ => unsafe {
+                trellis_matvec_generic_dotprod(row_tiles, bits, per_tile, x_scaled, out);
+            },
+        }
     } else {
-        // SAFETY: ARMv8-A always provides baseline NEON instructions on `aarch64` targets.
-        unsafe { inner_neon(row_tiles, bits, per_tile, x_scaled, out) };
+        match bits {
+            // SAFETY: ARMv8-A always provides baseline NEON instructions on `aarch64` targets.
+            2 => unsafe { trellis_matvec_const_neon::<2>(row_tiles, per_tile, x_scaled, out) },
+            // SAFETY: ARMv8-A always provides baseline NEON instructions on `aarch64` targets.
+            3 => unsafe { trellis_matvec_const_neon::<3>(row_tiles, per_tile, x_scaled, out) },
+            // SAFETY: ARMv8-A always provides baseline NEON instructions on `aarch64` targets.
+            4 => unsafe { trellis_matvec_const_neon::<4>(row_tiles, per_tile, x_scaled, out) },
+            // SAFETY: ARMv8-A always provides baseline NEON instructions on `aarch64` targets.
+            _ => unsafe { trellis_matvec_generic_neon(row_tiles, bits, per_tile, x_scaled, out) },
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+fn trellis_matmul_tokens_generic_neon(
+    row_tiles: &[u8],
+    bits: usize,
+    per_tile: usize,
+    cols: usize,
+    x_tokens: &[&[f32]],
+    out_tokens: &mut [&mut [f32; 16]],
+) {
+    let schedule = super::trellis::schedule_for(bits);
+    let mut planar = [[0_u32; 16]; 6];
+    for out in out_tokens.iter_mut() {
+        **out = [0.0_f32; 16];
+    }
+    let tile_cols = cols / 16;
+    for tile_idx in 0..tile_cols {
+        prefetch_trellis_tile(row_tiles, tile_idx, tile_cols, per_tile);
+        let tile = &row_tiles[tile_idx * per_tile..(tile_idx + 1) * per_tile];
+        super::trellis::scatter_tile_planar(tile, bits, &mut planar);
+        let w_cols = trellis_decode_tile_neon(&planar, schedule);
+        trellis_accumulate_tile_tokens(&w_cols, tile_idx * 16, x_tokens, out_tokens);
+    }
+}
+
+#[target_feature(enable = "neon,dotprod")]
+fn trellis_matmul_tokens_generic_dotprod(
+    row_tiles: &[u8],
+    bits: usize,
+    per_tile: usize,
+    cols: usize,
+    x_tokens: &[&[f32]],
+    out_tokens: &mut [&mut [f32; 16]],
+) {
+    let schedule = super::trellis::schedule_for(bits);
+    let mut planar = [[0_u32; 16]; 6];
+    for out in out_tokens.iter_mut() {
+        **out = [0.0_f32; 16];
+    }
+    let tile_cols = cols / 16;
+    for tile_idx in 0..tile_cols {
+        prefetch_trellis_tile(row_tiles, tile_idx, tile_cols, per_tile);
+        let tile = &row_tiles[tile_idx * per_tile..(tile_idx + 1) * per_tile];
+        super::trellis::scatter_tile_planar(tile, bits, &mut planar);
+        let w_cols = trellis_decode_tile_dotprod(&planar, schedule);
+        trellis_accumulate_tile_tokens(&w_cols, tile_idx * 16, x_tokens, out_tokens);
     }
 }
 
 /// Evaluates one `16`-row `NariQ` trellis strip across all `s16`-scaled tokens,
-/// decoding each `16 × 16` tile once and reusing it across every token.
+/// decoding each `16 × 16` tile once and reusing it across `8`-token and `4`-token batches.
 pub(crate) fn trellis_tile_row_matmul_tokens(
     row_tiles: &[u8],
     bits: usize,
@@ -12652,58 +13297,60 @@ pub(crate) fn trellis_tile_row_matmul_tokens(
     x_tokens: &[&[f32]],
     out_tokens: &mut [&mut [f32; 16]],
 ) {
-    #[target_feature(enable = "neon")]
-    fn inner_neon(
-        row_tiles: &[u8],
-        bits: usize,
-        per_tile: usize,
-        cols: usize,
-        x_tokens: &[&[f32]],
-        out_tokens: &mut [&mut [f32; 16]],
-    ) {
-        let schedule = super::trellis::schedule_for(bits);
-        let mut planar = [[0_u32; 16]; 6];
-        for out in out_tokens.iter_mut() {
-            **out = [0.0_f32; 16];
-        }
-        let tile_cols = cols / 16;
-        for tile_idx in 0..tile_cols {
-            let tile = &row_tiles[tile_idx * per_tile..(tile_idx + 1) * per_tile];
-            super::trellis::scatter_tile_planar(tile, bits, &mut planar);
-            let w_cols = trellis_decode_tile_neon(&planar, schedule);
-            trellis_accumulate_tile_tokens(&w_cols, tile_idx * 16, x_tokens, out_tokens);
-        }
-    }
-
-    #[target_feature(enable = "neon,dotprod")]
-    fn inner_dotprod(
-        row_tiles: &[u8],
-        bits: usize,
-        per_tile: usize,
-        cols: usize,
-        x_tokens: &[&[f32]],
-        out_tokens: &mut [&mut [f32; 16]],
-    ) {
-        let schedule = super::trellis::schedule_for(bits);
-        let mut planar = [[0_u32; 16]; 6];
-        for out in out_tokens.iter_mut() {
-            **out = [0.0_f32; 16];
-        }
-        let tile_cols = cols / 16;
-        for tile_idx in 0..tile_cols {
-            let tile = &row_tiles[tile_idx * per_tile..(tile_idx + 1) * per_tile];
-            super::trellis::scatter_tile_planar(tile, bits, &mut planar);
-            let w_cols = trellis_decode_tile_dotprod(&planar, schedule);
-            trellis_accumulate_tile_tokens(&w_cols, tile_idx * 16, x_tokens, out_tokens);
-        }
-    }
-
     if has_dotprod() {
-        // SAFETY: `has_dotprod()` verified CPU/OS `dotprod` and baseline `neon`.
-        unsafe { inner_dotprod(row_tiles, bits, per_tile, cols, x_tokens, out_tokens) };
+        match bits {
+            // SAFETY: `has_dotprod()` verified CPU/OS `dotprod` and baseline `neon`.
+            2 => unsafe {
+                trellis_matmul_tokens_const_dotprod::<2>(
+                    row_tiles, per_tile, cols, x_tokens, out_tokens,
+                );
+            },
+            // SAFETY: `has_dotprod()` verified CPU/OS `dotprod` and baseline `neon`.
+            3 => unsafe {
+                trellis_matmul_tokens_const_dotprod::<3>(
+                    row_tiles, per_tile, cols, x_tokens, out_tokens,
+                );
+            },
+            // SAFETY: `has_dotprod()` verified CPU/OS `dotprod` and baseline `neon`.
+            4 => unsafe {
+                trellis_matmul_tokens_const_dotprod::<4>(
+                    row_tiles, per_tile, cols, x_tokens, out_tokens,
+                );
+            },
+            // SAFETY: `has_dotprod()` verified CPU/OS `dotprod` and baseline `neon`.
+            _ => unsafe {
+                trellis_matmul_tokens_generic_dotprod(
+                    row_tiles, bits, per_tile, cols, x_tokens, out_tokens,
+                );
+            },
+        }
     } else {
-        // SAFETY: ARMv8-A always provides baseline NEON instructions on `aarch64` targets.
-        unsafe { inner_neon(row_tiles, bits, per_tile, cols, x_tokens, out_tokens) };
+        match bits {
+            // SAFETY: ARMv8-A always provides baseline NEON instructions on `aarch64` targets.
+            2 => unsafe {
+                trellis_matmul_tokens_const_neon::<2>(
+                    row_tiles, per_tile, cols, x_tokens, out_tokens,
+                );
+            },
+            // SAFETY: ARMv8-A always provides baseline NEON instructions on `aarch64` targets.
+            3 => unsafe {
+                trellis_matmul_tokens_const_neon::<3>(
+                    row_tiles, per_tile, cols, x_tokens, out_tokens,
+                );
+            },
+            // SAFETY: ARMv8-A always provides baseline NEON instructions on `aarch64` targets.
+            4 => unsafe {
+                trellis_matmul_tokens_const_neon::<4>(
+                    row_tiles, per_tile, cols, x_tokens, out_tokens,
+                );
+            },
+            // SAFETY: ARMv8-A always provides baseline NEON instructions on `aarch64` targets.
+            _ => unsafe {
+                trellis_matmul_tokens_generic_neon(
+                    row_tiles, bits, per_tile, cols, x_tokens, out_tokens,
+                );
+            },
+        }
     }
 }
 

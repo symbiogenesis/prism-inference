@@ -243,7 +243,7 @@ pub fn tile_row_matvec(
 }
 
 /// Evaluates one `16`-row trellis strip across a slice of `s16`-scaled token activation vectors,
-/// sharing decoded weight tiles across `4`-token batches.
+/// sharing decoded weight tiles across `8`-token and `4`-token batches.
 ///
 /// # Errors
 /// Returns an error if `bits` is outside `1..=6`, `x_tokens.len() != out_tokens.len()`, any
@@ -397,5 +397,56 @@ mod tests {
         assert!(tile_row_matvec(&[0_u8; 64], 7, &[0.0_f32; 16], &mut out).is_err());
         assert!(tile_row_matvec(&[0_u8; 64], 2, &[0.0_f32; 15], &mut out).is_err());
         assert!(tile_row_matvec(&[0_u8; 63], 2, &[0.0_f32; 16], &mut out).is_err());
+    }
+
+    #[test]
+    fn trellis_fast_bitwidth_and_8tok_batch_matches_scalar_zero_ulp() -> Result<(), &'static str> {
+        for bits in 1..=6 {
+            for cols in [16_usize, 64, 128] {
+                let row_bytes = (cols / TILE_DIM) * tile_bytes(bits).ok_or("invalid bits")?;
+                let weights = synthetic_bytes(
+                    row_bytes,
+                    0x517c_c1b7_2722_0a95_u64
+                        ^ (u64::try_from(bits).unwrap_or(0) << 16)
+                        ^ u64::try_from(cols).unwrap_or(0),
+                );
+                for n_tokens in [1_usize, 3, 4, 7, 8, 9, 13, 17] {
+                    let x_data: Vec<Vec<f32>> = (0..n_tokens)
+                        .map(|t| {
+                            (0..cols)
+                                .map(|c| {
+                                    let signed =
+                                        i16::try_from((c * 11 + t * 17 + bits * 5) % 41)
+                                            .unwrap_or(0)
+                                            - 20;
+                                    f32::from(signed) * 0.0625
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let refs: Vec<&[f32]> = x_data.iter().map(Vec::as_slice).collect();
+                    let mut batch_bufs = vec![[0.0_f32; TILE_DIM]; n_tokens];
+                    let mut out_refs: Vec<&mut [f32; TILE_DIM]> = batch_bufs.iter_mut().collect();
+                    tile_row_matmul_tokens(&weights, bits, &refs, &mut out_refs)?;
+                    for (t, token) in x_data.iter().enumerate() {
+                        let mut expected = [0.0_f32; TILE_DIM];
+                        let mut single = [0.0_f32; TILE_DIM];
+                        tile_row_matvec_scalar(&weights, bits, token, &mut expected)?;
+                        tile_row_matvec(&weights, bits, token, &mut single)?;
+                        assert_eq!(
+                            single.map(f32::to_bits),
+                            expected.map(f32::to_bits),
+                            "0 ULP single matvec mismatch bits={bits} cols={cols} tok={t}"
+                        );
+                        assert_eq!(
+                            batch_bufs[t].map(f32::to_bits),
+                            expected.map(f32::to_bits),
+                            "0 ULP 8-tok batch mismatch bits={bits} cols={cols} n_tokens={n_tokens} tok={t}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

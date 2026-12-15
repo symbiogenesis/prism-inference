@@ -106,6 +106,165 @@ impl super::MatvecScratch {
     pub(super) fn prepare_pq2_consumption(&mut self) -> Result<()> {
         prepare_detected::<true>(&self.q8k, &mut self.pq2_consumption)
     }
+
+    /// Quantizes finite `F32` activations directly into PQ2 consumption planes
+    /// in a single pass without materializing intermediate `Q8KBlock` storage.
+    #[cfg(any(
+        test,
+        all(
+            feature = "experimental-neon",
+            target_arch = "aarch64",
+            target_os = "windows",
+            target_env = "msvc",
+            target_feature = "neon"
+        )
+    ))]
+    #[allow(
+        dead_code,
+        reason = "Single-pass F32-to-PQ2 activation quantization is wired and tested for direct projection preparation."
+    )]
+    pub(super) fn prepare_pq2_from_f32(&mut self, input: &[f32]) -> Result<()> {
+        prepare_from_f32(input, &mut self.pq2_consumption, self.pinned_accumulation)
+    }
+}
+
+/// Quantizes `input` (`256`-multiple width) directly into packed PQ2 `Activations`
+/// without allocating or reading back `Q8KBlock` buffers.
+#[allow(
+    dead_code,
+    reason = "Single-pass F32-to-PQ2 activation quantization is wired and tested for direct projection preparation."
+)]
+pub(super) fn prepare_from_f32(
+    input: &[f32],
+    output: &mut Activations,
+    pinned: bool,
+) -> Result<()> {
+    output.clear();
+    if !input.len().is_multiple_of(256) {
+        return Err(invalid(
+            "Q8_K activations require a multiple of 256 columns",
+        ));
+    }
+    if !super::is_finite_slice(input) {
+        return Err(invalid(
+            "matvec requires a matching finite activation vector",
+        ));
+    }
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    let dotprod = bonsai_neon_dot::Pq2Dotprod::detect();
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    let widened = dotprod.is_none();
+    #[cfg(not(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    )))]
+    let widened = false;
+
+    let result = (|| {
+        let count = (input.len() / 256)
+            .checked_mul(2)
+            .ok_or_else(|| invalid("packed activation extent overflow"))?;
+        output.blocks.try_reserve_exact(count)?;
+        if widened {
+            output.widened.try_reserve_exact(count)?;
+        }
+        for chunk in input.as_chunks::<256>().0 {
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            {
+                let pair = bonsai_neon_dot::quantize_pq2_activation_pair(chunk, pinned)
+                    .ok_or_else(|| invalid("Q8_K activation quantization overflow"))?;
+                if widened {
+                    for block in &pair {
+                        output.widened.push(block.values.map(i16::from));
+                    }
+                }
+                output.blocks.extend(pair);
+            }
+            #[cfg(not(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            )))]
+            {
+                let _ = widened;
+                let mut maximum = 0.0_f32;
+                for &value in chunk {
+                    if value.abs() > maximum.abs() {
+                        maximum = value;
+                    }
+                }
+                if maximum == 0.0 {
+                    output.blocks.push(Activation {
+                        scale: 0.0,
+                        values: [0; 128],
+                    });
+                    output.blocks.push(Activation {
+                        scale: 0.0,
+                        values: [0; 128],
+                    });
+                    continue;
+                }
+                let inverse_scale = -127.0 / maximum;
+                if !inverse_scale.is_finite() {
+                    return Err(invalid("Q8_K activation scale overflow"));
+                }
+                let scale = 1.0 / inverse_scale;
+                for half_chunk in chunk.as_chunks::<128>().0 {
+                    let mut values = [0_i8; 128];
+                    for (src_idx, &value) in half_chunk.iter().enumerate() {
+                        let code = if pinned {
+                            super::pinned_q8k_integer(value, inverse_scale)?
+                        } else {
+                            super::quantized((value * inverse_scale).round_ties_even().min(127.0))?
+                        };
+                        let dst_idx =
+                            (src_idx & 64) | ((src_idx & 3) << 4) | ((src_idx >> 2) & 15);
+                        values[dst_idx] = code;
+                    }
+                    output.blocks.push(Activation { scale, values });
+                }
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        output.clear();
+        return result;
+    }
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    {
+        output.dotprod = dotprod;
+    }
+    Ok(())
 }
 
 fn prepare_detected<const QUANTIZED: bool>(
@@ -460,6 +619,109 @@ mod tests {
         assert!(super::prepare_with_layout(&input, &mut compact, false).is_err());
         assert!(compact.is_empty());
         assert_eq!(compact.widened.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fused_pq2_activation_quantize_matches_q8k_plus_pack_zero_ulp() -> Result<()> {
+        for columns in [256, 512, 1024] {
+            let tensor = weights(columns, 8);
+            for pinned in [false, true] {
+                let mut q8k_scratch = if pinned {
+                    MatvecScratch::with_pinned_backend(MatvecBackend::ExperimentalNeon)
+                } else {
+                    MatvecScratch::with_backend(MatvecBackend::ExperimentalNeon)
+                };
+                let mut fused_scratch = if pinned {
+                    MatvecScratch::with_pinned_backend(MatvecBackend::ExperimentalNeon)
+                } else {
+                    MatvecScratch::with_backend(MatvecBackend::ExperimentalNeon)
+                };
+                let mut scalar_scratch = if pinned {
+                    MatvecScratch::with_pinned_backend(MatvecBackend::Scalar)
+                } else {
+                    MatvecScratch::with_backend(MatvecBackend::Scalar)
+                };
+                for offset in [0, 1, 3, 7] {
+                    let input: Vec<f32> = (0..columns)
+                        .map(|lane| {
+                            if offset == 7 {
+                                -0.0
+                            } else {
+                                [
+                                    0.0, -0.0, 0.5, -0.5, 1.5, -1.5, 127.0, -128.0, 63.5, -3.25,
+                                    0.125,
+                                ][(lane + offset) % 11]
+                            }
+                        })
+                        .collect();
+                    q8k_scratch.prepare_input(&tensor, &input)?;
+                    q8k_scratch.prepare_pq2_consumption()?;
+                    fused_scratch.prepare_pq2_from_f32(&input)?;
+
+                    assert_eq!(
+                        fused_scratch.pq2_consumption.len(),
+                        q8k_scratch.pq2_consumption.len()
+                    );
+                    assert_eq!(
+                        fused_scratch.pq2_consumption.widened,
+                        q8k_scratch.pq2_consumption.widened
+                    );
+                    for (actual, expected) in fused_scratch
+                        .pq2_consumption
+                        .iter()
+                        .zip(q8k_scratch.pq2_consumption.iter())
+                    {
+                        assert_eq!(actual.scale.to_bits(), expected.scale.to_bits());
+                        assert_eq!(actual.values, expected.values);
+                        #[cfg(all(
+                            feature = "experimental-neon",
+                            target_arch = "aarch64",
+                            target_os = "windows",
+                            target_env = "msvc",
+                            target_feature = "neon"
+                        ))]
+                        assert_eq!(actual.sum, expected.sum);
+                    }
+
+                    let mut expected_rows = Vec::new();
+                    matvec_into(&tensor, &input, &mut expected_rows, &mut scalar_scratch)?;
+                    #[cfg(all(
+                        feature = "experimental-neon",
+                        target_arch = "aarch64",
+                        target_os = "windows",
+                        target_env = "msvc",
+                        target_feature = "neon"
+                    ))]
+                    {
+                        let consumer = super::Consumer::new(&fused_scratch.pq2_consumption)?;
+                        let row_bytes = (columns / 128) * 34;
+                        let rows: [&[u8]; 8] = std::array::from_fn(|r| {
+                            &tensor.data[r * row_bytes..(r + 1) * row_bytes]
+                        });
+                        let actual_rows = if pinned {
+                            consumer.dot_eight_rows::<true>(rows)?
+                        } else {
+                            consumer.dot_eight_rows::<false>(rows)?
+                        };
+                        assert_eq!(
+                            actual_rows.map(f32::to_bits).as_slice(),
+                            expected_rows
+                                .iter()
+                                .map(|v| v.to_bits())
+                                .collect::<Vec<_>>()
+                                .as_slice()
+                        );
+                    }
+                }
+
+                let mut bad_input = vec![1.0_f32; columns];
+                bad_input[columns - 1] = f32::NAN;
+                assert!(fused_scratch.prepare_pq2_from_f32(&bad_input).is_err());
+                assert!(fused_scratch.pq2_consumption.is_empty());
+                assert!(fused_scratch.prepare_pq2_from_f32(&[1.0_f32; 128]).is_err());
+            }
+        }
         Ok(())
     }
 

@@ -37,6 +37,9 @@ pub mod kquants;
 mod bf16;
 pub use bf16::dot_bf16_rows;
 
+/// Byte-exact ARM64 NEON `PQ2_0` and `PTQ1_0` to Hexagon HVX tile packers.
+pub mod hexagon_pack;
+
 #[cfg(all(
     target_arch = "aarch64",
     target_feature = "neon",

@@ -3979,6 +3979,19 @@ fn dot_scaled_8x8_stream_panels_i8mm<const FUSED: bool, const PAIRS: usize, cons
         let mut odd_sums = [vdupq_n_f32(0.0); 2];
         for k in 0..count {
             prefetch_row_blocks(group, k, count);
+            if k + 2 < count {
+                for panel in panels {
+                    let ptr = panel[k + 2].planes.as_ptr().cast::<u8>();
+                    prefetch_l1(ptr);
+                    prefetch_l1(ptr.wrapping_add(128));
+                    prefetch_l1(ptr.wrapping_add(256));
+                }
+                if HAS_ODD {
+                    let tail_ptr = tail[k + 2].values.as_ptr().cast::<u8>();
+                    prefetch_l1(tail_ptr);
+                    prefetch_l1(tail_ptr.wrapping_add(64));
+                }
+            }
             let blocks = group.map(|row| &row[k]);
             let bits = load_f16_scales_x4_pq2(blocks);
             max_scale = vmax_u16(max_scale, vand_u16(bits, vdup_n_u16(0x7fff)));
@@ -4080,7 +4093,10 @@ fn dot_scaled_8x8_tiled_panels_i8mm<const FUSED: bool>(
                     let block_idx = k_start + k_off;
                     if block_idx + 2 < k_end {
                         for pair_slice in chunk_panels {
-                            prefetch_l1(pair_slice[block_idx + 2].planes.as_ptr().cast::<u8>());
+                            let ptr = pair_slice[block_idx + 2].planes.as_ptr().cast::<u8>();
+                            prefetch_l1(ptr);
+                            prefetch_l1(ptr.wrapping_add(128));
+                            prefetch_l1(ptr.wrapping_add(256));
                         }
                     }
                     pq2_4x_panel_8tok_i8mm_step::<FUSED>(
@@ -6096,7 +6112,11 @@ macro_rules! ptq1_8rows_pinned_asm_loop {
             "sub {cnt}, {cnt}, #1",
             "cbz {cnt}, 4f",
             "2:",
+            "cmp {cnt}, #2",
+            "b.ls 5f",
             concat!("prfm pldl1keep, [{act}, #", $pf, "]"),
+            "cmp {cnt}, #4",
+            "b.ls 5f",
             "prfm pldl1keep, [{p0}, #112]",
             "prfm pldl1keep, [{p1}, #112]",
             "prfm pldl1keep, [{p2}, #112]",
@@ -6105,8 +6125,12 @@ macro_rules! ptq1_8rows_pinned_asm_loop {
             "prfm pldl1keep, [{p5}, #112]",
             "prfm pldl1keep, [{p6}, #112]",
             "prfm pldl1keep, [{p7}, #112]",
+            "5:",
             ptq1_8rows_pinned_block_asm!($stride),
+            "cmp {cnt}, #2",
+            "b.ls 6f",
             concat!("prfm pldl1keep, [{act}, #", $pf, "]"),
+            "6:",
             ptq1_8rows_pinned_block_asm!($stride),
             "subs {cnt}, {cnt}, #2",
             "b.ne 2b",
@@ -6451,13 +6475,21 @@ macro_rules! ptq1_4rows_pinned_interleaved_asm_loop {
             "sub {cnt}, {cnt}, #1",
             "cbz {cnt}, 4f",
             "2:",
+            "cmp {cnt}, #2",
+            "b.ls 5f",
             concat!("prfm pldl1keep, [{act}, #", $pf, "]"),
+            "cmp {cnt}, #4",
+            "b.ls 5f",
             "prfm pldl1keep, [{p0}, #112]",
             "prfm pldl1keep, [{p1}, #112]",
             "prfm pldl1keep, [{p2}, #112]",
             "prfm pldl1keep, [{p3}, #112]",
+            "5:",
             ptq1_4rows_pinned_interleaved_block_asm!($stride),
+            "cmp {cnt}, #2",
+            "b.ls 6f",
             concat!("prfm pldl1keep, [{act}, #", $pf, "]"),
+            "6:",
             ptq1_4rows_pinned_interleaved_block_asm!($stride),
             "subs {cnt}, {cnt}, #2",
             "b.ne 2b",
@@ -6596,6 +6628,14 @@ unsafe fn ptq1_16rows_pinned_interleaved_accum<const COMPACT: bool>(
         let row_byte_off = k_base * 28;
         for (group, lanes4) in lanes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let rbase = group * 4;
+            if group + 1 < 4 {
+                let next_base = rbase + 4;
+                for r in 0..4 {
+                    // SAFETY: `row_byte_off < block_count * 28` and caller guarantees `row_ptrs[next_base + r]` covers `block_count * 28` bytes.
+                    let next_ptr = unsafe { row_ptrs[next_base + r].add(row_byte_off) };
+                    prefetch_l1(next_ptr);
+                }
+            }
             let ptrs4: [*const u8; 4] = std::array::from_fn(|r| {
                 // SAFETY: `row_byte_off < block_count * 28` and caller guarantees `row_ptrs[rbase + r]` covers `block_count * 28` bytes.
                 unsafe { row_ptrs[rbase + r].add(row_byte_off) }
@@ -9403,15 +9443,15 @@ fn ptq1_scaled_8x8_chunks_pinned_panels_i8mm<const CHUNKS: usize, const K_TILE: 
                         let rs_pair = [rs_quad[rp_base], rs_quad[rp_base + 1]];
                         for (dp, pair_slice) in chunk_panels[p_base..p_base + 2].iter().enumerate()
                         {
+                            if k_off + 1 < tile_len {
+                                let next_ptr = pair_slice[act_base + 4].planes.as_ptr().cast::<u8>();
+                                prefetch_l1(next_ptr);
+                                prefetch_l1(next_ptr.wrapping_add(64));
+                                prefetch_l1(next_ptr.wrapping_add(128));
+                                prefetch_l1(next_ptr.wrapping_add(192));
+                                prefetch_l1(next_ptr.wrapping_add(256));
+                            }
                             for (group, w_pair) in w_groups.iter().enumerate() {
-                                if k_off + 1 < tile_len {
-                                    prefetch_l1(
-                                        pair_slice[act_base + 4 + group]
-                                            .planes
-                                            .as_ptr()
-                                            .cast::<u8>(),
-                                    );
-                                }
                                 ptq1_pinned_smmla_planes_dual(
                                     w_pair,
                                     &pair_slice[act_base + group],
@@ -10459,6 +10499,19 @@ fn q8_0_scaled_8x8_chunk1_panels_i8mm(
         ];
         let mut acc0 = [vdupq_n_f32(0.0); 4];
         let mut acc1 = [vdupq_n_f32(0.0); 4];
+
+        if block_count > 0 {
+            for pair_slice in chunk_panels {
+                let p0 = pair_slice[0].planes.as_ptr().cast::<u8>();
+                prefetch_l1(p0);
+                prefetch_l1(p0.wrapping_add(64));
+                if block_count > 1 {
+                    let p1 = pair_slice[1].planes.as_ptr().cast::<u8>();
+                    prefetch_l1(p1);
+                    prefetch_l1(p1.wrapping_add(64));
+                }
+            }
+        }
 
         for block_idx in 0..block_count {
             prefetch_row_blocks(&half_chunks, block_idx, block_count);

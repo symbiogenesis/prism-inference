@@ -15,6 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use bonsai_neon_dot::hexagon_pack::{
+    HexagonPackError, HexagonRowGroupGeometry, pack_pq2_row_group_neon, pack_ptq1_row_group_neon,
+    pack_ptq1_tile_neon,
+};
 use bonsai_prism_runtime::{
     kernels::{Pq2ProjectionExecutor, RowParallelism, is_finite_slice},
     model::{Model, Tensor},
@@ -2919,6 +2923,7 @@ const fn source_block_bytes(kind: u32) -> Option<usize> {
     }
 }
 
+#[cfg(test)]
 const fn ptq1_symbol_table() -> [[u8; 5]; 256] {
     let mut table = [[0_u8; 5]; 256];
     let mut index = 0_usize;
@@ -2939,60 +2944,8 @@ const fn ptq1_symbol_table() -> [[u8; 5]; 256] {
     table
 }
 
+#[cfg(test)]
 const PTQ1_SYMBOLS: [[u8; 5]; 256] = ptq1_symbol_table();
-
-const fn widen_u8_to_u32(byte: u8) -> u32 {
-    u32::from_le_bytes([byte, 0, 0, 0])
-}
-
-const fn widen_u8_to_u64(byte: u8) -> u64 {
-    u64::from_le_bytes([byte, 0, 0, 0, 0, 0, 0, 0])
-}
-
-const fn ptq1_wide_u64_table() -> [u64; 256] {
-    let mut table = [0_u64; 256];
-    let mut index = 0_usize;
-    while index < 256 {
-        let [d0, d1, d2, d3, d4] = PTQ1_SYMBOLS[index];
-        table[index] = widen_u8_to_u64(d0)
-            | (widen_u8_to_u64(d1) << 8)
-            | (widen_u8_to_u64(d2) << 16)
-            | (widen_u8_to_u64(d3) << 24)
-            | (widen_u8_to_u64(d4) << 32);
-        index += 1;
-    }
-    table
-}
-
-const fn ptq1_mid_u32_table() -> [u32; 256] {
-    let mut table = [0_u32; 256];
-    let mut index = 0_usize;
-    while index < 256 {
-        let [d0, d1, d2, d3, d4] = PTQ1_SYMBOLS[index];
-        let byte0 = widen_u8_to_u32(d0) | (widen_u8_to_u32(d1) << 4);
-        let byte1 = widen_u8_to_u32(d2) | (widen_u8_to_u32(d3) << 4);
-        table[index] = byte0 | (byte1 << 8) | (widen_u8_to_u32(d4) << 16);
-        index += 1;
-    }
-    table
-}
-
-const fn ptq1_tail_u32_table() -> [u32; 256] {
-    let mut table = [0_u32; 256];
-    let mut index = 0_usize;
-    while index < 256 {
-        let [d0, d1, d2, d3, _] = PTQ1_SYMBOLS[index];
-        let byte0 = (widen_u8_to_u32(d0) << 4) | (widen_u8_to_u32(d2) << 6);
-        let byte2 = (widen_u8_to_u32(d1) << 4) | (widen_u8_to_u32(d3) << 6);
-        table[index] = byte0 | (byte2 << 16);
-        index += 1;
-    }
-    table
-}
-
-const PTQ1_WIDE_U64: [u64; 256] = ptq1_wide_u64_table();
-const PTQ1_MID_U32: [u32; 256] = ptq1_mid_u32_table();
-const PTQ1_TAIL_U32: [u32; 256] = ptq1_tail_u32_table();
 
 fn validate_source_scales(tensor: &Tensor) -> Result<()> {
     match tensor.kind {
@@ -3072,124 +3025,28 @@ fn initialize_native_weights(weights: &mut [u8]) {
     }
 }
 
-#[inline]
-const fn u64_lo_le_bytes(word: u64) -> [u8; 4] {
-    let [b0, b1, b2, b3, ..] = word.to_le_bytes();
-    [b0, b1, b2, b3]
-}
-
-#[inline]
-fn write_tile_pair_row(
-    pair_buf: &mut [u8; 1152],
-    row_in_tile: usize,
-    scale_bytes: [u8; 2],
-    planes: [[u8; 4]; 8],
-) {
-    // Masking proves `row_masked < 32` locally so LLVM eliminates all slice bounds checks
-    // and hoists the invariant offsets when inlined into row-group packing loops.
-    let row_masked = row_in_tile & 31;
-    let q_off = row_masked * 4;
-    let s_off = row_masked * 2;
-    pair_buf[512 + s_off..514 + s_off].copy_from_slice(&scale_bytes);
-    pair_buf[1088 + s_off..1090 + s_off].copy_from_slice(&scale_bytes);
-    pair_buf[q_off..q_off + 4].copy_from_slice(&planes[0]);
-    pair_buf[128 + q_off..132 + q_off].copy_from_slice(&planes[1]);
-    pair_buf[256 + q_off..260 + q_off].copy_from_slice(&planes[2]);
-    pair_buf[384 + q_off..388 + q_off].copy_from_slice(&planes[3]);
-    pair_buf[576 + q_off..580 + q_off].copy_from_slice(&planes[4]);
-    pair_buf[704 + q_off..708 + q_off].copy_from_slice(&planes[5]);
-    pair_buf[832 + q_off..836 + q_off].copy_from_slice(&planes[6]);
-    pair_buf[960 + q_off..964 + q_off].copy_from_slice(&planes[7]);
-}
-
-#[inline]
-fn pack_ptq1_wide_col(b0: u8, b1: u8, b2: u8, b3: u8) -> u64 {
-    PTQ1_WIDE_U64[usize::from(b0)]
-        | (PTQ1_WIDE_U64[usize::from(b1)] << 2)
-        | (PTQ1_WIDE_U64[usize::from(b2)] << 4)
-        | (PTQ1_WIDE_U64[usize::from(b3)] << 6)
-}
-
-#[inline]
-fn pack_ptq1_mid_col(b0: u8, b1: u8) -> u32 {
-    PTQ1_MID_U32[usize::from(b0)] | (PTQ1_MID_U32[usize::from(b1)] << 2)
-}
-
-#[inline]
-fn pack_ptq1_block(
-    original: &[u8; 28],
-    row_in_tile: usize,
-    pair_buf: &mut [u8; 1152],
-) -> Result<()> {
-    let scale_bytes = [original[26], original[27]];
-    if (u16::from_le_bytes(scale_bytes) & 0x7c00) == 0x7c00 {
-        return Err(invalid("nonfinite Hexagon Q2 scale"));
+fn map_hexagon_pack_error(
+    err: HexagonPackError,
+    row_message: &str,
+    extent_message: &str,
+) -> bonsai_prism_runtime::Error {
+    match err {
+        HexagonPackError::NonfiniteScale => invalid("nonfinite Hexagon Q2 scale"),
+        HexagonPackError::InvalidRow => invalid(row_message),
+        HexagonPackError::InvalidExtent => invalid(extent_message),
     }
-
-    let q0 = pack_ptq1_wide_col(original[0], original[4], original[8], original[12]);
-    let q1 = pack_ptq1_wide_col(original[1], original[5], original[9], original[13]);
-    let q2 = pack_ptq1_wide_col(original[2], original[6], original[10], original[14]);
-    let q3 = pack_ptq1_wide_col(original[3], original[7], original[11], original[15]);
-
-    let mask_even = 0x00ff_00ff_00ff_00ff_u64;
-    let t01_even = (q0 & mask_even) | ((q1 & mask_even) << 8);
-    let t23_even = (q2 & mask_even) | ((q3 & mask_even) << 8);
-    let t01_odd = ((q0 >> 8) & 0x00ff_00ff) | (q1 & 0xff00_ff00);
-    let t23_odd = ((q2 >> 8) & 0x00ff_00ff) | (q3 & 0xff00_ff00);
-
-    let word0 = (t01_even & 0xffff) | ((t23_even & 0xffff) << 16);
-    let word1 = (t01_odd & 0xffff) | ((t23_odd & 0xffff) << 16);
-    let word2 = ((t01_even >> 16) & 0xffff) | (t23_even & 0xffff_0000);
-    let word3 = (t01_odd >> 16) | (t23_odd & 0xffff_0000);
-    let word4 = (t01_even >> 32) | ((t23_even >> 16) & 0xffff_0000);
-
-    let mc0 = pack_ptq1_mid_col(original[16], original[20]);
-    let mc1 = pack_ptq1_mid_col(original[17], original[21]);
-    let mc2 = pack_ptq1_mid_col(original[18], original[22]);
-    let mc3 = pack_ptq1_mid_col(original[19], original[23]);
-
-    let m01_even = (mc0 & 0x00ff_00ff) | ((mc1 & 0x00ff_00ff) << 8);
-    let m23_even = (mc2 & 0x00ff_00ff) | ((mc3 & 0x00ff_00ff) << 8);
-    let m01_odd = ((mc0 >> 8) & 0x00ff) | (mc1 & 0xff00);
-    let m23_odd = ((mc2 >> 8) & 0x00ff) | (mc3 & 0xff00);
-
-    let word5 = (m01_even & 0xffff) | ((m23_even & 0xffff) << 16);
-    let word6 = m01_odd | (m23_odd << 16);
-    let word7 = (m01_even >> 16)
-        | (m23_even & 0xffff_0000)
-        | PTQ1_TAIL_U32[usize::from(original[24])]
-        | (PTQ1_TAIL_U32[usize::from(original[25])] << 8);
-
-    write_tile_pair_row(
-        pair_buf,
-        row_in_tile,
-        scale_bytes,
-        [
-            u64_lo_le_bytes(word0),
-            u64_lo_le_bytes(word1),
-            u64_lo_le_bytes(word2),
-            u64_lo_le_bytes(word3),
-            u64_lo_le_bytes(word4),
-            word5.to_le_bytes(),
-            word6.to_le_bytes(),
-            word7.to_le_bytes(),
-        ],
-    );
-    Ok(())
 }
 
+#[cfg(test)]
 #[inline]
 fn pack_ptq1_tile_into(original: &[u8], row_in_tile: usize, pair_buf: &mut [u8]) -> Result<()> {
-    let original: &[u8; 28] = original
-        .try_into()
-        .map_err(|_| invalid("invalid PTQ1 block length"))?;
-    if row_in_tile >= 32 {
-        return Err(invalid("invalid PTQ1 tile row index"));
-    }
-    let pair_buf: &mut [u8; 1152] = pair_buf
-        .try_into()
-        .map_err(|_| invalid("invalid HTP Q2 tile pair buffer length"))?;
-    pack_ptq1_block(original, row_in_tile, pair_buf)
+    let extent_msg = if original.len() == 28 {
+        "invalid HTP Q2 tile pair buffer length"
+    } else {
+        "invalid PTQ1 block length"
+    };
+    pack_ptq1_tile_neon(original, row_in_tile, pair_buf)
+        .map_err(|err| map_hexagon_pack_error(err, "invalid PTQ1 tile row index", extent_msg))
 }
 
 fn pack_ptq1_row_group(
@@ -3199,22 +3056,27 @@ fn pack_ptq1_row_group(
     group_rows: usize,
     tile_pairs: &mut [[u8; 1152]],
 ) -> Result<()> {
-    if group_rows > 32 {
-        return Err(invalid("invalid PTQ1 tile row index"));
+    if tile_pairs.len() != geometry.chunk_blocks {
+        return Err(invalid("invalid PTQ1 row chunk extent"));
     }
-    for row_in_tile in 0..group_rows {
-        let local_row = group_row_start + row_in_tile;
-        let row_block_base =
-            (geometry.row_start + local_row) * geometry.total_blocks + geometry.block_start;
-        let row_slice = tensor_data
-            .get(row_block_base * 28..(row_block_base + geometry.chunk_blocks) * 28)
-            .ok_or_else(|| invalid("invalid PTQ1 row chunk extent"))?;
-        let row_blocks = row_slice.as_chunks::<28>().0;
-        for (original, pair_buf) in row_blocks.iter().zip(tile_pairs.iter_mut()) {
-            pack_ptq1_tile_into(original, row_in_tile, pair_buf)?;
-        }
-    }
-    Ok(())
+    pack_ptq1_row_group_neon(
+        tensor_data,
+        HexagonRowGroupGeometry {
+            total_blocks: geometry.total_blocks,
+            row_start: geometry.row_start,
+            group_row_start,
+            group_rows,
+            block_start: geometry.block_start,
+        },
+        tile_pairs,
+    )
+    .map_err(|err| {
+        map_hexagon_pack_error(
+            err,
+            "invalid PTQ1 tile row index",
+            "invalid PTQ1 row chunk extent",
+        )
+    })
 }
 
 fn pack_pq2_row_group(
@@ -3224,34 +3086,27 @@ fn pack_pq2_row_group(
     group_rows: usize,
     tile_pairs: &mut [[u8; 1152]],
 ) -> Result<()> {
-    if group_rows > 32 {
-        return Err(invalid("invalid PQ2 tile row index"));
+    if tile_pairs.len() != geometry.chunk_blocks {
+        return Err(invalid("invalid PQ2 row chunk extent"));
     }
-    for row_in_tile in 0..group_rows {
-        let local_row = group_row_start + row_in_tile;
-        let row_block_base =
-            (geometry.row_start + local_row) * geometry.total_blocks + geometry.block_start;
-        let row_slice = tensor_data
-            .get(row_block_base * 34..(row_block_base + geometry.chunk_blocks) * 34)
-            .ok_or_else(|| invalid("invalid PQ2 row chunk extent"))?;
-        let row_blocks = row_slice.as_chunks::<34>().0;
-        for (original, pair_buf) in row_blocks.iter().zip(tile_pairs.iter_mut()) {
-            let scale_bytes = [original[0], original[1]];
-            if (u16::from_le_bytes(scale_bytes) & 0x7c00) == 0x7c00 {
-                return Err(invalid("nonfinite Hexagon Q2 scale"));
-            }
-            let codes = original[2..]
-                .first_chunk::<32>()
-                .ok_or_else(|| invalid("invalid PQ2 block length"))?;
-            write_tile_pair_row(
-                pair_buf,
-                row_in_tile,
-                scale_bytes,
-                hexagon_native_rpc::pq2_vrmpy_planes(codes),
-            );
-        }
-    }
-    Ok(())
+    pack_pq2_row_group_neon(
+        tensor_data,
+        HexagonRowGroupGeometry {
+            total_blocks: geometry.total_blocks,
+            row_start: geometry.row_start,
+            group_row_start,
+            group_rows,
+            block_start: geometry.block_start,
+        },
+        tile_pairs,
+    )
+    .map_err(|err| {
+        map_hexagon_pack_error(
+            err,
+            "invalid PQ2 tile row index",
+            "invalid PQ2 row chunk extent",
+        )
+    })
 }
 
 fn pack_row_group(
@@ -8621,7 +8476,11 @@ mod tests {
 
     #[test]
     fn resident_host_weight_release_interoperates_with_prepared_matvec() -> Result<()> {
-        use bonsai_prism_runtime::{kernels::MatvecScratch, model::TensorBytes};
+        use bonsai_neon_dot::hexagon_pack::{
+    HexagonPackError, HexagonRowGroupGeometry, pack_pq2_row_group_neon, pack_ptq1_row_group_neon,
+    pack_ptq1_tile_neon,
+};
+use bonsai_prism_runtime::{kernels::MatvecScratch, model::TensorBytes};
 
         let limits = NativeQ2ProjectionLimits::new(128, 128, 256, Duration::from_secs(10))
             .map_err(|_| invalid("limits"))?

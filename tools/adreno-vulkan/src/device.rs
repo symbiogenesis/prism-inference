@@ -3550,10 +3550,7 @@ impl AdrenoVulkanDevice {
             return Err(Error::Vulkan(format!("begin_command_buffer: {err:?}")));
         }
 
-        let mut dst_access = vk::AccessFlags::SHADER_READ;
-        if !barrier_ranges.is_empty() {
-            dst_access |= vk::AccessFlags::SHADER_WRITE;
-        }
+        let dst_access = vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
         let mut last_pipeline: Option<PipelineId> = None;
         for (stage_idx, ((pipe_id, push_u32s, workgroups, barrier_before), &set)) in
             stages.zip(descriptor_sets).enumerate()

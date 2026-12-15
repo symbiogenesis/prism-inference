@@ -7566,6 +7566,282 @@ fn fused_ffn_gate_up_swiglu_grid_limits(
     checked_grid_limits(limits, grid).ok()
 }
 
+#[derive(Clone, Copy)]
+struct LoraDispatchPipelines {
+    f32_matvec: PipelineId,
+    f32_matvec_vec4: PipelineId,
+    f32_gemm_batched: PipelineId,
+    f32_gemm_batched_vec4: PipelineId,
+    f32_gemm_32tok_vec4: PipelineId,
+    f16_matvec: PipelineId,
+    f16_gemm_batched: PipelineId,
+    lora_b_accum: PipelineId,
+    lora_b_accum_batched: PipelineId,
+    lora_b_accum_f16: PipelineId,
+    lora_b_accum_batched_f16: PipelineId,
+    supports_32tok_gemm: bool,
+}
+
+impl LoraDispatchPipelines {
+    const fn from_executor(pipelines: &VulkanLayerPipelines, device: &AdrenoVulkanDevice) -> Self {
+        Self {
+            f32_matvec: pipelines.f32_matvec,
+            f32_matvec_vec4: pipelines.f32_matvec_vec4,
+            f32_gemm_batched: pipelines.f32_gemm_batched,
+            f32_gemm_batched_vec4: pipelines.f32_gemm_batched_vec4,
+            f32_gemm_32tok_vec4: pipelines.f32_gemm_32tok_vec4,
+            f16_matvec: pipelines.f16_matvec,
+            f16_gemm_batched: pipelines.f16_gemm_batched,
+            lora_b_accum: pipelines.lora_b_accum,
+            lora_b_accum_batched: pipelines.lora_b_accum_batched,
+            lora_b_accum_f16: pipelines.lora_b_accum_f16,
+            lora_b_accum_batched_f16: pipelines.lora_b_accum_batched_f16,
+            supports_32tok_gemm: supports_32tok_gemm(device),
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Records an F32 projection or F32 LoRA-A dispatch into any CommandBatchRecorder."
+)]
+fn push_f32_projection_to_batch(
+    batch: &mut CommandBatchRecorder,
+    limits: &crate::VulkanComputeLimits,
+    pipes: LoraDispatchPipelines,
+    weight_span: BufferSpan,
+    act_buf: BufferId,
+    out_buf: BufferId,
+    shape: [usize; 2],
+    tokens: usize,
+    barrier_before: bool,
+) -> Result<(), Error> {
+    let [cols, rows] = shape;
+    let cols_u32 = u32::try_from(cols)
+        .map_err(|_| Error::ResourceLimit("projection cols exceed u32".to_owned()))?;
+    let rows_u32 = u32::try_from(rows)
+        .map_err(|_| Error::ResourceLimit("projection rows exceed u32".to_owned()))?;
+    let tokens_u32 = u32::try_from(tokens)
+        .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
+    let (kind, tok_tiles_y) = select_f32_gemm_dispatch(
+        tokens,
+        cols,
+        weight_span.offset,
+        pipes.supports_32tok_gemm,
+    );
+    let pipe = match kind {
+        F32GemmKernel::MatvecScalar => pipes.f32_matvec,
+        F32GemmKernel::MatvecVec4 => pipes.f32_matvec_vec4,
+        F32GemmKernel::Gemm4Scalar => pipes.f32_gemm_batched,
+        F32GemmKernel::Gemm4Vec4 => pipes.f32_gemm_batched_vec4,
+        F32GemmKernel::Gemm32Vec4 => pipes.f32_gemm_32tok_vec4,
+    };
+    let push_2 = [cols_u32, rows_u32];
+    let push_3 = [cols_u32, rows_u32, tokens_u32];
+    let push = if tokens == 1 {
+        &push_2[..]
+    } else {
+        &push_3[..]
+    };
+    batch.push(
+        pipe,
+        &[
+            weight_span,
+            BufferSpan::whole(act_buf),
+            BufferSpan::whole(out_buf),
+        ],
+        push,
+        checked_grid_limits(limits, [rows_u32, tok_tiles_y, 1])?,
+        barrier_before,
+    );
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Records a LoRA A projection reading immutable src_buf into a disjoint rank buffer."
+)]
+fn push_linear_lora_a_to_batch(
+    batch: &mut CommandBatchRecorder,
+    limits: &crate::VulkanComputeLimits,
+    pipes: LoraDispatchPipelines,
+    src_buf: BufferId,
+    ranks_buf: BufferId,
+    lora: GpuLoraFactor,
+    tokens: usize,
+    barrier_before: bool,
+) -> Result<(), Error> {
+    if !lora.is_f16 {
+        return push_f32_projection_to_batch(
+            batch,
+            limits,
+            pipes,
+            lora.a_span,
+            src_buf,
+            ranks_buf,
+            [lora.in_features, lora.rank],
+            tokens,
+            barrier_before,
+        );
+    }
+    let in_u32 = u32::try_from(lora.in_features)
+        .map_err(|_| Error::ResourceLimit("LoRA in_features exceeds u32".to_owned()))?;
+    let rank_u32 = u32::try_from(lora.rank)
+        .map_err(|_| Error::ResourceLimit("LoRA rank exceeds u32".to_owned()))?;
+    let tokens_u32 = u32::try_from(tokens)
+        .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
+
+    // `src_buf` holds unrotated original activations across the whole projection group.
+    if tokens == 1 {
+        batch.push(
+            pipes.f16_matvec,
+            &[
+                lora.a_span,
+                BufferSpan::whole(src_buf),
+                BufferSpan::whole(ranks_buf),
+            ],
+            &[in_u32, rank_u32],
+            checked_grid_limits(limits, [rank_u32, 1, 1])?,
+            barrier_before,
+        );
+    } else {
+        let tok_tiles = tokens_u32.div_ceil(4);
+        batch.push(
+            pipes.f16_gemm_batched,
+            &[
+                lora.a_span,
+                BufferSpan::whole(src_buf),
+                BufferSpan::whole(ranks_buf),
+            ],
+            &[in_u32, rank_u32, tokens_u32],
+            checked_grid_limits(limits, [rank_u32, tok_tiles, 1])?,
+            barrier_before,
+        );
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Records a LoRA B accumulation from rank buffer into target out_buf."
+)]
+fn push_linear_lora_b_to_batch(
+    batch: &mut CommandBatchRecorder,
+    limits: &crate::VulkanComputeLimits,
+    pipes: LoraDispatchPipelines,
+    ranks_buf: BufferId,
+    out_buf: BufferId,
+    lora: GpuLoraFactor,
+    user_scale: f32,
+    tokens: usize,
+    barrier_before: bool,
+) -> Result<(), Error> {
+    let effective_scale = user_scale * lora.scaling;
+    if !effective_scale.is_finite() {
+        return Err(Error::InvalidInput(
+            "non-finite effective GPU LoRA scale".to_owned(),
+        ));
+    }
+    let out_u32 = u32::try_from(lora.out_features)
+        .map_err(|_| Error::ResourceLimit("LoRA out_features exceeds u32".to_owned()))?;
+    let rank_u32 = u32::try_from(lora.rank)
+        .map_err(|_| Error::ResourceLimit("LoRA rank exceeds u32".to_owned()))?;
+    let tokens_u32 = u32::try_from(tokens)
+        .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
+    let grid_x = if lora.is_f16 {
+        out_u32.div_ceil(2).div_ceil(WORKGROUP_X)
+    } else {
+        out_u32.div_ceil(WORKGROUP_X)
+    };
+
+    if tokens == 1 {
+        let pipe = if lora.is_f16 {
+            pipes.lora_b_accum_f16
+        } else {
+            pipes.lora_b_accum
+        };
+        batch.push(
+            pipe,
+            &[
+                lora.b_span,
+                BufferSpan::whole(ranks_buf),
+                BufferSpan::whole(out_buf),
+            ],
+            &[out_u32, rank_u32, effective_scale.to_bits()],
+            checked_grid_limits(limits, [grid_x, 1, 1])?,
+            barrier_before,
+        );
+    } else {
+        let tok_tiles = tokens_u32.div_ceil(4);
+        let pipe = if lora.is_f16 {
+            pipes.lora_b_accum_batched_f16
+        } else {
+            pipes.lora_b_accum_batched
+        };
+        batch.push(
+            pipe,
+            &[
+                lora.b_span,
+                BufferSpan::whole(ranks_buf),
+                BufferSpan::whole(out_buf),
+            ],
+            &[out_u32, rank_u32, tokens_u32, effective_scale.to_bits()],
+            checked_grid_limits(limits, [grid_x, tok_tiles, 1])?,
+            barrier_before,
+        );
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Schedules non-blocking LoRA A dispatches across disjoint rank buffers followed by concurrent LoRA B accumulations."
+)]
+fn record_projection_group_adapters_to_batch(
+    batch: &mut CommandBatchRecorder,
+    limits: &crate::VulkanComputeLimits,
+    pipes: LoraDispatchPipelines,
+    src_buf: BufferId,
+    rank_bufs: [BufferId; 4],
+    targets: &[(GpuMatrixWeight, BufferId)],
+    scale: f32,
+    tokens: usize,
+) -> Result<(), Error> {
+    with_active_lora_targets(targets, |active| {
+        if active.is_empty() {
+            return Ok(());
+        }
+        for (chunk_idx, chunk) in active.chunks(rank_bufs.len()).enumerate() {
+            for (idx, &(lora, _)) in chunk.iter().enumerate() {
+                push_linear_lora_a_to_batch(
+                    batch,
+                    limits,
+                    pipes,
+                    src_buf,
+                    rank_bufs[idx],
+                    lora,
+                    tokens,
+                    idx == 0 && chunk_idx > 0,
+                )?;
+            }
+            for (idx, &(lora, out_buf)) in chunk.iter().enumerate() {
+                push_linear_lora_b_to_batch(
+                    batch,
+                    limits,
+                    pipes,
+                    rank_bufs[idx],
+                    out_buf,
+                    lora,
+                    scale,
+                    tokens,
+                    idx == 0,
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Packs f32 activations to padded f16 B layout for CoopMat without owning executor state."
@@ -7908,33 +8184,17 @@ impl VulkanBatchedGraphExecutor {
             self.scratch.lora_ranks_staging[1],
             self.scratch.lora_ranks_staging[2],
         ];
-        with_active_lora_targets(targets, |active| {
-            if active.is_empty() {
-                return Ok(());
-            }
-            for (chunk_idx, chunk) in active.chunks(rank_bufs.len()).enumerate() {
-                for (idx, &(lora, _)) in chunk.iter().enumerate() {
-                    self.record_linear_lora_a_tokens(
-                        src_buf,
-                        rank_bufs[idx],
-                        lora,
-                        tokens,
-                        idx == 0 && chunk_idx > 0,
-                    )?;
-                }
-                for (idx, &(lora, out_buf)) in chunk.iter().enumerate() {
-                    self.record_linear_lora_b_tokens(
-                        rank_bufs[idx],
-                        out_buf,
-                        lora,
-                        scale,
-                        tokens,
-                        idx == 0,
-                    )?;
-                }
-            }
-            Ok(())
-        })
+        let pipes = LoraDispatchPipelines::from_executor(&self.pipelines, &self.device);
+        record_projection_group_adapters_to_batch(
+            &mut self.batch_recorder,
+            &self.device.capabilities().compute_limits,
+            pipes,
+            src_buf,
+            rank_bufs,
+            targets,
+            scale,
+            tokens,
+        )
     }
 
     fn push_f32_projection_dispatch(
@@ -7946,166 +8206,18 @@ impl VulkanBatchedGraphExecutor {
         tokens: usize,
         barrier_before: bool,
     ) -> Result<(), Error> {
-        let [cols, rows] = shape;
-        let cols_u32 = u32::try_from(cols)
-            .map_err(|_| Error::ResourceLimit("projection cols exceed u32".to_owned()))?;
-        let rows_u32 = u32::try_from(rows)
-            .map_err(|_| Error::ResourceLimit("projection rows exceed u32".to_owned()))?;
-        let tokens_u32 = u32::try_from(tokens)
-            .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
-        let (kind, tok_tiles_y) = select_f32_gemm_dispatch(
+        let pipes = LoraDispatchPipelines::from_executor(&self.pipelines, &self.device);
+        push_f32_projection_to_batch(
+            &mut self.batch_recorder,
+            &self.device.capabilities().compute_limits,
+            pipes,
+            weight_span,
+            act_buf,
+            out_buf,
+            shape,
             tokens,
-            cols,
-            weight_span.offset,
-            supports_32tok_gemm(&self.device),
-        );
-        let pipe = match kind {
-            F32GemmKernel::MatvecScalar => self.pipelines.f32_matvec,
-            F32GemmKernel::MatvecVec4 => self.pipelines.f32_matvec_vec4,
-            F32GemmKernel::Gemm4Scalar => self.pipelines.f32_gemm_batched,
-            F32GemmKernel::Gemm4Vec4 => self.pipelines.f32_gemm_batched_vec4,
-            F32GemmKernel::Gemm32Vec4 => self.pipelines.f32_gemm_32tok_vec4,
-        };
-        let push_2 = [cols_u32, rows_u32];
-        let push_3 = [cols_u32, rows_u32, tokens_u32];
-        let push = if tokens == 1 {
-            &push_2[..]
-        } else {
-            &push_3[..]
-        };
-        self.batch_recorder.push(
-            pipe,
-            &[
-                weight_span,
-                BufferSpan::whole(act_buf),
-                BufferSpan::whole(out_buf),
-            ],
-            push,
-            checked_grid(&self.device, [rows_u32, tok_tiles_y, 1])?,
             barrier_before,
-        );
-        Ok(())
-    }
-
-    fn record_linear_lora_a_tokens(
-        &mut self,
-        src_buf: BufferId,
-        ranks_buf: BufferId,
-        lora: GpuLoraFactor,
-        tokens: usize,
-        barrier_before: bool,
-    ) -> Result<(), Error> {
-        if !lora.is_f16 {
-            return self.push_f32_projection_dispatch(
-                lora.a_span,
-                src_buf,
-                ranks_buf,
-                [lora.in_features, lora.rank],
-                tokens,
-                barrier_before,
-            );
-        }
-        let in_u32 = u32::try_from(lora.in_features)
-            .map_err(|_| Error::ResourceLimit("LoRA in_features exceeds u32".to_owned()))?;
-        let rank_u32 = u32::try_from(lora.rank)
-            .map_err(|_| Error::ResourceLimit("LoRA rank exceeds u32".to_owned()))?;
-        let tokens_u32 = u32::try_from(tokens)
-            .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
-
-        // `src_buf` holds unrotated original activations across the whole projection group.
-        if tokens == 1 {
-            self.batch_recorder.push(
-                self.pipelines.f16_matvec,
-                &[
-                    lora.a_span,
-                    BufferSpan::whole(src_buf),
-                    BufferSpan::whole(ranks_buf),
-                ],
-                &[in_u32, rank_u32],
-                checked_grid(&self.device, [rank_u32, 1, 1])?,
-                barrier_before,
-            );
-        } else {
-            let tok_tiles = tokens_u32.div_ceil(4);
-            self.batch_recorder.push(
-                self.pipelines.f16_gemm_batched,
-                &[
-                    lora.a_span,
-                    BufferSpan::whole(src_buf),
-                    BufferSpan::whole(ranks_buf),
-                ],
-                &[in_u32, rank_u32, tokens_u32],
-                checked_grid(&self.device, [rank_u32, tok_tiles, 1])?,
-                barrier_before,
-            );
-        }
-        Ok(())
-    }
-
-    fn record_linear_lora_b_tokens(
-        &mut self,
-        ranks_buf: BufferId,
-        out_buf: BufferId,
-        lora: GpuLoraFactor,
-        user_scale: f32,
-        tokens: usize,
-        barrier_before: bool,
-    ) -> Result<(), Error> {
-        let effective_scale = user_scale * lora.scaling;
-        if !effective_scale.is_finite() {
-            return Err(Error::InvalidInput(
-                "non-finite effective GPU LoRA scale".to_owned(),
-            ));
-        }
-        let out_u32 = u32::try_from(lora.out_features)
-            .map_err(|_| Error::ResourceLimit("LoRA out_features exceeds u32".to_owned()))?;
-        let rank_u32 = u32::try_from(lora.rank)
-            .map_err(|_| Error::ResourceLimit("LoRA rank exceeds u32".to_owned()))?;
-        let tokens_u32 = u32::try_from(tokens)
-            .map_err(|_| Error::ResourceLimit("tokens exceed u32".to_owned()))?;
-        let grid_x = if lora.is_f16 {
-            out_u32.div_ceil(2).div_ceil(WORKGROUP_X)
-        } else {
-            out_u32.div_ceil(WORKGROUP_X)
-        };
-
-        if tokens == 1 {
-            let pipe = if lora.is_f16 {
-                self.pipelines.lora_b_accum_f16
-            } else {
-                self.pipelines.lora_b_accum
-            };
-            self.batch_recorder.push(
-                pipe,
-                &[
-                    lora.b_span,
-                    BufferSpan::whole(ranks_buf),
-                    BufferSpan::whole(out_buf),
-                ],
-                &[out_u32, rank_u32, effective_scale.to_bits()],
-                checked_grid(&self.device, [grid_x, 1, 1])?,
-                barrier_before,
-            );
-        } else {
-            let tok_tiles = tokens_u32.div_ceil(4);
-            let pipe = if lora.is_f16 {
-                self.pipelines.lora_b_accum_batched_f16
-            } else {
-                self.pipelines.lora_b_accum_batched
-            };
-            self.batch_recorder.push(
-                pipe,
-                &[
-                    lora.b_span,
-                    BufferSpan::whole(ranks_buf),
-                    BufferSpan::whole(out_buf),
-                ],
-                &[out_u32, rank_u32, tokens_u32, effective_scale.to_bits()],
-                checked_grid(&self.device, [grid_x, tok_tiles, 1])?,
-                barrier_before,
-            );
-        }
-        Ok(())
+        )
     }
 
     fn can_fuse_hadamard_1024(

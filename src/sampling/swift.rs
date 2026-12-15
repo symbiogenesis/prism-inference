@@ -8,6 +8,7 @@ use super::{
         top_k_finite_logits, top_k_logits,
     },
 };
+use crate::kernels::{MAX_ROW_WORKERS, RowParallelism};
 use crate::{Result, invalid};
 #[cfg(all(
     feature = "experimental-neon",
@@ -18,6 +19,8 @@ use crate::{Result, invalid};
 ))]
 use fearless_simd::{Neon, f32x4, prelude::*, u32x4};
 use std::collections::BTreeSet;
+
+const PARALLEL_SCAN_MIN_LOGITS: usize = 16_384;
 
 /// Delimiter sequences resolved from the verified Swift vocabulary for [`ReasoningBudget`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,7 +225,7 @@ fn vector_exp_neg_x4(neon: Neon, neg_abs: f32x4<Neon>) -> f32x4<Neon> {
     target_env = "msvc",
     target_feature = "neon"
 ))]
-fn log_sum_exp_neon(neon: Neon, logits: &[f32], max_logit: f32) -> f64 {
+fn sum_exp_neon(neon: Neon, logits: &[f32], max_logit: f32) -> f64 {
     let max_vec = f32x4::splat(neon, max_logit);
     let max_f64 = f64::from(max_logit);
     let (chunks4, tail) = logits.as_chunks::<4>();
@@ -246,10 +249,10 @@ fn log_sum_exp_neon(neon: Neon, logits: &[f32], max_logit: f32) -> f64 {
     for &logit in tail {
         sum_exp += (f64::from(logit) - max_f64).exp();
     }
-    max_f64 + sum_exp.ln()
+    sum_exp
 }
 
-fn log_sum_exp(logits: &[f32], max_logit: f32) -> f64 {
+fn sum_exp_chunk(logits: &[f32], max_logit: f32) -> f64 {
     #[cfg(all(
         feature = "experimental-neon",
         target_arch = "aarch64",
@@ -258,7 +261,7 @@ fn log_sum_exp(logits: &[f32], max_logit: f32) -> f64 {
         target_feature = "neon"
     ))]
     if let Some(neon) = fearless_simd::Level::baseline().as_neon() {
-        return log_sum_exp_neon(neon, logits, max_logit);
+        return sum_exp_neon(neon, logits, max_logit);
     }
 
     let max_f64 = f64::from(max_logit);
@@ -266,7 +269,385 @@ fn log_sum_exp(logits: &[f32], max_logit: f32) -> f64 {
     for &logit in logits {
         sum_exp += (f64::from(logit) - max_f64).exp();
     }
-    max_f64 + sum_exp.ln()
+    sum_exp
+}
+
+fn log_sum_exp(logits: &[f32], max_logit: f32) -> f64 {
+    f64::from(max_logit) + sum_exp_chunk(logits, max_logit).ln()
+}
+
+pub(crate) fn log_sum_exp_with_parallelism(
+    logits: &[f32],
+    max_logit: f32,
+    parallelism: &RowParallelism,
+) -> Result<f64> {
+    let workers = parallelism.workers().min(MAX_ROW_WORKERS);
+    if workers <= 1 || logits.len() < PARALLEL_SCAN_MIN_LOGITS {
+        return Ok(log_sum_exp(logits, max_logit));
+    }
+    let chunk_len = logits.len().div_ceil(workers).div_ceil(1024) * 1024;
+    let chunk_count = logits.len().div_ceil(chunk_len);
+    if chunk_count <= 1 {
+        return Ok(log_sum_exp(logits, max_logit));
+    }
+    let mut partial_sums = [0.0_f64; MAX_ROW_WORKERS];
+    parallelism.update_chunks(&mut partial_sums[..chunk_count], 1, |chunk_idx, slot| {
+        let start = chunk_idx * chunk_len;
+        let end = (start + chunk_len).min(logits.len());
+        slot[0] = sum_exp_chunk(&logits[start..end], max_logit);
+        Ok(())
+    })?;
+    let mut total_sum = 0.0_f64;
+    for &sum in &partial_sums[..chunk_count] {
+        total_sum += sum;
+    }
+    Ok(f64::from(max_logit) + total_sum.ln())
+}
+
+fn greedy_argmax_chunk<const VALIDATE: bool>(
+    chunk: &[f32],
+    base_index: usize,
+) -> Result<(usize, f32)> {
+    let mut best = 0_usize;
+    let mut maximum = chunk[0];
+    if VALIDATE && !maximum.is_finite() {
+        return Err(invalid("greedy sampling requires nonempty finite logits"));
+    }
+    let (blocks, remainder) = chunk.as_chunks::<64>();
+    for (block_index, block) in blocks.iter().enumerate() {
+        let mut lanes = super::selection::candidate_lane_mask64::<VALIDATE>(block, maximum);
+        let block_base = block_index * 64;
+        while lanes != 0 {
+            let offset = usize::try_from(lanes.trailing_zeros())?;
+            lanes &= lanes - 1;
+            let value = block[offset];
+            if VALIDATE && !value.is_finite() {
+                return Err(invalid("greedy sampling requires nonempty finite logits"));
+            }
+            if value > maximum {
+                best = block_base + offset;
+                maximum = value;
+            }
+        }
+    }
+    let tail_base = blocks.len() * 64;
+    for (offset, &value) in remainder.iter().enumerate() {
+        if VALIDATE && !value.is_finite() {
+            return Err(invalid("greedy sampling requires nonempty finite logits"));
+        }
+        if value > maximum {
+            best = tail_base + offset;
+            maximum = value;
+        }
+    }
+    Ok((base_index + best, maximum))
+}
+
+pub(crate) fn greedy_argmax_with_parallelism<const VALIDATE: bool>(
+    logits: &[f32],
+    parallelism: &RowParallelism,
+) -> Result<u32> {
+    if logits.is_empty() || logits.len() > 1_048_576 {
+        return Err(invalid("greedy sampling requires nonempty finite logits"));
+    }
+    let workers = parallelism.workers().min(MAX_ROW_WORKERS);
+    if workers <= 1 || logits.len() < PARALLEL_SCAN_MIN_LOGITS {
+        let (best, _) = greedy_argmax_chunk::<VALIDATE>(logits, 0)?;
+        return u32::try_from(best).map_err(Into::into);
+    }
+    let chunk_len = logits.len().div_ceil(workers).div_ceil(64) * 64;
+    let chunk_count = logits.len().div_ceil(chunk_len);
+    if chunk_count <= 1 {
+        let (best, _) = greedy_argmax_chunk::<VALIDATE>(logits, 0)?;
+        return u32::try_from(best).map_err(Into::into);
+    }
+    let mut slots = [(0_usize, f32::NEG_INFINITY); MAX_ROW_WORKERS];
+    parallelism.update_chunks(&mut slots[..chunk_count], 1, |chunk_idx, slot| {
+        let start = chunk_idx * chunk_len;
+        let end = (start + chunk_len).min(logits.len());
+        slot[0] = greedy_argmax_chunk::<VALIDATE>(&logits[start..end], start)?;
+        Ok(())
+    })?;
+    let (mut best_id, mut best_val) = slots[0];
+    for &(id, val) in &slots[1..chunk_count] {
+        if val > best_val {
+            best_id = id;
+            best_val = val;
+        }
+    }
+    u32::try_from(best_id).map_err(Into::into)
+}
+
+#[derive(Default)]
+struct TopKChunkState {
+    heap: Vec<Candidate>,
+    heap_min: f32,
+}
+
+fn make_top_k_heap(data: &mut [Candidate]) {
+    let keep = data.len();
+    if keep > 1 {
+        for parent in (0..=(keep - 2) / 2).rev() {
+            let value = data[parent];
+            adjust_heap(data, parent, keep, value);
+        }
+    }
+}
+
+fn sort_top_k_heap(data: &mut [Candidate]) {
+    for end in (1..data.len()).rev() {
+        let value = data[end];
+        data[end] = data[0];
+        adjust_heap(data, 0, end, value);
+    }
+}
+
+fn adjust_heap(data: &mut [Candidate], mut hole: usize, length: usize, value: Candidate) {
+    let top = hole;
+    let mut child = hole;
+    while child < (length - 1) / 2 {
+        child = 2 * (child + 1);
+        if data[child].logit > data[child - 1].logit {
+            child -= 1;
+        }
+        data[hole] = data[child];
+        hole = child;
+    }
+    if length.is_multiple_of(2) && child == (length - 2) / 2 {
+        child = 2 * (child + 1);
+        data[hole] = data[child - 1];
+        hole = child - 1;
+    }
+    while hole > top {
+        let parent = (hole - 1) / 2;
+        if data[parent].logit.partial_cmp(&value.logit) != Some(std::cmp::Ordering::Greater) {
+            break;
+        }
+        data[hole] = data[parent];
+        hole = parent;
+    }
+    data[hole] = value;
+}
+
+fn adjusted_logit_at(
+    raw_logit: f32,
+    token_idx: usize,
+    chunk_adjusted: &[(usize, f32)],
+    adjustment_index: &mut usize,
+) -> f32 {
+    while *adjustment_index < chunk_adjusted.len()
+        && chunk_adjusted[*adjustment_index].0 < token_idx
+    {
+        *adjustment_index += 1;
+    }
+    if *adjustment_index < chunk_adjusted.len()
+        && chunk_adjusted[*adjustment_index].0 == token_idx
+    {
+        let adj = chunk_adjusted[*adjustment_index].1;
+        *adjustment_index += 1;
+        adj
+    } else {
+        raw_logit
+    }
+}
+
+fn init_chunk_top_k_heap<const VALIDATE: bool>(
+    chunk_logits: &[f32],
+    base_token: usize,
+    init_len: usize,
+    chunk_adjusted: &[(usize, f32)],
+    heap: &mut Vec<Candidate>,
+) -> Result<usize> {
+    heap.clear();
+    heap.try_reserve_exact(init_len)?;
+    let mut adjustment_index = 0_usize;
+    for (offset, &raw_logit) in chunk_logits[..init_len].iter().enumerate() {
+        if VALIDATE && !raw_logit.is_finite() {
+            heap.clear();
+            return Err(invalid(
+                "Swift sampling requires the complete finite pinned vocabulary",
+            ));
+        }
+        let token_idx = base_token + offset;
+        let logit = adjusted_logit_at(raw_logit, token_idx, chunk_adjusted, &mut adjustment_index);
+        heap.push(Candidate {
+            id: i32::try_from(token_idx)?,
+            logit,
+            probability: 0.0,
+        });
+    }
+    Ok(adjustment_index)
+}
+
+fn scan_top_k_chunk<const VALIDATE: bool>(
+    chunk_logits: &[f32],
+    base_token: usize,
+    keep: usize,
+    chunk_adjusted: &[(usize, f32)],
+    state: &mut TopKChunkState,
+    sort_by_id: bool,
+) -> Result<()> {
+    let init_len = keep.min(chunk_logits.len());
+    let mut adjustment_index = init_chunk_top_k_heap::<VALIDATE>(
+        chunk_logits,
+        base_token,
+        init_len,
+        chunk_adjusted,
+        &mut state.heap,
+    )?;
+    if chunk_logits.len() <= keep {
+        state.heap_min = f32::NEG_INFINITY;
+        if !sort_by_id {
+            make_top_k_heap(&mut state.heap);
+        }
+        return Ok(());
+    }
+    make_top_k_heap(&mut state.heap);
+    let (blocks, remainder) = chunk_logits[keep..].as_chunks::<64>();
+    for (block_index, block) in blocks.iter().enumerate() {
+        let global_base = base_token + keep + block_index * 64;
+        let mut lanes =
+            super::selection::candidate_lane_mask64::<VALIDATE>(block, state.heap[0].logit);
+        let first_adjustment = adjustment_index;
+        while adjustment_index < chunk_adjusted.len()
+            && chunk_adjusted[adjustment_index].0 < global_base + 64
+        {
+            lanes |= 1_u64 << (chunk_adjusted[adjustment_index].0 - global_base);
+            adjustment_index += 1;
+        }
+        let mut block_adj_idx = 0_usize;
+        let block_adjustments = &chunk_adjusted[first_adjustment..adjustment_index];
+        while lanes != 0 {
+            let offset = usize::try_from(lanes.trailing_zeros())?;
+            lanes &= lanes - 1;
+            let raw_logit = block[offset];
+            if VALIDATE && !raw_logit.is_finite() {
+                state.heap.clear();
+                return Err(invalid(
+                    "Swift sampling requires the complete finite pinned vocabulary",
+                ));
+            }
+            let token_idx = global_base + offset;
+            let logit =
+                adjusted_logit_at(raw_logit, token_idx, block_adjustments, &mut block_adj_idx);
+            if logit > state.heap[0].logit {
+                let value = Candidate {
+                    id: i32::try_from(token_idx)?,
+                    logit,
+                    probability: 0.0,
+                };
+                adjust_heap(&mut state.heap, 0, keep, value);
+            }
+        }
+    }
+    let tail_base = base_token + keep + blocks.len() * 64;
+    for (offset, &raw_logit) in remainder.iter().enumerate() {
+        if VALIDATE && !raw_logit.is_finite() {
+            state.heap.clear();
+            return Err(invalid(
+                "Swift sampling requires the complete finite pinned vocabulary",
+            ));
+        }
+        let token_idx = tail_base + offset;
+        let logit = adjusted_logit_at(raw_logit, token_idx, chunk_adjusted, &mut adjustment_index);
+        if logit > state.heap[0].logit {
+            let value = Candidate {
+                id: i32::try_from(token_idx)?,
+                logit,
+                probability: 0.0,
+            };
+            adjust_heap(&mut state.heap, 0, keep, value);
+        }
+    }
+    state.heap_min = state.heap[0].logit;
+    if sort_by_id {
+        state.heap.sort_unstable_by_key(|candidate| candidate.id);
+    }
+    Ok(())
+}
+
+pub(crate) fn select_top_k_with_parallelism<const VALIDATE: bool>(
+    logits: &[f32],
+    keep: usize,
+    adjusted: &[(usize, f32)],
+    backing: &mut Vec<Candidate>,
+    parallelism: &RowParallelism,
+) -> Result<()> {
+    if keep == 0 || keep > 128 || keep > logits.len() || logits.len() > 1_048_576 {
+        backing.clear();
+        return Err(invalid("bounded logit top-k extent is invalid"));
+    }
+    let workers = parallelism.workers().min(MAX_ROW_WORKERS);
+    if workers <= 1 || logits.len() < PARALLEL_SCAN_MIN_LOGITS {
+        return if adjusted.is_empty() {
+            if VALIDATE {
+                top_k_logits(logits, keep, backing)
+            } else {
+                top_k_finite_logits(FiniteLogits::from_validated(logits)?, keep, backing)
+            }
+        } else {
+            top_k_adjusted_logits::<VALIDATE>(logits, keep, adjusted, backing)
+        };
+    }
+    let chunk_len = logits.len().div_ceil(workers).div_ceil(64) * 64;
+    let chunk_count = logits.len().div_ceil(chunk_len);
+    if chunk_count <= 1 {
+        return top_k_adjusted_logits::<VALIDATE>(logits, keep, adjusted, backing);
+    }
+    let mut states: [TopKChunkState; MAX_ROW_WORKERS] =
+        std::array::from_fn(|_| TopKChunkState::default());
+    let dispatch_result =
+        parallelism.update_chunks(&mut states[..chunk_count], 1, |chunk_idx, slot| {
+            let start = chunk_idx * chunk_len;
+            let end = (start + chunk_len).min(logits.len());
+            let adj_lo = adjusted.partition_point(|&(id, _)| id < start);
+            let adj_hi = adj_lo + adjusted[adj_lo..].partition_point(|&(id, _)| id < end);
+            scan_top_k_chunk::<VALIDATE>(
+                &logits[start..end],
+                start,
+                keep,
+                &adjusted[adj_lo..adj_hi],
+                &mut slot[0],
+                chunk_idx > 0,
+            )
+        });
+    if let Err(error) = dispatch_result {
+        backing.clear();
+        return Err(error);
+    }
+    backing.clear();
+    backing.try_reserve_exact(keep)?;
+    backing.extend_from_slice(&states[0].heap);
+    let h0_initial_min = backing[0].logit;
+    let mut any_later_exceeded_h0 = false;
+    let mut max_evicted = f32::NEG_INFINITY;
+    for state in &states[..chunk_count] {
+        max_evicted = max_evicted.max(state.heap_min);
+    }
+    for state in &states[1..chunk_count] {
+        for &candidate in &state.heap {
+            if candidate.logit > h0_initial_min {
+                any_later_exceeded_h0 = true;
+            }
+            if candidate.logit > backing[0].logit {
+                max_evicted = max_evicted.max(backing[0].logit);
+                adjust_heap(backing, 0, keep, candidate);
+            } else {
+                max_evicted = max_evicted.max(candidate.logit);
+            }
+        }
+    }
+    sort_top_k_heap(backing);
+    if keep > 1 && any_later_exceeded_h0 {
+        let final_cutoff = backing[keep - 1].logit;
+        let has_internal_tie = backing.windows(2).any(|pair| {
+            pair[0].logit.partial_cmp(&pair[1].logit) == Some(std::cmp::Ordering::Equal)
+        });
+        if has_internal_tie || max_evicted >= final_cutoff {
+            return top_k_adjusted_logits::<VALIDATE>(logits, keep, adjusted, backing);
+        }
+    }
+    Ok(())
 }
 
 fn compute_token_confidence<const VALIDATE: bool>(
@@ -274,37 +655,26 @@ fn compute_token_confidence<const VALIDATE: bool>(
     chosen: u32,
     top_k: usize,
     confidence_buffer: &mut Vec<Candidate>,
+    parallelism: &RowParallelism,
 ) -> Result<TokenConfidence> {
     let max_logit = if top_k > 0 {
-        if VALIDATE {
-            top_k_logits(logits, top_k, confidence_buffer)?;
-        } else {
-            top_k_finite_logits(
-                FiniteLogits::from_validated(logits)?,
-                top_k,
-                confidence_buffer,
-            )?;
-        }
+        select_top_k_with_parallelism::<VALIDATE>(
+            logits,
+            top_k,
+            &[],
+            confidence_buffer,
+            parallelism,
+        )?;
         confidence_buffer
             .first()
             .map_or(f32::NEG_INFINITY, |c| c.logit)
     } else {
         confidence_buffer.clear();
-        let mut max_val = f32::NEG_INFINITY;
-        for &logit in logits {
-            if VALIDATE && !logit.is_finite() {
-                return Err(invalid(
-                    "Swift sampling requires the complete finite pinned vocabulary",
-                ));
-            }
-            if logit > max_val {
-                max_val = logit;
-            }
-        }
-        max_val
+        let best_id = greedy_argmax_with_parallelism::<VALIDATE>(logits, parallelism)?;
+        logits[usize::try_from(best_id)?]
     };
 
-    let log_z = log_sum_exp(logits, max_logit);
+    let log_z = log_sum_exp_with_parallelism(logits, max_logit, parallelism)?;
     let chosen_idx = usize::try_from(chosen)?;
     let chosen_logit = *logits
         .get(chosen_idx)
@@ -349,6 +719,7 @@ pub struct SwiftSampler {
     rep_scratch: Vec<(i32, usize)>,
     adjusted_scratch: Vec<(usize, f32)>,
     last_confidence: Option<TokenConfidence>,
+    row_parallelism: RowParallelism,
 }
 
 impl Clone for SwiftSampler {
@@ -368,6 +739,7 @@ impl Clone for SwiftSampler {
             rep_scratch: Vec::new(),
             adjusted_scratch: Vec::new(),
             last_confidence: None,
+            row_parallelism: self.row_parallelism.clone(),
         }
     }
 }
@@ -407,7 +779,20 @@ impl SwiftSampler {
             rep_scratch: Vec::new(),
             adjusted_scratch: Vec::new(),
             last_confidence: None,
+            row_parallelism: RowParallelism::default(),
         })
+    }
+
+    /// Binds a [`RowParallelism`] worker pool for parallel vocabulary scanning.
+    pub fn set_row_parallelism(&mut self, parallelism: RowParallelism) {
+        self.row_parallelism = parallelism;
+    }
+
+    /// Returns a copy of this sampler configured with `parallelism` for vocabulary scans.
+    #[must_use]
+    pub fn with_row_parallelism(mut self, parallelism: RowParallelism) -> Self {
+        self.row_parallelism = parallelism;
+        self
     }
 
     /// Creates a configured sampler with an explicit reproducible native seed.
@@ -711,12 +1096,15 @@ impl SwiftSampler {
             self.backing = candidates.into_backing();
             selected?
         } else if self.config.is_canonical_default_sampling() {
+            let parallelism = self.row_parallelism.clone();
             self.sample_selected(|backing| {
-                if VALIDATE {
-                    top_k_logits(logits, Self::TOP_K, backing)
-                } else {
-                    top_k_finite_logits(FiniteLogits::from_validated(logits)?, Self::TOP_K, backing)
-                }
+                select_top_k_with_parallelism::<VALIDATE>(
+                    logits,
+                    Self::TOP_K,
+                    &[],
+                    backing,
+                    &parallelism,
+                )
             })?
         } else {
             self.sample_custom::<VALIDATE>(logits)?
@@ -727,6 +1115,7 @@ impl SwiftSampler {
                 token,
                 usize::from(top_k_logprobs),
                 &mut self.confidence_backing,
+                &self.row_parallelism,
             )?;
             self.last_confidence = Some(confidence);
         }
@@ -818,7 +1207,13 @@ impl SwiftSampler {
         };
         let mut backing = std::mem::take(&mut self.backing);
         let selection = if (1..=128).contains(&keep) {
-            top_k_adjusted_logits::<VALIDATE>(logits, keep, adjusted, &mut backing)
+            select_top_k_with_parallelism::<VALIDATE>(
+                logits,
+                keep,
+                adjusted,
+                &mut backing,
+                &self.row_parallelism,
+            )
         } else {
             select_wide_logits::<VALIDATE>(logits, keep, adjusted, &mut backing)
         };
@@ -2106,7 +2501,13 @@ mod tests {
         ] {
             for top_k in [0_usize, 1, 5, 20] {
                 let (ref_lp, ref_top) = scalar_ref(logits, chosen, top_k)?;
-                let got = super::compute_token_confidence::<true>(logits, chosen, top_k, &mut buf)?;
+                let got = super::compute_token_confidence::<true>(
+                    logits,
+                    chosen,
+                    top_k,
+                    &mut buf,
+                    &super::RowParallelism::default(),
+                )?;
                 assert!(
                     (got.logprob - ref_lp).abs() <= 1e-5,
                     "logprob diff={} for top_k={top_k}",
@@ -2126,8 +2527,241 @@ mod tests {
 
         let mut bad = uniform;
         bad[vocab - 1] = f32::NAN;
-        assert!(super::compute_token_confidence::<true>(&bad, 0, 0, &mut buf).is_err());
-        assert!(super::compute_token_confidence::<true>(&bad, 0, 5, &mut buf).is_err());
+        assert!(
+            super::compute_token_confidence::<true>(
+                &bad,
+                0,
+                0,
+                &mut buf,
+                &super::RowParallelism::default()
+            )
+            .is_err()
+        );
+        assert!(
+            super::compute_token_confidence::<true>(
+                &bad,
+                0,
+                5,
+                &mut buf,
+                &super::RowParallelism::default()
+            )
+            .is_err()
+        );
         Ok(())
+    }
+
+    fn assert_parallel_vocab_dataset(
+        logits: &[f32],
+        serial: &super::RowParallelism,
+        policies: &[super::RowParallelism],
+    ) -> crate::Result<()> {
+        let expected_greedy = super::greedy_argmax_with_parallelism::<true>(logits, serial)?;
+        assert_eq!(
+            super::greedy_argmax_with_parallelism::<false>(logits, serial)?,
+            expected_greedy
+        );
+        let max_logit = logits[usize::try_from(expected_greedy)?];
+        let expected_lse = super::log_sum_exp_with_parallelism(logits, max_logit, serial)?;
+
+        for policy in policies {
+            assert_eq!(
+                super::greedy_argmax_with_parallelism::<true>(logits, policy)?,
+                expected_greedy
+            );
+            assert_eq!(
+                super::greedy_argmax_with_parallelism::<false>(logits, policy)?,
+                expected_greedy
+            );
+            let actual_lse = super::log_sum_exp_with_parallelism(logits, max_logit, policy)?;
+            assert!(
+                (actual_lse - expected_lse).abs() <= 1e-6,
+                "lse diff={} workers={}",
+                (actual_lse - expected_lse).abs(),
+                policy.workers()
+            );
+
+            for keep in [1_usize, 20, 64, 128] {
+                let mut expected_backing = Vec::new();
+                let mut actual_backing = Vec::new();
+                super::select_top_k_with_parallelism::<true>(
+                    logits,
+                    keep,
+                    &[],
+                    &mut expected_backing,
+                    serial,
+                )?;
+                super::select_top_k_with_parallelism::<true>(
+                    logits,
+                    keep,
+                    &[],
+                    &mut actual_backing,
+                    policy,
+                )?;
+                assert_eq!(actual_backing.len(), expected_backing.len());
+                for (got, want) in actual_backing.iter().zip(&expected_backing) {
+                    assert_eq!(got.id, want.id);
+                    assert_eq!(got.logit.to_bits(), want.logit.to_bits());
+                }
+
+                super::select_top_k_with_parallelism::<false>(
+                    logits,
+                    keep,
+                    &[],
+                    &mut actual_backing,
+                    policy,
+                )?;
+                for (got, want) in actual_backing.iter().zip(&expected_backing) {
+                    assert_eq!(got.id, want.id);
+                    assert_eq!(got.logit.to_bits(), want.logit.to_bits());
+                }
+            }
+
+            let mut serial_sampler = SwiftSampler::new(4242)?;
+            let mut parallel_sampler =
+                SwiftSampler::new(4242)?.with_row_parallelism(policy.clone());
+            let finite = super::FiniteLogits::new(logits)?;
+            for _ in 0..8 {
+                assert_eq!(
+                    parallel_sampler.sample(logits)?,
+                    serial_sampler.sample(logits)?
+                );
+                assert_eq!(
+                    parallel_sampler.sample_finite(finite)?,
+                    serial_sampler.sample_finite(finite)?
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_parallel_nonfinite_rejection(
+        bad_logits: &mut [f32],
+        policies: &[super::RowParallelism],
+    ) -> crate::Result<()> {
+        for policy in policies {
+            let mut sampler = SwiftSampler::new(777)?.with_row_parallelism(policy.clone());
+            let mut control = SwiftSampler::new(777)?;
+            assert_eq!(sampler.sample(bad_logits)?, control.sample(bad_logits)?);
+            let alloc_ptr = sampler.backing.as_ptr();
+            let alloc_cap = sampler.backing.capacity();
+
+            for bad_pos in [0_usize, 16_384, 62_080, 124_160, 248_319] {
+                let saved = bad_logits[bad_pos];
+                for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    bad_logits[bad_pos] = bad_val;
+                    assert!(
+                        super::greedy_argmax_with_parallelism::<true>(bad_logits, policy).is_err()
+                    );
+                    assert!(
+                        super::select_top_k_with_parallelism::<true>(
+                            bad_logits,
+                            20,
+                            &[],
+                            &mut sampler.backing,
+                            policy
+                        )
+                        .is_err()
+                    );
+                    assert_eq!(sampler.backing.len(), 0);
+                    assert_eq!(sampler.backing.as_ptr(), alloc_ptr);
+                    assert_eq!(sampler.backing.capacity(), alloc_cap);
+                    assert!(sampler.sample(bad_logits).is_err());
+                    assert_eq!(sampler.backing.len(), 0);
+                    assert_eq!(sampler.backing.as_ptr(), alloc_ptr);
+                }
+                bad_logits[bad_pos] = saved;
+            }
+            assert_eq!(sampler.sample(bad_logits)?, control.sample(bad_logits)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_vocab_top_k_and_greedy_match_serial_bit_exact_ties_and_nonfinite()
+    -> crate::Result<()> {
+        let vocab = SwiftSampler::VOCABULARY;
+        let serial = super::RowParallelism::default();
+
+        #[cfg_attr(
+            not(feature = "parallel-rows"),
+            allow(
+                unused_mut,
+                reason = "Multi-worker pools are appended only when parallel-rows is enabled."
+            )
+        )]
+        let mut policies = vec![serial.clone()];
+        #[cfg(feature = "parallel-rows")]
+        for workers in [2_usize, 4, 12] {
+            policies.push(super::RowParallelism::new(workers)?);
+        }
+
+        let uniform_zero = vec![0.0_f32; vocab];
+        let alternating_signed_zero: Vec<f32> = (0..vocab)
+            .map(|idx| if idx.is_multiple_of(2) { -0.0 } else { 0.0 })
+            .collect();
+        let mut scattered_ties = vec![-5.0_f32; vocab];
+        for (idx, pos) in [
+            17_usize, 1_024, 19_999, 41_234, 82_000, 124_160, 165_001, 205_000, 248_300,
+        ]
+        .iter()
+        .enumerate()
+        {
+            scattered_ties[*pos] = if idx.is_multiple_of(2) { -0.0 } else { 0.0 };
+        }
+        for pos in [3_usize, 30_000, 90_000, 150_000, 210_000] {
+            scattered_ties[pos] = 7.5;
+        }
+        let mut mixed = mixed_vocab_logits(vocab);
+        let mut cutoff_ties = mixed.clone();
+        for pos in [
+            500_usize, 25_000, 55_000, 85_000, 115_000, 145_000, 175_000, 205_000, 235_000,
+        ] {
+            cutoff_ties[pos] = 5.25;
+        }
+        let mut extreme = vec![f32::MIN; vocab];
+        extreme[16_384] = f32::MAX;
+        extreme[248_319] = f32::MAX;
+
+        for logits in [
+            &uniform_zero,
+            &alternating_signed_zero,
+            &scattered_ties,
+            &mixed,
+            &cutoff_ties,
+            &extreme,
+        ] {
+            assert_parallel_vocab_dataset(logits, &serial, &policies)?;
+        }
+
+        let adjustments = [
+            (5_usize, -10.0_f32),
+            (20_000, 12.0),
+            (100_000, 12.0),
+            (248_319, 15.0),
+        ];
+        let mut expected_adj = Vec::new();
+        super::select_top_k_with_parallelism::<true>(
+            &mixed,
+            20,
+            &adjustments,
+            &mut expected_adj,
+            &serial,
+        )?;
+        for policy in &policies {
+            let mut actual_adj = Vec::new();
+            super::select_top_k_with_parallelism::<true>(
+                &mixed,
+                20,
+                &adjustments,
+                &mut actual_adj,
+                policy,
+            )?;
+            for (got, want) in actual_adj.iter().zip(&expected_adj) {
+                assert_eq!(got.id, want.id);
+                assert_eq!(got.logit.to_bits(), want.logit.to_bits());
+            }
+        }
+
+        assert_parallel_nonfinite_rejection(&mut mixed, &policies)
     }
 }

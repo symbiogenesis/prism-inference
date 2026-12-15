@@ -5348,97 +5348,30 @@ fn project_tile_ffn_swiglu<'a>(
     {
         let block = transforms.block;
         if adapters.has_target(&down.name) {
-            if count > 1 && projector.row_parallelism().workers() > 1 {
-                let single_worker = RowParallelism::default();
-                projector.row_parallelism().update_paired_chunks(
-                    &mut up_outputs[..count],
-                    1,
-                    &mut transformed[..count],
-                    1,
-                    |base_tok, up_chunk, out_chunk| {
-                        for (offset, (up_out, target)) in
-                            up_chunk.iter_mut().zip(out_chunk).enumerate()
-                        {
-                            arithmetic.swiglu_hadamard_preserving_up_into(
-                                &gate_outputs[base_tok + offset],
-                                up_out,
-                                block,
-                                signs,
-                                &single_worker,
-                                target,
-                            )?;
-                        }
-                        Ok(())
-                    },
-                )?;
-            } else {
-                for ((up_out, gate_out), target) in up_outputs[..count]
-                    .iter_mut()
-                    .zip(&gate_outputs[..count])
-                    .zip(&mut transformed[..count])
-                {
-                    arithmetic.swiglu_hadamard_preserving_up_into(
-                        gate_out,
-                        up_out,
-                        block,
-                        signs,
-                        projector.row_parallelism(),
-                        target,
-                    )?;
-                }
-            }
+            arithmetic.swiglu_hadamard_preserving_up_tile_into(
+                &gate_outputs[..count],
+                &mut up_outputs[..count],
+                block,
+                signs,
+                projector.row_parallelism(),
+                &mut transformed[..count],
+            )?;
             return Ok(TileReuse {
                 basis: Some(down),
                 prepared: None,
             });
         }
-        let fused_ok = if count > 1 && projector.row_parallelism().workers() > 1 {
-            let gate_ref = &gate_outputs[..count];
-            let up_ref = &up_outputs[..count];
-            let single_worker = RowParallelism::default();
-            projector
-                .row_parallelism()
-                .update_chunks(&mut transformed[..count], 1, |base_tok, chunk| {
-                    for (offset, target) in chunk.iter_mut().enumerate() {
-                        let tok = base_tok + offset;
-                        arithmetic.swiglu_hadamard_read_into_with_parallelism(
-                            &gate_ref[tok],
-                            &up_ref[tok],
-                            block,
-                            signs,
-                            &single_worker,
-                            target,
-                        )?;
-                    }
-                    Ok(())
-                })
-                .is_ok()
-        } else {
-            let parallelism = projector.row_parallelism();
-            let mut ok = true;
-            for ((up_out, gate_out), target) in up_outputs[..count]
-                .iter()
-                .zip(&gate_outputs[..count])
-                .zip(&mut transformed[..count])
-            {
-                if arithmetic
-                    .swiglu_hadamard_read_into_with_parallelism(
-                        gate_out,
-                        up_out,
-                        block,
-                        signs,
-                        parallelism,
-                        target,
-                    )
-                    .is_err()
-                {
-                    ok = false;
-                    break;
-                }
-            }
-            ok
-        };
-        if fused_ok {
+        if arithmetic
+            .swiglu_hadamard_read_tile_into(
+                &gate_outputs[..count],
+                &up_outputs[..count],
+                block,
+                signs,
+                projector.row_parallelism(),
+                &mut transformed[..count],
+            )
+            .is_ok()
+        {
             return Ok(TileReuse {
                 basis: Some(down),
                 prepared: None,

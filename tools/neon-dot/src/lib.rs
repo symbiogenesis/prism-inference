@@ -3547,6 +3547,175 @@ pub fn gdn_step_head_provisional(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[allow(
+    unsafe_code,
+    reason = "Wraps baseline ARM64 NEON 128-col temporal GDN kernel behind checked slice boundaries."
+)]
+#[path = "gdn128_aarch64.rs"]
+mod gdn128_temporal;
+
+#[cfg(not(target_arch = "aarch64"))]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Keep portable 8-row temporal 128-col GDN parity oracle and operands explicit."
+)]
+fn gdn_step_temporal_head_portable(
+    previous: &[f32],
+    states: &mut [f32],
+    keys: &[&[f32]],
+    queries: &[&[f32]],
+    decays: &[f32],
+    values: &[&[f32]],
+    betas: &[f32],
+    scale: f32,
+    output: &mut [f32],
+) -> Option<usize> {
+    let tokens = keys.len();
+    if tokens == 0
+        || queries.len() != tokens
+        || decays.len() != tokens
+        || values.len() != tokens
+        || betas.len() != tokens
+    {
+        return None;
+    }
+    let rows = values[0].len();
+    if rows == 0
+        || !rows.is_multiple_of(8)
+        || rows.checked_mul(128) != Some(previous.len())
+        || states.len() != previous.len()
+        || tokens.checked_mul(rows) != Some(output.len())
+        || keys.iter().any(|k| k.len() != 128)
+        || queries.iter().any(|q| q.len() != 128)
+        || values.iter().any(|v| v.len() != rows)
+    {
+        return None;
+    }
+    let mut completed = 0_usize;
+    let mut group_dots = vec![0.0_f32; 8 * tokens];
+    for (group_idx, (prev_group, state_group)) in previous
+        .chunks_exact(8 * 128)
+        .zip(states.chunks_exact_mut(8 * 128))
+        .enumerate()
+    {
+        let base_row = group_idx * 8;
+        for (sub, (prev_row, state_row)) in prev_group
+            .chunks_exact(128)
+            .zip(state_group.chunks_exact_mut(128))
+            .enumerate()
+        {
+            state_row.copy_from_slice(prev_row);
+            let row = base_row + sub;
+            let row_dots = &mut group_dots[sub * tokens..(sub + 1) * tokens];
+            for (token, ((((key, query), &decay), value_row), &beta)) in keys
+                .iter()
+                .zip(queries)
+                .zip(decays)
+                .zip(values)
+                .zip(betas)
+                .enumerate()
+            {
+                let mut sums = [[0.0_f32; 4]; 4];
+                for (st_blk, key_blk) in state_row.as_chunks_mut::<16>().0.iter_mut().zip(key.as_chunks::<16>().0) {
+                    for (reg, sum_reg) in sums.iter_mut().enumerate() {
+                        for (lane, sum) in sum_reg.iter_mut().enumerate() {
+                            let idx = reg * 4 + lane;
+                            let d = st_blk[idx] * decay;
+                            st_blk[idx] = d;
+                            *sum = d.mul_add(key_blk[idx], *sum);
+                        }
+                    }
+                }
+                let lanes: [f32; 4] =
+                    std::array::from_fn(|l| (sums[0][l] + sums[2][l]) + (sums[1][l] + sums[3][l]));
+                let dot_k = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+                if !dot_k.is_finite() {
+                    return Some(completed);
+                }
+                let step_scale = (value_row[row] - dot_k) * beta;
+                if !step_scale.is_finite() {
+                    return Some(completed);
+                }
+                let mut qsums = [[0.0_f32; 4]; 4];
+                for (st_blk, (key_blk, query_blk)) in state_row
+                    .as_chunks_mut::<16>()
+                    .0
+                    .iter_mut()
+                    .zip(key.as_chunks::<16>().0.iter().zip(query.as_chunks::<16>().0))
+                {
+                    for (reg, qsum_reg) in qsums.iter_mut().enumerate() {
+                        for (lane, qsum) in qsum_reg.iter_mut().enumerate() {
+                            let idx = reg * 4 + lane;
+                            let u = step_scale.mul_add(key_blk[idx], st_blk[idx]);
+                            if !u.is_finite() {
+                                return Some(completed);
+                            }
+                            st_blk[idx] = u;
+                            *qsum = u.mul_add(query_blk[idx], *qsum);
+                        }
+                    }
+                }
+                let qlanes: [f32; 4] = std::array::from_fn(|l| {
+                    (qsums[0][l] + qsums[2][l]) + (qsums[1][l] + qsums[3][l])
+                });
+                let qdot = (qlanes[0] + qlanes[1]) + (qlanes[2] + qlanes[3]);
+                if !qdot.is_finite() {
+                    return Some(completed);
+                }
+                row_dots[token] = qdot;
+            }
+        }
+        for (token, out_row) in output.chunks_exact_mut(rows).enumerate() {
+            for (sub, out_slot) in out_row[base_row..base_row + 8].iter_mut().enumerate() {
+                *out_slot = group_dots[sub * tokens + token] * scale;
+            }
+        }
+        completed += 8;
+    }
+    Some(completed)
+}
+
+/// Steps contiguous eight-row groups of a 128-column provisional GDN head across
+/// all tokens of a tile, keeping state resident across tokens and publishing
+/// each final state row once.
+///
+/// Mirrors [`gdn_step_head_provisional`] semantics: returns `None` before
+/// writing for invalid geometry; otherwise returns the number of rows
+/// completed before the first nonfinite eight-row group (or all rows on
+/// success). The failed group's state may have changed while its output and
+/// later groups remain untouched, allowing a caller to replay from `previous`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep immutable source, provisional state and output, and per-token operands explicit."
+)]
+#[must_use]
+pub fn gdn_step_temporal_head_provisional(
+    previous: &[f32],
+    states: &mut [f32],
+    keys: &[&[f32]],
+    queries: &[&[f32]],
+    decays: &[f32],
+    values: &[&[f32]],
+    betas: &[f32],
+    scale: f32,
+    output: &mut [f32],
+) -> Option<usize> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        gdn128_temporal::step_temporal_head(
+            previous, states, keys, queries, decays, values, betas, scale, output,
+        )
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        gdn_step_temporal_head_portable(
+            previous, states, keys, queries, decays, values, betas, scale, output,
+        )
+    }
+}
+
 fn gdn_head_geometry(
     previous: &[f32],
     states: &[f32],

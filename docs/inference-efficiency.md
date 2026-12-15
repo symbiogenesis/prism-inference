@@ -402,6 +402,47 @@ suffix search, GDN arithmetic/failure, bounded tokenization and mock native-Q2
 layout/queue behavior. Synthetic controls do not establish full-model or
 signed-device qualification.
 
+## Post-0.1.59 source acceleration integration
+
+Additional source-level headroom work integrated on `main` (awaiting hosted CI
+and physical X1/X2 device qualification; no measured latency or throughput gain
+is claimed from source reductions alone):
+
+- **GDN and recurrent decode/prefill:** Single-pass 128-column GDN decode
+  retaining six blocks in NEON registers plus two blocks in L1 stack with
+  `prfm pldl1strm` lookahead and `stnp` non-temporal stores (`gdn128_aarch64`),
+  register-resident multi-token temporal GDN prefill (`gdn_step_temporal_head_provisional`),
+  and single-barrier 16-group `Conv1D + SiLU + ClampedL2 + GDN + Hadamard`
+  decode dispatch in `graph.rs`.
+- **NEON projections, quantization, Trellis and LoRA:** Single-pass fused
+  `F32 -> Pq2Activation` NEON quantizer (`quantize_pq2_activation_pair`),
+  bounded `prfm` lookahead in `PTQ1`/`PQ2`/`Q8_0` 8x8/row kernels, compile-time
+  constant schedule specialization (`bits in {2, 3, 4}`) and 8-token batching in
+  `trellis.rs`/`aarch64.rs`, 4-token batched and `RowParallelism` sparse LoRA A
+  evaluation (`sparse.rs`), and 4-token batched `LoRA B` in-place prefill (`lora_fast.rs`).
+- **Packed KV and FFN preparation:** Bounds-checked `prfm pldl1strm` lookahead
+  in strided `K4`/`V4` scanners (`kv_quant.rs`), single-pass parallel
+  `SwiGLU + Signed-FWHT-1024` per block across decode and prefill tiles
+  (`ffn_preparation.rs`/`prefill.rs`), and eliminated per-page/inner-loop setup
+  overhead in `quantized_kv.rs` and `attention_six.rs`.
+- **Adreno Vulkan (`bonsai-adreno-vulkan`):** Opt-in `use_coopmat_prefill`
+  wiring sharing one `pack_b_f16` across `PQ2_0` sibling projections, multi-token
+  (`1..=32`) fused `FFN gate+up+SwiGLU` SPIR-V/dispatch tiling, non-blocking
+  sibling projection and LoRA A/B barriers, and `staged_bank`-keyed pipelined
+  decode command-buffer caching.
+- **Hexagon NPU (`bonsai-hexagon-runtime` / `bonsai-hexagon-native`):** Byte-exact
+  NEON `PQ2_0`/`PTQ1_0` HVX tile packers (`hexagon_pack.rs`) wired into
+  `pack_native_chunk`, multi-rank (`1..=16`) VTCM FFN-chain LoRA side-branch
+  interfaces, and `OverlappedPrefill` two-bank coordination on
+  `CompositeProjectionExecutor`.
+- **Worker pool, sampling, grammar and speculation:** `NativeRowPool` static
+  no-wait dispatch specialization (`wait_for_workers<const HAS_WAIT: bool>`),
+  `DECODE_ROW_ALIGN = 16` static row partitioning, parallel bit-exact 248K
+  vocabulary scanning (`select_top_k_with_parallelism`,
+  `greedy_argmax_with_parallelism`, `log_sum_exp_with_parallelism`), 64-bit
+  word-skipping grammar logit masking (`apply_bitmask_to_logits`), and
+  zero-reallocation warm-round `batch_rows` reuse in `sampled_speculation.rs`.
+
 ## Qualification
 
 Before selecting an execution profile, retain exact-source PQ2 and separately

@@ -40,7 +40,40 @@ struct SuffixRoundSnapshot<C> {
     logits: Arc<Vec<f32>>,
 }
 
-type PreparedSuffixBatch<C> = Option<(SuffixRoundSnapshot<C>, Vec<Vec<f32>>)>;
+struct CarriedTokens {
+    tokens: [u32; MAX_SPECULATIVE_DRAFT_TOKENS],
+    len: usize,
+}
+
+impl CarriedTokens {
+    const fn new() -> Self {
+        Self {
+            tokens: [0; MAX_SPECULATIVE_DRAFT_TOKENS],
+            len: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        &self.tokens[..self.len]
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    const fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn copy_from_slice(&mut self, src: &[u32]) -> Result<()> {
+        if src.len() > self.tokens.len() {
+            return Err(invalid("folded carried token count exceeds draft capacity"));
+        }
+        self.tokens[..src.len()].copy_from_slice(src);
+        self.len = src.len();
+        Ok(())
+    }
+}
 
 impl<D: Decoder> Runtime<D> {
     /// Generate sampled tokens with deterministic prompt/history suffix proposals.
@@ -465,8 +498,13 @@ impl<D: Decoder> Runtime<D> {
         let mut gate = AdaptiveSpeculationGate::new(gate_config)?;
         let folded_enabled = self.decoder.supports_folded_verification() && capacity >= 2;
         let mut pending_anchor: Option<u32> = None;
-        let mut carried_tokens = Vec::with_capacity(MAX_SPECULATIVE_DRAFT_TOKENS);
+        let mut carried_tokens = CarriedTokens::new();
         let mut suffix_tree_synced = false;
+        self.reserve_sampled_suffix_tokens(options.max_tokens)?;
+        let mut batch_rows = Vec::new();
+        if capacity >= 2 {
+            batch_rows.try_reserve_exact(capacity)?;
+        }
 
         while completion.generated_tokens < options.max_tokens {
             check()?;
@@ -476,6 +514,7 @@ impl<D: Decoder> Runtime<D> {
                 self.flush_folded_and_anchor(
                     &mut pending_anchor,
                     &mut carried_tokens,
+                    &mut batch_rows,
                     check,
                     &mut stats,
                     &mut gate,
@@ -532,6 +571,7 @@ impl<D: Decoder> Runtime<D> {
                 let (round, accepted_draft) = self.sampled_folded_round(
                     &mut carried_tokens,
                     &mut pending_anchor,
+                    &mut batch_rows,
                     &block[..block_len],
                     anchor_len,
                     options,
@@ -559,6 +599,7 @@ impl<D: Decoder> Runtime<D> {
                     self.flush_folded_and_anchor(
                         &mut pending_anchor,
                         &mut carried_tokens,
+                        &mut batch_rows,
                         check,
                         &mut stats,
                         &mut gate,
@@ -573,6 +614,7 @@ impl<D: Decoder> Runtime<D> {
             self.flush_folded_and_anchor(
                 &mut pending_anchor,
                 &mut carried_tokens,
+                &mut batch_rows,
                 check,
                 &mut stats,
                 &mut gate,
@@ -601,6 +643,7 @@ impl<D: Decoder> Runtime<D> {
             let draft_slice = &storage[..cursor_draft.len];
             let (round, accepted_draft) = self.sampled_suffix_round_with_outcome(
                 draft_slice,
+                &mut batch_rows,
                 options,
                 check,
                 effects,
@@ -649,12 +692,30 @@ impl<D: Decoder> Runtime<D> {
         self.flush_folded_and_anchor(
             &mut pending_anchor,
             &mut carried_tokens,
+            &mut batch_rows,
             check,
             &mut stats,
             &mut gate,
             &mut effects.timings,
         )?;
         Ok((completion, stats))
+    }
+
+    fn populate_batch_rows(&mut self, rows: &mut Vec<Vec<f32>>, count: usize) -> Result<()> {
+        rows.clear();
+        if rows.capacity() < count {
+            rows.try_reserve_exact(count)?;
+        }
+        let available = self.batch_logits.len().min(count);
+        let start = self.batch_logits.len() - available;
+        rows.extend(self.batch_logits.drain(start..));
+        Ok(())
+    }
+
+    fn recycle_batch_rows_in_place(&mut self, rows: &mut Vec<Vec<f32>>) {
+        for row in rows.drain(..) {
+            self.recycle_logits_row(row);
+        }
     }
 
     fn evaluate_committed_anchor(
@@ -664,6 +725,7 @@ impl<D: Decoder> Runtime<D> {
     ) -> Result<()> {
         check()?;
         let mut row = self.batch_logits.pop().unwrap_or_default();
+        let row_cap_before = row.capacity();
         row.clear();
         if let Err(error) = check() {
             self.recycle_logits_row(row);
@@ -673,6 +735,8 @@ impl<D: Decoder> Runtime<D> {
             .decoder
             .evaluate_finite_into(token, &mut row)
             .map(|logits| (logits.as_slice().as_ptr(), logits.as_slice().len()));
+        self.reallocation_witness
+            .record_logits(row_cap_before, row.capacity(), None);
         match evaluation {
             Ok((pointer, length)) => {
                 if length != self.decoder.vocab_size()
@@ -696,10 +760,15 @@ impl<D: Decoder> Runtime<D> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Flushes carried tokens and any pending anchor with reusable batch row storage."
+    )]
     fn flush_folded_and_anchor(
         &mut self,
         pending_anchor: &mut Option<u32>,
-        carried_tokens: &mut Vec<u32>,
+        carried_tokens: &mut CarriedTokens,
+        rows: &mut Vec<Vec<f32>>,
         check: &(impl Fn() -> Result<()> + ?Sized),
         stats: &mut SpeculativeStats,
         gate: &mut AdaptiveSpeculationGate,
@@ -710,7 +779,7 @@ impl<D: Decoder> Runtime<D> {
             && self.decoder.supports_folded_correction()
         {
             let start = Instant::now();
-            let mut rows = self.evaluate_folded_rows(carried_tokens, &[anchor], check, timings)?;
+            self.evaluate_folded_rows(carried_tokens.as_slice(), &[anchor], rows, check, timings)?;
             if let Err(error) = self
                 .decoder
                 .commit_full_folded_verification(1)
@@ -722,14 +791,14 @@ impl<D: Decoder> Runtime<D> {
                     }
                 })
             {
-                self.recycle_batch_rows(rows);
+                self.recycle_batch_rows_in_place(rows);
                 return Err(error);
             }
             let Some(row) = rows.pop() else {
-                self.recycle_batch_rows(rows);
+                self.recycle_batch_rows_in_place(rows);
                 return Err(invalid("missing folded correction logits"));
             };
-            self.recycle_batch_rows(rows);
+            self.recycle_batch_rows_in_place(rows);
             self.publish_logits_row(row);
             *pending_anchor = None;
             carried_tokens.clear();
@@ -771,13 +840,14 @@ impl<D: Decoder> Runtime<D> {
         &mut self,
         carried_tokens: &[u32],
         block: &[u32],
+        rows: &mut Vec<Vec<f32>>,
         check: &(impl Fn() -> Result<()> + ?Sized),
         timings: &mut Option<&mut GenerationTimings>,
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<()> {
         check()?;
-        let mut rows = self.take_batch_rows(block.len())?;
+        self.populate_batch_rows(rows, block.len())?;
         let mut row_caps_before = [0_usize; MAX_SPECULATIVE_DRAFT_TOKENS];
-        for (dst, row) in row_caps_before.iter_mut().zip(&rows) {
+        for (dst, row) in row_caps_before.iter_mut().zip(rows.iter()) {
             *dst = row.capacity();
         }
         let result = measure(
@@ -788,23 +858,22 @@ impl<D: Decoder> Runtime<D> {
                 self.decoder.evaluate_verification_block_folded(
                     carried_tokens,
                     block,
-                    &mut rows,
+                    rows,
                     check,
                 )?;
-                self.record_batch_row_witness(&row_caps_before, &rows);
+                self.record_batch_row_witness(&row_caps_before, rows);
                 check()?;
-                if super::verification::has_invalid_batch_logits(&self.decoder, &rows, block.len())
-                {
+                if super::verification::has_invalid_batch_logits(&self.decoder, rows, block.len()) {
                     return Err(invalid("folded batched decoder returned invalid logits"));
                 }
                 Ok(())
             },
         );
         if let Err(error) = result {
-            self.recycle_batch_rows(rows);
+            self.recycle_batch_rows_in_place(rows);
             return Err(error);
         }
-        Ok(rows)
+        Ok(())
     }
 
     #[expect(
@@ -814,8 +883,9 @@ impl<D: Decoder> Runtime<D> {
     )]
     fn sampled_folded_round(
         &mut self,
-        carried_tokens: &mut Vec<u32>,
+        carried_tokens: &mut CarriedTokens,
         pending_anchor: &mut Option<u32>,
+        rows: &mut Vec<Vec<f32>>,
         block: &[u32],
         anchor_len: usize,
         options: &Generation,
@@ -872,8 +942,13 @@ impl<D: Decoder> Runtime<D> {
             }
         }
         self.reserve_sampled_suffix_tokens(block.len())?;
-        let mut rows =
-            self.evaluate_folded_rows(carried_tokens, block, check, &mut effects.timings)?;
+        self.evaluate_folded_rows(
+            carried_tokens.as_slice(),
+            block,
+            rows,
+            check,
+            &mut effects.timings,
+        )?;
 
         if anchor_len == 1 {
             self.publish_logits_row(std::mem::take(&mut rows[0]));
@@ -889,12 +964,11 @@ impl<D: Decoder> Runtime<D> {
             if stopped || target != candidate {
                 let kept = anchor_len + accepted;
                 self.decoder.commit_folded_verification(kept)?;
-                carried_tokens.clear();
-                carried_tokens.extend_from_slice(&block[..kept]);
+                carried_tokens.copy_from_slice(&block[..kept])?;
                 if kept > 0 {
                     stats.record_folded_carry(kept);
                 }
-                self.recycle_batch_rows(rows);
+                self.recycle_batch_rows_in_place(rows);
                 if !stopped {
                     self.tokens.push(target);
                     *pending_anchor = Some(target);
@@ -939,9 +1013,9 @@ impl<D: Decoder> Runtime<D> {
         self.decoder.commit_full_folded_verification(kept)?;
         carried_tokens.clear();
         if self.decoder.has_pending_folded_verification() {
-            carried_tokens.extend_from_slice(block);
+            carried_tokens.copy_from_slice(block)?;
         }
-        self.recycle_batch_rows(rows);
+        self.recycle_batch_rows_in_place(rows);
         stats.record_verified_round(VerifiedRound {
             proposed: draft.len(),
             accepted,
@@ -1047,10 +1121,11 @@ impl<D: Decoder> Runtime<D> {
     fn prepare_sampled_suffix_batch(
         &mut self,
         draft: &[u32],
+        rows: &mut Vec<Vec<f32>>,
         check: &(impl Fn() -> Result<()> + ?Sized),
         reserved: usize,
         timings: &mut Option<&mut GenerationTimings>,
-    ) -> Result<PreparedSuffixBatch<D::Checkpoint>> {
+    ) -> Result<Option<SuffixRoundSnapshot<D::Checkpoint>>> {
         if draft.len() < 2 || draft.len() > self.decoder.batched_evaluation_capacity() {
             return Ok(None);
         }
@@ -1070,9 +1145,9 @@ impl<D: Decoder> Runtime<D> {
             token_count: self.tokens.len(),
             logits: Arc::clone(&self.logits),
         };
-        let mut rows = self.take_batch_rows(draft.len())?;
+        self.populate_batch_rows(rows, draft.len())?;
         let mut row_caps_before = [0_usize; MAX_SPECULATIVE_DRAFT_TOKENS];
-        for (dst, row) in row_caps_before.iter_mut().zip(&rows) {
+        for (dst, row) in row_caps_before.iter_mut().zip(rows.iter()) {
             *dst = row.capacity();
         }
         let evaluation = measure(
@@ -1081,11 +1156,10 @@ impl<D: Decoder> Runtime<D> {
             draft.len(),
             || {
                 check()?;
-                self.decoder.evaluate_batch_into(draft, &mut rows, check)?;
-                self.record_batch_row_witness(&row_caps_before, &rows);
+                self.decoder.evaluate_batch_into(draft, rows, check)?;
+                self.record_batch_row_witness(&row_caps_before, rows);
                 check()?;
-                if super::verification::has_invalid_batch_logits(&self.decoder, &rows, draft.len())
-                {
+                if super::verification::has_invalid_batch_logits(&self.decoder, rows, draft.len()) {
                     return Err(invalid("batched decoder returned invalid logits"));
                 }
                 Ok(())
@@ -1093,19 +1167,21 @@ impl<D: Decoder> Runtime<D> {
         );
         if let Err(error) = evaluation {
             self.recycle_sampled_suffix_snapshot(checkpoint);
-            self.recycle_batch_rows(rows);
+            self.recycle_batch_rows_in_place(rows);
             return Err(error);
         }
-        Ok(Some((checkpoint, rows)))
+        Ok(Some(checkpoint))
     }
 
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "Keeps acceptance, target replay, provisional delivery and work accounting together."
     )]
     fn sampled_suffix_round_with_outcome(
         &mut self,
         draft: &[u32],
+        rows: &mut Vec<Vec<f32>>,
         options: &Generation,
         check: &(impl Fn() -> Result<()> + ?Sized),
         effects: &mut SampledSuffixEffects<
@@ -1118,9 +1194,8 @@ impl<D: Decoder> Runtime<D> {
     ) -> Result<(SampledRound, usize)> {
         let first_target =
             self.sampled_suffix_token(check, effects.sampler, &mut effects.timings)?;
-        let mut batch = if first_target == draft[0] && !options.stop_tokens.contains(&first_target)
-        {
-            self.prepare_sampled_suffix_batch(draft, check, reserved, &mut effects.timings)?
+        let batch = if first_target == draft[0] && !options.stop_tokens.contains(&first_target) {
+            self.prepare_sampled_suffix_batch(draft, rows, check, reserved, &mut effects.timings)?
         } else {
             None
         };
@@ -1137,8 +1212,8 @@ impl<D: Decoder> Runtime<D> {
             let stopped = options.stop_tokens.contains(&target);
             if stopped || target != candidate {
                 let replay_start = Instant::now();
-                let (rolled_back, mut replay_tokens) = if let Some((checkpoint, rows)) = batch {
-                    self.recycle_batch_rows(rows);
+                let (rolled_back, mut replay_tokens) = if let Some(checkpoint) = batch {
+                    self.recycle_batch_rows_in_place(rows);
                     self.sampled_suffix_restore(
                         checkpoint,
                         &draft[..index],
@@ -1186,7 +1261,7 @@ impl<D: Decoder> Runtime<D> {
                     accepted,
                 ));
             }
-            if let Some((_, rows)) = &mut batch {
+            if batched {
                 self.tokens.push(candidate);
                 self.publish_logits_row(std::mem::take(&mut rows[index]));
             } else {
@@ -1196,9 +1271,9 @@ impl<D: Decoder> Runtime<D> {
             accepted += 1;
             effects.deliver(candidate, check)?;
         }
-        if let Some((checkpoint, rows)) = batch {
+        if let Some(checkpoint) = batch {
             self.recycle_sampled_suffix_snapshot(checkpoint);
-            self.recycle_batch_rows(rows);
+            self.recycle_batch_rows_in_place(rows);
         }
         stats.record_verified_round(VerifiedRound {
             proposed: draft.len(),
@@ -2073,9 +2148,14 @@ mod tests {
                 let _ = advance_hybrid(&mut self.recurrent_state, tok)?;
             }
             self.carried.clear();
-            output.clear();
-            for &tok in tokens {
-                output.push(advance_hybrid(&mut self.kv_state, tok)?);
+            output.truncate(tokens.len());
+            while output.len() < tokens.len() {
+                output.push(Vec::new());
+            }
+            for (slot, &tok) in output.iter_mut().zip(tokens) {
+                let logits = advance_hybrid(&mut self.kv_state, tok)?;
+                slot.clear();
+                slot.extend_from_slice(&logits);
             }
             self.pending.extend_from_slice(tokens);
             Ok(())
@@ -2623,7 +2703,8 @@ mod tests {
         )?;
         let mut gate = AdaptiveSpeculationGate::new(gate_cfg)?;
         gate.record_serial_step(Duration::from_micros(200));
-        let mut carried = Vec::new();
+        let mut carried = CarriedTokens::new();
+        let mut batch_rows = Vec::new();
         let mut pending_anchor = None;
         let mut sampler = ScriptSampler {
             script: vec![3],
@@ -2642,6 +2723,7 @@ mod tests {
         let (round, accepted) = folded.sampled_folded_round(
             &mut carried,
             &mut pending_anchor,
+            &mut batch_rows,
             &MATCHED[..4],
             0,
             options,
@@ -2701,8 +2783,10 @@ mod tests {
             timings: None,
         };
         let mut eager_stats = SpeculativeStats::default();
+        let mut batch_rows = Vec::new();
         let (eager_round, eager_accepted) = eager.sampled_suffix_round_with_outcome(
             &MATCHED[..4],
+            &mut batch_rows,
             options,
             &|| Ok(()),
             &mut eager_effects,
@@ -3061,6 +3145,99 @@ mod tests {
             prompt = speculative.tokens().to_vec();
             prompt.extend_from_slice(&[0, 1, 2, 0]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_speculation_warm_zero_reallocation_and_folded_parity() -> Result<()> {
+        let limits = Limits {
+            context_tokens: 128,
+            checkpoints: 2,
+            checkpoint_bytes: 1024,
+        };
+        let options = Generation {
+            max_tokens: 12,
+            stop_tokens: Vec::new(),
+        };
+        let gate = AdaptiveGateConfig {
+            enabled: false,
+            ..AdaptiveGateConfig::default()
+        };
+        let script = vec![0, 1, 3, 1, 2, 0, 0, 1, 2, 0, 0, 1];
+        let mut ordinary = Runtime::new(FoldedBatchControl::new(0), limits)?;
+        let mut control = FoldedBatchControl::new(8);
+        control.fold_corrections = true;
+        let mut folded = Runtime::new(control, limits)?;
+
+        let run_turn = |ord: &mut Runtime<FoldedBatchControl>,
+                        spec: &mut Runtime<FoldedBatchControl>|
+         -> Result<()> {
+            let mut ord_sampler = ScriptSampler {
+                script: script.clone(),
+                ..ScriptSampler::default()
+            };
+            let mut spec_sampler = ord_sampler.clone();
+            let mut ord_out = Vec::new();
+            let mut spec_out = Vec::new();
+            let ord_comp = ord.generate_sampled_until(
+                &PROMPT,
+                &options,
+                Prefill::default(),
+                &Cancellation::default(),
+                None,
+                &mut ord_sampler,
+                |token| {
+                    ord_out.push(token);
+                    Ok(())
+                },
+            )?;
+            let (spec_comp, stats) = spec.generate_sampled_speculative_with_gate_until(
+                &PROMPT,
+                &options,
+                Prefill::default(),
+                suffix()?,
+                gate,
+                &Cancellation::default(),
+                None,
+                &mut spec_sampler,
+                |token| {
+                    spec_out.push(token);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(spec_comp, ord_comp);
+            assert_eq!(spec_out, ord_out);
+            assert_eq!(spec_sampler.draws, ord_sampler.draws);
+            assert_eq!(spec_sampler.observed, ord_sampler.observed);
+            assert_eq!(spec.tokens, ord.tokens);
+            assert_eq!(spec.logits, ord.logits);
+            assert_eq!(spec.decoder.kv_state, ord.decoder.kv_state);
+            assert_eq!(spec.decoder.recurrent_state, ord.decoder.recurrent_state);
+            assert!(!spec.decoder.has_pending_folded_verification());
+            assert!(stats.draft_rounds > 0);
+            assert!(stats.folded_replay_steps > 0);
+            assert_eq!(stats.rollback_restores, 0);
+            Ok(())
+        };
+
+        // Turn 1: warms up token, checkpoint, and recycled batch logit pools.
+        run_turn(&mut ordinary, &mut folded)?;
+        let warmup = folded.reallocation_witness();
+        assert!(warmup.growth_reallocations > 0);
+
+        // Turn 2..3: reset retains pooled buffers; warm rounds incur zero reallocations.
+        for _ in 0..2 {
+            ordinary.reset()?;
+            folded.reset()?;
+            run_turn(&mut ordinary, &mut folded)?;
+        }
+        let steady = folded.reallocation_witness();
+        assert_eq!(steady.growth_reallocations, warmup.growth_reallocations);
+        assert_eq!(
+            steady.same_size_reallocations,
+            warmup.same_size_reallocations
+        );
+        assert!(steady.reused_preparations > warmup.reused_preparations);
         Ok(())
     }
 }

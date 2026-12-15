@@ -43,6 +43,14 @@ fn finite_slice(values: &[f32]) -> Result<()> {
     }
 }
 
+const MAX_FFN_CHAIN_MULTI_LORA_RANK: usize = 16;
+
+struct FfnChainContext {
+    hidden: usize,
+    ffn_dim: usize,
+    cached: [Option<usize>; 3],
+}
+
 /// Residency statistics for [`NativeQ2Executor`].
 pub type NativeQ2ResidencyStatistics = HmxResidencyStatistics;
 
@@ -2041,6 +2049,21 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         self.submitter.supports_ffn_chain_lora() && self.supports_f32_ffn_chain_inner(tensors)
     }
 
+    /// Whether a full intra-layer FFN chain with an inline `F32` `ffn_down`
+    /// multi-rank `LoRA` A dot side-branch (`1..=16`) is supported in one native
+    /// submission.
+    #[must_use]
+    pub fn supports_f32_ffn_chain_multi_lora(
+        &self,
+        tensors: [&Tensor; 3],
+        max_rank: usize,
+    ) -> bool {
+        !self.failed
+            && (1..=MAX_FFN_CHAIN_MULTI_LORA_RANK).contains(&max_rank)
+            && self.submitter.supports_ffn_chain_multi_lora(max_rank)
+            && self.supports_f32_ffn_chain_inner(tensors)
+    }
+
     /// Execute a fused `ffn_gate` + `ffn_up` + `HTP_OP_GLU_SWIGLU` chain across
     /// a tile of `F32` token activations, batching pairs of tokens into 6-op
     /// DSP queue submissions with per-token VTCM intermediate residency.
@@ -2280,6 +2303,176 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         }
     }
 
+    /// Execute a full intra-layer FFN chain with an inline `F32` `ffn_down`
+    /// multi-rank `LoRA` A dot side-branch (`lora_a_rows[r] · SwiGLU(gate(x), up(x))`)
+    /// for `R` in `1..=16` in one DSP queue submission, writing all `R` finite dot
+    /// products to `lora_dots` alongside `output` without spilling the intermediate
+    /// to host DRAM.
+    ///
+    /// # Errors
+    /// Rejects unsupported sessions, ranks outside `1..=16`, exhausted operation
+    /// capacity, non-resident or mismatched tensors, mismatched/nonfinite
+    /// `lora_a_rows`, nonfinite inputs/outputs or failed submissions, closing the
+    /// executor on any failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep full FFN chain inputs, multi-rank LoRA A rows, dot outputs and chain output together"
+    )]
+    pub fn project_f32_ffn_chain_multi_lora(
+        &mut self,
+        tensors: [&Tensor; 3],
+        activation: &[f32],
+        residual: Option<&[f32]>,
+        hadamard_block_size: Option<u32>,
+        lora_a_rows: &[&[f32]],
+        lora_dots: &mut Vec<f32>,
+        output: &mut Vec<f32>,
+    ) -> Result<()> {
+        lora_dots.clear();
+        output.clear();
+        let result = self.project_f32_ffn_chain_multi_lora_inner(
+            tensors,
+            activation,
+            residual,
+            hadamard_block_size,
+            lora_a_rows,
+            lora_dots,
+            output,
+        );
+        if result.is_err() {
+            self.failed = true;
+            lora_dots.clear();
+            output.clear();
+        }
+        result
+    }
+
+    fn validate_ffn_chain_context(
+        &self,
+        tensors: [&Tensor; 3],
+        activation: &[f32],
+        residual: Option<&[f32]>,
+        hadamard_block_size: Option<u32>,
+    ) -> Result<FfnChainContext> {
+        let [gate, up, down] = tensors;
+        let Some((hidden, gate_up_rows, mut cached)) = self.validate_f32_group(&[gate, up]) else {
+            return Err(invalid(
+                "unsupported native Q2 Hexagon fused FFN chain projection group",
+            ));
+        };
+        let ffn_dim = gate_up_rows[0];
+        if gate_up_rows[1] != ffn_dim || activation.len() != hidden {
+            return Err(invalid("unsupported native Q2 Hexagon projection contract"));
+        }
+        let Some(down_binding) = self.admit_f32_ffn_down(down, hidden, ffn_dim) else {
+            return Err(invalid("unsupported native Q2 Hexagon projection contract"));
+        };
+        cached[2] = down_binding.resident_index;
+        if let Some(res) = residual {
+            if res.len() != hidden {
+                return Err(invalid("mismatched FFN chain residual length"));
+            }
+            finite_slice(res)?;
+        }
+        if let Some(block_size) = hadamard_block_size {
+            let block_usize = usize::try_from(block_size)?;
+            if block_size < 32
+                || !block_size.is_power_of_two()
+                || !ffn_dim.is_multiple_of(block_usize)
+            {
+                return Err(invalid("invalid FFN chain Hadamard block size"));
+            }
+        }
+        finite_slice(activation)?;
+        Ok(FfnChainContext {
+            hidden,
+            ffn_dim,
+            cached,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep full intra-layer FFN VTCM chain validation, multi-rank LoRA side-branch, capacity accounting and statistics together."
+    )]
+    fn project_f32_ffn_chain_multi_lora_inner(
+        &mut self,
+        tensors: [&Tensor; 3],
+        activation: &[f32],
+        residual: Option<&[f32]>,
+        hadamard_block_size: Option<u32>,
+        lora_a_rows: &[&[f32]],
+        lora_dots: &mut Vec<f32>,
+        output: &mut Vec<f32>,
+    ) -> Result<()> {
+        if self.failed {
+            return Err(invalid(
+                "native Q2 Hexagon executor requires terminal teardown",
+            ));
+        }
+        let rank = lora_a_rows.len();
+        if rank == 0 || rank > MAX_FFN_CHAIN_MULTI_LORA_RANK {
+            return Err(invalid("unsupported FFN chain multi-rank LoRA rank"));
+        }
+        if !self.submitter.supports_ffn_chain_multi_lora(rank) {
+            return Err(invalid(
+                "unsupported native Q2 Hexagon fused FFN chain multi-rank LoRA submission",
+            ));
+        }
+        let ctx =
+            self.validate_ffn_chain_context(tensors, activation, residual, hadamard_block_size)?;
+        for row in lora_a_rows {
+            if row.len() != ctx.ffn_dim {
+                return Err(invalid("mismatched FFN chain LoRA A length"));
+            }
+            finite_slice(row)?;
+        }
+        let op_count =
+            5_u64 + u64::from(hadamard_block_size.is_some()) + u64::from(residual.is_some());
+        if self.operation_capacity().is_some_and(|cap| cap < op_count) {
+            return Err(invalid("native Q2 operation capacity exhausted"));
+        }
+        let indices = self.prepare_group_residency(tensors, ctx.cached, 1)?;
+        resize_f32_poisoned(lora_dots, rank)?;
+        resize_f32_poisoned(output, ctx.hidden)?;
+        self.statistics.operations_attempted = self
+            .statistics
+            .operations_attempted
+            .saturating_add(op_count);
+        self.queue_writes_attempted = self.queue_writes_attempted.saturating_add(1);
+        let cache = self
+            .residency
+            .as_ref()
+            .ok_or_else(|| invalid("native Q2 resident cache is unavailable"))?;
+        let handles = [
+            &cache.handles[cache.projections[indices[0]].first_handle],
+            &cache.handles[cache.projections[indices[1]].first_handle],
+            &cache.handles[cache.projections[indices[2]].first_handle],
+        ];
+        self.submitter.submit_resident_ffn_chain_multi_lora(
+            handles,
+            activation,
+            residual,
+            hadamard_block_size,
+            lora_a_rows,
+            lora_dots.as_mut_slice(),
+            output.as_mut_slice(),
+        )?;
+        if lora_dots.len() != rank {
+            return Err(invalid("mismatched native Q2 FFN chain LoRA dot count"));
+        }
+        finite_slice(lora_dots)?;
+        finite_slice(output)?;
+        self.statistics.operations_completed = self
+            .statistics
+            .operations_completed
+            .saturating_add(op_count);
+        self.queue_writes_completed = self.queue_writes_completed.saturating_add(1);
+        self.statistics.projections_completed =
+            self.statistics.projections_completed.saturating_add(3);
+        Ok(())
+    }
+
     fn prepare_group_residency<const N: usize>(
         &mut self,
         tensors: [&Tensor; N],
@@ -2316,10 +2509,6 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         Ok(indices)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep full intra-layer FFN VTCM chain validation, optional LoRA side-branch, resident preparation and statistics together."
-    )]
     fn project_f32_ffn_chain_common(
         &mut self,
         tensors: [&Tensor; 3],
@@ -2339,49 +2528,17 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                 "unsupported native Q2 Hexagon fused FFN chain LoRA submission",
             ));
         }
-        let [gate, up, down] = tensors;
-        let Some((hidden, gate_up_rows, mut cached)) = self.validate_f32_group(&[gate, up]) else {
-            return Err(invalid(
-                "unsupported native Q2 Hexagon fused FFN chain projection group",
-            ));
-        };
-        let ffn_dim = gate_up_rows[0];
-        if gate_up_rows[1] != ffn_dim || activation.len() != hidden {
-            return Err(invalid("unsupported native Q2 Hexagon projection contract"));
-        }
-        let Some(down_binding) = self.admit_f32_ffn_down(down, hidden, ffn_dim) else {
-            return Err(invalid("unsupported native Q2 Hexagon projection contract"));
-        };
-        cached[2] = down_binding.resident_index;
-        if let Some(res) = residual {
-            if res.len() != hidden {
-                return Err(invalid("mismatched FFN chain residual length"));
-            }
-            finite_slice(res)?;
-        }
+        let ctx =
+            self.validate_ffn_chain_context(tensors, activation, residual, hadamard_block_size)?;
         if let Some(lora_a_vals) = lora_a {
-            if lora_a_vals.len() != ffn_dim {
+            if lora_a_vals.len() != ctx.ffn_dim {
                 return Err(invalid("mismatched FFN chain LoRA A length"));
             }
             finite_slice(lora_a_vals)?;
         }
-        if let Some(block_size) = hadamard_block_size {
-            let block_usize = usize::try_from(block_size)?;
-            if block_size < 32
-                || !block_size.is_power_of_two()
-                || !ffn_dim.is_multiple_of(block_usize)
-            {
-                return Err(invalid("invalid FFN chain Hadamard block size"));
-            }
-        }
-        finite_slice(activation)?;
-        let indices = self.prepare_group_residency(tensors, cached, 1)?;
-        if output.len() != hidden {
-            output.clear();
-            output
-                .try_reserve(hidden)
-                .map_err(|_| invalid("native Q2 output allocation failed"))?;
-            output.resize(hidden, f32::NAN);
+        let indices = self.prepare_group_residency(tensors, ctx.cached, 1)?;
+        if output.len() != ctx.hidden {
+            resize_f32_poisoned(output, ctx.hidden)?;
         }
         let op_count = 4_u64
             + u64::from(lora_a.is_some())
@@ -2891,6 +3048,14 @@ impl<S: NativeQ2Submitter> Pq2ProjectionExecutor for NativeQ2Executor<S> {
         }
         result
     }
+}
+
+fn resize_f32_poisoned(buf: &mut Vec<f32>, len: usize) -> Result<()> {
+    buf.clear();
+    buf.try_reserve(len)
+        .map_err(|_| invalid("native Q2 output allocation failed"))?;
+    buf.resize(len, f32::NAN);
+    Ok(())
 }
 
 fn resize_packed_scratch(weights: &mut Vec<u8>, required_bytes: usize) -> Result<()> {
@@ -8673,6 +8838,354 @@ use bonsai_prism_runtime::{kernels::MatvecScratch, model::TensorBytes};
                 .with_abi_version(HtpAbiVersion::V2Hexagon20)
                 .is_err()
         );
+        Ok(())
+    }
+
+    struct MultiLoraTestSubmitter {
+        registry: hexagon_native_rpc::NativeQ2WeightRegistry,
+        swiglu_host_spills: usize,
+        multi_lora_calls: usize,
+        poison_dot_index: Option<usize>,
+    }
+
+    impl MultiLoraTestSubmitter {
+        fn new(capacity: usize) -> Result<Self> {
+            Ok(Self {
+                registry: hexagon_native_rpc::NativeQ2WeightRegistry::new(capacity)
+                    .map_err(|_| invalid("registry"))?,
+                swiglu_host_spills: 0,
+                multi_lora_calls: 0,
+                poison_dot_index: None,
+            })
+        }
+
+        fn vtcm_swiglu(activation: &[f32], ffn_dim: usize) -> Vec<f32> {
+            let act_sum: f32 = activation.iter().sum();
+            (0..ffn_dim)
+                .map(|j| {
+                    let offset = f32::from(u8::try_from(j % 7).unwrap_or(0));
+                    offset.mul_add(0.125, act_sum * 0.25)
+                })
+                .collect()
+        }
+    }
+
+    impl NativeQ2Submitter for MultiLoraTestSubmitter {
+        fn residency_capacity_bytes(&self) -> usize {
+            self.registry.remaining_bytes()
+        }
+
+        fn prepare_weights(
+            &mut self,
+            columns: usize,
+            rows: usize,
+            weights: &[u8],
+        ) -> std::result::Result<Option<NativeQ2WeightHandle>, hexagon_native_rpc::Error> {
+            self.registry.prepare(columns, rows, weights)
+        }
+
+        fn submit(
+            &mut self,
+            _columns: usize,
+            _rows: usize,
+            _weights: &[u8],
+            _activation: &[f32],
+            _output: &mut [f32],
+        ) -> std::result::Result<(), hexagon_native_rpc::Error> {
+            self.swiglu_host_spills += 1;
+            Err(hexagon_native_rpc::Error::Contract)
+        }
+
+        fn submit_resident_ffn_swiglu(
+            &mut self,
+            _gate_handle: &NativeQ2WeightHandle,
+            _up_handle: &NativeQ2WeightHandle,
+            _activation: &[f32],
+            _output: &mut [f32],
+        ) -> std::result::Result<(), hexagon_native_rpc::Error> {
+            self.swiglu_host_spills += 1;
+            Err(hexagon_native_rpc::Error::Contract)
+        }
+
+        fn supports_ffn_chain_multi_lora(&self, max_rank: usize) -> bool {
+            (1..=MAX_FFN_CHAIN_MULTI_LORA_RANK).contains(&max_rank)
+        }
+
+        fn submit_resident_ffn_chain_multi_lora(
+            &mut self,
+            handles: [&NativeQ2WeightHandle; 3],
+            activation: &[f32],
+            residual: Option<&[f32]>,
+            _hadamard_block_size: Option<u32>,
+            lora_a_rows: &[&[f32]],
+            lora_dots: &mut [f32],
+            output: &mut [f32],
+        ) -> std::result::Result<(), hexagon_native_rpc::Error> {
+            for &handle in &handles {
+                let _ = self.registry.range(handle)?;
+            }
+            let [gate, up, down] = handles;
+            let hidden = gate.columns();
+            let ffn_dim = gate.rows();
+            if up.columns() != hidden
+                || up.rows() != ffn_dim
+                || down.columns() != ffn_dim
+                || down.rows() != hidden
+                || activation.len() != hidden
+                || output.len() != hidden
+                || lora_a_rows.is_empty()
+                || lora_a_rows.len() > MAX_FFN_CHAIN_MULTI_LORA_RANK
+                || lora_dots.len() != lora_a_rows.len()
+            {
+                return Err(hexagon_native_rpc::Error::Contract);
+            }
+            let swiglu = Self::vtcm_swiglu(activation, ffn_dim);
+            for (r, (row, dst)) in lora_a_rows.iter().zip(lora_dots.iter_mut()).enumerate() {
+                if row.len() != ffn_dim {
+                    return Err(hexagon_native_rpc::Error::Contract);
+                }
+                if self.poison_dot_index == Some(r) {
+                    *dst = f32::NAN;
+                } else {
+                    *dst = row
+                        .iter()
+                        .zip(&swiglu)
+                        .fold(0.0_f32, |acc, (&a, &s)| a.mul_add(s, acc));
+                }
+            }
+            let swiglu_sum: f32 = swiglu.iter().sum();
+            for (idx, dst) in output.iter_mut().enumerate() {
+                let res_val = residual.and_then(|r| r.get(idx)).copied().unwrap_or(0.0);
+                *dst = swiglu_sum.mul_add(0.0625, res_val);
+            }
+            self.multi_lora_calls += 1;
+            Ok(())
+        }
+    }
+
+    fn make_ffn_chain_test_tensors(
+        hidden: usize,
+        ffn_dim: usize,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let scales = [0x3800_u16, 0xbc00, 0x3c00];
+        let gate = make_ternary_pq2_tensor("blk.0.ffn_gate.weight", hidden, ffn_dim, &scales);
+        let up = repack_pq2_to_ptq1_tensor(&make_ternary_pq2_tensor(
+            "blk.0.ffn_up.weight",
+            hidden,
+            ffn_dim,
+            &scales,
+        ))?;
+        let down = make_ternary_pq2_tensor("blk.0.ffn_down.weight", ffn_dim, hidden, &scales);
+        Ok((gate, up, down))
+    }
+
+    fn verify_multi_lora_rejections(
+        tensors: [&Tensor; 3],
+        activation: &[f32],
+        residual: &[f32],
+        lora_rows: &[Vec<f32>],
+        row_refs: &[&[f32]],
+        limits: NativeQ2ProjectionLimits,
+    ) -> Result<()> {
+        let mut lora_dots = Vec::new();
+        let mut output = Vec::new();
+
+        // 1. Nonfinite lora_a row -> error + atomic poisoning.
+        let mut bad_lora = lora_rows.to_vec();
+        bad_lora[15][17_407] = f32::NAN;
+        let bad_refs: Vec<&[f32]> = bad_lora.iter().map(Vec::as_slice).collect();
+        let mut bad_exec = NativeQ2Executor::new(
+            MultiLoraTestSubmitter::new(4 * 1024 * 1024)?,
+            limits,
+            8 * 1024 * 1024,
+        )
+        .with_resident_weights(4096)?;
+        assert!(
+            bad_exec
+                .project_f32_ffn_chain_multi_lora(
+                    tensors,
+                    activation,
+                    None,
+                    None,
+                    &bad_refs,
+                    &mut lora_dots,
+                    &mut output,
+                )
+                .is_err()
+        );
+        assert!(bad_exec.is_faulted());
+        assert!(lora_dots.is_empty());
+        assert!(output.is_empty());
+        assert_eq!(bad_exec.queue_writes_attempted(), 0);
+        assert!(!bad_exec.supports_f32_ffn_chain_multi_lora(tensors, 4));
+
+        // 2. Nonfinite dot output returned from DSP -> error + atomic poisoning.
+        let mut poison_sub = MultiLoraTestSubmitter::new(4 * 1024 * 1024)?;
+        poison_sub.poison_dot_index = Some(3);
+        let mut poison_exec =
+            NativeQ2Executor::new(poison_sub, limits, 8 * 1024 * 1024).with_resident_weights(4096)?;
+        assert!(
+            poison_exec
+                .project_f32_ffn_chain_multi_lora(
+                    tensors,
+                    activation,
+                    None,
+                    None,
+                    &row_refs[..4],
+                    &mut lora_dots,
+                    &mut output,
+                )
+                .is_err()
+        );
+        assert!(poison_exec.is_faulted());
+        assert!(lora_dots.is_empty());
+        assert!(output.is_empty());
+
+        // 3. Insufficient operation capacity before submission -> error + atomic poisoning.
+        let tight_limits =
+            NativeQ2ProjectionLimits::new(17_408, 17_408, 6, Duration::from_secs(10))
+                .map_err(|_| invalid("limits"))?
+                .with_resident_weights(4 * 1024 * 1024)
+                .map_err(|_| invalid("residency"))?;
+        let mut tight_exec = NativeQ2Executor::new(
+            MultiLoraTestSubmitter::new(4 * 1024 * 1024)?,
+            tight_limits,
+            8 * 1024 * 1024,
+        )
+        .with_resident_weights(4096)?;
+        assert!(
+            tight_exec
+                .project_f32_ffn_chain_multi_lora(
+                    tensors,
+                    activation,
+                    Some(residual),
+                    Some(64),
+                    &row_refs[..4],
+                    &mut lora_dots,
+                    &mut output,
+                )
+                .is_err()
+        );
+        assert!(tight_exec.is_faulted());
+        assert_eq!(tight_exec.queue_writes_attempted(), 0);
+        assert!(lora_dots.is_empty());
+        assert!(output.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn native_q2_ffn_chain_multi_rank_lora_preserves_vtcm_and_rejects_nonfinite() -> Result<()> {
+        let hidden = 128_usize;
+        let ffn_dim = 17_408_usize;
+        let (gate, up, down) = make_ffn_chain_test_tensors(hidden, ffn_dim)?;
+        let limits = NativeQ2ProjectionLimits::new(ffn_dim, ffn_dim, 32, Duration::from_secs(10))
+            .map_err(|_| invalid("limits"))?
+            .with_resident_weights(4 * 1024 * 1024)
+            .map_err(|_| invalid("residency"))?;
+
+        let mut exec = NativeQ2Executor::new(
+            MultiLoraTestSubmitter::new(4 * 1024 * 1024)?,
+            limits,
+            8 * 1024 * 1024,
+        )
+        .with_resident_weights(4096)?;
+        assert!(!exec.supports_f32_ffn_chain_multi_lora([&gate, &up, &down], 0));
+        assert!(!exec.supports_f32_ffn_chain_multi_lora([&gate, &up, &down], 17));
+        for rank in [1_usize, 4, 16] {
+            assert!(exec.supports_f32_ffn_chain_multi_lora([&gate, &up, &down], rank));
+        }
+
+        let activation = vec![0.25_f32; hidden];
+        let residual = vec![1.5_f32; hidden];
+        let lora_rows: Vec<Vec<f32>> = (0..16_usize)
+            .map(|r| {
+                let scale = f32::from(u8::try_from(r + 1).unwrap_or(1)) * 0.03125;
+                (0..ffn_dim)
+                    .map(|j| {
+                        let pat = f32::from(i8::try_from(j % 3).unwrap_or(0) - 1);
+                        scale * pat
+                    })
+                    .collect()
+            })
+            .collect();
+        let row_refs: Vec<&[f32]> = lora_rows.iter().map(Vec::as_slice).collect();
+        let expected_swiglu = MultiLoraTestSubmitter::vtcm_swiglu(&activation, ffn_dim);
+        let expected_dots: Vec<f32> = row_refs
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .zip(&expected_swiglu)
+                    .fold(0.0_f32, |acc, (&a, &s)| a.mul_add(s, acc))
+            })
+            .collect();
+
+        let mut lora_dots = Vec::new();
+        let mut output = Vec::new();
+        exec.project_f32_ffn_chain_multi_lora(
+            [&gate, &up, &down],
+            &activation,
+            Some(&residual),
+            Some(64),
+            &row_refs,
+            &mut lora_dots,
+            &mut output,
+        )?;
+        assert_eq!(lora_dots.len(), 16);
+        assert_eq!(output.len(), hidden);
+        for (actual, expected) in lora_dots.iter().zip(&expected_dots) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+        assert_eq!(exec.submitter.swiglu_host_spills, 0);
+        assert_eq!(exec.submitter.multi_lora_calls, 1);
+        assert_eq!(exec.queue_writes_completed(), 1);
+        assert_eq!(exec.statistics().operations_attempted, 7);
+        assert_eq!(exec.statistics().operations_completed, 7);
+        assert_eq!(exec.operation_capacity(), Some(25));
+        assert!(!exec.is_faulted());
+
+        verify_multi_lora_rejections(
+            [&gate, &up, &down],
+            &activation,
+            &residual,
+            &lora_rows,
+            &row_refs,
+            limits,
+        )
+    }
+
+    #[test]
+    fn native_q2_pack_native_chunk_hexagon_pack_matches_scalar_with_parallel_rows() -> Result<()> {
+        let scales = [0x3800_u16, 0xbc00, 0x0001, 0x3c00, 0xb555];
+        let pq2 = make_ternary_pq2_tensor("blk.0.ffn_gate.weight", 256, 67, &scales);
+        let ptq1 = repack_pq2_to_ptq1_tensor(&pq2)?;
+        let geom_pq2 = ChunkGeometry {
+            kind: PQ2_KIND,
+            total_blocks: 2,
+            row_start: 0,
+            active_rows: 67,
+            block_start: 0,
+            chunk_blocks: 2,
+        };
+        let geom_ptq1 = ChunkGeometry {
+            kind: PTQ1_KIND,
+            ..geom_pq2
+        };
+        let packed_bytes = 67_usize.next_multiple_of(32) * 36 * 2;
+        let mut out_pq2 = vec![0_u8; packed_bytes];
+        let mut out_ptq1 = vec![0_u8; packed_bytes];
+        pack_native_chunk(&pq2.data, geom_pq2, &mut out_pq2, None)?;
+        pack_native_chunk(&ptq1.data, geom_ptq1, &mut out_ptq1, None)?;
+        assert_eq!(out_pq2, out_ptq1);
+
+        if cfg!(feature = "parallel-rows") {
+            let par = RowParallelism::new(4)?;
+            let mut par_pq2 = vec![0_u8; packed_bytes];
+            let mut par_ptq1 = vec![0_u8; packed_bytes];
+            pack_native_chunk(&pq2.data, geom_pq2, &mut par_pq2, Some(&par))?;
+            pack_native_chunk(&ptq1.data, geom_ptq1, &mut par_ptq1, Some(&par))?;
+            assert_eq!(par_pq2, out_pq2);
+            assert_eq!(par_ptq1, out_ptq1);
+        }
         Ok(())
     }
 }

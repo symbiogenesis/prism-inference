@@ -1635,12 +1635,15 @@ pub(super) fn try_step_head_tokens_provisional(
     output: &mut [f32],
 ) -> Option<Result<()>> {
     // The existing singleton head kernel already owns provisional-delta
-    // semantics and the width-128 path retains its first decayed blocks.
+    // semantics and the width-128 path uses single-pass 6-reg + 2-spill-block asm.
     if let [input] = inputs {
         return try_step_head_provisional(previous, state, *input, scale, output);
     }
     let neon = fearless_simd::Level::baseline().as_neon()?;
     let width = inputs[0].key.len();
+    if width == 128 && inputs.len() <= 64 {
+        return try_step_head_128_tokens_provisional(previous, state, inputs, scale, output);
+    }
     for (group, (previous, state)) in previous
         .chunks_exact(width * 8)
         .zip(state.chunks_exact_mut(width * 8))
@@ -1687,6 +1690,64 @@ pub(super) fn try_step_head_tokens_provisional(
                     return Some(Err(error));
                 }
             }
+        }
+    }
+    Some(Ok(()))
+}
+
+fn try_step_head_128_tokens_provisional(
+    previous: &[f32],
+    state: &mut [f32],
+    inputs: &[super::ChunkTokenInput<'_>],
+    scale: f32,
+    output: &mut [f32],
+) -> Option<Result<()>> {
+    const WIDTH: usize = 128;
+    let count = inputs.len();
+    let empty: &[f32] = &[];
+    let mut keys = [empty; 64];
+    let mut queries = [empty; 64];
+    let mut values = [empty; 64];
+    let mut decays = [0.0_f32; 64];
+    let mut betas = [0.0_f32; 64];
+    for (idx, input) in inputs.iter().enumerate() {
+        keys[idx] = input.key;
+        queries[idx] = input.query;
+        values[idx] = input.value;
+        decays[idx] = input.decay;
+        betas[idx] = input.beta;
+    }
+    let completed = bonsai_neon_dot::gdn_step_temporal_head_provisional(
+        previous,
+        state,
+        &keys[..count],
+        &queries[..count],
+        &decays[..count],
+        &values[..count],
+        &betas[..count],
+        scale,
+        output,
+    )?;
+    if completed == WIDTH {
+        return Some(Ok(()));
+    }
+    // Never read the dirty native attempt. The row-major replay
+    // recovers the same error precedence as the defensive helper.
+    for (offset, (prev_row, state_row)) in previous[completed * WIDTH..]
+        .chunks_exact(WIDTH)
+        .zip(state[completed * WIDTH..].chunks_exact_mut(WIDTH))
+        .enumerate()
+    {
+        if let Err(error) = super::step_row_tokens_from(
+            prev_row,
+            state_row,
+            inputs,
+            completed + offset,
+            WIDTH,
+            scale,
+            output,
+        ) {
+            return Some(Err(error));
         }
     }
     Some(Ok(()))

@@ -381,12 +381,17 @@ impl PackedCache {
     ) -> Result<()> {
         let sealed_take = history_tokens.min(self.sealed_rows());
         let tail_take = history_tokens - sealed_take;
+        let full_page_rows = self.page_bytes / self.row_bytes;
         let mut token = 0_usize;
         for page in &self.pages {
             if token >= sealed_take {
                 break;
             }
-            let page_rows = page.len() / self.row_bytes;
+            let page_rows = if page.len() == self.page_bytes {
+                full_page_rows
+            } else {
+                page.len() / self.row_bytes
+            };
             let take = (sealed_take - token).min(page_rows);
             if take > 0 {
                 on_span(&page[..take * self.row_bytes], take, true)?;
@@ -2188,14 +2193,11 @@ fn split_mut_slices<const G: usize>(slice: &mut [f32], stride: usize) -> Result<
     if slice.len() < G * stride {
         return Err(invalid("grouped attention slice length underflow"));
     }
-    let mut rest = slice;
-    let mut out: [&mut [f32]; G] = std::array::from_fn(|_| &mut [][..]);
-    for slot in &mut out {
-        let (head, tail) = std::mem::take(&mut rest).split_at_mut(stride);
-        *slot = head;
-        rest = tail;
+    if stride == 0 {
+        return Ok(std::array::from_fn(|_| &mut [][..]));
     }
-    Ok(out)
+    let mut chunks = slice[..G * stride].chunks_exact_mut(stride);
+    Ok(std::array::from_fn(|_| chunks.next().unwrap_or_default()))
 }
 
 impl PackedAttention<'_> {
@@ -2316,14 +2318,25 @@ impl PackedAttention<'_> {
         stride: usize,
     ) -> Result<()> {
         let mut stack_buf = [0.0_f32; STACK_GROUP_SCORES_LEN];
-        let mut rest = &mut stack_buf[..(G - 1) * stride];
-        let mut score_rows: [&mut [f32]; G] = std::array::from_fn(|_| &mut [][..]);
-        for slot in &mut score_rows[..G - 1] {
-            let (head, tail) = std::mem::take(&mut rest).split_at_mut(stride);
-            *slot = head;
-            rest = tail;
-        }
-        score_rows[G - 1] = first_scores;
+        let mut last = Some(first_scores);
+        let mut score_rows = if stride == 0 {
+            std::array::from_fn(|idx| {
+                if idx + 1 < G {
+                    &mut [][..]
+                } else {
+                    last.take().unwrap_or_default()
+                }
+            })
+        } else {
+            let mut chunks = stack_buf[..(G - 1) * stride].chunks_exact_mut(stride);
+            std::array::from_fn(|idx| {
+                if idx + 1 < G {
+                    chunks.next().unwrap_or_default()
+                } else {
+                    last.take().unwrap_or_default()
+                }
+            })
+        };
         self.attend_chunk_with_score_rows::<G>(base_head, attended, &mut score_rows)
     }
 
@@ -2349,10 +2362,9 @@ impl PackedAttention<'_> {
         let mut token = 0_usize;
         self.keys
             .for_each_span(self.history_tokens, |span, span_rows, trusted| {
-                let mut out_slices: [&mut [f32]; G] = std::array::from_fn(|_| &mut [][..]);
-                for (dst, src) in out_slices.iter_mut().zip(score_rows.iter_mut()) {
-                    *dst = &mut src[token..token + span_rows];
-                }
+                let mut out_slices = score_rows
+                    .each_mut()
+                    .map(|src| &mut src[token..token + span_rows]);
                 if trusted {
                     scanner.score_strided_rows_trusted(
                         span,
@@ -2562,14 +2574,12 @@ fn score_pair_group<const G: usize>(
         .keys
         .for_each_span(pos0, |span, span_rows, trusted| {
             let [rows0, rows1] = score_rows;
-            let mut out0_slices: [&mut [f32]; G] = std::array::from_fn(|_| &mut [][..]);
-            let mut out1_slices: [&mut [f32]; G] = std::array::from_fn(|_| &mut [][..]);
-            for (dst, src) in out0_slices.iter_mut().zip(rows0.iter_mut()) {
-                *dst = &mut src[token..token + span_rows];
-            }
-            for (dst, src) in out1_slices.iter_mut().zip(rows1.iter_mut()) {
-                *dst = &mut src[token..token + span_rows];
-            }
+            let mut out0_slices = rows0
+                .each_mut()
+                .map(|src| &mut src[token..token + span_rows]);
+            let mut out1_slices = rows1
+                .each_mut()
+                .map(|src| &mut src[token..token + span_rows]);
             if trusted {
                 scanner.score_strided_rows_trusted(
                     span,

@@ -95,6 +95,7 @@ fn score_past_prefix<const HEADS: usize>(
 
 // Tiled prefill has appended the whole tile before attention. Restrict both
 // caches to the causal prefix; the current row retains its original F32 dot.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "Explicit causal extent keeps already-appended future KV rows unreachable."
@@ -131,6 +132,43 @@ fn attend_prefix_with_scratch(
     {
         return Err(invalid("invalid six-head attention causal geometry"));
     }
+    attend_prefix_validated(
+        geometry,
+        head,
+        queries,
+        projected,
+        keys,
+        values,
+        past_tokens,
+        current_key,
+        current_value,
+        output,
+        scores,
+        scale,
+        packed_scratch,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Inner causal six-head attention assumes tile or single-row geometry was already validated."
+)]
+fn attend_prefix_validated(
+    geometry: &Geometry,
+    head: usize,
+    queries: &[f32],
+    projected: &[f32],
+    keys: &KvCache,
+    values: &KvCache,
+    past_tokens: usize,
+    current_key: &[f32],
+    current_value: &[f32],
+    output: &mut [f32],
+    scores: &mut [f32],
+    scale: f32,
+    packed_scratch: &mut Vec<[u16; 6]>,
+) -> Result<()> {
+    let width = geometry.head;
     let offset = head / 6 * width;
     let query_rows: [&[f32]; 6] =
         std::array::from_fn(|index| &queries[(head + index) * width..(head + index + 1) * width]);
@@ -438,21 +476,21 @@ fn attend_group_pair(
         rows(&mut first_scores[..6 * (position + 1)], position + 1)?,
         rows(&mut second_scores[..6 * (position + 2)], position + 2)?,
     ];
-    for (cached, key) in keys.tokens().take(position + 1).enumerate() {
-        if cached == position {
-            // Only the second token sees the first token's F16 key;
-            // each token's own key retains the original F32 path.
-            let dots = six::dot(&key[offset..offset + width], query_rows[1])?;
-            for (score, dot) in score_rows[1].iter_mut().zip(dots) {
+    let mut key_iter = keys.tokens();
+    for (cached, key) in (&mut key_iter).take(position).enumerate() {
+        let dots = six::dot_pair(&key[offset..offset + width], query_rows)?;
+        for (scores, dots) in score_rows.iter_mut().zip(dots) {
+            for (score, dot) in scores.iter_mut().zip(dots) {
                 score[cached] = dot * scale;
             }
-        } else {
-            let dots = six::dot_pair(&key[offset..offset + width], query_rows)?;
-            for (scores, dots) in score_rows.iter_mut().zip(dots) {
-                for (score, dot) in scores.iter_mut().zip(dots) {
-                    score[cached] = dot * scale;
-                }
-            }
+        }
+    }
+    if let Some(key) = key_iter.next() {
+        // Only the second token sees the first token's F16 key;
+        // each token's own key retains the original F32 path.
+        let dots = six::dot(&key[offset..offset + width], query_rows[1])?;
+        for (score, dot) in score_rows[1].iter_mut().zip(dots) {
+            score[position] = dot * scale;
         }
     }
     for (token, scores) in score_rows.iter_mut().enumerate() {
@@ -590,7 +628,7 @@ pub(super) fn attend_tile_chunk(
         let [first_output, second_output] = pair_output else {
             let output = &mut pair_output[0];
             for head in (0..geometry.heads).step_by(6) {
-                attend_prefix_with_scratch(
+                attend_prefix_validated(
                     geometry,
                     head,
                     &queries[first],
@@ -695,7 +733,7 @@ pub(super) fn attend_tile_kv_group(
         let position = first_position + first;
         let pair_scores = &mut scores[first * score_stride..(first + pair_tokens) * score_stride];
         if pair_tokens == 1 {
-            attend_prefix_with_scratch(
+            attend_prefix_validated(
                 geometry,
                 head,
                 &queries[first],
@@ -768,7 +806,7 @@ impl BalancedTileContext<'_> {
         let head = kv_head * 6;
         let position = self.first_position + token;
         let needed_scores = 6 * (position + 1);
-        attend_prefix_with_scratch(
+        attend_prefix_validated(
             self.geometry,
             head,
             &self.queries[token],

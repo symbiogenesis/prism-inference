@@ -376,18 +376,34 @@ impl GrammarMaskCache {
         if bitmask.len() < required {
             return Err(invalid("allowed bitmask shorter than logits vocabulary"));
         }
-        for (word_idx, chunk) in logits.chunks_mut(64).enumerate() {
-            let word = bitmask[word_idx];
+        let (full_blocks, tail) = logits.as_chunks_mut::<64>();
+        for (block, &word) in full_blocks.iter_mut().zip(&bitmask[..full_blocks.len()]) {
             if word == u64::MAX {
                 continue;
             }
             if word == 0 {
-                chunk.fill(f32::NEG_INFINITY);
+                block.fill(f32::NEG_INFINITY);
                 continue;
             }
-            for (bit_idx, logit) in chunk.iter_mut().enumerate() {
-                if ((word >> bit_idx) & 1) == 0 {
-                    *logit = f32::NEG_INFINITY;
+            let mut disallowed = !word;
+            while disallowed != 0 {
+                let bit_idx = usize::try_from(disallowed.trailing_zeros())?;
+                block[bit_idx] = f32::NEG_INFINITY;
+                disallowed &= disallowed - 1;
+            }
+        }
+        if !tail.is_empty() {
+            let word = bitmask[full_blocks.len()];
+            let tail_mask = (1_u64 << tail.len()) - 1;
+            let masked_word = word & tail_mask;
+            if masked_word == 0 {
+                tail.fill(f32::NEG_INFINITY);
+            } else if masked_word != tail_mask {
+                let mut disallowed = (!word) & tail_mask;
+                while disallowed != 0 {
+                    let bit_idx = usize::try_from(disallowed.trailing_zeros())?;
+                    tail[bit_idx] = f32::NEG_INFINITY;
+                    disallowed &= disallowed - 1;
                 }
             }
         }
@@ -1123,4 +1139,96 @@ fn stack_accepts_piece(
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GrammarMaskCache;
+    use crate::Result;
+
+    fn reference_bit_by_bit_mask(logits: &mut [f32], bitmask: &[u64]) {
+        for (idx, logit) in logits.iter_mut().enumerate() {
+            let word = bitmask[idx >> 6];
+            if ((word >> (idx & 63)) & 1) == 0 {
+                *logit = f32::NEG_INFINITY;
+            }
+        }
+    }
+
+    #[test]
+    fn grammar_mask_word_skip_matches_bit_by_bit_exact() -> Result<()> {
+        let word_patterns = [
+            0_u64,
+            u64::MAX,
+            1_u64,
+            1_u64 << 63,
+            (1_u64 << 31) | (1_u64 << 63),
+            !1_u64,
+            !(1_u64 << 63),
+            0x5555_5555_5555_5555,
+            0xaaaa_aaaa_aaaa_aaaa,
+            0x0123_4567_89ab_cdef,
+        ];
+
+        for len in [
+            0_usize, 1, 2, 63, 64, 65, 127, 128, 129, 248_257, 248_319, 248_320,
+        ] {
+            let words = len.div_ceil(64);
+            let initial: Vec<f32> = (0..len)
+                .map(|i| match i % 5 {
+                    0 => -0.0,
+                    1 => 0.0,
+                    2 => f32::MIN,
+                    3 => f32::MAX,
+                    _ => f32::from_bits(u32::try_from((i % 1024) + 1).unwrap_or(1)),
+                })
+                .collect();
+
+            if words > 0 {
+                let short_mask = vec![u64::MAX; words - 1];
+                let mut check_err = initial.clone();
+                assert!(
+                    GrammarMaskCache::apply_bitmask_to_logits(&mut check_err, &short_mask).is_err()
+                );
+            }
+
+            let mut mixed_mask = Vec::with_capacity(words);
+            for w in 0..words {
+                mixed_mask.push(word_patterns[w % word_patterns.len()]);
+            }
+
+            let tail_variants: &[u64] = if words == 0 {
+                &[0]
+            } else {
+                &[
+                    0_u64,
+                    u64::MAX,
+                    1_u64,
+                    1_u64 << 62,
+                    1_u64 << 63,
+                    !(1_u64 << 63),
+                    0x5555_5555_5555_5555,
+                    !1_u64,
+                ]
+            };
+
+            for &tail_word in tail_variants {
+                if words > 0 {
+                    mixed_mask[words - 1] = tail_word;
+                }
+                let mut actual = initial.clone();
+                let mut expected = initial.clone();
+                GrammarMaskCache::apply_bitmask_to_logits(&mut actual, &mixed_mask)?;
+                reference_bit_by_bit_mask(&mut expected, &mixed_mask);
+                for (idx, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "mismatch at len={len} idx={idx} tail_word={tail_word:#x}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }

@@ -280,8 +280,11 @@ pub struct VulkanBatchedConfig {
     /// Evaluate GDN gates in the Conv1D/SiLU/L2 epilogue for supported recurrent shapes.
     /// Independent device parity is required before enabling this experimental path.
     pub fuse_gdn_gates: bool,
-    /// Enable experimental resident top-k selection for sampling cutoffs 2 through 20.
+    /// Enable resident top-k selection for sampling cutoffs 2 through 20.
     pub compact_sampled_top_k: bool,
+    /// Enable `VK_KHR_cooperative_matrix` FP16 prefill GEMM dispatch for eligible `PQ2_0`
+    /// projection subgroups when the device exposes a supported cooperative matrix shape.
+    pub use_coopmat_prefill: bool,
     /// Optional disk file path for persisting driver `VkPipelineCache` binaries across runs.
     ///
     /// When `Some`, [`VulkanBatchedGraphExecutor::open_with_adapters`] attempts to seed the
@@ -304,6 +307,7 @@ impl Default for VulkanBatchedConfig {
             verification_tile_tokens: 0,
             fuse_gdn_gates: false,
             compact_sampled_top_k: false,
+            use_coopmat_prefill: false,
             pipeline_cache_path: None,
         }
     }
@@ -1786,6 +1790,7 @@ struct ProjectionGroupSync {
     src_barrier_emitted: bool,
     used_q8k: bool,
     used_q8_0: bool,
+    used_b_f16: bool,
     used_perm_tmp: bool,
     used_sign_tmp: bool,
     used_transformed: bool,
@@ -2032,6 +2037,7 @@ struct GpuGraphScratch {
     sign_tmp: BufferId,
     act_q8k: BufferId,
     act_q8_0: BufferId,
+    b_f16_scratch: Option<BufferId>,
     proj_a: BufferId,
     proj_b: BufferId,
     proj_c: BufferId,
@@ -2146,6 +2152,9 @@ fn validate_state_and_scratch_isolation(
         scratch_ids.insert(id.index());
     }
     scratch_ids.insert(scratch.argmax_out_id().index());
+    if let Some(buf) = scratch.b_f16_scratch {
+        scratch_ids.insert(buf.index());
+    }
     if let Some(compact) = &scratch.compact_vocab {
         scratch_ids.extend(compact.candidates.iter().map(|id| id.index()));
         scratch_ids.insert(compact.output.index());
@@ -2742,6 +2751,7 @@ impl VulkanBatchedGraphExecutor {
                 config.attention_strategy,
                 max_shared_mem,
             ),
+            pipelines.coopmat.filter(|_| config.use_coopmat_prefill),
             &mut guard,
         )?;
 
@@ -4961,6 +4971,7 @@ impl VulkanBatchedGraphExecutor {
                     true,
                     tokens,
                     eps_bits,
+                    true,
                 )?
             }
             GpuLayerAttention::Full {
@@ -4983,6 +4994,7 @@ impl VulkanBatchedGraphExecutor {
                     allow_skip,
                     tokens,
                     eps_bits,
+                    true,
                 )?
             }
         };
@@ -5063,12 +5075,18 @@ impl VulkanBatchedGraphExecutor {
             (self.layers[layer_idx].ffn_gate, self.scratch.proj_a),
             (self.layers[layer_idx].ffn_up, self.scratch.proj_b),
         ];
+        let ffn_uses_fused = self.can_use_fused_ffn_for(
+            self.layers[layer_idx].ffn_gate,
+            self.layers[layer_idx].ffn_up,
+            post_tokens,
+        );
         let ffn_prequantized = self.try_push_fused_add_rms_norm_hadamard1024(
             post_norm_w,
             &ffn_targets,
             true,
             post_tokens,
             eps_bits,
+            !ffn_uses_fused,
         )?;
         if ffn_prequantized.is_none() {
             self.push_add_rms_norm_barrier(
@@ -6143,6 +6161,60 @@ impl VulkanBatchedGraphExecutor {
         Ok(())
     }
 
+    fn push_pack_b_f16_coopmat(
+        &mut self,
+        cm: CoopMatPipelines,
+        src_f32_buf: BufferId,
+        b_f16_scratch: BufferId,
+        cols: usize,
+        tokens: usize,
+        barrier_before: bool,
+    ) -> Result<(u32, u32), Error> {
+        push_pack_b_f16_coopmat_to_batch(
+            &mut self.batch_recorder,
+            &self.device.capabilities().compute_limits,
+            cm,
+            src_f32_buf,
+            b_f16_scratch,
+            cols,
+            tokens,
+            barrier_before,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "CoopMat GEMM dispatch binds weight span, packed B scratch, output buffer, and tile padding."
+    )]
+    fn push_pq2_coopmat_gemm(
+        &mut self,
+        cm: CoopMatPipelines,
+        weight_span: BufferSpan,
+        rows: usize,
+        cols: usize,
+        b_f16_scratch: BufferId,
+        out_buf: BufferId,
+        tokens: usize,
+        k_padded: u32,
+        n_padded: u32,
+        barrier_before: bool,
+    ) -> Result<(), Error> {
+        push_pq2_coopmat_gemm_to_batch(
+            &mut self.batch_recorder,
+            &self.device.capabilities().compute_limits,
+            cm,
+            weight_span,
+            rows,
+            cols,
+            b_f16_scratch,
+            out_buf,
+            tokens,
+            k_padded,
+            n_padded,
+            barrier_before,
+        )
+    }
+
     /// Dispatches `VK_KHR_cooperative_matrix` `PQ2_0` × `f16` GEMM when compiled and eligible.
     ///
     /// Returns `Ok(true)` if `CoopMat` stages were enqueued, or `Ok(false)` when ineligible.
@@ -6169,45 +6241,26 @@ impl VulkanBatchedGraphExecutor {
         if can_use_coopmat_prefill(self.device.capabilities(), tokens, rows, cols).is_none() {
             return Ok(false);
         }
-        let rows_u32 = u32::try_from(rows)
-            .map_err(|_| Error::ResourceLimit("coopmat rows exceed u32".to_owned()))?;
-        let cols_u32 = u32::try_from(cols)
-            .map_err(|_| Error::ResourceLimit("coopmat cols exceed u32".to_owned()))?;
-        let tokens_u32 = u32::try_from(tokens)
-            .map_err(|_| Error::ResourceLimit("coopmat tokens exceed u32".to_owned()))?;
-        let blocks_u32 = u32::try_from(cols / 128)
-            .map_err(|_| Error::ResourceLimit("coopmat blocks exceed u32".to_owned()))?;
-        let k_padded = cols_u32.div_ceil(cm.k_tile) * cm.k_tile;
-        let n_padded = tokens_u32.div_ceil(cm.n_tile) * cm.n_tile;
-        let pack_elems = k_padded
-            .checked_mul(n_padded)
-            .ok_or_else(|| Error::ResourceLimit("coopmat B pack elements overflow".to_owned()))?;
-        self.batch_recorder.push_barrier(
-            cm.pack_b_f16,
-            &[
-                BufferSpan::whole(src_f32_buf),
-                BufferSpan::whole(b_f16_scratch),
-            ],
-            &[tokens_u32, cols_u32, k_padded, n_padded],
-            checked_grid(&self.device, [pack_elems.div_ceil(64), 1, 1])?,
-        );
-        self.batch_recorder.push_barrier(
-            cm.pq2_q8k_gemm,
-            &[
-                weight_span,
-                BufferSpan::whole(b_f16_scratch),
-                BufferSpan::whole(out_buf),
-            ],
-            &[rows_u32, blocks_u32, tokens_u32, k_padded, n_padded],
-            checked_grid(
-                &self.device,
-                [
-                    rows_u32.div_ceil(cm.m_tile),
-                    tokens_u32.div_ceil(cm.n_tile),
-                    1,
-                ],
-            )?,
-        );
+        let (k_padded, n_padded) = self.push_pack_b_f16_coopmat(
+            cm,
+            src_f32_buf,
+            b_f16_scratch,
+            cols,
+            tokens,
+            true,
+        )?;
+        self.push_pq2_coopmat_gemm(
+            cm,
+            weight_span,
+            rows,
+            cols,
+            b_f16_scratch,
+            out_buf,
+            tokens,
+            k_padded,
+            n_padded,
+            true,
+        )?;
         Ok(true)
     }
 
@@ -7049,6 +7102,29 @@ impl VulkanBatchedGraphExecutor {
         Ok(act_buf)
     }
 
+    fn can_use_fused_ffn_for(
+        &self,
+        ffn_gate: GpuMatrixWeight,
+        ffn_up: GpuMatrixWeight,
+        tokens: usize,
+    ) -> bool {
+        let lora_active = self.multi_rank_scale.is_some_and(|scale| scale != 0.0)
+            && (ffn_gate.multi_rank.is_some() || ffn_up.multi_rank.is_some());
+        (1..=4).contains(&tokens)
+            && !lora_active
+            && ffn_gate.encoding == ffn_up.encoding
+            && matches!(
+                ffn_gate.encoding,
+                WeightEncoding::Pq2Q8k | WeightEncoding::Pq2Q8_0 | WeightEncoding::Ptq1Q8_0
+            )
+            && ffn_gate.basis() == ffn_up.basis()
+            && ffn_gate.rows == ffn_up.rows
+            && ffn_gate.cols == ffn_up.cols
+            && ffn_gate.rows > 0
+            && ffn_gate.cols > 0
+            && ffn_gate.cols.is_multiple_of(128)
+    }
+
     fn try_record_fused_ffn_gate_up_swiglu(
         &mut self,
         src_buf: BufferId,
@@ -7297,6 +7373,7 @@ impl VulkanBatchedGraphExecutor {
                 true,
                 logit_rows,
                 eps_bits,
+                true,
             )?;
             if prequantized.is_none() {
                 self.push_add_rms_norm_barrier(
@@ -7471,7 +7548,179 @@ where
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Packs f32 activations to padded f16 B layout for CoopMat without owning executor state."
+)]
+fn push_pack_b_f16_coopmat_to_batch(
+    batch: &mut CommandBatchRecorder,
+    limits: &crate::VulkanComputeLimits,
+    cm: CoopMatPipelines,
+    src_f32_buf: BufferId,
+    b_f16_scratch: BufferId,
+    cols: usize,
+    tokens: usize,
+    barrier_before: bool,
+) -> Result<(u32, u32), Error> {
+    let cols_u32 = u32::try_from(cols)
+        .map_err(|_| Error::ResourceLimit("coopmat cols exceed u32".to_owned()))?;
+    let tokens_u32 = u32::try_from(tokens)
+        .map_err(|_| Error::ResourceLimit("coopmat tokens exceed u32".to_owned()))?;
+    let k_padded = cols_u32.div_ceil(cm.k_tile) * cm.k_tile;
+    let n_padded = tokens_u32.div_ceil(cm.n_tile) * cm.n_tile;
+    let pack_elems = k_padded
+        .checked_mul(n_padded)
+        .ok_or_else(|| Error::ResourceLimit("coopmat B pack elements overflow".to_owned()))?;
+    batch.push(
+        cm.pack_b_f16,
+        &[
+            BufferSpan::whole(src_f32_buf),
+            BufferSpan::whole(b_f16_scratch),
+        ],
+        &[tokens_u32, cols_u32, k_padded, n_padded],
+        checked_grid_limits(limits, [pack_elems.div_ceil(64), 1, 1])?,
+        barrier_before,
+    );
+    Ok((k_padded, n_padded))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Records one PQ2_0 x f16 CoopMat GEMM stage with explicit barrier and padded B dimensions."
+)]
+fn push_pq2_coopmat_gemm_to_batch(
+    batch: &mut CommandBatchRecorder,
+    limits: &crate::VulkanComputeLimits,
+    cm: CoopMatPipelines,
+    weight_span: BufferSpan,
+    rows: usize,
+    cols: usize,
+    b_f16_scratch: BufferId,
+    out_buf: BufferId,
+    tokens: usize,
+    k_padded: u32,
+    n_padded: u32,
+    barrier_before: bool,
+) -> Result<(), Error> {
+    let rows_u32 = u32::try_from(rows)
+        .map_err(|_| Error::ResourceLimit("coopmat rows exceed u32".to_owned()))?;
+    let tokens_u32 = u32::try_from(tokens)
+        .map_err(|_| Error::ResourceLimit("coopmat tokens exceed u32".to_owned()))?;
+    let blocks_u32 = u32::try_from(cols / 128)
+        .map_err(|_| Error::ResourceLimit("coopmat blocks exceed u32".to_owned()))?;
+    batch.push(
+        cm.pq2_q8k_gemm,
+        &[
+            weight_span,
+            BufferSpan::whole(b_f16_scratch),
+            BufferSpan::whole(out_buf),
+        ],
+        &[rows_u32, blocks_u32, tokens_u32, k_padded, n_padded],
+        checked_grid_limits(
+            limits,
+            [
+                rows_u32.div_ceil(cm.m_tile),
+                tokens_u32.div_ceil(cm.n_tile),
+                1,
+            ],
+        )?,
+        barrier_before,
+    );
+    Ok(())
+}
+
+fn coopmat_prefill_dispatch_plan(
+    caps: &VulkanDeviceCapabilities,
+    use_coopmat_prefill: bool,
+    coopmat: Option<CoopMatPipelines>,
+    b_f16_scratch: Option<BufferId>,
+    group: &[(GpuMatrixWeight, BufferId)],
+    tokens: usize,
+) -> Option<(CoopMatPipelines, BufferId)> {
+    if !use_coopmat_prefill || group.is_empty() {
+        return None;
+    }
+    let cm = coopmat?;
+    let scratch = b_f16_scratch?;
+    let tokens_u32 = u32::try_from(tokens).ok()?;
+    let n_padded = tokens_u32.div_ceil(cm.n_tile) * cm.n_tile;
+    let max_wg = caps.compute_limits.max_compute_work_group_count;
+    let all_qualify = group.iter().all(|(w, _)| {
+        if w.encoding != WeightEncoding::Pq2Q8k
+            || can_use_coopmat_prefill(caps, tokens, w.rows, w.cols).is_none()
+        {
+            return false;
+        }
+        let Ok(rows_u32) = u32::try_from(w.rows) else {
+            return false;
+        };
+        let Ok(cols_u32) = u32::try_from(w.cols) else {
+            return false;
+        };
+        let k_padded = cols_u32.div_ceil(cm.k_tile) * cm.k_tile;
+        let Some(pack_elems) = k_padded.checked_mul(n_padded) else {
+            return false;
+        };
+        pack_elems.div_ceil(64) <= max_wg[0]
+            && rows_u32.div_ceil(cm.m_tile) <= max_wg[0]
+            && tokens_u32.div_ceil(cm.n_tile) <= max_wg[1]
+    });
+    all_qualify.then_some((cm, scratch))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shares one pack_b_f16 dispatch across all eligible PQ2_0 siblings with barrier_before=false on idx>0."
+)]
+fn record_coopmat_subgroup_into_batch(
+    batch: &mut CommandBatchRecorder,
+    limits: &crate::VulkanComputeLimits,
+    cm: CoopMatPipelines,
+    b_f16_scratch: BufferId,
+    act_buf: BufferId,
+    src_buf: BufferId,
+    cols: usize,
+    group: &[(GpuMatrixWeight, BufferId)],
+    tokens: usize,
+    sync: &mut ProjectionGroupSync,
+) -> Result<(), Error> {
+    let pack_barrier = act_buf != src_buf || !sync.src_barrier_emitted || sync.used_b_f16;
+    let (k_padded, n_padded) = push_pack_b_f16_coopmat_to_batch(
+        batch,
+        limits,
+        cm,
+        act_buf,
+        b_f16_scratch,
+        cols,
+        tokens,
+        pack_barrier,
+    )?;
+    sync.src_barrier_emitted = true;
+    sync.used_b_f16 = true;
+    for (idx, &(weight, out_buf)) in group.iter().enumerate() {
+        push_pq2_coopmat_gemm_to_batch(
+            batch,
+            limits,
+            cm,
+            weight.span,
+            weight.rows,
+            weight.cols,
+            b_f16_scratch,
+            out_buf,
+            tokens,
+            k_padded,
+            n_padded,
+            idx == 0,
+        )?;
+    }
+    Ok(())
+}
+
 impl VulkanBatchedGraphExecutor {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Checks CoopMat prefill eligibility and suppresses redundant Q8_K prequantization when CoopMat handles the subgroup."
+    )]
     fn try_push_fused_add_rms_norm_hadamard1024(
         &mut self,
         norm_w: BufferId,
@@ -7479,6 +7728,7 @@ impl VulkanBatchedGraphExecutor {
         allow_skip_norm_out: bool,
         tokens: usize,
         eps_bits: u32,
+        allow_coopmat_override: bool,
     ) -> Result<Option<PreQuantizedBasis>, Error> {
         let dim = self.geometry.embedding;
         let Some(plan) = plan_fused_add_rms_norm_hadamard1024_for(
@@ -7490,6 +7740,15 @@ impl VulkanBatchedGraphExecutor {
         ) else {
             return Ok(None);
         };
+        if allow_coopmat_override
+            && with_filtered_targets(
+                targets,
+                |(w, _)| w.basis() == (true, false),
+                |rot_group| Ok(self.coopmat_subgroup_plan(rot_group, tokens).is_some()),
+            )?
+        {
+            return Ok(None);
+        }
 
         let dim_u32 = u32::try_from(dim)
             .map_err(|_| Error::ResourceLimit("add_rms_norm dim exceeds u32".to_owned()))?;
@@ -7927,11 +8186,27 @@ impl VulkanBatchedGraphExecutor {
             }
         }
 
-        let act_buf = if fused_h1024 {
+        let coopmat_plan = self.coopmat_subgroup_plan(group, tokens);
+        let act_buf = if fused_h1024 && coopmat_plan.is_none() {
             src_buf
         } else {
             self.apply_forward_basis_transform_tokens(src_buf, cols, basis, tokens, sync)?
         };
+
+        if let Some((cm, b_f16_scratch)) = coopmat_plan {
+            return record_coopmat_subgroup_into_batch(
+                &mut self.batch_recorder,
+                &self.device.capabilities().compute_limits,
+                cm,
+                b_f16_scratch,
+                act_buf,
+                src_buf,
+                cols,
+                group,
+                tokens,
+                sync,
+            );
+        }
 
         if fused_h1024 {
             return self.dispatch_fused_hadamard1024_projection_group(
@@ -7968,6 +8243,21 @@ impl VulkanBatchedGraphExecutor {
         }
 
         self.dispatch_prepared_projection_group_tokens(src_buf, act_buf, cols, group, tokens, sync)
+    }
+
+    fn coopmat_subgroup_plan(
+        &self,
+        group: &[(GpuMatrixWeight, BufferId)],
+        tokens: usize,
+    ) -> Option<(CoopMatPipelines, BufferId)> {
+        coopmat_prefill_dispatch_plan(
+            self.device.capabilities(),
+            self.config.use_coopmat_prefill,
+            self.pipelines.coopmat,
+            self.scratch.b_f16_scratch,
+            group,
+            tokens,
+        )
     }
 
     #[expect(
@@ -10355,13 +10645,42 @@ fn build_tile_scratch_plan(
     })
 }
 
+fn plan_coopmat_b_f16_bytes(
+    max_proj_in: usize,
+    tile_tokens: usize,
+    n_tile: u32,
+    k_tile: u32,
+) -> Result<u64, Error> {
+    let k_tile_usize = usize::try_from(k_tile.max(1))
+        .map_err(|_| Error::ResourceLimit("coopmat k_tile exceeds usize".to_owned()))?;
+    let n_tile_usize = usize::try_from(n_tile.max(1))
+        .map_err(|_| Error::ResourceLimit("coopmat n_tile exceeds usize".to_owned()))?;
+    let k_padded = max_proj_in.div_ceil(k_tile_usize) * k_tile_usize;
+    let n_padded = tile_tokens.div_ceil(n_tile_usize) * n_tile_usize;
+    let elems = k_padded
+        .checked_mul(n_padded)
+        .ok_or_else(|| Error::ResourceLimit("coopmat b_f16 scratch overflow".to_owned()))?;
+    let byte_len = elems
+        .checked_mul(size_of::<u16>())
+        .ok_or_else(|| Error::ResourceLimit("coopmat b_f16 bytes overflow".to_owned()))?;
+    let byte_len_u64 = u64::try_from(byte_len)
+        .map_err(|_| Error::ResourceLimit("coopmat b_f16 bytes exceed u64".to_owned()))?;
+    Ok(byte_len_u64.max(MIN_SCRATCH_BYTES))
+}
+
 fn check_tile_scratch_limits(
     plan: &TileScratchPlan,
+    extra_scratch_bytes: u64,
     scratch_budget_bytes: u64,
     max_storage_range: u32,
 ) -> Result<(), Error> {
     let range_u64 = u64::from(max_storage_range);
-    let total_scratch: u64 = plan.sizes.iter().try_fold(0_u64, |acc, &sz| {
+    if extra_scratch_bytes > range_u64 {
+        return Err(Error::ResourceLimit(format!(
+            "extra scratch buffer size {extra_scratch_bytes} exceeds maxStorageBufferRange {max_storage_range}"
+        )));
+    }
+    let total_scratch: u64 = plan.sizes.iter().try_fold(extra_scratch_bytes, |acc, &sz| {
         if sz > range_u64 {
             return Err(Error::ResourceLimit(format!(
                 "scratch buffer size {sz} exceeds maxStorageBufferRange {max_storage_range}"
@@ -10387,6 +10706,33 @@ fn plan_tile_scratch(
     max_wg: [u32; 3],
     use_flash_gqa6: bool,
 ) -> Result<TileScratchPlan, Error> {
+    let (plan, _) = plan_tile_scratch_with_coopmat(
+        geometry,
+        max_adapter_rank,
+        prefill_tile_tokens,
+        scratch_budget_bytes,
+        max_storage_range,
+        max_wg,
+        use_flash_gqa6,
+        None,
+    )?;
+    Ok(plan)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Plans tile scratch capacities including optional CoopMat f16 B-packing buffer within budget."
+)]
+fn plan_tile_scratch_with_coopmat(
+    geometry: &GraphGeometry,
+    max_adapter_rank: usize,
+    prefill_tile_tokens: usize,
+    scratch_budget_bytes: u64,
+    max_storage_range: u32,
+    max_wg: [u32; 3],
+    use_flash_gqa6: bool,
+    coopmat_tiles: Option<[u32; 2]>,
+) -> Result<(TileScratchPlan, Option<u64>), Error> {
     let max_proj_in = [
         geometry.embedding,
         geometry.feed_forward,
@@ -10429,29 +10775,52 @@ fn plan_tile_scratch(
         logits_bytes: f32_slice_bytes(geometry.vocabulary)?.max(MIN_SCRATCH_BYTES),
     };
 
+    let coopmat_extra_for = |tokens: usize| -> Result<Option<u64>, Error> {
+        let Some([n_tile, k_tile]) = coopmat_tiles.filter(|_| tokens >= 16) else {
+            return Ok(None);
+        };
+        Ok(Some(plan_coopmat_b_f16_bytes(
+            max_proj_in,
+            tokens,
+            n_tile,
+            k_tile,
+        )?))
+    };
+
     let mut tile_cap = compute_max_wg_tile_tokens(geometry, max_wg, prefill_tile_tokens);
-    loop {
+    let b_f16_bytes = loop {
         let candidate = build_tile_scratch_plan(&inputs, tile_cap, 1)?;
-        match check_tile_scratch_limits(&candidate, scratch_budget_bytes, max_storage_range) {
-            Ok(()) => break,
+        let extra = coopmat_extra_for(tile_cap)?;
+        match check_tile_scratch_limits(
+            &candidate,
+            extra.unwrap_or(0),
+            scratch_budget_bytes,
+            max_storage_range,
+        ) {
+            Ok(()) => break extra,
             Err(_) if tile_cap > 1 => {
                 tile_cap -= 1;
             }
             Err(err) => return Err(err),
         }
-    }
+    };
 
     let mut score_tokens = if use_flash_gqa6 { 1 } else { tile_cap };
     let chosen = loop {
         if let Ok(candidate) = build_tile_scratch_plan(&inputs, tile_cap, score_tokens)
-            && check_tile_scratch_limits(&candidate, scratch_budget_bytes, max_storage_range)
-                .is_ok()
+            && check_tile_scratch_limits(
+                &candidate,
+                b_f16_bytes.unwrap_or(0),
+                scratch_budget_bytes,
+                max_storage_range,
+            )
+            .is_ok()
         {
             break candidate;
         }
         score_tokens -= 1;
     };
-    Ok(chosen)
+    Ok((chosen, b_f16_bytes))
 }
 
 fn validate_verification_tile_tokens(tokens: usize) -> Result<(), Error> {
@@ -10473,6 +10842,10 @@ fn verification_logit_bytes(
     Ok(f32_slice_bytes(elements)?.max(MIN_SCRATCH_BYTES))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Allocates all graph scratch, staging, logit, and optional CoopMat f16 buffers within device limits."
+)]
 fn allocate_scratch(
     geometry: &GraphGeometry,
     max_adapter_rank: usize,
@@ -10480,6 +10853,7 @@ fn allocate_scratch(
     max_storage_range: u32,
     max_wg: [u32; 3],
     use_flash_gqa6: bool,
+    coopmat: Option<CoopMatPipelines>,
     guard: &mut BufferCleanupGuard<'_>,
 ) -> Result<GpuGraphScratch, Error> {
     let logits_bytes =
@@ -10507,7 +10881,7 @@ fn allocate_scratch(
                 Error::ResourceLimit("additional logit output exceeds scratch budget".to_owned())
             })?
     };
-    let plan = plan_tile_scratch(
+    let (plan, b_f16_bytes) = plan_tile_scratch_with_coopmat(
         geometry,
         max_adapter_rank,
         config.prefill_tile_tokens,
@@ -10515,6 +10889,7 @@ fn allocate_scratch(
         max_storage_range,
         max_wg,
         use_flash_gqa6,
+        coopmat.map(|cm| [cm.n_tile, cm.k_tile]),
     )?;
     let sizes = plan.sizes;
 
@@ -10550,6 +10925,9 @@ fn allocate_scratch(
         sign_tmp: guard.alloc_storage(sizes[5])?,
         act_q8k: guard.alloc_storage(sizes[6])?,
         act_q8_0: guard.alloc_storage(sizes[7])?,
+        b_f16_scratch: b_f16_bytes
+            .map(|bytes| guard.alloc_storage(bytes))
+            .transpose()?,
         proj_a: guard.alloc_storage(sizes[8])?,
         proj_b: guard.alloc_storage(sizes[9])?,
         proj_c: guard.alloc_storage(sizes[10])?,
@@ -10634,6 +11012,20 @@ impl RopeFrequencyPlan {
     }
 }
 
+fn hash_config_opt_in_provenance(
+    hasher: &mut Hasher,
+    config: &VulkanBatchedConfig,
+) -> Result<(), Error> {
+    if config.verification_tile_tokens != 0 {
+        hash_str(hasher, b"verify-all-logits:", "v1")?;
+        hash_usize(hasher, config.verification_tile_tokens)?;
+    }
+    if config.use_coopmat_prefill {
+        hash_str(hasher, b"coopmat-prefill:", "v1")?;
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Binds all static provenance inputs (device, model, chunk policy, kernel path, shaders, adapters) into one SHA-256."
@@ -10668,10 +11060,7 @@ fn compute_base_provenance(
     hash_u32(&mut hasher, u32::from(resolved_pinned_arithmetic))?;
     hash_u64(&mut hasher, config.scratch_budget_bytes)?;
     hash_usize(&mut hasher, config.prefill_tile_tokens)?;
-    if config.verification_tile_tokens != 0 {
-        hash_str(&mut hasher, b"verify-all-logits:", "v1")?;
-        hash_usize(&mut hasher, config.verification_tile_tokens)?;
-    }
+    hash_config_opt_in_provenance(&mut hasher, config)?;
     hash_str(&mut hasher, b"adapters:", adapter_content_sha256)?;
 
     // Also include sample attention cache key to tie planner geometry/limits cleanly.
@@ -13617,6 +14006,7 @@ mod tests {
             sign_tmp: BufferId(107),
             act_q8k: BufferId(108),
             act_q8_0: BufferId(109),
+            b_f16_scratch: None,
             proj_a: BufferId(110),
             proj_b: BufferId(111),
             proj_c: BufferId(112),

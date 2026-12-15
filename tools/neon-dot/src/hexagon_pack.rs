@@ -269,10 +269,10 @@ mod aarch64 {
         uint8x8_t, uint8x16_t, uint32x4_t, vaddq_u16, vandq_u16, vandq_u64, vdupq_n_u16,
         vdupq_n_u32, vdupq_n_u64, veorq_u64, vget_high_u8, vget_lane_u32, vget_low_u8,
         vgetq_lane_u32, vld1_u8, vld1q_u8, vld1q_u32, vmovl_u8, vmovn_u16, vorrq_u32,
-        vreinterpret_u32_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u64, vreinterpretq_u32_u64,
-        vreinterpretq_u64_u8, vreinterpretq_u64_u32, vshlq_n_u16, vshlq_n_u32, vshlq_n_u64,
-        vshrq_n_u16, vshrq_n_u64, vst1q_u8, vtrn1q_u32, vtrn1q_u64, vtrn2q_u32, vtrn2q_u64,
-        vuzp1q_u8,
+        vreinterpret_u32_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u64, vreinterpretq_u32_u8,
+        vreinterpretq_u32_u64, vreinterpretq_u64_u8, vreinterpretq_u64_u32, vshlq_n_u16,
+        vshlq_n_u32, vshlq_n_u64, vshrq_n_u16, vshrq_n_u64, vst1q_u8, vtrn1q_u32, vtrn1q_u64,
+        vtrn2q_u32, vtrn2q_u64, vuzp1q_u8,
     };
 
     use super::{
@@ -290,7 +290,11 @@ mod aarch64 {
             let mut digit = 0_usize;
             while digit < 4 {
                 fraction *= 3;
-                digits[digit] = u32::from(fraction >> 8);
+                digits[digit] = match fraction >> 8 {
+                    0 => 0,
+                    1 => 1,
+                    _ => 2,
+                };
                 fraction &= 255;
                 digit += 1;
             }

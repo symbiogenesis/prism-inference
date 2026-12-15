@@ -275,7 +275,7 @@ mod native {
             sums = vaddq_s32(sums, vaddq_s32(vaddq_s32(c0, c1), vaddq_s32(c2, c3)));
             let lo = vcombine_s16(vmovn_s32(c0), vmovn_s32(c1));
             let hi = vcombine_s16(vmovn_s32(c2), vmovn_s32(c3));
-            let bytes = core::arch::aarch64::vcombine_s8(vmovn_s16(lo), vmovn_s16(hi));
+            let bytes = vcombine_s8(vmovn_s16(lo), vmovn_s16(hi));
             // SAFETY: the destination is a unique full sixteen-byte array.
             unsafe { vst1q_s8(dst.as_mut_ptr(), bytes) };
         }

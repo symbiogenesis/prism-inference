@@ -1004,7 +1004,7 @@ pub(super) const fn aligned_chunk_rows_with_factor(
     }
 }
 
-#[cfg(feature = "parallel-rows")]
+#[cfg(all(test, feature = "parallel-rows"))]
 pub(super) const fn aligned_chunk_rows(rows: usize, workers: usize, align: usize) -> usize {
     aligned_chunk_rows_with_factor(rows, workers, align, DECODE_CHUNK_WORK_FACTOR)
 }

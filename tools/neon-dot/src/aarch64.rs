@@ -13806,6 +13806,26 @@ pub(super) fn gdn_step_head_provisional(
     Some(completed)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep immutable source, provisional state and output, and per-token operands explicit."
+)]
+pub(super) fn gdn_step_temporal_head_provisional(
+    previous: &[f32],
+    states: &mut [f32],
+    keys: &[&[f32]],
+    queries: &[&[f32]],
+    decays: &[f32],
+    values: &[&[f32]],
+    betas: &[f32],
+    scale: f32,
+    output: &mut [f32],
+) -> Option<usize> {
+    gdn128::step_temporal_head(
+        previous, states, keys, queries, decays, values, betas, scale, output,
+    )
+}
+
 const fn build_q1_sign_table() -> [u64; 256] {
     let mut table = [0_u64; 256];
     let mut byte = 0_usize;

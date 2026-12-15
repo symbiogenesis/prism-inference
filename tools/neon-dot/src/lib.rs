@@ -3552,14 +3552,6 @@ pub fn gdn_step_head_provisional(
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-#[allow(
-    unsafe_code,
-    reason = "Wraps baseline ARM64 NEON 128-col temporal GDN kernel behind checked slice boundaries."
-)]
-#[path = "gdn128_aarch64.rs"]
-mod gdn128_temporal;
-
 #[cfg(not(target_arch = "aarch64"))]
 #[expect(
     clippy::too_many_arguments,
@@ -3709,7 +3701,7 @@ pub fn gdn_step_temporal_head_provisional(
 ) -> Option<usize> {
     #[cfg(target_arch = "aarch64")]
     {
-        gdn128_temporal::step_temporal_head(
+        aarch64::gdn_step_temporal_head_provisional(
             previous, states, keys, queries, decays, values, betas, scale, output,
         )
     }

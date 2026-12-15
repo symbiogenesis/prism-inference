@@ -130,6 +130,7 @@ dependencies = [
  "bonsai-gguf",
  "bonsai-hexagon-native",
  "bonsai-native-hash",
+ "bonsai-neon-dot",
  "bonsai-ternary",
  "bonsai-windows-process",
  "const-hex",

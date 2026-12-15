@@ -734,10 +734,6 @@ fn step_row(
 
 /// Only unpublished rows enter this helper. Keep all eight row outputs
 /// packed through the one finite check at the eight-row publication boundary.
-#[allow(
-    dead_code,
-    reason = "Used by tools/neon-dot/src/aarch64.rs decode path; unused when mounted from lib.rs."
-)]
 #[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn step_group(
@@ -944,10 +940,6 @@ fn run_temporal_head_neon(
 /// Steps an admitted 128-column provisional head across all `keys.len()` tokens,
 /// keeping 6 blocks in NEON registers and 2 blocks in an aligned L1 stack buffer
 /// across tokens, and writing each final state row once via `stnp`.
-#[allow(
-    dead_code,
-    reason = "Used by tools/neon-dot/src/lib.rs temporal wrapper; unused when mounted from aarch64.rs."
-)]
 #[expect(
     clippy::too_many_arguments,
     reason = "Keep immutable source, provisional state and output, and per-token operands explicit."

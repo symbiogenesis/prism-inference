@@ -4122,44 +4122,51 @@ impl VulkanBatchedGraphExecutor {
             upload(rope_dst, &self.host_rope_freqs[..rope_end])?;
         }
 
-        self.current_tile_uses_decode_params = tokens.len() == 1;
-        let attention = if self.current_tile_uses_decode_params {
-            let can_flash = self.can_use_flash_gqa6();
-            let params = decode_parameters(
-                self.position,
-                can_flash.then_some(&self.geometry),
-                &self.device.capabilities().compute_limits,
-            )?;
-            if let Some(bank) = staged_bank {
-                let buf = self.scratch.decode_params_staging[bank];
-                self.device
-                    .write_disjoint_staging_u32(IdleStagingBuffer(buf), &params)?;
-                self.current_decode_params = buf;
-            } else {
-                self.device
-                    .write_buffer_u32(self.scratch.decode_params, &params)?;
-                self.current_decode_params = self.scratch.decode_params;
-            }
-            if self.rope_frequency_plan.is_none() {
-                Some(DecodeAttention::None)
-            } else if can_flash {
-                Some(if params[3] == 1 {
-                    DecodeAttention::Direct
-                } else {
-                    DecodeAttention::SplitK
-                })
-            } else {
-                None
-            }
-        } else {
-            self.current_decode_params = self.scratch.decode_params;
-            None
-        };
+        let attention = self.prepare_tile_decode_params(tokens.len(), staged_bank)?;
 
         Ok(PreparedTileUpload {
             staged_bank,
             has_full_layers: self.rope_frequency_plan.is_some(),
             attention,
+        })
+    }
+
+    fn prepare_tile_decode_params(
+        &mut self,
+        tokens_len: usize,
+        staged_bank: Option<usize>,
+    ) -> Result<Option<DecodeAttention>, Error> {
+        self.current_tile_uses_decode_params = tokens_len == 1;
+        if !self.current_tile_uses_decode_params {
+            self.current_decode_params = self.scratch.decode_params;
+            return Ok(None);
+        }
+        let can_flash = self.can_use_flash_gqa6();
+        let params = decode_parameters(
+            self.position,
+            can_flash.then_some(&self.geometry),
+            &self.device.capabilities().compute_limits,
+        )?;
+        if let Some(bank) = staged_bank {
+            let buf = self.scratch.decode_params_staging[bank];
+            self.device
+                .write_disjoint_staging_u32(IdleStagingBuffer(buf), &params)?;
+            self.current_decode_params = buf;
+        } else {
+            self.device
+                .write_buffer_u32(self.scratch.decode_params, &params)?;
+            self.current_decode_params = self.scratch.decode_params;
+        }
+        Ok(if self.rope_frequency_plan.is_none() {
+            Some(DecodeAttention::None)
+        } else if can_flash {
+            Some(if params[3] == 1 {
+                DecodeAttention::Direct
+            } else {
+                DecodeAttention::SplitK
+            })
+        } else {
+            None
         })
     }
 
@@ -11015,6 +11022,24 @@ fn verification_logit_bytes(
     Ok(f32_slice_bytes(elements)?.max(MIN_SCRATCH_BYTES))
 }
 
+fn flash_decode_partial_bytes(geometry: &GraphGeometry) -> Result<u64, Error> {
+    let is_gqa6 = geometry.kv_heads > 0 && geometry.heads == geometry.kv_heads * 6;
+    if !is_gqa6 {
+        return Ok(MIN_SCRATCH_BYTES);
+    }
+    let elems = usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_VERIFY_TOKENS)
+        .ok()
+        .and_then(|t| {
+            usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_DECODE_SPLITS)
+                .ok()
+                .and_then(|s| t.checked_mul(s))
+        })
+        .and_then(|ts| ts.checked_mul(geometry.heads))
+        .and_then(|v| v.checked_mul(geometry.head + 2))
+        .ok_or_else(|| Error::ResourceLimit("flash decode partial buffer overflow".to_owned()))?;
+    Ok(f32_slice_bytes(elems)?.max(MIN_SCRATCH_BYTES))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Allocates all graph scratch, staging, logit, and optional CoopMat f16 buffers within device limits."
@@ -11065,25 +11090,7 @@ fn allocate_scratch(
         coopmat.map(|cm| [cm.n_tile, cm.k_tile]),
     )?;
     let sizes = plan.sizes;
-
-    let is_gqa6 = geometry.kv_heads > 0 && geometry.heads == geometry.kv_heads * 6;
-    let flash_partial_bytes = if is_gqa6 {
-        let elems = usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_VERIFY_TOKENS)
-            .ok()
-            .and_then(|t| {
-                usize::try_from(spirv::ATTN_FLASH_GQA6_MAX_DECODE_SPLITS)
-                    .ok()
-                    .and_then(|s| t.checked_mul(s))
-            })
-            .and_then(|ts| ts.checked_mul(geometry.heads))
-            .and_then(|v| v.checked_mul(geometry.head + 2))
-            .ok_or_else(|| {
-                Error::ResourceLimit("flash decode partial buffer overflow".to_owned())
-            })?;
-        f32_slice_bytes(elems)?.max(MIN_SCRATCH_BYTES)
-    } else {
-        MIN_SCRATCH_BYTES
-    };
+    let flash_partial_bytes = flash_decode_partial_bytes(geometry)?;
 
     Ok(GpuGraphScratch {
         hidden: guard.alloc_storage(sizes[0])?,
@@ -15106,5 +15113,397 @@ mod tests {
         assert!(can_use_coopmat_prefill(&cm_caps, 16, 128, 256).is_some());
         assert!(can_use_coopmat_prefill(&cm_caps, 8, 128, 256).is_none());
         assert!(can_use_coopmat_prefill(&cm_caps, 16, 128, 192).is_none());
+    }
+
+    fn test_coopmat_capabilities() -> VulkanDeviceCapabilities {
+        VulkanDeviceCapabilities {
+            device_name: "Qualcomm(R) Adreno(TM) X2-90 GPU".to_owned(),
+            family: crate::AdrenoFamily::X2,
+            vendor_id: 0x5143,
+            device_id: 1,
+            driver_version: 1,
+            api_version: ash::vk::API_VERSION_1_3,
+            subgroup_size: 64,
+            wave64_subgroup_shuffle: true,
+            shader_float16: true,
+            shader_integer_dot_product: true,
+            integer_dot_4x8_packed_signed_accelerated: true,
+            cooperative_matrix_shapes: vec![crate::CoopMatShape {
+                m_size: 16,
+                n_size: 16,
+                k_size: 16,
+                a_type: "f16".to_owned(),
+                b_type: "f16".to_owned(),
+                c_type: "f32".to_owned(),
+                result_type: "f32".to_owned(),
+                scope: 3,
+                saturating_accumulation: false,
+            }],
+            qcom_cooperative_matrix_conversion: false,
+            compute_limits: crate::VulkanComputeLimits {
+                max_compute_shared_memory_size: 32_768,
+                max_compute_work_group_count: [65_535, 65_535, 65_535],
+                max_compute_work_group_invocations: 1024,
+                max_compute_work_group_size: [256, 4, 1],
+                max_storage_buffer_range: 1 << 30,
+                max_push_constants_size: 128,
+            },
+            memory_heaps: Vec::new(),
+            identity_sha256: String::new(),
+        }
+    }
+
+    const fn test_coopmat_pipelines() -> CoopMatPipelines {
+        CoopMatPipelines {
+            pack_b_f16: PipelineId(90),
+            pq2_q8k_gemm: PipelineId(91),
+            m_tile: 16,
+            n_tile: 16,
+            k_tile: 16,
+        }
+    }
+
+    const fn test_graph_geometry() -> GraphGeometry {
+        GraphGeometry {
+            embedding: 512,
+            feed_forward: 1024,
+            vocabulary: 4096,
+            heads: 16,
+            kv_heads: 4,
+            head: 64,
+            rope: 64,
+            rope_sections: [8, 8, 8, 0],
+            rope_base: 10_000.0,
+            epsilon: 1e-6,
+            ssm_head: 64,
+            ssm_keys: 4,
+            ssm_values: 8,
+            convolution: 4,
+            context_limit: 2048,
+        }
+    }
+
+    #[test]
+    fn coopmat_prefill_dispatch_shares_pack_b_and_gates_identity() -> Result<(), Error> {
+        let default_cfg = VulkanBatchedConfig::default();
+        assert!(!default_cfg.use_coopmat_prefill);
+
+        let digest_for = |cfg: &VulkanBatchedConfig| -> Result<String, Error> {
+            let mut hasher = Hasher::new().map_err(|err| Error::InvalidInput(err.to_string()))?;
+            hash_config_opt_in_provenance(&mut hasher, cfg)?;
+            let digest = hasher
+                .finish()
+                .map_err(|err| Error::InvalidInput(err.to_string()))?;
+            Ok(const_hex::encode(digest))
+        };
+        let coopmat_cfg = VulkanBatchedConfig {
+            use_coopmat_prefill: true,
+            ..VulkanBatchedConfig::default()
+        };
+        assert_eq!(
+            digest_for(&default_cfg)?,
+            digest_for(&VulkanBatchedConfig::default())?
+        );
+        assert_ne!(digest_for(&default_cfg)?, digest_for(&coopmat_cfg)?);
+
+        let caps = test_coopmat_capabilities();
+        let cm = test_coopmat_pipelines();
+        let make_w = |buf_id, encoding| GpuMatrixWeight {
+            span: BufferSpan::whole(BufferId(buf_id)),
+            encoding,
+            cols: 256,
+            rows: 128,
+            rotated: true,
+            grouped_ssm: false,
+            multi_rank: None,
+        };
+        let qkv_group = [
+            (make_w(1, WeightEncoding::Pq2Q8k), BufferId(20)),
+            (make_w(2, WeightEncoding::Pq2Q8k), BufferId(21)),
+            (make_w(3, WeightEncoding::Pq2Q8k), BufferId(22)),
+        ];
+        let mixed_group = [
+            (make_w(1, WeightEncoding::Pq2Q8k), BufferId(20)),
+            (make_w(2, WeightEncoding::F32), BufferId(21)),
+        ];
+        assert!(
+            coopmat_prefill_dispatch_plan(&caps, false, Some(cm), Some(BufferId(12)), &qkv_group, 32)
+                .is_none()
+        );
+        assert!(
+            coopmat_prefill_dispatch_plan(&caps, true, Some(cm), Some(BufferId(12)), &qkv_group, 8)
+                .is_none()
+        );
+        assert!(
+            coopmat_prefill_dispatch_plan(&caps, true, Some(cm), Some(BufferId(12)), &mixed_group, 32)
+                .is_none()
+        );
+        assert!(
+            coopmat_prefill_dispatch_plan(&caps, true, Some(cm), Some(BufferId(12)), &qkv_group, 32)
+                .is_some()
+        );
+
+        let mut batch = CommandBatchRecorder::new();
+        let mut sync = ProjectionGroupSync::default();
+        record_coopmat_subgroup_into_batch(
+            &mut batch,
+            &caps.compute_limits,
+            cm,
+            BufferId(12),
+            BufferId(11),
+            BufferId(10),
+            256,
+            &qkv_group,
+            32,
+            &mut sync,
+        )?;
+        assert!(sync.src_barrier_emitted && sync.used_b_f16);
+        let stages = batch.stages();
+        assert_eq!(stages.len(), 4);
+        assert_eq!((stages[0].pipeline, stages[0].barrier_before), (cm.pack_b_f16, true));
+        assert_eq!(stages[0].workgroups, [(256 * 32) / 64, 1, 1]);
+        assert_eq!((stages[1].pipeline, stages[1].barrier_before), (cm.pq2_q8k_gemm, true));
+        assert_eq!(stages[1].workgroups, [128 / 16, 32 / 16, 1]);
+        assert_eq!((stages[2].pipeline, stages[2].barrier_before), (cm.pq2_q8k_gemm, false));
+        assert_eq!((stages[3].pipeline, stages[3].barrier_before), (cm.pq2_q8k_gemm, false));
+
+        let geometry = test_graph_geometry();
+        let (_, no_b_f16) = plan_tile_scratch_with_coopmat(
+            &geometry, 8, 32, 64 * 1024 * 1024, u32::MAX, [65_535; 3], true, None,
+        )?;
+        let (_, small_tile) = plan_tile_scratch_with_coopmat(
+            &geometry, 8, 8, 64 * 1024 * 1024, u32::MAX, [65_535; 3], true, Some([16, 16]),
+        )?;
+        let (_, some_b_f16) = plan_tile_scratch_with_coopmat(
+            &geometry, 8, 32, 64 * 1024 * 1024, u32::MAX, [65_535; 3], true, Some([16, 16]),
+        )?;
+        assert!(no_b_f16.is_none() && small_tile.is_none());
+        assert_eq!(some_b_f16, Some(1024 * 32 * 2));
+        Ok(())
+    }
+
+    #[test]
+    fn fused_ffn_gate_up_swiglu_tiles_8_16_32_tokens_and_validates_spirv() -> Result<(), Error> {
+        let mut limits = test_coopmat_capabilities().compute_limits;
+        let make_ffn = |encoding| GpuMatrixWeight {
+            span: BufferSpan::whole(BufferId(1)),
+            encoding,
+            cols: 256,
+            rows: 512,
+            rotated: true,
+            grouped_ssm: false,
+            multi_rank: None,
+        };
+        for encoding in [
+            WeightEncoding::Pq2Q8k,
+            WeightEncoding::Pq2Q8_0,
+            WeightEncoding::Ptq1Q8_0,
+        ] {
+            let gate = make_ffn(encoding);
+            let up = make_ffn(encoding);
+            for (tokens, expected_y) in [(1, 1), (4, 1), (8, 2), (16, 4), (32, 8)] {
+                assert_eq!(
+                    fused_ffn_gate_up_swiglu_grid_limits(&limits, gate, up, tokens, false),
+                    Some([512 / 64, expected_y, 1])
+                );
+            }
+            assert!(fused_ffn_gate_up_swiglu_grid_limits(&limits, gate, up, 33, false).is_none());
+            assert!(fused_ffn_gate_up_swiglu_grid_limits(&limits, gate, up, 16, true).is_none());
+        }
+
+        let pq2_gate = make_ffn(WeightEncoding::Pq2Q8k);
+        let pq2_up = make_ffn(WeightEncoding::Pq2Q8k);
+        limits.max_compute_work_group_count[1] = 3;
+        assert_eq!(
+            fused_ffn_gate_up_swiglu_grid_limits(&limits, pq2_gate, pq2_up, 8, false),
+            Some([8, 2, 1])
+        );
+        assert!(
+            fused_ffn_gate_up_swiglu_grid_limits(&limits, pq2_gate, pq2_up, 16, false).is_none()
+        );
+        assert!(
+            fused_ffn_gate_up_swiglu_grid_limits(&limits, pq2_gate, pq2_up, 32, false).is_none()
+        );
+
+        for use_sdot in [false, true] {
+            for &pinned in &[false, true] {
+                for words in [
+                    spirv::pq2_q8k_gate_up_swiglu_4tok_coalesced(use_sdot, pinned, pinned),
+                    spirv::pq2_q8_0_gate_up_swiglu_4tok_coalesced(use_sdot, pinned),
+                    spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(use_sdot, pinned, pinned),
+                ] {
+                    spirv::validate_spirv_module(&words, Some(use_sdot))?;
+                    assert_eq!(spirv::extract_local_size(&words)?, [64, 1, 1]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    const fn test_lora_dispatch_pipelines() -> LoraDispatchPipelines {
+        LoraDispatchPipelines {
+            f32_matvec: PipelineId(20),
+            f32_matvec_vec4: PipelineId(21),
+            f32_gemm_batched: PipelineId(22),
+            f32_gemm_batched_vec4: PipelineId(23),
+            f32_gemm_32tok_vec4: PipelineId(24),
+            f16_matvec: PipelineId(25),
+            f16_gemm_batched: PipelineId(26),
+            lora_b_accum: PipelineId(27),
+            lora_b_accum_batched: PipelineId(28),
+            lora_b_accum_f16: PipelineId(29),
+            lora_b_accum_batched_f16: PipelineId(30),
+            supports_32tok_gemm: true,
+        }
+    }
+
+    #[test]
+    fn sibling_projection_and_lora_barriers_overlap_disjoint_outputs() -> Result<(), Error> {
+        let caps = test_coopmat_capabilities();
+        let cm = test_coopmat_pipelines();
+        let lora_pipes = test_lora_dispatch_pipelines();
+        let make_target = |w_id, out_id, is_f16| {
+            (
+                GpuMatrixWeight {
+                    span: BufferSpan::whole(BufferId(w_id)),
+                    encoding: WeightEncoding::Pq2Q8k,
+                    cols: 256,
+                    rows: 128,
+                    rotated: true,
+                    grouped_ssm: false,
+                    multi_rank: Some(GpuLoraFactor {
+                        a_span: BufferSpan::whole(BufferId(w_id + 50)),
+                        b_span: BufferSpan::whole(BufferId(w_id + 60)),
+                        in_features: 256,
+                        out_features: 128,
+                        rank: 8,
+                        scaling: 2.0,
+                        is_f16,
+                    }),
+                },
+                BufferId(out_id),
+            )
+        };
+
+        let targets = [
+            make_target(1, 30, false),
+            make_target(2, 31, true),
+            make_target(3, 32, true),
+        ];
+        let mut batch = CommandBatchRecorder::new();
+        let mut sync = ProjectionGroupSync::default();
+        record_coopmat_subgroup_into_batch(
+            &mut batch,
+            &caps.compute_limits,
+            cm,
+            BufferId(12),
+            BufferId(11),
+            BufferId(10),
+            256,
+            &targets,
+            16,
+            &mut sync,
+        )?;
+        let rank_bufs = [BufferId(40), BufferId(41), BufferId(42), BufferId(43)];
+        record_projection_group_adapters_to_batch(
+            &mut batch,
+            &caps.compute_limits,
+            lora_pipes,
+            BufferId(10),
+            rank_bufs,
+            &targets,
+            1.0,
+            16,
+        )?;
+        let barrier_flags: Vec<bool> = batch.stages().iter().map(|s| s.barrier_before).collect();
+        assert_eq!(
+            barrier_flags,
+            [true, true, false, false, false, false, false, true, false, false]
+        );
+
+        let five_targets = [
+            make_target(1, 30, false),
+            make_target(2, 31, false),
+            make_target(3, 32, false),
+            make_target(4, 33, false),
+            make_target(5, 34, true),
+        ];
+        let mut chunked_batch = CommandBatchRecorder::new();
+        record_projection_group_adapters_to_batch(
+            &mut chunked_batch,
+            &caps.compute_limits,
+            lora_pipes,
+            BufferId(10),
+            rank_bufs,
+            &five_targets,
+            1.0,
+            16,
+        )?;
+        let chunked_flags: Vec<bool> = chunked_batch
+            .stages()
+            .iter()
+            .map(|s| s.barrier_before)
+            .collect();
+        assert_eq!(
+            chunked_flags,
+            [false, false, false, false, true, false, false, false, true, true]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_cb_cache_key_supports_staged_banks_and_invalidates_cleanly() -> Result<(), Error> {
+        let key_for = |drain, attn, bank, taper, lora| {
+            resolve_decode_cb_cache_key(
+                attn,
+                drain,
+                bank,
+                taper,
+                lora,
+                false,
+                LogitOutputMode::Logits,
+            )
+        };
+        assert!(key_for(false, Some(DecodeAttention::Direct), Some(0), false, false).is_none());
+        assert!(key_for(true, None, Some(0), false, false).is_none());
+        assert!(key_for(true, Some(DecodeAttention::Direct), Some(0), true, false).is_none());
+
+        let k_unstaged = key_for(true, Some(DecodeAttention::SplitK), None, false, false)
+            .ok_or_else(|| Error::InvalidInput("missing unstaged key".to_owned()))?;
+        let k_bank0 = key_for(true, Some(DecodeAttention::SplitK), Some(0), false, false)
+            .ok_or_else(|| Error::InvalidInput("missing bank0 key".to_owned()))?;
+        let k_bank1 = key_for(true, Some(DecodeAttention::SplitK), Some(1), false, false)
+            .ok_or_else(|| Error::InvalidInput("missing bank1 key".to_owned()))?;
+        let k_bank0_lora = key_for(true, Some(DecodeAttention::SplitK), Some(0), false, true)
+            .ok_or_else(|| Error::InvalidInput("missing bank0 lora key".to_owned()))?;
+        assert_ne!(k_unstaged, k_bank0);
+        assert_ne!(k_bank0, k_bank1);
+        assert_ne!(k_bank0, k_bank0_lora);
+
+        let prog = |generation| CachedDecodeProgram {
+            generation,
+            layer_chunks: Vec::new(),
+        };
+        let mut cache = HashMap::from([(k_bank0, prog(3)), (k_bank1, prog(3))]);
+        assert_eq!(cache.get(&k_bank0).map(|p| p.generation), Some(3));
+        assert_eq!(cache.get(&k_bank1).map(|p| p.generation), Some(3));
+
+        if cache.get(&k_bank0).is_some_and(|p| p.generation != 4) {
+            cache.clear();
+        }
+        assert!(cache.is_empty());
+
+        let topk_bank0 = DecodeCbCacheKey {
+            output_mode: LogitOutputMode::TopK(5),
+            ..k_bank0
+        };
+        let topk_bank1 = DecodeCbCacheKey {
+            output_mode: LogitOutputMode::TopK(5),
+            ..k_bank1
+        };
+        cache.insert(topk_bank0, prog(4));
+        assert!(take_superseded_compact_program(&mut cache, topk_bank1).is_some());
+        assert!(cache.is_empty());
+        Ok(())
     }
 }

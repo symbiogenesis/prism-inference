@@ -2196,6 +2196,7 @@ fn valid_span_weighted_scales<const G: usize>(
 
 trait RowScaleReader: Copy {
     fn row_scale(self, row: &[u8], row_idx: usize) -> f32;
+    fn inline_scale_offset(self) -> Option<usize>;
 }
 
 #[derive(Clone, Copy)]
@@ -2206,6 +2207,11 @@ impl RowScaleReader for SliceScaleReader<'_> {
     fn row_scale(self, _row: &[u8], row_idx: usize) -> f32 {
         self.0[row_idx]
     }
+
+    #[inline]
+    fn inline_scale_offset(self) -> Option<usize> {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2215,6 +2221,11 @@ impl RowScaleReader for InlineScaleReader {
     #[inline]
     fn row_scale(self, row: &[u8], _row_idx: usize) -> f32 {
         read_inline_scale(row, self.0)
+    }
+
+    #[inline]
+    fn inline_scale_offset(self) -> Option<usize> {
+        Some(self.0)
     }
 }
 
@@ -2842,6 +2853,11 @@ mod native {
     const FOUR_BIT_PACK_SHIFTS_LO: [i32; 4] = [0, 4, 8, 12];
     const FOUR_BIT_PACK_SHIFTS_HI: [i32; 4] = [16, 20, 24, 28];
 
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
     #[inline]
     fn prefetch_l1(ptr: *const u8) {
         // SAFETY: `prfm pldl1keep` is a non-faulting architectural read prefetch hint.
@@ -2852,6 +2868,78 @@ mod native {
                 options(nostack, readonly, preserves_flags),
             );
         }
+    }
+
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )))]
+    #[inline]
+    const fn prefetch_l1(_ptr: *const u8) {}
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    #[inline]
+    fn prefetch_l1_strm(ptr: *const u8) {
+        // SAFETY: `prfm pldl1strm` is a non-faulting architectural streaming read prefetch hint.
+        unsafe {
+            core::arch::asm!(
+                "prfm pldl1strm, [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+    }
+
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )))]
+    #[inline]
+    const fn prefetch_l1_strm(_ptr: *const u8) {}
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    #[inline]
+    fn prefetch_strided_record_lines(
+        packed_rows: &[u8],
+        pf_row_off: usize,
+        scale_offset: Option<usize>,
+        code_offset: usize,
+        code_bytes: usize,
+    ) {
+        if let Some(scale_off) = scale_offset {
+            prefetch_l1_strm(packed_rows[pf_row_off + scale_off..].as_ptr());
+        }
+        let pf_off = pf_row_off + code_offset;
+        prefetch_l1_strm(packed_rows[pf_off..].as_ptr());
+        prefetch_l1_strm(packed_rows[pf_off + 64..].as_ptr());
+        if code_bytes == 128 {
+            prefetch_l1_strm(packed_rows[pf_off + 124..].as_ptr());
+        }
+    }
+
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )))]
+    #[inline]
+    const fn prefetch_strided_record_lines(
+        _packed_rows: &[u8],
+        _pf_row_off: usize,
+        _scale_offset: Option<usize>,
+        _code_offset: usize,
+        _code_bytes: usize,
+    ) {
     }
 
     #[inline]
@@ -4059,15 +4147,20 @@ mod native {
         out: &mut [&mut [f32]; G],
     ) -> bool {
         let code_bytes = if BITS == 4 { 128 } else { 96 };
+        let lookahead = if R >= 4 { 4 } else { 2 };
         let mut batch_rows: [&[u8]; R] = [&[][..]; R];
         let mut batch_indices = [0_usize; R];
         let mut batch_scales = [0.0_f32; R];
         let mut count = 0_usize;
         for row_idx in 0..rows {
-            if row_idx + 2 < rows {
-                let pf_off = (row_idx + 2) * row_stride + code_offset;
-                prefetch_l1(packed_rows[pf_off..].as_ptr());
-                prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
+            if row_idx + lookahead < rows {
+                prefetch_strided_record_lines(
+                    packed_rows,
+                    (row_idx + lookahead) * row_stride,
+                    scale_reader.inline_scale_offset(),
+                    code_offset,
+                    code_bytes,
+                );
             }
             let row = &packed_rows[row_idx * row_stride..(row_idx + 1) * row_stride];
             let row_scale = scale_reader.row_scale(row, row_idx);
@@ -4316,10 +4409,14 @@ mod native {
             zero_mask: 0,
         };
         for row_idx in first..(first + STRIDED_SCORE_BATCH_ROWS).min(rows) {
-            if row_idx + 2 < rows {
-                let pf_off = (row_idx + 2) * row_stride + code_offset;
-                prefetch_l1(packed_rows[pf_off..].as_ptr());
-                prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
+            if row_idx + STRIDED_SCORE_BATCH_ROWS < rows {
+                prefetch_strided_record_lines(
+                    packed_rows,
+                    (row_idx + STRIDED_SCORE_BATCH_ROWS) * row_stride,
+                    scale_reader.inline_scale_offset(),
+                    code_offset,
+                    code_bytes,
+                );
             }
             let row = &packed_rows[row_idx * row_stride..(row_idx + 1) * row_stride];
             let row_scale = scale_reader.row_scale(row, row_idx);
@@ -4871,10 +4968,14 @@ mod native {
         let code_bytes = if BITS == 4 { 128 } else { 96 };
         let mut decoded = [vdupq_n_f32(0.0); 64];
         for row_idx in 0..rows {
-            if row_idx + 2 < rows {
-                let pf_off = (row_idx + 2) * row_stride + code_offset;
-                prefetch_l1(packed_rows[pf_off..].as_ptr());
-                prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
+            if row_idx + 3 < rows {
+                prefetch_strided_record_lines(
+                    packed_rows,
+                    (row_idx + 3) * row_stride,
+                    scale_reader.inline_scale_offset(),
+                    code_offset,
+                    code_bytes,
+                );
             }
             let row = &packed_rows[row_idx * row_stride..(row_idx + 1) * row_stride];
             let row_scale = scale_reader.row_scale(row, row_idx);
@@ -6022,16 +6123,19 @@ mod native {
     ) -> bool {
         let strip_bytes = TILES * usize::from(BITS) / 2;
         let byte_off = strip * strip_bytes;
+        for &offset in offsets.iter().skip(2).take(2) {
+            prefetch_l1_strm(packed[offset + byte_off..].as_ptr());
+        }
         let mut start = 0;
         if BITS == 4 && TILES == 2 {
             let Some(table) = tables.0 else { return false };
             for &pair in offsets.as_chunks::<2>().0 {
                 if let Some(next) = offsets
-                    .get(start + 2..)
+                    .get(start + 4..)
                     .and_then(|tail| tail.first_chunk::<2>())
                 {
                     for &offset in next {
-                        prefetch_l1(packed[offset + byte_off..].as_ptr());
+                        prefetch_l1_strm(packed[offset + byte_off..].as_ptr());
                     }
                 }
                 for tiles in unpack_4bit_row_pair(packed, pair, byte_off, table) {
@@ -6042,8 +6146,8 @@ mod native {
         }
         // Odd active count, V3, and the already full-width V4 lookup.
         for (index, &offset) in offsets.iter().enumerate().skip(start) {
-            if let Some(next) = offsets.get(index + 2) {
-                prefetch_l1(packed[next + byte_off..].as_ptr());
+            if let Some(&next) = offsets.get(index + 4) {
+                prefetch_l1_strm(packed[next + byte_off..].as_ptr());
             }
             let slice = &packed[offset + byte_off..][..strip_bytes];
             let Some(tiles) = unpack_strip_tiles::<BITS, TILES>(slice, tables.0, tables.1) else {
@@ -6063,12 +6167,18 @@ mod native {
 
     trait WindowScaleReader: Copy {
         fn row_scale(self, row: &[u8], token: usize, scale_offset: usize) -> f32;
+        fn has_inline_scale(self) -> bool;
     }
 
     impl WindowScaleReader for SliceScaleReader<'_> {
         #[inline]
         fn row_scale(self, _row: &[u8], token: usize, _scale_offset: usize) -> f32 {
             self.0[token]
+        }
+
+        #[inline]
+        fn has_inline_scale(self) -> bool {
+            false
         }
     }
 
@@ -6079,6 +6189,11 @@ mod native {
         #[inline]
         fn row_scale(self, row: &[u8], _token: usize, scale_offset: usize) -> f32 {
             super::read_inline_scale(row, scale_offset)
+        }
+
+        #[inline]
+        fn has_inline_scale(self) -> bool {
+            true
         }
     }
 
@@ -6264,7 +6379,14 @@ mod native {
             let block_bytes = span.rows.min(ROWS) * span.row_stride;
             for packed_rows in span.packed_rows.chunks(block_bytes) {
                 let mut active = 0_usize;
+                let window_rows = packed_rows.len() / span.row_stride;
                 for (index, row) in packed_rows.chunks_exact(span.row_stride).enumerate() {
+                    if scale_reader.has_inline_scale() && index + 4 < window_rows {
+                        prefetch_l1_strm(
+                            packed_rows[(index + 4) * span.row_stride + span.scale_offset..]
+                                .as_ptr(),
+                        );
+                    }
                     let scale = scale_reader.row_scale(row, token, span.scale_offset);
                     if !scale.is_finite() {
                         return false;
@@ -6546,7 +6668,13 @@ mod native {
             let block_bytes = span.rows.min(ROWS) * span.row_stride;
             for packed_rows in span.packed_rows.chunks(block_bytes) {
                 let mut active_count = 0_usize;
+                let window_rows = packed_rows.len() / span.row_stride;
                 for (r, row) in packed_rows.chunks_exact(span.row_stride).enumerate() {
+                    if scale_reader.has_inline_scale() && r + 4 < window_rows {
+                        prefetch_l1_strm(
+                            packed_rows[(r + 4) * span.row_stride + span.scale_offset..].as_ptr(),
+                        );
+                    }
                     let scale = scale_reader.row_scale(row, token, span.scale_offset);
                     if !scale.is_finite() {
                         return false;
@@ -10513,5 +10641,268 @@ mod tests {
                 &expected_targets,
             );
         }
+    }
+
+    fn build_k4_v4_prefetch_span(rows: usize) -> (Vec<u8>, usize, usize, usize) {
+        let bits = 4_u8;
+        let code_bytes = DIMENSION * usize::from(bits) / 8;
+        let scale_offset = 60_usize;
+        let code_offset = 64_usize;
+        let row_stride = 264_usize;
+        let mut buf = vec![0x5a_u8; rows * row_stride];
+        for r in 0..rows {
+            let row_scale = if r.is_multiple_of(11) {
+                0.0_f32
+            } else {
+                f32::from(u8::try_from((r * 5 + 3) % 15 + 1).unwrap_or(1)) * 0.0625
+            };
+            let row_slice = &mut buf[r * row_stride..(r + 1) * row_stride];
+            row_slice[scale_offset..scale_offset + 4].copy_from_slice(&row_scale.to_le_bytes());
+            let row_codes =
+                packed(&codes(bits, u8::try_from((r * 7 + 1) & 0xff).unwrap_or(0)), bits);
+            row_slice[code_offset..code_offset + code_bytes].copy_from_slice(&row_codes);
+        }
+        (buf, row_stride, scale_offset, code_offset)
+    }
+
+    fn verify_k4_prefetch_score_parity<const G: usize>(
+        centroids: &[f32; 16],
+        span: super::StridedRecordSpan<'_>,
+    ) -> Result<(), &'static str> {
+        use super::{PreparedQueryGroup, PreparedQueryPair};
+
+        let bits = 4_u8;
+        let rows = span.rows;
+        let queries0: [[f32; DIMENSION]; G] = make_pair_queries(17, 3, 0.03125);
+        let queries1: [[f32; DIMENSION]; G] = make_pair_queries(31, 5, 0.0625);
+        let refs0: [&[f32; DIMENSION]; G] = std::array::from_fn(|head| &queries0[head]);
+        let refs1: [&[f32; DIMENSION]; G] = std::array::from_fn(|head| &queries1[head]);
+        let group_scanner = PreparedQueryGroup::new(bits, centroids, refs0)
+            .ok_or("finite prefetch group query")?
+            .scanner();
+        let pair_scanner = PreparedQueryPair::new(bits, centroids, refs0, refs1)
+            .ok_or("finite prefetch pair query")?
+            .scanner();
+
+        let attn_scales = [0.0625_f32, -0.125_f32];
+        let mut actual_g = vec![vec![0.0_f32; rows]; G];
+        let mut oracle_g = vec![vec![0.0_f32; rows]; G];
+        let mut ag = fill_head_slices::<G>(&mut actual_g, 0, rows);
+        let mut og = fill_head_slices::<G>(&mut oracle_g, 0, rows);
+        assert!(group_scanner.score_strided_records(span, attn_scales[0], &mut ag));
+        assert!(super::portable_score_strided_records_group(
+            span,
+            attn_scales[0],
+            bits,
+            centroids,
+            &refs0,
+            &mut og,
+        ));
+        assert_head_rows_bits_eq(&actual_g, &oracle_g);
+
+        let mut actual_p0 = vec![vec![0.0_f32; rows]; G];
+        let mut actual_p1 = vec![vec![0.0_f32; rows]; G];
+        let mut oracle_p0 = vec![vec![0.0_f32; rows]; G];
+        let mut oracle_p1 = vec![vec![0.0_f32; rows]; G];
+        let mut ap0 = fill_head_slices::<G>(&mut actual_p0, 0, rows);
+        let mut ap1 = fill_head_slices::<G>(&mut actual_p1, 0, rows);
+        let mut op0 = fill_head_slices::<G>(&mut oracle_p0, 0, rows);
+        let mut op1 = fill_head_slices::<G>(&mut oracle_p1, 0, rows);
+        assert!(pair_scanner.score_strided_records(span, attn_scales, &mut ap0, &mut ap1));
+        assert!(super::portable_score_strided_records_pair(
+            span,
+            attn_scales,
+            bits,
+            centroids,
+            &[refs0, refs1],
+            &mut op0,
+            &mut op1,
+        ));
+        assert_head_rows_bits_eq(&actual_p0, &oracle_p0);
+        assert_head_rows_bits_eq(&actual_p1, &oracle_p1);
+        Ok(())
+    }
+
+    fn verify_v4_prefetch_accum_parity<const G: usize>(
+        centroids: &[f32; 16],
+        span: super::StridedRecordSpan<'_>,
+    ) -> Result<(), &'static str> {
+        use super::{ValueGroupAccumulator, ValueGroupPairAccumulator};
+
+        let bits = 4_u8;
+        let rows = span.rows;
+        let w0 = build_weight_rows(G, rows, 5, 0.03125, 1);
+        let w1 = build_weight_rows(G, rows, 7, 0.0625, 3);
+        let w0_refs: [&[f32]; G] = std::array::from_fn(|head| w0[head].as_slice());
+        let w1_refs: [&[f32]; G] = std::array::from_fn(|head| w1[head].as_slice());
+        let spans = [span];
+
+        let mut g_acc = ValueGroupAccumulator::<G>::new(bits, centroids)
+            .ok_or("finite prefetch group value acc")?;
+        assert!(g_acc.accumulate_strided_record_spans(&spans, w0_refs));
+        let mut g_val_oracle = [[0.0_f32; DIMENSION]; G];
+        assert!(super::portable_accumulate_strided_record_spans_group(
+            &spans,
+            w0_refs,
+            bits,
+            centroids,
+            &mut g_val_oracle,
+        ));
+        let g_val_actual = g_acc.finish();
+        for (actual_head, oracle_head) in g_val_actual.iter().zip(&g_val_oracle) {
+            assert_eq!(
+                actual_head.map(|row| row.map(f32::to_bits)),
+                Some(oracle_head.map(f32::to_bits)),
+            );
+        }
+
+        let mut p_acc = ValueGroupPairAccumulator::<G>::new(bits, centroids)
+            .ok_or("finite prefetch pair value acc")?;
+        assert!(p_acc.accumulate_strided_record_spans(&spans, w0_refs, w1_refs));
+        let mut p_val_oracle = [[[0.0_f32; DIMENSION]; G]; 2];
+        assert!(super::portable_accumulate_strided_record_spans_pair(
+            &spans,
+            w0_refs,
+            w1_refs,
+            bits,
+            centroids,
+            &mut p_val_oracle,
+        ));
+        let p_val_actual = p_acc.finish();
+        for (actual_tok, oracle_tok) in p_val_actual.iter().zip(&p_val_oracle) {
+            for (actual_head, oracle_head) in actual_tok.iter().zip(oracle_tok) {
+                assert_eq!(
+                    actual_head.map(|row| row.map(f32::to_bits)),
+                    Some(oracle_head.map(f32::to_bits)),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_k4_v4_prefetch_parity<const G: usize>(
+        centroids: &[f32; 16],
+        rows: usize,
+    ) -> Result<(), &'static str> {
+        let (buf, row_stride, scale_offset, code_offset) = build_k4_v4_prefetch_span(rows);
+        let span = super::StridedRecordSpan {
+            packed_rows: &buf,
+            row_stride,
+            scale_offset,
+            code_offset,
+            rows,
+        };
+        verify_k4_prefetch_score_parity::<G>(centroids, span)?;
+        verify_v4_prefetch_accum_parity::<G>(centroids, span)
+    }
+
+    fn verify_k4_v4_prefetch_corrupt_rejection<const G: usize>(
+        centroids: &[f32; 16],
+    ) -> Result<(), &'static str> {
+        use super::{
+            PreparedQueryGroup, PreparedQueryPair, StridedRecordSpan, ValueGroupAccumulator,
+            ValueGroupPairAccumulator,
+        };
+
+        let bits = 4_u8;
+        let rows = 7_usize;
+        let row_stride = 264_usize;
+        let scale_offset = 60_usize;
+        let code_offset = 64_usize;
+        let mut buf = vec![0_u8; rows * row_stride];
+        for r in 0..rows {
+            buf[r * row_stride + scale_offset..r * row_stride + scale_offset + 4]
+                .copy_from_slice(&1.0_f32.to_le_bytes());
+        }
+        let queries0: [[f32; DIMENSION]; G] = make_pair_queries(19, 3, 0.03125);
+        let refs0: [&[f32; DIMENSION]; G] = std::array::from_fn(|head| &queries0[head]);
+        let group_scanner = PreparedQueryGroup::new(bits, centroids, refs0)
+            .ok_or("finite corrupt group query")?
+            .scanner();
+        let pair_scanner = PreparedQueryPair::new(bits, centroids, refs0, refs0)
+            .ok_or("finite corrupt pair query")?
+            .scanner();
+
+        let sentinel = 77.25_f32;
+        let truncated_span = StridedRecordSpan {
+            packed_rows: &buf[..buf.len() - 1],
+            row_stride,
+            scale_offset,
+            code_offset,
+            rows,
+        };
+        let mut g_out = vec![vec![sentinel; rows]; G];
+        let mut g_refs = fill_head_slices::<G>(&mut g_out, 0, rows);
+        assert!(!group_scanner.score_strided_records(truncated_span, 0.5, &mut g_refs));
+        assert!(
+            g_out
+                .iter()
+                .all(|head| head.iter().all(|&v| v.to_bits() == sentinel.to_bits()))
+        );
+
+        let mut bad_buf = buf.clone();
+        bad_buf[5 * row_stride + scale_offset..5 * row_stride + scale_offset + 4]
+            .copy_from_slice(&f32::NAN.to_le_bytes());
+        let bad_span = StridedRecordSpan {
+            packed_rows: &bad_buf,
+            row_stride,
+            scale_offset,
+            code_offset,
+            rows,
+        };
+        let mut g_bad_out = vec![vec![sentinel; rows]; G];
+        let mut g_bad_refs = fill_head_slices::<G>(&mut g_bad_out, 0, rows);
+        assert!(!group_scanner.score_strided_records(bad_span, 0.5, &mut g_bad_refs));
+        assert!(
+            g_bad_out
+                .iter()
+                .all(|head| head.iter().all(|&v| v.to_bits() == sentinel.to_bits()))
+        );
+
+        let mut p0_out = vec![vec![sentinel; rows]; G];
+        let mut p1_out = vec![vec![sentinel; rows]; G];
+        let mut p0_refs = fill_head_slices::<G>(&mut p0_out, 0, rows);
+        let mut p1_refs = fill_head_slices::<G>(&mut p1_out, 0, rows);
+        assert!(!pair_scanner.score_strided_records(
+            bad_span,
+            [0.5, 0.5],
+            &mut p0_refs,
+            &mut p1_refs,
+        ));
+        assert!(
+            p0_out
+                .iter()
+                .chain(p1_out.iter())
+                .all(|head| head.iter().all(|&v| v.to_bits() == sentinel.to_bits()))
+        );
+
+        let w0 = build_weight_rows(G, rows, 9, 0.0625, 1);
+        let w0_refs: [&[f32]; G] = std::array::from_fn(|head| w0[head].as_slice());
+        let mut g_acc =
+            ValueGroupAccumulator::<G>::new(bits, centroids).ok_or("corrupt group val acc")?;
+        assert!(!g_acc.accumulate_strided_record_spans(&[bad_span], w0_refs));
+        assert!(g_acc.finish().iter().all(Option::is_none));
+
+        let mut p_acc =
+            ValueGroupPairAccumulator::<G>::new(bits, centroids).ok_or("corrupt pair val acc")?;
+        assert!(!p_acc.accumulate_strided_record_spans(&[bad_span], w0_refs, w0_refs));
+        let finished = p_acc.finish();
+        assert!(finished.iter().flatten().all(Option::is_none));
+        Ok(())
+    }
+
+    #[test]
+    fn kv_quant_strided_prefetch_matches_portable_0_ulp_and_rejects_corrupt() -> Result<(), &'static str>
+    {
+        let centroids = codebook();
+        for rows in [1_usize, 2, 3, 4, 5, 7, 65, 130] {
+            verify_k4_v4_prefetch_parity::<2>(&centroids, rows)?;
+            verify_k4_v4_prefetch_parity::<4>(&centroids, rows)?;
+            verify_k4_v4_prefetch_parity::<6>(&centroids, rows)?;
+        }
+        verify_k4_v4_prefetch_corrupt_rejection::<2>(&centroids)?;
+        verify_k4_v4_prefetch_corrupt_rejection::<4>(&centroids)?;
+        verify_k4_v4_prefetch_corrupt_rejection::<6>(&centroids)?;
+        Ok(())
     }
 }

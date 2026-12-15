@@ -1059,6 +1059,13 @@ pub trait NativeQ2Submitter {
         false
     }
 
+    /// Whether a full intra-layer FFN chain with an inline `F32` `ffn_down`
+    /// multi-rank `LoRA` A dot side-branch (`1..=16`) is supported in one native
+    /// queue packet.
+    fn supports_ffn_chain_multi_lora(&self, _max_rank: usize) -> bool {
+        false
+    }
+
     /// Submit a full intra-layer FFN chain (`[gate_handle, up_handle, down_handle]`)
     /// with an inline `F32` `ffn_down` rank-one `LoRA` A dot side-branch
     /// (`lora_a · SwiGLU(gate(x), up(x))`), returning the single finite scalar
@@ -1077,6 +1084,34 @@ pub trait NativeQ2Submitter {
         _lora_a: &[f32],
         output: &mut [f32],
     ) -> Result<f32, Error> {
+        output.fill(f32::NAN);
+        Err(Error::Contract)
+    }
+
+    /// Submit a full intra-layer FFN chain (`[gate_handle, up_handle, down_handle]`)
+    /// with an inline `F32` `ffn_down` multi-rank `LoRA` A dot side-branch
+    /// (`lora_a_rows[r] · SwiGLU(gate(x), up(x))`), writing all `R` (`1..=16`)
+    /// finite dot products into `lora_dots` alongside the `hidden`-length `output`.
+    ///
+    /// # Errors
+    /// Unsupported residency, rank outside `1..=16`, foreign handles, mismatched
+    /// dimensions, nonfinite values or submission failures reject and close the
+    /// session with no CPU replay.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep full FFN chain handles, inputs, multi-rank LoRA A rows, dot outputs and chain output together"
+    )]
+    fn submit_resident_ffn_chain_multi_lora(
+        &mut self,
+        _handles: [&NativeQ2WeightHandle; 3],
+        _activation: &[f32],
+        _residual: Option<&[f32]>,
+        _hadamard_block_size: Option<u32>,
+        _lora_a_rows: &[&[f32]],
+        lora_dots: &mut [f32],
+        output: &mut [f32],
+    ) -> Result<(), Error> {
+        lora_dots.fill(f32::NAN);
         output.fill(f32::NAN);
         Err(Error::Contract)
     }
@@ -1341,6 +1376,10 @@ impl<S: NativeQ2Submitter + ?Sized> NativeQ2Submitter for &mut S {
         (**self).supports_ffn_chain_lora()
     }
 
+    fn supports_ffn_chain_multi_lora(&self, max_rank: usize) -> bool {
+        (**self).supports_ffn_chain_multi_lora(max_rank)
+    }
+
     fn submit_resident_ffn_chain_lora(
         &mut self,
         handles: [&NativeQ2WeightHandle; 3],
@@ -1356,6 +1395,27 @@ impl<S: NativeQ2Submitter + ?Sized> NativeQ2Submitter for &mut S {
             residual,
             hadamard_block_size,
             lora_a,
+            output,
+        )
+    }
+
+    fn submit_resident_ffn_chain_multi_lora(
+        &mut self,
+        handles: [&NativeQ2WeightHandle; 3],
+        activation: &[f32],
+        residual: Option<&[f32]>,
+        hadamard_block_size: Option<u32>,
+        lora_a_rows: &[&[f32]],
+        lora_dots: &mut [f32],
+        output: &mut [f32],
+    ) -> Result<(), Error> {
+        (**self).submit_resident_ffn_chain_multi_lora(
+            handles,
+            activation,
+            residual,
+            hadamard_block_size,
+            lora_a_rows,
+            lora_dots,
             output,
         )
     }
@@ -2428,13 +2488,16 @@ fn write_f32_2d_tensor_desc(
     Ok(())
 }
 
+pub(crate) const NATIVE_Q2_MAX_FFN_LORA_RANK: usize = 16;
+
 /// Holds the immutable inputs checked before the native session imports any arenas.
 pub(crate) struct FfnChainInputs<'a, const B: usize> {
     hidden: usize,
     ffn_dim: usize,
     activations: [&'a [f32]; B],
     residuals: [Option<&'a [f32]>; B],
-    lora_a: Option<&'a [f32]>,
+    lora_a_rows: [&'a [f32]; NATIVE_Q2_MAX_FFN_LORA_RANK],
+    lora_rank: usize,
 }
 
 impl<'a, const B: usize> FfnChainInputs<'a, B> {
@@ -2444,8 +2507,56 @@ impl<'a, const B: usize> FfnChainInputs<'a, B> {
         residuals: [Option<&'a [f32]>; B],
         lora_a: Option<&'a [f32]>,
     ) -> Result<Self, Error> {
-        let hidden = gate_handle.columns;
+        if let Some(a) = lora_a {
+            Self::new_multi_lora(gate_handle, activations, residuals, &[a])
+        } else {
+            Self::validate_base(gate_handle, activations, residuals)?;
+            Ok(Self {
+                hidden: gate_handle.columns,
+                ffn_dim: gate_handle.rows,
+                activations,
+                residuals,
+                lora_a_rows: [&[]; NATIVE_Q2_MAX_FFN_LORA_RANK],
+                lora_rank: 0,
+            })
+        }
+    }
+
+    pub(crate) fn new_multi_lora(
+        gate_handle: &NativeQ2WeightHandle,
+        activations: [&'a [f32]; B],
+        residuals: [Option<&'a [f32]>; B],
+        lora_a: &[&'a [f32]],
+    ) -> Result<Self, Error> {
+        Self::validate_base(gate_handle, activations, residuals)?;
         let ffn_dim = gate_handle.rows;
+        if B != 1
+            || lora_a.is_empty()
+            || lora_a.len() > NATIVE_Q2_MAX_FFN_LORA_RANK
+            || lora_a
+                .iter()
+                .any(|row| row.len() != ffn_dim || !is_finite_f32_slice(row))
+        {
+            return Err(Error::Contract);
+        }
+        let mut lora_a_rows = [&[][..]; NATIVE_Q2_MAX_FFN_LORA_RANK];
+        lora_a_rows[..lora_a.len()].copy_from_slice(lora_a);
+        Ok(Self {
+            hidden: gate_handle.columns,
+            ffn_dim,
+            activations,
+            residuals,
+            lora_a_rows,
+            lora_rank: lora_a.len(),
+        })
+    }
+
+    fn validate_base(
+        gate_handle: &NativeQ2WeightHandle,
+        activations: [&'a [f32]; B],
+        residuals: [Option<&'a [f32]>; B],
+    ) -> Result<(), Error> {
+        let hidden = gate_handle.columns;
         if !matches!(B, 1 | 2)
             || activations
                 .iter()
@@ -2454,17 +2565,10 @@ impl<'a, const B: usize> FfnChainInputs<'a, B> {
                 res.is_some() != residuals[0].is_some()
                     || res.is_some_and(|res| res.len() != hidden || !is_finite_f32_slice(res))
             })
-            || lora_a.is_some_and(|a| B != 1 || a.len() != ffn_dim || !is_finite_f32_slice(a))
         {
             return Err(Error::Contract);
         }
-        Ok(Self {
-            hidden,
-            ffn_dim,
-            activations,
-            residuals,
-            lora_a,
-        })
+        Ok(())
     }
 }
 
@@ -2504,8 +2608,10 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
         ffn_dim,
         activations,
         residuals,
-        lora_a,
+        lora_a_rows,
+        lora_rank,
     } = inputs;
+    let has_lora = lora_rank > 0;
     if gate_handle.columns != hidden
         || gate_handle.rows != ffn_dim
         || up_handle.columns != hidden
@@ -2533,7 +2639,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
         .and_then(|row| row.checked_mul(5))
         .and_then(|bytes| bytes.checked_add(128))
         .ok_or(Error::Contract)?;
-    if lora_a.is_some() {
+    if has_lora {
         let vtcm_limit = usize::try_from(profile.vtcm_bytes.min(NATIVE_Q2_VTCM_REQUEST_BYTES))
             .map_err(|_| Error::Contract)?;
         if lora_vtcm_bytes > vtcm_limit
@@ -2607,12 +2713,12 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
     let n_bufs_usize = 1 + extra_buf_count;
     let n_bufs = u32::try_from(n_bufs_usize).map_err(|_| Error::Contract)?;
     let member_tensors = 12
-        + usize::from(lora_a.is_some()) * 3
+        + usize::from(has_lora) * 3
         + usize::from(hadamard_block_size.is_some()) * 2
         + usize::from(residuals[0].is_some()) * 3;
     let n_tensors_usize = member_tensors * B;
     let member_ops = 4
-        + usize::from(lora_a.is_some())
+        + usize::from(has_lora)
         + usize::from(hadamard_block_size.is_some())
         + usize::from(residuals[0].is_some());
     let n_ops_usize = member_ops * B;
@@ -2702,7 +2808,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
         } else {
             0
         };
-        let lora_a_offset = if lora_a.is_some() {
+        let lora_a_offset = if has_lora {
             let off = next_offset;
             next_offset = (off + lora_a_bytes).next_multiple_of(128);
             off
@@ -2712,12 +2818,12 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
         let gate_out_offset = next_offset;
         let up_out_offset = (gate_out_offset + ffn_bytes).next_multiple_of(128);
         let swiglu_out_offset = (up_out_offset + ffn_bytes).next_multiple_of(128);
-        let lora_out_offset = if lora_a.is_some() {
+        let lora_out_offset = if has_lora {
             (swiglu_out_offset + ffn_bytes).next_multiple_of(128)
         } else {
             0
         };
-        let after_swiglu_offset = if lora_a.is_some() {
+        let after_swiglu_offset = if has_lora {
             (lora_out_offset + 128).next_multiple_of(128)
         } else {
             (swiglu_out_offset + ffn_bytes).next_multiple_of(128)
@@ -2791,7 +2897,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
         let glu_flags = if vtcm_chain {
             let base_flags = crate::htp_ops::HtpOpPassFlags::READ_SRC0_FROM_VTCM
                 .union(crate::htp_ops::HtpOpPassFlags::READ_SRC1_FROM_VTCM);
-            if lora_a.is_some() {
+            if has_lora {
                 // swiglu_out has two consumers (F32 LoRA A and Hadamard/down);
                 // keep it in the DSP-cached working buffer rather than VTCM.
                 base_flags
@@ -2816,7 +2922,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
         let mut next_op = 3_usize;
 
         // Optional Op 3: F32 MUL_MAT(lora_a, swiglu_out) -> lora_out (M=32, N=1).
-        if lora_a.is_some() {
+        if has_lora {
             write_f32_2d_tensor_desc(
                 working,
                 tensors_base,
@@ -2902,7 +3008,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
             )?;
             let had_op_desc = ops_base + next_op * 232;
             let had_flags = if vtcm_chain {
-                if lora_a.is_some() {
+                if has_lora {
                     crate::htp_ops::HtpOpPassFlags::KEEP_DST_IN_VTCM
                 } else {
                     crate::htp_ops::HtpOpPassFlags::READ_SRC0_FROM_VTCM
@@ -2938,7 +3044,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
             down_out_offset,
         )?;
         let down_flags = if vtcm_chain {
-            let mut base_flags = if hadamard_block_size.is_some() || lora_a.is_none() {
+            let mut base_flags = if hadamard_block_size.is_some() || !has_lora {
                 crate::htp_ops::HtpOpPassFlags::READ_SRC1_FROM_VTCM
             } else {
                 crate::htp_ops::HtpOpPassFlags::NONE
@@ -3019,15 +3125,18 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
                 *dst = val.to_bits().to_le_bytes();
             }
         }
-        if let Some(lora_a_slice) = lora_a {
+        if has_lora {
             working[lora_a_offset..lora_a_offset + lora_a_bytes].fill(0);
-            for (dst, &val) in working[lora_a_offset..lora_a_offset + ffn_bytes]
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(lora_a_slice)
-            {
-                *dst = val.to_bits().to_le_bytes();
+            for (row_idx, &row_slice) in lora_a_rows[..lora_rank].iter().enumerate() {
+                let row_offset = lora_a_offset + row_idx * ffn_bytes;
+                for (dst, &val) in working[row_offset..row_offset + ffn_bytes]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(row_slice)
+                {
+                    *dst = val.to_bits().to_le_bytes();
+                }
             }
         }
         working[gate_out_offset..output_end]
@@ -3036,7 +3145,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
             .fill(0x7fc0_ae51_u32.to_le_bytes());
 
         output_offsets[token] = final_out_offset;
-        lora_out_offsets[token] = lora_a.map(|_| lora_out_offset);
+        lora_out_offsets[token] = has_lora.then_some(lora_out_offset);
         next_token_offset = output_end.next_multiple_of(128);
     }
     Ok(FfnFullChainBatchLayout {
@@ -4897,6 +5006,118 @@ mod tests {
         assert_eq!(limits.mmap_retry_policy().max_retries(), 2);
         assert!(limits.has_ddr_guard_page());
         assert_eq!(limits.abi_version(), crate::HtpAbiVersion::V2Hexagon20);
+        Ok(())
+    }
+
+    #[test]
+    fn ffn_chain_multi_lora_encodes_all_ranks_and_default_submitter_rejects() -> Result<(), Error>
+    {
+        struct DefaultSubmitter;
+        impl NativeQ2Submitter for DefaultSubmitter {
+            fn submit(
+                &mut self,
+                _columns: usize,
+                _rows: usize,
+                _weights: &[u8],
+                _activation: &[f32],
+                _output: &mut [f32],
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let mut registry = NativeQ2WeightRegistry::new(65_536)?;
+        let h_gate = registry
+            .prepare_validated(128, 128, 4608)?
+            .ok_or(Error::Contract)?;
+        let h_up = registry
+            .prepare_validated(128, 128, 4608)?
+            .ok_or(Error::Contract)?;
+        let h_down = registry
+            .prepare_validated(128, 128, 4608)?
+            .ok_or(Error::Contract)?;
+
+        let mut default_sub = DefaultSubmitter;
+        assert!(!default_sub.supports_ffn_chain_multi_lora(1));
+        assert!(!default_sub.supports_ffn_chain_multi_lora(16));
+        let mut dots = [0.0_f32; 4];
+        let mut out = [0.0_f32; 128];
+        let row = [0.25_f32; 128];
+        assert!(
+            default_sub
+                .submit_resident_ffn_chain_multi_lora(
+                    [&h_gate, &h_up, &h_down],
+                    &[1.0_f32; 128],
+                    None,
+                    None,
+                    &[&row; 4],
+                    &mut dots,
+                    &mut out,
+                )
+                .is_err()
+        );
+        assert!(dots.iter().all(|v| v.is_nan()));
+        assert!(out.iter().all(|v| v.is_nan()));
+
+        let activation = [0.5_f32; 128];
+        let rows: Vec<Vec<f32>> = (0..NATIVE_Q2_MAX_FFN_LORA_RANK)
+            .map(|r| {
+                let base = f32::from(u8::try_from(r + 1).unwrap_or(1));
+                (0..128)
+                    .map(|idx| base.mul_add(0.125, f32::from(u8::try_from(idx % 4).unwrap_or(0))))
+                    .collect()
+            })
+            .collect();
+        let row_refs: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
+        let arena_start = working_allocation(128, 128);
+        let mut arena = vec![0xff_u8; arena_start + 32_768];
+        let layout = image_ffn_full_chain_resident_batch(
+            crate::HtpArchProfile::v81(),
+            crate::HtpAbiVersion::V1GenieX010,
+            &mut arena,
+            0x1000_0000,
+            7,
+            arena_start,
+            &[],
+            [&h_gate, &h_up, &h_down],
+            &FfnChainInputs::new_multi_lora(&h_gate, [&activation], [None], &row_refs)?,
+            Some(64),
+        )?;
+        assert_eq!((layout.n_ops, layout.n_tensors), (6, 17));
+        let lora_w_desc = 24 + 9 * 56;
+        let lora_a_buf = usize::try_from(u64::from_le_bytes(
+            arena[lora_w_desc..lora_w_desc + 8]
+                .try_into()
+                .map_err(|_| Error::Contract)?,
+        ))
+        .map_err(|_| Error::Contract)?;
+        for (r, expected_row) in rows.iter().enumerate() {
+            let off = lora_a_buf + r * 512;
+            for (idx, chunk) in arena[off..off + 512].as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(*chunk, expected_row[idx].to_le_bytes());
+            }
+        }
+        assert!(
+            arena[lora_a_buf + 16 * 512..lora_a_buf + 32 * 512]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // Reject rank 0, rank 17, mismatched length, and nonfinite element in any row.
+        assert!(FfnChainInputs::new_multi_lora(&h_gate, [&activation], [None], &[]).is_err());
+        let seventeen = [&row[..]; 17];
+        assert!(
+            FfnChainInputs::new_multi_lora(&h_gate, [&activation], [None], &seventeen).is_err()
+        );
+        assert!(
+            FfnChainInputs::new_multi_lora(&h_gate, [&activation], [None], &[&row[..127]]).is_err()
+        );
+        let mut bad_rows = rows.clone();
+        bad_rows[15][7] = f32::INFINITY;
+        let bad_refs: Vec<&[f32]> = bad_rows.iter().map(Vec::as_slice).collect();
+        assert!(
+            FfnChainInputs::new_multi_lora(&h_gate, [&activation], [None], &bad_refs).is_err()
+        );
         Ok(())
     }
 }

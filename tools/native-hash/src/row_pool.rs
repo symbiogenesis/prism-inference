@@ -123,12 +123,11 @@ struct ScopeGuard<'a, 'env, F> {
 impl<F> Drop for ScopeGuard<'_, '_, F> {
     fn drop(&mut self) {
         if !self.joined {
-            wait_for_workers(
+            wait_for_workers::<false, _>(
                 self.shared,
                 self.background_workers,
                 self.generation,
                 || {},
-                false,
             );
         }
         // SAFETY: All active background workers (`0..background_workers`) for the current
@@ -139,12 +138,11 @@ impl<F> Drop for ScopeGuard<'_, '_, F> {
     }
 }
 
-fn wait_for_workers<W: FnMut()>(
+fn wait_for_workers<const HAS_WAIT: bool, W: FnMut()>(
     shared: &Shared,
     background_workers: usize,
     generation: u64,
     mut on_wait: W,
-    use_timeout: bool,
 ) {
     // The dispatch lock excludes the next generation throughout this join.
     // Each successful acquire is final, including across sleeps and callbacks.
@@ -161,14 +159,14 @@ fn wait_for_workers<W: FnMut()>(
     let mut spins = 0_u32;
     while !all_done() {
         if spins < SPIN_ITERATIONS {
-            if use_timeout && spins.trailing_zeros() >= 8 {
+            if HAS_WAIT && spins.trailing_zeros() >= 8 {
                 on_wait();
             }
             std::hint::spin_loop();
             spins += 1;
             continue;
         }
-        if use_timeout {
+        if HAS_WAIT {
             on_wait();
             if all_done() {
                 break;
@@ -185,7 +183,7 @@ fn wait_for_workers<W: FnMut()>(
             drop(guard);
             break;
         }
-        if use_timeout {
+        if HAS_WAIT {
             guard = shared
                 .done_cv
                 .wait_timeout(guard, COMPLETION_POLL_INTERVAL)
@@ -366,7 +364,7 @@ impl NativeRowPool {
 
     /// Executes `task(0..task_count)` across the worker pool and joins all workers.
     pub fn dispatch<F: Fn(usize) + Sync>(&self, task_count: usize, task: F) {
-        self.dispatch_with_wait(task_count, task, || {});
+        self.dispatch_internal::<false, _, _>(task_count, self.worker_count(), task, || {});
     }
 
     /// Executes `task(0..task_count)` across the calling thread and background
@@ -389,6 +387,16 @@ impl NativeRowPool {
         task_count: usize,
         max_workers: usize,
         task: F,
+        on_wait: W,
+    ) {
+        self.dispatch_internal::<true, _, _>(task_count, max_workers, task, on_wait);
+    }
+
+    fn dispatch_internal<const HAS_WAIT: bool, F: Fn(usize) + Sync, W: FnMut()>(
+        &self,
+        task_count: usize,
+        max_workers: usize,
+        task: F,
         mut on_wait: W,
     ) {
         if task_count == 0 {
@@ -399,10 +407,14 @@ impl NativeRowPool {
         let background_workers = (effective_workers - 1).min(task_count.saturating_sub(1));
         let active_workers = background_workers + 1;
         if background_workers == 0 {
-            on_wait();
+            if HAS_WAIT {
+                on_wait();
+            }
             for index in 0..task_count {
                 task(index);
-                on_wait();
+                if HAS_WAIT {
+                    on_wait();
+                }
             }
             return;
         }
@@ -458,32 +470,39 @@ impl NativeRowPool {
             };
 
             let result = catch_unwind(AssertUnwindSafe(|| {
-                on_wait();
+                if HAS_WAIT {
+                    on_wait();
+                }
                 if task_count <= active_workers {
                     task(task_count - 1);
-                    on_wait();
+                    if HAS_WAIT {
+                        on_wait();
+                    }
                 } else {
                     task(background_workers);
-                    on_wait();
+                    if HAS_WAIT {
+                        on_wait();
+                    }
                     loop {
                         let index = self.shared.next_task.fetch_add(1, Ordering::Relaxed);
                         if index >= task_count {
                             break;
                         }
                         task(index);
-                        on_wait();
+                        if HAS_WAIT {
+                            on_wait();
+                        }
                     }
                 }
             }));
             if let Err(payload) = result {
                 caller_panic = Some(payload);
             } else {
-                wait_for_workers(
+                wait_for_workers::<HAS_WAIT, W>(
                     &self.shared,
                     background_workers,
                     next_generation,
                     on_wait,
-                    true,
                 );
                 scope_guard.joined = true;
             }
@@ -526,12 +545,22 @@ impl NativeRowPool {
         task: F,
         on_wait: W,
     ) {
+        self.dispatch_mut_internal::<true, _, _, _>(slots, max_workers, task, on_wait);
+    }
+
+    fn dispatch_mut_internal<const HAS_WAIT: bool, T: Send, F: Fn(usize, &mut T) + Sync, W: FnMut()>(
+        &self,
+        slots: &mut [T],
+        max_workers: usize,
+        task: F,
+        on_wait: W,
+    ) {
         let count = slots.len();
         if count == 0 {
             return;
         }
         let slice = DisjointSlice::new(slots);
-        self.dispatch_with_max_workers_and_wait(
+        self.dispatch_internal::<HAS_WAIT, _, _>(
             count,
             max_workers,
             |index| {
@@ -555,7 +584,7 @@ impl NativeRowPool {
         max_workers: usize,
         task: F,
     ) {
-        self.dispatch_mut_with_max_workers_and_wait(slots, max_workers, task, || {});
+        self.dispatch_mut_internal::<false, _, _, _>(slots, max_workers, task, || {});
     }
 }
 

@@ -174,7 +174,10 @@ mod tests {
 
     #[test]
     fn static_decode_partitioning_bounds_chunks_and_matches_scalar_zero_ulp() -> Result<()> {
-        use super::{CHUNK_WORK_FACTOR, DECODE_ROW_ALIGN, MAX_ROW_WORKERS, aligned_chunk_rows};
+        use super::{
+            CHUNK_WORK_FACTOR, DECODE_ROW_ALIGN, DECODE_ROW_ALIGN_FALLBACK, MAX_ROW_WORKERS,
+            aligned_chunk_rows, decode_chunk_rows,
+        };
 
         assert_eq!(CHUNK_WORK_FACTOR, 1);
         for workers in [1_usize, 2, 4, 12, MAX_ROW_WORKERS] {
@@ -184,9 +187,12 @@ mod tests {
                 workers.saturating_sub(1).max(1),
                 workers,
                 workers + 1,
+                8 * workers,
+                8 * workers + 3,
                 16 * workers - 1,
                 16 * workers,
                 16 * workers + 1,
+                16 * workers + 16,
                 16 * workers + 17,
             ] {
                 let task_rows = aligned_chunk_rows(rows, workers, DECODE_ROW_ALIGN);
@@ -197,6 +203,21 @@ mod tests {
                 );
                 if workers > 1 && rows >= workers * DECODE_ROW_ALIGN {
                     assert_eq!(task_rows % DECODE_ROW_ALIGN, 0);
+                }
+
+                let decode_rows = decode_chunk_rows(rows, workers);
+                let decode_chunks = rows.div_ceil(decode_rows);
+                assert!(
+                    decode_chunks <= workers,
+                    "rows={rows} workers={workers} decode_rows={decode_rows} chunks={decode_chunks}"
+                );
+                if workers > 1
+                    && rows >= workers * DECODE_ROW_ALIGN
+                    && rows.is_multiple_of(DECODE_ROW_ALIGN)
+                {
+                    assert_eq!(decode_rows % DECODE_ROW_ALIGN, 0);
+                } else if workers > 1 && rows >= workers * DECODE_ROW_ALIGN_FALLBACK {
+                    assert_eq!(decode_rows % DECODE_ROW_ALIGN_FALLBACK, 0);
                 }
             }
         }
@@ -217,6 +238,7 @@ mod tests {
                 1_usize,
                 workers.saturating_sub(1).max(1),
                 workers + 3,
+                8 * workers + 4,
                 16 * workers - 3,
                 16 * workers,
                 16 * workers + 5,
@@ -947,6 +969,25 @@ pub(super) const PREFILL_CHUNK_WORK_FACTOR: usize = 4;
 const DECODE_ROW_ALIGN: usize = 16;
 
 #[cfg(feature = "parallel-rows")]
+const DECODE_ROW_ALIGN_FALLBACK: usize = 8;
+
+#[cfg(feature = "parallel-rows")]
+pub(super) const fn decode_chunk_rows(rows: usize, workers: usize) -> usize {
+    if workers <= 1 || rows <= 1 {
+        return if rows == 0 { 1 } else { rows };
+    }
+    if rows >= workers * DECODE_ROW_ALIGN && rows.is_multiple_of(DECODE_ROW_ALIGN) {
+        rows.div_ceil(workers).div_ceil(DECODE_ROW_ALIGN) * DECODE_ROW_ALIGN
+    } else if rows >= workers * DECODE_ROW_ALIGN_FALLBACK {
+        rows.div_ceil(workers)
+            .div_ceil(DECODE_ROW_ALIGN_FALLBACK)
+            * DECODE_ROW_ALIGN_FALLBACK
+    } else {
+        rows.div_ceil(workers)
+    }
+}
+
+#[cfg(feature = "parallel-rows")]
 pub(super) const fn aligned_chunk_rows_with_factor(
     rows: usize,
     workers: usize,
@@ -980,7 +1021,7 @@ fn dispatch_output_chunks(
     run_chunk: impl Fn(&[u8], &mut [f32]) -> Result<()> + Sync,
 ) -> Result<()> {
     let rows = output.len();
-    let task_rows = aligned_chunk_rows(rows, workers, DECODE_ROW_ALIGN);
+    let task_rows = decode_chunk_rows(rows, workers);
     let mut slots: [(&mut [f32], Option<crate::Error>);
         DECODE_CHUNK_WORK_FACTOR * MAX_ROW_WORKERS] = std::array::from_fn(|_| (&mut [][..], None));
     let mut count = 0;

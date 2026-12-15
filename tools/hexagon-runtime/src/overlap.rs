@@ -215,6 +215,12 @@ impl OverlappedPrefill {
         })
     }
 
+    /// Identity of the owning request generation.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Reserved bytes for both full activation banks, including the last tail.
     #[must_use]
     pub const fn activation_bytes(&self) -> usize {
@@ -226,6 +232,18 @@ impl OverlappedPrefill {
     #[must_use]
     pub const fn completed_stages(&self) -> [usize; 2] {
         self.completed_stages
+    }
+
+    /// Whether a stage failure or terminal count mismatch has been latched.
+    #[must_use]
+    pub const fn has_terminal_failure(&self) -> bool {
+        self.terminal_failure
+    }
+
+    /// Whether either pipeline stage still holds an unretired lease.
+    #[must_use]
+    pub fn has_pending_leases(&self) -> bool {
+        self.pending.iter().any(Option::is_some)
     }
 
     /// Current request settlement; cancellation is never immediate bank release.

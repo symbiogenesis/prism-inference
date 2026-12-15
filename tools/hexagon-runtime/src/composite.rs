@@ -10,7 +10,8 @@ use bonsai_prism_runtime::{
 use bonsai_ternary::Q8KBlock;
 
 use crate::{
-    HeterogeneousPlacementPlan, HybridPrefillSchedule, HybridPrefillStep, Result, invalid,
+    HeterogeneousPlacementPlan, HybridPrefillSchedule, HybridPrefillStep, OverlapAdmission,
+    OverlapStatus, OverlappedPrefill, PrefillStageOutcome, PrefillStageTicket, Result, invalid,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +169,8 @@ pub struct OwnedCompositeProjectionExecutor<N, G> {
     npu: N,
     gpu: G,
     serial_prefill: Option<SerialPrefill>,
+    overlapped_prefill: Option<OverlappedPrefill>,
+    last_overlap_generation: u64,
 }
 
 impl<N: Pq2ProjectionExecutor, G: Pq2ProjectionExecutor> OwnedCompositeProjectionExecutor<N, G> {
@@ -183,6 +186,8 @@ impl<N: Pq2ProjectionExecutor, G: Pq2ProjectionExecutor> OwnedCompositeProjectio
             npu,
             gpu,
             serial_prefill: None,
+            overlapped_prefill: None,
+            last_overlap_generation: 0,
         })
     }
 
@@ -223,6 +228,9 @@ impl<N: Pq2ProjectionExecutor, G: Pq2ProjectionExecutor> OwnedCompositeProjectio
     /// # Errors
     /// Rejects concurrent requests, a faulted executor and exhausted identities.
     pub fn begin_prefill_request(&mut self) -> Result<()> {
+        if self.overlapped_prefill.is_some() {
+            return Err(invalid("overlapped prefill active"));
+        }
         if let Some(prefill) = self.serial_prefill.as_mut() {
             if self.core.telemetry.faulted || prefill.request.is_some() {
                 return Err(invalid("serial prefill request unavailable"));
@@ -256,10 +264,357 @@ impl<N: Pq2ProjectionExecutor, G: Pq2ProjectionExecutor> OwnedCompositeProjectio
         self.serial_prefill.is_some() && self.core.telemetry.faulted
     }
 
+    /// Begin a generation-bound two-bank overlapped prefill coordination session.
+    ///
+    /// Enforces strictly monotonic non-zero generations, exact layer placement
+    /// match (`total_layers` and `npu_layers`), and non-faulted composite state.
+    ///
+    /// # Errors
+    /// Rejects faulted executors, concurrent prefill sessions, mismatched layer
+    /// placement, reused/zero generations, or invalid bank admission bounds.
+    pub fn begin_overlapped_prefill(&mut self, admission: OverlapAdmission) -> Result<()> {
+        if self.core.telemetry.faulted {
+            return Err(invalid("composite executor faulted"));
+        }
+        if self.overlapped_prefill.is_some()
+            || self
+                .serial_prefill
+                .as_ref()
+                .is_some_and(|prefill| prefill.request.is_some())
+        {
+            return Err(invalid("composite prefill request already active"));
+        }
+        if admission.total_layers != self.core.plan_total_layers
+            || admission.npu_layers != self.core.plan_npu_layers
+        {
+            return Err(invalid("overlap admission layer placement mismatch"));
+        }
+        if admission.generation <= self.last_overlap_generation {
+            return Err(invalid("overlap generation must strictly advance"));
+        }
+        let overlap = OverlappedPrefill::new(admission)?;
+        self.last_overlap_generation = admission.generation;
+        self.overlapped_prefill = Some(overlap);
+        Ok(())
+    }
+
+    /// Issue the next causal wave of two-bank prefill leases (`[Prefix, Suffix]`).
+    ///
+    /// Adjacent microbatches alternate between banks `0` and `1` so concurrent
+    /// prefix and suffix stages never alias.
+    ///
+    /// # Errors
+    /// Rejects faulted executors, missing sessions, or waves admitted before both
+    /// current stages reach terminal settlement.
+    pub fn admit_overlap_wave(&mut self) -> Result<[Option<PrefillStageTicket>; 2]> {
+        if self.core.telemetry.faulted {
+            return Err(invalid("composite executor faulted"));
+        }
+        let overlap = self
+            .overlapped_prefill
+            .as_mut()
+            .ok_or_else(|| invalid("no active overlapped prefill"))?;
+        overlap.admit_step()
+    }
+
+    /// Record one verified terminal stage outcome for an active overlap ticket.
+    ///
+    /// Remains permitted during drain after cancellation or failure so all
+    /// outstanding bank leases settle before rollback or teardown.
+    ///
+    /// # Errors
+    /// Rejects missing sessions, stale/unknown tickets, or contradictory work
+    /// counts (which release that lease and latch composite failure).
+    pub fn record_overlap_terminal(
+        &mut self,
+        ticket: PrefillStageTicket,
+        outcome: PrefillStageOutcome,
+    ) -> Result<()> {
+        let overlap = self
+            .overlapped_prefill
+            .as_mut()
+            .ok_or_else(|| invalid("no active overlapped prefill"))?;
+        let result = overlap.record_terminal(ticket, outcome);
+        if overlap.has_terminal_failure() {
+            self.core.telemetry.faulted = true;
+        }
+        result
+    }
+
+    /// Stop admitting new overlap waves while preserving pending leases for drain.
+    ///
+    /// # Errors
+    /// Rejects missing sessions or sessions that already reached completion.
+    pub fn cancel_overlapped_prefill(&mut self) -> Result<OverlapStatus> {
+        let overlap = self
+            .overlapped_prefill
+            .as_mut()
+            .ok_or_else(|| invalid("no active overlapped prefill"))?;
+        if overlap.status() == OverlapStatus::Complete {
+            return Err(invalid("cannot cancel completed overlapped prefill"));
+        }
+        overlap.cancel();
+        Ok(overlap.status())
+    }
+
+    /// Retire a terminally settled overlapped prefill session (`Complete`,
+    /// `Cancelled`, or `Failed`) after all outstanding bank leases have drained.
+    ///
+    /// # Errors
+    /// Rejects missing sessions or sessions still in `Running` or `Draining`.
+    pub fn finish_overlapped_prefill(&mut self) -> Result<OverlapStatus> {
+        let overlap = self
+            .overlapped_prefill
+            .as_ref()
+            .ok_or_else(|| invalid("no active overlapped prefill"))?;
+        let status = overlap.status();
+        match status {
+            OverlapStatus::Running | OverlapStatus::Draining => {
+                return Err(invalid(
+                    "overlapped prefill has not reached terminal settlement",
+                ));
+            }
+            OverlapStatus::Complete | OverlapStatus::Cancelled | OverlapStatus::Failed => {}
+        }
+        self.overlapped_prefill = None;
+        Ok(status)
+    }
+
+    /// Current status of the active overlapped prefill session, if any.
+    #[must_use]
+    pub fn overlapped_prefill_status(&self) -> Option<OverlapStatus> {
+        self.overlapped_prefill.as_ref().map(OverlappedPrefill::status)
+    }
+
+    /// Completed logical microbatches per stage for the active overlapped prefill session.
+    #[must_use]
+    pub fn overlapped_prefill_completed_stages(&self) -> Option<[usize; 2]> {
+        self.overlapped_prefill
+            .as_ref()
+            .map(OverlappedPrefill::completed_stages)
+    }
+
     /// Snapshot cumulative NPU/GPU projection counts and latched fault status.
     #[must_use]
     pub const fn telemetry(&self) -> CompositeTelemetry {
         self.core.telemetry
+    }
+}
+
+fn supports_native_q2_multi_lora<S: hexagon_native_rpc::NativeQ2Submitter>(
+    core: &CompositeCore,
+    npu: &crate::NativeQ2Executor<S>,
+    tensors: [&Tensor; 3],
+    max_rank: usize,
+) -> bool {
+    core.group_target(&tensors) == Some(RouteTarget::Npu)
+        && npu.supports_f32_ffn_chain_multi_lora(tensors, max_rank)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep composite FFN chain inputs, multi-rank LoRA A rows, dot outputs and chain output together"
+)]
+fn dispatch_native_q2_multi_lora<S: hexagon_native_rpc::NativeQ2Submitter>(
+    core: &mut CompositeCore,
+    npu: &mut crate::NativeQ2Executor<S>,
+    tensors: [&Tensor; 3],
+    activation: &[f32],
+    residual: Option<&[f32]>,
+    hadamard_block_size: Option<u32>,
+    lora_a_rows: &[&[f32]],
+    lora_dots: &mut Vec<f32>,
+    output: &mut Vec<f32>,
+) -> Result<()> {
+    lora_dots.clear();
+    output.clear();
+    let target = core
+        .group_target(&tensors)
+        .filter(|&target| {
+            target == RouteTarget::Npu
+                && npu.supports_f32_ffn_chain_multi_lora(tensors, lora_a_rows.len())
+        })
+        .ok_or_else(|| {
+            invalid("unavailable composite F32 FFN chain multi-rank LoRA placement")
+        })?;
+    let result = npu.project_f32_ffn_chain_multi_lora(
+        tensors,
+        activation,
+        residual,
+        hadamard_block_size,
+        lora_a_rows,
+        lora_dots,
+        output,
+    );
+    if result.is_err() {
+        lora_dots.clear();
+        output.clear();
+    }
+    core.finish_dispatch(target, 3, result)
+}
+
+impl<S: hexagon_native_rpc::NativeQ2Submitter, G: Pq2ProjectionExecutor>
+    OwnedCompositeProjectionExecutor<crate::NativeQ2Executor<S>, G>
+{
+    /// Whether a full intra-layer FFN chain with an inline `F32` `ffn_down`
+    /// multi-rank `LoRA` A dot side-branch (`1..=16`) is supported on the NPU prefix.
+    #[must_use]
+    pub fn supports_f32_ffn_chain_multi_lora(
+        &self,
+        tensors: [&Tensor; 3],
+        max_rank: usize,
+    ) -> bool {
+        supports_native_q2_multi_lora(&self.core, &self.npu, tensors, max_rank)
+    }
+
+    /// Execute a full intra-layer FFN chain with an inline `F32` `ffn_down`
+    /// multi-rank `LoRA` A dot side-branch (`1..=16`) on the NPU prefix, writing
+    /// all `R` finite dot products to `lora_dots` alongside `output`.
+    ///
+    /// # Errors
+    /// Rejects unavailable placement, unsupported ranks, nonfinite inputs/outputs
+    /// or child execution failures, latching composite fault status on failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep composite FFN chain inputs, multi-rank LoRA A rows, dot outputs and chain output together"
+    )]
+    pub fn project_f32_ffn_chain_multi_lora(
+        &mut self,
+        tensors: [&Tensor; 3],
+        activation: &[f32],
+        residual: Option<&[f32]>,
+        hadamard_block_size: Option<u32>,
+        lora_a_rows: &[&[f32]],
+        lora_dots: &mut Vec<f32>,
+        output: &mut Vec<f32>,
+    ) -> Result<()> {
+        dispatch_native_q2_multi_lora(
+            &mut self.core,
+            &mut self.npu,
+            tensors,
+            activation,
+            residual,
+            hadamard_block_size,
+            lora_a_rows,
+            lora_dots,
+            output,
+        )
+    }
+}
+
+impl<S: hexagon_native_rpc::NativeQ2Submitter, G: Pq2ProjectionExecutor>
+    OwnedCompositeProjectionExecutor<&mut crate::NativeQ2Executor<S>, G>
+{
+    /// Whether a full intra-layer FFN chain with an inline `F32` `ffn_down`
+    /// multi-rank `LoRA` A dot side-branch (`1..=16`) is supported on the NPU prefix.
+    #[must_use]
+    pub fn supports_f32_ffn_chain_multi_lora(
+        &self,
+        tensors: [&Tensor; 3],
+        max_rank: usize,
+    ) -> bool {
+        supports_native_q2_multi_lora(&self.core, self.npu, tensors, max_rank)
+    }
+
+    /// Execute a full intra-layer FFN chain with an inline `F32` `ffn_down`
+    /// multi-rank `LoRA` A dot side-branch (`1..=16`) on the NPU prefix, writing
+    /// all `R` finite dot products to `lora_dots` alongside `output`.
+    ///
+    /// # Errors
+    /// Rejects unavailable placement, unsupported ranks, nonfinite inputs/outputs
+    /// or child execution failures, latching composite fault status on failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep composite FFN chain inputs, multi-rank LoRA A rows, dot outputs and chain output together"
+    )]
+    pub fn project_f32_ffn_chain_multi_lora(
+        &mut self,
+        tensors: [&Tensor; 3],
+        activation: &[f32],
+        residual: Option<&[f32]>,
+        hadamard_block_size: Option<u32>,
+        lora_a_rows: &[&[f32]],
+        lora_dots: &mut Vec<f32>,
+        output: &mut Vec<f32>,
+    ) -> Result<()> {
+        dispatch_native_q2_multi_lora(
+            &mut self.core,
+            self.npu,
+            tensors,
+            activation,
+            residual,
+            hadamard_block_size,
+            lora_a_rows,
+            lora_dots,
+            output,
+        )
+    }
+}
+
+impl<'a>
+    OwnedCompositeProjectionExecutor<
+        &'a mut dyn Pq2ProjectionExecutor,
+        &'a mut dyn Pq2ProjectionExecutor,
+    >
+{
+    /// Whether a rank-one `LoRA` A FFN chain side-branch is supported through
+    /// the trait-object composite wrapper (`max_rank == 1`).
+    #[must_use]
+    pub fn supports_f32_ffn_chain_multi_lora(
+        &self,
+        tensors: [&Tensor; 3],
+        max_rank: usize,
+    ) -> bool {
+        max_rank == 1 && self.supports_f32_ffn_chain_lora(tensors)
+    }
+
+    /// Execute a rank-one `LoRA` A FFN chain side-branch through the trait-object
+    /// composite wrapper (`lora_a_rows.len() == 1`).
+    ///
+    /// # Errors
+    /// Rejects `lora_a_rows.len() != 1`, unavailable placement, nonfinite outputs,
+    /// or child execution failures, latching composite fault status on failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep composite FFN chain inputs, multi-rank LoRA A rows, dot outputs and chain output together"
+    )]
+    pub fn project_f32_ffn_chain_multi_lora(
+        &mut self,
+        tensors: [&Tensor; 3],
+        activation: &[f32],
+        residual: Option<&[f32]>,
+        hadamard_block_size: Option<u32>,
+        lora_a_rows: &[&[f32]],
+        lora_dots: &mut Vec<f32>,
+        output: &mut Vec<f32>,
+    ) -> Result<()> {
+        lora_dots.clear();
+        output.clear();
+        let [lora_a] = lora_a_rows else {
+            return Err(invalid(
+                "composite trait-object executor supports only rank-1 multi-LoRA fallback",
+            ));
+        };
+        lora_dots
+            .try_reserve_exact(1)
+            .map_err(|_| invalid("composite LoRA dot allocation failed"))?;
+        let dot = self.project_f32_ffn_chain_lora(
+            tensors,
+            activation,
+            residual,
+            hadamard_block_size,
+            lora_a,
+            true,
+            output,
+        )?;
+        if !dot.is_finite() {
+            self.core.telemetry.faulted = true;
+            lora_dots.clear();
+            output.clear();
+            return Err(invalid("nonfinite composite LoRA dot"));
+        }
+        lora_dots.push(dot);
+        Ok(())
     }
 }
 
@@ -3008,6 +3363,333 @@ mod tests {
         assert_eq!(chain_out, vec![5.5; 128]);
         assert_eq!(composite.telemetry().gpu_projections, 11);
         assert_eq!(composite.telemetry().npu_projections, 0);
+        Ok(())
+    }
+
+    fn overlap_completed_outcome(ticket: PrefillStageTicket) -> PrefillStageOutcome {
+        PrefillStageOutcome::Completed {
+            tokens: ticket.token_range().len(),
+            layers: ticket.layer_range().len(),
+            activation_bytes: ticket.activation_byte_range().len(),
+        }
+    }
+
+    fn run_complete_overlap_generation(
+        composite: &mut CompositeProjectionExecutor<'_>,
+        admission: OverlapAdmission,
+    ) -> Result<()> {
+        composite.begin_overlapped_prefill(admission)?;
+        assert_eq!(
+            composite.overlapped_prefill_status(),
+            Some(OverlapStatus::Running)
+        );
+        let [Some(p0), None] = composite.admit_overlap_wave()? else {
+            return Err(invalid("missing initial overlap prefix"));
+        };
+        assert_eq!(p0.bank(), 0);
+        assert_eq!(p0.token_range(), 11..19);
+        assert_eq!(p0.layer_range(), 0..27);
+        assert!(composite.admit_overlap_wave().is_err());
+        assert!(composite.finish_overlapped_prefill().is_err());
+        composite.record_overlap_terminal(p0, overlap_completed_outcome(p0))?;
+
+        let [Some(p1), Some(s0)] = composite.admit_overlap_wave()? else {
+            return Err(invalid("missing overlap wave 1"));
+        };
+        assert_ne!(p1.bank(), s0.bank());
+        assert_eq!(p1.token_range(), 19..27);
+        assert_eq!(s0.token_range(), 11..19);
+        assert_eq!(s0.layer_range(), 27..64);
+        composite.record_overlap_terminal(s0, overlap_completed_outcome(s0))?;
+        composite.record_overlap_terminal(p1, overlap_completed_outcome(p1))?;
+
+        let [Some(p2), Some(s1)] = composite.admit_overlap_wave()? else {
+            return Err(invalid("missing overlap wave 2"));
+        };
+        assert_ne!(p2.bank(), s1.bank());
+        assert_eq!(p2.token_range(), 27..30);
+        assert_eq!(s1.token_range(), 19..27);
+        composite.record_overlap_terminal(p2, overlap_completed_outcome(p2))?;
+        composite.record_overlap_terminal(s1, overlap_completed_outcome(s1))?;
+
+        let [None, Some(s2)] = composite.admit_overlap_wave()? else {
+            return Err(invalid("missing final overlap suffix"));
+        };
+        assert_eq!(s2.token_range(), 27..30);
+        composite.record_overlap_terminal(s2, overlap_completed_outcome(s2))?;
+        assert_eq!(
+            composite.overlapped_prefill_status(),
+            Some(OverlapStatus::Complete)
+        );
+        assert_eq!(composite.overlapped_prefill_completed_stages(), Some([3, 3]));
+        assert!(composite.cancel_overlapped_prefill().is_err());
+        assert_eq!(
+            composite.finish_overlapped_prefill()?,
+            OverlapStatus::Complete
+        );
+        assert!(composite.overlapped_prefill_status().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn composite_overlapped_prefill_two_bank_leases_and_cancel_drain() -> Result<()> {
+        let plan =
+            plan_x1_v73_three_processor_placement(64, 4, AcceleratorTarget::AdrenoGpuVulkan)?;
+        let mut npu = MockExecutor {
+            id: "npu-overlap",
+            capacity: Some(128),
+            fail_on: None,
+            tile_tokens: true,
+            calls: 0,
+        };
+        let mut gpu = MockExecutor {
+            id: "gpu-overlap",
+            capacity: Some(128),
+            fail_on: None,
+            tile_tokens: true,
+            calls: 0,
+        };
+        let mut composite = CompositeProjectionExecutor::new(&plan, &mut npu, &mut gpu)?;
+        let base_admission = OverlapAdmission {
+            generation: 1,
+            total_layers: 64,
+            npu_layers: 27,
+            origin: 11,
+            prompt_tokens: 19,
+            tile_tokens: 8,
+            hidden_width: 5120,
+            activation_budget_bytes: 327_680,
+        };
+
+        assert!(
+            composite
+                .begin_overlapped_prefill(OverlapAdmission {
+                    total_layers: 63,
+                    ..base_admission
+                })
+                .is_err()
+        );
+        assert!(
+            composite
+                .begin_overlapped_prefill(OverlapAdmission {
+                    generation: 0,
+                    ..base_admission
+                })
+                .is_err()
+        );
+        run_complete_overlap_generation(&mut composite, base_admission)?;
+
+        // Generation binding rejects reuse of generation <= 1.
+        assert!(composite.begin_overlapped_prefill(base_admission).is_err());
+
+        // Generation 2: cancel mid-wave and enforce mandatory terminal drain before reuse.
+        let gen2 = OverlapAdmission {
+            generation: 2,
+            ..base_admission
+        };
+        composite.begin_overlapped_prefill(gen2)?;
+        let [Some(g2_p0), None] = composite.admit_overlap_wave()? else {
+            return Err(invalid("missing gen2 initial prefix"));
+        };
+        composite.record_overlap_terminal(g2_p0, overlap_completed_outcome(g2_p0))?;
+        let [Some(g2_p1), Some(g2_s0)] = composite.admit_overlap_wave()? else {
+            return Err(invalid("missing gen2 overlap wave"));
+        };
+        assert_eq!(
+            composite.cancel_overlapped_prefill()?,
+            OverlapStatus::Draining
+        );
+        assert!(composite.admit_overlap_wave().is_err());
+        assert!(composite.finish_overlapped_prefill().is_err());
+        composite.record_overlap_terminal(g2_p1, overlap_completed_outcome(g2_p1))?;
+        assert!(composite.finish_overlapped_prefill().is_err());
+        composite.record_overlap_terminal(g2_s0, overlap_completed_outcome(g2_s0))?;
+        assert_eq!(
+            composite.finish_overlapped_prefill()?,
+            OverlapStatus::Cancelled
+        );
+        assert!(!composite.telemetry().faulted);
+
+        // Generation 3: reuse after clean drain, then inject stage failure and drain to Failed.
+        composite.begin_overlapped_prefill(OverlapAdmission {
+            generation: 3,
+            ..base_admission
+        })?;
+        let [Some(g3_p0), None] = composite.admit_overlap_wave()? else {
+            return Err(invalid("missing gen3 initial prefix"));
+        };
+        composite.record_overlap_terminal(g3_p0, overlap_completed_outcome(g3_p0))?;
+        let [Some(g3_p1), Some(g3_s0)] = composite.admit_overlap_wave()? else {
+            return Err(invalid("missing gen3 overlap wave"));
+        };
+        composite.record_overlap_terminal(g3_p1, PrefillStageOutcome::Failed)?;
+        assert!(composite.telemetry().faulted);
+        assert_eq!(
+            composite.overlapped_prefill_status(),
+            Some(OverlapStatus::Draining)
+        );
+        assert!(composite.finish_overlapped_prefill().is_err());
+        composite.record_overlap_terminal(g3_s0, overlap_completed_outcome(g3_s0))?;
+        assert_eq!(composite.finish_overlapped_prefill()?, OverlapStatus::Failed);
+        assert!(
+            composite
+                .begin_overlapped_prefill(OverlapAdmission {
+                    generation: 4,
+                    ..base_admission
+                })
+                .is_err()
+        );
+        Ok(())
+    }
+
+    struct CompositeMultiLoraSubmitter {
+        registry: hexagon_native_rpc::NativeQ2WeightRegistry,
+    }
+
+    impl CompositeMultiLoraSubmitter {
+        fn new(capacity: usize) -> Result<Self> {
+            Ok(Self {
+                registry: hexagon_native_rpc::NativeQ2WeightRegistry::new(capacity)
+                    .map_err(|_| invalid("registry"))?,
+            })
+        }
+    }
+
+    impl hexagon_native_rpc::NativeQ2Submitter for CompositeMultiLoraSubmitter {
+        fn residency_capacity_bytes(&self) -> usize {
+            self.registry.remaining_bytes()
+        }
+
+        fn prepare_weights(
+            &mut self,
+            columns: usize,
+            rows: usize,
+            weights: &[u8],
+        ) -> std::result::Result<
+            Option<hexagon_native_rpc::NativeQ2WeightHandle>,
+            hexagon_native_rpc::Error,
+        > {
+            self.registry.prepare(columns, rows, weights)
+        }
+
+        fn submit(
+            &mut self,
+            _columns: usize,
+            _rows: usize,
+            _weights: &[u8],
+            _activation: &[f32],
+            _output: &mut [f32],
+        ) -> std::result::Result<(), hexagon_native_rpc::Error> {
+            Err(hexagon_native_rpc::Error::Contract)
+        }
+
+        fn supports_ffn_chain_multi_lora(&self, max_rank: usize) -> bool {
+            (1..=16).contains(&max_rank)
+        }
+
+        fn submit_resident_ffn_chain_multi_lora(
+            &mut self,
+            handles: [&hexagon_native_rpc::NativeQ2WeightHandle; 3],
+            activation: &[f32],
+            _residual: Option<&[f32]>,
+            _hadamard_block_size: Option<u32>,
+            lora_a_rows: &[&[f32]],
+            lora_dots: &mut [f32],
+            output: &mut [f32],
+        ) -> std::result::Result<(), hexagon_native_rpc::Error> {
+            for &handle in &handles {
+                let _ = self.registry.range(handle)?;
+            }
+            let act_sum: f32 = activation.iter().sum();
+            for (row, dst) in lora_a_rows.iter().zip(lora_dots.iter_mut()) {
+                *dst = row.iter().sum::<f32>() * act_sum;
+            }
+            output.fill(act_sum);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn composite_routes_native_q2_multi_rank_lora_ffn_chain() -> Result<()> {
+        let het_plan =
+            crate::plan_three_processor_placement(4, 2, 2, 4, AcceleratorTarget::AdrenoGpuVulkan)?;
+        let limits = hexagon_native_rpc::NativeQ2ProjectionLimits::new(
+            256,
+            256,
+            32,
+            std::time::Duration::from_secs(4),
+        )
+        .map_err(|_| invalid("limits"))?
+        .with_resident_weights(65_536)
+        .map_err(|_| invalid("residency"))?;
+        let npu = crate::NativeQ2Executor::new(
+            CompositeMultiLoraSubmitter::new(65_536)?,
+            limits,
+            1024 * 1024,
+        )
+        .with_resident_weights(4096)?;
+        let gpu = MockExecutor {
+            id: "adreno-multi-lora-overflow",
+            capacity: Some(64),
+            fail_on: None,
+            tile_tokens: true,
+            calls: 0,
+        };
+        let mut owned = OwnedCompositeProjectionExecutor::new(&het_plan, npu, gpu)?;
+
+        let npu_gate = tensor_with_dims("blk.0.ffn_gate.weight", 142, 128, 256);
+        let npu_up = tensor_with_dims("blk.0.ffn_up.weight", 143, 128, 256);
+        let npu_down = tensor_with_dims("blk.0.ffn_down.weight", 142, 256, 128);
+        let gpu_gate = tensor_with_dims("blk.2.ffn_gate.weight", 142, 128, 256);
+        let gpu_up = tensor_with_dims("blk.2.ffn_up.weight", 143, 128, 256);
+        let gpu_down = tensor_with_dims("blk.2.ffn_down.weight", 142, 256, 128);
+
+        assert!(owned.supports_f32_ffn_chain_multi_lora([&npu_gate, &npu_up, &npu_down], 8));
+        assert!(!owned.supports_f32_ffn_chain_multi_lora([&npu_gate, &npu_up, &npu_down], 0));
+        assert!(!owned.supports_f32_ffn_chain_multi_lora([&npu_gate, &npu_up, &npu_down], 17));
+        assert!(!owned.supports_f32_ffn_chain_multi_lora([&gpu_gate, &gpu_up, &gpu_down], 8));
+
+        let activation = vec![0.5_f32; 128];
+        let rows: Vec<Vec<f32>> = (0..8_usize)
+            .map(|r| vec![f32::from(u8::try_from(r + 1).unwrap_or(1)) * 0.125; 256])
+            .collect();
+        let row_refs: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
+        let mut lora_dots = Vec::new();
+        let mut output = Vec::new();
+        owned.project_f32_ffn_chain_multi_lora(
+            [&npu_gate, &npu_up, &npu_down],
+            &activation,
+            None,
+            Some(64),
+            &row_refs,
+            &mut lora_dots,
+            &mut output,
+        )?;
+        assert_eq!(lora_dots.len(), 8);
+        assert_eq!(output, vec![64.0_f32; 128]);
+        assert_eq!(owned.telemetry().npu_projections, 3);
+        assert!(!owned.telemetry().faulted);
+
+        let mut bad_rows = rows.clone();
+        bad_rows[7][3] = f32::NAN;
+        let bad_refs: Vec<&[f32]> = bad_rows.iter().map(Vec::as_slice).collect();
+        assert!(
+            owned
+                .project_f32_ffn_chain_multi_lora(
+                    [&npu_gate, &npu_up, &npu_down],
+                    &activation,
+                    None,
+                    None,
+                    &bad_refs,
+                    &mut lora_dots,
+                    &mut output,
+                )
+                .is_err()
+        );
+        assert!(lora_dots.is_empty());
+        assert!(output.is_empty());
+        assert!(owned.telemetry().faulted);
+        assert!(!owned.supports_f32_ffn_chain_multi_lora([&npu_gate, &npu_up, &npu_down], 8));
         Ok(())
     }
 }

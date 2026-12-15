@@ -8642,10 +8642,6 @@ mod tests {
 
     #[test]
     fn resident_host_weight_release_interoperates_with_prepared_matvec() -> Result<()> {
-        use bonsai_neon_dot::hexagon_pack::{
-            HexagonPackError, HexagonRowGroupGeometry, pack_pq2_row_group_neon,
-            pack_ptq1_row_group_neon, pack_ptq1_tile_neon,
-        };
         use bonsai_prism_runtime::{kernels::MatvecScratch, model::TensorBytes};
 
         let limits = NativeQ2ProjectionLimits::new(128, 128, 256, Duration::from_secs(10))

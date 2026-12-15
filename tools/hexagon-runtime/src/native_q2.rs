@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(test)]
+use bonsai_neon_dot::hexagon_pack::pack_ptq1_tile_neon;
 use bonsai_neon_dot::hexagon_pack::{
     HexagonPackError, HexagonRowGroupGeometry, pack_pq2_row_group_neon, pack_ptq1_row_group_neon,
-    pack_ptq1_tile_neon,
 };
 use bonsai_prism_runtime::{
     kernels::{Pq2ProjectionExecutor, RowParallelism, is_finite_slice},

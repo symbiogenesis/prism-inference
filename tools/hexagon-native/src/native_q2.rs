@@ -5049,7 +5049,7 @@ mod tests {
                     &[1.0_f32; 128],
                     None,
                     None,
-                    &[&row; 4],
+                    &[row.as_slice(); 4],
                     &mut dots,
                     &mut out,
                 )

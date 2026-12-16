@@ -503,7 +503,7 @@ mod aarch64 {
         lo_rows: [uint32x4_t; 4],
         hi_rows: [uint32x4_t; 4],
     ) {
-        let row_masked = row_base & 28;
+        let row_masked = row_base & 0x1c;
         let q_off = row_masked * 4;
         let s_off = row_masked * 2;
         let lo_planes = transpose_4x4_u32(lo_rows);

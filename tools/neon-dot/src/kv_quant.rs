@@ -10798,6 +10798,10 @@ mod tests {
         verify_v4_prefetch_accum_parity::<G>(centroids, span)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies truncated, mid-span, and row-0 corrupt span rejection across group/pair scanners and value accumulators."
+    )]
     fn verify_k4_v4_prefetch_corrupt_rejection<const G: usize>(
         centroids: &[f32; 16],
     ) -> Result<(), &'static str> {

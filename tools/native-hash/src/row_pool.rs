@@ -392,6 +392,10 @@ impl NativeRowPool {
         self.dispatch_internal::<true, _, _>(task_count, max_workers, task, on_wait);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep generation advance, Dekker wake, caller work, and unwind join in one audited dispatch path."
+    )]
     fn dispatch_internal<const HAS_WAIT: bool, F: Fn(usize) + Sync, W: FnMut()>(
         &self,
         task_count: usize,

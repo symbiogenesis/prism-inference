@@ -296,14 +296,14 @@ mod native {
         scale: f32,
         pinned: bool,
     ) -> Option<[Pq2Activation; 2]> {
-        // SAFETY: NEON is mandatory on AArch64 and fixed arrays provide complete
-        // load/store extents. Only validated codes and sums leave the helper.
-        unsafe {
-            if pinned {
-                quantize_pq2_pair_neon::<true>(values, inverse_scale, scale)
-            } else {
-                quantize_pq2_pair_neon::<false>(values, inverse_scale, scale)
-            }
+        if pinned {
+            // SAFETY: NEON is mandatory on AArch64 and fixed arrays provide complete
+            // load/store extents. Only validated codes and sums leave the helper.
+            unsafe { quantize_pq2_pair_neon::<true>(values, inverse_scale, scale) }
+        } else {
+            // SAFETY: NEON is mandatory on AArch64 and fixed arrays provide complete
+            // load/store extents. Only validated codes and sums leave the helper.
+            unsafe { quantize_pq2_pair_neon::<false>(values, inverse_scale, scale) }
         }
     }
 
@@ -375,15 +375,19 @@ mod native {
                 let o01 = vuzp2q_s8(v0, v1);
                 let e23 = vuzp1q_s8(v2, v3);
                 let o23 = vuzp2q_s8(v2, v3);
+                let p0 = vuzp1q_s8(e01, e23);
+                let p1 = vuzp1q_s8(o01, o23);
+                let p2 = vuzp2q_s8(e01, e23);
+                let p3 = vuzp2q_s8(o01, o23);
                 let dst_planes = dst_quarter.as_chunks_mut::<16>().0;
                 // SAFETY: each destination plane is a unique 16-byte array.
-                unsafe { vst1q_s8(dst_planes[0].as_mut_ptr(), vuzp1q_s8(e01, e23)) };
+                unsafe { vst1q_s8(dst_planes[0].as_mut_ptr(), p0) };
                 // SAFETY: each destination plane is a unique 16-byte array.
-                unsafe { vst1q_s8(dst_planes[1].as_mut_ptr(), vuzp1q_s8(o01, o23)) };
+                unsafe { vst1q_s8(dst_planes[1].as_mut_ptr(), p1) };
                 // SAFETY: each destination plane is a unique 16-byte array.
-                unsafe { vst1q_s8(dst_planes[2].as_mut_ptr(), vuzp2q_s8(e01, e23)) };
+                unsafe { vst1q_s8(dst_planes[2].as_mut_ptr(), p2) };
                 // SAFETY: each destination plane is a unique 16-byte array.
-                unsafe { vst1q_s8(dst_planes[3].as_mut_ptr(), vuzp2q_s8(o01, o23)) };
+                unsafe { vst1q_s8(dst_planes[3].as_mut_ptr(), p3) };
             }
             dst_block.sum = vaddvq_s32(sum_i32);
         }

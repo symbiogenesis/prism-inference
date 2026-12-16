@@ -1734,8 +1734,15 @@ fn try_step_head_128_tokens_provisional(
     // Never read the dirty native attempt. The row-major replay
     // recovers the same error precedence as the defensive helper.
     for (offset, (prev_row, state_row)) in previous[completed * WIDTH..]
-        .chunks_exact(WIDTH)
-        .zip(state[completed * WIDTH..].chunks_exact_mut(WIDTH))
+        .as_chunks::<WIDTH>()
+        .0
+        .iter()
+        .zip(
+            state[completed * WIDTH..]
+                .as_chunks_mut::<WIDTH>()
+                .0
+                .iter_mut(),
+        )
         .enumerate()
     {
         if let Err(error) = super::step_row_tokens_from(

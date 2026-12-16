@@ -350,12 +350,9 @@ fn eval_sparse_a_tokens_into_slice(
     if inputs.is_empty() || rank == 0 {
         return Ok(());
     }
-    let mut input_quads = inputs.chunks_exact(4);
+    let (input_quads, input_rem) = inputs.as_chunks::<4>();
     let mut out_quads = ranks_out.chunks_exact_mut(4 * rank);
-    for (in_quad, out_quad) in input_quads.by_ref().zip(out_quads.by_ref()) {
-        let [t0, t1, t2, t3] = in_quad else {
-            continue;
-        };
+    for (&[t0, t1, t2, t3], out_quad) in input_quads.iter().zip(out_quads.by_ref()) {
         for (row_idx, row) in a_rows.iter().enumerate() {
             let dots =
                 sparse_dot_f64_to_f32_four_tokens(&row.indices, &row.values, [t0, t1, t2, t3])?;
@@ -365,8 +362,7 @@ fn eval_sparse_a_tokens_into_slice(
             out_quad[3 * rank + row_idx] = dots[3];
         }
     }
-    for (&input, out_tok) in input_quads
-        .remainder()
+    for (&input, out_tok) in input_rem
         .iter()
         .zip(out_quads.into_remainder().chunks_exact_mut(rank))
     {
@@ -695,12 +691,12 @@ mod tests {
             assert!(
                 eval_sparse_a_tokens_parallel(&large_rows, 8, &bad_refs, &mut out, policy).is_err()
             );
-            assert!(out.is_empty());
+            assert_eq!(out, [] as [f32; 0]);
             out = vec![42.0_f32; 8];
             assert!(
                 eval_sparse_a_single_parallel(&large_rows, &bad_input, &mut out, policy).is_err()
             );
-            assert!(out.is_empty());
+            assert_eq!(out, [] as [f32; 0]);
         }
         Ok(())
     }

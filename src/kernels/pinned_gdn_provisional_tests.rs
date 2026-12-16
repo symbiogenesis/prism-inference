@@ -366,10 +366,6 @@ fn x2_provisional_head_geometry_rejects_before_mutation_and_keeps_fallback() -> 
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Verify 128-col single-pass GDN bit parity across row counts and all nonfinite rejection paths."
-)]
 fn gdn_step_single_pass_128_matches_scalar_zero_ulp_and_rejects_nonfinite() -> Result<()> {
     const WIDTH: usize = 128;
     for row_count in [16_usize, 128] {
@@ -393,7 +389,9 @@ fn gdn_step_single_pass_128_matches_scalar_zero_ulp_and_rejects_nonfinite() -> R
         let mut expected = committed.clone();
         let mut expected_output = vec![0.0_f32; row_count];
         for ((state_row, &val), out_slot) in expected
-            .chunks_exact_mut(WIDTH)
+            .as_chunks_mut::<WIDTH>()
+            .0
+            .iter_mut()
             .zip(&value)
             .zip(&mut expected_output)
         {
@@ -487,9 +485,11 @@ fn gdn_temporal_128_provisional_matches_scalar_across_tokens_and_overflow() -> R
         query_rows.reverse();
         let value_rows = values(count * WIDTH);
         let tokens: Vec<ChunkTokenInput<'_>> = key_rows
-            .chunks_exact(WIDTH)
-            .zip(query_rows.chunks_exact(WIDTH))
-            .zip(value_rows.chunks_exact(WIDTH))
+            .as_chunks::<WIDTH>()
+            .0
+            .iter()
+            .zip(query_rows.as_chunks::<WIDTH>().0.iter())
+            .zip(value_rows.as_chunks::<WIDTH>().0.iter())
             .enumerate()
             .map(|(tok, ((key, query), value))| ChunkTokenInput {
                 query,
@@ -503,7 +503,12 @@ fn gdn_temporal_128_provisional_matches_scalar_across_tokens_and_overflow() -> R
         let mut expected_state = previous.clone();
         let mut expected_output = vec![0.0_f32; count * WIDTH];
         for (tok, input) in tokens.iter().enumerate() {
-            for (row, state_row) in expected_state.chunks_exact_mut(WIDTH).enumerate() {
+            for (row, state_row) in expected_state
+                .as_chunks_mut::<WIDTH>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 for elem in &mut *state_row {
                     *elem *= input.decay;
                 }

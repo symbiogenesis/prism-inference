@@ -7578,7 +7578,7 @@ impl Evaluation<'_, '_, '_> {
         clippy::too_many_arguments,
         reason = "Validate geometry, arithmetic, and slice bounds before fused single-barrier dispatch."
     )]
-    fn can_fuse_conv_gdn_decode(
+    const fn can_fuse_conv_gdn_decode(
         g: &Geometry,
         arithmetic: Arithmetic,
         parallelism: &RowParallelism,
@@ -8354,10 +8354,6 @@ fn run_gdn_decode_gated_head(
     run_gdn_decode_gated_head_slices(ctx, head, q, k, v, state, output)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Keep per-head gated GDN matrix update and normalized gate parity auditable together."
-)]
 fn run_gdn_decode_gated_head_slices(
     ctx: &DecodeGdnHeadContext<'_>,
     head: usize,

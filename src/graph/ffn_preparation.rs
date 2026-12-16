@@ -71,6 +71,10 @@ fn plan_tile_block_ranges(
     Ok(plan)
 }
 
+#[expect(
+    clippy::mut_mut,
+    reason = "Cursors advance borrowed slice windows in place across block segments."
+)]
 fn take_mut_segment<'a>(
     rest: &mut &'a mut [Vec<f32>],
     cur: &mut &'a mut [f32],
@@ -566,7 +570,7 @@ mod tests {
             assert_bits_eq(rot_actual, rot_exp, &format!("read-only rot tok={tok}"));
         }
 
-        let mut preserved_up = original_up.clone();
+        let mut preserved_up = original_up;
         let mut preserved_transformed = vec![Vec::new(); count];
         arithmetic.swiglu_hadamard_preserving_up_tile_into(
             &gate,
@@ -628,7 +632,7 @@ mod tests {
             );
             assert!(read_transformed.iter().all(Vec::is_empty));
 
-            let mut preserved_up = original_up.clone();
+            let mut preserved_up = original_up;
             let mut preserved_transformed = vec![vec![1.0_f32; 4]; 2];
             assert!(
                 arithmetic

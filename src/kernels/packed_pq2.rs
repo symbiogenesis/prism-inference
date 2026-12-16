@@ -134,6 +134,10 @@ impl super::MatvecScratch {
     dead_code,
     reason = "Single-pass F32-to-PQ2 activation quantization is wired and tested for direct projection preparation."
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Single-pass F32-to-PQ2 activation quantization preserves per-group rounding, extrema, and fallback."
+)]
 pub(super) fn prepare_from_f32(
     input: &[f32],
     output: &mut Activations,

@@ -686,17 +686,18 @@ mod tests {
             bad_input.as_slice(),
             inputs_storage[4].as_slice(),
         ];
+        let empty: [f32; 0] = [];
         for policy in &policies {
             let mut out = vec![42.0_f32; 8];
             assert!(
                 eval_sparse_a_tokens_parallel(&large_rows, 8, &bad_refs, &mut out, policy).is_err()
             );
-            assert_eq!(out, [] as [f32; 0]);
+            assert_eq!(out, empty);
             out = vec![42.0_f32; 8];
             assert!(
                 eval_sparse_a_single_parallel(&large_rows, &bad_input, &mut out, policy).is_err()
             );
-            assert_eq!(out, [] as [f32; 0]);
+            assert_eq!(out, empty);
         }
         Ok(())
     }

@@ -2256,7 +2256,7 @@ struct DecodeCbCacheKey {
 }
 
 #[expect(
-    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
     reason = "Computes the decode command-buffer cache key from tile upload, adapter, and taper state."
 )]
 const fn resolve_decode_cb_cache_key(
@@ -8051,10 +8051,6 @@ fn record_coopmat_subgroup_into_batch(
 }
 
 impl VulkanBatchedGraphExecutor {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Checks CoopMat prefill eligibility and suppresses redundant Q8_K prequantization when CoopMat handles the subgroup."
-    )]
     fn try_push_fused_add_rms_norm_hadamard1024(
         &mut self,
         norm_w: BufferId,
@@ -10870,6 +10866,7 @@ fn check_tile_scratch_limits(
     Ok(())
 }
 
+#[cfg(test)]
 fn plan_tile_scratch(
     geometry: &GraphGeometry,
     max_adapter_rank: usize,
@@ -15178,27 +15175,6 @@ mod tests {
 
     #[test]
     fn coopmat_prefill_dispatch_shares_pack_b_and_gates_identity() -> Result<(), Error> {
-        let default_cfg = VulkanBatchedConfig::default();
-        assert!(!default_cfg.use_coopmat_prefill);
-
-        let digest_for = |cfg: &VulkanBatchedConfig| -> Result<String, Error> {
-            let mut hasher = Hasher::new().map_err(|err| Error::InvalidInput(err.to_string()))?;
-            hash_config_opt_in_provenance(&mut hasher, cfg)?;
-            let digest = hasher
-                .finish()
-                .map_err(|err| Error::InvalidInput(err.to_string()))?;
-            Ok(const_hex::encode(digest))
-        };
-        let coopmat_cfg = VulkanBatchedConfig {
-            use_coopmat_prefill: true,
-            ..VulkanBatchedConfig::default()
-        };
-        assert_eq!(
-            digest_for(&default_cfg)?,
-            digest_for(&VulkanBatchedConfig::default())?
-        );
-        assert_ne!(digest_for(&default_cfg)?, digest_for(&coopmat_cfg)?);
-
         let caps = test_coopmat_capabilities();
         let cm = test_coopmat_pipelines();
         let make_w = |buf_id, encoding| GpuMatrixWeight {
@@ -15292,6 +15268,31 @@ mod tests {
             (stages[3].pipeline, stages[3].barrier_before),
             (cm.pq2_q8k_gemm, false)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn coopmat_prefill_config_provenance_and_scratch_sizing() -> Result<(), Error> {
+        let default_cfg = VulkanBatchedConfig::default();
+        assert!(!default_cfg.use_coopmat_prefill);
+
+        let digest_for = |cfg: &VulkanBatchedConfig| -> Result<String, Error> {
+            let mut hasher = Hasher::new().map_err(|err| Error::InvalidInput(err.to_string()))?;
+            hash_config_opt_in_provenance(&mut hasher, cfg)?;
+            let digest = hasher
+                .finish()
+                .map_err(|err| Error::InvalidInput(err.to_string()))?;
+            Ok(const_hex::encode(digest))
+        };
+        let coopmat_cfg = VulkanBatchedConfig {
+            use_coopmat_prefill: true,
+            ..VulkanBatchedConfig::default()
+        };
+        assert_eq!(
+            digest_for(&default_cfg)?,
+            digest_for(&VulkanBatchedConfig::default())?
+        );
+        assert_ne!(digest_for(&default_cfg)?, digest_for(&coopmat_cfg)?);
 
         let geometry = test_graph_geometry();
         let (_, no_b_f16) = plan_tile_scratch_with_coopmat(

@@ -3434,24 +3434,22 @@ mod tests {
         Ok(())
     }
 
+    fn make_overlap_mock(id: &'static str) -> MockExecutor {
+        MockExecutor {
+            id,
+            capacity: Some(128),
+            fail_on: None,
+            tile_tokens: true,
+            calls: 0,
+        }
+    }
+
     #[test]
     fn composite_overlapped_prefill_two_bank_leases_and_cancel_drain() -> Result<()> {
         let plan =
             plan_x1_v73_three_processor_placement(64, 4, AcceleratorTarget::AdrenoGpuVulkan)?;
-        let mut npu = MockExecutor {
-            id: "npu-overlap",
-            capacity: Some(128),
-            fail_on: None,
-            tile_tokens: true,
-            calls: 0,
-        };
-        let mut gpu = MockExecutor {
-            id: "gpu-overlap",
-            capacity: Some(128),
-            fail_on: None,
-            tile_tokens: true,
-            calls: 0,
-        };
+        let mut npu = make_overlap_mock("npu-overlap");
+        let mut gpu = make_overlap_mock("gpu-overlap");
         let mut composite = CompositeProjectionExecutor::new(&plan, &mut npu, &mut gpu)?;
         let base_admission = OverlapAdmission {
             generation: 1,
@@ -3491,11 +3489,11 @@ mod tests {
             ..base_admission
         };
         composite.begin_overlapped_prefill(gen2)?;
-        let [Some(g2_p0), None] = composite.admit_overlap_wave()? else {
+        let [Some(gen2_prefix0), None] = composite.admit_overlap_wave()? else {
             return Err(invalid("missing gen2 initial prefix"));
         };
-        composite.record_overlap_terminal(g2_p0, overlap_completed_outcome(g2_p0))?;
-        let [Some(g2_p1), Some(g2_s0)] = composite.admit_overlap_wave()? else {
+        composite.record_overlap_terminal(gen2_prefix0, overlap_completed_outcome(gen2_prefix0))?;
+        let [Some(gen2_prefix1), Some(gen2_suffix0)] = composite.admit_overlap_wave()? else {
             return Err(invalid("missing gen2 overlap wave"));
         };
         assert_eq!(
@@ -3504,9 +3502,9 @@ mod tests {
         );
         assert!(composite.admit_overlap_wave().is_err());
         assert!(composite.finish_overlapped_prefill().is_err());
-        composite.record_overlap_terminal(g2_p1, overlap_completed_outcome(g2_p1))?;
+        composite.record_overlap_terminal(gen2_prefix1, overlap_completed_outcome(gen2_prefix1))?;
         assert!(composite.finish_overlapped_prefill().is_err());
-        composite.record_overlap_terminal(g2_s0, overlap_completed_outcome(g2_s0))?;
+        composite.record_overlap_terminal(gen2_suffix0, overlap_completed_outcome(gen2_suffix0))?;
         assert_eq!(
             composite.finish_overlapped_prefill()?,
             OverlapStatus::Cancelled
@@ -3518,21 +3516,21 @@ mod tests {
             generation: 3,
             ..base_admission
         })?;
-        let [Some(g3_p0), None] = composite.admit_overlap_wave()? else {
+        let [Some(gen3_prefix0), None] = composite.admit_overlap_wave()? else {
             return Err(invalid("missing gen3 initial prefix"));
         };
-        composite.record_overlap_terminal(g3_p0, overlap_completed_outcome(g3_p0))?;
-        let [Some(g3_p1), Some(g3_s0)] = composite.admit_overlap_wave()? else {
+        composite.record_overlap_terminal(gen3_prefix0, overlap_completed_outcome(gen3_prefix0))?;
+        let [Some(gen3_prefix1), Some(gen3_suffix0)] = composite.admit_overlap_wave()? else {
             return Err(invalid("missing gen3 overlap wave"));
         };
-        composite.record_overlap_terminal(g3_p1, PrefillStageOutcome::Failed)?;
+        composite.record_overlap_terminal(gen3_prefix1, PrefillStageOutcome::Failed)?;
         assert!(composite.telemetry().faulted);
         assert_eq!(
             composite.overlapped_prefill_status(),
             Some(OverlapStatus::Draining)
         );
         assert!(composite.finish_overlapped_prefill().is_err());
-        composite.record_overlap_terminal(g3_s0, overlap_completed_outcome(g3_s0))?;
+        composite.record_overlap_terminal(gen3_suffix0, overlap_completed_outcome(gen3_suffix0))?;
         assert_eq!(
             composite.finish_overlapped_prefill()?,
             OverlapStatus::Failed
@@ -3692,8 +3690,9 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(lora_dots.is_empty());
-        assert!(output.is_empty());
+        let empty: [f32; 0] = [];
+        assert_eq!(lora_dots, empty);
+        assert_eq!(output, empty);
         assert!(owned.telemetry().faulted);
         assert!(!owned.supports_f32_ffn_chain_multi_lora([&npu_gate, &npu_up, &npu_down], 8));
         Ok(())

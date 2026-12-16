@@ -276,7 +276,7 @@ fn log_sum_exp(logits: &[f32], max_logit: f32) -> f64 {
     f64::from(max_logit) + sum_exp_chunk(logits, max_logit).ln()
 }
 
-pub fn log_sum_exp_with_parallelism(
+fn log_sum_exp_with_parallelism(
     logits: &[f32],
     max_logit: f32,
     parallelism: &RowParallelism,
@@ -343,7 +343,7 @@ fn greedy_argmax_chunk<const VALIDATE: bool>(
     Ok((base_index + best, maximum))
 }
 
-pub fn greedy_argmax_with_parallelism<const VALIDATE: bool>(
+fn greedy_argmax_with_parallelism<const VALIDATE: bool>(
     logits: &[f32],
     parallelism: &RowParallelism,
 ) -> Result<u32> {
@@ -565,7 +565,7 @@ fn scan_top_k_chunk<const VALIDATE: bool>(
     Ok(())
 }
 
-pub fn select_top_k_with_parallelism<const VALIDATE: bool>(
+fn select_top_k_with_parallelism<const VALIDATE: bool>(
     logits: &[f32],
     keep: usize,
     adjusted: &[(usize, f32)],

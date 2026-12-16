@@ -9011,8 +9011,9 @@ mod tests {
                 .is_err()
         );
         assert!(bad_exec.is_faulted());
-        assert!(lora_dots.is_empty());
-        assert!(output.is_empty());
+        let empty: [f32; 0] = [];
+        assert_eq!(lora_dots, empty);
+        assert_eq!(output, empty);
         assert_eq!(bad_exec.queue_writes_attempted(), 0);
         assert!(!bad_exec.supports_f32_ffn_chain_multi_lora(tensors, 4));
 
@@ -9035,8 +9036,8 @@ mod tests {
                 .is_err()
         );
         assert!(poison_exec.is_faulted());
-        assert!(lora_dots.is_empty());
-        assert!(output.is_empty());
+        assert_eq!(lora_dots, empty);
+        assert_eq!(output, empty);
 
         // 3. Insufficient operation capacity before submission -> error + atomic poisoning.
         let tight_limits =
@@ -9065,8 +9066,8 @@ mod tests {
         );
         assert!(tight_exec.is_faulted());
         assert_eq!(tight_exec.queue_writes_attempted(), 0);
-        assert!(lora_dots.is_empty());
-        assert!(output.is_empty());
+        assert_eq!(lora_dots, empty);
+        assert_eq!(output, empty);
         Ok(())
     }
 

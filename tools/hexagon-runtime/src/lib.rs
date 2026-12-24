@@ -11,6 +11,7 @@ pub use guarded::{GuardedQ2Executor, ProjectionStatistics};
 mod hmx;
 pub use hmx::{HmxQ2Executor, HmxResidencyStatistics};
 mod native_q2;
+pub mod native_q2_prefill;
 pub use native_q2::{
     ArenaAssignment, DEFAULT_NATIVE_Q2_PROJECTIONS, DEFAULT_NATIVE_Q2_RESIDENT_METADATA_BYTES,
     DEFAULT_NATIVE_Q2_RESIDENT_WEIGHT_BYTES, NativeQ2ArenaCache, NativeQ2ArenaCacheEntry,

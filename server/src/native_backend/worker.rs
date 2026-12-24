@@ -1,4 +1,4 @@
-//! A single joined model owner and acknowledged one-event output lane.
+//! A single joined model owner and acknowledged output lane with bounded delta pipelining.
 
 use super::{
     NativeBackendError, PendingChat, Placement, WorkerOptions,
@@ -16,6 +16,7 @@ use bonsai_prism_runtime::{
 ))]
 use std::path::PathBuf;
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::{
         Arc,
@@ -1655,6 +1656,12 @@ struct CommandContext {
     events: channel::Sender<Event>,
 }
 
+// Depth-1 delta pipelining overlaps token t's HTTP/SSE write + ack with token t+1's forward
+// pass while guaranteeing at most one unacknowledged delta in flight (required by
+// `server/src/native_backend/tests.rs::fail_acknowledgement` and `native_backend.rs:747`).
+const DELTA_ACK_PIPELINE_DEPTH: usize = 1;
+const EVENT_CHANNEL_CAPACITY: usize = DELTA_ACK_PIPELINE_DEPTH + 1;
+
 pub(super) struct Worker {
     pub(super) seed: u32,
     pub(super) profile: ModelProfile,
@@ -1884,7 +1891,7 @@ impl Worker {
         if self.busy.swap(true, Ordering::AcqRel) {
             return Err(NativeBackendError::Engine);
         }
-        let (events, receiver) = channel::channel(1);
+        let (events, receiver) = channel::channel(EVENT_CHANNEL_CAPACITY);
         self.cancellation = Some(cancellation.clone());
         let command = Command {
             input,
@@ -2060,20 +2067,29 @@ impl<E: Engine> State<E> {
                 thinking,
             },
         )?;
+        let mut pending_delta_acks = VecDeque::with_capacity(DELTA_ACK_PIPELINE_DEPTH);
         self.engine
             .complete_rich(&prepared, &context.cancel, context.deadline, |event| {
-                let output = match event {
-                    RichTextEvent::Delta { text, logprobs } => Output::Delta {
-                        text: text.to_owned(),
-                        confidence: logprobs,
-                    },
-                    RichTextEvent::Complete(value) => Output::Complete(value),
+                let result = match event {
+                    RichTextEvent::Delta { text, logprobs } => send_pipelined_delta(
+                        context,
+                        &mut pending_delta_acks,
+                        Output::Delta {
+                            text: text.to_owned(),
+                            confidence: logprobs,
+                        },
+                    ),
+                    RichTextEvent::Complete(value) => {
+                        drain_pending_delta_acks(context, &mut pending_delta_acks)
+                            .and_then(|()| acknowledge(context, Output::Complete(value)))
+                    }
                 };
-                acknowledge(context, output).map_err(|_| {
+                result.map_err(|_| {
                     std::io::Error::other("native output acknowledgement failed").into()
                 })
             })
             .map_err(|_| NativeBackendError::Engine)?;
+        drain_pending_delta_acks(context, &mut pending_delta_acks)?;
         check(context)?;
         self.faulted = false;
         Ok(())
@@ -2097,16 +2113,10 @@ fn check(context: &CommandContext) -> Result<(), NativeBackendError> {
     check_deadline_or_cancel(&context.cancel, context.deadline)
 }
 
-fn acknowledge(context: &CommandContext, output: Output) -> Result<(), NativeBackendError> {
-    check(context)?;
-    let (send, receive) = mpsc::sync_channel(1);
-    context
-        .events
-        .blocking_send(Event {
-            output,
-            ack: Some(send),
-        })
-        .map_err(|_| NativeBackendError::ClientAbandoned)?;
+fn wait_for_ack(
+    context: &CommandContext,
+    receive: &mpsc::Receiver<()>,
+) -> Result<(), NativeBackendError> {
     loop {
         check(context)?;
         let remaining = context
@@ -2117,13 +2127,105 @@ fn acknowledge(context: &CommandContext, output: Output) -> Result<(), NativeBac
                     .ok_or(NativeBackendError::Deadline)
             })?;
         match receive.recv_timeout(remaining.min(Duration::from_millis(50))) {
-            Ok(()) => break,
+            Ok(()) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(NativeBackendError::ClientAbandoned);
             }
         }
     }
+}
+
+fn poll_completed_delta_acks(
+    pending: &mut VecDeque<mpsc::Receiver<()>>,
+) -> Result<(), NativeBackendError> {
+    while let Some(front) = pending.front() {
+        match front.try_recv() {
+            Ok(()) => {
+                let _ = pending.pop_front();
+            }
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(NativeBackendError::ClientAbandoned);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn drain_pending_delta_acks(
+    context: &CommandContext,
+    pending: &mut VecDeque<mpsc::Receiver<()>>,
+) -> Result<(), NativeBackendError> {
+    while let Some(receive) = pending.pop_front() {
+        wait_for_ack(context, &receive)?;
+    }
+    check(context)
+}
+
+fn send_event_checked(
+    context: &CommandContext,
+    mut event: Event,
+) -> Result<(), NativeBackendError> {
+    loop {
+        check(context)?;
+        match context.events.try_send(event) {
+            Ok(()) => return Ok(()),
+            Err(channel::error::TrySendError::Closed(_)) => {
+                return Err(NativeBackendError::ClientAbandoned);
+            }
+            Err(channel::error::TrySendError::Full(returned)) => {
+                event = returned;
+                let remaining =
+                    context
+                        .deadline
+                        .map_or(Ok(Duration::from_millis(5)), |deadline| {
+                            deadline
+                                .checked_duration_since(Instant::now())
+                                .ok_or(NativeBackendError::Deadline)
+                        })?;
+                thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+        }
+    }
+}
+
+fn send_pipelined_delta(
+    context: &CommandContext,
+    pending: &mut VecDeque<mpsc::Receiver<()>>,
+    output: Output,
+) -> Result<(), NativeBackendError> {
+    check(context)?;
+    poll_completed_delta_acks(pending)?;
+    if pending.len() >= DELTA_ACK_PIPELINE_DEPTH
+        && let Some(oldest) = pending.pop_front()
+    {
+        wait_for_ack(context, &oldest)?;
+        poll_completed_delta_acks(pending)?;
+    }
+    let (send, receive) = mpsc::sync_channel(1);
+    send_event_checked(
+        context,
+        Event {
+            output,
+            ack: Some(send),
+        },
+    )?;
+    pending.push_back(receive);
+    check(context)
+}
+
+fn acknowledge(context: &CommandContext, output: Output) -> Result<(), NativeBackendError> {
+    check(context)?;
+    let (send, receive) = mpsc::sync_channel(1);
+    send_event_checked(
+        context,
+        Event {
+            output,
+            ack: Some(send),
+        },
+    )?;
+    wait_for_ack(context, &receive)?;
     check(context)
 }
 
@@ -2475,6 +2577,224 @@ mod tests {
                 Output::Done(Err(NativeBackendError::ClientAbandoned))
             ));
             assert!(cancellable.settled_within(Duration::from_secs(1)).await);
+            Ok(())
+        })
+    }
+
+    struct MultiDeltaEngine {
+        deltas: usize,
+        emitted: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Engine for MultiDeltaEngine {
+        type Prepared = PendingChat;
+
+        fn prepare(&self, pending: PendingChat) -> Result<Self::Prepared, NativeBackendError> {
+            Ok(pending)
+        }
+
+        fn properties(prepared: &Self::Prepared) -> (usize, bool, bool, &[u8]) {
+            (1, true, false, &prepared.body)
+        }
+
+        fn complete(
+            &mut self,
+            _prepared: &Self::Prepared,
+            _cancel: &Cancellation,
+            _deadline: Option<Instant>,
+            mut emit: impl FnMut(TextEvent<'_>) -> bonsai_prism_runtime::Result<()>,
+        ) -> bonsai_prism_runtime::Result<Completion> {
+            for _ in 0..self.deltas {
+                emit(TextEvent::Delta("x"))?;
+                self.emitted.fetch_add(1, Ordering::Release);
+            }
+            emit(TextEvent::Complete(Completion {
+                prompt_tokens: 1,
+                reused_tokens: 0,
+                generated_tokens: self.deltas,
+                finish: Finish::Length,
+            }))?;
+            Ok(Completion {
+                prompt_tokens: 1,
+                reused_tokens: 0,
+                generated_tokens: self.deltas,
+                finish: Finish::Length,
+            })
+        }
+
+        fn reset(&mut self) -> bonsai_prism_runtime::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pipelined_deltas_do_not_block_until_depth_and_drain_before_complete() -> TestResult {
+        use super::{DELTA_ACK_PIPELINE_DEPTH, Output};
+        use std::sync::atomic::AtomicUsize;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        runtime.block_on(async {
+            let emitted = Arc::new(AtomicUsize::new(0));
+            let total = DELTA_ACK_PIPELINE_DEPTH + 2;
+            let mut worker = Worker::new(
+                MultiDeltaEngine {
+                    deltas: total,
+                    emitted: emitted.clone(),
+                },
+                42,
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            let mut count_events = worker
+                .start(
+                    Input::Count(sample_pending()?),
+                    Cancellation::default(),
+                    None,
+                )
+                .map_err(|error| format!("{error:?}"))?;
+            let counted = count_events.recv().await.ok_or("missing Count")?;
+            counted
+                .ack
+                .ok_or("missing Count ack")?
+                .send(())
+                .map_err(|_| "Count ack dropped")?;
+            let done = count_events.recv().await.ok_or("missing Count Done")?;
+            assert!(matches!(done.output, Output::Done(Ok(()))));
+            worker.settled().await;
+
+            let mut events = worker
+                .start(
+                    Input::Generate(sample_pending()?),
+                    Cancellation::default(),
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .map_err(|error| format!("{error:?}"))?;
+            let started = events.recv().await.ok_or("missing Started")?;
+            assert!(matches!(started.output, Output::Started { .. }));
+            started
+                .ack
+                .ok_or("missing Started ack")?
+                .send(())
+                .map_err(|_| "Started ack dropped")?;
+
+            // Do not ack the first delta until the worker has returned from emitting it
+            // and is stalled at the pipeline bound waiting before emitting the next delta.
+            let wait_start = Instant::now();
+            while emitted.load(Ordering::Acquire) < DELTA_ACK_PIPELINE_DEPTH {
+                if wait_start.elapsed() > Duration::from_secs(2) {
+                    return Err("worker blocked before filling delta pipeline".into());
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            // Worker must remain bounded at DELTA_ACK_PIPELINE_DEPTH until acked.
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            assert_eq!(emitted.load(Ordering::Acquire), DELTA_ACK_PIPELINE_DEPTH);
+
+            let mut seen_deltas = 0_usize;
+            while let Some(event) = events.recv().await {
+                match event.output {
+                    Output::Delta { .. } => {
+                        seen_deltas += 1;
+                        event
+                            .ack
+                            .ok_or("missing Delta ack")?
+                            .send(())
+                            .map_err(|_| "Delta ack dropped")?;
+                    }
+                    Output::Complete(_) => {
+                        assert_eq!(seen_deltas, total);
+                        event
+                            .ack
+                            .ok_or("missing Complete ack")?
+                            .send(())
+                            .map_err(|_| "Complete ack dropped")?;
+                    }
+                    Output::Done(res) => {
+                        assert_eq!(res, Ok(()));
+                        break;
+                    }
+                    _ => return Err("unexpected event during pipelined delta test".into()),
+                }
+            }
+            assert!(worker.settled_within(Duration::from_secs(1)).await);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn pipelined_delta_disconnected_ack_faults_worker_cleanly() -> TestResult {
+        use super::Output;
+        use std::sync::atomic::AtomicUsize;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        runtime.block_on(async {
+            let mut worker = Worker::new(
+                MultiDeltaEngine {
+                    deltas: 2,
+                    emitted: Arc::new(AtomicUsize::new(0)),
+                },
+                42,
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            let mut count_events = worker
+                .start(
+                    Input::Count(sample_pending()?),
+                    Cancellation::default(),
+                    None,
+                )
+                .map_err(|error| format!("{error:?}"))?;
+            let counted = count_events.recv().await.ok_or("missing Count")?;
+            counted
+                .ack
+                .ok_or("missing Count ack")?
+                .send(())
+                .map_err(|_| "Count ack dropped")?;
+            let _ = count_events.recv().await;
+            worker.settled().await;
+
+            let mut events = worker
+                .start(
+                    Input::Generate(sample_pending()?),
+                    Cancellation::default(),
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .map_err(|error| format!("{error:?}"))?;
+            let started = events.recv().await.ok_or("missing Started")?;
+            started
+                .ack
+                .ok_or("missing Started ack")?
+                .send(())
+                .map_err(|_| "Started ack dropped")?;
+            let first_delta = events.recv().await.ok_or("missing Delta")?;
+            assert!(matches!(first_delta.output, Output::Delta { .. }));
+            // Drop first delta ack without sending to trigger ClientAbandoned -> Engine fault.
+            drop(first_delta.ack);
+            let mut saw_engine_err = false;
+            while let Some(event) = events.recv().await {
+                if let Output::Done(res) = event.output {
+                    saw_engine_err = res == Err(NativeBackendError::Engine);
+                    break;
+                }
+                drop(event.ack);
+            }
+            assert!(saw_engine_err);
+            assert!(worker.settled_within(Duration::from_secs(1)).await);
+            // Admission must stay closed until explicit reset.
+            let mut after = worker
+                .start(
+                    Input::Count(sample_pending()?),
+                    Cancellation::default(),
+                    None,
+                )
+                .map_err(|error| format!("{error:?}"))?;
+            let rejected = after.recv().await.ok_or("missing rejected Done")?;
+            assert!(matches!(
+                rejected.output,
+                Output::Done(Err(NativeBackendError::Engine))
+            ));
             Ok(())
         })
     }

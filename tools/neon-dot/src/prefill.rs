@@ -322,6 +322,30 @@ impl Pq2Prefill<'_> {
         &self,
         rows: [&[u8]; 8],
     ) -> Option<[[f32; TOKENS]; 8]> {
+        #[cfg(target_arch = "aarch64")]
+        if TOKENS >= 9 && self.tile.tokens == 9 && self.tile.has_panels && self.detected.has_i8mm()
+        {
+            if !rows.iter().all(|row| row.len() == self.tile.row_bytes) {
+                return None;
+            }
+            let mut outputs = [[[0.0_f32; 8]; 8]; 2];
+            super::aarch64::pq2_detected_dot_scaled_8x9_with_panels::<FUSED>(
+                self.detected,
+                rows,
+                &self.tile.panel_chunks[0],
+                self.tile.tail[0],
+                &mut outputs,
+            )?;
+            let mut sums = [[0.0_f32; TOKENS]; 8];
+            for (dst, (first, second)) in sums
+                .iter_mut()
+                .zip(outputs[0].iter().zip(outputs[1].iter()))
+            {
+                dst[..8].copy_from_slice(first);
+                dst[8] = second[0];
+            }
+            return Some(sums);
+        }
         self.tile.dot(
             rows,
             |chunks, panels, outputs| {

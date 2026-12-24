@@ -4015,7 +4015,7 @@ fn dot_scaled_8x8_stream_panels_i8mm<const FUSED: bool, const PAIRS: usize, cons
             store_pq2_panel::<false>(acc, &mut outputs[pair / 4], half, pair % 4);
         }
         if HAS_ODD {
-            store_pq2_panel::<true>(odd_sums, &mut outputs[0], half, PAIRS);
+            store_pq2_panel::<true>(odd_sums, &mut outputs[PAIRS / 4], half, PAIRS % 4);
         }
     }
     (vmaxv_u16(max_scale) < 0x7c00).then_some(())
@@ -4115,6 +4115,25 @@ fn dot_scaled_8x8_tiled_panels_i8mm<const FUSED: bool>(
         }
     }
     (vmaxv_u16(umax_scales) < 0x7c00).then_some(())
+}
+
+#[inline]
+pub(super) fn pq2_detected_dot_scaled_8x9_with_panels<const FUSED: bool>(
+    detected: super::Pq2Dotprod,
+    rows: [&[u8]; 8],
+    panels: &[&[super::Pq2I8mmPairBlock]; 4],
+    odd_token: &[super::Pq2Activation],
+    outputs: &mut [[[f32; 8]; 8]; 2],
+) -> Option<()> {
+    if detected.i8mm {
+        // SAFETY: `detected.i8mm` was enabled after CPU/OS I8MM detection, and
+        // the safe parent checked row/panel/tail extents and finite activation scales.
+        unsafe {
+            dot_scaled_8x8_stream_panels_i8mm::<FUSED, 4, true>(rows, panels, odd_token, outputs)
+        }
+    } else {
+        None
+    }
 }
 
 #[inline]

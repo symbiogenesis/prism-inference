@@ -56,7 +56,7 @@ const MAX_GRAPH_WIDTH: usize = 1_048_576;
 const MIN_NORM_OR_BIAS_BYTES: u64 = 16;
 const VOCAB_SORT_TILE: u32 = 256;
 const COMPACT_PAIR_BYTES: usize = 2 * size_of::<u32>();
-const FUSED_FFN_GATE_UP_SWIGLU_MAX_TOKENS: usize = 32;
+const FUSED_FFN_GATE_UP_SWIGLU_MAX_TOKENS: usize = 8;
 
 /// Explicit Windows WDDM Timeout Detection and Recovery (`TDR`) chunking policy.
 ///
@@ -15349,22 +15349,31 @@ mod tests {
         ] {
             let gate = make_ffn(encoding);
             let up = make_ffn(encoding);
-            for (tokens, expected_y) in [(1, 1), (4, 1), (8, 2), (16, 4), (32, 8)] {
+            for (tokens, expected_y) in [(1, 1), (4, 1), (8, 2)] {
                 assert_eq!(
                     fused_ffn_gate_up_swiglu_grid_limits(&limits, gate, up, tokens, false),
                     Some([512 / 64, expected_y, 1])
                 );
             }
-            assert!(fused_ffn_gate_up_swiglu_grid_limits(&limits, gate, up, 33, false).is_none());
-            assert!(fused_ffn_gate_up_swiglu_grid_limits(&limits, gate, up, 16, true).is_none());
+            for tokens in [9, 16, 32, 33] {
+                assert!(
+                    fused_ffn_gate_up_swiglu_grid_limits(&limits, gate, up, tokens, false)
+                        .is_none(),
+                    "tokens={tokens} must route to LDS-tiled GEMMs + fused swiglu_hadamard1024"
+                );
+            }
+            assert!(fused_ffn_gate_up_swiglu_grid_limits(&limits, gate, up, 8, true).is_none());
         }
 
         let pq2_gate = make_ffn(WeightEncoding::Pq2Q8k);
         let pq2_up = make_ffn(WeightEncoding::Pq2Q8k);
-        limits.max_compute_work_group_count[1] = 3;
+        limits.max_compute_work_group_count[1] = 1;
         assert_eq!(
-            fused_ffn_gate_up_swiglu_grid_limits(&limits, pq2_gate, pq2_up, 8, false),
-            Some([8, 2, 1])
+            fused_ffn_gate_up_swiglu_grid_limits(&limits, pq2_gate, pq2_up, 4, false),
+            Some([8, 1, 1])
+        );
+        assert!(
+            fused_ffn_gate_up_swiglu_grid_limits(&limits, pq2_gate, pq2_up, 8, false).is_none()
         );
         assert!(
             fused_ffn_gate_up_swiglu_grid_limits(&limits, pq2_gate, pq2_up, 16, false).is_none()

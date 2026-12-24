@@ -458,7 +458,9 @@ fn init_chunk_top_k_heap<const VALIDATE: bool>(
     heap: &mut Vec<Candidate>,
 ) -> Result<usize> {
     heap.clear();
-    heap.try_reserve_exact(init_len)?;
+    if heap.capacity() < init_len {
+        heap.try_reserve_exact(init_len)?;
+    }
     let mut adjustment_index = 0_usize;
     for (offset, &raw_logit) in chunk_logits[..init_len].iter().enumerate() {
         if VALIDATE && !raw_logit.is_finite() {
@@ -570,6 +572,7 @@ fn select_top_k_with_parallelism<const VALIDATE: bool>(
     keep: usize,
     adjusted: &[(usize, f32)],
     backing: &mut Vec<Candidate>,
+    states: &mut [TopKChunkState; MAX_ROW_WORKERS],
     parallelism: &RowParallelism,
 ) -> Result<()> {
     if keep == 0 || keep > 128 || keep > logits.len() || logits.len() > 1_048_576 {
@@ -593,8 +596,6 @@ fn select_top_k_with_parallelism<const VALIDATE: bool>(
     if chunk_count <= 1 {
         return top_k_adjusted_logits::<VALIDATE>(logits, keep, adjusted, backing);
     }
-    let mut states: [TopKChunkState; MAX_ROW_WORKERS] =
-        std::array::from_fn(|_| TopKChunkState::default());
     let dispatch_result =
         parallelism.update_chunks(&mut states[..chunk_count], 1, |chunk_idx, slot| {
             let start = chunk_idx * chunk_len;
@@ -654,6 +655,7 @@ fn compute_token_confidence<const VALIDATE: bool>(
     chosen: u32,
     top_k: usize,
     confidence_buffer: &mut Vec<Candidate>,
+    top_k_states: &mut [TopKChunkState; MAX_ROW_WORKERS],
     parallelism: &RowParallelism,
 ) -> Result<TokenConfidence> {
     let max_logit = if top_k > 0 {
@@ -662,6 +664,7 @@ fn compute_token_confidence<const VALIDATE: bool>(
             top_k,
             &[],
             confidence_buffer,
+            top_k_states,
             parallelism,
         )?;
         confidence_buffer
@@ -714,6 +717,7 @@ pub struct SwiftSampler {
     temperature_stage: Option<State>,
     backing: Vec<Candidate>,
     confidence_backing: Vec<Candidate>,
+    top_k_states: [TopKChunkState; MAX_ROW_WORKERS],
     dry_scratch: Vec<(i32, f32)>,
     rep_scratch: Vec<(i32, usize)>,
     adjusted_scratch: Vec<(usize, f32)>,
@@ -734,6 +738,7 @@ impl Clone for SwiftSampler {
             temperature_stage: self.temperature_stage.clone(),
             backing: Vec::new(),
             confidence_backing: Vec::new(),
+            top_k_states: std::array::from_fn(|_| TopKChunkState::default()),
             dry_scratch: Vec::new(),
             rep_scratch: Vec::new(),
             adjusted_scratch: Vec::new(),
@@ -774,6 +779,7 @@ impl SwiftSampler {
             temperature_stage: None,
             backing: Vec::new(),
             confidence_backing: Vec::new(),
+            top_k_states: std::array::from_fn(|_| TopKChunkState::default()),
             dry_scratch: Vec::new(),
             rep_scratch: Vec::new(),
             adjusted_scratch: Vec::new(),
@@ -1094,16 +1100,23 @@ impl SwiftSampler {
                 self.backing = candidates.into_backing();
                 selected?
             } else if self.config.is_canonical_default_sampling() {
-                let parallelism = self.row_parallelism.clone();
-                self.sample_selected(|backing| {
-                    select_top_k_with_parallelism::<VALIDATE>(
-                        logits,
-                        Self::TOP_K,
-                        &[],
-                        backing,
-                        &parallelism,
-                    )
-                })?
+                let mut backing = std::mem::take(&mut self.backing);
+                let result = select_top_k_with_parallelism::<VALIDATE>(
+                    logits,
+                    Self::TOP_K,
+                    &[],
+                    &mut backing,
+                    &mut self.top_k_states,
+                    &self.row_parallelism,
+                );
+                if let Err(error) = result {
+                    self.backing = backing;
+                    return Err(error);
+                }
+                let mut candidates = Candidates::new(backing, -1, true)?;
+                let selected = self.sample_candidates(&mut candidates);
+                self.backing = candidates.into_backing();
+                selected?
             } else {
                 self.sample_custom::<VALIDATE>(logits)?
             };
@@ -1113,6 +1126,7 @@ impl SwiftSampler {
                 token,
                 usize::from(top_k_logprobs),
                 &mut self.confidence_backing,
+                &mut self.top_k_states,
                 &self.row_parallelism,
             )?;
             self.last_confidence = Some(confidence);
@@ -1210,6 +1224,7 @@ impl SwiftSampler {
                 keep,
                 adjusted,
                 &mut backing,
+                &mut self.top_k_states,
                 &self.row_parallelism,
             )
         } else {
@@ -1240,23 +1255,6 @@ impl SwiftSampler {
             .get(selected)
             .ok_or_else(|| invalid("Swift sampler selected an invalid candidate"))?;
         Ok(u32::try_from(token.id)?)
-    }
-
-    fn sample_selected(
-        &mut self,
-        select: impl FnOnce(&mut Vec<Candidate>) -> Result<()>,
-    ) -> Result<u32> {
-        let mut backing = std::mem::take(&mut self.backing);
-        // Ordinary selection validates every logit, including discarded candidates, in
-        // the same traversal. Preserve reusable storage if that validation fails.
-        if let Err(error) = select(&mut backing) {
-            self.backing = backing;
-            return Err(error);
-        }
-        let mut candidates = Candidates::new(backing, -1, true)?;
-        let selected = self.sample_candidates(&mut candidates);
-        self.backing = candidates.into_backing();
-        selected
     }
 }
 
@@ -2499,11 +2497,14 @@ mod tests {
         ] {
             for top_k in [0_usize, 1, 5, 20] {
                 let (ref_lp, ref_top) = scalar_ref(logits, chosen, top_k)?;
+                let mut states: [super::TopKChunkState; super::MAX_ROW_WORKERS] =
+                    std::array::from_fn(|_| super::TopKChunkState::default());
                 let got = super::compute_token_confidence::<true>(
                     logits,
                     chosen,
                     top_k,
                     &mut buf,
+                    &mut states,
                     &super::RowParallelism::default(),
                 )?;
                 assert!(
@@ -2525,12 +2526,15 @@ mod tests {
 
         let mut bad = uniform;
         bad[vocab - 1] = f32::NAN;
+        let mut states: [super::TopKChunkState; super::MAX_ROW_WORKERS] =
+            std::array::from_fn(|_| super::TopKChunkState::default());
         assert!(
             super::compute_token_confidence::<true>(
                 &bad,
                 0,
                 0,
                 &mut buf,
+                &mut states,
                 &super::RowParallelism::default()
             )
             .is_err()
@@ -2541,6 +2545,7 @@ mod tests {
                 0,
                 5,
                 &mut buf,
+                &mut states,
                 &super::RowParallelism::default()
             )
             .is_err()
@@ -2581,11 +2586,16 @@ mod tests {
             for keep in [1_usize, 20, 64, 128] {
                 let mut expected_backing = Vec::new();
                 let mut actual_backing = Vec::new();
+                let mut expected_states: [super::TopKChunkState; super::MAX_ROW_WORKERS] =
+                    std::array::from_fn(|_| super::TopKChunkState::default());
+                let mut actual_states: [super::TopKChunkState; super::MAX_ROW_WORKERS] =
+                    std::array::from_fn(|_| super::TopKChunkState::default());
                 super::select_top_k_with_parallelism::<true>(
                     logits,
                     keep,
                     &[],
                     &mut expected_backing,
+                    &mut expected_states,
                     serial,
                 )?;
                 super::select_top_k_with_parallelism::<true>(
@@ -2593,6 +2603,7 @@ mod tests {
                     keep,
                     &[],
                     &mut actual_backing,
+                    &mut actual_states,
                     policy,
                 )?;
                 assert_eq!(actual_backing.len(), expected_backing.len());
@@ -2601,13 +2612,23 @@ mod tests {
                     assert_eq!(got.logit.to_bits(), want.logit.to_bits());
                 }
 
+                // Warm call must reuse pre-reserved worker heap buffers without reallocation.
+                let warm_ptrs: Vec<(*const Candidate, usize)> = actual_states
+                    .iter()
+                    .map(|state| (state.heap.as_ptr(), state.heap.capacity()))
+                    .collect();
                 super::select_top_k_with_parallelism::<false>(
                     logits,
                     keep,
                     &[],
                     &mut actual_backing,
+                    &mut actual_states,
                     policy,
                 )?;
+                for (state, &(ptr, cap)) in actual_states.iter().zip(&warm_ptrs) {
+                    assert_eq!(state.heap.as_ptr(), ptr);
+                    assert_eq!(state.heap.capacity(), cap);
+                }
                 for (got, want) in actual_backing.iter().zip(&expected_backing) {
                     assert_eq!(got.id, want.id);
                     assert_eq!(got.logit.to_bits(), want.logit.to_bits());
@@ -2656,6 +2677,7 @@ mod tests {
                             20,
                             &[],
                             &mut sampler.backing,
+                            &mut sampler.top_k_states,
                             policy
                         )
                         .is_err()
@@ -2738,20 +2760,26 @@ mod tests {
             (248_319, 15.0),
         ];
         let mut expected_adj = Vec::new();
+        let mut expected_states: [super::TopKChunkState; super::MAX_ROW_WORKERS] =
+            std::array::from_fn(|_| super::TopKChunkState::default());
         super::select_top_k_with_parallelism::<true>(
             &mixed,
             20,
             &adjustments,
             &mut expected_adj,
+            &mut expected_states,
             &serial,
         )?;
         for policy in &policies {
             let mut actual_adj = Vec::new();
+            let mut actual_states: [super::TopKChunkState; super::MAX_ROW_WORKERS] =
+                std::array::from_fn(|_| super::TopKChunkState::default());
             super::select_top_k_with_parallelism::<true>(
                 &mixed,
                 20,
                 &adjustments,
                 &mut actual_adj,
+                &mut actual_states,
                 policy,
             )?;
             for (got, want) in actual_adj.iter().zip(&expected_adj) {

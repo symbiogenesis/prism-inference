@@ -1002,6 +1002,14 @@ impl<N: Pq2ProjectionExecutor, G: Pq2ProjectionExecutor> Pq2ProjectionExecutor
         }
     }
 
+    fn ffn_up_hadamard_signs_for(&self, tensors: [&Tensor; 3]) -> Option<&[f32]> {
+        match self.core.group_target(&tensors) {
+            Some(RouteTarget::Npu) => self.npu.ffn_up_hadamard_signs_for(tensors),
+            Some(RouteTarget::Gpu) => self.gpu.ffn_up_hadamard_signs_for(tensors),
+            None => None,
+        }
+    }
+
     fn supports_tile_tokens(&self) -> bool {
         if self.serial_prefill.is_some() {
             // A failed serial schedule must refuse its next request before graph

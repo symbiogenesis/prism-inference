@@ -288,6 +288,18 @@ pub trait Pq2ProjectionExecutor {
         false
     }
 
+    /// Optional per-row `±1.0` Hadamard signs already folded into resident
+    /// `ffn_up` projection scales by this executor.
+    fn ffn_up_hadamard_signs(&self) -> Option<&[f32]> {
+        None
+    }
+
+    /// Optional per-row `±1.0` Hadamard signs already folded into resident
+    /// `ffn_up` projection scales for the specific `[gate, up, down]` chain.
+    fn ffn_up_hadamard_signs_for(&self, _tensors: [&Tensor; 3]) -> Option<&[f32]> {
+        self.ffn_up_hadamard_signs()
+    }
+
     /// Whether this executor natively batches multi-token prefill tiles rather
     /// than handing tiled `ingest_block` execution off to CPU `SDOT` sibling tiles.
     fn supports_tile_tokens(&self) -> bool {

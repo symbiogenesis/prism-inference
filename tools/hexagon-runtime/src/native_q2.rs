@@ -2851,6 +2851,10 @@ impl<S: NativeQ2Submitter> Pq2ProjectionExecutor for NativeQ2Executor<S> {
         Some(local.min(self.submitter.remaining_operations().unwrap_or(local)))
     }
 
+    fn ffn_up_hadamard_signs(&self) -> Option<&[f32]> {
+        Self::ffn_up_hadamard_signs(self)
+    }
+
     fn operation_count(&self, tensor: &Tensor) -> Option<u64> {
         let (columns, rows) = self.tensor_dimensions(tensor).ok()?;
         let col_tiles = columns.div_ceil(self.maximum_columns);

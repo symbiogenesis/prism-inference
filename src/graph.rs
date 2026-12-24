@@ -2297,6 +2297,18 @@ impl Transforms {
         reason = "Outer Option indicates whether the FFN chain is eligible; inner Option<u32> carries the optional down-projection Hadamard block size."
     )]
     pub(super) fn ffn_chain_hadamard_block_for(&self, down_weight: &Tensor) -> Option<Option<u32>> {
+        self.ffn_chain_hadamard_block_for_executor(down_weight, None)
+    }
+
+    #[expect(
+        clippy::option_option,
+        reason = "Outer Option indicates whether the FFN chain is eligible; inner Option<u32> carries the optional down-projection Hadamard block size."
+    )]
+    pub(super) fn ffn_chain_hadamard_block_for_executor(
+        &self,
+        down_weight: &Tensor,
+        folded_up_signs: Option<&[f32]>,
+    ) -> Option<Option<u32>> {
         if self.is_compacted_down(down_weight) {
             return None;
         }
@@ -2311,13 +2323,25 @@ impl Transforms {
         if self.block < 32 || !self.block.is_power_of_two() || !len.is_multiple_of(self.block) {
             return None;
         }
-        if let Some(signs) = self.signs.get(&len)
-            && (signs.len() < len
-                || signs[..len]
-                    .iter()
-                    .any(|&s| s.to_bits() != 1.0_f32.to_bits()))
-        {
-            return None;
+        if let Some(signs) = self.signs.get(&len) {
+            if signs.len() < len {
+                return None;
+            }
+            let all_positive_one = signs[..len]
+                .iter()
+                .all(|&s| s.to_bits() == 1.0_f32.to_bits());
+            if !all_positive_one {
+                let exact_folded_match = folded_up_signs.is_some_and(|folded| {
+                    folded.len() == len
+                        && folded
+                            .iter()
+                            .zip(&signs[..len])
+                            .all(|(&a, &b)| a.to_bits() == b.to_bits())
+                });
+                if !exact_folded_match {
+                    return None;
+                }
+            }
         }
         u32::try_from(self.block).ok().map(Some)
     }
@@ -6651,10 +6675,17 @@ impl Evaluation<'_, '_, '_> {
         residual: Option<&[f32]>,
         output: &mut Vec<f32>,
     ) -> Result<bool> {
-        let Some(hadamard_block) = self.transforms.ffn_chain_hadamard_block_for(down_weight) else {
+        let tensors = [gate_weight, up_weight, down_weight];
+        let folded_up_signs = self
+            .executor
+            .as_deref()
+            .and_then(|executor| executor.ffn_up_hadamard_signs_for(tensors));
+        let Some(hadamard_block) = self
+            .transforms
+            .ffn_chain_hadamard_block_for_executor(down_weight, folded_up_signs)
+        else {
             return Ok(false);
         };
-        let tensors = [gate_weight, up_weight, down_weight];
         if self.adapter_affects_any(&[gate_weight, up_weight])
             || self.adapters.affects_multi_rank_any(&[down_weight])
             || self.transforms.basis(gate_weight) != self.transforms.basis(up_weight)
@@ -10749,6 +10780,58 @@ pub(crate) fn test_four_layer_trellis_models(banded_embed: bool) -> Result<(Mode
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ffn_chain_sign_fold_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::model::{Tensor, TensorBytes};
+
+    use super::Transforms;
+
+    #[test]
+    fn ffn_chain_admits_pm_one_signs_only_with_exact_executor_fold() {
+        let mut signs_vec = vec![1.0_f32; 64];
+        signs_vec[3] = -1.0;
+        signs_vec[17] = -1.0;
+        let mut signs = BTreeMap::new();
+        signs.insert(64_usize, signs_vec.clone());
+        let mut weights = BTreeSet::new();
+        weights.insert("blk.0.ffn_down.weight".to_owned());
+        let transforms = Transforms {
+            block: 32,
+            signs,
+            weights,
+            ..Transforms::default()
+        };
+        let down = Tensor {
+            name: "blk.0.ffn_down.weight".to_owned(),
+            kind: crate::kernels::PQ2,
+            dimensions: vec![64, 32],
+            data: TensorBytes::from(Vec::new()),
+        };
+
+        assert_eq!(transforms.ffn_chain_hadamard_block_for(&down), None);
+        assert_eq!(
+            transforms.ffn_chain_hadamard_block_for_executor(&down, None),
+            None
+        );
+        let mut mismatched = signs_vec.clone();
+        mismatched[3] = 1.0;
+        assert_eq!(
+            transforms.ffn_chain_hadamard_block_for_executor(&down, Some(&mismatched)),
+            None
+        );
+        assert_eq!(
+            transforms.ffn_chain_hadamard_block_for_executor(&down, Some(&signs_vec[..63])),
+            None
+        );
+        assert_eq!(
+            transforms.ffn_chain_hadamard_block_for_executor(&down, Some(&signs_vec)),
+            Some(Some(32))
+        );
+    }
+}
 
 #[cfg(test)]
 mod compacted_plan_binding_tests {

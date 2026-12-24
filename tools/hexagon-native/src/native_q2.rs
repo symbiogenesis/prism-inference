@@ -1160,6 +1160,29 @@ pub trait NativeQ2Submitter {
         81
     }
 
+    /// Eagerly clean and seal populated resident weight arenas to PoC during
+    /// load so Token 0 TTFT does not stall on multi-gigabyte cache flushes.
+    ///
+    /// # Errors
+    /// Rejects and faults the session if any arena cache clean or remap fails.
+    fn seal_and_flush_resident_arenas(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Read back the already-packed `HTP_TYPE_Q2_0` bytes of a resident handle
+    /// so cache saving can persist arenas without re-packing every tensor.
+    ///
+    /// # Errors
+    /// Returns `Error::Contract` when unsupported, for foreign handles, or when
+    /// `dst.len() != handle.packed_bytes()`.
+    fn read_resident_weight_bytes(
+        &self,
+        _handle: &NativeQ2WeightHandle,
+        _dst: &mut [u8],
+    ) -> Result<(), Error> {
+        Err(Error::Contract)
+    }
+
     /// Submit tiled `HTP_TYPE_Q2_0` weights (`[columns, rows]`) and one `F32`
     /// activation vector (`[columns]`) in a single DSP operation.
     ///
@@ -1435,6 +1458,18 @@ impl<S: NativeQ2Submitter + ?Sized> NativeQ2Submitter for &mut S {
             hadamard_block_size,
             outputs,
         )
+    }
+
+    fn seal_and_flush_resident_arenas(&mut self) -> Result<(), Error> {
+        (**self).seal_and_flush_resident_arenas()
+    }
+
+    fn read_resident_weight_bytes(
+        &self,
+        handle: &NativeQ2WeightHandle,
+        dst: &mut [u8],
+    ) -> Result<(), Error> {
+        (**self).read_resident_weight_bytes(handle, dst)
     }
 
     fn submit(

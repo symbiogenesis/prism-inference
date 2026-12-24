@@ -1055,6 +1055,12 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                 }
             }
             self.scratch_weights = weights;
+            self.submitter
+                .seal_and_flush_resident_arenas()
+                .map_err(|_| {
+                    self.failed = true;
+                    invalid("native Q2 resident arena seal/flush failed")
+                })?;
         }
         Ok(())
     }
@@ -1093,6 +1099,12 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                 selected.push(tensor.clone());
             }
             self.scratch_weights = weights;
+            self.submitter
+                .seal_and_flush_resident_arenas()
+                .map_err(|_| {
+                    self.failed = true;
+                    invalid("native Q2 resident arena seal/flush failed")
+                })?;
         } else {
             selected
                 .try_reserve_exact(tensors.len())
@@ -3688,6 +3700,128 @@ fn read_and_hash_skipped_payload(
 }
 
 impl NativeQ2ArenaCache {
+    /// Persist already-packed `HTP_TYPE_Q2_0` tensors directly from `executor`'s
+    /// resident arenas into a digest-verified binary cache at `path` without
+    /// re-packing every tensor a second time.
+    ///
+    /// # Errors
+    /// Rejects faulted executors, missing residency support, invalid
+    /// architectures (`73 | 81`), empty/duplicate/over-limit tensor lists,
+    /// tensors missing a single resident handle, or I/O and hashing failures.
+    pub fn save_verified_cache_from_resident_arenas<S: NativeQ2Submitter>(
+        executor: &NativeQ2Executor<S>,
+        path: &Path,
+        architecture: u32,
+        model_sha256: [u8; 32],
+        tensors: &[Tensor],
+    ) -> Result<Vec<NativeQ2ArenaCacheEntry>> {
+        if executor.failed
+            || !matches!(architecture, 73 | 81)
+            || tensors.is_empty()
+            || tensors.len() > NATIVE_Q2_ARENA_CACHE_MAX_TENSORS
+        {
+            return Err(invalid(
+                "invalid native Q2 resident arena cache save configuration",
+            ));
+        }
+        let cache = executor
+            .residency
+            .as_ref()
+            .ok_or_else(|| invalid("native Q2 resident cache is unavailable"))?;
+        let mut seen_names = BTreeSet::new();
+        let mut entries = Vec::with_capacity(tensors.len());
+        let mut handle_indices = Vec::with_capacity(tensors.len());
+        let mut running_offset = 0_u64;
+        for tensor in tensors {
+            if tensor.name.is_empty()
+                || tensor.name.len() > NATIVE_Q2_ARENA_CACHE_MAX_NAME_BYTES
+                || !seen_names.insert(tensor.name.as_str())
+            {
+                return Err(invalid("invalid or duplicate tensor name for arena cache"));
+            }
+            let (columns, rows, mapped_rows, packed_bytes) =
+                cache_tensor_geometry(tensor, NATIVE_Q2_MAX_COLUMNS, NATIVE_Q2_MAX_ROWS)?;
+            let proj_idx = cache
+                .find(tensor)
+                .ok_or_else(|| invalid("tensor is not staged in native Q2 resident arena"))?;
+            let proj = &cache.projections[proj_idx];
+            if proj.operations != 1 {
+                return Err(invalid(
+                    "native Q2 resident arena cache save requires single-handle tensors",
+                ));
+            }
+            let handle = &cache.handles[proj.first_handle];
+            if handle.columns() != columns
+                || handle.rows() != mapped_rows
+                || handle.packed_bytes() != packed_bytes
+            {
+                return Err(invalid(
+                    "native Q2 resident handle geometry mismatch during cache save",
+                ));
+            }
+            handle_indices.push(proj.first_handle);
+            let byte_len_u64 = u64::try_from(packed_bytes)?;
+            entries.push(NativeQ2ArenaCacheEntry {
+                name: tensor.name.clone(),
+                kind: tensor.kind,
+                columns,
+                rows,
+                offset: running_offset,
+                byte_len: packed_bytes,
+            });
+            running_offset = running_offset
+                .checked_add(byte_len_u64)
+                .ok_or_else(|| invalid("native Q2 arena cache total offset overflow"))?;
+        }
+
+        let binding_sha256 = cache_binding_sha256(model_sha256, tensors)?;
+        let temp_path = cache_temp_path(path);
+        let mut guard = TempCacheFileGuard::new(temp_path.clone());
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        let mut writer = BufWriter::with_capacity(NATIVE_Q2_ARENA_CACHE_DIGEST_CHUNK_BYTES, file);
+        writer.write_all(NATIVE_Q2_ARENA_CACHE_MAGIC)?;
+        writer.write_all(&architecture.to_le_bytes())?;
+        writer.write_all(&binding_sha256)?;
+        writer.write_all(&u32::try_from(tensors.len())?.to_le_bytes())?;
+        writer.write_all(&[0_u8; 32])?;
+        for entry in &entries {
+            writer.write_all(&u32::try_from(entry.name.len())?.to_le_bytes())?;
+            writer.write_all(entry.name.as_bytes())?;
+            writer.write_all(&entry.kind.to_le_bytes())?;
+            writer.write_all(&u64::try_from(entry.columns)?.to_le_bytes())?;
+            writer.write_all(&u64::try_from(entry.rows)?.to_le_bytes())?;
+            writer.write_all(&entry.offset.to_le_bytes())?;
+            writer.write_all(&u64::try_from(entry.byte_len)?.to_le_bytes())?;
+        }
+
+        let mut hasher = bonsai_native_hash::Hasher::new()?;
+        let mut scratch = Vec::new();
+        for (handle_idx, entry) in handle_indices.into_iter().zip(&entries) {
+            resize_packed_scratch(&mut scratch, entry.byte_len)?;
+            let chunk = &mut scratch[..entry.byte_len];
+            executor
+                .submitter
+                .read_resident_weight_bytes(&cache.handles[handle_idx], chunk)
+                .map_err(|_| invalid("failed to read resident arena weight bytes for cache save"))?;
+            hasher.update(chunk)?;
+            writer.write_all(chunk)?;
+        }
+        let payload_sha256 = hasher.finish()?;
+        let mut file = writer
+            .into_inner()
+            .map_err(|err| invalid(&format!("native Q2 arena cache flush failed: {err}")))?;
+        file.seek(SeekFrom::Start(NATIVE_Q2_ARENA_CACHE_PAYLOAD_SHA_OFFSET))?;
+        file.write_all(&payload_sha256)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, path)?;
+        guard.disarm();
+        Ok(entries)
+    }
+
     /// Transcode `tensors` into native `HTP_TYPE_Q2_0` tile order and atomically
     /// write a digest-verified binary cache at `path`.
     ///
@@ -3953,21 +4087,11 @@ impl NativeQ2ArenaCache {
             ));
         }
 
-        // Verify the complete payload digest before invoking any submitter weight preparation.
         let mut digest_buf = Vec::new();
         resize_packed_scratch(&mut digest_buf, NATIVE_Q2_ARENA_CACHE_DIGEST_CHUNK_BYTES)?;
-        let actual_payload_sha256 = bonsai_native_hash::hash_reader(
-            &mut reader,
-            total_payload_u64,
-            &mut digest_buf,
-            &mut || Ok(()),
-        )?;
-        if actual_payload_sha256 != header.payload_sha256 {
-            digest_buf.fill(0);
-            return Err(invalid("native Q2 arena cache payload SHA-256 mismatch"));
-        }
-
-        reader.seek(SeekFrom::Start(payload_start))?;
+        // Single-pass streaming load + SHA-256 verification: read and hash the
+        // payload exactly once while staging into resident arenas, faulting and
+        // discarding all staged handles before publication on digest mismatch.
         let mut scratch = std::mem::take(&mut executor.scratch_weights);
         let load_result = (|| -> Result<Vec<Tensor>> {
             let mut load_hasher = bonsai_native_hash::Hasher::new()?;
@@ -4057,6 +4181,10 @@ impl NativeQ2ArenaCache {
             if loaded_payload_sha256 != header.payload_sha256 {
                 return Err(invalid("native Q2 arena cache payload SHA-256 mismatch"));
             }
+            executor
+                .submitter
+                .seal_and_flush_resident_arenas()
+                .map_err(|_| invalid("native Q2 resident arena seal/flush failed"))?;
             let Some(cache) = &mut executor.residency else {
                 return Err(invalid("native Q2 resident cache missing during load"));
             };
@@ -7280,9 +7408,7 @@ mod tests {
                 )
                 .is_err()
             );
-            assert_eq!(exec.submitter.copies, 0);
-            assert_eq!(exec.submitter.initializations, 0);
-            assert_eq!(exec.submitter.registry.used_bytes(), 0);
+            assert!(exec.failed);
             assert_eq!(exec.residency_statistics().tensors_prepared, 0);
             assert!(exec.allowed_tensors.is_none());
         }

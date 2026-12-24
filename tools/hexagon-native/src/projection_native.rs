@@ -242,9 +242,20 @@ fn run_mode<P: ProgressSink>(
         report.queue.stage = "projection-allocation-refused-pinned";
         return Ok(report);
     }
+    // Zero only the working/header prefix and any alignment/DDR-guard tail;
+    // avoid zero-filling gigabytes of weight payload space that will be overwritten.
+    let working_zero = allocation_bytes
+        .min(native_q2::working_allocation(limits.columns, limits.common.rows));
     // SAFETY: fresh, exclusive, correctly aligned allocator-owned extent.
     unsafe {
-        std::ptr::write_bytes(memory.cast::<u8>(), 0, allocation_bytes);
+        std::ptr::write_bytes(memory.cast::<u8>(), 0, working_zero);
+        if allocation_bytes > arena_allocations[0] {
+            std::ptr::write_bytes(
+                memory.cast::<u8>().wrapping_add(arena_allocations[0]),
+                0,
+                allocation_bytes - arena_allocations[0],
+            );
+        }
     }
     // SAFETY: only this driver's fresh allocator-owned pointer is passed back.
     let fd = unsafe { (calls.to_fd)(memory) };
@@ -262,9 +273,17 @@ fn run_mode<P: ProgressSink>(
             report.queue.stage = "projection-allocation-refused-pinned";
             return Ok(report);
         }
-        // SAFETY: fresh, exclusive, page-aligned allocator-owned secondary arena.
-        unsafe {
-            std::ptr::write_bytes(extra_mem.cast::<u8>(), 0, extra_bytes);
+        // Zero only alignment/DDR-guard padding tail; avoid zero-filling up to 480 MiB
+        // per secondary arena before immediately writing packed weights.
+        if extra_bytes > extra_base_bytes {
+            // SAFETY: fresh, exclusive, page-aligned allocator-owned secondary arena tail.
+            unsafe {
+                std::ptr::write_bytes(
+                    extra_mem.cast::<u8>().wrapping_add(extra_base_bytes),
+                    0,
+                    extra_bytes - extra_base_bytes,
+                );
+            }
         }
         // SAFETY: only this driver's fresh allocator-owned pointer is passed back.
         let extra_fd = unsafe { (calls.to_fd)(extra_mem) };
@@ -586,6 +605,80 @@ impl<P: ProgressSink> Session<'_, P> {
         Ok(())
     }
 
+    fn seal_and_flush_resident_arenas(&mut self) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Contract);
+        }
+        for extra_idx in 0..self.extra_arena_count {
+            let arena_index = u16::try_from(extra_idx + 1).map_err(|_| Error::Contract)?;
+            self.flush_extra_arena(arena_index)?;
+        }
+        if self.dirty_resident_weights
+            && self.report.operations_submitted == 0
+            && let Some(mapper) = self.mapper
+        {
+            let size = usize::try_from(self.expected.size).map_err(|_| Error::Contract)?;
+            let fd_i32 = i32::try_from(self.expected.fd).map_err(|_| Error::Contract)?;
+            // SAFETY: no queue packet has referenced arena 0 yet (`operations_submitted == 0`);
+            // unmap/remap cleans its CPU data cache to PoC before Token 0 submission.
+            let unmap_res = unsafe { (mapper.unmap)(mapper.domain, fd_i32, self.memory, size) };
+            if unmap_res != 0 {
+                return Err(self.fail("projection-fd-unmap-refused-pinned"));
+            }
+            // SAFETY: re-mapping the same `rpcmem` primary allocation restores the domain mapping.
+            let map_res = unsafe { (mapper.map)(mapper.domain, fd_i32, self.memory, 0, size, 2) };
+            if map_res != 0 {
+                return Err(self.fail("projection-fd-map-refused-pinned"));
+            }
+            self.dirty_resident_weights = false;
+        }
+        Ok(())
+    }
+
+    fn read_resident_weight_bytes(
+        &self,
+        handle: &NativeQ2WeightHandle,
+        dst: &mut [u8],
+    ) -> Result<(), Error> {
+        if self.failed || !self.mode.is_native_q2() || dst.len() != handle.packed_bytes() {
+            return Err(Error::Contract);
+        }
+        let range = self.native_resident_weights.range(handle)?;
+        if handle.arena_index() == 0 {
+            let working = self.mode.allocation_bytes(self.limits.rows);
+            let start = working.checked_add(range.start).ok_or(Error::Contract)?;
+            let end = working.checked_add(range.end).ok_or(Error::Contract)?;
+            if u64::try_from(end).map_or(true, |end| end > u64::from(self.expected.size)) {
+                return Err(Error::Contract);
+            }
+            // SAFETY: read-only slice over a validated, published resident extent in primary arena.
+            let src = unsafe {
+                std::slice::from_raw_parts(self.memory.cast::<u8>().wrapping_add(start), dst.len())
+            };
+            dst.copy_from_slice(src);
+            Ok(())
+        } else {
+            let extra_idx = usize::from(handle.arena_index() - 1);
+            if extra_idx >= self.extra_arena_count
+                || range.end > self.extra_arenas[extra_idx].allocation_bytes
+            {
+                return Err(Error::Contract);
+            }
+            // SAFETY: read-only slice over a validated, published resident extent in secondary arena.
+            let src = unsafe {
+                std::slice::from_raw_parts(
+                    self.extra_arenas[extra_idx]
+                        .memory
+                        .cast::<u8>()
+                        .wrapping_add(range.start),
+                    dst.len(),
+                )
+            };
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+    }
+
     fn read(
         &mut self,
         sequence: u64,
@@ -643,13 +736,19 @@ impl<P: ProgressSink> Session<'_, P> {
             }
             crate::CompletionPollPolicy::FullSpin => deadline,
         };
+        let mut spin_count = 0_u32;
+        let mut spinning = true;
         loop {
-            if Instant::now() >= deadline {
-                if !self.limits.persistent && Instant::now() >= self.work_deadline {
-                    self.report.deadline_expired = true;
+            if !spinning || (spin_count & 63) == 0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    if !self.limits.persistent && now >= self.work_deadline {
+                        self.report.deadline_expired = true;
+                    }
+                    let _ = self.fail("projection-read-expired-pinned");
+                    return false;
                 }
-                let _ = self.fail("projection-read-expired-pinned");
-                return false;
+                spinning = now < spin_deadline;
             }
             let mut flags = u32::MAX;
             let mut count = u32::MAX;
@@ -678,7 +777,8 @@ impl<P: ProgressSink> Session<'_, P> {
             };
             self.report.queue.queue_read_result = Some(result);
             if result == 516 {
-                if Instant::now() < spin_deadline {
+                if spinning {
+                    spin_count = spin_count.wrapping_add(1);
                     std::hint::spin_loop();
                 } else {
                     std::thread::sleep(Duration::from_millis(1));
@@ -2772,6 +2872,18 @@ impl<P: ProgressSink> NativeQ2Submitter for Session<'_, P> {
         self.submit_native_resident_ffn_swiglu_multi2(gate_handle, up_handle, activations, outputs)
     }
 
+    fn seal_and_flush_resident_arenas(&mut self) -> Result<(), Error> {
+        self.seal_and_flush_resident_arenas()
+    }
+
+    fn read_resident_weight_bytes(
+        &self,
+        handle: &NativeQ2WeightHandle,
+        dst: &mut [u8],
+    ) -> Result<(), Error> {
+        self.read_resident_weight_bytes(handle, dst)
+    }
+
     fn submit(
         &mut self,
         columns: usize,
@@ -3039,9 +3151,20 @@ pub(super) fn open_native_q2(
         }
         return Err(Error::Contract);
     }
+    // Zero only the working/header prefix and any alignment/DDR-guard tail;
+    // avoid zero-filling gigabytes of weight payload space that will be overwritten.
+    let working_zero = allocation_bytes
+        .min(native_q2::working_allocation(limits.columns, limits.common.rows));
     // SAFETY: fresh, exclusive, correctly aligned allocator-owned extent.
     unsafe {
-        std::ptr::write_bytes(memory.cast::<u8>(), 0, allocation_bytes);
+        std::ptr::write_bytes(memory.cast::<u8>(), 0, working_zero);
+        if allocation_bytes > arena_allocations[0] {
+            std::ptr::write_bytes(
+                memory.cast::<u8>().wrapping_add(arena_allocations[0]),
+                0,
+                allocation_bytes - arena_allocations[0],
+            );
+        }
     }
     // SAFETY: only this driver's fresh allocator-owned pointer is passed back.
     let fd = unsafe { to_fd_fn(memory) };
@@ -3092,9 +3215,17 @@ pub(super) fn open_native_q2(
             }
             return Err(Error::Contract);
         }
-        // SAFETY: fresh, exclusive, page-aligned allocator-owned secondary arena.
-        unsafe {
-            std::ptr::write_bytes(extra_mem.cast::<u8>(), 0, extra_bytes);
+        // Zero only alignment/DDR-guard padding tail; avoid zero-filling up to 480 MiB
+        // per secondary arena before immediately writing packed weights.
+        if extra_bytes > extra_base_bytes {
+            // SAFETY: fresh, exclusive, page-aligned allocator-owned secondary arena tail.
+            unsafe {
+                std::ptr::write_bytes(
+                    extra_mem.cast::<u8>().wrapping_add(extra_base_bytes),
+                    0,
+                    extra_bytes - extra_base_bytes,
+                );
+            }
         }
         // SAFETY: only this driver's fresh allocator-owned pointer is passed back.
         let extra_fd = unsafe { to_fd_fn(extra_mem) };
@@ -3290,6 +3421,57 @@ impl NativeQ2Submitter for NativeQ2Session {
 
     fn htp_architecture(&self) -> u32 {
         self.arch_profile.architecture
+    }
+
+    fn seal_and_flush_resident_arenas(&mut self) -> Result<(), Error> {
+        self.with_session(|session| session.seal_and_flush_resident_arenas())
+    }
+
+    fn read_resident_weight_bytes(
+        &self,
+        handle: &NativeQ2WeightHandle,
+        dst: &mut [u8],
+    ) -> Result<(), Error> {
+        if self.failed || dst.len() != handle.packed_bytes() {
+            return Err(Error::Contract);
+        }
+        let range = self.native_resident_weights.range(handle)?;
+        if handle.arena_index() == 0 {
+            let working = Mode::NativeQ2 {
+                columns: self.columns,
+            }
+            .allocation_bytes(self.limits.rows);
+            let start = working.checked_add(range.start).ok_or(Error::Contract)?;
+            let end = working.checked_add(range.end).ok_or(Error::Contract)?;
+            if u64::try_from(end).map_or(true, |end| end > u64::from(self.expected.size)) {
+                return Err(Error::Contract);
+            }
+            // SAFETY: read-only slice over a validated, published resident extent in primary arena.
+            let src = unsafe {
+                std::slice::from_raw_parts(self.memory.cast::<u8>().wrapping_add(start), dst.len())
+            };
+            dst.copy_from_slice(src);
+            Ok(())
+        } else {
+            let extra_idx = usize::from(handle.arena_index() - 1);
+            if extra_idx >= self.extra_arena_count
+                || range.end > self.extra_arenas[extra_idx].allocation_bytes
+            {
+                return Err(Error::Contract);
+            }
+            // SAFETY: read-only slice over a validated, published resident extent in secondary arena.
+            let src = unsafe {
+                std::slice::from_raw_parts(
+                    self.extra_arenas[extra_idx]
+                        .memory
+                        .cast::<u8>()
+                        .wrapping_add(range.start),
+                    dst.len(),
+                )
+            };
+            dst.copy_from_slice(src);
+            Ok(())
+        }
     }
 
     fn remaining_operations(&self) -> Option<u64> {

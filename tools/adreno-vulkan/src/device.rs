@@ -40,6 +40,7 @@ const MAX_PIPELINE_CACHE_BLOB_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_STAGE_BINDINGS: usize = 12;
 const MAX_PUSH_BYTES: usize = 128;
 const MAX_TRACKED_WRITE_RANGES: usize = 16;
+const MAX_BARRIER_RANGES: usize = 8;
 // The host writes [position, total_seq, past_len, splits, kv_heads, head_groups]
 // before queue submission. The final three words are a VkDispatchIndirectCommand.
 const DECODE_GRID_OFFSET: u64 = 12;
@@ -874,6 +875,62 @@ struct UniqueMissDescriptor {
 enum StageSpans<'a> {
     Ids(&'a [BufferId]),
     Spans(&'a [BufferSpan]),
+}
+
+impl StageSpans<'_> {
+    fn get(self, index: usize) -> Option<BufferSpan> {
+        match self {
+            Self::Ids(ids) => ids.get(index).copied().map(BufferSpan::whole),
+            Self::Spans(spans) => spans.get(index).copied(),
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            Self::Ids(ids) => ids.len(),
+            Self::Spans(spans) => spans.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SmallBarrierRanges {
+    spans: [BufferSpan; MAX_BARRIER_RANGES],
+    len: u8,
+}
+
+impl SmallBarrierRanges {
+    const fn empty() -> Self {
+        Self {
+            spans: [EMPTY_BUFFER_SPAN; MAX_BARRIER_RANGES],
+            len: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[BufferSpan] {
+        &self.spans[..usize::from(self.len)]
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push_or_merge(&mut self, span: BufferSpan) -> bool {
+        let len = usize::from(self.len);
+        if let Some(previous) = self.spans[..len]
+            .iter_mut()
+            .find(|previous| previous.buffer == span.buffer)
+        {
+            *previous = merge_barrier_spans(*previous, span);
+            return true;
+        }
+        if len >= MAX_BARRIER_RANGES {
+            return false;
+        }
+        self.spans[len] = span;
+        self.len += 1;
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3491,6 +3548,18 @@ impl AdrenoVulkanDevice {
                 .iter()
                 .map(|s| (s.pipeline, StageSpans::Ids(s.buffers))),
         )?;
+        let barrier_ranges = plan_stage_barrier_ranges(
+            stages.len(),
+            |idx| {
+                let s = &stages[idx];
+                (s.pipeline, StageSpans::Ids(s.buffers), true)
+            },
+            |pipeline| self.pipelines.get(pipeline.0)?.writable_bindings,
+            |span| {
+                let size = self.buffers.get(span.buffer.0)?.as_ref()?.size_bytes;
+                resolve_barrier_span(span, size)
+            },
+        );
         self.record_and_submit_slot(
             slot_idx,
             stages.iter().map(|s| {
@@ -3501,6 +3570,7 @@ impl AdrenoVulkanDevice {
                     true,
                 )
             }),
+            &barrier_ranges,
             true,
         )
     }
@@ -3513,6 +3583,18 @@ impl AdrenoVulkanDevice {
                 .iter()
                 .map(|s| (s.pipeline, StageSpans::Spans(s.buffers))),
         )?;
+        let barrier_ranges = plan_stage_barrier_ranges(
+            stages.len(),
+            |idx| {
+                let s = &stages[idx];
+                (s.pipeline, StageSpans::Spans(s.buffers), true)
+            },
+            |pipeline| self.pipelines.get(pipeline.0)?.writable_bindings,
+            |span| {
+                let size = self.buffers.get(span.buffer.0)?.as_ref()?.size_bytes;
+                resolve_barrier_span(span, size)
+            },
+        );
         self.record_and_submit_slot(
             slot_idx,
             stages.iter().map(|s| {
@@ -3523,6 +3605,7 @@ impl AdrenoVulkanDevice {
                     true,
                 )
             }),
+            &barrier_ranges,
             true,
         )
     }
@@ -3539,6 +3622,14 @@ impl AdrenoVulkanDevice {
                 .iter()
                 .map(|s| (s.pipeline, StageSpans::Spans(s.buffers()))),
         )?;
+        let barrier_ranges = plan_cached_barrier_ranges(
+            stages,
+            |pipeline| self.pipelines.get(pipeline.0)?.writable_bindings,
+            |span| {
+                let size = self.buffers.get(span.buffer.0)?.as_ref()?.size_bytes;
+                resolve_barrier_span(span, size)
+            },
+        );
         self.record_and_submit_slot(
             slot_idx,
             stages.iter().map(|s| {
@@ -3549,6 +3640,7 @@ impl AdrenoVulkanDevice {
                     s.barrier_before,
                 )
             }),
+            &barrier_ranges,
             is_final_chunk,
         )
     }
@@ -3560,7 +3652,7 @@ impl AdrenoVulkanDevice {
         descriptor_sets: &[vk::DescriptorSet],
         is_final_chunk: bool,
         usage_flags: vk::CommandBufferUsageFlags,
-        barrier_ranges: &[Option<BufferSpan>],
+        barrier_ranges: &[Option<SmallBarrierRanges>],
     ) -> Result<(), Error> {
         let _timer = self.time_operation(|timings| &mut timings.command_recording);
         let begin = vk::CommandBufferBeginInfo::default().flags(usage_flags);
@@ -3578,25 +3670,38 @@ impl AdrenoVulkanDevice {
                 let memory_barrier = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(dst_access);
-                let buffer_barrier =
-                    barrier_ranges
-                        .get(stage_idx)
-                        .copied()
-                        .flatten()
-                        .and_then(|span| {
-                            let buffer = self.buffers.get(span.buffer.0)?.as_ref()?.buffer;
-                            Some(
-                                vk::BufferMemoryBarrier::default()
-                                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                                    .dst_access_mask(dst_access)
-                                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                                    .buffer(buffer)
-                                    .offset(span.offset)
-                                    .size(span.range),
-                            )
-                        });
-                let global = buffer_barrier.is_none().then_some(memory_barrier);
+                let mut buffer_barriers = [vk::BufferMemoryBarrier::default(); MAX_BARRIER_RANGES];
+                let mut barrier_count = 0_usize;
+                if let Some(ranges) = barrier_ranges.get(stage_idx).and_then(Option::as_ref)
+                    && !ranges.is_empty()
+                {
+                    let mut all_resolved = true;
+                    for &span in ranges.as_slice() {
+                        if let Some(buffer) = self
+                            .buffers
+                            .get(span.buffer.0)
+                            .and_then(Option::as_ref)
+                            .map(|entry| entry.buffer)
+                        {
+                            buffer_barriers[barrier_count] = vk::BufferMemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                                .dst_access_mask(dst_access)
+                                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .buffer(buffer)
+                                .offset(span.offset)
+                                .size(span.range);
+                            barrier_count += 1;
+                        } else {
+                            all_resolved = false;
+                            break;
+                        }
+                    }
+                    if !all_resolved {
+                        barrier_count = 0;
+                    }
+                }
+                let global = (barrier_count == 0).then_some(memory_barrier);
                 // SAFETY: Inserting explicit compute-to-compute memory barrier before dependent stage.
                 unsafe {
                     self.device.cmd_pipeline_barrier(
@@ -3605,7 +3710,7 @@ impl AdrenoVulkanDevice {
                         vk::PipelineStageFlags::COMPUTE_SHADER,
                         vk::DependencyFlags::empty(),
                         global.as_slice(),
-                        buffer_barrier.as_slice(),
+                        &buffer_barriers[..barrier_count],
                         &[],
                     );
                 }
@@ -3709,6 +3814,7 @@ impl AdrenoVulkanDevice {
         &mut self,
         slot_idx: usize,
         stages: impl Iterator<Item = (PipelineId, &'a [u32], DispatchGrid, bool)>,
+        barrier_ranges: &[Option<SmallBarrierRanges>],
         is_final_chunk: bool,
     ) -> Result<(), Error> {
         let cmd_buf = self.command_slots[slot_idx].command_buffer;
@@ -3725,7 +3831,7 @@ impl AdrenoVulkanDevice {
             &self.scratch_sets,
             is_final_chunk,
             vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
-            &[],
+            barrier_ranges,
         )?;
 
         let window_full = self.pending_submission_count + 1 >= PIPELINED_COMMAND_SLOT_COUNT;
@@ -4585,46 +4691,46 @@ fn intersect_barrier_spans(left: BufferSpan, right: BufferSpan) -> Option<Buffer
     })
 }
 
-fn group_barrier_range(
-    group: &[OwnedComputeStage],
+fn group_barrier_ranges<'a>(
+    start_idx: usize,
+    end_idx: usize,
+    stage_at: &impl Fn(usize) -> (PipelineId, StageSpans<'a>, bool),
     pending_writes: &[BufferSpan],
     writes_mask: &impl Fn(PipelineId) -> Option<u16>,
     resolve: &impl Fn(BufferSpan) -> Option<BufferSpan>,
-) -> Option<BufferSpan> {
-    let mut result: Option<BufferSpan> = None;
-    for stage in group {
-        writes_mask(stage.pipeline)?;
-        for &binding in stage.buffers() {
-            let binding = resolve(binding)?;
+) -> Option<SmallBarrierRanges> {
+    let mut result = SmallBarrierRanges::empty();
+    for idx in start_idx..end_idx {
+        let (pipeline, bindings, _) = stage_at(idx);
+        writes_mask(pipeline)?;
+        for binding_idx in 0..bindings.len() {
+            let binding = resolve(bindings.get(binding_idx)?)?;
             for &write in pending_writes {
-                if let Some(overlap) = intersect_barrier_spans(write, binding) {
-                    result = match result {
-                        None => Some(overlap),
-                        Some(previous) if previous.buffer == overlap.buffer => {
-                            Some(merge_barrier_spans(previous, overlap))
-                        }
-                        // Several buffers need visibility. The global barrier is cheaper to encode.
-                        Some(_) => return None,
-                    };
+                if let Some(overlap) = intersect_barrier_spans(write, binding)
+                    && !result.push_or_merge(overlap)
+                {
+                    // Exceeded multi-buffer barrier cap; fall back to global barrier.
+                    return None;
                 }
             }
         }
     }
-    result
+    (!result.is_empty()).then_some(result)
 }
 
 fn track_stage_writes(
-    stage: &OwnedComputeStage,
+    pipeline: PipelineId,
+    bindings: StageSpans<'_>,
     pending: &mut Vec<BufferSpan>,
     writes_mask: &impl Fn(PipelineId) -> Option<u16>,
     resolve: &impl Fn(BufferSpan) -> Option<BufferSpan>,
 ) -> Option<()> {
-    let mask = writes_mask(stage.pipeline)?;
-    for (index, &span) in stage.buffers().iter().enumerate() {
+    let mask = writes_mask(pipeline)?;
+    for index in 0..bindings.len() {
         if mask & (1_u16 << index) == 0 {
             continue;
         }
-        let span = resolve(span)?;
+        let span = resolve(bindings.get(index)?)?;
         if let Some(previous) = pending
             .iter_mut()
             .find(|previous| previous.buffer == span.buffer)
@@ -4639,25 +4745,28 @@ fn track_stage_writes(
     Some(())
 }
 
-fn plan_cached_barrier_ranges(
-    stages: &[OwnedComputeStage],
+fn plan_stage_barrier_ranges<'a>(
+    stage_count: usize,
+    stage_at: impl Fn(usize) -> (PipelineId, StageSpans<'a>, bool),
     writes_mask: impl Fn(PipelineId) -> Option<u16>,
     resolve: impl Fn(BufferSpan) -> Option<BufferSpan>,
-) -> Vec<Option<BufferSpan>> {
-    let mut barriers = vec![None; stages.len()];
+) -> Vec<Option<SmallBarrierRanges>> {
+    let mut barriers = vec![None; stage_count];
     let mut pending = Vec::with_capacity(MAX_TRACKED_WRITE_RANGES);
     let mut complete = true;
-    for (index, stage) in stages.iter().enumerate() {
-        if index > 0 && stage.barrier_before {
+    for index in 0..stage_count {
+        let (pipeline, bindings, barrier_before) = stage_at(index);
+        if index > 0 && barrier_before {
             if complete && !pending.is_empty() {
                 // A barrier also orders subsequent siblings without their own barrier.
-                let rest = &stages[index + 1..];
-                let siblings = rest
-                    .iter()
-                    .position(|s| s.barrier_before)
-                    .unwrap_or(rest.len());
-                barriers[index] = group_barrier_range(
-                    &stages[index..=index + siblings],
+                let mut end_idx = index + 1;
+                while end_idx < stage_count && !stage_at(end_idx).2 {
+                    end_idx += 1;
+                }
+                barriers[index] = group_barrier_ranges(
+                    index,
+                    end_idx,
+                    &stage_at,
                     &pending,
                     &writes_mask,
                     &resolve,
@@ -4671,10 +4780,31 @@ fn plan_cached_barrier_ranges(
             }
         }
         if complete {
-            complete = track_stage_writes(stage, &mut pending, &writes_mask, &resolve).is_some();
+            complete = track_stage_writes(pipeline, bindings, &mut pending, &writes_mask, &resolve)
+                .is_some();
         }
     }
     barriers
+}
+
+fn plan_cached_barrier_ranges(
+    stages: &[OwnedComputeStage],
+    writes_mask: impl Fn(PipelineId) -> Option<u16>,
+    resolve: impl Fn(BufferSpan) -> Option<BufferSpan>,
+) -> Vec<Option<SmallBarrierRanges>> {
+    plan_stage_barrier_ranges(
+        stages.len(),
+        |index| {
+            let stage = &stages[index];
+            (
+                stage.pipeline,
+                StageSpans::Spans(stage.buffers()),
+                stage.barrier_before,
+            )
+        },
+        writes_mask,
+        resolve,
+    )
 }
 
 fn validate_spirv_device_capabilities(
@@ -4834,27 +4964,150 @@ mod tests {
                 |s| resolve_barrier_span(s, 128),
             )
         };
+        fn spans_of(r: &Option<SmallBarrierRanges>) -> Option<&[BufferSpan]> {
+            r.as_ref().map(SmallBarrierRanges::as_slice)
+        }
         let producer = stage(0, &[span(0, 16, 48), span(1, 32, vk::WHOLE_SIZE)], true);
         let first_reader = stage(1, &[span(0, 32, 16)], true);
         let same_buffer_sibling = stage(1, &[span(0, 56, 16)], false);
         let later_writer = stage(2, &[span(1, 48, 32)], true);
-        assert_eq!(
-            plan(&[producer, first_reader, same_buffer_sibling, later_writer]),
-            [None, Some(span(0, 32, 32)), None, Some(span(1, 48, 32))]
-        );
+        let planned = plan(&[producer, first_reader, same_buffer_sibling, later_writer]);
+        assert_eq!(spans_of(&planned[0]), None);
+        assert_eq!(spans_of(&planned[1]), Some(&[span(0, 32, 32)][..]));
+        assert_eq!(spans_of(&planned[2]), None);
+        assert_eq!(spans_of(&planned[3]), Some(&[span(1, 48, 32)][..]));
 
+        // Two distinct overlapping buffers now emit a scoped multi-buffer barrier instead of
+        // collapsing to a global memory barrier.
         let other_buffer_sibling = stage(1, &[span(1, 56, 16)], false);
+        let multi = plan(&[producer, first_reader, other_buffer_sibling, later_writer]);
+        assert_eq!(spans_of(&multi[0]), None);
         assert_eq!(
-            plan(&[producer, first_reader, other_buffer_sibling, later_writer]),
-            [None; 4]
+            spans_of(&multi[1]),
+            Some(&[span(0, 32, 16), span(1, 56, 16)][..])
         );
+        assert_eq!(spans_of(&multi[2]), None);
+        assert_eq!(spans_of(&multi[3]), Some(&[span(1, 48, 32)][..]));
+
+        // An unknown pipeline sibling still conservatively falls back to a global barrier.
         let unknown_sibling = stage(3, &[span(0, 48, 16)], false);
-        assert_eq!(
-            plan(&[producer, first_reader, unknown_sibling, later_writer]),
-            [None; 4]
-        );
+        let unknown_plan = plan(&[producer, first_reader, unknown_sibling, later_writer]);
+        assert_eq!(unknown_plan, [None; 4]);
+
+        // Disjoint adjacent spans do not overlap and collapse pending writes cleanly.
         let touching = stage(1, &[span(0, 64, 64)], true);
         assert_eq!(plan(&[producer, touching]), [None; 2]);
+    }
+
+    #[test]
+    fn multi_buffer_barriers_scope_add_rms_norm_gdn_step_and_attn_flash() {
+        let span = |id, offset, range| BufferSpan {
+            buffer: BufferId(id),
+            offset,
+            range,
+        };
+        let stage = |pipeline, spans: &[BufferSpan], barrier| {
+            OwnedComputeStage::new(PipelineId(pipeline), spans, &[], [1, 1, 1], barrier)
+        };
+        fn spans_of(r: &Option<SmallBarrierRanges>) -> Option<&[BufferSpan]> {
+            r.as_ref().map(SmallBarrierRanges::as_slice)
+        }
+
+        // Pipelines:
+        // 0: add_rms_norm -> writes bindings 0 (residual) and 2 (norm_out)
+        // 1: consumer reading bindings 0 and 1 (read-only)
+        // 2: gdn_step -> writes bindings 0 (conv_state), 1 (matrix_state), 2 (out)
+        // 3: consumer reading 3 bindings (read-only)
+        // 4: attn_flash split-K -> writes bindings 0 (k_cache), 1 (v_cache), 2 (partial_out), 3 (partial_lse)
+        // 5: consumer reading 4 bindings (read-only)
+        // 6: producer writing 9 buffers -> overflows MAX_BARRIER_RANGES (8) -> global barrier
+        // 7: reader of 9 buffers
+        let writes = |p: PipelineId| match p.0 {
+            0 => Some(0b101),
+            1 | 3 | 5 | 7 => Some(0),
+            2 => Some(0b111),
+            4 => Some(0b1111),
+            6 => Some((1_u16 << 9) - 1),
+            _ => None,
+        };
+        let resolve = |s: BufferSpan| resolve_barrier_span(s, 4096);
+
+        // 1. add_rms_norm -> consumer reads residual (0) and norm_out (2)
+        let rms_seq = [
+            stage(
+                0,
+                &[span(0, 0, 512), span(1, 0, 512), span(2, 0, 512)],
+                false,
+            ),
+            stage(1, &[span(0, 0, 512), span(2, 0, 512)], true),
+        ];
+        let rms_plan = plan_cached_barrier_ranges(&rms_seq, writes, resolve);
+        assert_eq!(spans_of(&rms_plan[0]), None);
+        assert_eq!(
+            spans_of(&rms_plan[1]),
+            Some(&[span(0, 0, 512), span(2, 0, 512)][..])
+        );
+
+        // 2. gdn_step -> consumer reads conv_state (10), matrix_state (11), out (12)
+        let gdn_seq = [
+            stage(
+                2,
+                &[span(10, 0, 256), span(11, 0, 2048), span(12, 0, 512)],
+                false,
+            ),
+            stage(
+                3,
+                &[span(10, 0, 256), span(11, 0, 2048), span(12, 0, 512)],
+                true,
+            ),
+        ];
+        let gdn_plan = plan_cached_barrier_ranges(&gdn_seq, writes, resolve);
+        assert_eq!(
+            spans_of(&gdn_plan[1]),
+            Some(&[span(10, 0, 256), span(11, 0, 2048), span(12, 0, 512)][..])
+        );
+
+        // 3. attn_flash -> combine reads k_cache (20), v_cache (21), partial_out (22), partial_lse (23)
+        let attn_seq = [
+            stage(
+                4,
+                &[
+                    span(20, 128, 256),
+                    span(21, 128, 256),
+                    span(22, 0, 1024),
+                    span(23, 0, 64),
+                ],
+                false,
+            ),
+            stage(
+                5,
+                &[
+                    span(20, 128, 256),
+                    span(21, 128, 256),
+                    span(22, 0, 1024),
+                    span(23, 0, 64),
+                ],
+                true,
+            ),
+        ];
+        let attn_plan = plan_cached_barrier_ranges(&attn_seq, writes, resolve);
+        assert_eq!(
+            spans_of(&attn_plan[1]),
+            Some(
+                &[
+                    span(20, 128, 256),
+                    span(21, 128, 256),
+                    span(22, 0, 1024),
+                    span(23, 0, 64),
+                ][..]
+            )
+        );
+
+        // 4. Overflow past MAX_BARRIER_RANGES (8) falls back cleanly to a global barrier (None).
+        let nine: Vec<BufferSpan> = (0..9).map(|i| span(i, 0, 64)).collect();
+        let overflow_seq = [stage(6, &nine, false), stage(7, &nine, true)];
+        let overflow_plan = plan_cached_barrier_ranges(&overflow_seq, writes, resolve);
+        assert_eq!(overflow_plan, [None, None]);
     }
 
     #[test]

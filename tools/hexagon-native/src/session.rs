@@ -75,7 +75,7 @@ pub struct HtpArchProfile {
 }
 
 impl HtpArchProfile {
-    /// Fixed default profile for Hexagon `v81` (8 HVX-128 threads, 4 MiB VTCM request, DMA64).
+    /// Fixed default profile for Hexagon `v81` (8 HVX-128 threads, 7 MiB VTCM request, DMA64).
     #[must_use]
     pub const fn v81() -> Self {
         Self {

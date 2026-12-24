@@ -87,12 +87,12 @@ pub const NATIVE_Q2_ARENA_WEIGHT_STEP_BYTES: usize = 502_824_960;
 /// Exact odd-arena 28-projection weight step (`438.75 MiB`, page-aligned) completing each 56-projection (9-layer) pair.
 pub const NATIVE_Q2_ARENA_ODD_WEIGHT_STEP_BYTES: usize = 460_062_720;
 /// Maximum number of host-mapped `FastRPC` weight arenas in a single native `Q2_0` session.
-pub const NATIVE_Q2_MAX_WEIGHT_ARENAS: usize = 6;
-/// Largest aggregate immutable host-mapped weight capacity across all arenas in a single native `Q2_0` session (`2,880 MiB`).
+pub const NATIVE_Q2_MAX_WEIGHT_ARENAS: usize = 16;
+/// Largest aggregate immutable host-mapped weight capacity across all arenas in a single native `Q2_0` session (`7,680 MiB`).
 pub const NATIVE_Q2_MAX_RESIDENT_WEIGHT_BYTES: usize =
     NATIVE_Q2_MAX_WEIGHT_ARENAS * NATIVE_Q2_MAX_ARENA_WEIGHT_BYTES;
-/// Fixed 4 MiB VTCM request used by the 8-HVX full-`K` `Q2_0` session (`v81` hardware has 8 MiB VTCM).
-pub const NATIVE_Q2_VTCM_REQUEST_BYTES: u32 = 4 * 1024 * 1024;
+/// Fixed 7 MiB VTCM request used by the 8-HVX full-`K` `Q2_0` session (`v81` hardware has 8 MiB VTCM).
+pub const NATIVE_Q2_VTCM_REQUEST_BYTES: u32 = 7 * 1024 * 1024;
 
 pub(crate) const fn arena_capacities(
     resident_weight_bytes: usize,
@@ -1534,7 +1534,9 @@ pub(crate) fn hvx_mv_params_for_profile(
     {
         return Err(Error::Contract);
     }
-    let desired_vtcm = if columns > 6144 {
+    // Lift the 2 MiB cap for K <= 6144 on v81 (7 MiB VTCM unlocks n_prefetch=8..16),
+    // while keeping v73 capped at 2 MiB via `profile.vtcm_bytes`.
+    let desired_vtcm = if profile.architecture >= 81 || columns > 6144 {
         NATIVE_Q2_VTCM_REQUEST_BYTES
     } else {
         HMX_Q2_VTCM_REQUEST_BYTES
@@ -4343,11 +4345,7 @@ mod tests {
         let row_size = columns.div_ceil(128) * 5120;
         let activation = (columns * 4).next_multiple_of(512);
         let output = (rows * 4).div_ceil(8).next_multiple_of(128) * 8;
-        let budget = if columns > 6144 {
-            4 * 1024 * 1024
-        } else {
-            2 * 1024 * 1024
-        };
+        let budget = 7 * 1024 * 1024;
         for prefetch in [16_u8, 8, 4, 2, 1] {
             let weights =
                 (usize::from(prefetch) * columns.div_ceil(64) * 640).next_multiple_of(256) * 8;
@@ -4472,22 +4470,22 @@ mod tests {
 
         let (prefetch_5120, row_5120, vtcm_5120) =
             hvx_mv_params_for_profile(profile, 5120, 17_408)?;
-        assert_eq!(prefetch_5120, 4);
+        assert_eq!(prefetch_5120, 16);
         assert_eq!(row_5120, 204_800);
-        assert_eq!(vtcm_5120, 1_912_832);
-        assert!(vtcm_5120 <= HMX_Q2_VTCM_REQUEST_BYTES);
+        assert_eq!(vtcm_5120, 6_828_032);
+        assert!(vtcm_5120 <= NATIVE_Q2_VTCM_REQUEST_BYTES);
 
         let (prefetch_6144, row_6144, vtcm_6144) = hvx_mv_params_for_profile(profile, 6144, 5120)?;
-        assert_eq!(prefetch_6144, 2);
+        assert_eq!(prefetch_6144, 8);
         assert_eq!(row_6144, 245_760);
-        assert_eq!(vtcm_6144, 1_249_280);
-        assert!(vtcm_6144 <= HMX_Q2_VTCM_REQUEST_BYTES);
+        assert_eq!(vtcm_6144, 4_198_400);
+        assert!(vtcm_6144 <= NATIVE_Q2_VTCM_REQUEST_BYTES);
 
         let (prefetch_17408, row_17408, vtcm_17408) =
             hvx_mv_params_for_profile(profile, 17_408, 5120)?;
-        assert_eq!(prefetch_17408, 2);
+        assert_eq!(prefetch_17408, 4);
         assert_eq!(row_17408, 696_320);
-        assert_eq!(vtcm_17408, 3_502_080);
+        assert_eq!(vtcm_17408, 6_287_360);
         assert!(vtcm_17408 <= NATIVE_Q2_VTCM_REQUEST_BYTES);
         Ok(())
     }
@@ -4513,7 +4511,8 @@ mod tests {
                 .with_resident_weights(962_887_680)?;
         let (caps, count) = arena_capacities(962_887_680).ok_or(Error::Contract)?;
         assert_eq!(count, 2);
-        assert_eq!(caps, [502_824_960, 460_062_720, 0, 0, 0, 0]);
+        assert_eq!(&caps[..6], &[502_824_960, 460_062_720, 0, 0, 0, 0]);
+        assert!(caps[6..].iter().all(|&c| c == 0));
         assert_eq!(
             multi_limits.allocation_bytes(),
             NATIVE_Q2_MAX_WORKING_BYTES + 962_887_680
@@ -4526,9 +4525,10 @@ mod tests {
         let (quad_caps, quad_count) = arena_capacities(1_925_775_360).ok_or(Error::Contract)?;
         assert_eq!(quad_count, 4);
         assert_eq!(
-            quad_caps,
-            [502_824_960, 460_062_720, 502_824_960, 460_062_720, 0, 0]
+            &quad_caps[..6],
+            &[502_824_960, 460_062_720, 502_824_960, 460_062_720, 0, 0]
         );
+        assert!(quad_caps[6..].iter().all(|&c| c == 0));
         assert_eq!(
             quad_limits.allocation_bytes(),
             NATIVE_Q2_MAX_WORKING_BYTES + 1_925_775_360
@@ -4541,8 +4541,8 @@ mod tests {
         let (six_caps, six_count) = arena_capacities(2_888_663_040).ok_or(Error::Contract)?;
         assert_eq!(six_count, 6);
         assert_eq!(
-            six_caps,
-            [
+            &six_caps[..6],
+            &[
                 502_824_960,
                 460_062_720,
                 502_824_960,
@@ -4551,6 +4551,7 @@ mod tests {
                 460_062_720
             ]
         );
+        assert!(six_caps[6..].iter().all(|&c| c == 0));
         assert_eq!(
             six_limits.allocation_bytes(),
             NATIVE_Q2_MAX_WORKING_BYTES + 2_888_663_040

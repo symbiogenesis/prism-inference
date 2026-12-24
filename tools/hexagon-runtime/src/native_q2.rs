@@ -4297,7 +4297,7 @@ fn projection_vtcm_working_bytes(
     {
         return None;
     }
-    let desired_vtcm = if columns > 6144 {
+    let desired_vtcm = if profile.architecture >= 81 || columns > 6144 {
         NATIVE_Q2_VTCM_REQUEST_BYTES
     } else {
         HMX_Q2_VTCM_REQUEST_BYTES
@@ -8338,14 +8338,14 @@ mod tests {
             &pq2_model,
             81,
             NATIVE_Q2_MAX_ARENA_WEIGHT_BYTES,
-            NATIVE_Q2_MAX_WEIGHT_ARENAS,
+            6,
             8 * 1024 * 1024,
         )?;
         let ptq1_plan = plan_native_q2_layers_for_budget(
             &ptq1_model,
             81,
             NATIVE_Q2_MAX_ARENA_WEIGHT_BYTES,
-            NATIVE_Q2_MAX_WEIGHT_ARENAS,
+            6,
             8 * 1024 * 1024,
         )?;
         assert_eq!(pq2_plan, ptq1_plan);
@@ -8386,6 +8386,20 @@ mod tests {
             );
             assert_ne!(arena.projections.len(), 0);
         }
+
+        // With NATIVE_Q2_MAX_WEIGHT_ARENAS = 16, all 64 layers of Bonsai 2.5 Swift fit on X2 v81.
+        let full_plan = plan_native_q2_layers_for_budget(
+            &pq2_model,
+            81,
+            NATIVE_Q2_MAX_ARENA_WEIGHT_BYTES,
+            NATIVE_Q2_MAX_WEIGHT_ARENAS,
+            8 * 1024 * 1024,
+        )?;
+        assert_eq!(full_plan.admitted_layers, 64);
+        assert!(full_plan.overflow_projections.is_empty());
+        assert!(full_plan.arena_assignments.len() <= NATIVE_Q2_MAX_WEIGHT_ARENAS);
+        assert_eq!(full_plan.usable_vtcm_bytes, NATIVE_Q2_VTCM_REQUEST_BYTES);
+        assert!(full_plan.peak_vtcm_working_bytes <= full_plan.usable_vtcm_bytes);
         Ok(())
     }
 

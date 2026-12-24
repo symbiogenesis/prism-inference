@@ -564,6 +564,7 @@ pub struct NativeQ2Executor<S = &'static mut dyn NativeQ2Submitter> {
     allowed_tensors: Option<Vec<Tensor>>,
     allowed_addr_range: (usize, usize),
     scratch_weights: Vec<u8>,
+    ffn_up_hadamard_signs: Option<Vec<f32>>,
 }
 
 impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
@@ -596,7 +597,55 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             allowed_tensors: None,
             allowed_addr_range: (0, 0),
             scratch_weights: Vec::new(),
+            ffn_up_hadamard_signs: None,
         }
+    }
+
+    /// Configure optional per-row `±1.0` Hadamard sign folding applied into
+    /// packed `ffn_up` `HTP_TYPE_Q2_0` tile FP16 scale sign bits (`^ 0x8000`)
+    /// during resident weight preparation.
+    ///
+    /// Exact arithmetic: `silu(gate) * (-up) == -(silu(gate) * up)` with 0 ULP
+    /// error and zero additional DSP ops. Callers with an inline `ffn_down`
+    /// LoRA A side-branch must apply matching negation via
+    /// [`NativeQ2ArenaCache::fold_lora_a_hadamard_signs`].
+    ///
+    /// # Errors
+    /// Rejects changes after tensors have been staged in residency, after
+    /// execution has begun or faulted, or if any sign is not strictly `+1.0` or
+    /// `-1.0`.
+    pub fn set_ffn_up_hadamard_signs(&mut self, signs: Option<&[f32]>) -> Result<()> {
+        if self.failed || self.statistics.operations_attempted != 0 {
+            return Err(invalid(
+                "cannot change ffn_up Hadamard sign folding after execution",
+            ));
+        }
+        if self
+            .residency
+            .as_ref()
+            .is_some_and(|cache| !cache.handles.is_empty())
+        {
+            return Err(invalid(
+                "cannot change ffn_up Hadamard sign folding after resident staging",
+            ));
+        }
+        self.ffn_up_hadamard_signs = match signs {
+            None => None,
+            Some(values) => {
+                if values.is_empty() {
+                    return Err(invalid("ffn_up Hadamard sign vector must not be empty"));
+                }
+                NativeQ2ArenaCache::validate_hadamard_signs(values, values.len())?;
+                Some(values.to_vec())
+            }
+        };
+        Ok(())
+    }
+
+    /// Active per-row `±1.0` Hadamard sign folding vector for `ffn_up`, if enabled.
+    #[must_use]
+    pub fn ffn_up_hadamard_signs(&self) -> Option<&[f32]> {
+        self.ffn_up_hadamard_signs.as_deref()
     }
 
     /// Select the HTP wire ABI generation (`V1GenieX010` or `V2Hexagon20`).
@@ -776,6 +825,21 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         {
             return Ok(None);
         }
+        let fold_ffn_up_signs = if tensor.name.ends_with(".ffn_up.weight") {
+            match self.ffn_up_hadamard_signs.as_deref() {
+                Some(signs) => {
+                    if signs.len() != rows {
+                        return Err(invalid(
+                            "ffn_up Hadamard sign vector length does not match tensor rows",
+                        ));
+                    }
+                    Some(signs)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let Some(cache) = &mut self.residency else {
             return Ok(None);
         };
@@ -783,6 +847,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         for row_start in (0..rows).step_by(self.maximum_rows) {
             let active_rows = (rows - row_start).min(self.maximum_rows);
             let mapped_rows = active_rows.next_multiple_of(32);
+            let chunk_signs = fold_ffn_up_signs.map(|signs| &signs[row_start..row_start + active_rows]);
             for col_start in (0..columns).step_by(self.maximum_columns) {
                 let active_cols = (columns - col_start).min(self.maximum_columns);
                 let chunk_blocks = active_cols / 128;
@@ -806,7 +871,17 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                                 return Err(hexagon_native_rpc::Error::Contract);
                             }
                             pack_native_chunk(&tensor.data, geometry, destination, row_parallelism)
-                                .map_err(|_| hexagon_native_rpc::Error::Contract)
+                                .map_err(|_| hexagon_native_rpc::Error::Contract)?;
+                            if let Some(signs) = chunk_signs {
+                                apply_hadamard_sign_fold_to_packed_q2_unchecked(
+                                    destination,
+                                    active_cols,
+                                    active_rows,
+                                    signs,
+                                )
+                                .map_err(|_| hexagon_native_rpc::Error::Contract)?;
+                            }
+                            Ok(())
                         },
                     )?
                 } else {
@@ -820,6 +895,14 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                         chunk_weights,
                         self.row_parallelism.as_ref(),
                     )?;
+                    if let Some(signs) = chunk_signs {
+                        apply_hadamard_sign_fold_to_packed_q2_unchecked(
+                            chunk_weights,
+                            active_cols,
+                            active_rows,
+                            signs,
+                        )?;
+                    }
                     self.submitter
                         .prepare_weights(active_cols, mapped_rows, chunk_weights)?
                 };
@@ -3306,6 +3389,39 @@ fn pack_row_group(
     }
 }
 
+fn apply_hadamard_sign_fold_to_packed_q2_unchecked(
+    packed_weights: &mut [u8],
+    columns: usize,
+    active_rows: usize,
+    signs: &[f32],
+) -> Result<()> {
+    let blocks = columns / 128;
+    let row_group_bytes = blocks
+        .checked_mul(1152)
+        .ok_or_else(|| invalid("Q2_0 row group byte size overflow"))?;
+    for (row_group, group_weights) in packed_weights.chunks_exact_mut(row_group_bytes).enumerate() {
+        let group_row_start = row_group * 32;
+        if group_row_start >= active_rows {
+            break;
+        }
+        let group_rows = (active_rows - group_row_start).min(32);
+        let tile_pairs = group_weights.as_chunks_mut::<1152>().0;
+        for row_in_tile in 0..group_rows {
+            if signs[group_row_start + row_in_tile].to_bits() == 0xbf80_0000 {
+                // FP16 scale `d` is little-endian at bytes 512 + row*2 .. 514 + row*2
+                // in both consecutive 576-byte tiles of every 1152-byte tile pair.
+                let hi0 = 512 + row_in_tile * 2 + 1;
+                let hi1 = 576 + hi0;
+                for pair in tile_pairs.iter_mut() {
+                    pair[hi0] ^= 0x80;
+                    pair[hi1] ^= 0x80;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn pack_native_chunk(
     tensor_data: &[u8],
     geometry: ChunkGeometry,
@@ -3669,6 +3785,93 @@ impl NativeQ2ArenaCache {
         std::fs::rename(&temp_path, path)?;
         guard.disarm();
         Ok(entries)
+    }
+
+    /// Validate that `signs` has length `expected_len` and contains strictly
+    /// IEEE 754 `+1.0_f32` (`0x3f80_0000`) or `-1.0_f32` (`0xbf80_0000`) entries.
+    ///
+    /// # Errors
+    /// Rejects length mismatches or any value other than exact `+1.0` / `-1.0`.
+    pub fn validate_hadamard_signs(signs: &[f32], expected_len: usize) -> Result<()> {
+        if signs.len() != expected_len {
+            return Err(invalid("Hadamard sign vector length mismatch"));
+        }
+        if signs
+            .iter()
+            .any(|&s| !matches!(s.to_bits(), 0x3f80_0000 | 0xbf80_0000))
+        {
+            return Err(invalid(
+                "Hadamard sign vector must contain only +1.0 or -1.0",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fold per-row `±1.0` Hadamard signs into packed `HTP_TYPE_Q2_0` tile FP16
+    /// scales (`d ^= 0x8000` wherever `signs[row] == -1.0`).
+    ///
+    /// Exact arithmetic for `ffn_up`: `silu(gate) * (-up) == -(silu(gate) * up)`.
+    ///
+    /// # Errors
+    /// Rejects misaligned `columns`, zero `rows`, mismatched buffer or sign
+    /// vector lengths, or any sign other than exact `+1.0` / `-1.0`.
+    pub fn apply_hadamard_sign_fold_to_packed_q2(
+        packed_weights: &mut [u8],
+        columns: usize,
+        rows: usize,
+        signs: &[f32],
+    ) -> Result<()> {
+        if columns == 0 || !columns.is_multiple_of(128) || rows == 0 {
+            return Err(invalid("invalid geometry for Q2_0 Hadamard sign folding"));
+        }
+        Self::validate_hadamard_signs(signs, rows)?;
+        let expected_bytes = rows
+            .next_multiple_of(32)
+            .checked_mul(36)
+            .and_then(|bytes| bytes.checked_mul(columns / 128))
+            .ok_or_else(|| invalid("Q2_0 Hadamard sign fold extent overflow"))?;
+        if packed_weights.len() != expected_bytes {
+            return Err(invalid(
+                "packed Q2_0 buffer length mismatch for sign folding",
+            ));
+        }
+        apply_hadamard_sign_fold_to_packed_q2_unchecked(packed_weights, columns, rows, signs)
+    }
+
+    /// Verify that `folded` equals `unfolded` with FP16 scale sign bits flipped
+    /// (`^ 0x8000`) on exactly the active rows where `signs[row] == -1.0` and
+    /// every code byte and positive-sign scale byte identical bit-for-bit.
+    ///
+    /// # Errors
+    /// Rejects invalid geometry, mismatched buffer lengths, or invalid signs.
+    pub fn verify_hadamard_sign_fold_on_packed_q2(
+        unfolded: &[u8],
+        folded: &[u8],
+        columns: usize,
+        rows: usize,
+        signs: &[f32],
+    ) -> Result<bool> {
+        if unfolded.len() != folded.len() {
+            return Err(invalid("unfolded and folded Q2_0 buffer lengths differ"));
+        }
+        let mut expected = unfolded.to_vec();
+        Self::apply_hadamard_sign_fold_to_packed_q2(&mut expected, columns, rows, signs)?;
+        Ok(expected == folded)
+    }
+
+    /// Negate the columns of a `lora_a` row (matching `ffn_up` Hadamard sign
+    /// folding so `(sign * lora_a) · (sign * swiglu) == lora_a · swiglu`).
+    ///
+    /// # Errors
+    /// Rejects mismatched lengths or any sign other than exact `+1.0` / `-1.0`.
+    pub fn fold_lora_a_hadamard_signs(lora_a: &mut [f32], signs: &[f32]) -> Result<()> {
+        Self::validate_hadamard_signs(signs, lora_a.len())?;
+        for (value, &sign) in lora_a.iter_mut().zip(signs) {
+            if sign.to_bits() == 0xbf80_0000 {
+                *value = f32::from_bits(value.to_bits() ^ 0x8000_0000);
+            }
+        }
+        Ok(())
     }
 
     /// Verify every header field and the full SHA-256 payload digest of `path`
@@ -9184,6 +9387,130 @@ mod tests {
             assert_eq!(par_pq2, out_pq2);
             assert_eq!(par_ptq1, out_ptq1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn hadamard_sign_fold_flips_exact_fp16_scale_sign_bits_and_lora_a_columns() -> Result<()> {
+        let scales = [0x3800_u16, 0xbc00, 0x0001, 0x3c00, 0xb555];
+        let pq2 = make_ternary_pq2_tensor("blk.0.ffn_up.weight", 256, 67, &scales);
+        let geom = ChunkGeometry {
+            kind: PQ2_KIND,
+            total_blocks: 2,
+            row_start: 0,
+            active_rows: 67,
+            block_start: 0,
+            chunk_blocks: 2,
+        };
+        let packed_bytes = 67_usize.next_multiple_of(32) * 36 * 2;
+        let mut unfolded = vec![0_u8; packed_bytes];
+        pack_native_chunk(&pq2.data, geom, &mut unfolded, None)?;
+
+        let signs: Vec<f32> = (0..67)
+            .map(|r| if r % 3 == 0 || r == 66 { -1.0 } else { 1.0 })
+            .collect();
+        let mut folded = unfolded.clone();
+        NativeQ2ArenaCache::apply_hadamard_sign_fold_to_packed_q2(&mut folded, 256, 67, &signs)?;
+        assert!(NativeQ2ArenaCache::verify_hadamard_sign_fold_on_packed_q2(
+            &unfolded, &folded, 256, 67, &signs
+        )?);
+        assert!(!NativeQ2ArenaCache::verify_hadamard_sign_fold_on_packed_q2(
+            &unfolded, &unfolded, 256, 67, &signs
+        )?);
+
+        // Verify exact bit flip on every negative active row and zero change elsewhere.
+        for row_group in 0..3 {
+            let group_base = row_group * 2 * 1152;
+            for block in 0..2 {
+                let pair_base = group_base + block * 1152;
+                for tile in 0..2 {
+                    let tile_base = pair_base + tile * 576;
+                    assert_eq!(
+                        &folded[tile_base..tile_base + 512],
+                        &unfolded[tile_base..tile_base + 512]
+                    );
+                    for row_in_tile in 0..32 {
+                        let global_row = row_group * 32 + row_in_tile;
+                        let off = tile_base + 512 + row_in_tile * 2;
+                        let orig = u16::from_le_bytes([unfolded[off], unfolded[off + 1]]);
+                        let got = u16::from_le_bytes([folded[off], folded[off + 1]]);
+                        let expect = if global_row < 67 && signs[global_row] < 0.0 {
+                            orig ^ 0x8000
+                        } else {
+                            orig
+                        };
+                        assert_eq!(got, expect);
+                    }
+                }
+            }
+        }
+
+        // Involution restores exact original bytes.
+        NativeQ2ArenaCache::apply_hadamard_sign_fold_to_packed_q2(&mut folded, 256, 67, &signs)?;
+        assert_eq!(folded, unfolded);
+
+        // Reject invalid signs (+0.0, 2.0, -0.0, NaN) and length mismatch.
+        for bad in [0.0_f32, -0.0, 2.0, f32::NAN, f32::INFINITY] {
+            let mut bad_signs = signs.clone();
+            bad_signs[5] = bad;
+            assert!(
+                NativeQ2ArenaCache::apply_hadamard_sign_fold_to_packed_q2(
+                    &mut folded,
+                    256,
+                    67,
+                    &bad_signs
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            NativeQ2ArenaCache::apply_hadamard_sign_fold_to_packed_q2(
+                &mut folded,
+                256,
+                67,
+                &signs[..66]
+            )
+            .is_err()
+        );
+
+        // Matching LoRA A column negation preserves dot product bit-for-bit.
+        let mut lora_a: Vec<f32> = (0..67_u8).map(|i| f32::from(i) * 0.25 - 3.5).collect();
+        let orig_lora = lora_a.clone();
+        NativeQ2ArenaCache::fold_lora_a_hadamard_signs(&mut lora_a, &signs)?;
+        for ((&orig, &got), &s) in orig_lora.iter().zip(&lora_a).zip(&signs) {
+            assert_eq!(got.to_bits(), if s < 0.0 { orig.to_bits() ^ 0x8000_0000 } else { orig.to_bits() });
+        }
+
+        // Resident staging on NativeQ2Executor applies fold automatically for .ffn_up.weight only.
+        let limits = NativeQ2ProjectionLimits::new(256, 128, 16, Duration::from_secs(4))
+            .map_err(|_| invalid("limits"))?
+            .with_resident_weights(128 * 1024)
+            .map_err(|_| invalid("residency"))?;
+        let mut exec = NativeQ2Executor::new(arena_submitter_at_capacity(true, 128 * 1024)?, limits, 1024 * 1024)
+            .with_resident_weights(4096)?;
+        exec.set_ffn_up_hadamard_signs(Some(&signs))?;
+        assert_eq!(exec.ffn_up_hadamard_signs(), Some(signs.as_slice()));
+        let mut expected_folded = unfolded.clone();
+        NativeQ2ArenaCache::apply_hadamard_sign_fold_to_packed_q2(
+            &mut expected_folded,
+            256,
+            67,
+            &signs,
+        )?;
+        let gate = make_ternary_pq2_tensor("blk.0.ffn_gate.weight", 256, 67, &scales);
+        assert!(exec.prewarm_tensor(&pq2)?);
+        assert!(exec.prewarm_tensor(&gate)?);
+        assert_eq!(
+            &exec.submitter.memory[..packed_bytes],
+            expected_folded.as_slice()
+        );
+        let gate_start = packed_bytes.next_multiple_of(128);
+        assert_eq!(
+            &exec.submitter.memory[gate_start..gate_start + packed_bytes],
+            unfolded.as_slice()
+        );
+        // Reject changing signs after staging.
+        assert!(exec.set_ffn_up_hadamard_signs(None).is_err());
         Ok(())
     }
 }

@@ -1532,12 +1532,13 @@ impl<P: ProgressSink> Session<'_, P> {
         hadamard_block_size: Option<u32>,
         output: &mut [f32],
     ) -> Result<(), Error> {
-        let _ = self.submit_native_resident_ffn_chain_inner(
+        self.submit_native_resident_ffn_chain_inner(
             handles,
             activation,
             residual,
             hadamard_block_size,
             None,
+            &mut [],
             output,
         )?;
         Ok(())
@@ -1552,20 +1553,52 @@ impl<P: ProgressSink> Session<'_, P> {
         lora_a: &[f32],
         output: &mut [f32],
     ) -> Result<f32, Error> {
+        let mut dot = [f32::NAN; 1];
         self.submit_native_resident_ffn_chain_inner(
             handles,
             activation,
             residual,
             hadamard_block_size,
-            Some(lora_a),
+            Some(&[lora_a]),
+            &mut dot,
             output,
-        )?
-        .ok_or_else(|| self.fail("projection-frame-refused-pinned"))
+        )?;
+        Ok(dot[0])
+    }
+
+    fn submit_native_resident_ffn_chain_multi_lora(
+        &mut self,
+        handles: [&NativeQ2WeightHandle; 3],
+        activation: &[f32],
+        residual: Option<&[f32]>,
+        hadamard_block_size: Option<u32>,
+        lora_a_rows: &[&[f32]],
+        lora_dots: &mut [f32],
+        output: &mut [f32],
+    ) -> Result<(), Error> {
+        if lora_a_rows.is_empty()
+            || lora_a_rows.len() > native_q2::NATIVE_Q2_MAX_FFN_LORA_RANK
+            || lora_dots.len() != lora_a_rows.len()
+        {
+            lora_dots.fill(f32::NAN);
+            output.fill(f32::NAN);
+            return Err(self.fail("projection-input-refused-pinned"));
+        }
+        self.submit_native_resident_ffn_chain_inner(
+            handles,
+            activation,
+            residual,
+            hadamard_block_size,
+            Some(lora_a_rows),
+            lora_dots,
+            output,
+        )
     }
 
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "Keep resident full FFN chain validation, optional LoRA side-branch, scoped flush size and output publication together"
+        reason = "Keep resident full FFN chain validation, optional multi-rank LoRA side-branch, scoped flush size and output publication together"
     )]
     fn submit_native_resident_ffn_chain_inner(
         &mut self,
@@ -1573,12 +1606,14 @@ impl<P: ProgressSink> Session<'_, P> {
         activation: &[f32],
         residual: Option<&[f32]>,
         hadamard_block_size: Option<u32>,
-        lora_a: Option<&[f32]>,
+        lora_a_rows: Option<&[&[f32]]>,
+        lora_dots: &mut [f32],
         output: &mut [f32],
-    ) -> Result<Option<f32>, Error> {
+    ) -> Result<(), Error> {
         let result = (|| {
+            let has_lora = lora_a_rows.is_some();
             let batch_u32 = 4_u32
-                + u32::from(lora_a.is_some())
+                + u32::from(has_lora)
                 + u32::from(hadamard_block_size.is_some())
                 + u32::from(residual.is_some());
             let [gate_handle, up_handle, down_handle] = handles;
@@ -1621,11 +1656,29 @@ impl<P: ProgressSink> Session<'_, P> {
             {
                 return Err(self.fail("projection-input-refused-pinned"));
             }
-            let Ok(inputs) =
-                native_q2::FfnChainInputs::new(gate_handle, [activation], [residual], lora_a)
-            else {
+            let inputs = match lora_a_rows {
+                None => native_q2::FfnChainInputs::new(gate_handle, [activation], [residual], None),
+                Some(rows_slice) if rows_slice.len() == 1 => {
+                    native_q2::FfnChainInputs::new(
+                        gate_handle,
+                        [activation],
+                        [residual],
+                        Some(rows_slice[0]),
+                    )
+                }
+                Some(rows_slice) => native_q2::FfnChainInputs::new_multi_lora(
+                    gate_handle,
+                    [activation],
+                    [residual],
+                    rows_slice,
+                ),
+            }
+            .map_err(|_| self.fail("projection-input-refused-pinned"))?;
+            if let Some(rows_slice) = lora_a_rows
+                && lora_dots.len() != rows_slice.len()
+            {
                 return Err(self.fail("projection-input-refused-pinned"));
-            };
+            }
             for handle in handles {
                 if self.native_resident_weights.range(handle).is_err() {
                     return Err(self.fail("projection-input-refused-pinned"));
@@ -1669,7 +1722,7 @@ impl<P: ProgressSink> Session<'_, P> {
                 return Err(Error::Contract);
             }
             let sequence = u64::from(next_writes);
-            let allow_chain_lora7 = lora_a.is_some();
+            let allow_chain_lora7 = has_lora;
             let Ok(request) = request_counts_with_chain_lora(
                 sequence,
                 active.n_ops,
@@ -1732,28 +1785,22 @@ impl<P: ProgressSink> Session<'_, P> {
             if !native_q2::copy_and_validate_output(bytes, output) {
                 return Err(self.fail("projection-numeric-refused-pinned"));
             }
-            let lora_dot = if let Some(lora_off) = active.lora_out_offsets[0] {
+            if let Some(lora_off) = active.lora_out_offsets[0]
+                && !lora_dots.is_empty()
+            {
+                let lora_bytes_len = size_of_val(lora_dots);
                 // SAFETY: exact correlated response validated same FD, active prefix,
                 // pointer and the LoRA side-branch `lora_out[0]` offset inside `output_end`.
                 let lora_bytes = unsafe {
                     std::slice::from_raw_parts(
                         self.memory.cast::<u8>().wrapping_add(lora_off),
-                        size_of::<f32>(),
+                        lora_bytes_len,
                     )
                 };
-                let dot = f32::from_le_bytes([
-                    lora_bytes[0],
-                    lora_bytes[1],
-                    lora_bytes[2],
-                    lora_bytes[3],
-                ]);
-                if !dot.is_finite() {
+                if !native_q2::copy_and_validate_output(lora_bytes, lora_dots) {
                     return Err(self.fail("projection-numeric-refused-pinned"));
                 }
-                Some(dot)
-            } else {
-                None
-            };
+            }
             if !self.within_deadline() {
                 return Err(Error::Contract);
             }
@@ -1761,9 +1808,10 @@ impl<P: ProgressSink> Session<'_, P> {
             self.report.operations_completed = next_operations;
             self.report.queue_writes_completed = next_writes;
             entered(self.report, "projection-operation-complete", self.progress);
-            Ok(lora_dot)
+            Ok(())
         })();
         if result.is_err() {
+            lora_dots.fill(f32::NAN);
             output.fill(f32::NAN);
         }
         result
@@ -2647,6 +2695,12 @@ impl<P: ProgressSink> NativeQ2Submitter for Session<'_, P> {
         !self.failed && self.mode.is_native_q2()
     }
 
+    fn supports_ffn_chain_multi_lora(&self, max_rank: usize) -> bool {
+        !self.failed
+            && self.mode.is_native_q2()
+            && (1..=native_q2::NATIVE_Q2_MAX_FFN_LORA_RANK).contains(&max_rank)
+    }
+
     fn submit_resident_ffn_chain_lora(
         &mut self,
         handles: [&NativeQ2WeightHandle; 3],
@@ -2662,6 +2716,27 @@ impl<P: ProgressSink> NativeQ2Submitter for Session<'_, P> {
             residual,
             hadamard_block_size,
             lora_a,
+            output,
+        )
+    }
+
+    fn submit_resident_ffn_chain_multi_lora(
+        &mut self,
+        handles: [&NativeQ2WeightHandle; 3],
+        activation: &[f32],
+        residual: Option<&[f32]>,
+        hadamard_block_size: Option<u32>,
+        lora_a_rows: &[&[f32]],
+        lora_dots: &mut [f32],
+        output: &mut [f32],
+    ) -> Result<(), Error> {
+        self.submit_native_resident_ffn_chain_multi_lora(
+            handles,
+            activation,
+            residual,
+            hadamard_block_size,
+            lora_a_rows,
+            lora_dots,
             output,
         )
     }
@@ -3451,6 +3526,10 @@ impl NativeQ2Submitter for NativeQ2Session {
         !self.failed
     }
 
+    fn supports_ffn_chain_multi_lora(&self, max_rank: usize) -> bool {
+        !self.failed && (1..=native_q2::NATIVE_Q2_MAX_FFN_LORA_RANK).contains(&max_rank)
+    }
+
     fn submit_resident_ffn_chain_lora(
         &mut self,
         handles: [&NativeQ2WeightHandle; 3],
@@ -3468,6 +3547,30 @@ impl NativeQ2Submitter for NativeQ2Session {
                 residual,
                 hadamard_block_size,
                 lora_a,
+                output,
+            )
+        })
+    }
+
+    fn submit_resident_ffn_chain_multi_lora(
+        &mut self,
+        handles: [&NativeQ2WeightHandle; 3],
+        activation: &[f32],
+        residual: Option<&[f32]>,
+        hadamard_block_size: Option<u32>,
+        lora_a_rows: &[&[f32]],
+        lora_dots: &mut [f32],
+        output: &mut [f32],
+    ) -> Result<(), Error> {
+        self.with_session(|session| {
+            NativeQ2Submitter::submit_resident_ffn_chain_multi_lora(
+                session,
+                handles,
+                activation,
+                residual,
+                hadamard_block_size,
+                lora_a_rows,
+                lora_dots,
                 output,
             )
         })
@@ -6258,6 +6361,89 @@ mod tests {
                 "free-extra0",
                 "free-primary",
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resident_native_q2_full_ffn_chain_multi_lora_forwards_and_validates() -> Result<(), Error> {
+        let _serial = SERIAL.lock().map_err(|_| Error::Contract)?;
+        {
+            let mut state = STATE.lock().map_err(|_| Error::Contract)?;
+            state.writes = 0;
+            state.write_error = false;
+            state.stale_reply = false;
+            state.bad_numeric = false;
+            state.bad_member = None;
+        }
+        let weights = resident_native_q2_weights_32().repeat(4);
+        let limits = NativeQ2ProjectionLimits::new(128, 128, 32, Duration::from_secs(4))?
+            .with_resident_weights(16_384)?;
+        let mut memory = vec![0_u8; limits.allocation_bytes()];
+        let pointer = memory.as_mut_ptr().cast::<c_void>();
+        let expected = QueueBuffer {
+            fd: 7,
+            size: u32::try_from(memory.len()).map_err(|_| Error::Contract)?,
+            offset: 0,
+            flags: 0x90,
+            pointer,
+        };
+        let mut report = Q2ProjectionReport::new(SessionPreparationReport::new(0x81));
+        report.queue.poisoned = true;
+        let queue_write = WriteCall::Nonblocking(write);
+        let mut progress = |_: &Q2ProjectionReport| {};
+        let mut session = Session {
+            report: &mut report,
+            queue_write: &queue_write,
+            queue_read: read,
+            queue: null_mut(),
+            memory: pointer,
+            expected,
+            extra_arenas: [ExtraWeightArena::empty(); MAX_EXTRA_WEIGHT_ARENAS],
+            extra_arena_count: 0,
+            mapper: None,
+            limits: limits.common,
+            mode: Mode::NativeQ2 { columns: 128 },
+            resident_weights: HmxQ2WeightRegistry::new(0)?,
+            native_resident_weights: NativeQ2WeightRegistry::new(limits.resident_weight_bytes())?,
+            dirty_resident_weights: false,
+            arch_profile: crate::HtpArchProfile::v81(),
+            abi_version: crate::HtpAbiVersion::V1GenieX010,
+            work_deadline: Instant::now() + Duration::from_secs(1),
+            progress: &mut progress,
+            failed: false,
+        };
+        assert!(session.supports_ffn_chain_multi_lora(1));
+        assert!(session.supports_ffn_chain_multi_lora(native_q2::NATIVE_Q2_MAX_FFN_LORA_RANK));
+        assert!(!session.supports_ffn_chain_multi_lora(0));
+        assert!(
+            !session.supports_ffn_chain_multi_lora(native_q2::NATIVE_Q2_MAX_FFN_LORA_RANK + 1)
+        );
+        let handle = NativeQ2Submitter::prepare_weights(&mut session, 128, 128, &weights)?
+            .ok_or(Error::Contract)?;
+        let activation = [1.0_f32; 128];
+        let residual = [2.0_f32; 128];
+        let lora_row = [0.25_f32; 128];
+        let lora_rows = [&lora_row[..]; 4];
+        let mut dots = [99.0_f32; 4];
+        let mut output = [99.0_f32; 128];
+        session.submit_resident_ffn_chain_multi_lora(
+            [&handle; 3],
+            &activation,
+            Some(&residual),
+            Some(64),
+            &lora_rows,
+            &mut dots,
+            &mut output,
+        )?;
+        assert_eq!(session.report.operations_completed, 7);
+        assert_eq!(session.report.queue_writes_completed, 1);
+        assert!(output.iter().all(|v| v.is_finite()));
+        assert!(dots.iter().all(|v| v.is_finite()));
+        assert_eq!(STATE.lock().map_err(|_| Error::Contract)?.n_tensors, 20);
+        assert_eq!(
+            STATE.lock().map_err(|_| Error::Contract)?.batch_operations,
+            7
         );
         Ok(())
     }

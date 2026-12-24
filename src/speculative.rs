@@ -12,6 +12,53 @@ pub const MAX_SPECULATIVE_DRAFT_TOKENS: usize = 8;
 /// Maximum suffix match window searched across prompt and committed token history.
 pub const MAX_SUFFIX_MATCH_TOKENS: usize = 64;
 
+/// Maximum number of chained native MTP (`blk.64` / `nextn`) draft tokens per round.
+pub const MAX_MTP_DRAFT_TOKENS: usize = 4;
+
+/// Bounded configuration for native single-layer MTP (`nextn_predict_layers = 1`) drafting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MtpDraftConfig {
+    /// Maximum number of chained draft tokens proposed per round (`1..=MAX_MTP_DRAFT_TOKENS`).
+    pub draft_max: usize,
+    /// Whether to consult [`AdaptiveSpeculationGate`] to pause drafting during low acceptance.
+    pub use_adaptive_gate: bool,
+}
+
+impl Default for MtpDraftConfig {
+    fn default() -> Self {
+        Self {
+            draft_max: MAX_MTP_DRAFT_TOKENS,
+            use_adaptive_gate: true,
+        }
+    }
+}
+
+impl MtpDraftConfig {
+    /// Construct and validate a bounded MTP drafting configuration.
+    ///
+    /// # Errors
+    /// Rejects zero draft depth or depths exceeding [`MAX_MTP_DRAFT_TOKENS`].
+    pub fn new(draft_max: usize) -> Result<Self> {
+        let config = Self {
+            draft_max,
+            use_adaptive_gate: true,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Validate that `draft_max` lies within `1..=MAX_MTP_DRAFT_TOKENS`.
+    ///
+    /// # Errors
+    /// Rejects zero draft depth or depths exceeding [`MAX_MTP_DRAFT_TOKENS`].
+    pub fn validate(&self) -> Result<()> {
+        if self.draft_max == 0 || self.draft_max > MAX_MTP_DRAFT_TOKENS {
+            return Err(invalid("invalid MTP speculative draft configuration"));
+        }
+        Ok(())
+    }
+}
+
 /// Whether catch-up rows and sequence anchors fit the first decoder batch.
 ///
 /// The addition uses a widened integer so valid `i32` inputs never overflow.

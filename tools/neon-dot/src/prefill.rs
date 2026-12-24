@@ -51,28 +51,47 @@ struct Tile<'a, A, P> {
     has_panels: bool,
 }
 
+fn validate_prefill_geometry<A>(
+    tokens: &[&[A]],
+    groups: usize,
+    block_bytes: usize,
+    scale: &impl Fn(&A) -> f32,
+) -> Option<(usize, usize)> {
+    if !(1..=64).contains(&tokens.len()) {
+        return None;
+    }
+    let blocks = tokens[0].len();
+    if blocks == 0 || !blocks.is_multiple_of(groups) {
+        return None;
+    }
+    let row_bytes = (blocks / groups).checked_mul(block_bytes)?;
+    if !tokens
+        .iter()
+        .all(|token| token.len() == blocks && token.iter().all(|group| scale(group).is_finite()))
+    {
+        return None;
+    }
+    Some((blocks, row_bytes))
+}
+
 impl<'a, A, P> Tile<'a, A, P> {
-    fn new(
+    fn new_trusted_panels(
         tokens: &[&'a [A]],
         panels: Option<&'a [P]>,
         groups: usize,
         block_bytes: usize,
         scale: impl Fn(&A) -> f32,
-        matches_pair: impl Fn(&P, &A, &A) -> bool,
     ) -> Option<Self> {
-        if !(1..=64).contains(&tokens.len()) {
-            return None;
-        }
-        let blocks = tokens[0].len();
-        if blocks == 0 || !blocks.is_multiple_of(groups) {
-            return None;
-        }
-        let row_bytes = (blocks / groups).checked_mul(block_bytes)?;
-        if !tokens.iter().all(|token| {
-            token.len() == blocks && token.iter().all(|group| scale(group).is_finite())
-        }) {
-            return None;
-        }
+        let (blocks, row_bytes) = validate_prefill_geometry(tokens, groups, block_bytes, &scale)?;
+        Self::build_validated(tokens, panels, blocks, row_bytes)
+    }
+
+    fn build_validated(
+        tokens: &[&'a [A]],
+        panels: Option<&'a [P]>,
+        blocks: usize,
+        row_bytes: usize,
+    ) -> Option<Self> {
         let mut tile = Self {
             chunks: [[&[]; 8]; 8],
             tail: [&[]; 8],
@@ -90,23 +109,39 @@ impl<'a, A, P> Tile<'a, A, P> {
             if panels.len() != pairs.checked_mul(blocks)? {
                 return None;
             }
-            for (index, (panel, pair)) in panels
-                .chunks_exact(blocks)
-                .zip(tokens.as_chunks::<2>().0)
-                .enumerate()
-            {
-                if !panel
-                    .iter()
-                    .zip(pair[0].iter().zip(pair[1]))
-                    .all(|(packed, (left, right))| matches_pair(packed, left, right))
-                {
-                    return None;
-                }
+            for (index, panel) in panels.chunks_exact(blocks).enumerate() {
                 if index < chunks.len() * 4 {
                     tile.panel_chunks[index / 4][index % 4] = panel;
                 } else {
                     tile.tail_panels[index - chunks.len() * 4] = panel;
                 }
+            }
+        }
+        Some(tile)
+    }
+
+    fn new(
+        tokens: &[&'a [A]],
+        panels: Option<&'a [P]>,
+        groups: usize,
+        block_bytes: usize,
+        scale: impl Fn(&A) -> f32,
+        matches_pair: impl Fn(&P, &A, &A) -> bool,
+    ) -> Option<Self> {
+        let tile = Self::new_trusted_panels(tokens, panels, groups, block_bytes, scale)?;
+        if let Some(panels) = panels {
+            let blocks = tokens[0].len();
+            if !panels
+                .chunks_exact(blocks)
+                .zip(tokens.as_chunks::<2>().0)
+                .all(|(panel, pair)| {
+                    panel
+                        .iter()
+                        .zip(pair[0].iter().zip(pair[1]))
+                        .all(|(packed, (left, right))| matches_pair(packed, left, right))
+                })
+            {
+                return None;
             }
         }
         Some(tile)
@@ -235,6 +270,47 @@ impl Pq2Dotprod {
             )?,
         })
     }
+
+    /// Packs active token pairs directly into reusable caller storage and prepares
+    /// a 1–64 token PQ2 prefill tile without re-verifying packed panel bytes.
+    ///
+    /// Because this crate packs `panels` from `tokens` and borrows both immutably
+    /// for `'a`, panel integrity holds by construction. When `self.has_i8mm()` is
+    /// false or fewer than two tokens are supplied, `panels` is cleared and the
+    /// tile executes without panels. Returns `None` for invalid geometry or
+    /// nonfinite activation scales, leaving `panels` unchanged.
+    #[must_use]
+    pub fn prepare_prefill_packing<'a>(
+        self,
+        tokens: &[&'a [Pq2Activation]],
+        panels: &'a mut Vec<Pq2I8mmPairBlock>,
+    ) -> Option<Pq2Prefill<'a>> {
+        let (blocks, row_bytes) = validate_prefill_geometry(tokens, 1, 34, &|block| block.scale)?;
+        let pairs = tokens.as_chunks::<2>().0;
+        let needed = pairs.len().checked_mul(blocks)?;
+        let packed = if self.has_i8mm() && !pairs.is_empty() {
+            panels.clear();
+            panels.reserve(needed);
+            for pair in pairs {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    super::aarch64::pq2_append_i8mm_pair_blocks(pair[0], pair[1], panels);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    super::scaled::portable_append_i8mm_pair_blocks(pair[0], pair[1], panels);
+                }
+            }
+            Some(panels.as_slice())
+        } else {
+            panels.clear();
+            None
+        };
+        Some(Pq2Prefill {
+            detected: self,
+            tile: Tile::build_validated(tokens, packed, blocks, row_bytes)?,
+        })
+    }
 }
 
 impl Pq2Prefill<'_> {
@@ -328,6 +404,50 @@ impl Ptq1Dotprod {
             )?,
         })
     }
+
+    /// Packs active token pairs directly into reusable caller storage and prepares
+    /// a 1–64 token `PTQ1_0` prefill tile without re-verifying packed panel bytes.
+    ///
+    /// Because this crate packs `panels` from `tokens` and borrows both immutably
+    /// for `'a`, panel integrity holds by construction. When `self.has_i8mm()` is
+    /// false or fewer than two tokens are supplied, `panels` is cleared and the
+    /// tile executes without panels. Returns `None` for invalid extents or
+    /// nonfinite scales, leaving `panels` unchanged.
+    #[must_use]
+    pub fn prepare_prefill_packing<'a, A: Q8ActivationView>(
+        self,
+        tokens: &[&'a [A]],
+        panels: &'a mut Vec<Ptq1PinnedI8mmPairBlock>,
+    ) -> Option<Ptq1Prefill<'a, A>> {
+        let (blocks, row_bytes) =
+            validate_prefill_geometry(tokens, 4, 28, &Q8ActivationView::scale)?;
+        let pairs = tokens.as_chunks::<2>().0;
+        let needed = pairs.len().checked_mul(blocks)?;
+        let packed = if self.has_i8mm() && !pairs.is_empty() {
+            panels.clear();
+            panels.reserve(needed);
+            for pair in pairs {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    super::aarch64::ptq1_append_pinned_i8mm_pair_blocks(pair[0], pair[1], panels);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    super::scaled::portable_append_ptq1_pinned_i8mm_pair_blocks(
+                        pair[0], pair[1], panels,
+                    );
+                }
+            }
+            Some(panels.as_slice())
+        } else {
+            panels.clear();
+            None
+        };
+        Some(Ptq1Prefill {
+            detected: self,
+            tile: Tile::build_validated(tokens, packed, blocks, row_bytes)?,
+        })
+    }
 }
 
 impl<A: Q8ActivationView> Ptq1Prefill<'_, A> {
@@ -411,6 +531,48 @@ impl Q8Dotprod {
                 Q8ActivationView::scale,
                 PairPanel::matches_pair,
             )?,
+        })
+    }
+
+    /// Packs active token pairs directly into reusable caller storage and prepares
+    /// a 1–64 token `Q8_0` prefill tile without re-verifying packed panel bytes.
+    ///
+    /// Because this crate packs `panels` from `tokens` and borrows both immutably
+    /// for `'a`, panel integrity holds by construction. When `self.has_i8mm()` is
+    /// false or fewer than two tokens are supplied, `panels` is cleared and the
+    /// tile executes without panels. Returns `None` for invalid extents or
+    /// nonfinite scales, leaving `panels` unchanged.
+    #[must_use]
+    pub fn prepare_prefill_packing<'a, A: Q8ActivationView>(
+        self,
+        tokens: &[&'a [A]],
+        panels: &'a mut Vec<Q8I8mmPairBlock>,
+    ) -> Option<Q8Prefill<'a, A>> {
+        let (blocks, row_bytes) =
+            validate_prefill_geometry(tokens, 1, 34, &Q8ActivationView::scale)?;
+        let pairs = tokens.as_chunks::<2>().0;
+        let needed = pairs.len().checked_mul(blocks)?;
+        let packed = if self.has_i8mm() && !pairs.is_empty() {
+            panels.clear();
+            panels.reserve(needed);
+            for pair in pairs {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    super::aarch64::q8_append_i8mm_pair_blocks(pair[0], pair[1], panels);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    super::scaled::portable_append_q8_i8mm_pair_blocks(pair[0], pair[1], panels);
+                }
+            }
+            Some(panels.as_slice())
+        } else {
+            panels.clear();
+            None
+        };
+        Some(Q8Prefill {
+            detected: self,
+            tile: Tile::build_validated(tokens, packed, blocks, row_bytes)?,
         })
     }
 }
@@ -636,6 +798,69 @@ mod pq2_tests {
                 .dot_rows::<3, true>(rows.each_ref().map(<[u8; 102]>::as_slice))
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_prefill_packing_matches_verified_and_preserves_on_error() -> Result<(), &'static str>
+    {
+        #[cfg(target_arch = "aarch64")]
+        let Some(dot) = Pq2Dotprod::detect() else {
+            return Ok(());
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let dot = Pq2Dotprod { _detected: () };
+        let tokens = source_tokens();
+        let owned_rows = source_rows();
+        let rows = owned_rows.each_ref().map(<[u8; 102]>::as_slice);
+        let refs = tokens.each_ref().map(<[Pq2Activation; 3]>::as_slice);
+        let mut panels = Vec::new();
+        for count in [1, 2, 7, 8, 9, 15, 16, 17, 24, 63, 64] {
+            let active = &refs[..count];
+            let packed_tile = dot
+                .prepare_prefill_packing(active, &mut panels)
+                .ok_or("valid packed PQ2 tile")?;
+            let expected = dot
+                .prepare_prefill(active, None)
+                .ok_or("valid reference PQ2 tile")?;
+            let got_f = packed_tile
+                .dot_rows::<64, true>(rows)
+                .ok_or("fused packed dot")?;
+            let exp_f = expected
+                .dot_rows::<64, true>(rows)
+                .ok_or("fused reference dot")?;
+            assert_eq!(
+                got_f.map(|r| r.map(f32::to_bits)),
+                exp_f.map(|r| r.map(f32::to_bits))
+            );
+            let got_u = packed_tile
+                .dot_rows::<64, false>(rows)
+                .ok_or("unfused packed dot")?;
+            let exp_u = expected
+                .dot_rows::<64, false>(rows)
+                .ok_or("unfused reference dot")?;
+            assert_eq!(
+                got_u.map(|r| r.map(f32::to_bits)),
+                exp_u.map(|r| r.map(f32::to_bits))
+            );
+            if dot.has_i8mm() && count >= 2 {
+                assert_eq!(panels.len(), (count / 2) * 3);
+            } else {
+                assert!(panels.is_empty());
+            }
+        }
+        let saved_len = panels.len();
+        let bad_tok: [Pq2Activation; 3] = std::array::from_fn(|_| Pq2Activation {
+            scale: f32::NAN,
+            values: [0; 128],
+            sum: 0,
+        });
+        let bad_refs = [&tokens[0][..], &bad_tok[..]];
+        assert!(
+            dot.prepare_prefill_packing(&bad_refs, &mut panels)
+                .is_none()
+        );
+        assert_eq!(panels.len(), saved_len);
         Ok(())
     }
 }

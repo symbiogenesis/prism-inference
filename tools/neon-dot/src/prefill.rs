@@ -288,8 +288,8 @@ impl Pq2Dotprod {
         let (blocks, row_bytes) = validate_prefill_geometry(tokens, 1, 34, &|block| block.scale)?;
         let pairs = tokens.as_chunks::<2>().0;
         let needed = pairs.len().checked_mul(blocks)?;
+        panels.clear();
         let packed = if self.has_i8mm() && !pairs.is_empty() {
-            panels.clear();
             panels.reserve(needed);
             for pair in pairs {
                 #[cfg(target_arch = "aarch64")]
@@ -303,7 +303,6 @@ impl Pq2Dotprod {
             }
             Some(panels.as_slice())
         } else {
-            panels.clear();
             None
         };
         Some(Pq2Prefill {
@@ -447,8 +446,8 @@ impl Ptq1Dotprod {
             validate_prefill_geometry(tokens, 4, 28, &Q8ActivationView::scale)?;
         let pairs = tokens.as_chunks::<2>().0;
         let needed = pairs.len().checked_mul(blocks)?;
+        panels.clear();
         let packed = if self.has_i8mm() && !pairs.is_empty() {
-            panels.clear();
             panels.reserve(needed);
             for pair in pairs {
                 #[cfg(target_arch = "aarch64")]
@@ -464,7 +463,6 @@ impl Ptq1Dotprod {
             }
             Some(panels.as_slice())
         } else {
-            panels.clear();
             None
         };
         Some(Ptq1Prefill {
@@ -576,8 +574,8 @@ impl Q8Dotprod {
             validate_prefill_geometry(tokens, 1, 34, &Q8ActivationView::scale)?;
         let pairs = tokens.as_chunks::<2>().0;
         let needed = pairs.len().checked_mul(blocks)?;
+        panels.clear();
         let packed = if self.has_i8mm() && !pairs.is_empty() {
-            panels.clear();
             panels.reserve(needed);
             for pair in pairs {
                 #[cfg(target_arch = "aarch64")]
@@ -591,7 +589,6 @@ impl Q8Dotprod {
             }
             Some(panels.as_slice())
         } else {
-            panels.clear();
             None
         };
         Some(Q8Prefill {

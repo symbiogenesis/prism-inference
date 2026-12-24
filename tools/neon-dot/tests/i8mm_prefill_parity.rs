@@ -689,11 +689,11 @@ fn check_pq2_n9_for_count<const FUSED: bool>(
             assert_eq!(got16[r][t].to_bits(), expected.to_bits());
             assert_eq!(got64[r][t].to_bits(), expected.to_bits());
         }
-        for t in 9..16 {
-            assert_eq!(got16[r][t].to_bits(), 0.0_f32.to_bits());
+        for &val in &got16[r][9..] {
+            assert_eq!(val.to_bits(), 0.0_f32.to_bits());
         }
-        for t in 9..64 {
-            assert_eq!(got64[r][t].to_bits(), 0.0_f32.to_bits());
+        for &val in &got64[r][9..] {
+            assert_eq!(val.to_bits(), 0.0_f32.to_bits());
         }
     }
     assert!(prepared.dot_rows::<8, FUSED>(row_refs).is_none());
@@ -753,136 +753,141 @@ fn pq2_n9_single_pass_and_n16_zero_spill_packing_parity() -> Result<(), &'static
 }
 
 #[test]
-fn ptq1_and_q8_prepare_prefill_packing_zero_ulp_parity() -> Result<(), &'static str> {
-    if let Some(ptq1) = Ptq1Dotprod::detect() {
-        let block_count = 9_usize;
-        let q8_len = block_count * 4;
-        let (rows, acts) = make_ptq1_fixture(block_count, 83);
-        let row_refs: [&[u8]; 8] = std::array::from_fn(|r| rows[r].as_slice());
-        let refs: Vec<&[Q8ActivationBlock]> = acts.iter().map(Vec::as_slice).collect();
-        let mut panels: Vec<Ptq1PinnedI8mmPairBlock> = Vec::new();
-        for count in [1, 2, 7, 8, 9, 15, 16] {
-            let active = &refs[..count];
-            let packed = ptq1
-                .prepare_prefill_packing(active, &mut panels)
-                .ok_or("PTQ1 prepare_prefill_packing must succeed")?;
-            let got_pinned = packed
-                .dot_rows::<16, true>(row_refs)
-                .ok_or("PTQ1 pinned dot_rows must succeed")?;
-            let got_source = packed
-                .dot_rows::<16, false>(row_refs)
-                .ok_or("PTQ1 source dot_rows must succeed")?;
-            let ref_tile = ptq1
-                .prepare_prefill(active, None)
-                .ok_or("PTQ1 reference prepare_prefill must succeed")?;
-            let exp_source = ref_tile
-                .dot_rows::<16, false>(row_refs)
-                .ok_or("PTQ1 reference source dot_rows must succeed")?;
-            for r in 0..8 {
-                for (t, tok) in active.iter().enumerate() {
-                    let expected =
-                        scalar_ptq1_pinned_row(row_refs[r], tok).ok_or("scalar finite")?;
-                    assert_eq!(got_pinned[r][t].to_bits(), expected.to_bits());
-                    assert_eq!(got_source[r][t].to_bits(), exp_source[r][t].to_bits());
-                }
-                for t in count..16 {
-                    assert_eq!(got_pinned[r][t].to_bits(), 0.0_f32.to_bits());
-                    assert_eq!(got_source[r][t].to_bits(), 0.0_f32.to_bits());
-                }
+fn ptq1_prepare_prefill_packing_zero_ulp_parity() -> Result<(), &'static str> {
+    let Some(ptq1) = Ptq1Dotprod::detect() else {
+        return Ok(());
+    };
+    let block_count = 9_usize;
+    let q8_len = block_count * 4;
+    let (rows, acts) = make_ptq1_fixture(block_count, 83);
+    let row_refs: [&[u8]; 8] = std::array::from_fn(|r| rows[r].as_slice());
+    let refs: Vec<&[Q8ActivationBlock]> = acts.iter().map(Vec::as_slice).collect();
+    let mut panels: Vec<Ptq1PinnedI8mmPairBlock> = Vec::new();
+    for count in [1, 2, 7, 8, 9, 15, 16] {
+        let active = &refs[..count];
+        let packed = ptq1
+            .prepare_prefill_packing(active, &mut panels)
+            .ok_or("PTQ1 prepare_prefill_packing must succeed")?;
+        let got_pinned = packed
+            .dot_rows::<16, true>(row_refs)
+            .ok_or("PTQ1 pinned dot_rows must succeed")?;
+        let got_source = packed
+            .dot_rows::<16, false>(row_refs)
+            .ok_or("PTQ1 source dot_rows must succeed")?;
+        let ref_tile = ptq1
+            .prepare_prefill(active, None)
+            .ok_or("PTQ1 reference prepare_prefill must succeed")?;
+        let exp_source = ref_tile
+            .dot_rows::<16, false>(row_refs)
+            .ok_or("PTQ1 reference source dot_rows must succeed")?;
+        for r in 0..8 {
+            for (t, tok) in active.iter().enumerate() {
+                let expected = scalar_ptq1_pinned_row(row_refs[r], tok).ok_or("scalar finite")?;
+                assert_eq!(got_pinned[r][t].to_bits(), expected.to_bits());
+                assert_eq!(got_source[r][t].to_bits(), exp_source[r][t].to_bits());
             }
-            if ptq1.has_i8mm() && count >= 2 {
-                assert_eq!(panels.len(), (count / 2) * q8_len);
-            } else {
-                assert!(panels.is_empty());
+            for t in count..16 {
+                assert_eq!(got_pinned[r][t].to_bits(), 0.0_f32.to_bits());
+                assert_eq!(got_source[r][t].to_bits(), 0.0_f32.to_bits());
             }
         }
-        let saved = panels.len();
-        let bad_tok = vec![
-            Q8ActivationBlock {
-                scale: f32::INFINITY,
-                values: [0; 32],
-            };
-            q8_len
-        ];
-        assert!(
-            ptq1.prepare_prefill_packing(&[refs[0], bad_tok.as_slice()], &mut panels)
-                .is_none()
-        );
-        assert_eq!(panels.len(), saved);
+        if ptq1.has_i8mm() && count >= 2 {
+            assert_eq!(panels.len(), (count / 2) * q8_len);
+        } else {
+            assert!(panels.is_empty());
+        }
     }
+    let saved = panels.len();
+    let bad_tok = vec![
+        Q8ActivationBlock {
+            scale: f32::INFINITY,
+            values: [0; 32],
+        };
+        q8_len
+    ];
+    assert!(
+        ptq1.prepare_prefill_packing(&[refs[0], bad_tok.as_slice()], &mut panels)
+            .is_none()
+    );
+    assert_eq!(panels.len(), saved);
+    Ok(())
+}
 
-    if let Some(q8) = Q8Dotprod::detect() {
-        let block_count = 17_usize;
-        let rows: [Vec<u8>; 8] = std::array::from_fn(|r| {
-            let mut row = vec![0_u8; block_count * 34];
-            for blk in 0..block_count {
-                let off = blk * 34;
-                let s = 0x3800_u16.to_le_bytes();
-                row[off] = s[0];
-                row[off + 1] = s[1];
-                for i in 0..32 {
-                    let val = i8::from_ne_bytes([
-                        u8::try_from((r * 13 + blk * 7 + i * 5) % 9).unwrap_or(0)
-                    ]) - 4;
-                    row[off + 2 + i] = val.to_ne_bytes()[0];
-                }
-            }
-            row
-        });
-        let acts: Vec<Vec<Q8ActivationBlock>> = (0..16_usize)
-            .map(|t| {
-                (0..block_count)
-                    .map(|blk| Q8ActivationBlock {
-                        scale: if t == 0 { -0.0 } else { 0.25 },
-                        values: std::array::from_fn(|i| {
-                            i8::from_ne_bytes([
-                                u8::try_from((t * 11 + blk * 3 + i * 7) % 11).unwrap_or(0)
-                            ]) - 5
-                        }),
-                    })
-                    .collect()
-            })
-            .collect();
-        let row_refs: [&[u8]; 8] = std::array::from_fn(|r| rows[r].as_slice());
-        let refs: Vec<&[Q8ActivationBlock]> = acts.iter().map(Vec::as_slice).collect();
-        let mut panels: Vec<Q8I8mmPairBlock> = Vec::new();
-        for count in [1, 2, 7, 8, 9, 15, 16] {
-            let active = &refs[..count];
-            let packed = q8
-                .prepare_prefill_packing(active, &mut panels)
-                .ok_or("Q8 prepare_prefill_packing must succeed")?;
-            let got = packed
-                .dot_rows::<16>(row_refs)
-                .ok_or("Q8 dot_rows must succeed")?;
-            for r in 0..8 {
-                for (t, tok) in active.iter().enumerate() {
-                    let expected = scalar_q8_row(row_refs[r], tok).ok_or("scalar finite")?;
-                    assert_eq!(got[r][t].to_bits(), expected.to_bits());
-                }
-                for t in count..16 {
-                    assert_eq!(got[r][t].to_bits(), 0.0_f32.to_bits());
-                }
-            }
-            if q8.has_i8mm() && count >= 2 {
-                assert_eq!(panels.len(), (count / 2) * block_count);
-            } else {
-                assert!(panels.is_empty());
+#[test]
+fn q8_prepare_prefill_packing_zero_ulp_parity() -> Result<(), &'static str> {
+    let Some(q8) = Q8Dotprod::detect() else {
+        return Ok(());
+    };
+    let block_count = 17_usize;
+    let rows: [Vec<u8>; 8] = std::array::from_fn(|r| {
+        let mut row = vec![0_u8; block_count * 34];
+        for blk in 0..block_count {
+            let off = blk * 34;
+            let s = 0x3800_u16.to_le_bytes();
+            row[off] = s[0];
+            row[off + 1] = s[1];
+            for i in 0..32 {
+                let val =
+                    i8::from_ne_bytes([u8::try_from((r * 13 + blk * 7 + i * 5) % 9).unwrap_or(0)])
+                        - 4;
+                row[off + 2 + i] = val.to_ne_bytes()[0];
             }
         }
-        let saved = panels.len();
-        let bad_tok = vec![
-            Q8ActivationBlock {
-                scale: f32::NAN,
-                values: [0; 32],
-            };
-            block_count
-        ];
-        assert!(
-            q8.prepare_prefill_packing(&[refs[0], bad_tok.as_slice()], &mut panels)
-                .is_none()
-        );
-        assert_eq!(panels.len(), saved);
+        row
+    });
+    let acts: Vec<Vec<Q8ActivationBlock>> = (0..16_usize)
+        .map(|t| {
+            (0..block_count)
+                .map(|blk| Q8ActivationBlock {
+                    scale: if t == 0 { -0.0 } else { 0.25 },
+                    values: std::array::from_fn(|i| {
+                        i8::from_ne_bytes([
+                            u8::try_from((t * 11 + blk * 3 + i * 7) % 11).unwrap_or(0)
+                        ]) - 5
+                    }),
+                })
+                .collect()
+        })
+        .collect();
+    let row_refs: [&[u8]; 8] = std::array::from_fn(|r| rows[r].as_slice());
+    let refs: Vec<&[Q8ActivationBlock]> = acts.iter().map(Vec::as_slice).collect();
+    let mut panels: Vec<Q8I8mmPairBlock> = Vec::new();
+    for count in [1, 2, 7, 8, 9, 15, 16] {
+        let active = &refs[..count];
+        let packed = q8
+            .prepare_prefill_packing(active, &mut panels)
+            .ok_or("Q8 prepare_prefill_packing must succeed")?;
+        let got = packed
+            .dot_rows::<16>(row_refs)
+            .ok_or("Q8 dot_rows must succeed")?;
+        for r in 0..8 {
+            for (t, tok) in active.iter().enumerate() {
+                let expected = scalar_q8_row(row_refs[r], tok).ok_or("scalar finite")?;
+                assert_eq!(got[r][t].to_bits(), expected.to_bits());
+            }
+            for &val in &got[r][count..] {
+                assert_eq!(val.to_bits(), 0.0_f32.to_bits());
+            }
+        }
+        if q8.has_i8mm() && count >= 2 {
+            assert_eq!(panels.len(), (count / 2) * block_count);
+        } else {
+            assert!(panels.is_empty());
+        }
     }
+    let saved = panels.len();
+    let bad_tok = vec![
+        Q8ActivationBlock {
+            scale: f32::NAN,
+            values: [0; 32],
+        };
+        block_count
+    ];
+    assert!(
+        q8.prepare_prefill_packing(&[refs[0], bad_tok.as_slice()], &mut panels)
+            .is_none()
+    );
+    assert_eq!(panels.len(), saved);
     Ok(())
 }
 

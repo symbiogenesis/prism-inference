@@ -997,6 +997,10 @@ mod tests {
         insert("post_attention_norm.weight", &[emb], vec![1.0; emb]);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Synthetic test builder populates all trunk and blk.64 MTP tensors explicitly."
+    )]
     fn base_model_with_mtp(
         emb: usize,
         ffn: usize,
@@ -1158,6 +1162,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Covers absent, partial, invalid-norm, F32, Q4_0, and PQ2 MTP loading paths in one fixture test."
+    )]
     fn loads_f32_q4_0_and_pq2_mtp_blocks_and_handles_absent_and_partial() -> Result<()> {
         // Absent MTP tensors keep mtp_draft() == None and block_count untouched (trunk has 1 layer).
         let absent = Qwen35::new(base_model_with_mtp(4, 4, 2, 1, 4, 6, false), 16)?;

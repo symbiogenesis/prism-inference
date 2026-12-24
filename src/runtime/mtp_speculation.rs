@@ -10,9 +10,9 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    Arc, Cancellation, Completion, Decoder, Finish, FiniteLogits, Generation, MediaSpan, Prefill,
-    PromptEndCapture, Result, Runtime, Sampler, Snapshot, SpeculativeStats, VerifiedRound,
-    check_deadline, invalid,
+    Arc, Cancellation, CleanState, Completion, Decoder, Finish, FiniteLogits, Generation,
+    MediaSpan, Prefill, PromptEndCapture, Result, Runtime, Sampler, Snapshot, SpeculativeStats,
+    VerifiedRound, check_deadline, invalid,
 };
 use crate::graph::{MtpDraftBlock, MtpDraftCheckpoint, Qwen35};
 use crate::speculative::{
@@ -159,7 +159,7 @@ impl Runtime<Qwen35> {
         match result {
             Ok((completion, stats, snapshot)) => {
                 self.commit_prompt_end(prompt_end);
-                self.commit_reusable_snapshot(snapshot);
+                self.commit_reusable_snapshot_as_clean(snapshot);
                 self.recycle_snapshot(rollback);
                 Ok((completion, stats))
             }
@@ -173,6 +173,7 @@ impl Runtime<Qwen35> {
                     ..
                 } = rollback;
                 let already_faulted = self.faulted;
+                self.clean_state = CleanState::Dirty;
                 let restored = if already_faulted {
                     Ok(())
                 } else {
@@ -188,7 +189,7 @@ impl Runtime<Qwen35> {
                 if !already_faulted {
                     self.faulted = false;
                 }
-                self.recycle_checkpoint(state);
+                self.recycle_arc_checkpoint(state);
                 self.recycle_logits(previous_logits);
                 self.recycle_optional_snapshot(prompt_end);
                 Err(error)
@@ -486,6 +487,7 @@ impl Runtime<Qwen35> {
 
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "Folded verification updates carried replay tape, batch rows, stats, and emission."
     )]
     fn verify_mtp_folded(
@@ -505,6 +507,7 @@ impl Runtime<Qwen35> {
         self.populate_mtp_batch_rows(batch_rows, block_len)?;
         check()?;
         let eval_res = (|| {
+            self.clean_state = CleanState::Dirty;
             self.decoder.evaluate_verification_block_folded(
                 carried_tokens,
                 block_tokens,
@@ -635,6 +638,7 @@ impl Runtime<Qwen35> {
         self.populate_mtp_batch_rows(batch_rows, block_len)?;
         let eval_res = (|| {
             check()?;
+            self.clean_state = CleanState::Dirty;
             self.decoder
                 .evaluate_batch_into(block_tokens, batch_rows, check)?;
             check()?;
@@ -657,6 +661,7 @@ impl Runtime<Qwen35> {
             let stopped = options.stop_tokens.contains(&target);
             if stopped || target != candidate {
                 self.recycle_mtp_batch_rows(batch_rows);
+                self.clean_state = CleanState::Dirty;
                 self.decoder.restore(&round_cp)?;
                 self.recycle_checkpoint(round_cp);
                 self.recycle_logits(round_logits);
@@ -916,6 +921,10 @@ mod tests {
     /// When `clone_trunk_to_mtp` is true, MTP's attention/FFN weights match the
     /// full-attention layer and `eh_proj` emphasizes `h` (so drafts frequently match
     /// target tokens cleanly); when false, perturbed weights force mismatches.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Synthetic test builder populates all hybrid trunk and blk.2 MTP tensors explicitly."
+    )]
     fn synthetic_hybrid_mtp_model(clone_trunk_to_mtp: bool, perturb_seed: usize) -> Model {
         let emb = 4_usize;
         let ffn = 4_usize;
@@ -1357,12 +1366,12 @@ mod tests {
 
         // Explicitly force 0-acceptance on a single round (target=4, MTP drafts=2).
         let mut model = always_accept_mtp_model(4);
-        const EMB: usize = 4;
+        let emb: usize = 4;
         let vocab = 6_usize;
         // Invert shared_head_norm sign so MTP drafts 0 instead of 4.
         model.tensors.insert(
             "blk.2.nextn.shared_head_norm.weight".to_owned(),
-            f32_tensor("blk.2.nextn.shared_head_norm.weight", &[EMB], &[-1.0; EMB]),
+            f32_tensor("blk.2.nextn.shared_head_norm.weight", &[emb], &[-1.0; 4]),
         );
         let mut rt = make_runtime(model, true)?;
         let mut out = Vec::new();
@@ -1433,7 +1442,7 @@ mod tests {
             assert_eq!(mtp_out, serial_out);
             assert_eq!(mtp_completion, serial_completion);
             assert_eq!(mtp_completion.finish, Finish::Stop);
-            assert!(mtp_out.is_empty());
+            assert_eq!(mtp_out.len(), 0);
 
             // Stop token appearing mid-stream in synthetic model.
             let mut serial_rt2 = make_runtime(synthetic_hybrid_mtp_model(true, 0), false)?;
@@ -1533,6 +1542,7 @@ mod tests {
             },
         )?;
         assert_eq!(first_cmp.generated_tokens, 4);
+        assert_eq!(first_out.len(), 4);
         let tokens_before = rt.tokens.clone();
         let mtp_pos_before = rt.decoder.mtp_draft().map(MtpDraftBlock::position);
         let logits_before = rt.logits.clone();

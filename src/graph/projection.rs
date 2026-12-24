@@ -608,6 +608,7 @@ mod tests {
             kv_cache_policy: super::super::KvCachePolicy::F16,
             narrow_last_layer: false,
             tiled_prefill: None,
+            mtp_draft: None,
             projection_executor: None,
         })
     }

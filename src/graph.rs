@@ -66,6 +66,8 @@ mod projection;
 pub use projection::{ProjectedCheckpoint, ProjectedQwen35};
 mod prefill;
 pub use prefill::TiledPrefillStatistics;
+mod mtp;
+pub use mtp::{MtpDraftBlock, MtpDraftCheckpoint};
 #[cfg(test)]
 #[path = "graph/attention_preparation_tests.rs"]
 mod attention_preparation_tests;
@@ -2952,6 +2954,7 @@ pub struct Qwen35 {
     kv_cache_policy: KvCachePolicy,
     narrow_last_layer: bool,
     tiled_prefill: Option<prefill::TiledPrefill>,
+    mtp_draft: Option<MtpDraftBlock>,
     projection_executor: Option<Box<dyn crate::kernels::Pq2ProjectionExecutor + Send>>,
 }
 
@@ -4676,6 +4679,20 @@ impl Qwen35 {
                 down,
             });
         }
+        let mtp_draft = if mtp == 1 {
+            MtpDraftBlock::try_load(
+                &model,
+                &geometry,
+                layer_count,
+                context_limit,
+                vocabulary,
+                arithmetic,
+                backend,
+                &mut trellis_consumed,
+            )?
+        } else {
+            None
+        };
         reject_unconsumed_tensors(&model, &layers, block_count, mtp, &trellis_consumed)?;
         let mut state = capacity(layer_count)?;
         for layer in &layers {
@@ -4799,8 +4816,88 @@ impl Qwen35 {
             kv_cache_policy,
             narrow_last_layer: layer_count >= 4,
             tiled_prefill: None,
+            mtp_draft,
             projection_executor: None,
         })
+    }
+
+    /// Returns the attached single-layer MTP draft block, when present in the GGUF.
+    #[must_use]
+    pub const fn mtp_draft(&self) -> Option<&MtpDraftBlock> {
+        self.mtp_draft.as_ref()
+    }
+
+    /// Returns a mutable reference to the attached single-layer MTP draft block.
+    pub const fn mtp_draft_mut(&mut self) -> Option<&mut MtpDraftBlock> {
+        self.mtp_draft.as_mut()
+    }
+
+    /// Execute one single-layer MTP draft step reusing the trunk's shared embedding and head.
+    ///
+    /// # Errors
+    /// Rejects missing MTP draft blocks, invalid tokens/shapes, nonfinite values, or exhausted KV.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep explicit token, pre-head hidden state, RoPE position, and output buffers."
+    )]
+    pub fn step_mtp_draft_into(
+        &mut self,
+        token_id: u32,
+        pre_head_hidden: &[f32],
+        rope_position: usize,
+        out_hidden: &mut Vec<f32>,
+        out_logits: Option<&mut Vec<f32>>,
+    ) -> Result<()> {
+        let Some(mtp) = self.mtp_draft.as_mut() else {
+            return Err(invalid("decoder has no attached MTP draft block"));
+        };
+        mtp.step_into(
+            &self.embedding,
+            &self.output,
+            &self.transforms,
+            token_id,
+            pre_head_hidden,
+            rope_position,
+            out_hidden,
+            out_logits,
+        )
+    }
+
+    /// Chain up to `max_draft` greedy MTP draft tokens starting at `(first_token_id, first_pre_head_hidden)`.
+    ///
+    /// Stops early if a token in `stop_tokens` is drafted (including it in `out_tokens`).
+    ///
+    /// # Errors
+    /// Rejects missing MTP draft blocks, invalid inputs, nonfinite values, or exhausted KV.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep explicit draft start state, stop tokens, and reusable output buffers."
+    )]
+    pub fn draft_mtp_chain_into(
+        &mut self,
+        first_token_id: u32,
+        first_pre_head_hidden: &[f32],
+        start_rope_position: usize,
+        max_draft: usize,
+        stop_tokens: &[u32],
+        out_tokens: &mut Vec<u32>,
+        out_last_hidden: &mut Vec<f32>,
+    ) -> Result<()> {
+        let Some(mtp) = self.mtp_draft.as_mut() else {
+            return Err(invalid("decoder has no attached MTP draft block"));
+        };
+        mtp.draft_chain_into(
+            &self.embedding,
+            &self.output,
+            &self.transforms,
+            first_token_id,
+            first_pre_head_hidden,
+            start_rope_position,
+            max_draft,
+            stop_tokens,
+            out_tokens,
+            out_last_hidden,
+        )
     }
 
     /// Returns the configured packed-matrix kernel request.
@@ -4897,6 +4994,9 @@ impl Qwen35 {
             .projection
             .matvec
             .set_row_parallelism(parallelism);
+        if let Some(mtp) = &mut self.mtp_draft {
+            mtp.set_row_parallelism(self.workspace.projection.matvec.clone_row_parallelism());
+        }
         if let Some(tile) = &mut self.tiled_prefill {
             tile.set_row_parallelism(
                 self.workspace

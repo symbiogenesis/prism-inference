@@ -163,11 +163,39 @@ pub struct MultimodalChunk<'a> {
 }
 
 struct Snapshot<S> {
-    state: S,
+    state: Arc<S>,
     tokens: Vec<u32>,
     media_spans: Vec<MediaSpan>,
     logits: Arc<Vec<f32>>,
     bytes: usize,
+}
+
+enum CleanState<S> {
+    Dirty,
+    Empty,
+    Snapshot(Arc<S>),
+}
+
+enum RollbackHandle<S> {
+    Empty,
+    Shared(Snapshot<S>),
+    Owned(Snapshot<S>),
+}
+
+impl<S> RollbackHandle<S> {
+    fn extra_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Shared(snapshot) => {
+                if Arc::strong_count(&snapshot.state) > 1 {
+                    0
+                } else {
+                    snapshot.bytes
+                }
+            }
+            Self::Owned(snapshot) => snapshot.bytes,
+        }
+    }
 }
 
 struct PromptEndCapture<'a, S> {
@@ -360,6 +388,7 @@ pub struct Runtime<D: Decoder> {
     // Empty means invalid; a valid decoder vocabulary is always nonempty.
     // Captures/restores share immutable output. Mutation detaches without copying.
     logits: Arc<Vec<f32>>,
+    clean_state: CleanState<D::Checkpoint>,
     checkpoints: Vec<Snapshot<D::Checkpoint>>,
     checkpoint_meta: [CheckpointUtility; MAX_REUSABLE_CHECKPOINTS],
     cache_epoch: u64,
@@ -589,6 +618,7 @@ impl Runtime<crate::graph::Qwen35> {
             }
         };
         self.faulted = true;
+        self.clean_state = CleanState::Dirty;
         self.decoder.reset_with_stacked_adapters(
             normalized_mr,
             &normalized_extras,
@@ -605,6 +635,7 @@ impl Runtime<crate::graph::Qwen35> {
         self.tokens.clear();
         self.media_spans.clear();
         mutable_logits(&mut self.logits).clear();
+        self.clean_state = CleanState::Empty;
         self.faulted = false;
         Ok(())
     }
@@ -677,6 +708,7 @@ impl<D: Decoder> Runtime<D> {
             tokens,
             media_spans: Vec::new(),
             logits: Arc::new(Vec::new()),
+            clean_state: CleanState::Empty,
             checkpoints,
             checkpoint_meta: [CheckpointUtility::default(); MAX_REUSABLE_CHECKPOINTS],
             cache_epoch: 0,
@@ -729,7 +761,8 @@ impl<D: Decoder> Runtime<D> {
     }
 
     #[cfg(feature = "cli")]
-    pub(crate) const fn decoder_mut(&mut self) -> &mut D {
+    pub(crate) fn decoder_mut(&mut self) -> &mut D {
+        self.clean_state = CleanState::Dirty;
         &mut self.decoder
     }
 
@@ -757,7 +790,9 @@ impl<D: Decoder> Runtime<D> {
         self.retain_prompt_end = retain;
         if !retain {
             let previous = self.prompt_end_checkpoint.take();
-            self.recycle_optional_snapshot(previous);
+            if let Some(snapshot) = previous {
+                self.recycle_snapshot(snapshot);
+            }
         }
     }
 
@@ -873,6 +908,7 @@ impl<D: Decoder> Runtime<D> {
     /// backend state remains unavailable until a subsequent reset succeeds.
     pub fn reset(&mut self) -> Result<()> {
         self.faulted = true;
+        self.clean_state = CleanState::Dirty;
         self.decoder.reset()?;
         while let Some(snapshot) = self.checkpoints.pop() {
             self.recycle_snapshot(snapshot);
@@ -888,6 +924,7 @@ impl<D: Decoder> Runtime<D> {
         self.tokens.clear();
         self.media_spans.clear();
         mutable_logits(&mut self.logits).clear();
+        self.clean_state = CleanState::Empty;
         self.faulted = false;
         Ok(())
     }
@@ -1555,25 +1592,140 @@ impl<D: Decoder> Runtime<D> {
         result
     }
 
-    fn restore_rollback_snapshot(&mut self, rollback: Snapshot<D::Checkpoint>) -> Result<()> {
-        let Snapshot {
-            state,
-            tokens,
-            media_spans,
-            logits,
-            ..
-        } = rollback;
-        let restored = self.decoder.restore(&state);
-        // History describes the committed request even if backend
-        // recovery fails and admission remains closed.
-        self.tokens = tokens;
-        self.media_spans = media_spans;
-        let previous_logits = std::mem::replace(&mut self.logits, logits);
-        restored?;
+    fn capture_rollback_handle(
+        &mut self,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+    ) -> Result<RollbackHandle<D::Checkpoint>> {
+        match &self.clean_state {
+            CleanState::Empty
+                if self.tokens.is_empty()
+                    && self.media_spans.is_empty()
+                    && self.logits.is_empty() =>
+            {
+                Ok(RollbackHandle::Empty)
+            }
+            CleanState::Snapshot(state) if Arc::strong_count(state) > 1 => {
+                let bytes = self.snapshot_bytes()?;
+                let tokens = try_copy_slice(&self.tokens)?;
+                let media_spans = try_copy_slice(&self.media_spans)?;
+                let logits = if self.logits.is_empty() {
+                    Arc::new(Vec::new())
+                } else {
+                    Arc::clone(&self.logits)
+                };
+                Ok(RollbackHandle::Shared(Snapshot {
+                    state: Arc::clone(state),
+                    tokens,
+                    media_spans,
+                    logits,
+                    bytes,
+                }))
+            }
+            _ => Ok(RollbackHandle::Owned(self.capture_transient(0, check)?)),
+        }
+    }
+
+    fn recycle_rollback_handle(&mut self, rollback: RollbackHandle<D::Checkpoint>) {
+        if let RollbackHandle::Owned(snapshot) = rollback {
+            self.recycle_snapshot(snapshot);
+        }
+    }
+
+    fn restore_rollback_handle_inner(
+        &mut self,
+        rollback: RollbackHandle<D::Checkpoint>,
+    ) -> Result<()> {
+        match rollback {
+            RollbackHandle::Empty => {
+                self.clean_state = CleanState::Dirty;
+                let restored = self.decoder.reset();
+                self.tokens.clear();
+                self.media_spans.clear();
+                mutable_logits(&mut self.logits).clear();
+                restored?;
+                self.clean_state = CleanState::Empty;
+                Ok(())
+            }
+            RollbackHandle::Shared(snapshot) => {
+                self.clean_state = CleanState::Dirty;
+                let Snapshot {
+                    state,
+                    tokens,
+                    media_spans,
+                    logits,
+                    ..
+                } = snapshot;
+                let restored = self.decoder.restore(&state);
+                self.tokens = tokens;
+                self.media_spans = media_spans;
+                let previous_logits = std::mem::replace(&mut self.logits, logits);
+                restored?;
+                self.clean_state = CleanState::Snapshot(state);
+                self.recycle_logits(previous_logits);
+                Ok(())
+            }
+            RollbackHandle::Owned(snapshot) => {
+                self.clean_state = CleanState::Dirty;
+                let Snapshot {
+                    state,
+                    tokens,
+                    media_spans,
+                    logits,
+                    ..
+                } = snapshot;
+                let restored = self.decoder.restore(&state);
+                // History describes the committed request even if backend
+                // recovery fails and admission remains closed.
+                self.tokens = tokens;
+                self.media_spans = media_spans;
+                let previous_logits = std::mem::replace(&mut self.logits, logits);
+                restored?;
+                self.recycle_arc_checkpoint(state);
+                self.recycle_logits(previous_logits);
+                Ok(())
+            }
+        }
+    }
+
+    fn restore_rollback_handle(&mut self, rollback: RollbackHandle<D::Checkpoint>) -> Result<()> {
+        self.restore_rollback_handle_inner(rollback)?;
         self.faulted = false;
-        self.recycle_checkpoint(state);
-        self.recycle_logits(previous_logits);
         Ok(())
+    }
+
+    fn apply_rollback_history(&mut self, rollback: RollbackHandle<D::Checkpoint>) {
+        self.clean_state = CleanState::Dirty;
+        match rollback {
+            RollbackHandle::Empty => {
+                self.tokens.clear();
+                self.media_spans.clear();
+                mutable_logits(&mut self.logits).clear();
+            }
+            RollbackHandle::Shared(snapshot) => {
+                self.tokens = snapshot.tokens;
+                self.media_spans = snapshot.media_spans;
+                let previous_logits = std::mem::replace(&mut self.logits, snapshot.logits);
+                self.recycle_logits(previous_logits);
+            }
+            RollbackHandle::Owned(snapshot) => {
+                let Snapshot {
+                    state,
+                    tokens,
+                    media_spans,
+                    logits,
+                    ..
+                } = snapshot;
+                self.tokens = tokens;
+                self.media_spans = media_spans;
+                let previous_logits = std::mem::replace(&mut self.logits, logits);
+                self.recycle_arc_checkpoint(state);
+                self.recycle_logits(previous_logits);
+            }
+        }
+    }
+
+    fn restore_rollback_snapshot(&mut self, rollback: Snapshot<D::Checkpoint>) -> Result<()> {
+        self.restore_rollback_handle(RollbackHandle::Owned(rollback))
     }
 
     fn generate_transaction(
@@ -1602,8 +1754,9 @@ impl<D: Decoder> Runtime<D> {
             &mut effects.timings,
             GenerationPhase::RollbackSnapshot,
             0,
-            || self.capture_transient(0, check),
+            || self.capture_rollback_handle(check),
         )?;
+        let rollback_bytes = rollback.extra_bytes();
         let mut prompt_end = None;
         let mut boundary_snapshot = None;
         let mut periodic_snapshots = Vec::new();
@@ -1611,11 +1764,11 @@ impl<D: Decoder> Runtime<D> {
         let result = (|| {
             check()?;
             let mut prompt_end_capture = PromptEndCapture {
-                reserved: rollback.bytes,
+                reserved: rollback_bytes,
                 slot: &mut prompt_end,
             };
             let mut boundary_capture = BoundaryCapture {
-                reserved: rollback.bytes,
+                reserved: rollback_bytes,
                 boundary: None,
                 hits: 1,
                 slot: &mut boundary_snapshot,
@@ -1639,7 +1792,7 @@ impl<D: Decoder> Runtime<D> {
                 None
             } else {
                 let snapshot_reserved = rollback
-                    .bytes
+                    .extra_bytes()
                     .saturating_add(prompt_end.as_ref().map_or(0, |s| s.bytes))
                     .saturating_add(boundary_snapshot.as_ref().map_or(0, |s| s.bytes))
                     .saturating_add(periodic_snapshots.iter().map(|s| s.bytes).sum());
@@ -1664,8 +1817,8 @@ impl<D: Decoder> Runtime<D> {
                 for periodic in periodic_snapshots {
                     self.commit_reusable_snapshot(Some(periodic));
                 }
-                self.commit_reusable_snapshot(snapshot);
-                self.recycle_snapshot(rollback);
+                self.commit_reusable_snapshot_as_clean(snapshot);
+                self.recycle_rollback_handle(rollback);
                 Ok(completion)
             }
             Err(error) => {
@@ -1679,7 +1832,7 @@ impl<D: Decoder> Runtime<D> {
                     &mut effects.timings,
                     GenerationPhase::RollbackRestore,
                     0,
-                    || self.restore_rollback_snapshot(rollback),
+                    || self.restore_rollback_handle(rollback),
                 )?;
                 Err(error)
             }
@@ -1772,7 +1925,7 @@ impl<D: Decoder> Runtime<D> {
         } else {
             Arc::clone(&self.logits)
         };
-        let state = self.capture_decoder_checkpoint(check)?;
+        let state = Arc::new(self.capture_decoder_checkpoint(check)?);
         Ok(Snapshot {
             state,
             tokens,
@@ -1946,35 +2099,59 @@ impl<D: Decoder> Runtime<D> {
         self.commit_reusable_snapshot_with_hits(snapshot, 0);
     }
 
+    fn commit_reusable_snapshot_as_clean(&mut self, snapshot: Option<Snapshot<D::Checkpoint>>) {
+        if let Some(state) = self.commit_reusable_snapshot_returning(snapshot, 0) {
+            self.clean_state = CleanState::Snapshot(state);
+        }
+    }
+
     fn commit_reusable_snapshot_with_hits(
         &mut self,
         snapshot: Option<Snapshot<D::Checkpoint>>,
         initial_hits: u64,
     ) {
-        if let Some(snapshot) = snapshot {
-            // Count pressure alone must not discard a usable prefix
-            // when its optional replacement could not be captured.
-            if self.checkpoints.len() == self.limits.checkpoints {
-                let evicted = self.evict_checkpoint_victim();
-                self.recycle_snapshot(evicted);
-            }
-            let slot = self.checkpoints.len();
-            let epoch = self.next_cache_epoch();
-            let priority = self
-                .cache_aging_floor
-                .saturating_add(Self::marconi_base_utility(
-                    snapshot.tokens.len(),
-                    snapshot.bytes,
-                    initial_hits,
-                ));
-            self.checkpoints.push(snapshot);
-            if slot < MAX_REUSABLE_CHECKPOINTS {
-                self.checkpoint_meta[slot] = CheckpointUtility {
-                    last_used_epoch: epoch,
-                    reuse_hits: initial_hits,
-                    priority,
-                };
-            }
+        let _ = self.commit_reusable_snapshot_returning(snapshot, initial_hits);
+    }
+
+    fn commit_reusable_snapshot_returning(
+        &mut self,
+        snapshot: Option<Snapshot<D::Checkpoint>>,
+        initial_hits: u64,
+    ) -> Option<Arc<D::Checkpoint>> {
+        let snapshot = snapshot?;
+        // Count pressure alone must not discard a usable prefix
+        // when its optional replacement could not be captured.
+        if self.checkpoints.len() == self.limits.checkpoints {
+            let evicted = self.evict_checkpoint_victim();
+            self.recycle_snapshot(evicted);
+        }
+        let slot = self.checkpoints.len();
+        let epoch = self.next_cache_epoch();
+        let priority = self
+            .cache_aging_floor
+            .saturating_add(Self::marconi_base_utility(
+                snapshot.tokens.len(),
+                snapshot.bytes,
+                initial_hits,
+            ));
+        let state = Arc::clone(&snapshot.state);
+        self.checkpoints.push(snapshot);
+        if slot < MAX_REUSABLE_CHECKPOINTS {
+            self.checkpoint_meta[slot] = CheckpointUtility {
+                last_used_epoch: epoch,
+                reuse_hits: initial_hits,
+                priority,
+            };
+        }
+        Some(state)
+    }
+
+    fn recycle_arc_checkpoint(&mut self, state: Arc<D::Checkpoint>) {
+        if matches!(&self.clean_state, CleanState::Snapshot(clean) if Arc::ptr_eq(clean, &state)) {
+            self.clean_state = CleanState::Dirty;
+        }
+        if let Ok(owned) = Arc::try_unwrap(state) {
+            self.recycle_checkpoint(owned);
         }
     }
 
@@ -2016,7 +2193,7 @@ impl<D: Decoder> Runtime<D> {
     }
 
     fn recycle_snapshot(&mut self, snapshot: Snapshot<D::Checkpoint>) {
-        self.recycle_checkpoint(snapshot.state);
+        self.recycle_arc_checkpoint(snapshot.state);
         self.recycle_logits(snapshot.logits);
     }
 
@@ -2098,6 +2275,7 @@ impl<D: Decoder> Runtime<D> {
         }) else {
             return Ok(());
         };
+        let state = Arc::clone(&snapshot.state);
         let tokens_cap_before = self.tokens.capacity();
         self.tokens
             .try_reserve_exact(snapshot.tokens.len().saturating_sub(self.tokens.len()))?;
@@ -2108,13 +2286,22 @@ impl<D: Decoder> Runtime<D> {
                 .saturating_add(1);
         }
         check()?;
-        self.decoder.restore(&snapshot.state)?;
+        self.clean_state = CleanState::Dirty;
+        self.decoder.restore(&state)?;
         check()?;
+        let Some(snapshot) = (match snapshot_idx {
+            Some(index) => self.checkpoints.get(index),
+            None if from_prompt_end => self.prompt_end_checkpoint.as_ref(),
+            None => None,
+        }) else {
+            return Err(invalid("restored snapshot disappeared unexpectedly"));
+        };
         self.tokens.clear();
         self.tokens.extend_from_slice(&snapshot.tokens);
         self.media_spans.clear();
         self.media_spans.extend_from_slice(&snapshot.media_spans);
         let previous_logits = std::mem::replace(&mut self.logits, Arc::clone(&snapshot.logits));
+        self.clean_state = CleanState::Snapshot(state);
         self.recycle_logits(previous_logits);
         if let Some(index) = snapshot_idx {
             self.record_checkpoint_hit(index);
@@ -2284,11 +2471,13 @@ impl<D: Decoder> Runtime<D> {
             self.restore_prefix_snapshot(snapshot_idx, from_prompt_end, check)?;
         } else {
             check()?;
+            self.clean_state = CleanState::Dirty;
             self.decoder.reset()?;
             check()?;
             self.tokens.clear();
             self.media_spans.clear();
             mutable_logits(&mut self.logits).clear();
+            self.clean_state = CleanState::Empty;
             if !prompt.is_empty() {
                 self.prefix_cache_stats.misses = self.prefix_cache_stats.misses.saturating_add(1);
             }
@@ -2338,19 +2527,22 @@ impl<D: Decoder> Runtime<D> {
         if !reuse_row || output.len() != vocab_size {
             output.clear();
         }
-        let result = eval(&mut self.decoder, output)
-            .map(|logits| (logits.as_slice().as_ptr(), logits.as_slice().len()))
-            .and_then(|(pointer, length)| {
-                // A public custom decoder can return a checked view of other
-                // storage. Admit only a proof covering this complete output.
-                if length != vocab_size
-                    || length != output.len()
-                    || !std::ptr::eq(pointer, output.as_ptr())
-                {
-                    return Err(invalid("native decoder returned invalid logits"));
-                }
-                check()
-            });
+        let result = {
+            self.clean_state = CleanState::Dirty;
+            eval(&mut self.decoder, output)
+        }
+        .map(|logits| (logits.as_slice().as_ptr(), logits.as_slice().len()))
+        .and_then(|(pointer, length)| {
+            // A public custom decoder can return a checked view of other
+            // storage. Admit only a proof covering this complete output.
+            if length != vocab_size
+                || length != output.len()
+                || !std::ptr::eq(pointer, output.as_ptr())
+            {
+                return Err(invalid("native decoder returned invalid logits"));
+            }
+            check()
+        });
         self.reallocation_witness
             .record_logits(output_cap_before, output.capacity(), detached);
         if let Err(error) = result {
@@ -2380,6 +2572,7 @@ impl<D: Decoder> Runtime<D> {
         check()?;
         self.tokens.try_reserve(1)?;
         ranked.fill((u32::MAX, f32::NAN));
+        self.clean_state = CleanState::Dirty;
         self.decoder.evaluate_compact_top_k(token, ranked)?;
         let vocabulary = self.decoder.vocab_size();
         if ranked.iter().enumerate().any(|(index, &(id, value))| {
@@ -2433,6 +2626,7 @@ impl<D: Decoder> Runtime<D> {
         // prefix before advancing state without producing a new distribution.
         mutable_logits(&mut self.logits).clear();
         check()?;
+        self.clean_state = CleanState::Dirty;
         self.decoder.ingest_block(tokens, check)?;
         check()?;
         self.tokens.extend_from_slice(tokens);
@@ -2462,6 +2656,7 @@ impl<D: Decoder> Runtime<D> {
             let output_cap_before = output.capacity();
             output.clear();
             check()?;
+            self.clean_state = CleanState::Dirty;
             let result = self
                 .decoder
                 .evaluate_image_chunk(
@@ -2490,6 +2685,7 @@ impl<D: Decoder> Runtime<D> {
         } else {
             mutable_logits(&mut self.logits).clear();
             check()?;
+            self.clean_state = CleanState::Dirty;
             self.decoder.evaluate_image_chunk(
                 chunk.embeddings,
                 chunk.span.grid_width,
@@ -3088,7 +3284,7 @@ impl<D: Decoder> Runtime<D> {
                 let previous_logits = std::mem::replace(&mut self.logits, logits);
                 restored?;
                 self.faulted = false;
-                self.recycle_checkpoint(state);
+                self.recycle_arc_checkpoint(state);
                 self.recycle_logits(previous_logits);
                 Err(error)
             }
@@ -3248,7 +3444,8 @@ impl<D: Decoder> Runtime<D> {
         self.validate_request(prompt, options, prefill)?;
         validate_multimodal_chunks(prompt, chunks)?;
         check()?;
-        let rollback = self.capture_transient(0, check)?;
+        let rollback = self.capture_rollback_handle(check)?;
+        let rollback_bytes = rollback.extra_bytes();
         let mut prompt_end = None;
         let mut boundary_snapshot = None;
         let mut periodic_snapshots = Vec::new();
@@ -3256,11 +3453,11 @@ impl<D: Decoder> Runtime<D> {
         let result = (|| {
             check()?;
             let mut prompt_end_capture = PromptEndCapture {
-                reserved: rollback.bytes,
+                reserved: rollback_bytes,
                 slot: &mut prompt_end,
             };
             let mut boundary_capture = BoundaryCapture {
-                reserved: rollback.bytes,
+                reserved: rollback_bytes,
                 boundary: None,
                 hits: 1,
                 slot: &mut boundary_snapshot,
@@ -3283,7 +3480,7 @@ impl<D: Decoder> Runtime<D> {
                 None
             } else {
                 let snapshot_reserved = rollback
-                    .bytes
+                    .extra_bytes()
                     .saturating_add(prompt_end.as_ref().map_or(0, |s| s.bytes))
                     .saturating_add(boundary_snapshot.as_ref().map_or(0, |s| s.bytes))
                     .saturating_add(periodic_snapshots.iter().map(|s| s.bytes).sum());
@@ -3300,8 +3497,8 @@ impl<D: Decoder> Runtime<D> {
                 for periodic in periodic_snapshots {
                     self.commit_reusable_snapshot(Some(periodic));
                 }
-                self.commit_reusable_snapshot(snapshot);
-                self.recycle_snapshot(rollback);
+                self.commit_reusable_snapshot_as_clean(snapshot);
+                self.recycle_rollback_handle(rollback);
                 Ok((completion, stats))
             }
             Err(error) => {
@@ -3311,7 +3508,7 @@ impl<D: Decoder> Runtime<D> {
                 for periodic in periodic_snapshots {
                     self.recycle_snapshot(periodic);
                 }
-                self.restore_rollback_snapshot(rollback)?;
+                self.restore_rollback_handle(rollback)?;
                 Err(error)
             }
         }
@@ -3922,6 +4119,11 @@ mod deadline_tests {
             Operation::Evaluate(5),
         ] {
             let (mut runtime, clock) = seeded()?;
+            if operation == Operation::Checkpoint {
+                // Force dirty uncheckpointed state so transaction-start rollback
+                // captures a transient checkpoint and exercises expiry there.
+                runtime.clean_state = CleanState::Dirty;
+            }
             clock.expire_on.set(Some(operation));
             assert_timeout(runtime.generate_checked(
                 &[2, 3],
@@ -3952,13 +4154,11 @@ mod deadline_tests {
             &|| clock.check(),
             |_| Err(invalid("expired prefix restore must not emit")),
         ))?;
+        // Clean checkpoint state reuses the immutable snapshot handle without a
+        // redundant rollback Checkpoint capture before prefix restore.
         assert_eq!(
             *clock.operations.borrow(),
-            [
-                Operation::Checkpoint,
-                Operation::Restore,
-                Operation::Restore
-            ]
+            [Operation::Restore, Operation::Restore]
         );
         assert_eq!(runtime.tokens(), &[1, 1, 2, 4]);
         assert!(!runtime.is_faulted());
@@ -6245,6 +6445,359 @@ mod prefix_boundary_tests {
         rt_tight.set_checkpoint_every_tokens(Some(4))?;
         rt_tight.generate_with_prefill(&p1, &opts(1), prefill, &cancel, |_| Ok(()))?;
         assert!(rt_tight.retained_reusable_bytes()? <= one_snap_bytes * 2 + 128);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rollback_handle_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct RollbackCountingDecoder {
+        tokens: Vec<u32>,
+        checkpoint_calls: Rc<Cell<usize>>,
+        checkpoint_into_calls: Rc<Cell<usize>>,
+        reset_calls: Rc<Cell<usize>>,
+        restore_calls: Rc<Cell<usize>>,
+        vocab: usize,
+    }
+
+    impl RollbackCountingDecoder {
+        fn new(
+            checkpoint_calls: Rc<Cell<usize>>,
+            checkpoint_into_calls: Rc<Cell<usize>>,
+            reset_calls: Rc<Cell<usize>>,
+            restore_calls: Rc<Cell<usize>>,
+        ) -> Self {
+            Self {
+                tokens: Vec::new(),
+                checkpoint_calls,
+                checkpoint_into_calls,
+                reset_calls,
+                restore_calls,
+                vocab: 8,
+            }
+        }
+
+        fn fill_logits(tokens: &[u32], vocab: usize, output: &mut Vec<f32>) -> Result<()> {
+            output.clear();
+            output.try_reserve_exact(vocab)?;
+            output.resize(vocab, -1.0);
+            let last = tokens.last().copied().unwrap_or(0);
+            let next = usize::try_from((last + 1) % u32::try_from(vocab)?)?;
+            output[next] = 10.0;
+            Ok(())
+        }
+    }
+
+    impl Decoder for RollbackCountingDecoder {
+        type Checkpoint = Vec<u32>;
+
+        fn identity(&self) -> &'static str {
+            "rollback-counting-test/v1"
+        }
+
+        fn vocab_size(&self) -> usize {
+            self.vocab
+        }
+
+        fn checkpoint_bytes(&self) -> usize {
+            self.tokens.len() * size_of::<u32>()
+        }
+
+        fn reset(&mut self) -> Result<()> {
+            self.reset_calls.set(self.reset_calls.get() + 1);
+            self.tokens.clear();
+            Ok(())
+        }
+
+        fn evaluate(&mut self, token: u32) -> Result<Vec<f32>> {
+            let mut output = Vec::new();
+            self.evaluate_into(token, &mut output)?;
+            Ok(output)
+        }
+
+        fn evaluate_into(&mut self, token: u32, output: &mut Vec<f32>) -> Result<()> {
+            self.tokens.push(token);
+            Self::fill_logits(&self.tokens, self.vocab, output)
+        }
+
+        fn checkpoint(&self) -> Result<Self::Checkpoint> {
+            self.checkpoint_calls.set(self.checkpoint_calls.get() + 1);
+            Ok(self.tokens.clone())
+        }
+
+        fn checkpoint_into(&self, target: &mut Self::Checkpoint) -> Result<()> {
+            self.checkpoint_into_calls
+                .set(self.checkpoint_into_calls.get() + 1);
+            target.clear();
+            target.extend_from_slice(&self.tokens);
+            Ok(())
+        }
+
+        fn restore(&mut self, checkpoint: &Self::Checkpoint) -> Result<()> {
+            self.restore_calls.set(self.restore_calls.get() + 1);
+            self.tokens.clear();
+            self.tokens.extend_from_slice(checkpoint);
+            Ok(())
+        }
+    }
+
+    fn make_counting_runtime(
+        checkpoints: usize,
+        checkpoint_bytes: usize,
+    ) -> Result<(
+        Runtime<RollbackCountingDecoder>,
+        Rc<Cell<usize>>,
+        Rc<Cell<usize>>,
+        Rc<Cell<usize>>,
+        Rc<Cell<usize>>,
+    )> {
+        let cp = Rc::new(Cell::new(0));
+        let cp_into = Rc::new(Cell::new(0));
+        let resets = Rc::new(Cell::new(0));
+        let restores = Rc::new(Cell::new(0));
+        let decoder = RollbackCountingDecoder::new(
+            Rc::clone(&cp),
+            Rc::clone(&cp_into),
+            Rc::clone(&resets),
+            Rc::clone(&restores),
+        );
+        let rt = Runtime::new(
+            decoder,
+            Limits {
+                context_tokens: 32,
+                checkpoints,
+                checkpoint_bytes,
+            },
+        )?;
+        Ok((rt, cp, cp_into, resets, restores))
+    }
+
+    #[test]
+    fn empty_state_rollback_skips_checkpoint_copy_and_restores_bit_exact() -> Result<()> {
+        let (mut rt, cp, cp_into, resets, restores) = make_counting_runtime(2, 64 * 1_024)?;
+        let cp_before = cp.get() + cp_into.get();
+        let resets_before = resets.get();
+        let restores_before = restores.get();
+        let cancel = Cancellation::default();
+        let options = Generation {
+            max_tokens: 3,
+            stop_tokens: Vec::new(),
+        };
+        let mut emitted = 0_usize;
+        let err =
+            rt.generate_with_prefill(&[1, 2, 3], &options, Prefill::default(), &cancel, |_| {
+                emitted += 1;
+                if emitted == 2 {
+                    Err(invalid("mid-gen failure from empty"))
+                } else {
+                    Ok(())
+                }
+            });
+        assert!(err.is_err());
+        assert!(!rt.is_faulted());
+        assert_eq!(cp.get() + cp_into.get(), cp_before);
+        assert!(resets.get() >= resets_before + 1);
+        assert_eq!(restores.get(), restores_before);
+        assert!(rt.tokens().is_empty());
+        assert!(rt.decoder().tokens.is_empty());
+        assert!(rt.logits.is_empty());
+        assert!(matches!(rt.clean_state, CleanState::Empty));
+
+        // Same zero-copy rollback path on sampled speculation from empty state.
+        let resets_before_spec = resets.get();
+        let mut emitted_spec = 0_usize;
+        let mut sampler = Greedy;
+        let err_spec = rt.generate_sampled_speculative_until(
+            &[2, 3, 4],
+            &options,
+            Prefill::default(),
+            SuffixDraftConfig::default(),
+            &cancel,
+            None,
+            &mut sampler,
+            |_| {
+                emitted_spec += 1;
+                if emitted_spec == 2 {
+                    Err(invalid("mid-spec failure from empty"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(err_spec.is_err());
+        assert!(!rt.is_faulted());
+        assert_eq!(cp.get() + cp_into.get(), cp_before);
+        assert!(resets.get() >= resets_before_spec + 1);
+        assert!(rt.tokens().is_empty());
+        assert!(rt.decoder().tokens.is_empty());
+        assert!(rt.logits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_hit_checkpoint_rollback_skips_copy_and_restores_bit_exact() -> Result<()> {
+        let (mut rt, cp, cp_into, _resets, restores) = make_counting_runtime(2, 64 * 1_024)?;
+        let cancel = Cancellation::default();
+        let options = Generation {
+            max_tokens: 2,
+            stop_tokens: Vec::new(),
+        };
+        let completion = rt.generate_with_prefill(
+            &[1, 2, 3],
+            &options,
+            Prefill::default(),
+            &cancel,
+            |_| Ok(()),
+        )?;
+        assert_eq!(completion.generated_tokens, 2);
+        let saved_tokens = rt.tokens().to_vec();
+        let saved_decoder = rt.decoder().tokens.clone();
+        let saved_logits: Vec<u32> = rt.logits.iter().copied().map(f32::to_bits).collect();
+        assert_eq!(saved_tokens, saved_decoder);
+        assert!(matches!(rt.clean_state, CleanState::Snapshot(_)));
+
+        // Fail mid-generation on a prefix-hit continuation. Disable completion snapshot
+        // only by failing before capture, proving rollback took 0 checkpoint copies.
+        let cp_before = cp.get() + cp_into.get();
+        let restores_before = restores.get();
+        let mut extended = saved_tokens.clone();
+        extended.push(6);
+        let mut emitted = 0_usize;
+        let err = rt.generate_with_prefill(
+            &extended,
+            &Generation {
+                max_tokens: 3,
+                stop_tokens: Vec::new(),
+            },
+            Prefill::default(),
+            &cancel,
+            |_| {
+                emitted += 1;
+                if emitted == 2 {
+                    Err(invalid("mid-gen failure from checkpoint"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(err.is_err());
+        assert!(!rt.is_faulted());
+        assert_eq!(cp.get() + cp_into.get(), cp_before);
+        assert_eq!(restores.get(), restores_before + 1);
+        assert_eq!(rt.tokens(), saved_tokens.as_slice());
+        assert_eq!(rt.decoder().tokens, saved_decoder);
+        assert_eq!(
+            rt.logits
+                .iter()
+                .copied()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>(),
+            saved_logits
+        );
+        assert!(matches!(rt.clean_state, CleanState::Snapshot(_)));
+
+        // Same zero-copy rollback path on sampled speculation from prefix-hit checkpoint.
+        let restores_before_spec = restores.get();
+        let mut emitted_spec = 0_usize;
+        let mut sampler = Greedy;
+        let err_spec = rt.generate_sampled_speculative_until(
+            &extended,
+            &Generation {
+                max_tokens: 3,
+                stop_tokens: Vec::new(),
+            },
+            Prefill::default(),
+            SuffixDraftConfig::default(),
+            &cancel,
+            None,
+            &mut sampler,
+            |_| {
+                emitted_spec += 1;
+                if emitted_spec == 2 {
+                    Err(invalid("mid-spec failure from checkpoint"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(err_spec.is_err());
+        assert!(!rt.is_faulted());
+        assert_eq!(cp.get() + cp_into.get(), cp_before);
+        assert_eq!(restores.get(), restores_before_spec + 1);
+        assert_eq!(rt.tokens(), saved_tokens.as_slice());
+        assert_eq!(rt.decoder().tokens, saved_decoder);
+        assert_eq!(
+            rt.logits
+                .iter()
+                .copied()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>(),
+            saved_logits
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_uncheckpointed_state_captures_transient_rollback_and_restores_bit_exact() -> Result<()>
+    {
+        let (mut rt, cp, cp_into, _resets, restores) = make_counting_runtime(0, 64 * 1_024)?;
+        let cancel = Cancellation::default();
+        let options = Generation {
+            max_tokens: 2,
+            stop_tokens: Vec::new(),
+        };
+        rt.generate_with_prefill(
+            &[1, 2, 3],
+            &options,
+            Prefill::default(),
+            &cancel,
+            |_| Ok(()),
+        )?;
+        assert!(matches!(rt.clean_state, CleanState::Dirty));
+        let saved_tokens = rt.tokens().to_vec();
+        let saved_decoder = rt.decoder().tokens.clone();
+        let saved_logits: Vec<u32> = rt.logits.iter().copied().map(f32::to_bits).collect();
+
+        let cp_before = cp.get() + cp_into.get();
+        let restores_before = restores.get();
+        let mut extended = saved_tokens.clone();
+        extended.push(7);
+        let mut emitted = 0_usize;
+        let err = rt.generate_with_prefill(
+            &extended,
+            &Generation {
+                max_tokens: 3,
+                stop_tokens: Vec::new(),
+            },
+            Prefill::default(),
+            &cancel,
+            |_| {
+                emitted += 1;
+                if emitted == 2 {
+                    Err(invalid("mid-gen failure from dirty"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(err.is_err());
+        assert!(!rt.is_faulted());
+        assert_eq!(cp.get() + cp_into.get(), cp_before + 1);
+        assert_eq!(restores.get(), restores_before + 1);
+        assert_eq!(rt.tokens(), saved_tokens.as_slice());
+        assert_eq!(rt.decoder().tokens, saved_decoder);
+        assert_eq!(
+            rt.logits
+                .iter()
+                .copied()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>(),
+            saved_logits
+        );
         Ok(())
     }
 }

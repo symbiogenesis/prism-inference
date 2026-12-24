@@ -3,8 +3,8 @@
 use super::{
     Arc, Cancellation, Completion, Decoder, Finish, FiniteLogits, Generation, GenerationPhase,
     GenerationTimings, Instant, MAX_SPECULATIVE_DRAFT_TOKENS, MediaSpan, MultimodalChunk, Prefill,
-    PromptEndCapture, Result, Runtime, Sampler, Snapshot, SpeculativeStats, SuffixDraftConfig,
-    VerifiedRound, check_deadline, invalid, measure,
+    PromptEndCapture, Result, Runtime, Sampler, SpeculativeStats, SuffixDraftConfig, VerifiedRound,
+    check_deadline, invalid, measure,
 };
 use crate::speculative::{
     AdaptiveGateConfig, AdaptiveGateDecision, AdaptiveSpeculationGate, MovingSourceCursor,
@@ -330,12 +330,13 @@ impl<D: Decoder> Runtime<D> {
             &mut effects.timings,
             GenerationPhase::RollbackSnapshot,
             0,
-            || self.capture_transient(0, check),
+            || self.capture_rollback_handle(check),
         )?;
+        let rollback_bytes = rollback.extra_bytes();
         let mut prompt_end = None;
         let result = (|| {
             let mut prompt_end_capture = PromptEndCapture {
-                reserved: rollback.bytes,
+                reserved: rollback_bytes,
                 slot: &mut prompt_end,
             };
             let (completion, stats) = self.generate_sampled_suffix_from_prompt(
@@ -354,7 +355,7 @@ impl<D: Decoder> Runtime<D> {
                 None
             } else {
                 let snapshot_reserved = rollback
-                    .bytes
+                    .extra_bytes()
                     .saturating_add(prompt_end.as_ref().map_or(0, |s| s.bytes));
                 let snapshot = measure(
                     &mut effects.timings,
@@ -371,23 +372,18 @@ impl<D: Decoder> Runtime<D> {
         match result {
             Ok((completion, stats, snapshot)) => {
                 self.commit_prompt_end(prompt_end);
-                self.commit_reusable_snapshot(snapshot);
-                self.recycle_snapshot(rollback);
+                self.commit_reusable_snapshot_as_clean(snapshot);
+                self.recycle_rollback_handle(rollback);
                 Ok((completion, stats))
             }
             Err(error) => {
                 // A failed round restore is terminal. In particular, do not
                 // retry another restoration on the same provisional decoder.
+                self.clean_state = super::CleanState::Dirty;
                 self.decoder.discard_folded_verification();
-                let Snapshot {
-                    state,
-                    tokens,
-                    media_spans,
-                    logits,
-                    ..
-                } = rollback;
                 let already_faulted = self.faulted;
                 let restored = if already_faulted {
+                    self.apply_rollback_history(rollback);
                     Ok(())
                 } else {
                     self.faulted = true;
@@ -395,18 +391,13 @@ impl<D: Decoder> Runtime<D> {
                         &mut effects.timings,
                         GenerationPhase::RollbackRestore,
                         0,
-                        || self.decoder.restore(&state),
+                        || self.restore_rollback_handle_inner(rollback),
                     )
                 };
-                self.tokens = tokens;
-                self.media_spans = media_spans;
-                let previous_logits = std::mem::replace(&mut self.logits, logits);
                 restored?;
                 if !already_faulted {
                     self.faulted = false;
                 }
-                self.recycle_checkpoint(state);
-                self.recycle_logits(previous_logits);
                 self.recycle_optional_snapshot(prompt_end);
                 Err(error)
             }
@@ -812,6 +803,7 @@ impl<D: Decoder> Runtime<D> {
         }
         if self.decoder.has_pending_folded_verification() {
             let flush_start = Instant::now();
+            self.clean_state = super::CleanState::Dirty;
             self.decoder.flush_folded_verification(check)?;
             let elapsed = flush_start.elapsed();
             let costs = &mut stats.sampled_suffix_costs;
@@ -855,6 +847,7 @@ impl<D: Decoder> Runtime<D> {
             GenerationPhase::DecodeEvaluation,
             block.len(),
             || {
+                self.clean_state = super::CleanState::Dirty;
                 self.decoder.evaluate_verification_block_folded(
                     carried_tokens,
                     block,
@@ -963,6 +956,7 @@ impl<D: Decoder> Runtime<D> {
             let stopped = options.stop_tokens.contains(&target);
             if stopped || target != candidate {
                 let kept = anchor_len + accepted;
+                self.clean_state = super::CleanState::Dirty;
                 self.decoder.commit_folded_verification(kept)?;
                 carried_tokens.copy_from_slice(&block[..kept])?;
                 if kept > 0 {
@@ -1010,6 +1004,7 @@ impl<D: Decoder> Runtime<D> {
         }
 
         let kept = block.len();
+        self.clean_state = super::CleanState::Dirty;
         self.decoder.commit_full_folded_verification(kept)?;
         carried_tokens.clear();
         if self.decoder.has_pending_folded_verification() {
@@ -1156,6 +1151,7 @@ impl<D: Decoder> Runtime<D> {
             draft.len(),
             || {
                 check()?;
+                self.clean_state = super::CleanState::Dirty;
                 self.decoder.evaluate_batch_into(draft, rows, check)?;
                 self.record_batch_row_witness(&row_caps_before, rows);
                 check()?;
@@ -1310,6 +1306,7 @@ impl<D: Decoder> Runtime<D> {
             logits,
         } = checkpoint;
         self.faulted = true;
+        self.clean_state = super::CleanState::Dirty;
         let restored = measure(timings, GenerationPhase::RollbackRestore, 0, || {
             self.decoder.restore(&state)
         });
@@ -1914,7 +1911,9 @@ mod tests {
                 assert_eq!(delivered, 0);
             }
             if failure == 5 || failure == 6 {
-                assert_eq!(speculative.decoder.restores, 2);
+                // Round rollback calls restore once; the outer empty-state
+                // request rollback resets directly without capturing or restoring a checkpoint.
+                assert_eq!(speculative.decoder.restores, 1);
             }
             if failure != 4 {
                 speculative.decoder.malformed = false;

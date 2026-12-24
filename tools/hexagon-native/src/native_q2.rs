@@ -1849,14 +1849,10 @@ pub(crate) fn image_resident(
         active.activation,
         active.output,
     )?;
-    for (dst, &value) in working[active.activation..active.activation + act_bytes]
-        .as_chunks_mut::<4>()
-        .0[..activation.len()]
-        .iter_mut()
-        .zip(activation)
-    {
-        *dst = value.to_bits().to_le_bytes();
-    }
+    copy_f32_to_le_bytes(
+        &mut working[active.activation..active.activation + act_bytes],
+        activation,
+    );
     working[active.output..active.output + out_bytes]
         .as_chunks_mut::<4>()
         .0
@@ -1952,6 +1948,37 @@ fn image_multi_resident_with_pad<const B: usize>(
     handles: [&NativeQ2WeightHandle; B],
     activations: [&[f32]; B],
     cmd_pad: usize,
+) -> Result<BatchLayout<B>, Error> {
+    image_multi_resident_with_pad_inner(
+        abi_version,
+        bytes,
+        base,
+        fd,
+        arena_start,
+        extra_arenas,
+        handles,
+        activations,
+        cmd_pad,
+        true,
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "Keep multi-arena batch descriptor assembly and optional poison region together"
+)]
+fn image_multi_resident_with_pad_inner<const B: usize>(
+    abi_version: crate::HtpAbiVersion,
+    bytes: &mut [u8],
+    base: u64,
+    fd: u32,
+    arena_start: usize,
+    extra_arenas: &[HtpBufferDesc],
+    handles: [&NativeQ2WeightHandle; B],
+    activations: [&[f32]; B],
+    cmd_pad: usize,
+    poison_outputs: bool,
 ) -> Result<BatchLayout<B>, Error> {
     if !matches!(B, 2..=4 | 6 | 8 | 10) || !matches!(cmd_pad, 2048 | 4096 | 8192) {
         return Err(Error::Contract);
@@ -2081,19 +2108,17 @@ fn image_multi_resident_with_pad<const B: usize>(
             continue;
         }
         let act_offset = act_offsets[member];
-        for (dst, &value) in working[act_offset..act_offset + act_bytes]
-            .as_chunks_mut::<4>()
-            .0[..activation.len()]
-            .iter_mut()
-            .zip(activation)
-        {
-            *dst = value.to_bits().to_le_bytes();
-        }
+        copy_f32_to_le_bytes(
+            &mut working[act_offset..act_offset + act_bytes],
+            activation,
+        );
     }
-    working[output_offsets[0]..output_end]
-        .as_chunks_mut::<4>()
-        .0
-        .fill(0x7fc0_ae51_u32.to_le_bytes());
+    if poison_outputs {
+        working[output_offsets[0]..output_end]
+            .as_chunks_mut::<4>()
+            .0
+            .fill(0x7fc0_ae51_u32.to_le_bytes());
+    }
     Ok(BatchLayout {
         output_offsets,
         output_end,
@@ -2138,7 +2163,13 @@ pub(crate) fn image_ffn_swiglu_resident_for_profile(
     {
         return Err(Error::Contract);
     }
-    let batch = image_multi_resident::<2>(
+    let out_bytes = rows * 4;
+    // Chained VTCM flags on Op 0 (gate) and Op 1 (up) when 3 * out_bytes fits inside half of active VTCM (up to 1 MiB).
+    let vtcm_chain_budget = usize::try_from(profile.vtcm_bytes / 2)
+        .unwrap_or(usize::MAX)
+        .min(1_048_576);
+    let vtcm_chain = out_bytes.saturating_mul(3) <= vtcm_chain_budget;
+    let batch = image_multi_resident_with_pad_inner::<2>(
         abi_version,
         bytes,
         base,
@@ -2147,16 +2178,31 @@ pub(crate) fn image_ffn_swiglu_resident_for_profile(
         extra_arenas,
         [gate_handle, up_handle],
         [activation, activation],
+        2048,
+        !vtcm_chain,
     )?;
-    let out_bytes = rows * 4;
-    let gate_out_offset = batch.output_offsets[0];
-    let up_out_offset = batch.output_offsets[1];
-    let swiglu_out_offset = batch.output_end.next_multiple_of(128);
-    let output_end = swiglu_out_offset + out_bytes;
+    let (swiglu_out_offset, gate_out_offset, up_out_offset, output_end) = if vtcm_chain {
+        // Place host-visible swiglu_out immediately after activation; VTCM-only
+        // gate_out and up_out sit after output_end and skip poisoning & flush.
+        let swiglu_off = (2048 + columns * 4).next_multiple_of(128);
+        let out_end = swiglu_off + out_bytes;
+        let gate_off = out_end.next_multiple_of(128);
+        let up_off = (gate_off + out_bytes).next_multiple_of(128);
+        if up_off + out_bytes > arena_start {
+            return Err(Error::Contract);
+        }
+        (swiglu_off, gate_off, up_off, out_end)
+    } else {
+        let gate_off = batch.output_offsets[0];
+        let up_off = batch.output_offsets[1];
+        let swiglu_off = batch.output_end.next_multiple_of(128);
+        let out_end = swiglu_off + out_bytes;
+        if out_end > arena_start {
+            return Err(Error::Contract);
+        }
+        (swiglu_off, gate_off, up_off, out_end)
+    };
     let working = bytes.get_mut(..arena_start).ok_or(Error::Contract)?;
-    if output_end > working.len() {
-        return Err(Error::Contract);
-    }
     let n_bufs_usize = usize::try_from(batch.n_bufs).map_err(|_| Error::Contract)?;
     // Re-layout tensors (9 descriptors = 504 bytes) and operations (3 descriptors = 696 bytes)
     // inside CMD_PAD (2048 bytes) so n_tensors = 9, n_ops = 3.
@@ -2165,12 +2211,18 @@ pub(crate) fn image_ffn_swiglu_resident_for_profile(
     let new_ops_base = tensors_base + 9 * 56;
     working.copy_within(old_ops_base..old_ops_base + 2 * 232, new_ops_base);
     working[tensors_base + 6 * 56..new_ops_base].fill(0);
-
-    // Chained VTCM flags on Op 0 (gate) and Op 1 (up) when 3 * out_bytes fits inside half of active VTCM (up to 1 MiB).
-    let vtcm_chain_budget = usize::try_from(profile.vtcm_bytes / 2)
-        .unwrap_or(usize::MAX)
-        .min(1_048_576);
-    let vtcm_chain = out_bytes.saturating_mul(3) <= vtcm_chain_budget;
+    if vtcm_chain {
+        write_u64_le(
+            working,
+            tensors_base + 2 * 56,
+            u64::try_from(gate_out_offset).map_err(|_| Error::Contract)?,
+        );
+        write_u64_le(
+            working,
+            tensors_base + 5 * 56,
+            u64::try_from(up_out_offset).map_err(|_| Error::Contract)?,
+        );
+    }
     let matmul_pass = if vtcm_chain {
         crate::htp_ops::HtpOpPassFlags::KEEP_DST_IN_VTCM
     } else {
@@ -2572,14 +2624,96 @@ impl<'a, const B: usize> FfnChainInputs<'a, B> {
     }
 }
 
+#[inline]
+fn copy_f32_to_le_bytes(dst: &mut [u8], src: &[f32]) {
+    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<64>();
+    let (src_chunks, src_tail) = src.as_chunks::<16>();
+    for (d, s) in dst_chunks.iter_mut().zip(src_chunks) {
+        let mut buf = [0_u8; 64];
+        for (idx, &val) in s.iter().enumerate() {
+            buf[idx * 4..idx * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        d.copy_from_slice(&buf);
+    }
+    for (d, &val) in dst_tail.as_chunks_mut::<4>().0.iter_mut().zip(src_tail) {
+        d.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LoraAStageCache {
+    offset: usize,
+    ffn_dim: usize,
+    rank: usize,
+    cleared_from_row: usize,
+    row_ptrs: [usize; NATIVE_Q2_MAX_FFN_LORA_RANK],
+    hash_lo: u64,
+    hash_hi: u64,
+    valid: bool,
+}
+
+impl LoraAStageCache {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            offset: 0,
+            ffn_dim: 0,
+            rank: 0,
+            cleared_from_row: 0,
+            row_ptrs: [0; NATIVE_Q2_MAX_FFN_LORA_RANK],
+            hash_lo: 0,
+            hash_hi: 0,
+            valid: false,
+        }
+    }
+
+    pub(crate) const fn invalidate(&mut self) {
+        self.valid = false;
+        self.cleared_from_row = 0;
+    }
+
+    fn fingerprint(rows: &[&[f32]]) -> ([usize; NATIVE_Q2_MAX_FFN_LORA_RANK], u64, u64) {
+        let mut ptrs = [0_usize; NATIVE_Q2_MAX_FFN_LORA_RANK];
+        let mut h_lo = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut h_hi = 0xd6e8_feb8_6659_fd93_u64;
+        for (idx, &row) in rows.iter().enumerate() {
+            ptrs[idx] = row.as_ptr().addr();
+            h_lo = (h_lo ^ (ptrs[idx] as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let (chunks, tail) = row.as_chunks::<2>();
+            for &[a, b] in chunks {
+                let w = u64::from(a.to_bits()) | (u64::from(b.to_bits()) << 32);
+                h_lo = (h_lo ^ w).rotate_left(17).wrapping_mul(0x94d0_49bb_1331_11eb);
+                h_hi = (h_hi.wrapping_add(w))
+                    .rotate_left(29)
+                    .wrapping_mul(0x2545_f491_4f6c_dd1d);
+            }
+            for &v in tail {
+                let w = u64::from(v.to_bits());
+                h_lo = (h_lo ^ w).wrapping_mul(0x94d0_49bb_1331_11eb);
+                h_hi = h_hi.wrapping_add(w).wrapping_mul(0x2545_f491_4f6c_dd1d);
+            }
+        }
+        (ptrs, h_lo ^ (h_lo >> 31), h_hi ^ (h_hi >> 27))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FfnFullChainBatchLayout<const B: usize> {
     pub(crate) output_offsets: [usize; B],
     pub(crate) lora_out_offsets: [Option<usize>; B],
     pub(crate) output_end: usize,
+    pub(crate) lora_a_flush_end: Option<usize>,
     pub(crate) n_bufs: u32,
     pub(crate) n_tensors: u32,
     pub(crate) n_ops: u32,
+}
+
+impl<const B: usize> FfnFullChainBatchLayout<B> {
+    pub(crate) const fn flush_end(&self) -> usize {
+        match self.lora_a_flush_end {
+            Some(lora_end) if lora_end > self.output_end => lora_end,
+            _ => self.output_end,
+        }
+    }
 }
 
 /// Build gate, up, `SwiGLU` and down in one resident packet with VTCM
@@ -2601,6 +2735,39 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
     handles: [&NativeQ2WeightHandle; 3],
     inputs: &FfnChainInputs<'_, B>,
     hadamard_block_size: Option<u32>,
+) -> Result<FfnFullChainBatchLayout<B>, Error> {
+    image_ffn_full_chain_resident_batch_staged(
+        profile,
+        abi_version,
+        bytes,
+        base,
+        fd,
+        arena_start,
+        extra_arenas,
+        handles,
+        inputs,
+        hadamard_block_size,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "Keep exact per-token FFN descriptors, reordered host-visible prefix, VTCM scratch and staged LoRA A cache in one bounded packet builder"
+)]
+pub(crate) fn image_ffn_full_chain_resident_batch_staged<const B: usize>(
+    profile: crate::HtpArchProfile,
+    abi_version: crate::HtpAbiVersion,
+    bytes: &mut [u8],
+    base: u64,
+    fd: u32,
+    arena_start: usize,
+    extra_arenas: &[HtpBufferDesc],
+    handles: [&NativeQ2WeightHandle; 3],
+    inputs: &FfnChainInputs<'_, B>,
+    hadamard_block_size: Option<u32>,
+    mut lora_stage: Option<&mut LoraAStageCache>,
 ) -> Result<FfnFullChainBatchLayout<B>, Error> {
     let [gate_handle, up_handle, down_handle] = handles;
     let &FfnChainInputs {
@@ -2792,61 +2959,160 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
 
     let mut output_offsets = [0_usize; B];
     let mut lora_out_offsets = [None; B];
-    let mut next_token_offset = cmd_pad;
+    let mut act_offsets = [0_usize; B];
+    let mut res_offsets = [0_usize; B];
+    let mut lora_out_offs = [0_usize; B];
+    let mut final_out_offs = [0_usize; B];
+
+    // Pass 1: lay out all host-visible buffers (act, optional res, optional
+    // lora_out, final_out) contiguously immediately after `cmd_pad` so FastRPC
+    // only flushes/invalidates ~44-64 KiB instead of ~344 KiB (or ~2.5 MiB with LoRA).
+    let mut host_cursor = cmd_pad;
+    for token in 0..B {
+        let act_offset = host_cursor;
+        host_cursor = (act_offset + hidden_bytes).next_multiple_of(128);
+        let res_offset = if residuals[token].is_some() {
+            let off = host_cursor;
+            host_cursor = (off + hidden_bytes).next_multiple_of(128);
+            off
+        } else {
+            0
+        };
+        let lora_out_offset = if has_lora {
+            let off = host_cursor;
+            host_cursor = (off + 128).next_multiple_of(128);
+            off
+        } else {
+            0
+        };
+        let final_out_offset = host_cursor;
+        host_cursor = (final_out_offset + hidden_bytes).next_multiple_of(128);
+        act_offsets[token] = act_offset;
+        res_offsets[token] = res_offset;
+        lora_out_offs[token] = lora_out_offset;
+        final_out_offs[token] = final_out_offset;
+        output_offsets[token] = final_out_offset;
+        lora_out_offsets[token] = has_lora.then_some(lora_out_offset);
+    }
+    let host_end = host_cursor;
+
+    // Pass 2: place all VTCM-only / DSP-internal scratch buffers after `host_end`.
+    let mut scratch_cursor = host_end;
+    let mut gate_out_offs = [0_usize; B];
+    let mut up_out_offs = [0_usize; B];
+    let mut swiglu_out_offs = [0_usize; B];
+    let mut hadamard_out_offs = [0_usize; B];
+    let mut down_out_offs = [0_usize; B];
+    for token in 0..B {
+        let gate_out_offset = scratch_cursor;
+        let up_out_offset = (gate_out_offset + ffn_bytes).next_multiple_of(128);
+        let swiglu_out_offset = (up_out_offset + ffn_bytes).next_multiple_of(128);
+        let after_swiglu_offset = (swiglu_out_offset + ffn_bytes).next_multiple_of(128);
+        let hadamard_out_offset = if hadamard_block_size.is_some() {
+            after_swiglu_offset
+        } else {
+            swiglu_out_offset
+        };
+        let after_hadamard_offset = if hadamard_block_size.is_some() {
+            (hadamard_out_offset + ffn_bytes).next_multiple_of(128)
+        } else {
+            after_swiglu_offset
+        };
+        let down_out_offset = if residuals[token].is_some() {
+            let off = after_hadamard_offset;
+            scratch_cursor = (off + hidden_bytes).next_multiple_of(128);
+            off
+        } else {
+            scratch_cursor = after_hadamard_offset;
+            final_out_offs[token]
+        };
+        gate_out_offs[token] = gate_out_offset;
+        up_out_offs[token] = up_out_offset;
+        swiglu_out_offs[token] = swiglu_out_offset;
+        hadamard_out_offs[token] = hadamard_out_offset;
+        down_out_offs[token] = down_out_offset;
+    }
+    let scratch_end = scratch_cursor;
+    let lora_a_offset = if has_lora { scratch_end } else { 0 };
+    let lora_a_end = if has_lora {
+        lora_a_offset + lora_a_bytes
+    } else {
+        scratch_end
+    };
+    if host_end > working.len() || scratch_end > working.len() || lora_a_end > working.len() {
+        return Err(Error::Contract);
+    }
+
+    let mut lora_a_flush_end = None;
+    if has_lora {
+        let active_rows = &lora_a_rows[..lora_rank];
+        let (ptrs, hash_lo, hash_hi) = LoraAStageCache::fingerprint(active_rows);
+        let cache_hit = lora_stage.as_deref().is_some_and(|stage| {
+            stage.valid
+                && stage.offset == lora_a_offset
+                && stage.ffn_dim == ffn_dim
+                && stage.rank == lora_rank
+                && stage.row_ptrs[..lora_rank] == ptrs[..lora_rank]
+                && stage.hash_lo == hash_lo
+                && stage.hash_hi == hash_hi
+        });
+        if !cache_hit {
+            let prev_cleared = lora_stage
+                .as_deref()
+                .filter(|stage| stage.offset == lora_a_offset && stage.ffn_dim == ffn_dim)
+                .map_or(0, |stage| stage.cleared_from_row);
+            let prev_rank = lora_stage
+                .as_deref()
+                .filter(|stage| stage.offset == lora_a_offset && stage.ffn_dim == ffn_dim && stage.valid)
+                .map_or(0, |stage| stage.rank);
+            if prev_cleared == 0 {
+                // First fill of this staging region: clear unused trailing rows once.
+                let tail_start = lora_a_offset + lora_rank * ffn_bytes;
+                working[tail_start..lora_a_end].fill(0);
+            } else if lora_rank < prev_rank {
+                // Clear only rows previously populated beyond the new rank.
+                let clear_start = lora_a_offset + lora_rank * ffn_bytes;
+                let clear_end = lora_a_offset + prev_rank * ffn_bytes;
+                working[clear_start..clear_end].fill(0);
+            }
+            for (row_idx, &row_slice) in active_rows.iter().enumerate() {
+                let row_offset = lora_a_offset + row_idx * ffn_bytes;
+                copy_f32_to_le_bytes(&mut working[row_offset..row_offset + ffn_bytes], row_slice);
+            }
+            let flush_limit = if prev_cleared == 0 {
+                lora_a_end
+            } else {
+                lora_a_offset + lora_rank.max(prev_rank) * ffn_bytes
+            };
+            lora_a_flush_end = Some(flush_limit);
+            if let Some(stage) = lora_stage.as_deref_mut() {
+                stage.offset = lora_a_offset;
+                stage.ffn_dim = ffn_dim;
+                stage.rank = lora_rank;
+                stage.cleared_from_row = 32;
+                stage.row_ptrs = ptrs;
+                stage.hash_lo = hash_lo;
+                stage.hash_hi = hash_hi;
+                stage.valid = true;
+            }
+        }
+    }
+
     for token in 0..B {
         let activation = activations[token];
         let residual = residuals[token];
         let ti = u16::try_from(token * member_tensors).map_err(|_| Error::Contract)?;
         let first_tensor_desc = tensors_base + usize::from(ti) * 56;
         let ops_base = ops_base + token * member_ops * 232;
-        let act_offset = next_token_offset;
-        let mut next_offset = (act_offset + hidden_bytes).next_multiple_of(128);
-        let res_offset = if residual.is_some() {
-            let off = next_offset;
-            next_offset = (off + hidden_bytes).next_multiple_of(128);
-            off
-        } else {
-            0
-        };
-        let lora_a_offset = if has_lora {
-            let off = next_offset;
-            next_offset = (off + lora_a_bytes).next_multiple_of(128);
-            off
-        } else {
-            0
-        };
-        let gate_out_offset = next_offset;
-        let up_out_offset = (gate_out_offset + ffn_bytes).next_multiple_of(128);
-        let swiglu_out_offset = (up_out_offset + ffn_bytes).next_multiple_of(128);
-        let lora_out_offset = if has_lora {
-            (swiglu_out_offset + ffn_bytes).next_multiple_of(128)
-        } else {
-            0
-        };
-        let after_swiglu_offset = if has_lora {
-            (lora_out_offset + 128).next_multiple_of(128)
-        } else {
-            (swiglu_out_offset + ffn_bytes).next_multiple_of(128)
-        };
-        let hadamard_out_offset = if hadamard_block_size.is_some() {
-            after_swiglu_offset
-        } else {
-            swiglu_out_offset
-        };
-        let down_out_offset = if hadamard_block_size.is_some() {
-            (hadamard_out_offset + ffn_bytes).next_multiple_of(128)
-        } else {
-            after_swiglu_offset
-        };
-        let final_out_offset = if residual.is_some() {
-            (down_out_offset + hidden_bytes).next_multiple_of(128)
-        } else {
-            down_out_offset
-        };
-        let output_end = final_out_offset + hidden_bytes;
-        if output_end > working.len() {
-            return Err(Error::Contract);
-        }
+        let act_offset = act_offsets[token];
+        let res_offset = res_offsets[token];
+        let lora_out_offset = lora_out_offs[token];
+        let final_out_offset = final_out_offs[token];
+        let gate_out_offset = gate_out_offs[token];
+        let up_out_offset = up_out_offs[token];
+        let swiglu_out_offset = swiglu_out_offs[token];
+        let hadamard_out_offset = hadamard_out_offs[token];
+        let down_out_offset = down_out_offs[token];
 
         // Op 0 (gate: ti 0, 1 -> 2) and Op 1 (up: ti 3, 4 -> 5).
         gate_handle.write_member(
@@ -3107,51 +3373,35 @@ pub(crate) fn image_ffn_full_chain_resident_batch<const B: usize>(
             write_u16_le(working, add_op_desc + 220, next_ti + 2);
         }
 
-        for (dst, &val) in working[act_offset..act_offset + hidden_bytes]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(activation)
-        {
-            *dst = val.to_bits().to_le_bytes();
-        }
+        copy_f32_to_le_bytes(&mut working[act_offset..act_offset + hidden_bytes], activation);
         if let Some(res_slice) = residual {
-            for (dst, &val) in working[res_offset..res_offset + hidden_bytes]
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(res_slice)
-            {
-                *dst = val.to_bits().to_le_bytes();
-            }
+            copy_f32_to_le_bytes(&mut working[res_offset..res_offset + hidden_bytes], res_slice);
         }
-        if has_lora {
-            working[lora_a_offset..lora_a_offset + lora_a_bytes].fill(0);
-            for (row_idx, &row_slice) in lora_a_rows[..lora_rank].iter().enumerate() {
-                let row_offset = lora_a_offset + row_idx * ffn_bytes;
-                for (dst, &val) in working[row_offset..row_offset + ffn_bytes]
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(row_slice)
-                {
-                    *dst = val.to_bits().to_le_bytes();
-                }
-            }
-        }
-        working[gate_out_offset..output_end]
+        // Only poison host-visible outputs when VTCM chaining keeps intermediates
+        // in VTCM; otherwise poison the full intermediate scratch range too.
+        working[final_out_offset..final_out_offset + hidden_bytes]
             .as_chunks_mut::<4>()
             .0
             .fill(0x7fc0_ae51_u32.to_le_bytes());
-
-        output_offsets[token] = final_out_offset;
-        lora_out_offsets[token] = has_lora.then_some(lora_out_offset);
-        next_token_offset = output_end.next_multiple_of(128);
+        if has_lora {
+            working[lora_out_offset..lora_out_offset + 128]
+                .as_chunks_mut::<4>()
+                .0
+                .fill(0x7fc0_ae51_u32.to_le_bytes());
+        }
+        if !vtcm_chain {
+            working[gate_out_offset..scratch_end]
+                .as_chunks_mut::<4>()
+                .0
+                .fill(0x7fc0_ae51_u32.to_le_bytes());
+        }
     }
+    let output_end = if vtcm_chain { host_end } else { scratch_end };
     Ok(FfnFullChainBatchLayout {
         output_offsets,
         lora_out_offsets,
-        output_end: next_token_offset,
+        output_end,
+        lora_a_flush_end,
         n_bufs,
         n_tensors: u32::try_from(n_tensors_usize).map_err(|_| Error::Contract)?,
         n_ops: u32::try_from(n_ops_usize).map_err(|_| Error::Contract)?,
@@ -3196,14 +3446,10 @@ fn write_frame(
     )?;
     let act_bytes = columns * 4;
     let out_bytes = rows * 4;
-    for (dst, &value) in bytes[active.activation..active.activation + act_bytes]
-        .as_chunks_mut::<4>()
-        .0[..activation.len()]
-        .iter_mut()
-        .zip(activation)
-    {
-        *dst = value.to_bits().to_le_bytes();
-    }
+    copy_f32_to_le_bytes(
+        &mut bytes[active.activation..active.activation + act_bytes],
+        activation,
+    );
     bytes[active.output..active.output + out_bytes]
         .as_chunks_mut::<4>()
         .0
@@ -3904,11 +4150,11 @@ mod tests {
                 activation_offsets[member] = activation_offsets[previous];
             } else {
                 activation_offsets[member] = offset;
-                for &value in *activation {
-                    bytes[offset..offset + 4].copy_from_slice(&value.to_bits().to_le_bytes());
-                    offset += 4;
-                }
-                offset = offset.next_multiple_of(128);
+                copy_f32_to_le_bytes(
+                    &mut bytes[offset..offset + activation.len() * 4],
+                    activation,
+                );
+                offset = (offset + activation.len() * 4).next_multiple_of(128);
             }
         }
         let tensors = (arenas.len() + 1) * 24;
@@ -4574,8 +4820,8 @@ mod tests {
             &activation,
         )?;
         assert_eq!(swiglu.n_bufs, 2);
-        assert_eq!(swiglu.output_offset, 2816);
-        assert_eq!(swiglu.output_end, 2944);
+        assert_eq!(swiglu.output_offset, 2560);
+        assert_eq!(swiglu.output_end, 2688);
         // Verify GluSwiglu opcode (22) at Op 2 and KEEP_DST_IN_VTCM (1) on Op 0 & Op 1.
         let ops_base = 2 * 24 + 9 * 56;
         assert_eq!(
@@ -5115,6 +5361,95 @@ mod tests {
         bad_rows[15][7] = f32::INFINITY;
         let bad_refs: Vec<&[f32]> = bad_rows.iter().map(Vec::as_slice).collect();
         assert!(FfnChainInputs::new_multi_lora(&h_gate, [&activation], [None], &bad_refs).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ffn_full_chain_reorders_host_prefix_skips_vtcm_poison_and_caches_lora_a() -> Result<()> {
+        let mut registry = NativeQ2WeightRegistry::new(64 * 1024)?;
+        let h_gate = registry
+            .prepare_validated(128, 128, 4608)?
+            .ok_or(Error::Contract)?;
+        let h_up = registry
+            .prepare_validated(128, 128, 4608)?
+            .ok_or(Error::Contract)?;
+        let h_down = registry
+            .prepare_validated(128, 128, 4608)?
+            .ok_or(Error::Contract)?;
+        let activation = [0.5_f32; 128];
+        let arena_start = working_allocation(128, 128);
+        let mut arena = vec![0xaa_u8; arena_start + 32_768];
+        // No-LoRA, no-residual VTCM chain: only cmd_pad(4096) + act(512) + final_out(512) = 5120.
+        let layout_plain = image_ffn_full_chain_resident_batch(
+            crate::HtpArchProfile::v81(),
+            crate::HtpAbiVersion::V1GenieX010,
+            &mut arena,
+            0x1000_0000,
+            7,
+            arena_start,
+            &[],
+            [&h_gate, &h_up, &h_down],
+            &FfnChainInputs::new(&h_gate, [&activation], [None], None)?,
+            Some(64),
+        )?;
+        assert_eq!(layout_plain.output_end, 4096 + 512 + 512);
+        assert_eq!(layout_plain.lora_a_flush_end, None);
+        // VTCM-only scratch after output_end must retain sentinel 0xaa (no NaN poisoning).
+        assert!(arena[layout_plain.output_end..layout_plain.output_end + 512].iter().all(|&b| b == 0xaa));
+
+        // Staged LoRA A cache: miss writes & returns flush_end; hit skips write & flush.
+        let mut stage = LoraAStageCache::empty();
+        let mut row = [0.25_f32; 128];
+        let row_ref = [row.as_slice()];
+        let miss = image_ffn_full_chain_resident_batch_staged(
+            crate::HtpArchProfile::v81(),
+            crate::HtpAbiVersion::V1GenieX010,
+            &mut arena,
+            0x1000_0000,
+            7,
+            arena_start,
+            &[],
+            [&h_gate, &h_up, &h_down],
+            &FfnChainInputs::new_multi_lora(&h_gate, [&activation], [None], &row_ref)?,
+            Some(64),
+            Some(&mut stage),
+        )?;
+        assert!(miss.lora_a_flush_end.is_some());
+        assert!(miss.flush_end() > miss.output_end);
+
+        let hit = image_ffn_full_chain_resident_batch_staged(
+            crate::HtpArchProfile::v81(),
+            crate::HtpAbiVersion::V1GenieX010,
+            &mut arena,
+            0x1000_0000,
+            7,
+            arena_start,
+            &[],
+            [&h_gate, &h_up, &h_down],
+            &FfnChainInputs::new_multi_lora(&h_gate, [&activation], [None], &row_ref)?,
+            Some(64),
+            Some(&mut stage),
+        )?;
+        assert_eq!(hit.lora_a_flush_end, None);
+        assert_eq!(hit.flush_end(), hit.output_end);
+
+        // Mutating one float in place must miss and trigger a fresh flush.
+        row[17] = -0.75;
+        let row_ref2 = [row.as_slice()];
+        let miss2 = image_ffn_full_chain_resident_batch_staged(
+            crate::HtpArchProfile::v81(),
+            crate::HtpAbiVersion::V1GenieX010,
+            &mut arena,
+            0x1000_0000,
+            7,
+            arena_start,
+            &[],
+            [&h_gate, &h_up, &h_down],
+            &FfnChainInputs::new_multi_lora(&h_gate, [&activation], [None], &row_ref2)?,
+            Some(64),
+            Some(&mut stage),
+        )?;
+        assert!(miss2.lora_a_flush_end.is_some());
         Ok(())
     }
 }

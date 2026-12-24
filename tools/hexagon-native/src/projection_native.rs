@@ -411,6 +411,7 @@ fn run_mode<P: ProgressSink>(
                 arch_profile,
             )?,
             dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
             work_deadline,
             progress: &mut progress,
             failed: false,
@@ -484,6 +485,7 @@ struct Session<'a, P> {
     resident_weights: HmxQ2WeightRegistry,
     native_resident_weights: NativeQ2WeightRegistry,
     dirty_resident_weights: bool,
+    lora_a_stage: native_q2::LoraAStageCache,
     work_deadline: Instant,
     progress: &'a mut P,
     failed: bool,
@@ -1700,7 +1702,7 @@ impl<P: ProgressSink> Session<'_, P> {
             let image = unsafe {
                 std::slice::from_raw_parts_mut(self.memory.cast::<u8>(), allocation_bytes)
             };
-            let Ok(active) = native_q2::image_ffn_full_chain_resident_batch(
+            let Ok(active) = native_q2::image_ffn_full_chain_resident_batch_staged(
                 self.arch_profile,
                 self.abi_version,
                 image,
@@ -1711,6 +1713,7 @@ impl<P: ProgressSink> Session<'_, P> {
                 handles,
                 &inputs,
                 hadamard_block_size,
+                has_lora.then_some(&mut self.lora_a_stage),
             ) else {
                 return Err(self.fail("projection-frame-refused-pinned"));
             };
@@ -1740,7 +1743,7 @@ impl<P: ProgressSink> Session<'_, P> {
                 };
                 prefix.min(self.expected.size)
             } else {
-                let Ok(prefix) = u32::try_from(active.output_end.next_multiple_of(4096)) else {
+                let Ok(prefix) = u32::try_from(active.flush_end().next_multiple_of(4096)) else {
                     return Err(self.fail("projection-allocation-size-refused-pinned"));
                 };
                 prefix.min(self.expected.size)
@@ -1900,7 +1903,7 @@ impl<P: ProgressSink> Session<'_, P> {
             let image = unsafe {
                 std::slice::from_raw_parts_mut(self.memory.cast::<u8>(), allocation_bytes)
             };
-            let Ok(active) = native_q2::image_ffn_full_chain_resident_batch(
+            let Ok(active) = native_q2::image_ffn_full_chain_resident_batch_staged(
                 self.arch_profile,
                 self.abi_version,
                 image,
@@ -1911,6 +1914,7 @@ impl<P: ProgressSink> Session<'_, P> {
                 handles,
                 &inputs,
                 hadamard_block_size,
+                has_lora.then_some(&mut self.lora_a_stage),
             ) else {
                 return Err(self.fail("projection-frame-refused-pinned"));
             };
@@ -2810,6 +2814,7 @@ pub(crate) struct NativeQ2Session {
     resident_weights: HmxQ2WeightRegistry,
     native_resident_weights: NativeQ2WeightRegistry,
     dirty_resident_weights: bool,
+    lora_a_stage: native_q2::LoraAStageCache,
     work_deadline: Instant,
     report: Q2ProjectionReport,
     failed: bool,
@@ -3208,6 +3213,7 @@ pub(super) fn open_native_q2(
         resident_weights,
         native_resident_weights,
         dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
         work_deadline,
         report,
         failed: false,
@@ -3258,6 +3264,7 @@ impl NativeQ2Session {
             resident_weights: self.resident_weights,
             native_resident_weights: self.native_resident_weights,
             dirty_resident_weights: self.dirty_resident_weights,
+            lora_a_stage: self.lora_a_stage,
             work_deadline: self.work_deadline,
             progress: &mut progress,
             failed: *unwind_latch.failed,
@@ -3266,6 +3273,7 @@ impl NativeQ2Session {
         self.extra_arenas = session.extra_arenas;
         self.native_resident_weights = session.native_resident_weights;
         self.dirty_resident_weights = session.dirty_resident_weights;
+        self.lora_a_stage = session.lora_a_stage;
         *unwind_latch.failed = session.failed;
         unwind_latch.disarmed = true;
         out
@@ -3888,6 +3896,7 @@ mod tests {
             resident_weights: HmxQ2WeightRegistry::new(0)?,
             native_resident_weights: NativeQ2WeightRegistry::new(4096)?,
             dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
             work_deadline: Instant::now() + Duration::from_secs(10),
             report: Q2ProjectionReport::new(SessionPreparationReport::new(0)),
             failed: false,
@@ -4170,6 +4179,7 @@ mod tests {
                 resident_weights: HmxQ2WeightRegistry::new(0)?,
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: if case == 4 {
@@ -4294,6 +4304,7 @@ mod tests {
                 resident_weights: HmxQ2WeightRegistry::new(0)?,
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: if case == 4 {
@@ -4409,6 +4420,7 @@ mod tests {
                 resident_weights: HmxQ2WeightRegistry::new(limits.resident_weight_bytes())?,
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: if case == 4 {
@@ -4547,6 +4559,7 @@ mod tests {
                 resident_weights: HmxQ2WeightRegistry::new(limits.resident_weight_bytes())?,
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
@@ -4683,6 +4696,7 @@ mod tests {
                 resident_weights: HmxQ2WeightRegistry::new(limits.resident_weight_bytes())?,
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
@@ -4788,6 +4802,7 @@ mod tests {
                 resident_weights: HmxQ2WeightRegistry::new(0)?,
                 native_resident_weights: NativeQ2WeightRegistry::new(capacity)?,
                 dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(4),
@@ -4935,6 +4950,7 @@ mod tests {
             resident_weights: HmxQ2WeightRegistry::new(0)?,
             native_resident_weights: NativeQ2WeightRegistry::new(limits.resident_weight_bytes())?,
             dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
             arch_profile: crate::HtpArchProfile::v81(),
             abi_version: crate::HtpAbiVersion::V1GenieX010,
             work_deadline: Instant::now() + Duration::from_secs(1),
@@ -5095,6 +5111,7 @@ mod tests {
                     limits.resident_weight_bytes(),
                 )?,
                 dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
@@ -5240,6 +5257,7 @@ mod tests {
                         limits.resident_weight_bytes(),
                     )?,
                     dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
                     arch_profile: crate::HtpArchProfile::v81(),
                     abi_version: crate::HtpAbiVersion::V1GenieX010,
                     work_deadline: Instant::now() + Duration::from_secs(1),
@@ -5367,6 +5385,7 @@ mod tests {
                     limits.resident_weight_bytes(),
                 )?,
                 dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
@@ -5506,6 +5525,7 @@ mod tests {
             resident_weights: HmxQ2WeightRegistry::new(0)?,
             native_resident_weights: NativeQ2WeightRegistry::new(limits.resident_weight_bytes())?,
             dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
             arch_profile: crate::HtpArchProfile::v81(),
             abi_version: crate::HtpAbiVersion::V1GenieX010,
             work_deadline: Instant::now() + Duration::from_secs(1),
@@ -5658,6 +5678,7 @@ mod tests {
             resident_weights: HmxQ2WeightRegistry::new(0)?,
             native_resident_weights: registry,
             dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
             arch_profile: crate::HtpArchProfile::v81(),
             abi_version: crate::HtpAbiVersion::V1GenieX010,
             work_deadline: Instant::now() + Duration::from_secs(1),
@@ -5828,6 +5849,7 @@ mod tests {
             resident_weights: HmxQ2WeightRegistry::new(0)?,
             native_resident_weights: NativeQ2WeightRegistry::new(limits.resident_weight_bytes())?,
             dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
             arch_profile: crate::HtpArchProfile::v81(),
             abi_version: crate::HtpAbiVersion::V1GenieX010,
             work_deadline: Instant::now() + Duration::from_secs(1),
@@ -5976,6 +5998,7 @@ mod tests {
                 v73,
             )?,
             dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
             work_deadline: Instant::now() + Duration::from_secs(1),
             progress: &mut progress,
             failed: false,
@@ -6043,6 +6066,7 @@ mod tests {
                     limits.resident_weight_bytes(),
                 )?,
                 dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
@@ -6407,6 +6431,7 @@ mod tests {
             resident_weights: HmxQ2WeightRegistry::new(0)?,
             native_resident_weights: NativeQ2WeightRegistry::new(limits.resident_weight_bytes())?,
             dirty_resident_weights: false,
+            lora_a_stage: native_q2::LoraAStageCache::empty(),
             arch_profile: crate::HtpArchProfile::v81(),
             abi_version: crate::HtpAbiVersion::V1GenieX010,
             work_deadline: Instant::now() + Duration::from_secs(1),

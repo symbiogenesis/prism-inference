@@ -1888,6 +1888,10 @@ impl ShaderBuilder {
         self.binop(spirv::Op::LogicalOr, self.bool_t, a, b)
     }
 
+    fn logical_eq(&mut self, a: u32, b: u32) -> u32 {
+        self.binop(spirv::Op::LogicalEqual, self.bool_t, a, b)
+    }
+
     fn select(&mut self, ty: u32, cond: u32, t: u32, f: u32) -> u32 {
         let id = self.alloc_id();
         push_inst(&mut self.fn_body, spirv::Op::Select, &[ty, id, cond, t, f]);
@@ -17828,6 +17832,63 @@ fn emit_vocab_sort_network(b: &mut ShaderBuilder, lane: u32, values: u32, ids: u
     }
 }
 
+fn emit_vocab_sort_network_subgroup(
+    b: &mut ShaderBuilder,
+    lane: u32,
+    val_var: u32,
+    id_var: u32,
+    values: u32,
+    ids: u32,
+) {
+    let zero = b.const_u32(0);
+    for width in [2_u32, 4, 8, 16, 32, 64, 128, VOCAB_ARGMAX_WG_X] {
+        let width_arg = b.const_u32(width);
+        let direction = b.uand(lane, width_arg);
+        let best_first = b.u_eq(direction, zero);
+        let mut distance = width / 2;
+        while distance > 0 {
+            let offset = b.const_u32(distance);
+            let pair_side = b.uand(lane, offset);
+            let left_is_lower = b.u_eq(pair_side, zero);
+            let cur_bits = b.load_var_u32(val_var);
+            let cur_id = b.load_var_u32(id_var);
+            let (partner_bits, partner_id) = if distance < 64 {
+                (
+                    b.subgroup_shuffle_xor(b.u32_t, cur_bits, distance),
+                    b.subgroup_shuffle_xor(b.u32_t, cur_id, distance),
+                )
+            } else {
+                b.store_wg_u32(values, lane, cur_bits);
+                b.store_wg_u32(ids, lane, cur_id);
+                b.workgroup_barrier();
+                let partner = b.uxor(lane, offset);
+                let pb = b.load_wg_u32(values, partner);
+                let pi = b.load_wg_u32(ids, partner);
+                b.workgroup_barrier();
+                (pb, pi)
+            };
+            let cur_key = emit_vocab_sort_key(b, cur_bits, cur_id);
+            let partner_key = emit_vocab_sort_key(b, partner_bits, partner_id);
+            let equal = b.u_eq(cur_key, partner_key);
+            let partner_id_first = b.u_lt(partner_id, cur_id);
+            let partner_tie = b.logical_and(equal, partner_id_first);
+            let partner_larger = b.u_lt(cur_key, partner_key);
+            let partner_better = b.logical_or(partner_larger, partner_tie);
+            let cur_id_first = b.u_lt(cur_id, partner_id);
+            let cur_tie = b.logical_and(equal, cur_id_first);
+            let cur_larger = b.u_lt(partner_key, cur_key);
+            let cur_better = b.logical_or(cur_larger, cur_tie);
+            let take_best = b.logical_eq(left_is_lower, best_first);
+            let want_partner = b.select(b.bool_t, take_best, partner_better, cur_better);
+            let next_bits = b.select(b.u32_t, want_partner, partner_bits, cur_bits);
+            let next_id = b.select(b.u32_t, want_partner, partner_id, cur_id);
+            b.store_var(val_var, next_bits);
+            b.store_var(id_var, next_id);
+            distance /= 2;
+        }
+    }
+}
+
 /// Sort bounded tiles of raw vocabulary logits or earlier candidate lists.
 ///
 /// Each 256-lane workgroup keeps its leading `keep` values as pairs of raw F32
@@ -17836,7 +17897,15 @@ fn emit_vocab_sort_network(b: &mut ShaderBuilder, lane: u32, values: u32, ids: u
 /// lanes. Push constants are `[input_count, input_tile_stride, keep, merge]`.
 #[must_use]
 pub fn vocab_top_k_tiles() -> Vec<u32> {
-    let (mut b, push_var) = ShaderBuilder::new(false, 4);
+    vocab_top_k_tiles_with_subgroup(false)
+}
+
+/// Variant of [`vocab_top_k_tiles`] using wave64 `OpGroupNonUniformShuffleXor` for all
+/// intra-subgroup bitonic compare-exchange steps (`distance < 64`), reducing workgroup barriers
+/// from `37` down to `6`.
+#[must_use]
+pub fn vocab_top_k_tiles_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 4);
     let push_var = push_var.unwrap_or(0);
     let input = b.storage_buffer(0, ElemType::U32, AccessMode::ReadOnly);
     let output = b.storage_buffer(1, ElemType::U32, AccessMode::ReadWrite);
@@ -17855,8 +17924,15 @@ pub fn vocab_top_k_tiles() -> Vec<u32> {
     let sentinel = b.const_u32(u32::MAX);
     let values = b.workgroup_u32_array(VOCAB_ARGMAX_WG_X);
     let ids = b.workgroup_u32_array(VOCAB_ARGMAX_WG_X);
-    b.store_wg_u32(values, lane, zero);
-    b.store_wg_u32(ids, lane, sentinel);
+    let val_var = use_subgroup_shuffle.then(|| b.local_u32_var());
+    let id_var = use_subgroup_shuffle.then(|| b.local_u32_var());
+    if let (Some(vv), Some(iv)) = (val_var, id_var) {
+        b.store_var(vv, zero);
+        b.store_var(iv, sentinel);
+    } else {
+        b.store_wg_u32(values, lane, zero);
+        b.store_wg_u32(ids, lane, sentinel);
+    }
     let base = b.umul(tile, stride);
     let entry = b.uadd(base, lane);
     let lane_used = b.u_lt(lane, stride);
@@ -17868,21 +17944,35 @@ pub fn vocab_top_k_tiles() -> Vec<u32> {
             first_pass,
             |b| {
                 let value = b.load_sb_u32(input, entry);
-                b.store_wg_u32(values, lane, value);
-                b.store_wg_u32(ids, lane, entry);
+                if let (Some(vv), Some(iv)) = (val_var, id_var) {
+                    b.store_var(vv, value);
+                    b.store_var(iv, entry);
+                } else {
+                    b.store_wg_u32(values, lane, value);
+                    b.store_wg_u32(ids, lane, entry);
+                }
             },
             |b| {
                 let value_index = b.umul(entry, two);
                 let id_index = b.uadd(value_index, one);
                 let value = b.load_sb_u32(input, value_index);
                 let id = b.load_sb_u32(input, id_index);
-                b.store_wg_u32(values, lane, value);
-                b.store_wg_u32(ids, lane, id);
+                if let (Some(vv), Some(iv)) = (val_var, id_var) {
+                    b.store_var(vv, value);
+                    b.store_var(iv, id);
+                } else {
+                    b.store_wg_u32(values, lane, value);
+                    b.store_wg_u32(ids, lane, id);
+                }
             },
         );
     });
-    b.workgroup_barrier();
-    emit_vocab_sort_network(&mut b, lane, values, ids);
+    if let (Some(vv), Some(iv)) = (val_var, id_var) {
+        emit_vocab_sort_network_subgroup(&mut b, lane, vv, iv, values, ids);
+    } else {
+        b.workgroup_barrier();
+        emit_vocab_sort_network(&mut b, lane, values, ids);
+    }
 
     let selected = b.u_lt(lane, keep);
     b.emit_if(selected, |b| {
@@ -17890,8 +17980,11 @@ pub fn vocab_top_k_tiles() -> Vec<u32> {
         let slot = b.uadd(base, lane);
         let value_index = b.umul(slot, two);
         let id_index = b.uadd(value_index, one);
-        let value = b.load_wg_u32(values, lane);
-        let id = b.load_wg_u32(ids, lane);
+        let (value, id) = if let (Some(vv), Some(iv)) = (val_var, id_var) {
+            (b.load_var_u32(vv), b.load_var_u32(iv))
+        } else {
+            (b.load_wg_u32(values, lane), b.load_wg_u32(ids, lane))
+        };
         b.store_sb_u32(output, value_index, value);
         b.store_sb_u32(output, id_index, id);
     });
@@ -22011,6 +22104,15 @@ mod tests {
         assert_eq!(count_opcode(&module, spirv::Op::FOrdGreaterThan), 0);
         assert_eq!(count_opcode(&module, spirv::Op::Bitcast), 0);
         assert_eq!(count_opcode(&module, spirv::Op::ControlBarrier), 37);
+
+        let sg_module = vocab_top_k_tiles_with_subgroup(true);
+        assert_valid_spirv_structure(&sg_module, Some(false));
+        assert_eq!(extract_local_size(&sg_module)?, [256, 1, 1]);
+        assert_eq!(count_opcode(&sg_module, spirv::Op::FOrdEqual), 0);
+        assert_eq!(count_opcode(&sg_module, spirv::Op::FOrdGreaterThan), 0);
+        assert_eq!(count_opcode(&sg_module, spirv::Op::Bitcast), 0);
+        assert_eq!(count_opcode(&sg_module, spirv::Op::ControlBarrier), 6);
+        assert!(count_opcode(&sg_module, spirv::Op::GroupNonUniformShuffleXor) > 0);
         Ok(())
     }
 

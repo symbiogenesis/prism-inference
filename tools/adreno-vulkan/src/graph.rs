@@ -1141,8 +1141,8 @@ impl VulkanLayerPipelines {
         };
         let vocab_top_k_tiles = if experiments.compact_sampled_top_k {
             let [candidate] = prepare_shader_specs_parallel(
-                &[(b"vocab_top_k_tiles", 2, 4, |_, _| {
-                    spirv::vocab_top_k_tiles()
+                &[(b"vocab_top_k_tiles", 2, 4, |_, wave64| {
+                    spirv::vocab_top_k_tiles_with_subgroup(wave64)
                 })],
                 use_sdot,
                 use_wave64_shuffle,

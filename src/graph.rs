@@ -8128,7 +8128,6 @@ impl<'a> InlineVHeads<'a> {
                 if idx < MAX_INLINE_V_HEADS {
                     items[idx] = Some(item);
                     *len += 1;
-                    Ok(())
                 } else {
                     let mut heap = Vec::new();
                     heap.try_reserve_exact(MAX_INLINE_V_HEADS + 1)?;
@@ -8139,15 +8138,14 @@ impl<'a> InlineVHeads<'a> {
                     }
                     heap.push(item);
                     *self = Self::Heap(heap);
-                    Ok(())
                 }
             }
             Self::Heap(heap) => {
                 heap.try_reserve(1)?;
                 heap.push(item);
-                Ok(())
             }
         }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -8223,7 +8221,7 @@ impl<'a> std::ops::Deref for FusedConvGdnTasks<'a> {
     }
 }
 
-impl<'a> std::ops::DerefMut for FusedConvGdnTasks<'a> {
+impl std::ops::DerefMut for FusedConvGdnTasks<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
             Self::Inline { items, len } => &mut items[..*len],

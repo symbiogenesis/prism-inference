@@ -1342,4 +1342,185 @@ mod tests {
         assert_eq!(slots, [42, 43, 44, 45, 46, 47, 48, 49]);
         Ok(())
     }
+
+    #[test]
+    fn remaining_workers_last_worker_wakes_sleeping_caller() -> io::Result<()> {
+        for workers in [2_usize, 4, 8] {
+            let pool = NativeRowPool::new(workers)?;
+            for with_wait in [false, true] {
+                for round in 0..4_usize {
+                    let counts: Vec<AtomicUsize> =
+                        (0..workers).map(|_| AtomicUsize::new(0)).collect();
+                    let saw_sleep_as_last = AtomicBool::new(false);
+                    let saw_sleep_in_on_wait = AtomicBool::new(false);
+                    let task = |index: usize| {
+                        counts[index].fetch_add(1, Ordering::Relaxed);
+                        if index == 0 {
+                            // Wait for caller to park and all other background workers to finish
+                            // so only the single `prev == 1` worker wakes the caller.
+                            let start = std::time::Instant::now();
+                            while start.elapsed() < Duration::from_millis(250) {
+                                if pool.shared.caller_sleeping.load(Ordering::Acquire)
+                                    && pool.shared.remaining_workers.load(Ordering::Acquire) == 1
+                                {
+                                    saw_sleep_as_last.store(true, Ordering::Release);
+                                    break;
+                                }
+                                thread::yield_now();
+                            }
+                        }
+                    };
+                    if with_wait {
+                        pool.dispatch_with_wait(workers, task, || {
+                            if pool.shared.caller_sleeping.load(Ordering::Acquire) {
+                                saw_sleep_in_on_wait.store(true, Ordering::Release);
+                            }
+                        });
+                    } else {
+                        pool.dispatch(workers, task);
+                    }
+                    assert!(
+                        saw_sleep_as_last.load(Ordering::Acquire),
+                        "workers={workers} with_wait={with_wait} round={round}"
+                    );
+                    assert!(
+                        !saw_sleep_in_on_wait.load(Ordering::Acquire),
+                        "on_wait observed caller_sleeping=true"
+                    );
+                    assert_eq!(pool.shared.remaining_workers.load(Ordering::Acquire), 0);
+                    assert!(!pool.shared.caller_sleeping.load(Ordering::Acquire));
+                    for count in &counts {
+                        assert_eq!(count.load(Ordering::Relaxed), 1);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn has_wait_timeout_wakeup_keeps_polling_until_workers_finish() -> io::Result<()> {
+        let pool = NativeRowPool::new(4)?;
+        let caller_task_done = AtomicBool::new(false);
+        let saw_sleep_in_on_wait = AtomicBool::new(false);
+        let wait_after_caller = AtomicUsize::new(0);
+        let late_wait_seen = AtomicBool::new(false);
+        let start = std::time::Instant::now();
+        let worker_sleep = Duration::from_millis(15);
+
+        pool.dispatch_with_wait(
+            4,
+            |index| {
+                if index == 0 {
+                    thread::sleep(worker_sleep);
+                } else if index == 3 {
+                    caller_task_done.store(true, Ordering::Release);
+                }
+            },
+            || {
+                if pool.shared.caller_sleeping.load(Ordering::Acquire) {
+                    saw_sleep_in_on_wait.store(true, Ordering::Release);
+                }
+                if caller_task_done.load(Ordering::Acquire) {
+                    wait_after_caller.fetch_add(1, Ordering::Relaxed);
+                    if start.elapsed() >= Duration::from_millis(4) {
+                        late_wait_seen.store(true, Ordering::Release);
+                    }
+                }
+            },
+        );
+
+        assert!(start.elapsed() >= worker_sleep);
+        assert!(!saw_sleep_in_on_wait.load(Ordering::Acquire));
+        assert!(wait_after_caller.load(Ordering::Relaxed) >= 2);
+        assert!(late_wait_seen.load(Ordering::Acquire));
+        assert_eq!(pool.shared.remaining_workers.load(Ordering::Acquire), 0);
+        assert!(!pool.shared.caller_sleeping.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[test]
+    fn early_worker_panic_propagates_after_slower_workers_finish() -> io::Result<()> {
+        let pool = NativeRowPool::new(4)?;
+        for round in 0..8_usize {
+            let slower_done = AtomicUsize::new(0);
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                pool.dispatch(4, |index| {
+                    if index == 0 {
+                        assert!(index != 0, "early injected worker panic");
+                    } else if index < 3 {
+                        let start = std::time::Instant::now();
+                        while pool.shared.remaining_workers.load(Ordering::Acquire) > 2
+                            && start.elapsed() < Duration::from_millis(50)
+                        {
+                            thread::yield_now();
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                        slower_done.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                });
+            }));
+            let payload = match res {
+                Ok(()) => return Err(io::Error::other("expected worker panic to propagate")),
+                Err(payload) => payload,
+            };
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+            assert_eq!(msg, Some("early injected worker panic"), "round={round}");
+            assert_eq!(slower_done.load(Ordering::Acquire), 2, "round={round}");
+            assert_eq!(pool.shared.remaining_workers.load(Ordering::Acquire), 0);
+            assert!(!pool.shared.caller_sleeping.load(Ordering::Acquire));
+        }
+
+        let mut recovered = [0_usize; 4];
+        pool.dispatch_mut(&mut recovered, |index, slot| {
+            *slot = index + 7;
+        });
+        assert_eq!(recovered, [7, 8, 9, 10]);
+        Ok(())
+    }
+
+    #[test]
+    fn rapid_back_to_back_dispatches_across_varying_worker_caps() -> io::Result<()> {
+        let pool = NativeRowPool::new(8)?;
+        let caps = [1_usize, 2, 3, 4, 6, 8, 12];
+        let task_counts = [1_usize, 2, 4, 7, 8, 13, 32];
+        let counts: Vec<AtomicUsize> = (0..32).map(|_| AtomicUsize::new(0)).collect();
+
+        for round in 0..400_usize {
+            let max_workers = caps[round % caps.len()];
+            let tasks = task_counts[(round / caps.len() + round) % task_counts.len()];
+            for slot in &counts[..tasks] {
+                slot.store(0, Ordering::Relaxed);
+            }
+            if round % 2 == 0 {
+                pool.dispatch_with_max_workers_and_wait(
+                    tasks,
+                    max_workers,
+                    |index| {
+                        counts[index].fetch_add(1, Ordering::Relaxed);
+                    },
+                    || {},
+                );
+            } else {
+                pool.dispatch(tasks, |index| {
+                    counts[index].fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            assert_eq!(pool.shared.remaining_workers.load(Ordering::Acquire), 0);
+            assert!(!pool.shared.caller_sleeping.load(Ordering::Acquire));
+            for (index, count) in counts[..tasks].iter().enumerate() {
+                assert_eq!(
+                    count.load(Ordering::Relaxed),
+                    1,
+                    "round={round} max_workers={max_workers} tasks={tasks} index={index}"
+                );
+            }
+        }
+        Ok(())
+    }
 }

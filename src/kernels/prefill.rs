@@ -135,6 +135,14 @@ struct PreparedBatch {
     columns: usize,
     pinned: bool,
     contract: ActivationContract,
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    pq2_only: bool,
     tensors: [Option<crate::model::WeakTensorBytes>; 4],
 }
 
@@ -320,6 +328,13 @@ impl ProjectionTile {
     }
 
     #[cfg(test)]
+    pub(super) fn preparations_q8k_empty(&self, count: usize) -> bool {
+        self.preparations[..count]
+            .iter()
+            .all(|scratch| scratch.q8k.is_empty() && scratch.q8k.capacity() == 0)
+    }
+
+    #[cfg(test)]
     pub(crate) fn project(
         &mut self,
         tensor: &Tensor,
@@ -444,6 +459,27 @@ impl ProjectionTile {
                 return Err(invalid("invalid bounded projection tile"));
             }
             let current_contract = ActivationContract::for_tensor(tensor, columns, pinned);
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            let prepare_pq2 = tensor.kind == PQ2
+                && max_rows >= 4
+                && columns.is_multiple_of(256)
+                && !matches!(self.backend, MatvecBackend::Scalar);
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            let pq2_only = prepare_pq2
+                && tensors.iter().all(|sibling| sibling.kind == PQ2)
+                && bonsai_neon_dot::Pq2Dotprod::detect().is_some();
             let reuse_prepared = supports_tiled_rows(tensor.kind)
                 && self.preparations.len() >= inputs.len()
                 && previous_preparation.as_ref().is_some_and(|prepared| {
@@ -451,6 +487,28 @@ impl ProjectionTile {
                         && prepared.columns == columns
                         && prepared.pinned == pinned
                         && prepared.contract == current_contract
+                        && {
+                            #[cfg(all(
+                                feature = "experimental-neon",
+                                target_arch = "aarch64",
+                                target_os = "windows",
+                                target_env = "msvc",
+                                target_feature = "neon"
+                            ))]
+                            {
+                                !prepared.pq2_only || pq2_only
+                            }
+                            #[cfg(not(all(
+                                feature = "experimental-neon",
+                                target_arch = "aarch64",
+                                target_os = "windows",
+                                target_env = "msvc",
+                                target_feature = "neon"
+                            )))]
+                            {
+                                true
+                            }
+                        }
                         && previous.is_some_and(|prev| {
                             supports_tiled_rows(prev.kind)
                                 && dimensions(prev).is_ok_and(|(prev_cols, _, _)| {
@@ -474,17 +532,6 @@ impl ProjectionTile {
                     MatvecScratch::with_backend(self.backend)
                 });
             }
-            #[cfg(all(
-                feature = "experimental-neon",
-                target_arch = "aarch64",
-                target_os = "windows",
-                target_env = "msvc",
-                target_feature = "neon"
-            ))]
-            let prepare_pq2 = tensor.kind == PQ2
-                && max_rows >= 4
-                && columns.is_multiple_of(256)
-                && !matches!(self.backend, MatvecBackend::Scalar);
             let parallel_prepare = !reuse_prepared && self.row_parallelism.uses_pool(inputs.len());
             for ((scratch, input), output) in self
                 .preparations
@@ -497,7 +544,6 @@ impl ProjectionTile {
                 check()?;
                 scratch.pinned_accumulation = pinned;
                 if !reuse_prepared && !parallel_prepare {
-                    scratch.prepare_input(tensor, input)?;
                     #[cfg(all(
                         feature = "experimental-neon",
                         target_arch = "aarch64",
@@ -505,9 +551,22 @@ impl ProjectionTile {
                         target_env = "msvc",
                         target_feature = "neon"
                     ))]
-                    if prepare_pq2 {
-                        scratch.prepare_pq2_consumption()?;
+                    if pq2_only {
+                        scratch.prepare_pq2_only_input(tensor, input)?;
+                    } else {
+                        scratch.prepare_input(tensor, input)?;
+                        if prepare_pq2 {
+                            scratch.prepare_pq2_consumption()?;
+                        }
                     }
+                    #[cfg(not(all(
+                        feature = "experimental-neon",
+                        target_arch = "aarch64",
+                        target_os = "windows",
+                        target_env = "msvc",
+                        target_feature = "neon"
+                    )))]
+                    scratch.prepare_input(tensor, input)?;
                 }
                 output.try_reserve_exact(rows.saturating_sub(output.len()))?;
             }
@@ -517,7 +576,7 @@ impl ProjectionTile {
                     1,
                     |base, chunk| {
                         for (offset, scratch) in chunk.iter_mut().enumerate() {
-                            scratch.prepare_input(tensor, &inputs[base + offset])?;
+                            let input = &inputs[base + offset];
                             #[cfg(all(
                                 feature = "experimental-neon",
                                 target_arch = "aarch64",
@@ -525,9 +584,22 @@ impl ProjectionTile {
                                 target_env = "msvc",
                                 target_feature = "neon"
                             ))]
-                            if prepare_pq2 {
-                                scratch.prepare_pq2_consumption()?;
+                            if pq2_only {
+                                scratch.prepare_pq2_only_input(tensor, input)?;
+                            } else {
+                                scratch.prepare_input(tensor, input)?;
+                                if prepare_pq2 {
+                                    scratch.prepare_pq2_consumption()?;
+                                }
                             }
+                            #[cfg(not(all(
+                                feature = "experimental-neon",
+                                target_arch = "aarch64",
+                                target_os = "windows",
+                                target_env = "msvc",
+                                target_feature = "neon"
+                            )))]
+                            scratch.prepare_input(tensor, input)?;
                         }
                         Ok(())
                     },
@@ -541,9 +613,9 @@ impl ProjectionTile {
                 target_feature = "neon"
             ))]
             if reuse_prepared && prepare_pq2 {
-                for scratch in &mut self.preparations[..inputs.len()] {
+                for (scratch, input) in self.preparations[..inputs.len()].iter_mut().zip(inputs) {
                     if scratch.pq2_consumption.is_empty() {
-                        scratch.prepare_pq2_consumption()?;
+                        scratch.prepare_pq2_from_f32(input)?;
                     }
                 }
             }
@@ -1328,6 +1400,33 @@ impl ProjectionTile {
                     *decoded_blocks = decoded_blocks.saturating_add(row_blocks);
                     return Ok(values);
                 }
+                #[cfg(all(
+                    feature = "experimental-neon",
+                    target_arch = "aarch64",
+                    target_os = "windows",
+                    target_env = "msvc",
+                    target_feature = "neon"
+                ))]
+                if tensor.kind == PQ2
+                    && columns.is_multiple_of(256)
+                    && backend != MatvecBackend::Scalar
+                    && preparations
+                        .iter()
+                        .all(|scratch| scratch.pq2_consumption.len() >= pq2_block_count)
+                {
+                    let mut sums = [0.0_f32; MAX_TILE_TOKENS];
+                    for (sum, scratch) in sums.iter_mut().zip(preparations) {
+                        let consumer = super::packed_pq2::Consumer::new(&scratch.pq2_consumption)?;
+                        *sum = if pinned {
+                            consumer.dot_row::<true>(row)?
+                        } else {
+                            consumer.dot_row::<false>(row)?
+                        };
+                    }
+                    let row_blocks = u64::try_from(pq2_block_count)?;
+                    *decoded_blocks = decoded_blocks.saturating_add(row_blocks);
+                    return Ok(sums);
+                }
                 let mut sums = [0.0_f32; MAX_TILE_TOKENS];
                 let mut lanes = [[0.0_f32; 4]; MAX_TILE_TOKENS];
                 let bytes = if tensor.kind == PQ2 { 34 } else { 28 };
@@ -1605,6 +1704,20 @@ impl ProjectionTile {
                 columns,
                 pinned,
                 contract: ActivationContract::for_tensor(tensor, columns, pinned),
+                #[cfg(all(
+                    feature = "experimental-neon",
+                    target_arch = "aarch64",
+                    target_os = "windows",
+                    target_env = "msvc",
+                    target_feature = "neon"
+                ))]
+                pq2_only: tensor.kind == PQ2
+                    && columns.is_multiple_of(256)
+                    && !matches!(self.backend, MatvecBackend::Scalar)
+                    && !self.preparations[..inputs.len()].is_empty()
+                    && self.preparations[..inputs.len()].iter().all(|scratch| {
+                        scratch.q8k.is_empty() && !scratch.pq2_consumption.is_empty()
+                    }),
                 tensors: prepared_tensors,
             });
         }

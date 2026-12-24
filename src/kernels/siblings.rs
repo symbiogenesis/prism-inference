@@ -86,7 +86,7 @@ impl PreparedMatvec<'_> {
         ))]
         if matches!(backend, MatvecBackend::ExperimentalNeon) && scratch.pq2_consumption.is_empty()
         {
-            scratch.prepare_pq2_consumption()?;
+            scratch.prepare_pq2_from_f32(self.input)?;
         }
         if scratch.row_parallelism.workers() > 1 {
             scratch.statistics.grouped_row_dispatches =

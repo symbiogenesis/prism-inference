@@ -2462,6 +2462,83 @@ impl MatvecScratch {
         target_env = "msvc",
         target_feature = "neon"
     ))]
+    pub(super) fn prepare_pq2_only_input(
+        &mut self,
+        tensor: &Tensor,
+        input: &[f32],
+    ) -> Result<(usize, usize, usize)> {
+        self.pq2_consumption.clear();
+        self.ptq1_consumption.clear();
+        self.ptq1_compact_consumption.clear();
+        self.q8k.clear();
+        self.q8.clear();
+        self.activations.clear();
+        let (columns, rows, row_bytes) = dimensions(tensor)?;
+        if tensor.kind != PQ2 || !columns.is_multiple_of(256) || input.len() != columns {
+            return Err(invalid(
+                "matvec requires a matching finite activation vector",
+            ));
+        }
+        self.prepare_pq2_from_f32(input)?;
+        #[cfg(test)]
+        {
+            self.preparations += 1;
+        }
+        Ok((columns, rows, row_bytes))
+    }
+
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    fn matvec_pq2_only_into(
+        &mut self,
+        tensor: &Tensor,
+        input: &[f32],
+        output: &mut Vec<f32>,
+    ) -> Result<()> {
+        self.reset_diagnostics();
+        self.statistics.preparations = self.statistics.preparations.saturating_add(1);
+        let (_, rows, row_bytes) = match self.prepare_pq2_only_input(tensor, input) {
+            Ok(dims) => dims,
+            Err(error) => {
+                self.statistics.preparation_failures =
+                    self.statistics.preparation_failures.saturating_add(1);
+                output.clear();
+                return Err(error);
+            }
+        };
+        self.reset_diagnostics();
+        let backend = self.record_selected_dispatch();
+        debug_assert!(matches!(backend, MatvecBackend::ExperimentalNeon));
+        let _ = backend;
+        if self.row_parallelism.uses_pool(rows) {
+            self.statistics.parallel_row_operations =
+                self.statistics.parallel_row_operations.saturating_add(1);
+        }
+        let result = if self.pinned_accumulation {
+            self.fill_pq2_consumption::<true>(&tensor.data, row_bytes, output)
+        } else {
+            self.fill_pq2_consumption::<false>(&tensor.data, row_bytes, output)
+        };
+        if result.is_err() {
+            output.clear();
+        }
+        self.diagnostics.succeeded = result.is_ok();
+        self.statistics.record(self.diagnostics);
+        result
+    }
+
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
     pub(super) fn prepare_ptq1_consumption(&mut self) -> Result<()> {
         if !self.ptq1_consumption.is_empty()
             || !self.ptq1_compact_consumption.is_empty()
@@ -2714,6 +2791,22 @@ pub fn matvec_into(
     output: &mut Vec<f32>,
     scratch: &mut MatvecScratch,
 ) -> Result<()> {
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    if !matches!(scratch.requested_backend(), MatvecBackend::Scalar)
+        && tensor.kind == PQ2
+        && tensor
+            .dimensions
+            .first()
+            .is_some_and(|&c| c.is_multiple_of(256))
+    {
+        return scratch.matvec_pq2_only_into(tensor, input, output);
+    }
     let result = scratch
         .prepare_borrowed(tensor, input)
         .and_then(|mut prepared| prepared.matvec_into(tensor, output));

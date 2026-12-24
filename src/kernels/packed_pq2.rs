@@ -119,10 +119,6 @@ impl super::MatvecScratch {
             target_feature = "neon"
         )
     ))]
-    #[allow(
-        dead_code,
-        reason = "Single-pass F32-to-PQ2 activation quantization is wired and tested for direct projection preparation."
-    )]
     pub(super) fn prepare_pq2_from_f32(&mut self, input: &[f32]) -> Result<()> {
         prepare_from_f32(input, &mut self.pq2_consumption, self.pinned_accumulation)
     }
@@ -130,10 +126,16 @@ impl super::MatvecScratch {
 
 /// Quantizes `input` (`256`-multiple width) directly into packed PQ2 `Activations`
 /// without allocating or reading back `Q8KBlock` buffers.
-#[allow(
-    dead_code,
-    reason = "Single-pass F32-to-PQ2 activation quantization is wired and tested for direct projection preparation."
-)]
+#[cfg(any(
+    test,
+    all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    )
+))]
 #[expect(
     clippy::too_many_lines,
     reason = "Single-pass F32-to-PQ2 activation quantization preserves per-group rounding, extrema, and fallback."
@@ -723,6 +725,183 @@ mod tests {
                 assert!(fused_scratch.prepare_pq2_from_f32(&bad_input).is_err());
                 assert!(fused_scratch.pq2_consumption.is_empty());
                 assert!(fused_scratch.prepare_pq2_from_f32(&[1.0_f32; 128]).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    #[test]
+    fn pq2_single_pass_decode_siblings_and_prefill_skip_q8k_with_bit_exact_parity() -> Result<()> {
+        for columns in [256, 512] {
+            let input: Vec<f32> = (0..columns)
+                .map(|lane| {
+                    [
+                        0.0, -0.0, 0.5, -0.5, 1.5, -1.5, 127.0, -128.0, 63.5, -3.25, 0.125,
+                    ][lane % 11]
+                })
+                .collect();
+            let first = weights(columns, 13);
+            let second = weights(columns, 5);
+            for pinned in [false, true] {
+                let mut scalar_scratch = if pinned {
+                    MatvecScratch::with_pinned_backend(MatvecBackend::Scalar)
+                } else {
+                    MatvecScratch::with_backend(MatvecBackend::Scalar)
+                };
+                let mut expected_first = Vec::new();
+                let mut expected_second = Vec::new();
+                matvec_into(&first, &input, &mut expected_first, &mut scalar_scratch)?;
+                matvec_into(&second, &input, &mut expected_second, &mut scalar_scratch)?;
+                let exp_first_bits: Vec<u32> =
+                    expected_first.iter().copied().map(f32::to_bits).collect();
+                let exp_second_bits: Vec<u32> =
+                    expected_second.iter().copied().map(f32::to_bits).collect();
+
+                // 1) Decode fast path skips Q8KBlock materialization completely.
+                let mut decode_scratch = if pinned {
+                    MatvecScratch::with_pinned_backend(MatvecBackend::ExperimentalNeon)
+                } else {
+                    MatvecScratch::with_backend(MatvecBackend::ExperimentalNeon)
+                };
+                let mut decode_out = Vec::new();
+                matvec_into(&first, &input, &mut decode_out, &mut decode_scratch)?;
+                assert!(decode_scratch.q8k.is_empty());
+                assert_eq!(decode_scratch.q8k.capacity(), 0);
+                assert_eq!(decode_scratch.pq2_consumption.len(), columns / 128);
+                assert_eq!(
+                    decode_out
+                        .iter()
+                        .copied()
+                        .map(f32::to_bits)
+                        .collect::<Vec<_>>(),
+                    exp_first_bits
+                );
+                assert_eq!(decode_scratch.statistics().matrix_successes, 1);
+                assert_eq!(decode_scratch.statistics().preparations, 1);
+                assert!(decode_scratch.diagnostics().succeeded);
+
+                // Error parity on NaN, +Inf, -Inf, subnormal scale overflow, and bad length.
+                for bad_value in [
+                    f32::NAN,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::MIN_POSITIVE,
+                ] {
+                    let mut bad_input = vec![0.0_f32; columns];
+                    bad_input[columns - 1] = bad_value;
+                    let mut err_out = vec![1.0_f32; 4];
+                    assert!(
+                        matvec_into(&first, &bad_input, &mut err_out, &mut decode_scratch).is_err()
+                    );
+                    assert!(err_out.is_empty());
+                    assert!(decode_scratch.pq2_consumption.is_empty());
+                    assert!(decode_scratch.q8k.is_empty());
+                }
+                let mut bad_out = vec![1.0_f32; 4];
+                assert!(
+                    matvec_into(
+                        &first,
+                        &input[..columns - 1],
+                        &mut bad_out,
+                        &mut decode_scratch
+                    )
+                    .is_err()
+                );
+                assert!(bad_out.is_empty());
+
+                // 2) Sibling group calls prepare_pq2_from_f32 directly and matches bit-for-bit.
+                let mut sib_scratch = if pinned {
+                    MatvecScratch::with_pinned_backend(MatvecBackend::ExperimentalNeon)
+                } else {
+                    MatvecScratch::with_backend(MatvecBackend::ExperimentalNeon)
+                };
+                let mut out_a = Vec::new();
+                let mut out_b = Vec::new();
+                {
+                    let mut prepared = sib_scratch.prepare(&first, &input)?;
+                    prepared.matvec_pq2_siblings_into(
+                        &[&first, &second],
+                        &mut [&mut out_a, &mut out_b],
+                    )?;
+                }
+                assert_eq!(
+                    out_a.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                    exp_first_bits
+                );
+                assert_eq!(
+                    out_b.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                    exp_second_bits
+                );
+
+                // 3) Prefill tile skips Q8KBlock materialization including odd tail rows (13, 5).
+                let inputs = vec![input.clone(); 5];
+                let mut tile = crate::kernels::prefill::ProjectionTile::with_backend(
+                    MatvecBackend::ExperimentalNeon,
+                );
+                let mut tile_a = vec![Vec::new(); inputs.len()];
+                let mut tile_b = vec![Vec::new(); inputs.len()];
+                tile.project_siblings_with_previous(
+                    None,
+                    &[&first, &second],
+                    &inputs,
+                    &mut [&mut tile_a, &mut tile_b],
+                    pinned,
+                    &|| Ok(()),
+                )?;
+                if bonsai_neon_dot::Pq2Dotprod::detect().is_some() {
+                    assert!(tile.preparations_q8k_empty(inputs.len()));
+                }
+                for out in &tile_a {
+                    assert_eq!(
+                        out.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                        exp_first_bits
+                    );
+                }
+                for out in &tile_b {
+                    assert_eq!(
+                        out.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                        exp_second_bits
+                    );
+                }
+
+                // 4) Switching from a pq2_only batch to Q4_K (same Q8K contract) must re-prepare q8k.
+                let q4k_row_bytes = (columns / 256) * 144;
+                let mut q4k_data = vec![0_u8; q4k_row_bytes * 4];
+                for row in q4k_data.chunks_exact_mut(q4k_row_bytes) {
+                    row[..2].copy_from_slice(&0x3c00_u16.to_le_bytes());
+                }
+                let q4k = Tensor {
+                    name: "q4k-after-pq2".to_owned(),
+                    dimensions: vec![columns, 4],
+                    kind: 12,
+                    data: Arc::<[u8]>::from(q4k_data).into(),
+                };
+                let mut q4k_out = vec![Vec::new(); inputs.len()];
+                tile.project_with_previous(
+                    Some(&first),
+                    &q4k,
+                    &inputs,
+                    &mut q4k_out,
+                    pinned,
+                    &|| Ok(()),
+                )?;
+                let mut expected_q4k = Vec::new();
+                matvec_into(&q4k, &input, &mut expected_q4k, &mut scalar_scratch)?;
+                let exp_q4k_bits: Vec<u32> =
+                    expected_q4k.iter().copied().map(f32::to_bits).collect();
+                for out in &q4k_out {
+                    assert_eq!(
+                        out.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+                        exp_q4k_bits
+                    );
+                }
             }
         }
         Ok(())

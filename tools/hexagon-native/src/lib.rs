@@ -18,6 +18,7 @@ mod compute;
 mod hmx_projection;
 mod htp_ops;
 mod native_q2;
+pub mod native_q2_prefill;
 mod power;
 mod projection;
 mod session;

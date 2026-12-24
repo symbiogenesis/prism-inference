@@ -528,6 +528,134 @@ pub(crate) fn prepare_shader_specs_parallel<const N: usize>(
         .map_err(|_| Error::InvalidInput("prepared shader spec count mismatch".to_owned()))
 }
 
+/// Model-specialized shader compilation filter eliminating unused encoding, pinned-mode,
+/// KV-precision, and CoopMat `vkCreateComputePipelines` calls at cold startup while keeping
+/// the full `BSVKPC01` shader bundle digest deterministic.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent shader capability/encoding filter flags matching model tensor metadata."
+)]
+pub(crate) struct PipelineCompileProfile {
+    pub(crate) needs_pq2: bool,
+    pub(crate) needs_ptq1: bool,
+    pub(crate) needs_q8_0: bool,
+    /// `Some(true)` compiles only pinned variants; `Some(false)` only unpinned/source; `None` both.
+    pub(crate) pinned_only: Option<bool>,
+    pub(crate) needs_f16_kv: bool,
+    pub(crate) needs_f32_kv: bool,
+    pub(crate) needs_coopmat: bool,
+}
+
+impl PipelineCompileProfile {
+    pub(crate) const fn all() -> Self {
+        Self {
+            needs_pq2: true,
+            needs_ptq1: true,
+            needs_q8_0: true,
+            pinned_only: None,
+            needs_f16_kv: true,
+            needs_f32_kv: true,
+            needs_coopmat: true,
+        }
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Returns whether a prepared shader descriptor `tag` is reachable under `profile`.
+pub(crate) fn shader_tag_needed(tag: &[u8], profile: PipelineCompileProfile) -> bool {
+    // 1. Weight encoding gating.
+    if (tag.starts_with(b"pq2_q8k") || tag.starts_with(b"pq2_q8_0")) && !profile.needs_pq2 {
+        return false;
+    }
+    if (tag.starts_with(b"ptq1_q8_0") || tag == b"ptq1_q8k") && !profile.needs_ptq1 {
+        return false;
+    }
+    if tag.starts_with(b"q8_0_q8_0") && !profile.needs_q8_0 {
+        return false;
+    }
+    if (tag.starts_with(b"quant_q8k_") || contains_bytes(tag, b"_hadamard1024_q8k_"))
+        && !profile.needs_pq2
+    {
+        return false;
+    }
+    if (tag.starts_with(b"quant_q8_0_") || contains_bytes(tag, b"_hadamard1024_q8_0_"))
+        && !(profile.needs_pq2 || profile.needs_ptq1 || profile.needs_q8_0)
+    {
+        return false;
+    }
+
+    // 2. Pinned vs unpinned/source arithmetic gating.
+    if let Some(pinned) = profile.pinned_only {
+        if tag.starts_with(b"pq2_q8k") {
+            let is_unfused_or_unpinned =
+                contains_bytes(tag, b"unfused") || contains_bytes(tag, b"unpinned");
+            let is_fused_or_pinned = (!contains_bytes(tag, b"unfused")
+                && contains_bytes(tag, b"fused"))
+                || contains_bytes(tag, b"_pinned");
+            if pinned && is_unfused_or_unpinned {
+                return false;
+            }
+            if !pinned && is_fused_or_pinned {
+                return false;
+            }
+        } else if tag.starts_with(b"ptq1_q8_0") && !tag.starts_with(b"ptq1_q8_0_gate_up_swiglu") {
+            let is_pinned = tag.ends_with(b"_pinned");
+            if pinned != is_pinned {
+                return false;
+            }
+        } else {
+            let is_unpinned = contains_bytes(tag, b"_unpinned") || contains_bytes(tag, b"_source");
+            let is_pinned = contains_bytes(tag, b"_pinned") && !contains_bytes(tag, b"_unpinned");
+            if pinned && is_unpinned {
+                return false;
+            }
+            if !pinned && is_pinned {
+                return false;
+            }
+        }
+    }
+
+    // 3. KV cache precision gating.
+    let is_f16_kv = tag.ends_with(b"_f16kv")
+        || tag == b"kv_append_f16"
+        || tag == b"kv_append_batched_f16"
+        || tag == b"rms_norm_rope_kv_append_f16"
+        || tag == b"attn_flash_decode_combine"
+        || tag == b"attn_flash_verify_combine";
+    if is_f16_kv && !profile.needs_f16_kv {
+        return false;
+    }
+    let is_f32_kv = tag == b"attn_qk_scores"
+        || tag == b"attn_pv_accum"
+        || tag == b"attn_fused_f16prob"
+        || tag == b"kv_append_f32"
+        || tag == b"kv_append_batched_f32";
+    if is_f32_kv && !profile.needs_f32_kv {
+        return false;
+    }
+    true
+}
+
+/// Filters prepared shader specs according to `profile`, returning `(original_indices, batch_specs)`.
+pub(crate) fn filter_prepared_specs(
+    modules: &[PreparedShaderSpec],
+    profile: PipelineCompileProfile,
+) -> (Vec<usize>, Vec<(&[u32], usize, usize)>) {
+    let mut indices = Vec::with_capacity(modules.len());
+    let mut specs = Vec::with_capacity(modules.len());
+    for (idx, spec) in modules.iter().enumerate() {
+        if shader_tag_needed(spec.tag, profile) {
+            indices.push(idx);
+            specs.push((spec.words.as_slice(), spec.num_buffers, spec.push_u32s));
+        }
+    }
+    (indices, specs)
+}
+
 pub(crate) struct PreparedProjectionShaders {
     pub(crate) digest_sha256: String,
     modules: [PreparedShaderSpec; 80],
@@ -810,20 +938,32 @@ impl ProjectionPipelines {
         })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Compiles all 68 prepared projection SPIR-V modules into Vulkan compute pipelines in one batch."
-    )]
     pub(crate) fn compile_prepared(
         device: &mut AdrenoVulkanDevice,
         prepared: &PreparedProjectionShaders,
     ) -> Result<Self, Error> {
-        let batch_specs: Vec<(&[u32], usize, usize)> = prepared
-            .modules
-            .iter()
-            .map(|spec| (spec.words.as_slice(), spec.num_buffers, spec.push_u32s))
-            .collect();
-        let ids = device.create_compute_pipelines_batch(&batch_specs)?;
+        Self::compile_prepared_filtered(device, prepared, PipelineCompileProfile::all())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Compiles the model-specialized subset of prepared projection SPIR-V modules into Vulkan compute pipelines."
+    )]
+    pub(crate) fn compile_prepared_filtered(
+        device: &mut AdrenoVulkanDevice,
+        prepared: &PreparedProjectionShaders,
+        profile: PipelineCompileProfile,
+    ) -> Result<Self, Error> {
+        let (indices, batch_specs) = filter_prepared_specs(&prepared.modules, profile);
+        let compiled_ids = device.create_compute_pipelines_batch(&batch_specs)?;
+        let fallback = compiled_ids
+            .first()
+            .copied()
+            .ok_or_else(|| Error::InvalidInput("no projection pipelines selected".to_owned()))?;
+        let mut ids = vec![fallback; prepared.modules.len()];
+        for (&orig_idx, &pipe_id) in indices.iter().zip(&compiled_ids) {
+            ids[orig_idx] = pipe_id;
+        }
         let [
             pq2_q8k_fused,
             pq2_q8k_unfused,
@@ -5189,6 +5329,58 @@ mod tests {
         assert!(tags.contains_key(b"pq2_q8_0_32tok_128x32".as_slice()));
         assert!(tags.contains_key(b"ptq1_q8_0_32tok_128x32".as_slice()));
         assert!(tags.contains_key(b"ptq1_q8_0_32tok_128x32_pinned".as_slice()));
+
+        // Verify lazy model-specialized filtering slashes compiled count while keeping
+        // the BSVKPC01 shader bundle digest strictly invariant.
+        let pq2_pinned = PipelineCompileProfile {
+            needs_pq2: true,
+            needs_ptq1: false,
+            needs_q8_0: false,
+            pinned_only: Some(true),
+            needs_f16_kv: true,
+            needs_f32_kv: false,
+            needs_coopmat: false,
+        };
+        let ptq1_pinned = PipelineCompileProfile {
+            needs_pq2: false,
+            needs_ptq1: true,
+            needs_q8_0: false,
+            pinned_only: Some(true),
+            needs_f16_kv: true,
+            needs_f32_kv: false,
+            needs_coopmat: false,
+        };
+        let q8_only = PipelineCompileProfile {
+            needs_pq2: false,
+            needs_ptq1: false,
+            needs_q8_0: true,
+            pinned_only: Some(false),
+            needs_f16_kv: false,
+            needs_f32_kv: true,
+            needs_coopmat: false,
+        };
+        let (all_idx, _) = filter_prepared_specs(&p_wave.modules, PipelineCompileProfile::all());
+        let (pq2_idx, _) = filter_prepared_specs(&p_wave.modules, pq2_pinned);
+        let (ptq1_idx, _) = filter_prepared_specs(&p_wave.modules, ptq1_pinned);
+        let (q8_idx, _) = filter_prepared_specs(&p_wave.modules, q8_only);
+        assert_eq!(all_idx.len(), 80);
+        assert!(pq2_idx.len() < 45, "got {}", pq2_idx.len());
+        assert!(ptq1_idx.len() < 35, "got {}", ptq1_idx.len());
+        assert!(q8_idx.len() < 25, "got {}", q8_idx.len());
+        assert!(
+            pq2_idx
+                .iter()
+                .all(|&i| !p_wave.modules[i].tag.starts_with(b"ptq1_"))
+        );
+        assert!(
+            ptq1_idx
+                .iter()
+                .all(|&i| !p_wave.modules[i].tag.starts_with(b"pq2_"))
+        );
+        assert!(q8_idx.iter().all(|&i| {
+            !p_wave.modules[i].tag.starts_with(b"pq2_")
+                && !p_wave.modules[i].tag.starts_with(b"ptq1_")
+        }));
         assert!(tags.contains_key(b"q8_0_q8_0_32tok_128x32".as_slice()));
         assert!(tags.contains_key(b"quant_q8_0_pinned_native_batched".as_slice()));
         assert!(tags.contains_key(b"pq2_q8k_gate_up_swiglu_splitk_unpinned".as_slice()));

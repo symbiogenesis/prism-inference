@@ -37,13 +37,14 @@ use crate::{
         MAX_DESCRIPTOR_SETS_PER_SUBMIT, PipelineId, VulkanExecutionTimings, WeightArena,
     },
     executor::{
-        BatchTokenPath, KIND_PQ2, KIND_PTQ1, KIND_Q8_0, MIN_SCRATCH_BYTES,
+        BatchTokenPath, KIND_PQ2, KIND_PTQ1, KIND_Q8_0, MIN_SCRATCH_BYTES, PipelineCompileProfile,
         PreparedProjectionShaders, PreparedShaderSpec, ProjectionPipelines, Q8_0_WORDS_PER_BLOCK,
         Q8K_4PLANE_WORDS_PER_HALF, ShaderModuleDescriptor, attention_push_constants, checked_grid,
-        checked_grid_limits, ensure_finite_f32, f32_slice_bytes, hadamard_norm_bits,
-        prepare_shader_specs_parallel, repack_coalesced_into_bytes, repack_coalesced_word_count,
-        should_use_gate_up_swiglu_splitk_limits, supports_32tok_128x32, supports_32tok_gemm,
-        supports_splitk_gemv, u32_slice_bytes, validate_matrix,
+        checked_grid_limits, ensure_finite_f32, f32_slice_bytes, filter_prepared_specs,
+        hadamard_norm_bits, prepare_shader_specs_parallel, repack_coalesced_into_bytes,
+        repack_coalesced_word_count, should_use_gate_up_swiglu_splitk_limits,
+        supports_32tok_128x32, supports_32tok_gemm, supports_splitk_gemv, u32_slice_bytes,
+        validate_matrix,
     },
     hash_bytes, hash_str, hash_u32, hash_u64, hash_usize, select_attention_plan, spirv,
 };
@@ -1169,27 +1170,39 @@ impl VulkanLayerPipelines {
         })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Compiles all prepared projection, layer, LoRA, batched prefill, and attention SPIR-V pipelines in batched Vulkan calls."
-    )]
     fn compile_prepared(
         device: &mut AdrenoVulkanDevice,
         prepared: PreparedLayerShaders,
     ) -> Result<Self, Error> {
-        let proj = ProjectionPipelines::compile_prepared(device, &prepared.proj)?;
+        Self::compile_prepared_filtered(device, prepared, PipelineCompileProfile::all())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Compiles the model-specialized subset of prepared projection, layer, LoRA, batched prefill, and attention SPIR-V pipelines."
+    )]
+    fn compile_prepared_filtered(
+        device: &mut AdrenoVulkanDevice,
+        prepared: PreparedLayerShaders,
+        profile: PipelineCompileProfile,
+    ) -> Result<Self, Error> {
+        let proj = ProjectionPipelines::compile_prepared_filtered(device, &prepared.proj, profile)?;
         let digests: Vec<String> = prepared
             .modules
             .iter()
             .take(8)
             .map(|spec| spec.digest.clone())
             .collect();
-        let batch_specs: Vec<(&[u32], usize, usize)> = prepared
-            .modules
-            .iter()
-            .map(|spec| (spec.words.as_slice(), spec.num_buffers, spec.push_u32s))
-            .collect();
-        let ids = device.create_compute_pipelines_batch(&batch_specs)?;
+        let (indices, batch_specs) = filter_prepared_specs(&prepared.modules, profile);
+        let compiled_ids = device.create_compute_pipelines_batch(&batch_specs)?;
+        let fallback = compiled_ids
+            .first()
+            .copied()
+            .ok_or_else(|| Error::InvalidInput("no layer pipelines selected".to_owned()))?;
+        let mut ids = vec![fallback; prepared.modules.len()];
+        for (&orig_idx, &pipe_id) in indices.iter().zip(&compiled_ids) {
+            ids[orig_idx] = pipe_id;
+        }
         let conv1d_gdn_gates = prepared
             .conv1d_gdn_gates
             .as_ref()
@@ -1362,7 +1375,9 @@ impl VulkanLayerPipelines {
             .try_into()
             .map_err(|_| Error::InvalidInput("layer pipeline count mismatch".to_owned()))?;
 
-        let coopmat = if let Some(shape) = device
+        let coopmat = if !profile.needs_coopmat {
+            None
+        } else if let Some(shape) = device
             .capabilities()
             .preferred_fp16_coopmat_shape()
             .cloned()
@@ -2614,6 +2629,13 @@ impl VulkanBatchedGraphExecutor {
         }
         validate_model_tensors_subset(model, &geometry, layer_count, &recurrent_flags)?;
 
+        let has_separate_output = model.tensors.contains_key("output.weight");
+        let compile_profile = infer_model_compile_profile(
+            model,
+            &config,
+            resolved_pinned_arithmetic,
+            has_separate_output,
+        );
         let use_wave64 = device.capabilities().wave64_subgroup_shuffle;
         let pipelines = match prepared_shaders {
             Some(prepared)
@@ -2622,7 +2644,11 @@ impl VulkanBatchedGraphExecutor {
                     && prepared.conv1d_gdn_gates.is_some() == config.fuse_gdn_gates
                     && prepared.vocab_top_k_tiles.is_some() == config.compact_sampled_top_k =>
             {
-                VulkanLayerPipelines::compile_prepared(&mut device, prepared)?
+                VulkanLayerPipelines::compile_prepared_filtered(
+                    &mut device,
+                    prepared,
+                    compile_profile,
+                )?
             }
             _ => {
                 let prepared = VulkanLayerPipelines::prepare(
@@ -2630,7 +2656,11 @@ impl VulkanBatchedGraphExecutor {
                     use_wave64,
                     ShaderExperiments::for_config(&config),
                 )?;
-                VulkanLayerPipelines::compile_prepared(&mut device, prepared)?
+                VulkanLayerPipelines::compile_prepared_filtered(
+                    &mut device,
+                    prepared,
+                    compile_profile,
+                )?
             }
         };
         let min_align =
@@ -2650,7 +2680,6 @@ impl VulkanBatchedGraphExecutor {
 
         let mut guard = BufferCleanupGuard::new(&mut device);
         let transforms = parse_and_upload_transforms(model, &geometry, &mut guard)?;
-        let has_separate_output = model.tensors.contains_key("output.weight");
         let uploaded_adapters = parse_and_upload_adapters(
             model,
             &geometry,
@@ -10346,6 +10375,46 @@ fn upload_matrix_by_name(
     )
 }
 
+fn infer_model_compile_profile(
+    model: &Model,
+    config: &VulkanBatchedConfig,
+    pinned_arithmetic: bool,
+    has_separate_output: bool,
+) -> PipelineCompileProfile {
+    let mut needs_pq2 = false;
+    let mut needs_ptq1 = false;
+    let mut needs_q8_0 = false;
+    for (name, tensor) in &model.tensors {
+        let is_model_weight = name.starts_with("blk.")
+            || (has_separate_output && name == "output.weight")
+            || (!has_separate_output && name == "token_embd.weight");
+        if !is_model_weight || tensor.dimensions.len() != 2 {
+            continue;
+        }
+        match tensor.kind {
+            KIND_PQ2 => needs_pq2 = true,
+            KIND_PTQ1 => needs_ptq1 = true,
+            KIND_Q8_0 => needs_q8_0 = true,
+            _ => {}
+        }
+    }
+    if !(needs_pq2 || needs_ptq1 || needs_q8_0) {
+        // Conservative fallback if no recognized quantized weight encoding was seen.
+        needs_pq2 = true;
+        needs_ptq1 = true;
+        needs_q8_0 = true;
+    }
+    PipelineCompileProfile {
+        needs_pq2,
+        needs_ptq1,
+        needs_q8_0,
+        pinned_only: Some(pinned_arithmetic),
+        needs_f16_kv: config.kv_precision == VulkanKvPrecision::Fp16,
+        needs_f32_kv: config.kv_precision == VulkanKvPrecision::Fp32,
+        needs_coopmat: config.use_coopmat_prefill && needs_pq2,
+    }
+}
+
 fn upload_matrix_tensor(
     tensor: &Tensor,
     transforms: &GraphTransforms,
@@ -13701,6 +13770,47 @@ mod tests {
         assert!(!VulkanBatchedConfig::default().compact_sampled_top_k);
         assert!(p_base.vocab_top_k_tiles.is_none());
         assert!(p_compact.vocab_top_k_tiles.is_some());
+
+        let pq2_f16 = PipelineCompileProfile {
+            needs_pq2: true,
+            needs_ptq1: false,
+            needs_q8_0: false,
+            pinned_only: Some(true),
+            needs_f16_kv: true,
+            needs_f32_kv: false,
+            needs_coopmat: false,
+        };
+        let ptq1_f16 = PipelineCompileProfile {
+            needs_pq2: false,
+            needs_ptq1: true,
+            needs_q8_0: false,
+            pinned_only: Some(true),
+            needs_f16_kv: true,
+            needs_f32_kv: false,
+            needs_coopmat: false,
+        };
+        let (all_layer, _) = filter_prepared_specs(&p_base.modules, PipelineCompileProfile::all());
+        let (pq2_layer, _) = filter_prepared_specs(&p_base.modules, pq2_f16);
+        let (ptq1_layer, _) = filter_prepared_specs(&p_base.modules, ptq1_f16);
+        assert_eq!(all_layer.len(), 141);
+        assert!(
+            pq2_layer.len() < 105,
+            "expected lazy PQ2 layer compile < 105, got {}",
+            pq2_layer.len()
+        );
+        assert!(
+            ptq1_layer.len() < 95,
+            "expected lazy PTQ1 layer compile < 95, got {}",
+            ptq1_layer.len()
+        );
+        assert!(pq2_layer.iter().all(|&i| {
+            let tag = p_base.modules[i].tag;
+            !tag.starts_with(b"ptq1_") && tag != b"kv_append_f32" && tag != b"attn_qk_scores"
+        }));
+        assert!(ptq1_layer.iter().all(|&i| {
+            let tag = p_base.modules[i].tag;
+            !tag.starts_with(b"pq2_") && tag != b"kv_append_f32" && tag != b"attn_qk_scores"
+        }));
         assert_ne!(
             p_compact.shader_digests_sha256,
             p_base.shader_digests_sha256

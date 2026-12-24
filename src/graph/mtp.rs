@@ -1,7 +1,7 @@
 //! Native single-layer MTP (`blk.64` / `nextn_predict_layers = 1`) draft block.
 //!
-//! Mirrors [`super::Qwen35`]'s exact `Arithmetic`, RMSNorm, RoPE, gated GQA,
-//! F16 KV cache, and SwiGLU conventions while owning a lightweight single-layer
+//! Mirrors [`super::Qwen35`]'s exact `Arithmetic`, `RMSNorm`, `RoPE`, gated GQA,
+//! F16 KV cache, and `SwiGLU` conventions while owning a lightweight single-layer
 //! KV cache with exact checkpoint, truncation, rollback, and reset support.
 //! Vocabulary embedding and output head projection reuse the trunk tensors.
 
@@ -213,14 +213,14 @@ impl MtpDraftBlock {
             consumed,
         )?;
         let attn_norm = load_f32_norm(model, &prefix, "attn_norm.weight", emb, consumed)?;
-        let attn_q_norm = load_f32_norm(
+        let query_norm = load_f32_norm(
             model,
             &prefix,
             "attn_q_norm.weight",
             geometry.head,
             consumed,
         )?;
-        let attn_k_norm = load_f32_norm(
+        let key_norm = load_f32_norm(
             model,
             &prefix,
             "attn_k_norm.weight",
@@ -250,8 +250,8 @@ impl MtpDraftBlock {
             attn_q,
             attn_k,
             attn_v,
-            attn_q_norm,
-            attn_k_norm,
+            attn_q_norm: query_norm,
+            attn_k_norm: key_norm,
             attn_output,
             post_attention_norm,
             ffn_gate,
@@ -833,10 +833,6 @@ fn load_f32_norm(
     Ok(values)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Match trunk OutputHead dispatch across plain, trellis, and banded heads."
-)]
 fn project_shared_head(
     output: &OutputHead,
     transforms: &Transforms,

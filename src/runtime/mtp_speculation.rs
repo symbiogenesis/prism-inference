@@ -73,9 +73,11 @@ impl Runtime<Qwen35> {
                 sampler,
                 &mut emit,
             )?;
-            let mut stats = SpeculativeStats::default();
-            stats.fallback_tokens = u64::try_from(completion.generated_tokens).unwrap_or(u64::MAX);
-            stats.target_evaluations = completion.generated_tokens;
+            let stats = SpeculativeStats {
+                fallback_tokens: u64::try_from(completion.generated_tokens).unwrap_or(u64::MAX),
+                target_evaluations: completion.generated_tokens,
+                ..SpeculativeStats::default()
+            };
             return Ok((completion, stats));
         }
 

@@ -4836,10 +4836,6 @@ impl Qwen35 {
     ///
     /// # Errors
     /// Rejects missing MTP draft blocks, invalid tokens/shapes, nonfinite values, or exhausted KV.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Keep explicit token, pre-head hidden state, RoPE position, and output buffers."
-    )]
     pub fn step_mtp_draft_into(
         &mut self,
         token_id: u32,

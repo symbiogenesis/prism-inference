@@ -7563,6 +7563,48 @@ unsafe fn ptq1_packed_8rows_pinned_sve(
 /// `row_ptrs[r]` covers `block_count * 28` readable bytes, and `act_ptr` covers
 /// `block_count` `Ptq1Activation` elements.
 #[target_feature(enable = "neon,dotprod")]
+unsafe fn ptq1_packed_16rows_pinned_sve(
+    row_ptrs: [*const u8; 16],
+    act_ptr: *const super::Ptq1Activation,
+    block_count: usize,
+    lanes: &mut [[f32; 4]; 16],
+) -> bool {
+    const K_TILE: usize = 16;
+    if block_count == 0 {
+        return true;
+    }
+    for k_base in (0..block_count).step_by(K_TILE) {
+        let tile_len = (block_count - k_base).min(K_TILE);
+        // SAFETY: `k_base < block_count` and caller guarantees `act_ptr` covers `block_count` blocks.
+        let tile_act = unsafe { act_ptr.add(k_base) };
+        let row_byte_off = k_base * 28;
+        for (half, lanes8) in lanes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let rbase = half * 8;
+            if half == 0 {
+                for &next_row in &row_ptrs[8..] {
+                    // SAFETY: `row_byte_off < block_count * 28` and caller guarantees every row covers `block_count * 28` bytes.
+                    let next_ptr = unsafe { next_row.add(row_byte_off) };
+                    prefetch_l1(next_ptr);
+                }
+            }
+            let ptrs8: [*const u8; 8] = std::array::from_fn(|r| {
+                // SAFETY: `row_byte_off < block_count * 28` and caller guarantees every row covers `block_count * 28` bytes.
+                unsafe { row_ptrs[rbase + r].add(row_byte_off) }
+            });
+            // SAFETY: `ptrs8` and `tile_act` remain valid for `tile_len` blocks; `sve` and `dotprod` were verified by caller.
+            let ok = unsafe { ptq1_packed_8rows_pinned_sve(ptrs8, tile_act, tile_len, lanes8) };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Caller must guarantee `has_sve()` and `dotprod`, `block_count > 0`, every
+/// `row_ptrs[r]` covers `block_count * 28` readable bytes, and `act_ptr` covers
+/// `block_count` `Ptq1Activation` elements.
+#[target_feature(enable = "neon,dotprod")]
 unsafe fn ptq1_packed_4rows_pinned_sve(
     row_ptrs: [*const u8; 4],
     act_ptr: *const super::Ptq1Activation,
@@ -7722,12 +7764,24 @@ fn ptq1_rows_pinned_dotprod<const ROWS: usize, const COMPACT: bool>(
         }
         return out.iter().all(|v| v.is_finite()).then_some(out);
     }
-    if ROWS == 16 && sve_act.is_none() {
+    if ROWS == 16 {
         let mut lanes = [[0.0_f32; 4]; 16];
         let ptrs: [*const u8; 16] = std::array::from_fn(|r| rows[r].as_ptr());
-        // SAFETY: Safe parent checked all 16 rows have `block_count * 28` bytes.
-        let ok = unsafe {
-            ptq1_16rows_pinned_interleaved_accum::<COMPACT>(ptrs, act_ptr, block_count, &mut lanes)
+        let ok = if let Some(sve_slice) = sve_act {
+            // SAFETY: Safe parent checked all 16 rows extents; `sve` was runtime-verified.
+            unsafe {
+                ptq1_packed_16rows_pinned_sve(ptrs, sve_slice.as_ptr(), block_count, &mut lanes)
+            }
+        } else {
+            // SAFETY: Safe parent checked all 16 rows have `block_count * 28` bytes.
+            unsafe {
+                ptq1_16rows_pinned_interleaved_accum::<COMPACT>(
+                    ptrs,
+                    act_ptr,
+                    block_count,
+                    &mut lanes,
+                )
+            }
         };
         if !ok {
             return None;

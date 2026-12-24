@@ -638,92 +638,6 @@ impl ProjectionTile {
                 target_env = "msvc",
                 target_feature = "neon"
             ))]
-            if prepare_pq2 && inputs.len() >= 2 && max_rows >= 8 {
-                let block_count = columns / 128;
-                if self.preparations[..inputs.len()]
-                    .iter()
-                    .all(|scratch| scratch.pq2_consumption.len() >= block_count)
-                    && let Some(dotprod) = self.preparations[0].pq2_consumption.dotprod
-                    && dotprod.has_i8mm()
-                    && (!self.pq2_panels_valid
-                        || self.pq2_panels_tokens != inputs.len()
-                        || self.pq2_panels_blocks != block_count)
-                {
-                    let total_pairs = inputs.len() / 2;
-                    let preparations = &self.preparations[..inputs.len()];
-                    if pack_pair_panels(
-                        &self.row_parallelism,
-                        &mut self.pq2_panels,
-                        bonsai_neon_dot::Pq2I8mmPairBlock::zeroed(),
-                        total_pairs,
-                        block_count,
-                        |pair_idx, dst_pair| {
-                            let t0 = &preparations[pair_idx * 2].pq2_consumption[..block_count];
-                            let t1 = &preparations[pair_idx * 2 + 1].pq2_consumption[..block_count];
-                            dotprod.pack_i8mm_pair_blocks_into(t0, t1, dst_pair)
-                        },
-                    ) {
-                        self.pq2_panels_valid = true;
-                        self.pq2_panels_tokens = inputs.len();
-                        self.pq2_panels_blocks = block_count;
-                    } else {
-                        self.pq2_panels_valid = false;
-                    }
-                }
-            }
-            #[cfg(all(
-                feature = "experimental-neon",
-                target_arch = "aarch64",
-                target_os = "windows",
-                target_env = "msvc",
-                target_feature = "neon"
-            ))]
-            if tensor.kind == PTQ1
-                && pinned
-                && inputs.len() >= 2
-                && columns.is_multiple_of(128)
-                && !matches!(self.backend, MatvecBackend::Scalar)
-                && max_rows >= 8
-            {
-                let q8_len = columns / 32;
-                if self.preparations[..inputs.len()]
-                    .iter()
-                    .all(|scratch| scratch.q8.len() >= q8_len)
-                    && let Some(ptq1_dotprod) = bonsai_neon_dot::Ptq1Dotprod::detect()
-                    && ptq1_dotprod.has_i8mm()
-                    && (!self.ptq1_panels_valid
-                        || self.ptq1_panels_tokens != inputs.len()
-                        || self.ptq1_panels_groups != q8_len)
-                {
-                    let total_pairs = inputs.len() / 2;
-                    let preparations = &self.preparations[..inputs.len()];
-                    if pack_pair_panels(
-                        &self.row_parallelism,
-                        &mut self.ptq1_panels,
-                        bonsai_neon_dot::Ptq1PinnedI8mmPairBlock::zeroed(),
-                        total_pairs,
-                        q8_len,
-                        |pair_idx, dst_pair| {
-                            let t0 = &preparations[pair_idx * 2].q8[..q8_len];
-                            let t1 = &preparations[pair_idx * 2 + 1].q8[..q8_len];
-                            ptq1_dotprod.pack_pinned_i8mm_pair_blocks_into(t0, t1, dst_pair)
-                        },
-                    ) {
-                        self.ptq1_panels_valid = true;
-                        self.ptq1_panels_tokens = inputs.len();
-                        self.ptq1_panels_groups = q8_len;
-                    } else {
-                        self.ptq1_panels_valid = false;
-                    }
-                }
-            }
-            #[cfg(all(
-                feature = "experimental-neon",
-                target_arch = "aarch64",
-                target_os = "windows",
-                target_env = "msvc",
-                target_feature = "neon"
-            ))]
             if (matches!(tensor.kind, Q8_0 | 41 | 42)
                 || (tensor.kind == PQ2 && !columns.is_multiple_of(256)))
                 && inputs.len() >= 2
@@ -1287,9 +1201,23 @@ impl ProjectionTile {
                 target_env = "msvc",
                 target_feature = "neon"
             ))]
-            let pq2_panels_valid = self.pq2_panels_valid
-                && self.pq2_panels_tokens == inputs.len()
-                && self.pq2_panels_blocks == columns / 128;
+            let pq2_panels_valid_mut = &mut self.pq2_panels_valid;
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            let pq2_panels_tokens_mut = &mut self.pq2_panels_tokens;
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            let pq2_panels_blocks_mut = &mut self.pq2_panels_blocks;
             #[cfg(all(
                 feature = "experimental-neon",
                 target_arch = "aarch64",
@@ -1305,9 +1233,23 @@ impl ProjectionTile {
                 target_env = "msvc",
                 target_feature = "neon"
             ))]
-            let ptq1_panels_valid = self.ptq1_panels_valid
-                && self.ptq1_panels_tokens == inputs.len()
-                && self.ptq1_panels_groups == columns / 32;
+            let ptq1_panels_valid_mut = &mut self.ptq1_panels_valid;
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            let ptq1_panels_tokens_mut = &mut self.ptq1_panels_tokens;
+            #[cfg(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            ))]
+            let ptq1_panels_groups_mut = &mut self.ptq1_panels_groups;
             let preparations = &self.preparations[..inputs.len()];
             #[cfg(all(
                 feature = "experimental-neon",
@@ -1340,10 +1282,17 @@ impl ProjectionTile {
                     *slot = &scratch.pq2_consumption[..pq2_block_count];
                 }
                 let tokens = &refs[..inputs.len()];
-                if pq2_panels_valid && dotprod.has_i8mm() {
-                    dotprod
-                        .prepare_prefill_packing(tokens, pq2_panels_mut)
-                        .or_else(|| dotprod.prepare_prefill(tokens, None))
+                if inputs.len() >= 2 && max_rows >= 8 && dotprod.has_i8mm() {
+                    if let Some(prepared) = dotprod.prepare_prefill_packing(tokens, pq2_panels_mut)
+                    {
+                        *pq2_panels_valid_mut = true;
+                        *pq2_panels_tokens_mut = inputs.len();
+                        *pq2_panels_blocks_mut = pq2_block_count;
+                        Some(prepared)
+                    } else {
+                        *pq2_panels_valid_mut = false;
+                        dotprod.prepare_prefill(tokens, None)
+                    }
                 } else {
                     dotprod.prepare_prefill(tokens, None)
                 }
@@ -1361,10 +1310,23 @@ impl ProjectionTile {
                 bonsai_neon_dot::Ptq1Dotprod::detect().and_then(|dotprod| {
                     let q8_len = columns / 32;
                     let refs = q8_token_refs(preparations, q8_len)?;
-                    if pinned && ptq1_panels_valid && dotprod.has_i8mm() {
-                        dotprod
-                            .prepare_prefill_packing(&refs[..inputs.len()], ptq1_panels_mut)
-                            .or_else(|| dotprod.prepare_prefill(&refs[..inputs.len()], None))
+                    if pinned
+                        && inputs.len() >= 2
+                        && columns.is_multiple_of(128)
+                        && max_rows >= 8
+                        && dotprod.has_i8mm()
+                    {
+                        if let Some(prepared) =
+                            dotprod.prepare_prefill_packing(&refs[..inputs.len()], ptq1_panels_mut)
+                        {
+                            *ptq1_panels_valid_mut = true;
+                            *ptq1_panels_tokens_mut = inputs.len();
+                            *ptq1_panels_groups_mut = q8_len;
+                            Some(prepared)
+                        } else {
+                            *ptq1_panels_valid_mut = false;
+                            dotprod.prepare_prefill(&refs[..inputs.len()], None)
+                        }
                     } else {
                         dotprod.prepare_prefill(&refs[..inputs.len()], None)
                     }

@@ -5465,14 +5465,20 @@ mod native {
 
     #[inline]
     #[target_feature(enable = "neon")]
-    fn unpack_4bit_16(bytes: &[u8], tables: FourBitTables) -> [float32x4_t; 4] {
-        let word = u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
+    fn unpack_4bit_16_u64(word: u64, tables: FourBitTables) -> [float32x4_t; 4] {
         let packed = vreinterpretq_u8_u64(vdupq_n_u64(word));
         let low = vandq_u8(packed, vdupq_n_u8(15));
         let high = vshrq_n_u8::<4>(packed);
         lookup_4bit_16(vzip1q_u8(low, high), tables)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn unpack_4bit_16(bytes: &[u8], tables: FourBitTables) -> [float32x4_t; 4] {
+        let word = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        unpack_4bit_16_u64(word, tables)
     }
 
     #[inline]
@@ -6105,10 +6111,12 @@ mod native {
         tables: FourBitTables,
     ) -> [[float32x4_t; 2]; 2] {
         let [a, b] = offsets.map(|offset| {
-            let bytes = &packed[offset + byte_off..];
-            [bytes[0], bytes[1], bytes[2], bytes[3]]
+            let bytes = &packed[offset + byte_off..offset + byte_off + 4];
+            let chunk: [u8; 4] = bytes.try_into().unwrap_or([0; 4]);
+            u32::from_ne_bytes(chunk).to_le()
         });
-        let [a0, a1, b0, b1] = unpack_4bit_16([a, b].as_flattened(), tables);
+        let word = u64::from(a) | (u64::from(b) << 32);
+        let [a0, a1, b0, b1] = unpack_4bit_16_u64(word, tables);
         [[a0, a1], [b0, b1]]
     }
 

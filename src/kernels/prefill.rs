@@ -1279,7 +1279,7 @@ impl ProjectionTile {
                 target_env = "msvc",
                 target_feature = "neon"
             ))]
-            let pq2_panels_slice = &self.pq2_panels;
+            let pq2_panels_mut = &mut self.pq2_panels;
             #[cfg(all(
                 feature = "experimental-neon",
                 target_arch = "aarch64",
@@ -1297,7 +1297,7 @@ impl ProjectionTile {
                 target_env = "msvc",
                 target_feature = "neon"
             ))]
-            let ptq1_panels_slice = &self.ptq1_panels;
+            let ptq1_panels_mut = &mut self.ptq1_panels;
             #[cfg(all(
                 feature = "experimental-neon",
                 target_arch = "aarch64",
@@ -1339,17 +1339,14 @@ impl ProjectionTile {
                 for (slot, scratch) in refs.iter_mut().zip(preparations) {
                     *slot = &scratch.pq2_consumption[..pq2_block_count];
                 }
-                let panels = if pq2_panels_valid && dotprod.has_i8mm() {
-                    pq2_panels_slice.get(..(inputs.len() / 2) * pq2_block_count)
-                } else {
-                    None
-                };
                 let tokens = &refs[..inputs.len()];
-                // If the private cache is inconsistent, use the admitted
-                // original tokens rather than consuming mismatched panels.
-                dotprod
-                    .prepare_prefill(tokens, panels)
-                    .or_else(|| dotprod.prepare_prefill(tokens, None))
+                if pq2_panels_valid && dotprod.has_i8mm() {
+                    dotprod
+                        .prepare_prefill_packing(tokens, pq2_panels_mut)
+                        .or_else(|| dotprod.prepare_prefill(tokens, None))
+                } else {
+                    dotprod.prepare_prefill(tokens, None)
+                }
             } else {
                 None
             };
@@ -1364,12 +1361,13 @@ impl ProjectionTile {
                 bonsai_neon_dot::Ptq1Dotprod::detect().and_then(|dotprod| {
                     let q8_len = columns / 32;
                     let refs = q8_token_refs(preparations, q8_len)?;
-                    let panels = if pinned && ptq1_panels_valid && dotprod.has_i8mm() {
-                        ptq1_panels_slice.get(..(inputs.len() / 2) * q8_len)
+                    if pinned && ptq1_panels_valid && dotprod.has_i8mm() {
+                        dotprod
+                            .prepare_prefill_packing(&refs[..inputs.len()], ptq1_panels_mut)
+                            .or_else(|| dotprod.prepare_prefill(&refs[..inputs.len()], None))
                     } else {
-                        None
-                    };
-                    dotprod.prepare_prefill(&refs[..inputs.len()], panels)
+                        dotprod.prepare_prefill(&refs[..inputs.len()], None)
+                    }
                 })
             } else {
                 None

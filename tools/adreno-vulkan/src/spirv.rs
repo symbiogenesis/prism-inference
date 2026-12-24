@@ -7055,13 +7055,14 @@ impl Ptq1RowDecoder {
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "2-row/thread 128x32 PTQ1_0 x Q8_0 block accumulation sharing every activation uvec4 load across both row groups."
 )]
 fn emit_ptq1_q8_0_128x32_block(
     b: &mut ShaderBuilder,
     smem_w: u32,
     act_buf: u32,
-    [w_a_u32_base, w_b_u32_base]: [u32; 2],
+    [w_top_u32_base, w_bot_u32_base]: [u32; 2],
     lane: u32,
     act_blk_vec_bases: [u32; 4],
     use_sdot: bool,
@@ -7069,8 +7070,8 @@ fn emit_ptq1_q8_0_128x32_block(
     lane_vars_a: &[[u32; 4]; 4],
     lane_vars_b: &[[u32; 4]; 4],
 ) {
-    let w_lane_a = b.uadd(w_a_u32_base, lane);
-    let w_lane_b = b.uadd(w_b_u32_base, lane);
+    let w_lane_a = b.uadd(w_top_u32_base, lane);
+    let w_lane_b = b.uadd(w_bot_u32_base, lane);
     let mut dec_a = Ptq1RowDecoder::init_from_wg(b, smem_w, w_lane_a);
     let mut dec_b = Ptq1RowDecoder::init_from_wg(b, smem_w, w_lane_b);
     let w_scale_a = dec_a.w_scale;
@@ -7174,21 +7175,21 @@ fn emit_ptq1_q8_0_128x32_block(
                         .zip(&lane_sums_a[k])
                         .zip(lane_vars_b[k].iter().zip(&lane_sums_b[k]))
                     {
-                        let la_f32 = b.i32_to_f32(sa);
+                        let top_f32 = b.i32_to_f32(sa);
                         let prev_a = b.load_var_f32(va);
-                        let next_a = b.fma(la_f32, d_a, prev_a);
+                        let next_a = b.fma(top_f32, d_a, prev_a);
                         b.store_var(va, next_a);
-                        let lb_f32 = b.i32_to_f32(sb);
+                        let bot_f32 = b.i32_to_f32(sb);
                         let prev_b = b.load_var_f32(vb);
-                        let next_b = b.fma(lb_f32, d_b, prev_b);
+                        let next_b = b.fma(bot_f32, d_b, prev_b);
                         b.store_var(vb, next_b);
                     }
                 } else {
-                    let sa_f32 = b.i32_to_f32(isums_a[k]);
-                    let scaled_a = b.fmul_nc(act_scale, sa_f32);
+                    let top_sum_f32 = b.i32_to_f32(isums_a[k]);
+                    let scaled_a = b.fmul_nc(act_scale, top_sum_f32);
                     block_sums_a[k] = b.fadd_nc(block_sums_a[k], scaled_a);
-                    let sb_f32 = b.i32_to_f32(isums_b[k]);
-                    let scaled_b = b.fmul_nc(act_scale, sb_f32);
+                    let bot_sum_f32 = b.i32_to_f32(isums_b[k]);
+                    let scaled_b = b.fmul_nc(act_scale, bot_sum_f32);
                     block_sums_b[k] = b.fadd_nc(block_sums_b[k], scaled_b);
                 }
             }
@@ -7217,6 +7218,10 @@ fn emit_ptq1_q8_0_128x32_block(
 /// both row groups with 1 barrier per K-block.
 /// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Builds the double-buffered 128x32 scalar-LDS PTQ1_0 x Q8_0 prefill GEMM SPIR-V module."
+)]
 pub fn ptq1_q8_0_gemm_32tok_128x32_coalesced(use_sdot: bool, pinned_4lane: bool) -> Vec<u32> {
     let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
     let push_var = push_var.unwrap_or(0);

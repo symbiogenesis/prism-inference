@@ -886,7 +886,7 @@ impl StageSpans<'_> {
         }
     }
 
-    fn len(self) -> usize {
+    const fn len(self) -> usize {
         match self {
             Self::Ids(ids) => ids.len(),
             Self::Spans(spans) => spans.len(),
@@ -1472,6 +1472,10 @@ impl AdrenoVulkanDevice {
         reason = "Transfers ownership of already-created Ash handles cleanly into one owner."
     )]
     #[cfg(windows)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Creates Vulkan runtime pools, command slots, pipeline cache, and dedicated readback copy objects with rollback."
+    )]
     fn create_runtime_objects(
         entry: ash::Entry,
         instance: ash::Instance,
@@ -1557,11 +1561,13 @@ impl AdrenoVulkanDevice {
             }
         };
 
+        // SAFETY: Creating dedicated fence for synchronous readback staging copies.
         let readback_fence = match unsafe { device.create_fence(&fence_info, None) } {
             Ok(f) => f,
             Err(err) => {
-                // SAFETY: Rollback primary fence and pipeline cache.
+                // SAFETY: Rollback primary fence.
                 unsafe { device.destroy_fence(fence, None) };
+                // SAFETY: Rollback pipeline cache.
                 unsafe { device.destroy_pipeline_cache(pipeline_cache, None) };
                 Self::destroy_slots_and_pools(
                     &device,
@@ -1584,9 +1590,11 @@ impl AdrenoVulkanDevice {
         let readback_cmd = match unsafe { device.allocate_command_buffers(&rb_alloc) } {
             Ok(cbs) => cbs[0],
             Err(err) => {
-                // SAFETY: Rollback fences and pipeline cache.
+                // SAFETY: Rollback readback fence.
                 unsafe { device.destroy_fence(readback_fence, None) };
+                // SAFETY: Rollback primary fence.
                 unsafe { device.destroy_fence(fence, None) };
+                // SAFETY: Rollback pipeline cache.
                 unsafe { device.destroy_pipeline_cache(pipeline_cache, None) };
                 Self::destroy_slots_and_pools(
                     &device,
@@ -1942,9 +1950,14 @@ impl AdrenoVulkanDevice {
             }
         };
 
-        let host_cached = self.mem_properties.memory_types[mem_type_idx as usize]
-            .property_flags
-            .contains(vk::MemoryPropertyFlags::HOST_CACHED);
+        let host_cached = self
+            .mem_properties
+            .memory_types
+            .get(usize::try_from(mem_type_idx).unwrap_or(usize::MAX))
+            .is_some_and(|mt| {
+                mt.property_flags
+                    .contains(vk::MemoryPropertyFlags::HOST_CACHED)
+            });
         let slot = OwnedBuffer {
             buffer,
             memory,
@@ -4336,8 +4349,9 @@ impl Drop for AdrenoVulkanDevice {
             self.device
                 .destroy_pipeline_cache(self.pipeline_cache, None);
         }
-        // SAFETY: Destroying owned fences.
+        // SAFETY: Destroying owned readback fence.
         unsafe { self.device.destroy_fence(self.readback_fence, None) };
+        // SAFETY: Destroying owned primary fence.
         unsafe { self.device.destroy_fence(self.fence, None) };
         // SAFETY: Destroying persistent descriptor pool.
         unsafe {
@@ -5044,7 +5058,7 @@ fn plan_stage_barrier_ranges<'a>(
     let mut barriers = vec![None; stage_count];
     let mut pending = Vec::with_capacity(MAX_TRACKED_WRITE_RANGES);
     let mut complete = true;
-    for index in 0..stage_count {
+    for (index, slot) in barriers.iter_mut().enumerate().take(stage_count) {
         let (pipeline, bindings, barrier_before) = stage_at(index);
         if index > 0 && barrier_before {
             if complete && !pending.is_empty() {
@@ -5053,7 +5067,7 @@ fn plan_stage_barrier_ranges<'a>(
                 while end_idx < stage_count && !stage_at(end_idx).2 {
                     end_idx += 1;
                 }
-                barriers[index] = group_barrier_ranges(
+                *slot = group_barrier_ranges(
                     index,
                     end_idx,
                     &stage_at,
@@ -5062,7 +5076,7 @@ fn plan_stage_barrier_ranges<'a>(
                     &resolve,
                 );
             }
-            if barriers[index].is_none() {
+            if slot.is_none() {
                 // A global compute barrier provides visibility to every later shader
                 // read or write. A scoped barrier does not clear the rest of the prefix.
                 pending.clear();
@@ -5237,6 +5251,10 @@ mod tests {
         assert_eq!(shader_writable_bindings(&foreign_set, 3), None);
     }
 
+    fn spans_of(r: Option<&SmallBarrierRanges>) -> Option<&[BufferSpan]> {
+        r.map(SmallBarrierRanges::as_slice)
+    }
+
     #[test]
     fn cached_barrier_ranges_include_siblings_and_keep_earlier_writes() {
         let span = |id, offset, range| BufferSpan {
@@ -5254,30 +5272,27 @@ mod tests {
                 |s| resolve_barrier_span(s, 128),
             )
         };
-        fn spans_of(r: &Option<SmallBarrierRanges>) -> Option<&[BufferSpan]> {
-            r.as_ref().map(SmallBarrierRanges::as_slice)
-        }
         let producer = stage(0, &[span(0, 16, 48), span(1, 32, vk::WHOLE_SIZE)], true);
         let first_reader = stage(1, &[span(0, 32, 16)], true);
         let same_buffer_sibling = stage(1, &[span(0, 56, 16)], false);
         let later_writer = stage(2, &[span(1, 48, 32)], true);
         let planned = plan(&[producer, first_reader, same_buffer_sibling, later_writer]);
-        assert_eq!(spans_of(&planned[0]), None);
-        assert_eq!(spans_of(&planned[1]), Some(&[span(0, 32, 32)][..]));
-        assert_eq!(spans_of(&planned[2]), None);
-        assert_eq!(spans_of(&planned[3]), Some(&[span(1, 48, 32)][..]));
+        assert_eq!(spans_of(planned[0].as_ref()), None);
+        assert_eq!(spans_of(planned[1].as_ref()), Some(&[span(0, 32, 32)][..]));
+        assert_eq!(spans_of(planned[2].as_ref()), None);
+        assert_eq!(spans_of(planned[3].as_ref()), Some(&[span(1, 48, 32)][..]));
 
         // Two distinct overlapping buffers now emit a scoped multi-buffer barrier instead of
         // collapsing to a global memory barrier.
         let other_buffer_sibling = stage(1, &[span(1, 56, 16)], false);
         let multi = plan(&[producer, first_reader, other_buffer_sibling, later_writer]);
-        assert_eq!(spans_of(&multi[0]), None);
+        assert_eq!(spans_of(multi[0].as_ref()), None);
         assert_eq!(
-            spans_of(&multi[1]),
+            spans_of(multi[1].as_ref()),
             Some(&[span(0, 32, 16), span(1, 56, 16)][..])
         );
-        assert_eq!(spans_of(&multi[2]), None);
-        assert_eq!(spans_of(&multi[3]), Some(&[span(1, 48, 32)][..]));
+        assert_eq!(spans_of(multi[2].as_ref()), None);
+        assert_eq!(spans_of(multi[3].as_ref()), Some(&[span(1, 48, 32)][..]));
 
         // An unknown pipeline sibling still conservatively falls back to a global barrier.
         let unknown_sibling = stage(3, &[span(0, 48, 16)], false);
@@ -5299,9 +5314,6 @@ mod tests {
         let stage = |pipeline, spans: &[BufferSpan], barrier| {
             OwnedComputeStage::new(PipelineId(pipeline), spans, &[], [1, 1, 1], barrier)
         };
-        fn spans_of(r: &Option<SmallBarrierRanges>) -> Option<&[BufferSpan]> {
-            r.as_ref().map(SmallBarrierRanges::as_slice)
-        }
 
         // Pipelines:
         // 0: add_rms_norm -> writes bindings 0 (residual) and 2 (norm_out)
@@ -5332,9 +5344,9 @@ mod tests {
             stage(1, &[span(0, 0, 512), span(2, 0, 512)], true),
         ];
         let rms_plan = plan_cached_barrier_ranges(&rms_seq, writes, resolve);
-        assert_eq!(spans_of(&rms_plan[0]), None);
+        assert_eq!(spans_of(rms_plan[0].as_ref()), None);
         assert_eq!(
-            spans_of(&rms_plan[1]),
+            spans_of(rms_plan[1].as_ref()),
             Some(&[span(0, 0, 512), span(2, 0, 512)][..])
         );
 
@@ -5353,7 +5365,7 @@ mod tests {
         ];
         let gdn_plan = plan_cached_barrier_ranges(&gdn_seq, writes, resolve);
         assert_eq!(
-            spans_of(&gdn_plan[1]),
+            spans_of(gdn_plan[1].as_ref()),
             Some(&[span(10, 0, 256), span(11, 0, 2048), span(12, 0, 512)][..])
         );
 
@@ -5382,7 +5394,7 @@ mod tests {
         ];
         let attn_plan = plan_cached_barrier_ranges(&attn_seq, writes, resolve);
         assert_eq!(
-            spans_of(&attn_plan[1]),
+            spans_of(attn_plan[1].as_ref()),
             Some(
                 &[
                     span(20, 128, 256),

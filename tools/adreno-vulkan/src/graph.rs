@@ -11224,9 +11224,7 @@ fn allocate_scratch(
         allocated_tile_tokens: plan.allocated_tile_tokens,
         logits: guard.alloc_readback_storage(logits_bytes)?,
         checkpoint_readback: guard.alloc_readback_storage(
-            u64::from(max_storage_range)
-                .min(CHECKPOINT_READBACK_BYTES)
-                .max(MIN_SCRATCH_BYTES),
+            u64::from(max_storage_range).clamp(MIN_SCRATCH_BYTES, CHECKPOINT_READBACK_BYTES),
         )?,
         dummy_state: guard.alloc_storage(sizes[20])?,
         decode_params: guard.alloc_decode_parameters()?,
@@ -13735,6 +13733,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Validates fallback pipeline bundle cache reuse and lazy model-specialized filtering counts."
+    )]
     fn selected_shader_bundle_reuses_exact_fallback_pipeline_cache() -> Result<(), Error> {
         use crate::device::{
             PipelineCacheBinding, decode_pipeline_cache_envelope, encode_pipeline_cache_envelope,

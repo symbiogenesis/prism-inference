@@ -529,7 +529,7 @@ pub(crate) fn prepare_shader_specs_parallel<const N: usize>(
 }
 
 /// Model-specialized shader compilation filter eliminating unused encoding, pinned-mode,
-/// KV-precision, and CoopMat `vkCreateComputePipelines` calls at cold startup while keeping
+/// KV-precision, and `CoopMat` `vkCreateComputePipelines` calls at cold startup while keeping
 /// the full `BSVKPC01` shader bundle digest deterministic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[expect(
@@ -634,17 +634,16 @@ pub(crate) fn shader_tag_needed(tag: &[u8], profile: PipelineCompileProfile) -> 
         || tag == b"attn_fused_f16prob"
         || tag == b"kv_append_f32"
         || tag == b"kv_append_batched_f32";
-    if is_f32_kv && !profile.needs_f32_kv {
-        return false;
-    }
-    true
+    !is_f32_kv || profile.needs_f32_kv
 }
+
+type PipelineBatchSpec<'a> = (&'a [u32], usize, usize);
 
 /// Filters prepared shader specs according to `profile`, returning `(original_indices, batch_specs)`.
 pub(crate) fn filter_prepared_specs(
     modules: &[PreparedShaderSpec],
     profile: PipelineCompileProfile,
-) -> (Vec<usize>, Vec<(&[u32], usize, usize)>) {
+) -> (Vec<usize>, Vec<PipelineBatchSpec<'_>>) {
     let mut indices = Vec::with_capacity(modules.len());
     let mut specs = Vec::with_capacity(modules.len());
     for (idx, spec) in modules.iter().enumerate() {
@@ -5282,6 +5281,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Validates full projection bundle preparation, tag coverage, digests, and model-specialized filtering."
+    )]
     fn prepared_projection_shaders_includes_pq2_q8_0_16tok_and_distinct_digests()
     -> Result<(), Error> {
         let p_port = ProjectionPipelines::prepare(false, false)?;

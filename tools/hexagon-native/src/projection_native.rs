@@ -242,20 +242,11 @@ fn run_mode<P: ProgressSink>(
         report.queue.stage = "projection-allocation-refused-pinned";
         return Ok(report);
     }
-    // Zero only the working/header prefix and any alignment/DDR-guard tail;
-    // avoid zero-filling gigabytes of weight payload space that will be overwritten.
-    let working_zero = allocation_bytes
-        .min(native_q2::working_allocation(limits.columns, limits.common.rows));
+    // Zero only the working/header prefix; avoid zero-filling gigabytes of weight payload space.
+    let working_zero = allocation_bytes.min(mode.allocation_bytes(limits.rows));
     // SAFETY: fresh, exclusive, correctly aligned allocator-owned extent.
     unsafe {
         std::ptr::write_bytes(memory.cast::<u8>(), 0, working_zero);
-        if allocation_bytes > arena_allocations[0] {
-            std::ptr::write_bytes(
-                memory.cast::<u8>().wrapping_add(arena_allocations[0]),
-                0,
-                allocation_bytes - arena_allocations[0],
-            );
-        }
     }
     // SAFETY: only this driver's fresh allocator-owned pointer is passed back.
     let fd = unsafe { (calls.to_fd)(memory) };
@@ -273,18 +264,8 @@ fn run_mode<P: ProgressSink>(
             report.queue.stage = "projection-allocation-refused-pinned";
             return Ok(report);
         }
-        // Zero only alignment/DDR-guard padding tail; avoid zero-filling up to 480 MiB
-        // per secondary arena before immediately writing packed weights.
-        if extra_bytes > extra_base_bytes {
-            // SAFETY: fresh, exclusive, page-aligned allocator-owned secondary arena tail.
-            unsafe {
-                std::ptr::write_bytes(
-                    extra_mem.cast::<u8>().wrapping_add(extra_base_bytes),
-                    0,
-                    extra_bytes - extra_base_bytes,
-                );
-            }
-        }
+        // Secondary arenas hold immutable packed weight payloads written before DSP import.
+        let _ = extra_bytes;
         // SAFETY: only this driver's fresh allocator-owned pointer is passed back.
         let extra_fd = unsafe { (calls.to_fd)(extra_mem) };
         let Ok(extra_fd_u32) = u32::try_from(extra_fd) else {
@@ -656,7 +637,6 @@ impl<P: ProgressSink> Session<'_, P> {
                 std::slice::from_raw_parts(self.memory.cast::<u8>().wrapping_add(start), dst.len())
             };
             dst.copy_from_slice(src);
-            Ok(())
         } else {
             let extra_idx = usize::from(handle.arena_index() - 1);
             if extra_idx >= self.extra_arena_count
@@ -675,8 +655,8 @@ impl<P: ProgressSink> Session<'_, P> {
                 )
             };
             dst.copy_from_slice(src);
-            Ok(())
         }
+        Ok(())
     }
 
     fn read(
@@ -739,7 +719,7 @@ impl<P: ProgressSink> Session<'_, P> {
         let mut spin_count = 0_u32;
         let mut spinning = true;
         loop {
-            if !spinning || (spin_count & 63) == 0 {
+            if !spinning || spin_count.is_multiple_of(64) {
                 let now = Instant::now();
                 if now >= deadline {
                     if !self.limits.persistent && now >= self.work_deadline {
@@ -1668,6 +1648,10 @@ impl<P: ProgressSink> Session<'_, P> {
         Ok(dot[0])
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep resident full FFN chain handles, inputs, multi-rank LoRA A rows, dot outputs and chain output together"
+    )]
     fn submit_native_resident_ffn_chain_multi_lora(
         &mut self,
         handles: [&NativeQ2WeightHandle; 3],
@@ -1760,14 +1744,12 @@ impl<P: ProgressSink> Session<'_, P> {
             }
             let inputs = match lora_a_rows {
                 None => native_q2::FfnChainInputs::new(gate_handle, [activation], [residual], None),
-                Some(rows_slice) if rows_slice.len() == 1 => {
-                    native_q2::FfnChainInputs::new(
-                        gate_handle,
-                        [activation],
-                        [residual],
-                        Some(rows_slice[0]),
-                    )
-                }
+                Some(rows_slice) if rows_slice.len() == 1 => native_q2::FfnChainInputs::new(
+                    gate_handle,
+                    [activation],
+                    [residual],
+                    Some(rows_slice[0]),
+                ),
                 Some(rows_slice) => native_q2::FfnChainInputs::new_multi_lora(
                     gate_handle,
                     [activation],
@@ -2014,7 +1996,7 @@ impl<P: ProgressSink> Session<'_, P> {
                 handles,
                 &inputs,
                 hadamard_block_size,
-                has_lora.then_some(&mut self.lora_a_stage),
+                None,
             ) else {
                 return Err(self.fail("projection-frame-refused-pinned"));
             };
@@ -3153,12 +3135,17 @@ pub(super) fn open_native_q2(
     }
     // Zero only the working/header prefix and any alignment/DDR-guard tail;
     // avoid zero-filling gigabytes of weight payload space that will be overwritten.
-    let working_zero = allocation_bytes
-        .min(native_q2::working_allocation(limits.columns, limits.common.rows));
+    let working_zero = allocation_bytes.min(native_q2::working_allocation(
+        limits.columns,
+        limits.common.rows,
+    ));
     // SAFETY: fresh, exclusive, correctly aligned allocator-owned extent.
     unsafe {
         std::ptr::write_bytes(memory.cast::<u8>(), 0, working_zero);
-        if allocation_bytes > arena_allocations[0] {
+    }
+    if allocation_bytes > arena_allocations[0] {
+        // SAFETY: fresh, exclusive alignment/DDR-guard tail inside allocator-owned extent.
+        unsafe {
             std::ptr::write_bytes(
                 memory.cast::<u8>().wrapping_add(arena_allocations[0]),
                 0,
@@ -3344,7 +3331,7 @@ pub(super) fn open_native_q2(
         resident_weights,
         native_resident_weights,
         dirty_resident_weights: false,
-            lora_a_stage: native_q2::LoraAStageCache::empty(),
+        lora_a_stage: native_q2::LoraAStageCache::empty(),
         work_deadline,
         report,
         failed: false,
@@ -3424,7 +3411,7 @@ impl NativeQ2Submitter for NativeQ2Session {
     }
 
     fn seal_and_flush_resident_arenas(&mut self) -> Result<(), Error> {
-        self.with_session(|session| session.seal_and_flush_resident_arenas())
+        self.with_session(|session| NativeQ2Submitter::seal_and_flush_resident_arenas(session))
     }
 
     fn read_resident_weight_bytes(
@@ -3451,7 +3438,6 @@ impl NativeQ2Submitter for NativeQ2Session {
                 std::slice::from_raw_parts(self.memory.cast::<u8>().wrapping_add(start), dst.len())
             };
             dst.copy_from_slice(src);
-            Ok(())
         } else {
             let extra_idx = usize::from(handle.arena_index() - 1);
             if extra_idx >= self.extra_arena_count
@@ -3470,8 +3456,8 @@ impl NativeQ2Submitter for NativeQ2Session {
                 )
             };
             dst.copy_from_slice(src);
-            Ok(())
         }
+        Ok(())
     }
 
     fn remaining_operations(&self) -> Option<u64> {
@@ -4224,6 +4210,11 @@ mod tests {
                 };
                 7.0_f32 + f32::from(step)
             };
+            // VTCM-only intermediate scratch sits beyond the host-visible flush
+            // prefix when VTCM chaining is active; skip simulating DDR writes for it.
+            if offset + output_bytes > memory.len() {
+                continue;
+            }
             for slot in memory[offset..offset + output_bytes].as_chunks_mut::<4>().0 {
                 *slot = value.to_le_bytes();
             }
@@ -4361,7 +4352,7 @@ mod tests {
                 resident_weights: HmxQ2WeightRegistry::new(0)?,
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
-            lora_a_stage: native_q2::LoraAStageCache::empty(),
+                lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: if case == 4 {
@@ -4486,7 +4477,7 @@ mod tests {
                 resident_weights: HmxQ2WeightRegistry::new(0)?,
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
-            lora_a_stage: native_q2::LoraAStageCache::empty(),
+                lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: if case == 4 {
@@ -4602,7 +4593,7 @@ mod tests {
                 resident_weights: HmxQ2WeightRegistry::new(limits.resident_weight_bytes())?,
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
-            lora_a_stage: native_q2::LoraAStageCache::empty(),
+                lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: if case == 4 {
@@ -4741,7 +4732,7 @@ mod tests {
                 resident_weights: HmxQ2WeightRegistry::new(limits.resident_weight_bytes())?,
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
-            lora_a_stage: native_q2::LoraAStageCache::empty(),
+                lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
@@ -4878,7 +4869,7 @@ mod tests {
                 resident_weights: HmxQ2WeightRegistry::new(limits.resident_weight_bytes())?,
                 native_resident_weights: NativeQ2WeightRegistry::new(0)?,
                 dirty_resident_weights: false,
-            lora_a_stage: native_q2::LoraAStageCache::empty(),
+                lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
@@ -4984,7 +4975,7 @@ mod tests {
                 resident_weights: HmxQ2WeightRegistry::new(0)?,
                 native_resident_weights: NativeQ2WeightRegistry::new(capacity)?,
                 dirty_resident_weights: false,
-            lora_a_stage: native_q2::LoraAStageCache::empty(),
+                lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(4),
@@ -5293,7 +5284,7 @@ mod tests {
                     limits.resident_weight_bytes(),
                 )?,
                 dirty_resident_weights: false,
-            lora_a_stage: native_q2::LoraAStageCache::empty(),
+                lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
@@ -5439,7 +5430,7 @@ mod tests {
                         limits.resident_weight_bytes(),
                     )?,
                     dirty_resident_weights: false,
-            lora_a_stage: native_q2::LoraAStageCache::empty(),
+                    lora_a_stage: native_q2::LoraAStageCache::empty(),
                     arch_profile: crate::HtpArchProfile::v81(),
                     abi_version: crate::HtpAbiVersion::V1GenieX010,
                     work_deadline: Instant::now() + Duration::from_secs(1),
@@ -5567,7 +5558,7 @@ mod tests {
                     limits.resident_weight_bytes(),
                 )?,
                 dirty_resident_weights: false,
-            lora_a_stage: native_q2::LoraAStageCache::empty(),
+                lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
@@ -6248,7 +6239,7 @@ mod tests {
                     limits.resident_weight_bytes(),
                 )?,
                 dirty_resident_weights: false,
-            lora_a_stage: native_q2::LoraAStageCache::empty(),
+                lora_a_stage: native_q2::LoraAStageCache::empty(),
                 arch_profile: crate::HtpArchProfile::v81(),
                 abi_version: crate::HtpAbiVersion::V1GenieX010,
                 work_deadline: Instant::now() + Duration::from_secs(1),
@@ -6623,9 +6614,7 @@ mod tests {
         assert!(session.supports_ffn_chain_multi_lora(1));
         assert!(session.supports_ffn_chain_multi_lora(native_q2::NATIVE_Q2_MAX_FFN_LORA_RANK));
         assert!(!session.supports_ffn_chain_multi_lora(0));
-        assert!(
-            !session.supports_ffn_chain_multi_lora(native_q2::NATIVE_Q2_MAX_FFN_LORA_RANK + 1)
-        );
+        assert!(!session.supports_ffn_chain_multi_lora(native_q2::NATIVE_Q2_MAX_FFN_LORA_RANK + 1));
         let handle = NativeQ2Submitter::prepare_weights(&mut session, 128, 128, &weights)?
             .ok_or(Error::Contract)?;
         let activation = [1.0_f32; 128];

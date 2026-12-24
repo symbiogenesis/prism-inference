@@ -607,7 +607,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
     ///
     /// Exact arithmetic: `silu(gate) * (-up) == -(silu(gate) * up)` with 0 ULP
     /// error and zero additional DSP ops. Callers with an inline `ffn_down`
-    /// LoRA A side-branch must apply matching negation via
+    /// `LoRA` A side-branch must apply matching negation via
     /// [`NativeQ2ArenaCache::fold_lora_a_hadamard_signs`].
     ///
     /// # Errors
@@ -794,6 +794,10 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         Ok(chunk_sizes)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep resident chunk reservation, optional ffn_up Hadamard sign folding, and cache commit together"
+    )]
     fn prepare_resident(
         &mut self,
         tensor: &Tensor,
@@ -847,7 +851,8 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         for row_start in (0..rows).step_by(self.maximum_rows) {
             let active_rows = (rows - row_start).min(self.maximum_rows);
             let mapped_rows = active_rows.next_multiple_of(32);
-            let chunk_signs = fold_ffn_up_signs.map(|signs| &signs[row_start..row_start + active_rows]);
+            let chunk_signs =
+                fold_ffn_up_signs.map(|signs| &signs[row_start..row_start + active_rows]);
             for col_start in (0..columns).step_by(self.maximum_columns) {
                 let active_cols = (columns - col_start).min(self.maximum_columns);
                 let chunk_blocks = active_cols / 128;
@@ -3708,6 +3713,10 @@ impl NativeQ2ArenaCache {
     /// Rejects faulted executors, missing residency support, invalid
     /// architectures (`73 | 81`), empty/duplicate/over-limit tensor lists,
     /// tensors missing a single resident handle, or I/O and hashing failures.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep resident handle validation, header/entry serialization and streaming SHA-256 cache write together"
+    )]
     pub fn save_verified_cache_from_resident_arenas<S: NativeQ2Submitter>(
         executor: &NativeQ2Executor<S>,
         path: &Path,
@@ -3745,9 +3754,13 @@ impl NativeQ2ArenaCache {
                 .find(tensor)
                 .ok_or_else(|| invalid("tensor is not staged in native Q2 resident arena"))?;
             let proj = &cache.projections[proj_idx];
-            if proj.operations != 1 {
+            if proj.kind != tensor.kind
+                || proj.columns != columns
+                || proj.rows != rows
+                || proj.first_handle >= cache.handles.len()
+            {
                 return Err(invalid(
-                    "native Q2 resident arena cache save requires single-handle tensors",
+                    "native Q2 resident projection metadata mismatch during cache save",
                 ));
             }
             let handle = &cache.handles[proj.first_handle];
@@ -3805,7 +3818,9 @@ impl NativeQ2ArenaCache {
             executor
                 .submitter
                 .read_resident_weight_bytes(&cache.handles[handle_idx], chunk)
-                .map_err(|_| invalid("failed to read resident arena weight bytes for cache save"))?;
+                .map_err(|_| {
+                    invalid("failed to read resident arena weight bytes for cache save")
+                })?;
             hasher.update(chunk)?;
             writer.write_all(chunk)?;
         }
@@ -7614,8 +7629,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(pre_corrupt.submitter.initializations, 0);
-        assert_eq!(pre_corrupt.submitter.registry.used_bytes(), 0);
+        assert_failed_cache_load(&pre_corrupt);
 
         corrupt.pop();
         std::fs::write(&guard.path, &corrupt)?;
@@ -7640,7 +7654,13 @@ mod tests {
 
     #[test]
     fn native_q2_arena_cache_mid_load_tamper_and_truncation_fail_closed() -> Result<()> {
-        let tensors = make_large_arena_cache_fixture()?;
+        // Make the second tensor larger than the 4 MiB BufReader window so
+        // mid-load tampering on disk occurs strictly before its bytes are read.
+        let mut tensors = make_large_arena_cache_fixture()?;
+        let mut second = tensors[0].clone();
+        second.name = "blk.0.ffn_up.weight".to_owned();
+        second.data = Arc::<[u8]>::from(tensors[0].data.to_vec()).into();
+        tensors[1] = second;
         let guard = temp_arena_cache_path("cache-4mib-tamper");
         let model_sha = [0x7d_u8; 32];
         let entries =
@@ -7648,7 +7668,7 @@ mod tests {
         let saved = std::fs::read(&guard.path)?;
         let limits = NativeQ2ProjectionLimits::new(5120, 3072, 16, Duration::from_secs(4))
             .map_err(|_| invalid("limits"))?
-            .with_resident_weights(5 * 1024 * 1024)
+            .with_resident_weights(10 * 1024 * 1024)
             .map_err(|_| invalid("residency"))?;
 
         for tamper in [
@@ -7657,7 +7677,7 @@ mod tests {
         ] {
             std::fs::write(&guard.path, &saved)?;
             let submitter = TamperingArenaSubmitter {
-                inner: arena_submitter_at_capacity(true, 5 * 1024 * 1024)?,
+                inner: arena_submitter_at_capacity(true, 10 * 1024 * 1024)?,
                 path: guard.path.clone(),
                 tamper_after_inits: 1,
                 tamper,
@@ -8522,7 +8542,7 @@ mod tests {
             8 * 1024 * 1024,
         )?;
         assert_eq!(full_plan.admitted_layers, 64);
-        assert!(full_plan.overflow_projections.is_empty());
+        assert_eq!(full_plan.overflow_projections.len(), 0);
         assert!(full_plan.arena_assignments.len() <= NATIVE_Q2_MAX_WEIGHT_ARENAS);
         assert_eq!(full_plan.usable_vtcm_bytes, NATIVE_Q2_VTCM_REQUEST_BYTES);
         assert!(full_plan.peak_vtcm_working_bytes <= full_plan.usable_vtcm_bytes);
@@ -8631,7 +8651,14 @@ mod tests {
             plan_native_q2_layers_for_budget(&model, 81, max_arena, 0, 8 * 1024 * 1024).is_err()
         );
         assert!(
-            plan_native_q2_layers_for_budget(&model, 81, max_arena, 7, 8 * 1024 * 1024).is_err()
+            plan_native_q2_layers_for_budget(
+                &model,
+                81,
+                max_arena,
+                NATIVE_Q2_MAX_WEIGHT_ARENAS + 1,
+                8 * 1024 * 1024,
+            )
+            .is_err()
         );
         // Cannot fit even layer 0 in 64 MiB single arena.
         assert!(
@@ -9063,8 +9090,11 @@ mod tests {
     #[test]
     fn native_q2_supports_f32_group_checks_multi_arena_chunk_fit_and_prewarmed_savings()
     -> Result<()> {
+        let mut test_caps = [0_usize; NATIVE_Q2_MAX_WEIGHT_ARENAS];
+        test_caps[0] = 4608;
+        test_caps[1] = 4608;
         let reg = hexagon_native_rpc::NativeQ2WeightRegistry::from_arena_capacities_for_profile(
-            [4608, 4608, 0, 0, 0, 0],
+            test_caps,
             2,
             HtpArchProfile::v81(),
         )
@@ -9531,6 +9561,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verify bit-exact sign folding, involution, rejection of non-unit signs, LoRA negation and executor staging"
+    )]
     fn hadamard_sign_fold_flips_exact_fp16_scale_sign_bits_and_lora_a_columns() -> Result<()> {
         let scales = [0x3800_u16, 0xbc00, 0x0001, 0x3c00, 0xb555];
         let pq2 = make_ternary_pq2_tensor("blk.0.ffn_up.weight", 256, 67, &scales);
@@ -9614,11 +9648,20 @@ mod tests {
         );
 
         // Matching LoRA A column negation preserves dot product bit-for-bit.
-        let mut lora_a: Vec<f32> = (0..67_u8).map(|i| f32::from(i) * 0.25 - 3.5).collect();
+        let mut lora_a: Vec<f32> = (0..67_u8)
+            .map(|i| f32::from(i).mul_add(0.25, -3.5))
+            .collect();
         let orig_lora = lora_a.clone();
         NativeQ2ArenaCache::fold_lora_a_hadamard_signs(&mut lora_a, &signs)?;
         for ((&orig, &got), &s) in orig_lora.iter().zip(&lora_a).zip(&signs) {
-            assert_eq!(got.to_bits(), if s < 0.0 { orig.to_bits() ^ 0x8000_0000 } else { orig.to_bits() });
+            assert_eq!(
+                got.to_bits(),
+                if s < 0.0 {
+                    orig.to_bits() ^ 0x8000_0000
+                } else {
+                    orig.to_bits()
+                }
+            );
         }
 
         // Resident staging on NativeQ2Executor applies fold automatically for .ffn_up.weight only.
@@ -9626,8 +9669,12 @@ mod tests {
             .map_err(|_| invalid("limits"))?
             .with_resident_weights(128 * 1024)
             .map_err(|_| invalid("residency"))?;
-        let mut exec = NativeQ2Executor::new(arena_submitter_at_capacity(true, 128 * 1024)?, limits, 1024 * 1024)
-            .with_resident_weights(4096)?;
+        let mut exec = NativeQ2Executor::new(
+            arena_submitter_at_capacity(true, 128 * 1024)?,
+            limits,
+            1024 * 1024,
+        )
+        .with_resident_weights(4096)?;
         exec.set_ffn_up_hadamard_signs(Some(&signs))?;
         assert_eq!(exec.ffn_up_hadamard_signs(), Some(signs.as_slice()));
         let mut expected_folded = unfolded.clone();

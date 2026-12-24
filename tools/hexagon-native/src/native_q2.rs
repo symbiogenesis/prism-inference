@@ -1160,7 +1160,7 @@ pub trait NativeQ2Submitter {
         81
     }
 
-    /// Eagerly clean and seal populated resident weight arenas to PoC during
+    /// Eagerly clean and seal populated resident weight arenas to `PoC` during
     /// load so Token 0 TTFT does not stall on multi-gigabyte cache flushes.
     ///
     /// # Errors
@@ -1971,7 +1971,6 @@ pub(crate) fn image_multi_resident<const B: usize>(
 }
 
 #[expect(
-    clippy::too_many_lines,
     clippy::too_many_arguments,
     reason = "Keep multi-arena batch descriptor assembly and poison region together"
 )]
@@ -2145,10 +2144,7 @@ fn image_multi_resident_with_pad_inner<const B: usize>(
             continue;
         }
         let act_offset = act_offsets[member];
-        copy_f32_to_le_bytes(
-            &mut working[act_offset..act_offset + act_bytes],
-            activation,
-        );
+        copy_f32_to_le_bytes(&mut working[act_offset..act_offset + act_bytes], activation);
     }
     if poison_outputs {
         working[output_offsets[0]..output_end]
@@ -2703,22 +2699,20 @@ impl LoraAStageCache {
         }
     }
 
-    pub(crate) const fn invalidate(&mut self) {
-        self.valid = false;
-        self.cleared_from_row = 0;
-    }
-
     fn fingerprint(rows: &[&[f32]]) -> ([usize; NATIVE_Q2_MAX_FFN_LORA_RANK], u64, u64) {
         let mut ptrs = [0_usize; NATIVE_Q2_MAX_FFN_LORA_RANK];
         let mut h_lo = 0x9e37_79b9_7f4a_7c15_u64;
         let mut h_hi = 0xd6e8_feb8_6659_fd93_u64;
         for (idx, &row) in rows.iter().enumerate() {
             ptrs[idx] = row.as_ptr().addr();
-            h_lo = (h_lo ^ (ptrs[idx] as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            h_lo =
+                (h_lo ^ u64::try_from(ptrs[idx]).unwrap_or(0)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             let (chunks, tail) = row.as_chunks::<2>();
             for &[a, b] in chunks {
                 let w = u64::from(a.to_bits()) | (u64::from(b.to_bits()) << 32);
-                h_lo = (h_lo ^ w).rotate_left(17).wrapping_mul(0x94d0_49bb_1331_11eb);
+                h_lo = (h_lo ^ w)
+                    .rotate_left(17)
+                    .wrapping_mul(0x94d0_49bb_1331_11eb);
                 h_hi = (h_hi.wrapping_add(w))
                     .rotate_left(29)
                     .wrapping_mul(0x2545_f491_4f6c_dd1d);
@@ -2756,8 +2750,8 @@ impl<const B: usize> FfnFullChainBatchLayout<B> {
 /// Build gate, up, `SwiGLU` and down in one resident packet with VTCM
 /// intermediates. A single-token packet also supports a rank-one `LoRA` dot
 /// side branch. Hadamard and residual addition are optional in both variants.
+#[cfg(test)]
 #[expect(
-    clippy::too_many_lines,
     clippy::too_many_arguments,
     reason = "Keep exact per-token FFN descriptors and checked offsets in one bounded packet builder"
 )]
@@ -2804,7 +2798,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch_staged<const B: usize>(
     handles: [&NativeQ2WeightHandle; 3],
     inputs: &FfnChainInputs<'_, B>,
     hadamard_block_size: Option<u32>,
-    mut lora_stage: Option<&mut LoraAStageCache>,
+    lora_stage: Option<&mut LoraAStageCache>,
 ) -> Result<FfnFullChainBatchLayout<B>, Error> {
     let [gate_handle, up_handle, down_handle] = handles;
     let &FfnChainInputs {
@@ -3100,7 +3094,9 @@ pub(crate) fn image_ffn_full_chain_resident_batch_staged<const B: usize>(
                 .map_or(0, |stage| stage.cleared_from_row);
             let prev_rank = lora_stage
                 .as_deref()
-                .filter(|stage| stage.offset == lora_a_offset && stage.ffn_dim == ffn_dim && stage.valid)
+                .filter(|stage| {
+                    stage.offset == lora_a_offset && stage.ffn_dim == ffn_dim && stage.valid
+                })
                 .map_or(0, |stage| stage.rank);
             if prev_cleared == 0 {
                 // First fill of this staging region: clear unused trailing rows once.
@@ -3122,7 +3118,7 @@ pub(crate) fn image_ffn_full_chain_resident_batch_staged<const B: usize>(
                 lora_a_offset + lora_rank.max(prev_rank) * ffn_bytes
             };
             lora_a_flush_end = Some(flush_limit);
-            if let Some(stage) = lora_stage.as_deref_mut() {
+            if let Some(stage) = lora_stage {
                 stage.offset = lora_a_offset;
                 stage.ffn_dim = ffn_dim;
                 stage.rank = lora_rank;
@@ -3410,9 +3406,15 @@ pub(crate) fn image_ffn_full_chain_resident_batch_staged<const B: usize>(
             write_u16_le(working, add_op_desc + 220, next_ti + 2);
         }
 
-        copy_f32_to_le_bytes(&mut working[act_offset..act_offset + hidden_bytes], activation);
+        copy_f32_to_le_bytes(
+            &mut working[act_offset..act_offset + hidden_bytes],
+            activation,
+        );
         if let Some(res_slice) = residual {
-            copy_f32_to_le_bytes(&mut working[res_offset..res_offset + hidden_bytes], res_slice);
+            copy_f32_to_le_bytes(
+                &mut working[res_offset..res_offset + hidden_bytes],
+                res_slice,
+            );
         }
         // Only poison host-visible outputs when VTCM chaining keeps intermediates
         // in VTCM; otherwise poison the full intermediate scratch range too.
@@ -3794,8 +3796,11 @@ mod tests {
                 Ok(())
             }
         }
+        let mut two_caps = [0_usize; NATIVE_Q2_MAX_WEIGHT_ARENAS];
+        two_caps[0] = 2048;
+        two_caps[1] = 2048;
         let mut reg = NativeQ2WeightRegistry::from_arena_capacities_for_profile(
-            [2048, 2048, 0, 0, 0, 0],
+            two_caps,
             2,
             crate::HtpArchProfile::v81(),
         )?;
@@ -3945,7 +3950,7 @@ mod tests {
             up.range.start,
             4608,
             4096,
-            4096 + 2 * 512,
+            4096 + 3 * 512,
             up.hvx_params,
             up.hvx_workers,
             abi,
@@ -4054,18 +4059,46 @@ mod tests {
                     let tensor_base = buffers * 24 + token * member_tensors * 56;
                     let ops_base =
                         buffers * 24 + 2 * member_tensors * 56 + token * member_ops * 232;
-                    let shift = pair.output_offsets[token] - original.output_offsets[0];
+                    let host_shift = pair.output_offsets[token] - original.output_offsets[0];
+                    let scratch_base_pair = {
+                        let off = buffers * 24 + 2 * 56;
+                        usize::try_from(u64::from_le_bytes(
+                            paired[off..off + 8]
+                                .try_into()
+                                .map_err(|_| Error::Contract)?,
+                        ))
+                        .map_err(|_| Error::Contract)?
+                    };
+                    let scratch_base_single = {
+                        let off = buffers * 24 + 2 * 56;
+                        usize::try_from(u64::from_le_bytes(
+                            single[off..off + 8]
+                                .try_into()
+                                .map_err(|_| Error::Contract)?,
+                        ))
+                        .map_err(|_| Error::Contract)?
+                    };
+                    let single_scratch_per_token =
+                        3 * 512 + usize::from(hadamard.is_some()) * 512 + usize::from(add) * 512;
+                    let scratch_shift = (scratch_base_pair + token * single_scratch_per_token)
+                        - scratch_base_single;
                     for index in 0..member_tensors {
                         let offset = tensor_base + index * 56;
                         let mut descriptor: [u8; 56] = paired[offset..offset + 56]
                             .try_into()
                             .map_err(|_| Error::Contract)?;
                         let down_index = 9 + usize::from(hadamard.is_some()) * 2;
-                        if ![0, 3, down_index].contains(&index) {
+                        let is_weight = [0, 3, down_index].contains(&index);
+                        let is_host = index == 1
+                            || index == 4
+                            || (add && (index == down_index + 4 || index == down_index + 5))
+                            || (!add && index == down_index + 2);
+                        if !is_weight {
                             let data = usize::try_from(u64::from_le_bytes(
                                 descriptor[..8].try_into().map_err(|_| Error::Contract)?,
                             ))
                             .map_err(|_| Error::Contract)?;
+                            let shift = if is_host { host_shift } else { scratch_shift };
                             descriptor[..8].copy_from_slice(
                                 &u64::try_from(data - shift)
                                     .map_err(|_| Error::Contract)?
@@ -5401,7 +5434,8 @@ mod tests {
     }
 
     #[test]
-    fn ffn_full_chain_reorders_host_prefix_skips_vtcm_poison_and_caches_lora_a() -> Result<()> {
+    fn ffn_full_chain_reorders_host_prefix_skips_vtcm_poison_and_caches_lora_a() -> Result<(), Error>
+    {
         let mut registry = NativeQ2WeightRegistry::new(64 * 1024)?;
         let h_gate = registry
             .prepare_validated(128, 128, 4608)?
@@ -5431,7 +5465,11 @@ mod tests {
         assert_eq!(layout_plain.output_end, 4096 + 512 + 512);
         assert_eq!(layout_plain.lora_a_flush_end, None);
         // VTCM-only scratch after output_end must retain sentinel 0xaa (no NaN poisoning).
-        assert!(arena[layout_plain.output_end..layout_plain.output_end + 512].iter().all(|&b| b == 0xaa));
+        assert!(
+            arena[layout_plain.output_end..layout_plain.output_end + 512]
+                .iter()
+                .all(|&b| b == 0xaa)
+        );
 
         // Staged LoRA A cache: miss writes & returns flush_end; hit skips write & flush.
         let mut stage = LoraAStageCache::empty();

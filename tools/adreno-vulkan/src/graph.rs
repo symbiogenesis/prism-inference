@@ -8899,11 +8899,13 @@ impl VulkanBatchedGraphExecutor {
                                     .proj
                                     .select_ptq1_q8_0_decode_splitk(self.resolved_pinned_arithmetic)
                             } else {
-                                self.pipelines
-                                    .proj
-                                    .select_ptq1_q8_0(self.resolved_pinned_arithmetic, batch_path)
+                                self.pipelines.proj.select_ptq1_q8_0(
+                                    self.resolved_pinned_arithmetic,
+                                    batch_path,
+                                    use_128x32,
+                                )
                             },
-                            false,
+                            use_128x32,
                         ),
                         WeightEncoding::Q8_0 => (
                             if splitk {

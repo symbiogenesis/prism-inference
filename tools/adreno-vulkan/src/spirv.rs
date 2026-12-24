@@ -5706,6 +5706,14 @@ struct WorkgroupMultiTok128Ids {
 }
 
 fn setup_ntok_128_workgroup(b: &mut ShaderBuilder, push_var: u32) -> WorkgroupMultiTok128Ids {
+    setup_ntok_128_workgroup_with_stride(b, push_var, 136)
+}
+
+fn setup_ntok_128_workgroup_with_stride(
+    b: &mut ShaderBuilder,
+    push_var: u32,
+    vecs_per_rg_blk: u32,
+) -> WorkgroupMultiTok128Ids {
     let lid = b.local_invocation_id();
     let lane = b.load_input_component(lid, 0);
     let wy = b.load_input_component(lid, 1);
@@ -5722,7 +5730,7 @@ fn setup_ntok_128_workgroup(b: &mut ShaderBuilder, push_var: u32) -> WorkgroupMu
     let c32 = b.const_u32(32);
     let c64 = b.const_u32(64);
     let c128 = b.const_u32(128);
-    let c136 = b.const_u32(136);
+    let vecs_per_rg_blk_c = b.const_u32(vecs_per_rg_blk);
 
     let tid_hi = b.umul(wy, c64);
     let tid = b.uadd(tid_hi, lane);
@@ -5744,7 +5752,7 @@ fn setup_ntok_128_workgroup(b: &mut ShaderBuilder, push_var: u32) -> WorkgroupMu
     });
 
     let rg_a = b.ushl(rg128, c1);
-    let rg_stride = b.umul(blocks_per_row, c136);
+    let rg_stride = b.umul(blocks_per_row, vecs_per_rg_blk_c);
     let top_rg_vec_base = b.umul(rg_a, rg_stride);
     let bot_rg_vec_base = b.uadd(top_rg_vec_base, rg_stride);
     let has_rg_b = b.u_lt(bot_rg_start, rows);
@@ -6903,6 +6911,452 @@ pub fn ptq1_q8_0_gemm_32tok_coalesced(use_sdot: bool, pinned_4lane: bool) -> Vec
         pinned_4lane,
         NtokTileOrder::RowBanded(GEMM_L2_ROW_TILE_BAND_64),
     )
+}
+
+struct Ptq1RowDecoder {
+    w6_head: u32,
+    w_scale: u32,
+    lo: [u32; 4],
+    hi: [u32; 4],
+    lo2: [u32; 2],
+    hi2: [u32; 2],
+    pair: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Ptq1RowStepConsts {
+    m00ff: u32,
+    mask_low_byte: u32,
+    mask_hi_byte: u32,
+    c3: u32,
+    c8: u32,
+    c16: u32,
+    c24: u32,
+    mask_trit: u32,
+}
+
+impl Ptq1RowDecoder {
+    fn load_wg_word(b: &mut ShaderBuilder, smem_w: u32, w_lane_u32_base: u32, j: usize) -> u32 {
+        let idx = if j == 0 {
+            w_lane_u32_base
+        } else {
+            let off = b.const_u32(u32::try_from(j * 64).unwrap_or(0));
+            b.uadd(w_lane_u32_base, off)
+        };
+        b.load_wg_u32(smem_w, idx)
+    }
+
+    fn init_from_wg(b: &mut ShaderBuilder, smem_w: u32, w_lane_u32_base: u32) -> Self {
+        let m00ff = b.const_u32(0x00FF_00FF);
+        let c8 = b.const_u32(8);
+        let c16 = b.const_u32(16);
+        let w6_head = Self::load_wg_word(b, smem_w, w_lane_u32_base, 6);
+        let w_scale_u16 = b.ushr(w6_head, c16);
+        let w_scale = b.unpack_half_low(w_scale_u16);
+        let mut lo = [0_u32; 4];
+        let mut hi = [0_u32; 4];
+        for g in 0_usize..4 {
+            let wg = Self::load_wg_word(b, smem_w, w_lane_u32_base, g);
+            lo[g] = b.uand(wg, m00ff);
+            let wg_s8 = b.ushr(wg, c8);
+            hi[g] = b.uand(wg_s8, m00ff);
+        }
+        Self {
+            w6_head,
+            w_scale,
+            lo,
+            hi,
+            lo2: [0; 2],
+            hi2: [0; 2],
+            pair: 0,
+        }
+    }
+
+    fn step(
+        &mut self,
+        b: &mut ShaderBuilder,
+        smem_w: u32,
+        w_lane_u32_base: u32,
+        word_idx: usize,
+        consts: Ptq1RowStepConsts,
+    ) -> u32 {
+        let Ptq1RowStepConsts {
+            m00ff,
+            mask_low_byte,
+            mask_hi_byte,
+            c3,
+            c8,
+            c16,
+            c24,
+            mask_trit,
+        } = consts;
+        if word_idx < 20 {
+            let g = word_idx % 4;
+            let (next_lo, next_hi, packed) = step_ptq1_pair_trits(
+                b, self.lo[g], self.hi[g], c3, c8, c16, c24, m00ff, mask_trit,
+            );
+            self.lo[g] = next_lo;
+            self.hi[g] = next_hi;
+            return packed;
+        }
+        if word_idx == 20 {
+            for g2 in 0_usize..2 {
+                let wg = Self::load_wg_word(b, smem_w, w_lane_u32_base, 4 + g2);
+                self.lo2[g2] = b.uand(wg, m00ff);
+                let wg_s8 = b.ushr(wg, c8);
+                self.hi2[g2] = b.uand(wg_s8, m00ff);
+            }
+        }
+        if word_idx < 30 {
+            let g2 = (word_idx - 20) % 2;
+            let (next_lo, next_hi, packed) = step_ptq1_pair_trits(
+                b,
+                self.lo2[g2],
+                self.hi2[g2],
+                c3,
+                c8,
+                c16,
+                c24,
+                m00ff,
+                mask_trit,
+            );
+            self.lo2[g2] = next_lo;
+            self.hi2[g2] = next_hi;
+            return packed;
+        }
+        if word_idx == 30 {
+            let b24 = b.uand(self.w6_head, mask_low_byte);
+            let b25_masked = b.uand(self.w6_head, mask_hi_byte);
+            let b25_shifted = b.ushl(b25_masked, c8);
+            self.pair = b.uor(b24, b25_shifted);
+        }
+        let mut d_pair = [(0_u32, 0_u32); 2];
+        for slot in &mut d_pair {
+            self.pair = b.umul(self.pair, c3);
+            let pair_s8 = b.ushr(self.pair, c8);
+            let ev = b.uand(pair_s8, mask_trit);
+            let pair_s24 = b.ushr(self.pair, c24);
+            let od = b.uand(pair_s24, mask_trit);
+            self.pair = b.uand(self.pair, m00ff);
+            *slot = (ev, od);
+        }
+        let d01 = b.ushl(d_pair[0].1, c8);
+        let w_01 = b.uor(d_pair[0].0, d01);
+        let d2 = b.ushl(d_pair[1].0, c16);
+        let d3 = b.ushl(d_pair[1].1, c24);
+        let w_23 = b.uor(d2, d3);
+        b.uor(w_01, w_23)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "2-row/thread 128x32 PTQ1_0 x Q8_0 block accumulation sharing every activation uvec4 load across both row groups."
+)]
+fn emit_ptq1_q8_0_128x32_block(
+    b: &mut ShaderBuilder,
+    smem_w: u32,
+    act_buf: u32,
+    [w_a_u32_base, w_b_u32_base]: [u32; 2],
+    lane: u32,
+    act_blk_vec_bases: [u32; 4],
+    use_sdot: bool,
+    pinned_4lane: bool,
+    lane_vars_a: &[[u32; 4]; 4],
+    lane_vars_b: &[[u32; 4]; 4],
+) {
+    let w_lane_a = b.uadd(w_a_u32_base, lane);
+    let w_lane_b = b.uadd(w_b_u32_base, lane);
+    let mut dec_a = Ptq1RowDecoder::init_from_wg(b, smem_w, w_lane_a);
+    let mut dec_b = Ptq1RowDecoder::init_from_wg(b, smem_w, w_lane_b);
+    let w_scale_a = dec_a.w_scale;
+    let w_scale_b = dec_b.w_scale;
+
+    let step_consts = Ptq1RowStepConsts {
+        m00ff: b.const_u32(0x00FF_00FF),
+        mask_low_byte: b.const_u32(0xFF),
+        mask_hi_byte: b.const_u32(0xFF00),
+        c3: b.const_u32(3),
+        c8: b.const_u32(8),
+        c16: b.const_u32(16),
+        c24: b.const_u32(24),
+        mask_trit: b.const_u32(3),
+    };
+
+    let f_zero = b.const_f32(0.0);
+    let i_zero = b.const_i32(0);
+    let mut block_sums_a = [f_zero; 4];
+    let mut block_sums_b = [f_zero; 4];
+    let mut lane_sums_a = [[i_zero; 4]; 4];
+    let mut lane_sums_b = [[i_zero; 4]; 4];
+    let mut isums_a = [i_zero; 4];
+    let mut isums_b = [i_zero; 4];
+    let mut trit_buf_a = [0_u32; 4];
+    let mut trit_buf_b = [0_u32; 4];
+
+    for word_idx in 0_usize..32 {
+        let grp = word_idx / 8;
+        let in_grp = word_idx % 8;
+        if in_grp == 0 {
+            if pinned_4lane {
+                lane_sums_a = [[i_zero; 4]; 4];
+                lane_sums_b = [[i_zero; 4]; 4];
+            } else {
+                isums_a = [i_zero; 4];
+                isums_b = [i_zero; 4];
+            }
+        }
+        let lane_idx = word_idx % 4;
+        trit_buf_a[lane_idx] = dec_a.step(b, smem_w, w_lane_a, word_idx, step_consts);
+        trit_buf_b[lane_idx] = dec_b.step(b, smem_w, w_lane_b, word_idx, step_consts);
+
+        if lane_idx == 3 {
+            let aw_off = b.const_u32(u32::try_from(grp * 3 + 1 + in_grp / 4).unwrap_or(0));
+            if use_sdot {
+                let packed_a = trit_buf_a.map(|pt| swar_bias_minus_one(b, pt));
+                let packed_b = trit_buf_b.map(|pt| swar_bias_minus_one(b, pt));
+                for (k, &a_base) in act_blk_vec_bases.iter().enumerate() {
+                    let aw_idx = b.uadd(a_base, aw_off);
+                    let aw_vec = b.load_sb_uvec4(act_buf, aw_idx);
+                    for sub in 0_usize..4 {
+                        let comp_u32 = u32::try_from(sub).unwrap_or(0);
+                        let aw = b.composite_extract(b.u32_t, aw_vec, comp_u32);
+                        let dot_a = b.sdot_packed(packed_a[sub], aw);
+                        let dot_b = b.sdot_packed(packed_b[sub], aw);
+                        if pinned_4lane {
+                            lane_sums_a[k][sub] = b.iadd(lane_sums_a[k][sub], dot_a);
+                            lane_sums_b[k][sub] = b.iadd(lane_sums_b[k][sub], dot_b);
+                        } else {
+                            isums_a[k] = b.iadd(isums_a[k], dot_a);
+                            isums_b[k] = b.iadd(isums_b[k], dot_b);
+                        }
+                    }
+                }
+            } else {
+                let unpacked_a = trit_buf_a.map(|pt| unpack_packed_trits_to_i32_weights(b, pt));
+                let unpacked_b = trit_buf_b.map(|pt| unpack_packed_trits_to_i32_weights(b, pt));
+                for (k, &a_base) in act_blk_vec_bases.iter().enumerate() {
+                    let aw_idx = b.uadd(a_base, aw_off);
+                    let aw_vec = b.load_sb_uvec4(act_buf, aw_idx);
+                    for sub in 0_usize..4 {
+                        let comp_u32 = u32::try_from(sub).unwrap_or(0);
+                        let aw = b.composite_extract(b.u32_t, aw_vec, comp_u32);
+                        let dot_a = portable_dot4_i32_weights(b, unpacked_a[sub], aw);
+                        let dot_b = portable_dot4_i32_weights(b, unpacked_b[sub], aw);
+                        if pinned_4lane {
+                            lane_sums_a[k][sub] = b.iadd(lane_sums_a[k][sub], dot_a);
+                            lane_sums_b[k][sub] = b.iadd(lane_sums_b[k][sub], dot_b);
+                        } else {
+                            isums_a[k] = b.iadd(isums_a[k], dot_a);
+                            isums_b[k] = b.iadd(isums_b[k], dot_b);
+                        }
+                    }
+                }
+            }
+        }
+
+        if in_grp == 7 {
+            let hdr_off = b.const_u32(u32::try_from(grp * 3).unwrap_or(0));
+            for (k, &a_base) in act_blk_vec_bases.iter().enumerate() {
+                let hdr_idx = b.uadd(a_base, hdr_off);
+                let hdr_vec = b.load_sb_uvec4(act_buf, hdr_idx);
+                let u = b.composite_extract(b.u32_t, hdr_vec, 0);
+                let act_scale = b.bitcast(b.f32_t, u);
+                if pinned_4lane {
+                    let d_a = b.fmul_nc(w_scale_a, act_scale);
+                    let d_b = b.fmul_nc(w_scale_b, act_scale);
+                    for ((&va, &sa), (&vb, &sb)) in lane_vars_a[k]
+                        .iter()
+                        .zip(&lane_sums_a[k])
+                        .zip(lane_vars_b[k].iter().zip(&lane_sums_b[k]))
+                    {
+                        let la_f32 = b.i32_to_f32(sa);
+                        let prev_a = b.load_var_f32(va);
+                        let next_a = b.fma(la_f32, d_a, prev_a);
+                        b.store_var(va, next_a);
+                        let lb_f32 = b.i32_to_f32(sb);
+                        let prev_b = b.load_var_f32(vb);
+                        let next_b = b.fma(lb_f32, d_b, prev_b);
+                        b.store_var(vb, next_b);
+                    }
+                } else {
+                    let sa_f32 = b.i32_to_f32(isums_a[k]);
+                    let scaled_a = b.fmul_nc(act_scale, sa_f32);
+                    block_sums_a[k] = b.fadd_nc(block_sums_a[k], scaled_a);
+                    let sb_f32 = b.i32_to_f32(isums_b[k]);
+                    let scaled_b = b.fmul_nc(act_scale, sb_f32);
+                    block_sums_b[k] = b.fadd_nc(block_sums_b[k], scaled_b);
+                }
+            }
+        }
+    }
+
+    if !pinned_4lane {
+        for k in 0_usize..4 {
+            let prev_a = b.load_var_f32(lane_vars_a[k][0]);
+            let contrib_a = b.fmul_nc(w_scale_a, block_sums_a[k]);
+            let next_a = b.fadd_nc(prev_a, contrib_a);
+            b.store_var(lane_vars_a[k][0], next_a);
+            let prev_b = b.load_var_f32(lane_vars_b[k][0]);
+            let contrib_b = b.fmul_nc(w_scale_b, block_sums_b[k]);
+            let next_b = b.fadd_nc(prev_b, contrib_b);
+            b.store_var(lane_vars_b[k][0], next_b);
+        }
+    }
+}
+
+/// Emits 2-row/thread `128x32` double-buffered scalar `u32` shared-weight `PTQ1_0` × `Q8_0` prefill GEMM (`(64, 8, 1)`).
+///
+/// Dispatch grid: `(tokens.div_ceil(32), rows.div_ceil(128), 1)`.
+/// Uses `smem_w[2 * 896]` (`u32`, `7,168 B` workgroup shared memory) staging two consecutive
+/// 64-row groups (`112 uvec4` each) per K-block and reusing every activation `uvec4` load across
+/// both row groups with 1 barrier per K-block.
+/// Push constants (`4 × u32`): `[rows, blocks_per_row, tokens, act_words_per_token]`.
+#[must_use]
+pub fn ptq1_q8_0_gemm_32tok_128x32_coalesced(use_sdot: bool, pinned_4lane: bool) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new(use_sdot, 4);
+    let push_var = push_var.unwrap_or(0);
+    let weights_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
+    let act_buf = b.storage_buffer(1, ElemType::Uvec4, AccessMode::ReadOnly);
+    let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
+
+    let smem_w = b.workgroup_u32_array(2 * 896);
+    let ids = setup_ntok_128_workgroup_with_stride(&mut b, push_var, 112);
+
+    b.emit_if(ids.wg_ok, |b| {
+        let f_zero = b.const_f32(0.0);
+        let mk_vars = |b: &mut ShaderBuilder| -> [[u32; 4]; 4] {
+            if pinned_4lane {
+                std::array::from_fn(|_| {
+                    [
+                        b.local_f32_var(),
+                        b.local_f32_var(),
+                        b.local_f32_var(),
+                        b.local_f32_var(),
+                    ]
+                })
+            } else {
+                std::array::from_fn(|_| {
+                    let v = b.local_f32_var();
+                    [v, v, v, v]
+                })
+            }
+        };
+        let lane_vars_a = mk_vars(b);
+        let lane_vars_b = mk_vars(b);
+        let init_count = if pinned_4lane { 4 } else { 1 };
+        for row_vars in lane_vars_a.iter().chain(&lane_vars_b) {
+            for &var in &row_vars[..init_count] {
+                b.store_var(var, f_zero);
+            }
+        }
+
+        let w_pre = b.local_uvec4_var();
+        let c0 = b.const_u32(0);
+        let c1 = b.const_u32(1);
+        let c2 = b.const_u32(2);
+        let c4 = b.const_u32(4);
+        let c112 = b.const_u32(112);
+        let c224 = b.const_u32(224);
+        let c448 = b.const_u32(448);
+        let c896 = b.const_u32(896);
+        let act_blk_vecs_c = b.const_u32(12);
+
+        let act_vecs_per_token = b.ushr(ids.act_words_per_token, c2);
+        let tok_act_vec_bases =
+            clamp_n_token_bases_from_tks(b, ids.tks, ids.tokens, act_vecs_per_token);
+
+        let in_a = b.u_lt(ids.tid, c112);
+        let in_224 = b.u_lt(ids.tid, c224);
+        let is_b = b.u_ge(ids.tid, c112);
+        let b_allowed = b.logical_or(in_a, ids.has_rg_b);
+        let load_ok = b.logical_and(in_224, b_allowed);
+        let tid_sub_112 = b.usub(ids.tid, c112);
+        let local_vec = b.select(b.u32_t, is_b, tid_sub_112, ids.tid);
+        let src_rg_base = b.select(b.u32_t, is_b, ids.rg_b_vec_base, ids.rg_a_vec_base);
+        let has_tokens = b.u_lt(ids.tks[0], ids.tokens);
+        let computes = b.logical_and(has_tokens, ids.row_a_ok);
+        let b_u32_offset = b.select(b.u32_t, ids.has_rg_b, c448, c0);
+        let has_any_blk = b.u_lt(c0, ids.blocks_per_row);
+        let tid_u32_base = b.umul(ids.tid, c4);
+
+        let store_unpacked = |b: &mut ShaderBuilder, dst_base: u32, vec: u32| {
+            let base = b.uadd(dst_base, tid_u32_base);
+            for comp in 0_u32..4 {
+                let word = b.composite_extract(b.u32_t, vec, comp);
+                let idx = if comp == 0 {
+                    base
+                } else {
+                    let off = b.const_u32(comp);
+                    b.uadd(base, off)
+                };
+                b.store_wg_u32(smem_w, idx, word);
+            }
+        };
+
+        b.emit_if(has_any_blk, |b| {
+            b.emit_if(load_ok, |b| {
+                let g_idx = b.uadd(src_rg_base, local_vec);
+                let vec = b.load_sb_uvec4(weights_buf, g_idx);
+                store_unpacked(b, c0, vec);
+            });
+            b.workgroup_barrier();
+
+            b.emit_for_range(c0, ids.blocks_per_row, c1, |b, blk| {
+                let cur_buf = b.uand(blk, c1);
+                let next_buf = b.uxor(cur_buf, c1);
+                let next_blk = b.uadd(blk, c1);
+                let has_next = b.u_lt(next_blk, ids.blocks_per_row);
+
+                b.emit_if(has_next, |b| {
+                    b.emit_if(load_ok, |b| {
+                        let next_vec_off = b.umul(next_blk, c112);
+                        let next_rg_base = b.uadd(src_rg_base, next_vec_off);
+                        let g_idx = b.uadd(next_rg_base, local_vec);
+                        let vec = b.load_sb_uvec4(weights_buf, g_idx);
+                        b.store_var(w_pre, vec);
+                    });
+                });
+
+                b.emit_if(computes, |b| {
+                    let w_a = b.umul(cur_buf, c896);
+                    let w_b = b.uadd(w_a, b_u32_offset);
+                    let act_vec_off = b.umul(blk, act_blk_vecs_c);
+                    let act_blk_vec_bases = tok_act_vec_bases.map(|base| b.uadd(base, act_vec_off));
+                    emit_ptq1_q8_0_128x32_block(
+                        b,
+                        smem_w,
+                        act_buf,
+                        [w_a, w_b],
+                        ids.lane,
+                        act_blk_vec_bases,
+                        use_sdot,
+                        pinned_4lane,
+                        &lane_vars_a,
+                        &lane_vars_b,
+                    );
+                });
+
+                b.emit_if(has_next, |b| {
+                    b.emit_if(load_ok, |b| {
+                        let w_next_base = b.umul(next_buf, c896);
+                        let vec = b.load_var_uvec4(w_pre);
+                        store_unpacked(b, w_next_base, vec);
+                    });
+                    b.workgroup_barrier();
+                });
+            });
+        });
+
+        store_ntok_128_outputs(b, out_buf, None, &ids, |b, tok_idx| {
+            (
+                finalize_ptq1_lane_vars(b, &lane_vars_a[tok_idx], pinned_4lane),
+                finalize_ptq1_lane_vars(b, &lane_vars_b[tok_idx], pinned_4lane),
+            )
+        });
+    });
+
+    b.finish_with_local_size([64, 8, 1])
 }
 
 struct SplitKGemvIds {
@@ -22449,6 +22903,14 @@ mod tests {
             }
         }
         assert!(validate_spirv_module(&bad_vmm, None).is_err());
+
+        for use_sdot in [false, true] {
+            for pinned in [false, true] {
+                let words = ptq1_q8_0_gemm_32tok_128x32_coalesced(use_sdot, pinned);
+                assert_valid_spirv_structure(&words, Some(use_sdot));
+                assert_eq!(extract_local_size(&words)?, [64, 8, 1]);
+            }
+        }
         Ok(())
     }
 

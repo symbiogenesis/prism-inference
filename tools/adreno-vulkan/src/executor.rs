@@ -284,6 +284,8 @@ pub(crate) struct ProjectionPipelines {
     pub(crate) ptq1_q8_0_16tok_pinned: PipelineId,
     pub(crate) ptq1_q8_0_32tok: PipelineId,
     pub(crate) ptq1_q8_0_32tok_pinned: PipelineId,
+    pub(crate) ptq1_q8_0_32tok_128x32: PipelineId,
+    pub(crate) ptq1_q8_0_32tok_128x32_pinned: PipelineId,
     pub(crate) ptq1_q8_0_splitk: PipelineId,
     pub(crate) ptq1_q8_0_splitk_pinned: PipelineId,
     pub(crate) q8_0_q8_0: PipelineId,
@@ -528,7 +530,7 @@ pub(crate) fn prepare_shader_specs_parallel<const N: usize>(
 
 pub(crate) struct PreparedProjectionShaders {
     pub(crate) digest_sha256: String,
-    modules: [PreparedShaderSpec; 78],
+    modules: [PreparedShaderSpec; 80],
 }
 
 impl ProjectionPipelines {
@@ -546,7 +548,7 @@ impl ProjectionPipelines {
         hash_u32(&mut hasher, 0)?;
         hash_u32(&mut hasher, u32::from(use_wave64_shuffle))?;
 
-        let descriptors: [ShaderModuleDescriptor; 78] = [
+        let descriptors: [ShaderModuleDescriptor; 80] = [
             (b"pq2_q8k_fused", 3, 4, |sdot, _| {
                 spirv::pq2_q8k_gemv_coalesced(sdot, true, false)
             }),
@@ -660,6 +662,12 @@ impl ProjectionPipelines {
             }),
             (b"ptq1_q8_0_32tok_pinned", 3, 4, |sdot, _| {
                 spirv::ptq1_q8_0_gemm_32tok_coalesced(sdot, true)
+            }),
+            (b"ptq1_q8_0_32tok_128x32", 3, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gemm_32tok_128x32_coalesced(sdot, false)
+            }),
+            (b"ptq1_q8_0_32tok_128x32_pinned", 3, 4, |sdot, _| {
+                spirv::ptq1_q8_0_gemm_32tok_128x32_coalesced(sdot, true)
             }),
             (b"ptq1_q8_0_splitk", 3, 4, |sdot, _| {
                 spirv::ptq1_q8_0_gemv_splitk(sdot, false)
@@ -855,6 +863,8 @@ impl ProjectionPipelines {
             ptq1_q8_0_16tok_pinned,
             ptq1_q8_0_32tok,
             ptq1_q8_0_32tok_pinned,
+            ptq1_q8_0_32tok_128x32,
+            ptq1_q8_0_32tok_128x32_pinned,
             ptq1_q8_0_splitk,
             ptq1_q8_0_splitk_pinned,
             q8_0_q8_0,
@@ -895,7 +905,7 @@ impl ProjectionPipelines {
             hadamard,
             dot_scalar,
             residual_add,
-        ]: [PipelineId; 78] = ids
+        ]: [PipelineId; 80] = ids
             .try_into()
             .map_err(|_| Error::InvalidInput("projection pipeline count mismatch".to_owned()))?;
 
@@ -938,6 +948,8 @@ impl ProjectionPipelines {
             ptq1_q8_0_16tok_pinned,
             ptq1_q8_0_32tok,
             ptq1_q8_0_32tok_pinned,
+            ptq1_q8_0_32tok_128x32,
+            ptq1_q8_0_32tok_128x32_pinned,
             ptq1_q8_0_splitk,
             ptq1_q8_0_splitk_pinned,
             q8_0_q8_0,
@@ -1051,7 +1063,12 @@ impl ProjectionPipelines {
         self.pq2_q8_0_splitk
     }
 
-    pub(crate) const fn select_ptq1_q8_0(&self, pinned: bool, path: BatchTokenPath) -> PipelineId {
+    pub(crate) const fn select_ptq1_q8_0(
+        &self,
+        pinned: bool,
+        path: BatchTokenPath,
+        use_128x32: bool,
+    ) -> PipelineId {
         match (path, pinned) {
             (BatchTokenPath::Single, false) => self.ptq1_q8_0,
             (BatchTokenPath::Single, true) => self.ptq1_q8_0_pinned,
@@ -1059,6 +1076,8 @@ impl ProjectionPipelines {
             (BatchTokenPath::Four, true) => self.ptq1_q8_0_4tok_pinned,
             (BatchTokenPath::Sixteen, false) => self.ptq1_q8_0_16tok,
             (BatchTokenPath::Sixteen, true) => self.ptq1_q8_0_16tok_pinned,
+            (BatchTokenPath::ThirtyTwo, false) if use_128x32 => self.ptq1_q8_0_32tok_128x32,
+            (BatchTokenPath::ThirtyTwo, true) if use_128x32 => self.ptq1_q8_0_32tok_128x32_pinned,
             (BatchTokenPath::ThirtyTwo, false) => self.ptq1_q8_0_32tok,
             (BatchTokenPath::ThirtyTwo, true) => self.ptq1_q8_0_32tok_pinned,
         }
@@ -1188,7 +1207,7 @@ impl ProjectionPipelines {
             if splitk {
                 self.select_ptq1_q8_0_decode_splitk(pinned)
             } else {
-                self.select_ptq1_q8_0(pinned, path)
+                self.select_ptq1_q8_0(pinned, path, use_128x32)
             }
         } else if splitk {
             self.select_pq2_q8k_decode_splitk(pinned, has_residual)
@@ -3122,6 +3141,8 @@ fn is_32tok_128x32_pipeline(pipes: &ProjectionPipelines, pipe: PipelineId) -> bo
         || pipe == pipes.pq2_q8k_32tok_128x32_fused_res
         || pipe == pipes.pq2_q8k_32tok_128x32_unfused_res
         || pipe == pipes.pq2_q8_0_32tok_128x32
+        || pipe == pipes.ptq1_q8_0_32tok_128x32
+        || pipe == pipes.ptq1_q8_0_32tok_128x32_pinned
         || pipe == pipes.q8_0_q8_0_32tok_128x32
 }
 
@@ -5128,10 +5149,10 @@ mod tests {
         let p_wave_port = ProjectionPipelines::prepare(false, true)?;
         let p_wave = ProjectionPipelines::prepare(true, true)?;
 
-        assert_eq!(p_port.modules.len(), 78);
-        assert_eq!(p_sdot.modules.len(), 78);
-        assert_eq!(p_wave_port.modules.len(), 78);
-        assert_eq!(p_wave.modules.len(), 78);
+        assert_eq!(p_port.modules.len(), 80);
+        assert_eq!(p_sdot.modules.len(), 80);
+        assert_eq!(p_wave_port.modules.len(), 80);
+        assert_eq!(p_wave.modules.len(), 80);
         assert_eq!(
             p_wave.digest_sha256,
             ProjectionPipelines::prepare(true, true)?.digest_sha256
@@ -5153,7 +5174,7 @@ mod tests {
 
         let tags: BTreeMap<&[u8], &PreparedShaderSpec> =
             p_wave.modules.iter().map(|m| (m.tag, m)).collect();
-        assert_eq!(tags.len(), 78);
+        assert_eq!(tags.len(), 80);
         let pq2_16 = tags
             .get(b"pq2_q8_0_16tok".as_slice())
             .ok_or_else(|| Error::InvalidInput("missing pq2_q8_0_16tok spec".to_owned()))?;
@@ -5166,6 +5187,8 @@ mod tests {
         assert!(tags.contains_key(b"pq2_q8k_32tok_128x32_fused_res".as_slice()));
         assert!(tags.contains_key(b"pq2_q8k_32tok_128x32_unfused_res".as_slice()));
         assert!(tags.contains_key(b"pq2_q8_0_32tok_128x32".as_slice()));
+        assert!(tags.contains_key(b"ptq1_q8_0_32tok_128x32".as_slice()));
+        assert!(tags.contains_key(b"ptq1_q8_0_32tok_128x32_pinned".as_slice()));
         assert!(tags.contains_key(b"q8_0_q8_0_32tok_128x32".as_slice()));
         assert!(tags.contains_key(b"quant_q8_0_pinned_native_batched".as_slice()));
         assert!(tags.contains_key(b"pq2_q8k_gate_up_swiglu_splitk_unpinned".as_slice()));
@@ -5370,6 +5393,8 @@ mod tests {
             ptq1_q8_0_16tok_pinned: next(),
             ptq1_q8_0_32tok: next(),
             ptq1_q8_0_32tok_pinned: next(),
+            ptq1_q8_0_32tok_128x32: next(),
+            ptq1_q8_0_32tok_128x32_pinned: next(),
             ptq1_q8_0_splitk: next(),
             ptq1_q8_0_splitk_pinned: next(),
             q8_0_q8_0: next(),

@@ -14,6 +14,7 @@ use std::sync::{
 };
 use std::time::Instant;
 
+mod mtp_speculation;
 mod sampled_speculation;
 mod timing;
 mod verification;

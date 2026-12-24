@@ -738,6 +738,10 @@ mod tests {
         target_feature = "neon"
     ))]
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Single parity test checks decode, siblings, prefill tiles, reuse invalidation, and errors."
+    )]
     fn pq2_single_pass_decode_siblings_and_prefill_skip_q8k_with_bit_exact_parity() -> Result<()> {
         for columns in [256, 512] {
             let input: Vec<f32> = (0..columns)
@@ -772,7 +776,7 @@ mod tests {
                 };
                 let mut decode_out = Vec::new();
                 matvec_into(&first, &input, &mut decode_out, &mut decode_scratch)?;
-                assert!(decode_scratch.q8k.is_empty());
+                assert_eq!(decode_scratch.q8k.len(), 0);
                 assert_eq!(decode_scratch.q8k.capacity(), 0);
                 assert_eq!(decode_scratch.pq2_consumption.len(), columns / 128);
                 assert_eq!(
@@ -800,9 +804,9 @@ mod tests {
                     assert!(
                         matvec_into(&first, &bad_input, &mut err_out, &mut decode_scratch).is_err()
                     );
-                    assert!(err_out.is_empty());
+                    assert_eq!(err_out.len(), 0);
                     assert!(decode_scratch.pq2_consumption.is_empty());
-                    assert!(decode_scratch.q8k.is_empty());
+                    assert_eq!(decode_scratch.q8k.len(), 0);
                 }
                 let mut bad_out = vec![1.0_f32; 4];
                 assert!(
@@ -814,7 +818,7 @@ mod tests {
                     )
                     .is_err()
                 );
-                assert!(bad_out.is_empty());
+                assert_eq!(bad_out.len(), 0);
 
                 // 2) Sibling group calls prepare_pq2_from_f32 directly and matches bit-for-bit.
                 let mut sib_scratch = if pinned {

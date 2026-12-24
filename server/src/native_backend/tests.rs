@@ -3598,17 +3598,44 @@ fn vtcm_placement_preserves_v81_fast_path_and_handles_ptq1_and_v73_partial_arena
         .ok_or("v81 PTQ1 VTCM placement plan failed")?;
     assert_eq!(pq2_v81, ptq1_v81);
     assert_eq!(pq2_v81.total_layers, 64);
-    assert_eq!(pq2_v81.admitted_layers, 27);
+    assert_eq!(pq2_v81.admitted_layers, 64);
+    assert!(
+        pq2_v81.resident_bytes > bonsai_hexagon_runtime::DEFAULT_NATIVE_Q2_RESIDENT_WEIGHT_BYTES
+    );
+    assert!(pq2_v81.resident_bytes <= hexagon_native_rpc::NATIVE_Q2_MAX_RESIDENT_WEIGHT_BYTES);
+    // Verify the exact 6-arena 27-layer baseline via the budget planner directly.
+    let six_arena_plan = bonsai_hexagon_runtime::plan_native_q2_layers_for_budget(
+        &pq2_model,
+        81,
+        hexagon_native_rpc::NATIVE_Q2_MAX_ARENA_WEIGHT_BYTES,
+        6,
+        8 * 1024 * 1024,
+    )
+    .map_err(|_| "v81 6-arena budget plan failed")?;
+    assert_eq!(six_arena_plan.admitted_layers, 27);
     assert_eq!(
-        pq2_v81.resident_bytes,
+        six_arena_plan.resident_bytes,
         bonsai_hexagon_runtime::DEFAULT_NATIVE_Q2_RESIDENT_WEIGHT_BYTES
     );
     assert_eq!(
-        pq2_v81.npu_projections,
+        six_arena_plan.npu_projections,
         bonsai_hexagon_runtime::DEFAULT_NATIVE_Q2_PROJECTIONS
             .iter()
             .map(|&name| name.to_owned())
             .collect::<Vec<_>>()
+    );
+    // Capacity-bounded placement falls back to the mapped arena budget (25 layers).
+    let pq2_v81_6arena = worker::plan_hexagon_vtcm_placement(
+        &pq2_model,
+        81,
+        8 * 1024 * 1024,
+        Some(bonsai_hexagon_runtime::DEFAULT_NATIVE_Q2_RESIDENT_WEIGHT_BYTES),
+    )
+    .ok_or("v81 capacity-bounded PQ2 VTCM placement plan failed")?;
+    assert_eq!(pq2_v81_6arena.admitted_layers, 25);
+    assert!(
+        pq2_v81_6arena.resident_bytes
+            <= bonsai_hexagon_runtime::DEFAULT_NATIVE_Q2_RESIDENT_WEIGHT_BYTES
     );
 
     assert_eq!(worker::mapped_arena_budget_for_capacity(0), None);

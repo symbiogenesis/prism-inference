@@ -183,7 +183,7 @@ pub(crate) async fn serve_with_prefill_workers(
         session.set_projection_executor(None);
     }
     let seed = session.seed();
-    serve_engine_with_options(
+    Box::pin(serve_engine_with_options(
         listener,
         session,
         seed,
@@ -191,7 +191,7 @@ pub(crate) async fn serve_with_prefill_workers(
         placement,
         options,
         prefill_row_workers,
-    )
+    ))
     .await
 }
 
@@ -389,7 +389,7 @@ pub(crate) async fn serve_broker_pipe_with_prefill_workers(
         session.set_projection_executor(None);
     }
     let seed = session.seed();
-    serve_broker_pipe_engine_with_options(
+    Box::pin(serve_broker_pipe_engine_with_options(
         endpoint,
         session,
         seed,
@@ -397,7 +397,7 @@ pub(crate) async fn serve_broker_pipe_with_prefill_workers(
         placement,
         options,
         prefill_row_workers,
-    )
+    ))
     .await
 }
 

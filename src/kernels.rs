@@ -7875,6 +7875,10 @@ mod tests {
         target_feature = "neon"
     ))]
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Single parity test checks compact, SVE, pinned, unpinned, and error paths."
+    )]
     fn x1_ptq1_single_pass_from_f32_matches_two_pass_zero_ulp() -> crate::Result<()> {
         for columns in [128_usize, 256, 512] {
             let row_bytes = (columns / 128) * 28;
@@ -8008,7 +8012,7 @@ mod tests {
                     assert!(
                         matvec_into(&tensor, &bad_input, &mut err_out, &mut fast_scratch).is_err()
                     );
-                    assert!(err_out.is_empty());
+                    assert_eq!(err_out.len(), 0);
                     assert!(fast_scratch.ptq1_consumption.is_empty());
                     assert!(fast_scratch.ptq1_compact_consumption.is_empty());
                     assert!(fast_scratch.q8.is_empty());
@@ -8023,7 +8027,7 @@ mod tests {
                     )
                     .is_err()
                 );
-                assert!(bad_out.is_empty());
+                assert_eq!(bad_out.len(), 0);
             }
         }
         Ok(())

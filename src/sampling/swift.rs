@@ -789,9 +789,12 @@ impl SwiftSampler {
     }
 
     /// Binds a [`RowParallelism`] worker pool for parallel vocabulary scanning.
-    #[expect(
-        clippy::missing_const_for_fn,
-        reason = "Replacing RowParallelism drops the previous pool handle, which is not const-evaluable."
+    #[cfg_attr(
+        not(feature = "parallel-rows"),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "With parallel-rows enabled, replacing RowParallelism drops the previous pool handle."
+        )
     )]
     pub fn set_row_parallelism(&mut self, parallelism: RowParallelism) {
         self.row_parallelism = parallelism;
@@ -799,9 +802,12 @@ impl SwiftSampler {
 
     /// Returns a copy of this sampler configured with `parallelism` for vocabulary scans.
     #[must_use]
-    #[expect(
-        clippy::missing_const_for_fn,
-        reason = "Replacing RowParallelism drops the previous pool handle, which is not const-evaluable."
+    #[cfg_attr(
+        not(feature = "parallel-rows"),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "With parallel-rows enabled, replacing RowParallelism drops the previous pool handle."
+        )
     )]
     pub fn with_row_parallelism(mut self, parallelism: RowParallelism) -> Self {
         self.row_parallelism = parallelism;

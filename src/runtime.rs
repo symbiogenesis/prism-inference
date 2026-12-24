@@ -6546,6 +6546,10 @@ mod rollback_handle_tests {
         }
     }
 
+    #[expect(
+        clippy::type_complexity,
+        reason = "Test harness helper returns the runtime alongside its four Rc<Cell<usize>> counters."
+    )]
     fn make_counting_runtime(
         checkpoints: usize,
         checkpoint_bytes: usize,
@@ -6601,10 +6605,10 @@ mod rollback_handle_tests {
         assert!(err.is_err());
         assert!(!rt.is_faulted());
         assert_eq!(cp.get() + cp_into.get(), cp_before);
-        assert!(resets.get() >= resets_before + 1);
+        assert!(resets.get() > resets_before);
         assert_eq!(restores.get(), restores_before);
-        assert!(rt.tokens().is_empty());
-        assert!(rt.decoder().tokens.is_empty());
+        assert_eq!(rt.tokens().len(), 0);
+        assert_eq!(rt.decoder().tokens.len(), 0);
         assert!(rt.logits.is_empty());
         assert!(matches!(rt.clean_state, CleanState::Empty));
 
@@ -6632,9 +6636,9 @@ mod rollback_handle_tests {
         assert!(err_spec.is_err());
         assert!(!rt.is_faulted());
         assert_eq!(cp.get() + cp_into.get(), cp_before);
-        assert!(resets.get() >= resets_before_spec + 1);
-        assert!(rt.tokens().is_empty());
-        assert!(rt.decoder().tokens.is_empty());
+        assert!(resets.get() > resets_before_spec);
+        assert_eq!(rt.tokens().len(), 0);
+        assert_eq!(rt.decoder().tokens.len(), 0);
         assert!(rt.logits.is_empty());
         Ok(())
     }

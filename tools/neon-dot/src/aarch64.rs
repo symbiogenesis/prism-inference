@@ -4034,12 +4034,9 @@ fn dot_scaled_8x8_chunks_panels_i8mm<const FUSED: bool>(
             &[],
             outputs,
         ),
-        2 => dot_scaled_8x8_stream_panels_i8mm::<FUSED, 8, false>(
-            rows,
-            panels.as_flattened().first_chunk()?,
-            &[],
-            outputs,
-        ),
+        // Two 8-token chunks (N = 16) overflow the 32 architectural V-regs if streamed
+        // simultaneously (16 sums + 16 dots + scales/weights > 32). Route through the
+        // K-tiled kernel so each 4-pair pass keeps only 8 f_acc + 8 dots live.
         _ => dot_scaled_8x8_tiled_panels_i8mm::<FUSED>(rows, panels, outputs),
     }
 }

@@ -8077,6 +8077,9 @@ struct DecodeGdnHeadTask<'a> {
     error: Option<crate::Error>,
 }
 
+const MAX_INLINE_V_HEADS: usize = 4;
+const MAX_INLINE_KEY_HEADS: usize = 16;
+
 struct FusedConvGdnVHead<'a> {
     v_head: usize,
     target_head: usize,
@@ -8086,14 +8089,147 @@ struct FusedConvGdnVHead<'a> {
     output: Option<&'a mut [f32]>,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep up to 4 value heads per key head inline to eliminate 16 heap allocations per recurrent layer."
+)]
+enum InlineVHeads<'a> {
+    Inline {
+        items: [Option<FusedConvGdnVHead<'a>>; MAX_INLINE_V_HEADS],
+        len: u8,
+    },
+    Heap(Vec<FusedConvGdnVHead<'a>>),
+}
+
+impl Default for InlineVHeads<'_> {
+    fn default() -> Self {
+        Self::Inline {
+            items: [None, None, None, None],
+            len: 0,
+        }
+    }
+}
+
+impl<'a> InlineVHeads<'a> {
+    fn with_capacity(capacity: usize) -> Result<Self> {
+        if capacity <= MAX_INLINE_V_HEADS {
+            Ok(Self::default())
+        } else {
+            let mut heap = Vec::new();
+            heap.try_reserve_exact(capacity)?;
+            Ok(Self::Heap(heap))
+        }
+    }
+
+    fn push(&mut self, item: FusedConvGdnVHead<'a>) -> Result<()> {
+        match self {
+            Self::Inline { items, len } => {
+                let idx = usize::from(*len);
+                if idx < MAX_INLINE_V_HEADS {
+                    items[idx] = Some(item);
+                    *len += 1;
+                    Ok(())
+                } else {
+                    let mut heap = Vec::new();
+                    heap.try_reserve_exact(MAX_INLINE_V_HEADS + 1)?;
+                    for slot in items.iter_mut() {
+                        if let Some(existing) = slot.take() {
+                            heap.push(existing);
+                        }
+                    }
+                    heap.push(item);
+                    *self = Self::Heap(heap);
+                    Ok(())
+                }
+            }
+            Self::Heap(heap) => {
+                heap.try_reserve(1)?;
+                heap.push(item);
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(heap) => heap.len(),
+        }
+    }
+}
+
+enum InlineVHeadsIterMut<'a, 'b> {
+    Inline(std::iter::Flatten<std::slice::IterMut<'b, Option<FusedConvGdnVHead<'a>>>>),
+    Heap(std::slice::IterMut<'b, FusedConvGdnVHead<'a>>),
+}
+
+impl<'a, 'b> Iterator for InlineVHeadsIterMut<'a, 'b> {
+    type Item = &'b mut FusedConvGdnVHead<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline(iter) => iter.next(),
+            Self::Heap(iter) => iter.next(),
+        }
+    }
+}
+
+impl<'a, 'b> IntoIterator for &'b mut InlineVHeads<'a> {
+    type Item = &'b mut FusedConvGdnVHead<'a>;
+    type IntoIter = InlineVHeadsIterMut<'a, 'b>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            InlineVHeads::Inline { items, len } => {
+                InlineVHeadsIterMut::Inline(items[..usize::from(*len)].iter_mut().flatten())
+            }
+            InlineVHeads::Heap(heap) => InlineVHeadsIterMut::Heap(heap.iter_mut()),
+        }
+    }
+}
+
+#[derive(Default)]
 struct FusedConvGdnTask<'a> {
     key_head: usize,
     query_mixed: &'a mut [f32],
     query_conv: &'a mut [f32],
     key_mixed: &'a mut [f32],
     key_conv: &'a mut [f32],
-    v_heads: Vec<FusedConvGdnVHead<'a>>,
+    v_heads: InlineVHeads<'a>,
     error: Option<crate::Error>,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep up to 16 key-head tasks inline on the stack to eliminate heap allocation per recurrent layer."
+)]
+enum FusedConvGdnTasks<'a> {
+    Inline {
+        items: [FusedConvGdnTask<'a>; MAX_INLINE_KEY_HEADS],
+        len: usize,
+    },
+    Heap(Vec<FusedConvGdnTask<'a>>),
+}
+
+impl<'a> std::ops::Deref for FusedConvGdnTasks<'a> {
+    type Target = [FusedConvGdnTask<'a>];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+impl<'a> std::ops::DerefMut for FusedConvGdnTasks<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Inline { items, len } => &mut items[..*len],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
 }
 
 struct FusedHadamardContext<'a, 'b> {
@@ -8111,7 +8247,7 @@ fn build_fused_conv_gdn_tasks<'a>(
     convolution: &'a mut [f32],
     matrix: &'a mut [f32],
     attended: &'a mut [f32],
-) -> Result<Vec<FusedConvGdnTask<'a>>> {
+) -> Result<FusedConvGdnTasks<'a>> {
     let key_width = g.key_width();
     let val_per_key = g.ssm_values / g.ssm_keys;
     let (qk_mixed, values_mixed) = mixed.split_at_mut(2 * key_width);
@@ -8120,8 +8256,16 @@ fn build_fused_conv_gdn_tasks<'a>(
     let (qk_conv, values_conv) = convolution.split_at_mut(qk_conv_len);
     let (queries_conv, keys_conv) = qk_conv.split_at_mut(g.ssm_keys * head_hist);
 
-    let mut tasks = Vec::new();
-    tasks.try_reserve_exact(g.ssm_keys)?;
+    let mut tasks = if g.ssm_keys <= MAX_INLINE_KEY_HEADS {
+        FusedConvGdnTasks::Inline {
+            items: std::array::from_fn(|_| FusedConvGdnTask::default()),
+            len: g.ssm_keys,
+        }
+    } else {
+        let mut heap = Vec::new();
+        heap.try_reserve_exact(g.ssm_keys)?;
+        FusedConvGdnTasks::Heap(heap)
+    };
     for (key_head, (((query_mixed, query_conv), key_mixed), key_conv)) in queries_mixed
         .chunks_exact_mut(g.ssm_head)
         .zip(queries_conv.chunks_exact_mut(head_hist))
@@ -8129,17 +8273,19 @@ fn build_fused_conv_gdn_tasks<'a>(
         .zip(keys_conv.chunks_exact_mut(head_hist))
         .enumerate()
     {
-        let mut v_heads = Vec::new();
-        v_heads.try_reserve_exact(val_per_key)?;
-        tasks.push(FusedConvGdnTask {
+        let task = FusedConvGdnTask {
             key_head,
             query_mixed,
             query_conv,
             key_mixed,
             key_conv,
-            v_heads,
+            v_heads: InlineVHeads::with_capacity(val_per_key)?,
             error: None,
-        });
+        };
+        match &mut tasks {
+            FusedConvGdnTasks::Inline { items, .. } => items[key_head] = task,
+            FusedConvGdnTasks::Heap(heap) => heap.push(task),
+        }
     }
     for (v_head, (((value_mixed, value_conv), state), out_head)) in values_mixed
         .chunks_exact_mut(g.ssm_head)
@@ -8158,9 +8304,103 @@ fn build_fused_conv_gdn_tasks<'a>(
             value_conv,
             state,
             output: Some(out_head),
-        });
+        })?;
     }
     Ok(tasks)
+}
+
+#[cfg(test)]
+mod fused_conv_gdn_alloc_tests {
+    use super::{
+        FusedConvGdnTasks, InlineVHeads, MAX_INLINE_KEY_HEADS, MAX_INLINE_V_HEADS,
+        build_fused_conv_gdn_tasks,
+    };
+    use crate::Result;
+
+    fn test_geometry(ssm_keys: usize, ssm_values: usize) -> super::Geometry {
+        super::Geometry {
+            embedding: 8,
+            feed_forward: 8,
+            heads: 1,
+            kv_heads: 1,
+            head: 4,
+            rope: 4,
+            rope_sections: [1, 1, 0, 0],
+            rope_base: 10_000.0,
+            epsilon: 1e-6,
+            ssm_head: 2,
+            ssm_keys,
+            ssm_values,
+            convolution: 4,
+        }
+    }
+
+    #[test]
+    fn swift_geometry_stays_fully_inline() -> Result<()> {
+        let g = test_geometry(MAX_INLINE_KEY_HEADS, MAX_INLINE_KEY_HEADS * 3);
+        let head_hist = g.ssm_head * (g.convolution - 1);
+        let head_state_len = g.ssm_head * g.ssm_head;
+        let mut mixed = vec![0.0_f32; g.convolution_width()];
+        let mut conv = vec![0.0_f32; (2 * g.ssm_keys + g.ssm_values) * head_hist];
+        let mut matrix = vec![0.0_f32; g.ssm_values * head_state_len];
+        let mut attended = vec![0.0_f32; g.value_width()];
+
+        let mut tasks = build_fused_conv_gdn_tasks(
+            &g,
+            head_hist,
+            head_state_len,
+            &mut mixed,
+            &mut conv,
+            &mut matrix,
+            &mut attended,
+        )?;
+        assert!(matches!(tasks, FusedConvGdnTasks::Inline { .. }));
+        assert_eq!(tasks.len(), 16);
+        for (expected_key, task) in tasks.iter_mut().enumerate() {
+            assert_eq!(task.key_head, expected_key);
+            assert!(matches!(task.v_heads, InlineVHeads::Inline { .. }));
+            assert_eq!(task.v_heads.len(), 3);
+            for (rep, v) in (&mut task.v_heads).into_iter().enumerate() {
+                assert_eq!(v.v_head, expected_key + rep * 16);
+                assert_eq!(v.target_head, expected_key * 3 + rep);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_geometry_falls_back_to_heap() -> Result<()> {
+        let ssm_keys = MAX_INLINE_KEY_HEADS + 1;
+        let val_per_key = MAX_INLINE_V_HEADS + 1;
+        let g = test_geometry(ssm_keys, ssm_keys * val_per_key);
+        let head_hist = g.ssm_head * (g.convolution - 1);
+        let head_state_len = g.ssm_head * g.ssm_head;
+        let mut mixed = vec![0.0_f32; g.convolution_width()];
+        let mut conv = vec![0.0_f32; (2 * g.ssm_keys + g.ssm_values) * head_hist];
+        let mut matrix = vec![0.0_f32; g.ssm_values * head_state_len];
+        let mut attended = vec![0.0_f32; g.value_width()];
+
+        let mut tasks = build_fused_conv_gdn_tasks(
+            &g,
+            head_hist,
+            head_state_len,
+            &mut mixed,
+            &mut conv,
+            &mut matrix,
+            &mut attended,
+        )?;
+        assert!(matches!(tasks, FusedConvGdnTasks::Heap(_)));
+        assert_eq!(tasks.len(), ssm_keys);
+        for (expected_key, task) in tasks.iter_mut().enumerate() {
+            assert!(matches!(task.v_heads, InlineVHeads::Heap(_)));
+            assert_eq!(task.v_heads.len(), val_per_key);
+            for (rep, v) in (&mut task.v_heads).into_iter().enumerate() {
+                assert_eq!(v.v_head, expected_key + rep * ssm_keys);
+                assert_eq!(v.target_head, expected_key * val_per_key + rep);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[expect(

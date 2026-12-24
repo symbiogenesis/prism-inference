@@ -1356,14 +1356,14 @@ fn open_hexagon_native_q2_executor(
             session.model_identity(),
             tensors.len(),
         );
-        let row_parallelism = session.clone_row_parallelism();
-        let _ = bonsai_hexagon_runtime::NativeQ2ArenaCache::save_verified_cache(
-            &cache_path,
-            arch,
-            sha256,
-            &tensors,
-            Some(&row_parallelism),
-        );
+        let _ =
+            bonsai_hexagon_runtime::NativeQ2ArenaCache::save_verified_cache_from_resident_arenas(
+                &executor,
+                &cache_path,
+                arch,
+                sha256,
+                &tensors,
+            );
     }
     Some((executor, tensors, residency, plan))
 }

@@ -2539,6 +2539,227 @@ impl MatvecScratch {
         target_env = "msvc",
         target_feature = "neon"
     ))]
+    fn quantize_ptq1_group<const PINNED: bool, const NATIVE_SCALE: bool>(
+        chunk: &[f32; 32],
+    ) -> Result<(f32, [i8; 32])> {
+        let Some(maximum) = bonsai_neon_dot::q8_max_abs(chunk) else {
+            return Err(invalid("nonfinite tensor or activation value"));
+        };
+        let d = if NATIVE_SCALE {
+            maximum * f32::from_bits(0x3c01_0204)
+        } else {
+            maximum / 127.0
+        };
+        let inverse_scale = if d == 0.0 {
+            0.0
+        } else if NATIVE_SCALE {
+            127.0 / maximum
+        } else {
+            1.0 / d
+        };
+        let scale = round_f16(d);
+        if !scale.is_finite() {
+            return Err(invalid("nonfinite tensor or activation value"));
+        }
+        if inverse_scale == 0.0 {
+            return Ok((scale, [0; 32]));
+        }
+        if let Some((values, _)) =
+            bonsai_neon_dot::quantize_q8_codes::<PINNED>(chunk, inverse_scale)
+        {
+            return Ok((scale, values));
+        }
+        let mut values = [0_i8; 32];
+        for (target, &value) in values.iter_mut().zip(chunk) {
+            let product = value * inverse_scale;
+            *target = quantized(if PINNED {
+                product.round_ties_even()
+            } else {
+                product.round()
+            })?;
+        }
+        Ok((scale, values))
+    }
+
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    fn fill_ptq1_compact_from_f32<const PINNED: bool, const NATIVE_SCALE: bool>(
+        &mut self,
+        input: &[f32],
+        block_count: usize,
+    ) -> Result<()> {
+        self.ptq1_compact_consumption.clear();
+        self.ptq1_compact_consumption
+            .try_reserve_exact(block_count)?;
+        for block in input.as_chunks::<128>().0 {
+            let groups = block.as_chunks::<32>().0;
+            let (s0, g0) = Self::quantize_ptq1_group::<PINNED, NATIVE_SCALE>(&groups[0])?;
+            let (s1, g1) = Self::quantize_ptq1_group::<PINNED, NATIVE_SCALE>(&groups[1])?;
+            let (s2, g2) = Self::quantize_ptq1_group::<PINNED, NATIVE_SCALE>(&groups[2])?;
+            let (s3, g3) = Self::quantize_ptq1_group::<PINNED, NATIVE_SCALE>(&groups[3])?;
+            self.ptq1_compact_consumption.push(
+                bonsai_neon_dot::Ptq1CompactActivation::from_groups(
+                    [s0, s1, s2, s3],
+                    [&g0, &g1, &g2, &g3],
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    fn fill_ptq1_sve_from_f32<const PINNED: bool, const NATIVE_SCALE: bool>(
+        &mut self,
+        input: &[f32],
+        block_count: usize,
+    ) -> Result<()> {
+        self.ptq1_consumption.clear();
+        self.ptq1_consumption.try_reserve_exact(block_count)?;
+        for block in input.as_chunks::<128>().0 {
+            let groups = block.as_chunks::<32>().0;
+            let (s0, g0) = Self::quantize_ptq1_group::<PINNED, NATIVE_SCALE>(&groups[0])?;
+            let (s1, g1) = Self::quantize_ptq1_group::<PINNED, NATIVE_SCALE>(&groups[1])?;
+            let (s2, g2) = Self::quantize_ptq1_group::<PINNED, NATIVE_SCALE>(&groups[2])?;
+            let (s3, g3) = Self::quantize_ptq1_group::<PINNED, NATIVE_SCALE>(&groups[3])?;
+            self.ptq1_consumption
+                .push(bonsai_neon_dot::Ptq1Activation::from_groups(
+                    [s0, s1, s2, s3],
+                    [&g0, &g1, &g2, &g3],
+                ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    pub(super) fn prepare_ptq1_from_f32(&mut self, input: &[f32]) -> Result<()> {
+        if !input.len().is_multiple_of(128) {
+            return Err(invalid(
+                "PTQ1 activations require a multiple of 128 columns",
+            ));
+        }
+        let block_count = input.len() / 128;
+        let use_sve = bonsai_neon_dot::Ptq1Dotprod::detect()
+            .is_some_and(bonsai_neon_dot::Ptq1Dotprod::has_sve);
+        let result = if self.pinned_accumulation {
+            if use_sve {
+                self.fill_ptq1_sve_from_f32::<true, true>(input, block_count)
+            } else {
+                self.fill_ptq1_compact_from_f32::<true, true>(input, block_count)
+            }
+        } else if use_sve {
+            self.fill_ptq1_sve_from_f32::<false, false>(input, block_count)
+        } else {
+            self.fill_ptq1_compact_from_f32::<false, false>(input, block_count)
+        };
+        if result.is_err() {
+            self.ptq1_consumption.clear();
+            self.ptq1_compact_consumption.clear();
+        }
+        result
+    }
+
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    fn prepare_ptq1_only_input(
+        &mut self,
+        tensor: &Tensor,
+        input: &[f32],
+    ) -> Result<(usize, usize, usize)> {
+        self.pq2_consumption.clear();
+        self.ptq1_consumption.clear();
+        self.ptq1_compact_consumption.clear();
+        self.q8k.clear();
+        self.q8.clear();
+        self.activations.clear();
+        let (columns, rows, row_bytes) = dimensions(tensor)?;
+        if tensor.kind != PTQ1 || !columns.is_multiple_of(128) || input.len() != columns {
+            return Err(invalid(
+                "matvec requires a matching finite activation vector",
+            ));
+        }
+        let _ = FiniteActivations::new(input)?;
+        self.prepare_ptq1_from_f32(input)?;
+        #[cfg(test)]
+        {
+            self.preparations += 1;
+        }
+        Ok((columns, rows, row_bytes))
+    }
+
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    fn matvec_ptq1_only_into(
+        &mut self,
+        tensor: &Tensor,
+        input: &[f32],
+        output: &mut Vec<f32>,
+    ) -> Result<()> {
+        self.reset_diagnostics();
+        self.statistics.preparations = self.statistics.preparations.saturating_add(1);
+        let (_, rows, row_bytes) = match self.prepare_ptq1_only_input(tensor, input) {
+            Ok(dims) => dims,
+            Err(error) => {
+                self.statistics.preparation_failures =
+                    self.statistics.preparation_failures.saturating_add(1);
+                output.clear();
+                return Err(error);
+            }
+        };
+        self.reset_diagnostics();
+        let backend = self.record_selected_dispatch();
+        debug_assert!(matches!(backend, MatvecBackend::ExperimentalNeon));
+        let _ = backend;
+        if self.row_parallelism.uses_pool(rows) {
+            self.statistics.parallel_row_operations =
+                self.statistics.parallel_row_operations.saturating_add(1);
+        }
+        let result = if self.pinned_accumulation {
+            self.fill_ptq1_experimental_neon::<true>(&tensor.data, row_bytes, output)
+        } else {
+            self.fill_ptq1_experimental_neon::<false>(&tensor.data, row_bytes, output)
+        };
+        if result.is_err() {
+            output.clear();
+        }
+        self.diagnostics.succeeded = result.is_ok();
+        self.statistics.record(self.diagnostics);
+        result
+    }
+
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
     pub(super) fn prepare_ptq1_consumption(&mut self) -> Result<()> {
         if !self.ptq1_consumption.is_empty()
             || !self.ptq1_compact_consumption.is_empty()
@@ -2798,14 +3019,24 @@ pub fn matvec_into(
         target_env = "msvc",
         target_feature = "neon"
     ))]
-    if !matches!(scratch.requested_backend(), MatvecBackend::Scalar)
-        && tensor.kind == PQ2
-        && tensor
-            .dimensions
-            .first()
-            .is_some_and(|&c| c.is_multiple_of(256))
-    {
-        return scratch.matvec_pq2_only_into(tensor, input, output);
+    if !matches!(scratch.requested_backend(), MatvecBackend::Scalar) {
+        if tensor.kind == PQ2
+            && tensor
+                .dimensions
+                .first()
+                .is_some_and(|&c| c.is_multiple_of(256))
+        {
+            return scratch.matvec_pq2_only_into(tensor, input, output);
+        }
+        if tensor.kind == PTQ1
+            && tensor
+                .dimensions
+                .first()
+                .is_some_and(|&c| c.is_multiple_of(128))
+            && bonsai_neon_dot::Ptq1Dotprod::detect().is_some()
+        {
+            return scratch.matvec_ptq1_only_into(tensor, input, output);
+        }
     }
     let result = scratch
         .prepare_borrowed(tensor, input)
@@ -7632,6 +7863,168 @@ mod tests {
                 sib_c.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
                 exp_c.iter().copied().map(f32::to_bits).collect::<Vec<_>>()
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    #[test]
+    fn x1_ptq1_single_pass_from_f32_matches_two_pass_zero_ulp() -> crate::Result<()> {
+        for columns in [128_usize, 256, 512] {
+            let row_bytes = (columns / 128) * 28;
+            let rows = 19_usize;
+            let mut data = Vec::with_capacity(rows * row_bytes);
+            for r in 0..rows {
+                let scale = 0.0625_f32.mul_add(f32::from(u8::try_from(r % 17)?), 0.5);
+                let mut weights = vec![0.0_f32; columns];
+                for (c, slot) in weights.iter_mut().enumerate() {
+                    *slot = match (c * 5 + r * 3) % 6 {
+                        0 | 3 => scale,
+                        1 | 4 => -scale,
+                        _ => 0.0,
+                    };
+                }
+                data.extend_from_slice(&super::quantize_row(super::PTQ1, &weights)?);
+            }
+            let tensor = Tensor {
+                name: "ptq1_single_pass".to_owned(),
+                dimensions: vec![columns, rows],
+                kind: super::PTQ1,
+                data: Arc::<[u8]>::from(data).into(),
+            };
+            let input: Vec<f32> = (0..columns)
+                .map(|idx| {
+                    [
+                        0.0, -0.0, 0.5, -0.5, 1.5, -1.5, 127.0, -128.0, 63.5, -3.25, 0.125,
+                    ][idx % 11]
+                })
+                .collect();
+            let block_count = columns / 128;
+
+            for pinned in [false, true] {
+                let make_scratch = |backend| {
+                    if pinned {
+                        MatvecScratch::with_pinned_backend(backend)
+                    } else {
+                        MatvecScratch::with_backend(backend)
+                    }
+                };
+                // Compare packed activation planes directly (both compact and SVE).
+                let mut two_pass = make_scratch(super::MatvecBackend::ExperimentalNeon);
+                two_pass.prepare_input(&tensor, &input)?;
+                let mut compact_ref = Vec::with_capacity(block_count);
+                let mut sve_ref = Vec::with_capacity(block_count);
+                for group4 in two_pass.q8.as_chunks::<4>().0 {
+                    let scales = [
+                        group4[0].scale,
+                        group4[1].scale,
+                        group4[2].scale,
+                        group4[3].scale,
+                    ];
+                    let groups = [
+                        &group4[0].values,
+                        &group4[1].values,
+                        &group4[2].values,
+                        &group4[3].values,
+                    ];
+                    compact_ref.push(bonsai_neon_dot::Ptq1CompactActivation::from_groups(
+                        scales, groups,
+                    ));
+                    sve_ref.push(bonsai_neon_dot::Ptq1Activation::from_groups(scales, groups));
+                }
+
+                let mut single_pass = make_scratch(super::MatvecBackend::ExperimentalNeon);
+                if pinned {
+                    single_pass.fill_ptq1_compact_from_f32::<true, true>(&input, block_count)?;
+                    single_pass.fill_ptq1_sve_from_f32::<true, true>(&input, block_count)?;
+                } else {
+                    single_pass.fill_ptq1_compact_from_f32::<false, false>(&input, block_count)?;
+                    single_pass.fill_ptq1_sve_from_f32::<false, false>(&input, block_count)?;
+                }
+                assert_eq!(
+                    single_pass.ptq1_compact_consumption.len(),
+                    compact_ref.len()
+                );
+                for (actual, expected) in single_pass
+                    .ptq1_compact_consumption
+                    .iter()
+                    .zip(&compact_ref)
+                {
+                    assert_eq!(
+                        actual.scales().map(f32::to_bits),
+                        expected.scales().map(f32::to_bits)
+                    );
+                    assert_eq!(actual.values(), expected.values());
+                }
+                assert_eq!(single_pass.ptq1_consumption.len(), sve_ref.len());
+                for (actual, expected) in single_pass.ptq1_consumption.iter().zip(&sve_ref) {
+                    assert_eq!(
+                        actual.scales().map(f32::to_bits),
+                        expected.scales().map(f32::to_bits)
+                    );
+                    assert_eq!(actual.values(), expected.values());
+                    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+                }
+
+                // End-to-end matvec_into skips Vec<Q8Block> allocation completely.
+                let mut scalar_scratch = make_scratch(super::MatvecBackend::Scalar);
+                let mut expected_out = Vec::new();
+                matvec_into(&tensor, &input, &mut expected_out, &mut scalar_scratch)?;
+
+                let mut fast_scratch = make_scratch(super::MatvecBackend::ExperimentalNeon);
+                let mut actual_out = Vec::new();
+                matvec_into(&tensor, &input, &mut actual_out, &mut fast_scratch)?;
+                if bonsai_neon_dot::Ptq1Dotprod::detect().is_some() {
+                    assert!(fast_scratch.q8.is_empty());
+                    assert_eq!(fast_scratch.q8.capacity(), 0);
+                }
+                assert_eq!(
+                    actual_out
+                        .iter()
+                        .copied()
+                        .map(f32::to_bits)
+                        .collect::<Vec<_>>(),
+                    expected_out
+                        .iter()
+                        .copied()
+                        .map(f32::to_bits)
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(fast_scratch.statistics().matrix_successes, 1);
+                assert_eq!(fast_scratch.statistics().preparations, 1);
+                assert!(fast_scratch.diagnostics().succeeded);
+
+                // Error parity on NaN, +Inf, -Inf, f16 scale overflow, and bad length.
+                for bad_value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+                    let mut bad_input = vec![0.0_f32; columns];
+                    bad_input[columns - 1] = bad_value;
+                    let mut err_out = vec![1.0_f32; 4];
+                    assert!(
+                        matvec_into(&tensor, &bad_input, &mut err_out, &mut fast_scratch).is_err()
+                    );
+                    assert!(err_out.is_empty());
+                    assert!(fast_scratch.ptq1_consumption.is_empty());
+                    assert!(fast_scratch.ptq1_compact_consumption.is_empty());
+                    assert!(fast_scratch.q8.is_empty());
+                }
+                let mut bad_out = vec![1.0_f32; 4];
+                assert!(
+                    matvec_into(
+                        &tensor,
+                        &input[..columns - 1],
+                        &mut bad_out,
+                        &mut fast_scratch
+                    )
+                    .is_err()
+                );
+                assert!(bad_out.is_empty());
+            }
         }
         Ok(())
     }

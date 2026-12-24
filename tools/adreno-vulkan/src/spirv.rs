@@ -1190,6 +1190,19 @@ impl ShaderBuilder {
         self.emit_non_private_load(f16_t, ptr)
     }
 
+    fn load_sb_f16(&mut self, buf_var: u32, idx: u32) -> u32 {
+        let f16_t = self.f16_type();
+        let ptr_t = self.ptr_sb_f16();
+        let zero = self.const_u32(0);
+        let ptr = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            spirv::Op::AccessChain,
+            &[ptr_t, ptr, buf_var, zero, idx],
+        );
+        self.emit_non_private_load(f16_t, ptr)
+    }
+
     fn store_sb_f16(&mut self, buf_var: u32, idx: u32, val: u32) {
         let ptr_t = self.ptr_sb_f16();
         let zero = self.const_u32(0);
@@ -1200,17 +1213,6 @@ impl ShaderBuilder {
             &[ptr_t, ptr, buf_var, zero, idx],
         );
         self.emit_non_private_store(ptr, val);
-    }
-
-    fn sb_elem_ptr(&mut self, ptr_t: u32, buf_var: u32, idx: u32) -> u32 {
-        let zero = self.const_u32(0);
-        let ptr = self.alloc_id();
-        push_inst(
-            &mut self.fn_body,
-            spirv::Op::AccessChain,
-            &[ptr_t, ptr, buf_var, zero, idx],
-        );
-        ptr
     }
 
     fn wg_elem_ptr(&mut self, ptr_t: u32, wg_var: u32, idx: u32) -> u32 {
@@ -19662,10 +19664,14 @@ pub fn pack_b_f16_coopmat() -> Vec<u32> {
 
 /// Emits `VK_KHR_cooperative_matrix` `PQ2_0` × `f16` GEMM SPIR-V 1.6 words (`SPV_KHR_cooperative_matrix`).
 ///
-/// Dequantizes each `(m_tile × k_tile)` slice of coalesced `PQ2_0` weights into `Workgroup` `f16`
-/// storage, multiplies against `f16` `B[k_padded, n_padded]` tiles via `OpCooperativeMatrixLoadKHR`
-/// and `OpCooperativeMatrixMulAddKHR`, stores the `(m_tile × n_tile)` tile to `Workgroup` staging via
+/// Cooperatively loads and dequantizes all `m_tile × 128` `PQ2_0` weights across all 64 lanes
+/// directly into `Workgroup` `f16` `smem_a` (stride `128`), concurrently stages the matching
+/// `128 × n_tile` `f16` `B` sub-tile into `Workgroup` `smem_b` (stride `n_tile`), executes all
+/// `128 / k_tile` `OpCooperativeMatrixMulAddKHR` substeps with zero inner barriers (2 barriers
+/// total per 128-element K-block), stores `(m_tile × n_tile)` to `Workgroup` staging via
 /// `OpCooperativeMatrixStoreKHR`, and scatters in-bounds elements to `out[tokens, rows]` (`f32`).
+///
+/// Uses bit shifts/masks instead of `OpUDiv` for power-of-two `n_tile` and fixed 8-word PQ2 rows.
 ///
 /// Bindings: `0` read-only coalesced `PQ2` weights (`uvec4`), `1` read-only packed `B` (`f16`),
 /// `2` writable `out` (`f32`).
@@ -19674,7 +19680,7 @@ pub fn pack_b_f16_coopmat() -> Vec<u32> {
 #[must_use]
 #[expect(
     clippy::too_many_lines,
-    reason = "Dequantizes PQ2 weight tiles into f16 LDS and drives CooperativeMatrix load/mma/store."
+    reason = "Cooperatively stages full 128-K A/B f16 tiles in LDS and drives barrier-free CooperativeMatrix k-substeps."
 )]
 pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: bool) -> Vec<u32> {
     let m_tile = m_tile.max(1);
@@ -19712,9 +19718,8 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
     let b_buf = b.storage_buffer(1, ElemType::F16, AccessMode::ReadOnly);
     let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
 
-    let smem_a = b.workgroup_f16_array(m_tile * k_tile);
-    let smem_w_words = b.workgroup_u32_array(m_tile * 8);
-    let smem_w_scale = b.workgroup_f32_array(m_tile);
+    let smem_a = b.workgroup_f16_array(m_tile * 128);
+    let smem_b = b.workgroup_f16_array(128 * n_tile);
     let smem_c_f32 = acc_f32.then(|| b.workgroup_f32_array(m_tile * n_tile));
     let smem_c_f16 = (!acc_f32).then(|| b.workgroup_f16_array(m_tile * n_tile));
 
@@ -19727,7 +19732,7 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
     let rows = b.load_push(push_var, 0);
     let blocks_per_row = b.load_push(push_var, 1);
     let tokens = b.load_push(push_var, 2);
-    let _k_padded = b.load_push(push_var, 3);
+    let k_padded = b.load_push(push_var, 3);
     let n_padded = b.load_push(push_var, 4);
 
     let c0 = b.const_u32(0);
@@ -19736,8 +19741,7 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
     let c3 = b.const_u32(3);
     let c4 = b.const_u32(4);
     let c6 = b.const_u32(6);
-    let c8 = b.const_u32(8);
-    let c15 = b.const_u32(15);
+    let c7 = b.const_u32(7);
     let c63 = b.const_u32(63);
     let c64 = b.const_u32(WORKGROUP_X);
     let c128 = b.const_u32(128);
@@ -19745,20 +19749,16 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
     let m_tile_c = b.const_u32(m_tile);
     let n_tile_c = b.const_u32(n_tile);
     let k_tile_c = b.const_u32(k_tile);
-    let tile_mk_count = b.const_u32(m_tile * k_tile);
+    let tile_mw_count = b.const_u32(m_tile * 8);
+    let tile_kn_count = b.const_u32(128 * n_tile);
     let out_tile_area = b.const_u32(m_tile * n_tile);
+    let n_pow2 = n_tile.is_power_of_two();
+    let n_shift_c = b.const_u32(n_tile.trailing_zeros());
+    let n_mask_c = b.const_u32(n_tile - 1);
 
-    let zero_scalar = if acc_f32 {
-        b.const_f32(0.0)
-    } else {
-        b.const_f16_zero()
-    };
+    let f16_zero = b.const_f16_zero();
+    let zero_scalar = if acc_f32 { b.const_f32(0.0) } else { f16_zero };
     let acc_var = b.local_coop_matrix_var(c_coop_t);
-    let w_scale_slot = b.local_f32_var();
-    let w0_slot = b.local_uvec4_var();
-    let w1_slot = b.local_uvec4_var();
-    let elem_w_slot = b.local_f32_var();
-    let uvec4_zero = b.composite_construct(b.uvec4_t, &[c0, c0, c0, c0]);
     let f_zero = b.const_f32(0.0);
     let f_one = b.const_f32(1.0);
     let f_neg_one = b.const_f32(-1.0);
@@ -19773,101 +19773,143 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
         let init_mat = b.composite_construct(c_coop_t, &[zero_scalar]);
         b.store_var(acc_var, init_mat);
         let ptr_wg_f16_t = b.ptr_wg_f16();
-        let ptr_sb_f16_t = b.ptr_sb_f16();
         let ptr_wg_f32_t = b.ptr_wg_f32();
-        let ptr_a = b.wg_elem_ptr(ptr_wg_f16_t, smem_a, c0);
 
         b.emit_for_range(c0, blocks_per_row, c1, |b, blk| {
-            // Load each tile row's 128-element PQ2 block once per `blk` into LDS so `k_sub`
-            // unpacks from shared memory with zero redundant global weight loads.
-            b.emit_for_range(lid, m_tile_c, c64, |b, m_rel| {
+            // Phase 1a: Cooperatively load and dequantize all `m_tile * 8` PQ2 words (16 elements
+            // each) across all 64 lanes directly into `smem_a[m_tile * 128]` with zero intermediate
+            // weight LDS and zero `OpUDiv`.
+            b.emit_for_range(lid, tile_mw_count, c64, |b, mw_idx| {
+                let m_rel = b.ushr(mw_idx, c3);
+                let word_j = b.uand(mw_idx, c7);
                 let m = b.uadd(m_base, m_rel);
+                let a_row_base = b.ushl(m_rel, c7);
+                let word_elem_off = b.ushl(word_j, c4);
+                let a_word_base = b.uadd(a_row_base, word_elem_off);
                 let row_ok = b.u_lt(m, rows);
-                b.store_var(w_scale_slot, f_zero);
-                b.store_var(w0_slot, uvec4_zero);
-                b.store_var(w1_slot, uvec4_zero);
-                b.emit_if(row_ok, |b| {
-                    let rg = b.ushr(m, c6);
-                    let lane = b.uand(m, c63);
-                    let coords = coalesced_544_lane_coords(b, lane);
-                    let rg_tiles = b.umul(rg, blocks_per_row);
-                    let rg_vec_base = b.umul(rg_tiles, c136);
-                    let w = load_pq2_weight_block(b, weights_buf, rg_vec_base, &coords, blk);
-                    b.store_var(w_scale_slot, w.w_scale);
-                    b.store_var(w0_slot, w.w_vec0);
-                    b.store_var(w1_slot, w.w_vec1);
-                });
-                let w_scale_val = b.load_var_f32(w_scale_slot);
-                b.store_wg_f32(smem_w_scale, m_rel, w_scale_val);
-                let w0_val = b.load_var_uvec4(w0_slot);
-                let w1_val = b.load_var_uvec4(w1_slot);
-                let w_base = b.umul(m_rel, c8);
-                for j in 0_u32..4 {
-                    let lo_off_c = b.const_u32(j);
-                    let idx0 = b.uadd(w_base, lo_off_c);
-                    let word0 = b.composite_extract(b.u32_t, w0_val, j);
-                    b.store_wg_u32(smem_w_words, idx0, word0);
-                    let hi_off_c = b.const_u32(4 + j);
-                    let idx1 = b.uadd(w_base, hi_off_c);
-                    let word1 = b.composite_extract(b.u32_t, w1_val, j);
-                    b.store_wg_u32(smem_w_words, idx1, word1);
-                }
+                b.emit_if_else(
+                    row_ok,
+                    |b| {
+                        let rg = b.ushr(m, c6);
+                        let lane = b.uand(m, c63);
+                        let coords = coalesced_544_lane_coords(b, lane);
+                        let rg_tiles = b.umul(rg, blocks_per_row);
+                        let rg_vec_base = b.umul(rg_tiles, c136);
+                        let tile_vec_off = b.umul(blk, c136);
+                        let tile_vec_base = b.uadd(rg_vec_base, tile_vec_off);
+
+                        let scale_idx = b.uadd(tile_vec_base, coords.scale_vec_off);
+                        let scale_vec = b.load_sb_uvec4(weights_buf, scale_idx);
+                        let s_words = [
+                            b.composite_extract(b.u32_t, scale_vec, 0),
+                            b.composite_extract(b.u32_t, scale_vec, 1),
+                            b.composite_extract(b.u32_t, scale_vec, 2),
+                            b.composite_extract(b.u32_t, scale_vec, 3),
+                        ];
+                        let raw_pair = select_four_u32(b, coords.scale_comp, s_words);
+                        let (s_ev, s_od) = b.unpack_half_pair(raw_pair);
+                        let w_scale = b.select(b.f32_t, coords.is_odd, s_od, s_ev);
+
+                        let hi_bit = b.uand(word_j, c4);
+                        let is_hi = b.u_ne(hi_bit, c0);
+                        let w_vec_off = b.select(b.u32_t, is_hi, coords.w1_off, coords.w0_off);
+                        let w_idx = b.uadd(tile_vec_base, w_vec_off);
+                        let w_vec = b.load_sb_uvec4(weights_buf, w_idx);
+                        let w_words = [
+                            b.composite_extract(b.u32_t, w_vec, 0),
+                            b.composite_extract(b.u32_t, w_vec, 1),
+                            b.composite_extract(b.u32_t, w_vec, 2),
+                            b.composite_extract(b.u32_t, w_vec, 3),
+                        ];
+                        let w_comp = b.uand(word_j, c3);
+                        let pq_word = select_four_u32(b, w_comp, w_words);
+
+                        for sub_k in 0_u32..16 {
+                            let shift = (sub_k / 4) * 8 + (sub_k % 4) * 2;
+                            let shifted = if shift == 0 {
+                                pq_word
+                            } else {
+                                let shift_c = b.const_u32(shift);
+                                b.ushr(pq_word, shift_c)
+                            };
+                            let q2 = b.uand(shifted, c3);
+                            let is_pos = b.u_eq(q2, c2);
+                            let is_neg = b.u_eq(q2, c0);
+                            let s0 = b.select(b.f32_t, is_pos, f_one, f_zero);
+                            let trit = b.select(b.f32_t, is_neg, f_neg_one, s0);
+                            let w_f32 = b.fmul_nc(trit, w_scale);
+                            let w_f16 = b.f32_to_f16(w_f32);
+                            let dst_idx = if sub_k == 0 {
+                                a_word_base
+                            } else {
+                                let off_c = b.const_u32(sub_k);
+                                b.uadd(a_word_base, off_c)
+                            };
+                            b.store_wg_f16(smem_a, dst_idx, w_f16);
+                        }
+                    },
+                    |b| {
+                        for sub_k in 0_u32..16 {
+                            let dst_idx = if sub_k == 0 {
+                                a_word_base
+                            } else {
+                                let off_c = b.const_u32(sub_k);
+                                b.uadd(a_word_base, off_c)
+                            };
+                            b.store_wg_f16(smem_a, dst_idx, f16_zero);
+                        }
+                    },
+                );
             });
+
+            // Phase 1b: Cooperatively stage `B[blk*128 .. (blk+1)*128, n_base .. n_base+n_tile]`
+            // into `smem_b[128 * n_tile]` in the same barrier epoch as Phase 1a.
+            let blk_k_base = b.umul(blk, c128);
+            b.emit_for_range(lid, tile_kn_count, c64, |b, kn_idx| {
+                let (k_in_blk, n_rel) = if n_pow2 {
+                    (b.ushr(kn_idx, n_shift_c), b.uand(kn_idx, n_mask_c))
+                } else {
+                    let row = b.udiv(kn_idx, n_tile_c);
+                    let row_off = b.umul(row, n_tile_c);
+                    (row, b.usub(kn_idx, row_off))
+                };
+                let k_global = b.uadd(blk_k_base, k_in_blk);
+                let n_global = b.uadd(n_base, n_rel);
+                let k_ok = b.u_lt(k_global, k_padded);
+                let n_in_tok = b.u_lt(n_global, tokens);
+                let load_ok = b.logical_and(k_ok, n_in_tok);
+                b.emit_if_else(
+                    load_ok,
+                    |b| {
+                        let b_row_off = b.umul(k_global, n_padded);
+                        let b_idx = b.uadd(b_row_off, n_global);
+                        let b_val = b.load_sb_f16(b_buf, b_idx);
+                        b.store_wg_f16(smem_b, kn_idx, b_val);
+                    },
+                    |b| {
+                        b.store_wg_f16(smem_b, kn_idx, f16_zero);
+                    },
+                );
+            });
+
+            // Barrier 1/2: make both `smem_a` and `smem_b` visible before all K-substeps.
             b.workgroup_barrier();
 
-            let blk_k_base = b.umul(blk, c128);
+            // Phase 2: Run all `128 / k_tile` CooperativeMatrix MMA substeps purely from LDS
+            // with zero inner barriers.
             b.emit_for_range(c0, c128, k_tile_c, |b, k_sub| {
-                let k_global = b.uadd(blk_k_base, k_sub);
-                b.emit_for_range(lid, tile_mk_count, c64, |b, mk_idx| {
-                    let m_rel = b.udiv(mk_idx, k_tile_c);
-                    let mk_off = b.umul(m_rel, k_tile_c);
-                    let k_rel = b.usub(mk_idx, mk_off);
-                    let m = b.uadd(m_base, m_rel);
-                    let k_in_blk = b.uadd(k_sub, k_rel);
-
-                    b.store_var(elem_w_slot, f_zero);
-                    let row_ok = b.u_lt(m, rows);
-                    let kb_ok = b.u_lt(k_in_blk, c128);
-                    let elem_ok = b.logical_and(row_ok, kb_ok);
-                    b.emit_if(elem_ok, |b| {
-                        let word_j = b.ushr(k_in_blk, c4);
-                        let w_base = b.umul(m_rel, c8);
-                        let w_idx = b.uadd(w_base, word_j);
-                        let pq_word = b.load_wg_u32(smem_w_words, w_idx);
-                        let w_scale = b.load_wg_f32(smem_w_scale, m_rel);
-
-                        let blk_sub_k = b.uand(k_in_blk, c15);
-                        let b_idx = b.ushr(blk_sub_k, c2);
-                        let digit = b.uand(blk_sub_k, c3);
-                        let byte_shift = b.umul(b_idx, c8);
-                        let dig_shift = b.umul(digit, c2);
-                        let bit_shift = b.uadd(byte_shift, dig_shift);
-                        let shifted = b.ushr(pq_word, bit_shift);
-                        let q2 = b.uand(shifted, c3);
-
-                        let is_pos = b.u_eq(q2, c2);
-                        let is_neg = b.u_eq(q2, c0);
-                        let s0 = b.select(b.f32_t, is_pos, f_one, f_zero);
-                        let trit = b.select(b.f32_t, is_neg, f_neg_one, s0);
-                        let dequant_weight = b.fmul_nc(trit, w_scale);
-                        b.store_var(elem_w_slot, dequant_weight);
-                    });
-                    let w_f32 = b.load_var_f32(elem_w_slot);
-                    let w_f16 = b.f32_to_f16(w_f32);
-                    b.store_wg_f16(smem_a, mk_idx, w_f16);
-                });
-                b.workgroup_barrier();
-
-                let mat_a = b.coop_matrix_load(a_coop_t, ptr_a, k_tile_c);
-                let b_row_off = b.umul(k_global, n_padded);
-                let b_off = b.uadd(b_row_off, n_base);
-                let ptr_b = b.sb_elem_ptr(ptr_sb_f16_t, b_buf, b_off);
-                let mat_b = b.coop_matrix_load(b_coop_t, ptr_b, n_padded);
+                let ptr_a = b.wg_elem_ptr(ptr_wg_f16_t, smem_a, k_sub);
+                let mat_a = b.coop_matrix_load(a_coop_t, ptr_a, c128);
+                let b_smem_off = b.umul(k_sub, n_tile_c);
+                let ptr_b = b.wg_elem_ptr(ptr_wg_f16_t, smem_b, b_smem_off);
+                let mat_b = b.coop_matrix_load(b_coop_t, ptr_b, n_tile_c);
                 let cur_c = b.load_var(c_coop_t, acc_var);
                 let next_c = b.coop_matrix_mul_add(c_coop_t, mat_a, mat_b, cur_c);
                 b.store_var(acc_var, next_c);
-                b.workgroup_barrier();
             });
+
+            // Barrier 2/2: protect `smem_a` and `smem_b` before the next K-block overwrites them.
+            b.workgroup_barrier();
         });
 
         let final_c = b.load_var(c_coop_t, acc_var);
@@ -19881,9 +19923,13 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
         b.workgroup_barrier();
 
         b.emit_for_range(lid, out_tile_area, c64, |b, mn_idx| {
-            let m_rel = b.udiv(mn_idx, n_tile_c);
-            let mn_off = b.umul(m_rel, n_tile_c);
-            let n_rel = b.usub(mn_idx, mn_off);
+            let (m_rel, n_rel) = if n_pow2 {
+                (b.ushr(mn_idx, n_shift_c), b.uand(mn_idx, n_mask_c))
+            } else {
+                let row = b.udiv(mn_idx, n_tile_c);
+                let row_off = b.umul(row, n_tile_c);
+                (row, b.usub(mn_idx, row_off))
+            };
             let m = b.uadd(m_base, m_rel);
             let n = b.uadd(n_base, n_rel);
             let r_ok = b.u_lt(m, rows);
@@ -22363,6 +22409,27 @@ mod tests {
             let stripped_store =
                 strip_non_private_operand(&cm, |op, wc| op == Some(spirv::Op::Store) && wc == 4);
             assert!(validate_spirv_module(&stripped_store, None).is_err());
+
+            // Verify zero OpUDiv and only 3 total OpControlBarrier instructions (2 in K-block loop
+            // + 1 after coop_matrix_store) instead of 17 per K-block.
+            let mut cursor = 5_usize;
+            let mut udiv_count = 0_usize;
+            let mut barrier_count = 0_usize;
+            while cursor < cm.len() {
+                let header = cm[cursor];
+                let width = usize::try_from(header >> 16).unwrap_or(1).max(1);
+                match spirv::Op::from_u32(header & 0xffff) {
+                    Some(spirv::Op::UDiv) => udiv_count += 1,
+                    Some(spirv::Op::ControlBarrier) => barrier_count += 1,
+                    _ => {}
+                }
+                cursor += width;
+            }
+            assert_eq!(udiv_count, 0, "expected zero OpUDiv for power-of-two tiles");
+            assert_eq!(
+                barrier_count, 3,
+                "expected 2 barriers per K-block + 1 store barrier"
+            );
         }
 
         // Negative validation: reject unknown OpExtension strings and Vulkan memory model

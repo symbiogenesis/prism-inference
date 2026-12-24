@@ -54,6 +54,7 @@ const WORKGROUP_X: u32 = 64;
 const MAX_GRAPH_LAYERS: usize = 512;
 const MAX_GRAPH_WIDTH: usize = 1_048_576;
 const MIN_NORM_OR_BIAS_BYTES: u64 = 16;
+const CHECKPOINT_READBACK_BYTES: u64 = 4 * 1024 * 1024;
 const VOCAB_SORT_TILE: u32 = 256;
 const COMPACT_PAIR_BYTES: usize = 2 * size_of::<u32>();
 const FUSED_FFN_GATE_UP_SWIGLU_MAX_TOKENS: usize = 8;
@@ -2056,6 +2057,7 @@ struct GpuGraphScratch {
     attn_score_bytes: u64,
     allocated_tile_tokens: usize,
     logits: BufferId,
+    checkpoint_readback: BufferId,
     dummy_state: BufferId,
     decode_params: BufferId,
     decode_params_staging: [BufferId; 2],
@@ -3473,8 +3475,11 @@ impl VulkanBatchedGraphExecutor {
                         convolution.resize(*conv_state_elems, 0.0_f32);
                         if *conv_state_elems > 0 {
                             conv_tap_scratch.resize(*conv_state_elems, 0.0_f32);
-                            self.device
-                                .read_buffer_f32(*conv_state, &mut conv_tap_scratch)?;
+                            self.device.read_buffer_f32_staged(
+                                *conv_state,
+                                self.scratch.checkpoint_readback,
+                                &mut conv_tap_scratch,
+                            )?;
                             transpose_f32_matrix(
                                 &conv_tap_scratch,
                                 conv_hist,
@@ -3485,8 +3490,9 @@ impl VulkanBatchedGraphExecutor {
                         if *matrix_state_elems == 0 {
                             matrix.clear();
                         } else {
-                            self.device.read_buffer_f32_into(
+                            self.device.read_buffer_f32_into_staged(
                                 *matrix_state,
+                                self.scratch.checkpoint_readback,
                                 *matrix_state_elems,
                                 matrix,
                             )?;
@@ -3494,8 +3500,11 @@ impl VulkanBatchedGraphExecutor {
                     } else {
                         let convolution = if *conv_state_elems > 0 {
                             conv_tap_scratch.resize(*conv_state_elems, 0.0_f32);
-                            self.device
-                                .read_buffer_f32(*conv_state, &mut conv_tap_scratch)?;
+                            self.device.read_buffer_f32_staged(
+                                *conv_state,
+                                self.scratch.checkpoint_readback,
+                                &mut conv_tap_scratch,
+                            )?;
                             let mut buf = vec![0.0_f32; *conv_state_elems];
                             transpose_f32_matrix(
                                 &conv_tap_scratch,
@@ -3509,8 +3518,9 @@ impl VulkanBatchedGraphExecutor {
                         };
                         let mut matrix = Vec::new();
                         if *matrix_state_elems > 0 {
-                            self.device.read_buffer_f32_into(
+                            self.device.read_buffer_f32_into_staged(
                                 *matrix_state,
+                                self.scratch.checkpoint_readback,
                                 *matrix_state_elems,
                                 &mut matrix,
                             )?;
@@ -3607,17 +3617,37 @@ impl VulkanBatchedGraphExecutor {
             *width = kv_width;
             keys_words.truncate(start_words);
             values_words.truncate(start_words);
-            self.device
-                .append_buffer_words(k_cache, start_bytes, delta_words, keys_words)?;
-            self.device
-                .append_buffer_words(v_cache, start_bytes, delta_words, values_words)?;
+            self.device.append_buffer_words_staged(
+                k_cache,
+                self.scratch.checkpoint_readback,
+                start_bytes,
+                delta_words,
+                keys_words,
+            )?;
+            self.device.append_buffer_words_staged(
+                v_cache,
+                self.scratch.checkpoint_readback,
+                start_bytes,
+                delta_words,
+                values_words,
+            )?;
         } else {
             let mut keys_words = Vec::new();
             let mut values_words = Vec::new();
-            self.device
-                .append_buffer_words(k_cache, 0, total_words, &mut keys_words)?;
-            self.device
-                .append_buffer_words(v_cache, 0, total_words, &mut values_words)?;
+            self.device.append_buffer_words_staged(
+                k_cache,
+                self.scratch.checkpoint_readback,
+                0,
+                total_words,
+                &mut keys_words,
+            )?;
+            self.device.append_buffer_words_staged(
+                v_cache,
+                self.scratch.checkpoint_readback,
+                0,
+                total_words,
+                &mut values_words,
+            )?;
             let snap = LayerStateCheckpoint::Full {
                 precision: self.config.kv_precision,
                 width: kv_width,
@@ -11124,6 +11154,11 @@ fn allocate_scratch(
         attn_score_bytes: plan.score_bytes,
         allocated_tile_tokens: plan.allocated_tile_tokens,
         logits: guard.alloc_readback_storage(logits_bytes)?,
+        checkpoint_readback: guard.alloc_readback_storage(
+            u64::from(max_storage_range)
+                .min(CHECKPOINT_READBACK_BYTES)
+                .max(MIN_SCRATCH_BYTES),
+        )?,
         dummy_state: guard.alloc_storage(sizes[20])?,
         decode_params: guard.alloc_decode_parameters()?,
         decode_params_staging: [
@@ -14200,6 +14235,7 @@ mod tests {
             attn_score_bytes: 64,
             allocated_tile_tokens: 1,
             logits: BufferId(127),
+            checkpoint_readback: BufferId(134),
             dummy_state: BufferId(128),
             decode_params: BufferId(129),
             decode_params_staging: [BufferId(132), BufferId(133)],

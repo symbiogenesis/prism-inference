@@ -786,6 +786,7 @@ struct OwnedBuffer {
     size_bytes: u64,
     allocation_size: u64,
     host_coherent: bool,
+    host_cached: bool,
     indirect: bool,
     mapped: MappedPtr,
 }
@@ -1008,6 +1009,8 @@ pub struct AdrenoVulkanDevice {
     faulted: bool,
     fence: vk::Fence,
     fence_may_be_signaled: bool,
+    readback_cmd: vk::CommandBuffer,
+    readback_fence: vk::Fence,
     command_slots: Vec<CommandSlot>,
     next_slot_idx: usize,
     pending_submission_count: usize,
@@ -1554,6 +1557,51 @@ impl AdrenoVulkanDevice {
             }
         };
 
+        let readback_fence = match unsafe { device.create_fence(&fence_info, None) } {
+            Ok(f) => f,
+            Err(err) => {
+                // SAFETY: Rollback primary fence and pipeline cache.
+                unsafe { device.destroy_fence(fence, None) };
+                unsafe { device.destroy_pipeline_cache(pipeline_cache, None) };
+                Self::destroy_slots_and_pools(
+                    &device,
+                    command_slots,
+                    persistent_descriptor_pool,
+                    command_pool,
+                );
+                return Err(destroy_device_and_instance_on_error(
+                    &device,
+                    &instance,
+                    format!("create_fence(readback): {err:?}"),
+                ));
+            }
+        };
+        let rb_alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: Allocating one dedicated primary CB for synchronous readback staging copies.
+        let readback_cmd = match unsafe { device.allocate_command_buffers(&rb_alloc) } {
+            Ok(cbs) => cbs[0],
+            Err(err) => {
+                // SAFETY: Rollback fences and pipeline cache.
+                unsafe { device.destroy_fence(readback_fence, None) };
+                unsafe { device.destroy_fence(fence, None) };
+                unsafe { device.destroy_pipeline_cache(pipeline_cache, None) };
+                Self::destroy_slots_and_pools(
+                    &device,
+                    command_slots,
+                    persistent_descriptor_pool,
+                    command_pool,
+                );
+                return Err(destroy_device_and_instance_on_error(
+                    &device,
+                    &instance,
+                    format!("allocate_command_buffers(readback): {err:?}"),
+                ));
+            }
+        };
+
         Ok(Self {
             capabilities,
             min_storage_buffer_offset_alignment,
@@ -1578,6 +1626,8 @@ impl AdrenoVulkanDevice {
             faulted: false,
             fence,
             fence_may_be_signaled: false,
+            readback_cmd,
+            readback_fence,
             command_slots,
             next_slot_idx: 0,
             pending_submission_count: 0,
@@ -1821,7 +1871,9 @@ impl AdrenoVulkanDevice {
     ) -> Result<BufferId, Error> {
         self.ensure_healthy()?;
         let size = size_bytes.max(4);
-        let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
         if indirect {
             usage |= vk::BufferUsageFlags::INDIRECT_BUFFER;
         }
@@ -1890,12 +1942,16 @@ impl AdrenoVulkanDevice {
             }
         };
 
+        let host_cached = self.mem_properties.memory_types[mem_type_idx as usize]
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::HOST_CACHED);
         let slot = OwnedBuffer {
             buffer,
             memory,
             size_bytes: size,
             allocation_size: reqs.size,
             host_coherent,
+            host_cached,
             indirect,
             mapped,
         };
@@ -2303,6 +2359,239 @@ impl AdrenoVulkanDevice {
             .and_then(Option::as_ref)
             .map(|entry| entry.size_bytes)
             .ok_or_else(|| Error::InvalidInput("invalid buffer handle".to_owned()))
+    }
+
+    /// Returns whether `id` resides in `HOST_CACHED` Vulkan memory.
+    #[must_use]
+    pub(crate) fn is_buffer_host_cached(&self, id: BufferId) -> bool {
+        self.buffers
+            .get(id.0)
+            .and_then(Option::as_ref)
+            .is_some_and(|entry| entry.host_cached)
+    }
+
+    /// Copies `[src_offset .. src_offset + byte_len]` from `src` into `staging` via GPU
+    /// `vkCmdCopyBuffer` with a `TRANSFER_WRITE -> HOST_READ` barrier and waits for completion.
+    ///
+    /// Caller must ensure pipelined compute work is idle (`ensure_pipelined_idle`).
+    pub(crate) fn copy_buffer_to_staging_sync(
+        &self,
+        src: BufferId,
+        src_offset: u64,
+        staging: BufferId,
+        dst_offset: u64,
+        byte_len: u64,
+    ) -> Result<(), Error> {
+        if byte_len == 0 {
+            return Ok(());
+        }
+        self.ensure_healthy()?;
+        self.ensure_pipelined_idle()?;
+        let src_entry = self
+            .buffers
+            .get(src.0)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| Error::InvalidInput("invalid source buffer handle".to_owned()))?;
+        let dst_entry = self
+            .buffers
+            .get(staging.0)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| Error::InvalidInput("invalid staging buffer handle".to_owned()))?;
+        let src_end = src_offset
+            .checked_add(byte_len)
+            .ok_or_else(|| Error::InvalidInput("staged copy source offset overflow".to_owned()))?;
+        let dst_end = dst_offset.checked_add(byte_len).ok_or_else(|| {
+            Error::InvalidInput("staged copy destination offset overflow".to_owned())
+        })?;
+        if src_end > src_entry.size_bytes || dst_end > dst_entry.size_bytes {
+            return Err(Error::InvalidInput(
+                "staged copy range exceeds buffer bounds".to_owned(),
+            ));
+        }
+
+        let cmd_buf = self.readback_cmd;
+        // SAFETY: `readback_cmd` is idle before every call (synchronous wait at exit).
+        unsafe {
+            self.device
+                .reset_command_buffer(cmd_buf, vk::CommandBufferResetFlags::empty())
+        }
+        .map_err(|err| Error::Vulkan(format!("reset_command_buffer(readback): {err:?}")))?;
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: Recording one-time transfer command buffer into `readback_cmd`.
+        unsafe { self.device.begin_command_buffer(cmd_buf, &begin) }
+            .map_err(|err| Error::Vulkan(format!("begin_command_buffer(readback): {err:?}")))?;
+        let regions = [vk::BufferCopy::default()
+            .src_offset(src_offset)
+            .dst_offset(dst_offset)
+            .size(byte_len)];
+        // SAFETY: Both buffers carry TRANSFER_SRC | TRANSFER_DST and validated disjoint ranges.
+        unsafe {
+            self.device
+                .cmd_copy_buffer(cmd_buf, src_entry.buffer, dst_entry.buffer, &regions);
+        }
+        let barrier = [vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(dst_entry.buffer)
+            .offset(dst_offset)
+            .size(byte_len)];
+        // SAFETY: Making GPU copy visible to subsequent host read (and invalidation if non-coherent).
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[],
+                &barrier,
+                &[],
+            );
+        }
+        // SAFETY: Ending recorded transfer command buffer prior to submit.
+        unsafe { self.device.end_command_buffer(cmd_buf) }
+            .map_err(|err| Error::Vulkan(format!("end_command_buffer(readback): {err:?}")))?;
+
+        let fences = [self.readback_fence];
+        let cmd_bufs = [cmd_buf];
+        let submits = [vk::SubmitInfo::default().command_buffers(&cmd_bufs)];
+        // SAFETY: Single-threaded synchronous submit of `readback_cmd` using dedicated fence.
+        unsafe {
+            self.device
+                .queue_submit(self.compute_queue, &submits, self.readback_fence)
+        }
+        .map_err(|err| {
+            if err == vk::Result::ERROR_DEVICE_LOST {
+                Error::DeviceFault("queue_submit(readback) returned ERROR_DEVICE_LOST".to_owned())
+            } else {
+                Error::Vulkan(format!("queue_submit(readback): {err:?}"))
+            }
+        })?;
+        // SAFETY: Waiting for transfer fence with bounded timeout.
+        let wait = unsafe { self.device.wait_for_fences(&fences, true, FENCE_TIMEOUT_NS) };
+        if let Err(err) = wait {
+            return Err(match err {
+                vk::Result::TIMEOUT => {
+                    Error::DeviceFault("readback copy fence timed out".to_owned())
+                }
+                vk::Result::ERROR_DEVICE_LOST => {
+                    Error::DeviceFault("readback copy fence lost device".to_owned())
+                }
+                other => Error::Vulkan(format!("wait_for_fences(readback): {other:?}")),
+            });
+        }
+        // SAFETY: Fence is signaled and idle; reset for next readback copy.
+        unsafe { self.device.reset_fences(&fences) }
+            .map_err(|err| Error::Vulkan(format!("reset_fences(readback): {err:?}")))?;
+        Ok(())
+    }
+
+    /// Reads `dst.len()` `f32` values via a reusable `HostCachedReadback` staging buffer when
+    /// `id` is not already `HOST_CACHED`, avoiding uncached WC/PCIe CPU stalls.
+    pub(crate) fn read_buffer_f32_staged(
+        &self,
+        id: BufferId,
+        staging: BufferId,
+        dst: &mut [f32],
+    ) -> Result<(), Error> {
+        if dst.is_empty() || id == staging || self.is_buffer_host_cached(id) {
+            return self.read_buffer_f32(id, dst);
+        }
+        let staging_elems = usize::try_from(self.buffer_size_bytes(staging)? / 4)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let mut cursor = 0_usize;
+        while cursor < dst.len() {
+            let chunk = (dst.len() - cursor).min(staging_elems);
+            let src_offset = u64::try_from(cursor)
+                .ok()
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| Error::InvalidInput("staged read offset overflow".to_owned()))?;
+            let chunk_bytes = u64::try_from(chunk)
+                .ok()
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| Error::InvalidInput("staged read length overflow".to_owned()))?;
+            self.copy_buffer_to_staging_sync(id, src_offset, staging, 0, chunk_bytes)?;
+            self.read_buffer_f32_at(staging, 0, &mut dst[cursor..cursor + chunk])?;
+            cursor += chunk;
+        }
+        Ok(())
+    }
+
+    /// Replaces `dst` with `len` floats read via `HostCachedReadback` staging when needed.
+    pub(crate) fn read_buffer_f32_into_staged(
+        &self,
+        id: BufferId,
+        staging: BufferId,
+        len: usize,
+        dst: &mut Vec<f32>,
+    ) -> Result<(), Error> {
+        if len == 0 || id == staging || self.is_buffer_host_cached(id) {
+            return self.read_buffer_f32_into(id, len, dst);
+        }
+        dst.clear();
+        dst.try_reserve_exact(len)
+            .map_err(|_| Error::ResourceLimit("download float allocation failed".to_owned()))?;
+        let staging_elems = usize::try_from(self.buffer_size_bytes(staging)? / 4)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let mut cursor = 0_usize;
+        while cursor < len {
+            let chunk = (len - cursor).min(staging_elems);
+            let src_offset = u64::try_from(cursor)
+                .ok()
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| Error::InvalidInput("staged read offset overflow".to_owned()))?;
+            let chunk_bytes = chunk
+                .checked_mul(size_of::<f32>())
+                .ok_or_else(|| Error::InvalidInput("download byte length overflow".to_owned()))?;
+            let chunk_bytes_u64 = u64::try_from(chunk_bytes)
+                .map_err(|_| Error::InvalidInput("staged read length overflow".to_owned()))?;
+            self.copy_buffer_to_staging_sync(id, src_offset, staging, 0, chunk_bytes_u64)?;
+            self.with_mapped_slice_mut(staging, 0, chunk_bytes, MappedAccess::Read, |src| {
+                append_mapped_f32(dst, src.as_chunks::<4>().0);
+            })?;
+            cursor += chunk;
+        }
+        Ok(())
+    }
+
+    /// Appends `count` `u32` words read via `HostCachedReadback` staging when needed.
+    pub(crate) fn append_buffer_words_staged(
+        &self,
+        id: BufferId,
+        staging: BufferId,
+        byte_offset: u64,
+        count: usize,
+        dst: &mut Vec<u32>,
+    ) -> Result<(), Error> {
+        if count == 0 || id == staging || self.is_buffer_host_cached(id) {
+            return self.append_buffer_words(id, byte_offset, count, dst);
+        }
+        dst.try_reserve(count)
+            .map_err(|_| Error::ResourceLimit("download word allocation failed".to_owned()))?;
+        let staging_words = usize::try_from(self.buffer_size_bytes(staging)? / 4)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let mut cursor = 0_usize;
+        while cursor < count {
+            let chunk = (count - cursor).min(staging_words);
+            let cur_offset = u64::try_from(cursor)
+                .ok()
+                .and_then(|v| v.checked_mul(4))
+                .and_then(|v| byte_offset.checked_add(v))
+                .ok_or_else(|| Error::InvalidInput("staged read offset overflow".to_owned()))?;
+            let chunk_bytes_u64 = u64::try_from(chunk)
+                .ok()
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| Error::InvalidInput("staged read length overflow".to_owned()))?;
+            self.copy_buffer_to_staging_sync(id, cur_offset, staging, 0, chunk_bytes_u64)?;
+            self.append_buffer_words(staging, 0, chunk, dst)?;
+            cursor += chunk;
+        }
+        Ok(())
     }
 
     /// Downloads raw bytes from a persistently mapped storage buffer starting at `byte_offset`.
@@ -4047,7 +4336,8 @@ impl Drop for AdrenoVulkanDevice {
             self.device
                 .destroy_pipeline_cache(self.pipeline_cache, None);
         }
-        // SAFETY: Destroying owned fence.
+        // SAFETY: Destroying owned fences.
+        unsafe { self.device.destroy_fence(self.readback_fence, None) };
         unsafe { self.device.destroy_fence(self.fence, None) };
         // SAFETY: Destroying persistent descriptor pool.
         unsafe {

@@ -2884,31 +2884,6 @@ mod native {
         target_endian = "little"
     ))]
     #[inline]
-    fn prefetch_l1_strm(ptr: *const u8) {
-        // SAFETY: `prfm pldl1strm` is a non-faulting architectural streaming read prefetch hint.
-        unsafe {
-            core::arch::asm!(
-                "prfm pldl1strm, [{ptr}]",
-                ptr = in(reg) ptr,
-                options(nostack, readonly, preserves_flags),
-            );
-        }
-    }
-
-    #[cfg(not(all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_endian = "little"
-    )))]
-    #[inline]
-    const fn prefetch_l1_strm(_ptr: *const u8) {}
-
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_endian = "little"
-    ))]
-    #[inline]
     fn prefetch_strided_record_lines(
         packed_rows: &[u8],
         pf_row_off: usize,
@@ -2917,13 +2892,13 @@ mod native {
         code_bytes: usize,
     ) {
         if let Some(scale_off) = scale_offset {
-            prefetch_l1_strm(packed_rows[pf_row_off + scale_off..].as_ptr());
+            prefetch_l1(packed_rows[pf_row_off + scale_off..].as_ptr());
         }
         let pf_off = pf_row_off + code_offset;
-        prefetch_l1_strm(packed_rows[pf_off..].as_ptr());
-        prefetch_l1_strm(packed_rows[pf_off + 64..].as_ptr());
+        prefetch_l1(packed_rows[pf_off..].as_ptr());
+        prefetch_l1(packed_rows[pf_off + 64..].as_ptr());
         if code_bytes == 128 {
-            prefetch_l1_strm(packed_rows[pf_off + 124..].as_ptr());
+            prefetch_l1(packed_rows[pf_off + 124..].as_ptr());
         }
     }
 
@@ -4146,17 +4121,17 @@ mod native {
         cache: &GroupScanCache<G>,
         out: &mut [&mut [f32]; G],
     ) -> bool {
+        const LOOKAHEAD: usize = 4;
         let code_bytes = if BITS == 4 { 128 } else { 96 };
-        let lookahead = if R >= 4 { 4 } else { 2 };
         let mut batch_rows: [&[u8]; R] = [&[][..]; R];
         let mut batch_indices = [0_usize; R];
         let mut batch_scales = [0.0_f32; R];
         let mut count = 0_usize;
         for row_idx in 0..rows {
-            if row_idx + lookahead < rows {
+            if row_idx + LOOKAHEAD < rows {
                 prefetch_strided_record_lines(
                     packed_rows,
-                    (row_idx + lookahead) * row_stride,
+                    (row_idx + LOOKAHEAD) * row_stride,
                     scale_reader.inline_scale_offset(),
                     code_offset,
                     code_bytes,
@@ -6122,6 +6097,37 @@ mod native {
 
     #[inline]
     #[target_feature(enable = "neon")]
+    fn unpack_4bit_row_quad_tiles2(
+        packed: &[u8],
+        offsets: [usize; 4],
+        byte_off: usize,
+        tables: FourBitTables,
+    ) -> [[float32x4_t; 2]; 4] {
+        let [a, b, c, d] = offsets.map(|offset| {
+            let bytes = &packed[offset + byte_off..offset + byte_off + 4];
+            let chunk: [u8; 4] = bytes.try_into().unwrap_or([0; 4]);
+            u32::from_ne_bytes(chunk).to_le()
+        });
+        let word_lo = u64::from(a) | (u64::from(b) << 32);
+        let word_hi = u64::from(c) | (u64::from(d) << 32);
+        let [a0, a1, b0, b1] = unpack_4bit_16_u64(word_lo, tables);
+        let [c0, c1, d0, d1] = unpack_4bit_16_u64(word_hi, tables);
+        [[a0, a1], [b0, b1], [c0, c1], [d0, d1]]
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn unpack_4bit_row_quad_tiles4(
+        packed: &[u8],
+        offsets: [usize; 4],
+        byte_off: usize,
+        tables: FourBitTables,
+    ) -> [[float32x4_t; 4]; 4] {
+        offsets.map(|offset| unpack_4bit_16(&packed[offset + byte_off..][..8], tables))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
     fn visit_value_strips<const BITS: u8, const TILES: usize>(
         packed: &[u8],
         offsets: &[usize],
@@ -6131,31 +6137,53 @@ mod native {
     ) -> bool {
         let strip_bytes = TILES * usize::from(BITS) / 2;
         let byte_off = strip * strip_bytes;
-        for &offset in offsets.iter().skip(2).take(2) {
-            prefetch_l1_strm(packed[offset + byte_off..].as_ptr());
+        for &offset in offsets.iter().skip(4).take(4) {
+            prefetch_l1(packed[offset + byte_off..].as_ptr());
         }
         let mut start = 0;
         if BITS == 4 && TILES == 2 {
             let Some(table) = tables.0 else { return false };
-            for &pair in offsets.as_chunks::<2>().0 {
+            for &quad in offsets.as_chunks::<4>().0 {
                 if let Some(next) = offsets
                     .get(start + 4..)
-                    .and_then(|tail| tail.first_chunk::<2>())
+                    .and_then(|tail| tail.first_chunk::<4>())
                 {
                     for &offset in next {
-                        prefetch_l1_strm(packed[offset + byte_off..].as_ptr());
+                        prefetch_l1(packed[offset + byte_off..].as_ptr());
                     }
                 }
+                for tiles in unpack_4bit_row_quad_tiles2(packed, quad, byte_off, table) {
+                    consume(start, std::array::from_fn(|t| tiles[t]));
+                    start += 1;
+                }
+            }
+            for &pair in offsets[start..].as_chunks::<2>().0 {
                 for tiles in unpack_4bit_row_pair(packed, pair, byte_off, table) {
                     consume(start, std::array::from_fn(|t| tiles[t]));
                     start += 1;
                 }
             }
+        } else if BITS == 4 && TILES == 4 {
+            let Some(table) = tables.0 else { return false };
+            for &quad in offsets.as_chunks::<4>().0 {
+                if let Some(next) = offsets
+                    .get(start + 4..)
+                    .and_then(|tail| tail.first_chunk::<4>())
+                {
+                    for &offset in next {
+                        prefetch_l1(packed[offset + byte_off..].as_ptr());
+                    }
+                }
+                for tiles in unpack_4bit_row_quad_tiles4(packed, quad, byte_off, table) {
+                    consume(start, std::array::from_fn(|t| tiles[t]));
+                    start += 1;
+                }
+            }
         }
-        // Odd active count, V3, and the already full-width V4 lookup.
+        // Odd active count and V3 fallback.
         for (index, &offset) in offsets.iter().enumerate().skip(start) {
             if let Some(&next) = offsets.get(index + 4) {
-                prefetch_l1_strm(packed[next + byte_off..].as_ptr());
+                prefetch_l1(packed[next + byte_off..].as_ptr());
             }
             let slice = &packed[offset + byte_off..][..strip_bytes];
             let Some(tiles) = unpack_strip_tiles::<BITS, TILES>(slice, tables.0, tables.1) else {
@@ -6205,7 +6233,30 @@ mod native {
         }
     }
 
+    #[inline]
     #[target_feature(enable = "neon")]
+    fn accumulate_v4_quad_rows<const G: usize, const TILES: usize, const H: usize>(
+        acc: &mut [[float32x4_t; TILES]; H],
+        quad_tiles: [[float32x4_t; TILES]; 4],
+        weights: &[[f32; G]],
+        head_start: usize,
+    ) {
+        for (row_tiles, row_w) in quad_tiles.into_iter().zip(weights) {
+            let head_w = &row_w[head_start..head_start + H];
+            for (head_acc, &weight) in acc.iter_mut().zip(head_w) {
+                let scale_vec = vdupq_n_f32(weight);
+                for (sum, tile) in head_acc.iter_mut().zip(row_tiles) {
+                    *sum = vaddq_f32(*sum, vmulq_f32(scale_vec, tile));
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Inlines 4-active-row unrolled V4 grouped lookup/accumulate alongside exact pair/tail and V3 fallback."
+    )]
     fn accumulate_strided_strip_batch<
         const BITS: u8,
         const G: usize,
@@ -6218,18 +6269,92 @@ mod native {
         outputs: &mut [[f32; DIMENSION]; G],
     ) -> bool {
         let strip_chans = TILES * 4;
+        let strip_bytes = TILES * usize::from(BITS) / 2;
         let strips = DIMENSION / strip_chans;
         let magnitude = vdupq_n_u32(0x7fff_ffff);
         let infinity = vdupq_n_u32(0x7f80_0000);
         for strip in 0..strips {
             let chan_base = strip * strip_chans;
+            let byte_off = strip * strip_bytes;
             let mut acc: [[float32x4_t; TILES]; H] = std::array::from_fn(|h| {
                 std::array::from_fn(|t| {
                     // SAFETY: chan_base + t * 4 + 4 <= DIMENSION.
                     unsafe { vld1q_f32(outputs[head_start + h][chan_base + t * 4..].as_ptr()) }
                 })
             });
-            if !visit_value_strips::<BITS, TILES>(
+            if BITS == 4 && (TILES == 2 || TILES == 4) {
+                let Some(table) = tables.0 else {
+                    return false;
+                };
+                let offsets = window.code_offsets;
+                for &offset in offsets.iter().skip(4).take(4) {
+                    prefetch_l1(window.packed_rows[offset + byte_off..].as_ptr());
+                }
+                let mut start = 0_usize;
+                for &quad in offsets.as_chunks::<4>().0 {
+                    if let Some(next) = offsets
+                        .get(start + 4..)
+                        .and_then(|tail| tail.first_chunk::<4>())
+                    {
+                        for &offset in next {
+                            prefetch_l1(window.packed_rows[offset + byte_off..].as_ptr());
+                        }
+                    }
+                    if TILES == 2 {
+                        let unpacked =
+                            unpack_4bit_row_quad_tiles2(window.packed_rows, quad, byte_off, table);
+                        let tiles: [[float32x4_t; TILES]; 4] =
+                            unpacked.map(|row| std::array::from_fn(|t| row[t]));
+                        accumulate_v4_quad_rows(
+                            &mut acc,
+                            tiles,
+                            &window.weighted[start..start + 4],
+                            head_start,
+                        );
+                    } else {
+                        let unpacked =
+                            unpack_4bit_row_quad_tiles4(window.packed_rows, quad, byte_off, table);
+                        let tiles: [[float32x4_t; TILES]; 4] =
+                            unpacked.map(|row| std::array::from_fn(|t| row[t]));
+                        accumulate_v4_quad_rows(
+                            &mut acc,
+                            tiles,
+                            &window.weighted[start..start + 4],
+                            head_start,
+                        );
+                    }
+                    start += 4;
+                }
+                if TILES == 2 {
+                    for &pair in offsets[start..].as_chunks::<2>().0 {
+                        for tiles in unpack_4bit_row_pair(window.packed_rows, pair, byte_off, table)
+                        {
+                            let weights = &window.weighted[start][head_start..head_start + H];
+                            for (head_acc, &weight) in acc.iter_mut().zip(weights) {
+                                let scale_vec = vdupq_n_f32(weight);
+                                for (sum, tile) in head_acc.iter_mut().zip(tiles) {
+                                    *sum = vaddq_f32(*sum, vmulq_f32(scale_vec, tile));
+                                }
+                            }
+                            start += 1;
+                        }
+                    }
+                }
+                for (index, &offset) in offsets.iter().enumerate().skip(start) {
+                    let slice = &window.packed_rows[offset + byte_off..][..strip_bytes];
+                    let Some(tiles) = unpack_strip_tiles::<BITS, TILES>(slice, tables.0, tables.1)
+                    else {
+                        return false;
+                    };
+                    let weights = &window.weighted[index][head_start..head_start + H];
+                    for (head_acc, &weight) in acc.iter_mut().zip(weights) {
+                        let scale_vec = vdupq_n_f32(weight);
+                        for (sum, tile) in head_acc.iter_mut().zip(tiles) {
+                            *sum = vaddq_f32(*sum, vmulq_f32(scale_vec, tile));
+                        }
+                    }
+                }
+            } else if !visit_value_strips::<BITS, TILES>(
                 window.packed_rows,
                 window.code_offsets,
                 strip,
@@ -6388,11 +6513,15 @@ mod native {
             for packed_rows in span.packed_rows.chunks(block_bytes) {
                 let mut active = 0_usize;
                 let window_rows = packed_rows.len() / span.row_stride;
+                let code_bytes = if BITS == 4 { 128 } else { 96 };
                 for (index, row) in packed_rows.chunks_exact(span.row_stride).enumerate() {
                     if scale_reader.has_inline_scale() && index + 4 < window_rows {
-                        prefetch_l1_strm(
-                            packed_rows[(index + 4) * span.row_stride + span.scale_offset..]
-                                .as_ptr(),
+                        prefetch_strided_record_lines(
+                            packed_rows,
+                            (index + 4) * span.row_stride,
+                            Some(span.scale_offset),
+                            span.code_offset,
+                            code_bytes,
                         );
                     }
                     let scale = scale_reader.row_scale(row, token, span.scale_offset);
@@ -6677,10 +6806,15 @@ mod native {
             for packed_rows in span.packed_rows.chunks(block_bytes) {
                 let mut active_count = 0_usize;
                 let window_rows = packed_rows.len() / span.row_stride;
+                let code_bytes = if BITS == 4 { 128 } else { 96 };
                 for (r, row) in packed_rows.chunks_exact(span.row_stride).enumerate() {
                     if scale_reader.has_inline_scale() && r + 4 < window_rows {
-                        prefetch_l1_strm(
-                            packed_rows[(r + 4) * span.row_stride + span.scale_offset..].as_ptr(),
+                        prefetch_strided_record_lines(
+                            packed_rows,
+                            (r + 4) * span.row_stride,
+                            Some(span.scale_offset),
+                            span.code_offset,
+                            code_bytes,
                         );
                     }
                     let scale = scale_reader.row_scale(row, token, span.scale_offset);
@@ -10935,6 +11069,132 @@ mod tests {
         verify_k4_v4_prefetch_corrupt_rejection::<2>(&centroids)?;
         verify_k4_v4_prefetch_corrupt_rejection::<4>(&centroids)?;
         verify_k4_v4_prefetch_corrupt_rejection::<6>(&centroids)?;
+        Ok(())
+    }
+
+    fn verify_v4_quad_unrolled_group<const G: usize>(
+        centroids: &[f32; 16],
+        rows: usize,
+    ) -> Result<(), &'static str> {
+        let (buf, row_stride, scale_offset, code_offset) = build_k4_v4_prefetch_span(rows);
+        let span = super::StridedRecordSpan {
+            packed_rows: &buf,
+            row_stride,
+            scale_offset,
+            code_offset,
+            rows,
+        };
+        // Mix exact zeros, negatives, and nonzeros to exercise active-row compaction across quad boundaries.
+        let mut weights = build_weight_rows(G, rows, 31, 0.0625, 1);
+        for (h, head_w) in weights.iter_mut().enumerate() {
+            for (t, w) in head_w.iter_mut().enumerate() {
+                if (t + h) % 5 == 0 {
+                    *w = 0.0;
+                } else if t % 3 == 0 {
+                    *w = -*w;
+                }
+            }
+        }
+        let w_refs: [&[f32]; G] = std::array::from_fn(|head| weights[head].as_slice());
+        let mut acc =
+            super::ValueGroupAccumulator::<G>::new(4, centroids).ok_or("v4 quad acc init")?;
+        assert!(acc.accumulate_strided_record_spans(&[span], w_refs));
+        let mut oracle = [[0.0_f32; DIMENSION]; G];
+        assert!(super::portable_accumulate_strided_record_spans_group(
+            &[span],
+            w_refs,
+            4,
+            centroids,
+            &mut oracle,
+        ));
+        let actual = acc.finish();
+        for (actual_head, oracle_head) in actual.iter().zip(&oracle) {
+            assert_eq!(
+                actual_head.map(|row| row.map(f32::to_bits)),
+                Some(oracle_head.map(f32::to_bits)),
+            );
+        }
+        Ok(())
+    }
+
+    fn verify_v4_quad_corrupt_poisoning<const G: usize>(
+        centroids: &[f32; 16],
+    ) -> Result<(), &'static str> {
+        let rows = 9_usize;
+        let (good_buf, row_stride, scale_offset, code_offset) = build_k4_v4_prefetch_span(rows);
+        let weights = build_weight_rows(G, rows, 17, 0.0625, 1);
+        let w_refs: [&[f32]; G] = std::array::from_fn(|head| weights[head].as_slice());
+
+        // Case 1: NaN inline scale in quad row 3.
+        let mut bad_nan = good_buf.clone();
+        bad_nan[3 * row_stride + scale_offset..3 * row_stride + scale_offset + 4]
+            .copy_from_slice(&f32::NAN.to_le_bytes());
+        let span_nan = super::StridedRecordSpan {
+            packed_rows: &bad_nan,
+            row_stride,
+            scale_offset,
+            code_offset,
+            rows,
+        };
+        let mut acc_nan =
+            super::ValueGroupAccumulator::<G>::new(4, centroids).ok_or("v4 nan acc")?;
+        assert!(!acc_nan.accumulate_strided_record_spans(&[span_nan], w_refs));
+        assert!(acc_nan.finish().iter().all(Option::is_none));
+
+        // Case 2: +Inf inline scale in tail row 8.
+        let mut bad_inf = good_buf;
+        bad_inf[8 * row_stride + scale_offset..8 * row_stride + scale_offset + 4]
+            .copy_from_slice(&f32::INFINITY.to_le_bytes());
+        let span_inf = super::StridedRecordSpan {
+            packed_rows: &bad_inf,
+            row_stride,
+            scale_offset,
+            code_offset,
+            rows,
+        };
+        let mut acc_inf =
+            super::ValueGroupAccumulator::<G>::new(4, centroids).ok_or("v4 inf acc")?;
+        assert!(!acc_inf.accumulate_strided_record_spans(&[span_inf], w_refs));
+        assert!(acc_inf.finish().iter().all(Option::is_none));
+
+        // Case 3: finite scale and score whose product overflows f32.
+        let mut max_buf = vec![0_u8; rows * row_stride];
+        for r in 0..rows {
+            let s = if r == 7 { f32::MAX } else { 1.0 };
+            max_buf[r * row_stride + scale_offset..r * row_stride + scale_offset + 4]
+                .copy_from_slice(&s.to_le_bytes());
+        }
+        let overflow_w = vec![vec![2.0_f32; rows]; G];
+        let ov_refs: [&[f32]; G] = std::array::from_fn(|head| overflow_w[head].as_slice());
+        let span_ov = super::StridedRecordSpan {
+            packed_rows: &max_buf,
+            row_stride,
+            scale_offset,
+            code_offset,
+            rows,
+        };
+        let mut acc_ov =
+            super::ValueGroupAccumulator::<G>::new(4, centroids).ok_or("v4 overflow acc")?;
+        assert!(!acc_ov.accumulate_strided_record_spans(&[span_ov], ov_refs));
+        assert!(acc_ov.finish().iter().all(Option::is_none));
+        Ok(())
+    }
+
+    #[test]
+    fn kv_quant_v4_four_row_unrolled_grouped_matches_portable_zero_ulp_and_poisons_corrupt()
+    -> Result<(), &'static str> {
+        let centroids = codebook();
+        for rows in [1_usize, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 16, 17, 63, 64, 65] {
+            verify_v4_quad_unrolled_group::<1>(&centroids, rows)?;
+            verify_v4_quad_unrolled_group::<2>(&centroids, rows)?;
+            verify_v4_quad_unrolled_group::<4>(&centroids, rows)?;
+            verify_v4_quad_unrolled_group::<6>(&centroids, rows)?;
+            verify_v4_quad_unrolled_group::<8>(&centroids, rows)?;
+        }
+        verify_v4_quad_corrupt_poisoning::<1>(&centroids)?;
+        verify_v4_quad_corrupt_poisoning::<4>(&centroids)?;
+        verify_v4_quad_corrupt_poisoning::<6>(&centroids)?;
+        verify_v4_quad_corrupt_poisoning::<8>(&centroids)?;
         Ok(())
     }
 }

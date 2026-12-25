@@ -480,6 +480,118 @@ fn init_chunk_top_k_heap<const VALIDATE: bool>(
     Ok(adjustment_index)
 }
 
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+fn scan_top_k_tail_neon<const VALIDATE: bool>(
+    neon: Neon,
+    tail: &[f32],
+    base_token: usize,
+    keep: usize,
+    heap: &mut Vec<Candidate>,
+) -> Result<()> {
+    let mut cutoff = f32x4::splat(neon, heap[0].logit);
+    let (blocks, remainder) = tail.as_chunks::<16>();
+    for (block_index, block) in blocks.iter().enumerate() {
+        let v0 = f32x4::from_slice(neon, &block[0..4]);
+        let v1 = f32x4::from_slice(neon, &block[4..8]);
+        let v2 = f32x4::from_slice(neon, &block[8..12]);
+        let v3 = f32x4::from_slice(neon, &block[12..16]);
+        let m0 = v0.simd_gt(cutoff);
+        let m1 = v1.simd_gt(cutoff);
+        let m2 = v2.simd_gt(cutoff);
+        let m3 = v3.simd_gt(cutoff);
+        let mut hit = m0.to_bitmask()
+            | (m1.to_bitmask() << 4)
+            | (m2.to_bitmask() << 8)
+            | (m3.to_bitmask() << 12);
+        let bad = if VALIDATE {
+            u64::from(
+                !((v0.is_finite() & v1.is_finite()) & (v2.is_finite() & v3.is_finite())).all_true(),
+            )
+        } else {
+            0
+        };
+        if (hit | bad) == 0 {
+            continue;
+        }
+        if VALIDATE && bad != 0 {
+            heap.clear();
+            return Err(invalid(
+                "Swift sampling requires the complete finite pinned vocabulary",
+            ));
+        }
+        let block_base = base_token + block_index * 16;
+        let mut root_changed = false;
+        while hit != 0 {
+            let offset = usize::try_from(hit.trailing_zeros())?;
+            hit &= hit - 1;
+            let logit = block[offset];
+            if logit > heap[0].logit {
+                let value = Candidate {
+                    id: i32::try_from(block_base + offset)?,
+                    logit,
+                    probability: 0.0,
+                };
+                adjust_heap(heap, 0, keep, value);
+                root_changed = true;
+            }
+        }
+        if root_changed {
+            cutoff = f32x4::splat(neon, heap[0].logit);
+        }
+    }
+    let tail_base = base_token + blocks.len() * 16;
+    for (offset, &logit) in remainder.iter().enumerate() {
+        if VALIDATE && !logit.is_finite() {
+            heap.clear();
+            return Err(invalid(
+                "Swift sampling requires the complete finite pinned vocabulary",
+            ));
+        }
+        if logit > heap[0].logit {
+            let value = Candidate {
+                id: i32::try_from(tail_base + offset)?,
+                logit,
+                probability: 0.0,
+            };
+            adjust_heap(heap, 0, keep, value);
+        }
+    }
+    Ok(())
+}
+
+fn select_top_k_unadjusted<const VALIDATE: bool>(
+    logits: &[f32],
+    keep: usize,
+    backing: &mut Vec<Candidate>,
+) -> Result<()> {
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    if let Some(neon) = fearless_simd::Level::baseline().as_neon() {
+        let _ = init_chunk_top_k_heap::<VALIDATE>(logits, 0, keep, &[], backing)?;
+        make_top_k_heap(backing);
+        scan_top_k_tail_neon::<VALIDATE>(neon, &logits[keep..], keep, keep, backing)?;
+        sort_top_k_heap(backing);
+        return Ok(());
+    }
+
+    if VALIDATE {
+        top_k_logits(logits, keep, backing)
+    } else {
+        top_k_finite_logits(FiniteLogits::from_validated(logits)?, keep, backing)
+    }
+}
+
 fn scan_top_k_chunk<const VALIDATE: bool>(
     chunk_logits: &[f32],
     base_token: usize,
@@ -504,6 +616,29 @@ fn scan_top_k_chunk<const VALIDATE: bool>(
         return Ok(());
     }
     make_top_k_heap(&mut state.heap);
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    if chunk_adjusted.is_empty()
+        && let Some(neon) = fearless_simd::Level::baseline().as_neon()
+    {
+        scan_top_k_tail_neon::<VALIDATE>(
+            neon,
+            &chunk_logits[keep..],
+            base_token + keep,
+            keep,
+            &mut state.heap,
+        )?;
+        state.heap_min = state.heap[0].logit;
+        if sort_by_id {
+            state.heap.sort_unstable_by_key(|candidate| candidate.id);
+        }
+        return Ok(());
+    }
     let (blocks, remainder) = chunk_logits[keep..].as_chunks::<64>();
     for (block_index, block) in blocks.iter().enumerate() {
         let global_base = base_token + keep + block_index * 64;
@@ -582,11 +717,7 @@ fn select_top_k_with_parallelism<const VALIDATE: bool>(
     let workers = parallelism.workers().min(MAX_ROW_WORKERS);
     if workers <= 1 || logits.len() < PARALLEL_SCAN_MIN_LOGITS {
         return if adjusted.is_empty() {
-            if VALIDATE {
-                top_k_logits(logits, keep, backing)
-            } else {
-                top_k_finite_logits(FiniteLogits::from_validated(logits)?, keep, backing)
-            }
+            select_top_k_unadjusted::<VALIDATE>(logits, keep, backing)
         } else {
             top_k_adjusted_logits::<VALIDATE>(logits, keep, adjusted, backing)
         };
@@ -594,7 +725,11 @@ fn select_top_k_with_parallelism<const VALIDATE: bool>(
     let chunk_len = logits.len().div_ceil(workers).div_ceil(64) * 64;
     let chunk_count = logits.len().div_ceil(chunk_len);
     if chunk_count <= 1 {
-        return top_k_adjusted_logits::<VALIDATE>(logits, keep, adjusted, backing);
+        return if adjusted.is_empty() {
+            select_top_k_unadjusted::<VALIDATE>(logits, keep, backing)
+        } else {
+            top_k_adjusted_logits::<VALIDATE>(logits, keep, adjusted, backing)
+        };
     }
     let dispatch_result =
         parallelism.update_chunks(&mut states[..chunk_count], 1, |chunk_idx, slot| {
@@ -644,7 +779,11 @@ fn select_top_k_with_parallelism<const VALIDATE: bool>(
             pair[0].logit.partial_cmp(&pair[1].logit) == Some(std::cmp::Ordering::Equal)
         });
         if has_internal_tie || max_evicted >= final_cutoff {
-            return top_k_adjusted_logits::<VALIDATE>(logits, keep, adjusted, backing);
+            return if adjusted.is_empty() {
+                select_top_k_unadjusted::<VALIDATE>(logits, keep, backing)
+            } else {
+                top_k_adjusted_logits::<VALIDATE>(logits, keep, adjusted, backing)
+            };
         }
     }
     Ok(())
@@ -2803,5 +2942,132 @@ mod tests {
         }
 
         assert_parallel_nonfinite_rejection(&mut mixed, &policies)
+    }
+
+    #[test]
+    fn neon_top_k_16_wide_matches_scalar_ties_subnormals_and_rejects_every_lane()
+    -> crate::Result<()> {
+        let mut got_checked = Vec::new();
+        let mut got_finite = Vec::new();
+        for keep in [1_usize, 2, 20, 64, 128] {
+            for tail in 0_usize..16 {
+                let len = keep + 32 + tail;
+                for pattern in 0_usize..6 {
+                    let mut logits: Vec<f32> = (0..len)
+                        .map(|index| {
+                            let val = f32::from(u16::try_from(index).unwrap_or(0));
+                            match pattern {
+                                0 => {
+                                    if index.is_multiple_of(2) {
+                                        0.0
+                                    } else {
+                                        -0.0
+                                    }
+                                }
+                                1 => -val - 1.0,
+                                2 => f32::from_bits(u32::try_from((index % 17) + 1).unwrap_or(1)),
+                                3 => -f32::from_bits(u32::try_from((index % 17) + 1).unwrap_or(1)),
+                                4 => {
+                                    if index % 16 == 15 {
+                                        f32::MAX
+                                    } else {
+                                        f32::MIN
+                                    }
+                                }
+                                _ => val.mul_add(0.25, -10.0),
+                            }
+                        })
+                        .collect();
+                    // Also spike every lane offset inside the first 16-wide block.
+                    if pattern == 1 {
+                        logits[keep + (tail % 16)] = 100.0;
+                    }
+                    let backing = logits
+                        .iter()
+                        .enumerate()
+                        .map(|(index, &logit)| {
+                            Ok(Candidate {
+                                id: i32::try_from(index)?,
+                                logit,
+                                probability: 0.0,
+                            })
+                        })
+                        .collect::<crate::Result<Vec<_>>>()?;
+                    let mut reference = Candidates::new(backing, -1, false)?;
+                    State::new(Config::TopK(i32::try_from(keep)?))?.apply(&mut reference)?;
+
+                    super::select_top_k_unadjusted::<true>(&logits, keep, &mut got_checked)?;
+                    super::select_top_k_unadjusted::<false>(&logits, keep, &mut got_finite)?;
+                    assert_eq!(got_checked.len(), keep);
+                    assert_eq!(got_finite.len(), keep);
+                    for (expected, (c, f)) in reference
+                        .data()
+                        .iter()
+                        .zip(got_checked.iter().zip(&got_finite))
+                    {
+                        assert_eq!(c.id, expected.id);
+                        assert_eq!(c.logit.to_bits(), expected.logit.to_bits());
+                        assert_eq!(c.probability.to_bits(), expected.probability.to_bits());
+                        assert_eq!(f.id, expected.id);
+                        assert_eq!(f.logit.to_bits(), expected.logit.to_bits());
+                        assert_eq!(f.probability.to_bits(), expected.probability.to_bits());
+                    }
+                }
+            }
+        }
+
+        // Inject NaN, +Inf, and -Inf at every lane offset 0..16 (and with a concurrent spike).
+        let keep = SwiftSampler::TOP_K;
+        let mut logits = vec![-1.0_f32; keep + 32 + 15];
+        let mut backing = Vec::new();
+        super::select_top_k_unadjusted::<true>(&logits, keep, &mut backing)?;
+        let ptr = backing.as_ptr();
+        let cap = backing.capacity();
+
+        for lane in 0_usize..16 {
+            let spike_lane = (lane + 7) % 16;
+            for base in [keep, keep + 16] {
+                logits[base + spike_lane] = 50.0;
+                for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    logits[base + lane] = bad;
+                    assert!(
+                        super::select_top_k_unadjusted::<true>(&logits, keep, &mut backing)
+                            .is_err()
+                    );
+                    assert_eq!(backing.len(), 0);
+                    assert_eq!(backing.as_ptr(), ptr);
+                    assert_eq!(backing.capacity(), cap);
+                    logits[base + lane] = -1.0;
+                }
+                logits[base + spike_lane] = -1.0;
+            }
+        }
+        // Remainder positions beyond the 16-wide SIMD blocks.
+        for idx in (keep + 32)..logits.len() {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                logits[idx] = bad;
+                assert!(
+                    super::select_top_k_unadjusted::<true>(&logits, keep, &mut backing).is_err()
+                );
+                assert_eq!(backing.len(), 0);
+                assert_eq!(backing.as_ptr(), ptr);
+                assert_eq!(backing.capacity(), cap);
+                logits[idx] = -1.0;
+            }
+        }
+        // Full 248,320-token finite + checked parity check against scalar reference.
+        let mut full_logits = mixed_vocab_logits(SwiftSampler::VOCABULARY);
+        full_logits[keep + 5] = f32::from_bits(1);
+        let mut full_scalar = Vec::new();
+        top_k_logits(&full_logits, keep, &mut full_scalar)?;
+        super::select_top_k_unadjusted::<true>(&full_logits, keep, &mut backing)?;
+        super::select_top_k_unadjusted::<false>(&full_logits, keep, &mut got_finite)?;
+        for (expected, (c, f)) in full_scalar.iter().zip(backing.iter().zip(&got_finite)) {
+            assert_eq!(c.id, expected.id);
+            assert_eq!(c.logit.to_bits(), expected.logit.to_bits());
+            assert_eq!(f.id, expected.id);
+            assert_eq!(f.logit.to_bits(), expected.logit.to_bits());
+        }
+        Ok(())
     }
 }

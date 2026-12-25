@@ -28,11 +28,17 @@ use bonsai_ternary::Q8KBlock;
 use hexagon_native_rpc::{
     CompletionPollPolicy, HMX_Q2_VTCM_REQUEST_BYTES, HtpAbiVersion, HtpArchProfile,
     MmapRetryPolicy, NATIVE_Q2_MAX_ARENA_WEIGHT_BYTES, NATIVE_Q2_MAX_COLUMNS, NATIVE_Q2_MAX_ROWS,
-    NATIVE_Q2_MAX_WEIGHT_ARENAS, NATIVE_Q2_VTCM_REQUEST_BYTES, NativeQ2ProjectionLimits,
-    NativeQ2Submitter, NativeQ2WeightHandle, is_supported_htp_architecture,
+    NATIVE_Q2_MAX_WEIGHT_ARENAS, NATIVE_Q2_MAX_WORKING_BYTES, NATIVE_Q2_VTCM_REQUEST_BYTES,
+    NativeQ2ProjectionLimits, NativeQ2Submitter, NativeQ2WeightHandle,
+    is_supported_htp_architecture,
+    native_q2_prefill::{PrefillBufferDesc, PrefillWeightRef},
 };
 
 use crate::guarded::{finite, scale, try_filled_vec};
+use crate::native_q2_prefill::{
+    ResidentTileDispatch, ResidentTileStep, dispatch_resident_tile_packets,
+    plan_resident_tile_n_gt_1,
+};
 use crate::{HmxResidencyStatistics, ProjectionStatistics, Result, invalid};
 
 #[inline]
@@ -565,6 +571,10 @@ pub struct NativeQ2Executor<S = &'static mut dyn NativeQ2Submitter> {
     allowed_addr_range: (usize, usize),
     scratch_weights: Vec<u8>,
     ffn_up_hadamard_signs: Option<Vec<f32>>,
+    tiled_n_gt_1_prefill: bool,
+    n_gt_1_packets_submitted: u64,
+    n_gt_1_tokens_processed: u64,
+    n_gt_1_fallback_tokens: u64,
 }
 
 impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
@@ -598,6 +608,10 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             allowed_addr_range: (0, 0),
             scratch_weights: Vec::new(),
             ffn_up_hadamard_signs: None,
+            tiled_n_gt_1_prefill: false,
+            n_gt_1_packets_submitted: 0,
+            n_gt_1_tokens_processed: 0,
+            n_gt_1_fallback_tokens: 0,
         }
     }
 
@@ -751,6 +765,47 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
     #[must_use]
     pub const fn is_faulted(&self) -> bool {
         self.failed
+    }
+
+    /// Opt in to tiled multi-token (`N ∈ {2, 4, 8, 16, 32}`) prefill planning
+    /// and packet materialization over resident `HTP_TYPE_Q2_0` weights.
+    ///
+    /// Defaults to `false` until signed `N > 1` hardware qualification passes.
+    /// When enabled, single-token tails, `V2Hexagon20` ABI, DMA32/VTCM limits,
+    /// and working-buffer bounds fall back cleanly to `N = 1`.
+    ///
+    /// Materialized signed-V1 packets validate layout and descriptors in exact
+    /// plan order; token execution currently dispatches through
+    /// `NativeQ2Submitter`'s resident packet submission path until raw packet
+    /// handoff is added to `NativeQ2Submitter`.
+    #[must_use]
+    pub const fn with_tiled_n_gt_1_prefill(mut self, enabled: bool) -> Self {
+        self.tiled_n_gt_1_prefill = enabled;
+        self
+    }
+
+    /// Whether opt-in tiled `N > 1` prefill planning is enabled.
+    #[must_use]
+    pub const fn tiled_n_gt_1_prefill(&self) -> bool {
+        self.tiled_n_gt_1_prefill
+    }
+
+    /// Total `N > 1` tiled prefill packets built and submitted.
+    #[must_use]
+    pub const fn n_gt_1_packets_submitted(&self) -> u64 {
+        self.n_gt_1_packets_submitted
+    }
+
+    /// Total tokens processed through `N > 1` tiled prefill packets.
+    #[must_use]
+    pub const fn n_gt_1_tokens_processed(&self) -> u64 {
+        self.n_gt_1_tokens_processed
+    }
+
+    /// Total tokens routed from `N > 1` tiled prefill back to `N = 1`.
+    #[must_use]
+    pub const fn n_gt_1_fallback_tokens(&self) -> u64 {
+        self.n_gt_1_fallback_tokens
     }
 
     fn payload_bytes(&self, columns: usize, rows: usize) -> Option<usize> {
@@ -1670,6 +1725,23 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                 output.resize(rows, f32::NAN);
             }
         }
+        if self.tiled_n_gt_1_prefill {
+            return self.project_f32_tokens_tiled_n_gt_1(
+                resident_index,
+                (columns, rows),
+                activations,
+                outputs,
+            );
+        }
+        self.dispatch_resident_token_chunks(resident_index, activations, outputs)
+    }
+
+    fn dispatch_resident_token_chunks(
+        &mut self,
+        resident_index: usize,
+        activations: &[Vec<f32>],
+        outputs: &mut [Vec<f32>],
+    ) -> Result<()> {
         let cache = self
             .residency
             .as_ref()
@@ -1711,6 +1783,215 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                 .projections_completed
                 .saturating_add(chunk_u64);
         }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep N>1 tiled prefill planning, signed-V1 packet materialization, resident dispatch, fallback accounting and telemetry together"
+    )]
+    fn project_f32_tokens_tiled_n_gt_1(
+        &mut self,
+        resident_index: usize,
+        (columns, rows): (usize, usize),
+        activations: &[Vec<f32>],
+        outputs: &mut [Vec<f32>],
+    ) -> Result<()> {
+        let profile = match self.submitter.htp_architecture() {
+            81 => Some(HtpArchProfile::v81()),
+            73 => Some(HtpArchProfile::v73_default()),
+            _ => None,
+        };
+        let Some(profile) = profile else {
+            self.n_gt_1_fallback_tokens = self
+                .n_gt_1_fallback_tokens
+                .saturating_add(u64::try_from(activations.len())?);
+            return self.dispatch_resident_token_chunks(resident_index, activations, outputs);
+        };
+        let (arena_index, packed_bytes) = {
+            let cache = self
+                .residency
+                .as_ref()
+                .ok_or_else(|| invalid("native Q2 resident cache is unavailable"))?;
+            let handle = &cache.handles[cache.projections[resident_index].first_handle];
+            (handle.arena_index(), handle.packed_bytes())
+        };
+        let payload_cap = self
+            .maximum_owned_payload_bytes
+            .min(NATIVE_Q2_MAX_WORKING_BYTES);
+        let primary_reserve = if arena_index == 0 {
+            packed_bytes.next_multiple_of(128)
+        } else {
+            0
+        };
+        let max_working_bytes = payload_cap.saturating_sub(primary_reserve);
+        let plan = plan_resident_tile_n_gt_1(
+            self.abi_version,
+            profile,
+            columns,
+            rows,
+            activations.len(),
+            max_working_bytes,
+        );
+        if plan.multi_token_op_count() == 0 {
+            self.n_gt_1_fallback_tokens = self
+                .n_gt_1_fallback_tokens
+                .saturating_add(u64::try_from(activations.len())?);
+            return self.dispatch_resident_token_chunks(resident_index, activations, outputs);
+        }
+        let max_step_working = plan
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                ResidentTileStep::MultiToken { layout, .. } => Some(layout.working_bytes),
+                ResidentTileStep::SingleTokenFallback { .. } => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let arena_start = max_step_working.next_multiple_of(128);
+        let packet_buffer_len = arena_start
+            .checked_add(if arena_index == 0 { packed_bytes } else { 0 })
+            .ok_or_else(|| invalid("native Q2 prefill packet buffer overflow"))?;
+        let mut packet_buffer = Vec::new();
+        packet_buffer
+            .try_reserve_exact(packet_buffer_len)
+            .map_err(|_| invalid("native Q2 prefill packet buffer allocation failed"))?;
+        packet_buffer.resize(packet_buffer_len, 0_u8);
+        let flat_elems = columns
+            .checked_mul(activations.len())
+            .ok_or_else(|| invalid("native Q2 prefill activation extent overflow"))?;
+        let mut flat_activations = Vec::new();
+        flat_activations
+            .try_reserve_exact(flat_elems)
+            .map_err(|_| invalid("native Q2 prefill activation buffer allocation failed"))?;
+        for activation in activations {
+            flat_activations.extend_from_slice(activation);
+        }
+        let extra_count = usize::from(arena_index);
+        let mut extra_arenas = Vec::new();
+        extra_arenas
+            .try_reserve_exact(extra_count)
+            .map_err(|_| invalid("native Q2 prefill arena descriptor allocation failed"))?;
+        for idx in 0..extra_count {
+            let offset = u64::try_from(idx)?
+                .checked_mul(0x2000_0000)
+                .ok_or_else(|| invalid("native Q2 prefill arena base overflow"))?;
+            let base = 0x0040_0000_u64
+                .checked_add(offset)
+                .ok_or_else(|| invalid("native Q2 prefill arena base overflow"))?;
+            let fd = u32::try_from(idx.saturating_add(2))?;
+            extra_arenas.push(PrefillBufferDesc {
+                base,
+                size: packed_bytes,
+                fd,
+            });
+        }
+        let primary = PrefillBufferDesc {
+            base: 0x0020_0000,
+            size: packet_buffer_len,
+            fd: 1,
+        };
+        let weight = PrefillWeightRef {
+            arena_index,
+            offset: 0,
+            columns,
+            rows,
+            packed_bytes,
+        };
+        let abi = self.abi_version;
+        let submitter = &mut self.submitter;
+        let statistics = &mut self.statistics;
+        let queue_writes_attempted = &mut self.queue_writes_attempted;
+        let queue_writes_completed = &mut self.queue_writes_completed;
+        let n_gt_1_packets_submitted = &mut self.n_gt_1_packets_submitted;
+        let n_gt_1_tokens_processed = &mut self.n_gt_1_tokens_processed;
+        let n_gt_1_fallback_tokens = &mut self.n_gt_1_fallback_tokens;
+        let cache = self
+            .residency
+            .as_ref()
+            .ok_or_else(|| invalid("native Q2 resident cache is unavailable"))?;
+        let handle = &cache.handles[cache.projections[resident_index].first_handle];
+        let batch_limit = resident_batch_limit(submitter.maximum_resident_token_batch());
+        let submit_span = |start: usize,
+                           tokens: usize,
+                           submitter: &mut S,
+                           statistics: &mut ProjectionStatistics,
+                           queue_writes_attempted: &mut u64,
+                           queue_writes_completed: &mut u64,
+                           outputs: &mut [Vec<f32>]|
+         -> Result<()> {
+            let mut rem_act = &activations[start..start + tokens];
+            let mut rem_out = &mut outputs[start..start + tokens];
+            while !rem_act.is_empty() {
+                let chunk_len = packet_size(batch_limit, rem_act.len());
+                let (act_chunk, next_act) = rem_act.split_at(chunk_len);
+                let (out_chunk, next_out) = rem_out.split_at_mut(chunk_len);
+                rem_act = next_act;
+                rem_out = next_out;
+                let chunk_u64 = u64::try_from(chunk_len)?;
+                statistics.operations_attempted =
+                    statistics.operations_attempted.saturating_add(chunk_u64);
+                *queue_writes_attempted = queue_writes_attempted.saturating_add(1);
+                let mut slots = <[&mut [f32]; 10]>::default();
+                for (slot, output) in slots.iter_mut().zip(out_chunk) {
+                    *slot = output;
+                }
+                submit_token_packet(
+                    submitter,
+                    [handle],
+                    act_chunk,
+                    0,
+                    &mut slots[..chunk_len],
+                )?;
+                statistics.operations_completed =
+                    statistics.operations_completed.saturating_add(chunk_u64);
+                *queue_writes_completed = queue_writes_completed.saturating_add(1);
+                statistics.projections_completed =
+                    statistics.projections_completed.saturating_add(chunk_u64);
+            }
+            Ok(())
+        };
+        dispatch_resident_tile_packets(
+            abi,
+            profile,
+            &plan,
+            &mut packet_buffer,
+            primary,
+            arena_start,
+            &extra_arenas,
+            weight,
+            &flat_activations,
+            |event| match event {
+                ResidentTileDispatch::Packet(packet, _) => {
+                    submit_span(
+                        packet.start_token,
+                        packet.tokens,
+                        submitter,
+                        statistics,
+                        queue_writes_attempted,
+                        queue_writes_completed,
+                        outputs,
+                    )?;
+                    *n_gt_1_packets_submitted = n_gt_1_packets_submitted.saturating_add(1);
+                    *n_gt_1_tokens_processed =
+                        n_gt_1_tokens_processed.saturating_add(u64::try_from(packet.tokens)?);
+                    Ok(())
+                }
+                ResidentTileDispatch::Fallback { token, .. } => {
+                    submit_span(
+                        token,
+                        1,
+                        submitter,
+                        statistics,
+                        queue_writes_attempted,
+                        queue_writes_completed,
+                        outputs,
+                    )?;
+                    *n_gt_1_fallback_tokens = n_gt_1_fallback_tokens.saturating_add(1);
+                    Ok(())
+                }
+            },
+        )?;
         Ok(())
     }
 
@@ -9702,6 +9983,281 @@ mod tests {
         );
         // Reject changing signs after staging.
         assert!(exec.set_ffn_up_hadamard_signs(None).is_err());
+        Ok(())
+    }
+
+    struct TiledPrefillMockSubmitter {
+        registry: hexagon_native_rpc::NativeQ2WeightRegistry,
+        arch: u32,
+        calls: usize,
+        fail_on_call: Option<usize>,
+        seen_first_lanes: Vec<f32>,
+    }
+
+    impl TiledPrefillMockSubmitter {
+        fn new(capacity: usize, arch: u32) -> Result<Self> {
+            let registry = hexagon_native_rpc::NativeQ2WeightRegistry::new(capacity)
+                .map_err(|_| invalid("failed to create mock registry"))?;
+            Ok(Self {
+                registry,
+                arch,
+                calls: 0,
+                fail_on_call: None,
+                seen_first_lanes: Vec::new(),
+            })
+        }
+    }
+
+    impl NativeQ2Submitter for TiledPrefillMockSubmitter {
+        fn set_abi_version(
+            &mut self,
+            _abi_version: HtpAbiVersion,
+        ) -> std::result::Result<(), hexagon_native_rpc::Error> {
+            Ok(())
+        }
+
+        fn htp_architecture(&self) -> u32 {
+            self.arch
+        }
+
+        fn residency_capacity_bytes(&self) -> usize {
+            self.registry.remaining_bytes()
+        }
+
+        fn can_reserve_chunks(&self, chunk_byte_sizes: &[usize]) -> bool {
+            self.registry.can_reserve_chunks(chunk_byte_sizes)
+        }
+
+        fn prepare_weights(
+            &mut self,
+            columns: usize,
+            rows: usize,
+            weights: &[u8],
+        ) -> std::result::Result<Option<NativeQ2WeightHandle>, hexagon_native_rpc::Error> {
+            self.registry.prepare(columns, rows, weights)
+        }
+
+        fn submit_resident(
+            &mut self,
+            handle: &NativeQ2WeightHandle,
+            activation: &[f32],
+            output: &mut [f32],
+        ) -> std::result::Result<(), hexagon_native_rpc::Error> {
+            self.calls = self.calls.saturating_add(1);
+            if self.fail_on_call == Some(self.calls) {
+                output.fill(f32::NAN);
+                return Err(hexagon_native_rpc::Error::Contract);
+            }
+            if activation.len() != handle.columns() || output.len() != handle.rows() {
+                output.fill(f32::NAN);
+                return Err(hexagon_native_rpc::Error::Contract);
+            }
+            let marker = activation[0];
+            self.seen_first_lanes.push(marker);
+            output.fill(marker);
+            Ok(())
+        }
+
+        fn submit(
+            &mut self,
+            _columns: usize,
+            _rows: usize,
+            _weights: &[u8],
+            _activation: &[f32],
+            output: &mut [f32],
+        ) -> std::result::Result<(), hexagon_native_rpc::Error> {
+            output.fill(f32::NAN);
+            Err(hexagon_native_rpc::Error::Contract)
+        }
+    }
+
+    #[test]
+    fn tiled_n_gt_1_prefill_defaults_off_and_preserves_scalar_path() -> Result<()> {
+        let scales = [0x3c00_u16];
+        let tensor = make_ternary_pq2_tensor("blk.0.ffn_gate.weight", 256, 64, &scales);
+        let limits = NativeQ2ProjectionLimits::new(256, 64, 64, Duration::from_secs(4))
+            .map_err(|_| invalid("limits"))?
+            .with_resident_weights(64 * 1024)
+            .map_err(|_| invalid("residency"))?;
+        let mut exec = NativeQ2Executor::new(
+            TiledPrefillMockSubmitter::new(64 * 1024, 81)?,
+            limits,
+            1024 * 1024,
+        )
+        .with_resident_weights(4096)?;
+        assert!(!exec.tiled_n_gt_1_prefill());
+        let activations: Vec<Vec<f32>> = (0..6_u16)
+            .map(|tok| vec![f32::from(tok) + 1.0; 256])
+            .collect();
+        let mut outputs = vec![Vec::new(); 6];
+        Pq2ProjectionExecutor::project_f32_tokens(
+            &mut exec,
+            &tensor,
+            &activations,
+            true,
+            &mut outputs,
+        )?;
+        assert_eq!(exec.n_gt_1_packets_submitted(), 0);
+        assert_eq!(exec.n_gt_1_tokens_processed(), 0);
+        assert_eq!(exec.n_gt_1_fallback_tokens(), 0);
+        assert_eq!(exec.statistics().projections_completed, 6);
+        for (tok, out) in outputs.iter().enumerate() {
+            assert_eq!(out.len(), 64);
+            let expected = f32::from(u16::try_from(tok).unwrap_or(0)) + 1.0;
+            assert!((out[0] - expected).abs() < 1e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_n_gt_1_prefill_dispatches_greedy_batches_and_tail_fallback() -> Result<()> {
+        let scales = [0x3c00_u16];
+        let tensor = make_ternary_pq2_tensor("blk.0.ffn_gate.weight", 256, 64, &scales);
+        let limits = NativeQ2ProjectionLimits::new(256, 64, 128, Duration::from_secs(4))
+            .map_err(|_| invalid("limits"))?
+            .with_resident_weights(64 * 1024)
+            .map_err(|_| invalid("residency"))?;
+        let mut exec = NativeQ2Executor::new(
+            TiledPrefillMockSubmitter::new(64 * 1024, 81)?,
+            limits,
+            1024 * 1024,
+        )
+        .with_resident_weights(4096)?
+        .with_tiled_n_gt_1_prefill(true);
+        assert!(exec.tiled_n_gt_1_prefill());
+        let activations: Vec<Vec<f32>> = (0..35_u16)
+            .map(|tok| vec![f32::from(tok) + 0.5; 256])
+            .collect();
+        let mut outputs = vec![Vec::new(); 35];
+        Pq2ProjectionExecutor::project_f32_tokens(
+            &mut exec,
+            &tensor,
+            &activations,
+            true,
+            &mut outputs,
+        )?;
+        // 35 tokens decompose into 32 + 2 + 1 (SingleTokenTail).
+        assert_eq!(exec.n_gt_1_packets_submitted(), 2);
+        assert_eq!(exec.n_gt_1_tokens_processed(), 34);
+        assert_eq!(exec.n_gt_1_fallback_tokens(), 1);
+        assert_eq!(exec.statistics().projections_completed, 35);
+        assert_eq!(exec.submitter.seen_first_lanes.len(), 35);
+        for (tok, out) in outputs.iter().enumerate() {
+            assert_eq!(out.len(), 64);
+            let expected = f32::from(u16::try_from(tok).unwrap_or(0)) + 0.5;
+            assert!((out[0] - expected).abs() < 1e-6);
+            assert!((exec.submitter.seen_first_lanes[tok] - expected).abs() < 1e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_n_gt_1_prefill_falls_back_cleanly_on_v2_abi_unknown_arch_and_tight_buffer()
+    -> Result<()> {
+        let scales = [0x3c00_u16];
+        let tensor = make_ternary_pq2_tensor("blk.0.ffn_gate.weight", 256, 64, &scales);
+        let limits = NativeQ2ProjectionLimits::new(256, 64, 64, Duration::from_secs(4))
+            .map_err(|_| invalid("limits"))?
+            .with_resident_weights(64 * 1024)
+            .map_err(|_| invalid("residency"))?;
+        let activations: Vec<Vec<f32>> = (0..4_u16)
+            .map(|tok| vec![f32::from(tok) + 2.0; 256])
+            .collect();
+
+        // V2Hexagon20 ABI falls back cleanly to N=1 for all 4 tokens.
+        let mut v2_exec = NativeQ2Executor::new(
+            TiledPrefillMockSubmitter::new(64 * 1024, 81)?,
+            limits,
+            1024 * 1024,
+        )
+        .with_resident_weights(4096)?
+        .with_abi_version(HtpAbiVersion::V2Hexagon20)?
+        .with_tiled_n_gt_1_prefill(true);
+        let mut out_v2 = vec![Vec::new(); 4];
+        Pq2ProjectionExecutor::project_f32_tokens(
+            &mut v2_exec,
+            &tensor,
+            &activations,
+            true,
+            &mut out_v2,
+        )?;
+        assert_eq!(v2_exec.n_gt_1_packets_submitted(), 0);
+        assert_eq!(v2_exec.n_gt_1_tokens_processed(), 0);
+        assert_eq!(v2_exec.n_gt_1_fallback_tokens(), 4);
+
+        // Unknown architecture falls back cleanly to N=1.
+        let mut arch_exec = NativeQ2Executor::new(
+            TiledPrefillMockSubmitter::new(64 * 1024, 68)?,
+            limits,
+            1024 * 1024,
+        )
+        .with_resident_weights(4096)?
+        .with_tiled_n_gt_1_prefill(true);
+        let mut out_arch = vec![Vec::new(); 4];
+        Pq2ProjectionExecutor::project_f32_tokens(
+            &mut arch_exec,
+            &tensor,
+            &activations,
+            true,
+            &mut out_arch,
+        )?;
+        assert_eq!(arch_exec.n_gt_1_packets_submitted(), 0);
+        assert_eq!(arch_exec.n_gt_1_fallback_tokens(), 4);
+
+        // Tight payload cap below packed weight size forces WorkingBufferExceeded fallback.
+        let mut tight_exec = NativeQ2Executor::new(
+            TiledPrefillMockSubmitter::new(64 * 1024, 81)?,
+            limits,
+            4096,
+        )
+        .with_resident_weights(4096)?
+        .with_tiled_n_gt_1_prefill(true);
+        let mut out_tight = vec![Vec::new(); 4];
+        Pq2ProjectionExecutor::project_f32_tokens(
+            &mut tight_exec,
+            &tensor,
+            &activations,
+            true,
+            &mut out_tight,
+        )?;
+        assert_eq!(tight_exec.n_gt_1_packets_submitted(), 0);
+        assert_eq!(tight_exec.n_gt_1_fallback_tokens(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_n_gt_1_prefill_fault_isolation_clears_outputs_and_latches_fault() -> Result<()> {
+        let scales = [0x3c00_u16];
+        let tensor = make_ternary_pq2_tensor("blk.0.ffn_gate.weight", 256, 64, &scales);
+        let limits = NativeQ2ProjectionLimits::new(256, 64, 128, Duration::from_secs(4))
+            .map_err(|_| invalid("limits"))?
+            .with_resident_weights(64 * 1024)
+            .map_err(|_| invalid("residency"))?;
+        let mut submitter = TiledPrefillMockSubmitter::new(64 * 1024, 81)?;
+        // First packet (32 tokens) succeeds; second packet (2 tokens) faults on call 33.
+        submitter.fail_on_call = Some(33);
+        let mut exec = NativeQ2Executor::new(submitter, limits, 1024 * 1024)
+            .with_resident_weights(4096)?
+            .with_tiled_n_gt_1_prefill(true);
+        let activations: Vec<Vec<f32>> = (0..35_u16)
+            .map(|tok| vec![f32::from(tok) + 1.0; 256])
+            .collect();
+        let mut outputs = vec![Vec::new(); 35];
+        assert!(
+            Pq2ProjectionExecutor::project_f32_tokens(
+                &mut exec,
+                &tensor,
+                &activations,
+                true,
+                &mut outputs,
+            )
+            .is_err()
+        );
+        assert!(exec.is_faulted());
+        assert!(outputs.iter().all(Vec::is_empty));
+        assert_eq!(exec.n_gt_1_packets_submitted(), 1);
+        assert_eq!(exec.n_gt_1_tokens_processed(), 32);
+        assert_eq!(exec.n_gt_1_fallback_tokens(), 0);
         Ok(())
     }
 }

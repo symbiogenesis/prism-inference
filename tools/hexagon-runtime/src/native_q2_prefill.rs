@@ -220,18 +220,33 @@ pub fn plan_resident_tile_n_gt_1(
     }
 }
 
-/// Build and dispatch each `N > 1` packet in `plan` into a reusable session buffer,
-/// invoking `on_packet` immediately after each packet is materialized and `on_fallback`
-/// for each `N = 1` fallback token.
+/// Single-callback event emitted in plan order by [`dispatch_resident_tile_packets`].
+pub enum ResidentTileDispatch<'a> {
+    /// Materialized `N > 1` packet ready for resident submission.
+    Packet(BuiltResidentTilePacket, &'a mut [u8]),
+    /// Single token routed back to `N = 1`.
+    Fallback {
+        /// Zero-based index of the fallback token.
+        token: usize,
+        /// Borrowed `K`-element `F32` activation slice for this token.
+        activation: &'a [f32],
+        /// Why this token was not batched into `N > 1`.
+        reason: PrefillFallbackReason,
+    },
+}
+
+/// Build and dispatch each step in `plan` in order through a single mutable
+/// callback, allowing callers to hold one exclusive submitter borrow for both
+/// `N > 1` packets and `N = 1` fallback tokens.
 ///
 /// # Errors
 /// Rejects activation/weight length mismatches, out-of-bounds buffers, non-finite
-/// activations, or any error returned by `on_packet` / `on_fallback`.
+/// activations, or any error returned by `on_event`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Explicitly supplies session buffers, resident weight reference, activations and dispatch callbacks"
+    reason = "Explicitly supplies session buffers, resident weight reference, activations and dispatch callback"
 )]
-pub fn build_resident_tile_packets(
+pub fn dispatch_resident_tile_packets(
     abi: HtpAbiVersion,
     profile: HtpArchProfile,
     plan: &ResidentTilePlan,
@@ -241,8 +256,7 @@ pub fn build_resident_tile_packets(
     extra_arenas: &[PrefillBufferDesc],
     weight: PrefillWeightRef,
     activations: &[f32],
-    mut on_packet: impl FnMut(BuiltResidentTilePacket, &mut [u8]) -> Result<()>,
-    mut on_fallback: impl FnMut(usize, &[f32], PrefillFallbackReason) -> Result<()>,
+    mut on_event: impl FnMut(ResidentTileDispatch<'_>) -> Result<()>,
 ) -> Result<Vec<BuiltResidentTilePacket>> {
     if weight.columns != plan.columns || weight.rows != plan.rows {
         return Err(invalid("resident tile weight dimensions mismatch plan"));
@@ -289,21 +303,70 @@ pub fn build_resident_tile_packets(
                     tokens,
                     layout,
                 };
-                on_packet(record, packet_buffer)?;
+                on_event(ResidentTileDispatch::Packet(record, packet_buffer))?;
                 built.push(record);
             }
             ResidentTileStep::SingleTokenFallback { token, reason } => {
                 let start = token
                     .checked_mul(plan.columns)
                     .ok_or_else(|| invalid("resident fallback activation offset overflow"))?;
-                let slice = activations
+                let activation = activations
                     .get(start..start + plan.columns)
                     .ok_or_else(|| invalid("resident fallback activation slice out of bounds"))?;
-                on_fallback(token, slice, reason)?;
+                on_event(ResidentTileDispatch::Fallback {
+                    token,
+                    activation,
+                    reason,
+                })?;
             }
         }
     }
     Ok(built)
+}
+
+/// Build and dispatch each `N > 1` packet in `plan` into a reusable session buffer,
+/// invoking `on_packet` immediately after each packet is materialized and `on_fallback`
+/// for each `N = 1` fallback token.
+///
+/// # Errors
+/// Rejects activation/weight length mismatches, out-of-bounds buffers, non-finite
+/// activations, or any error returned by `on_packet` / `on_fallback`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Explicitly supplies session buffers, resident weight reference, activations and dispatch callbacks"
+)]
+pub fn build_resident_tile_packets(
+    abi: HtpAbiVersion,
+    profile: HtpArchProfile,
+    plan: &ResidentTilePlan,
+    packet_buffer: &mut [u8],
+    primary: PrefillBufferDesc,
+    arena_start: usize,
+    extra_arenas: &[PrefillBufferDesc],
+    weight: PrefillWeightRef,
+    activations: &[f32],
+    mut on_packet: impl FnMut(BuiltResidentTilePacket, &mut [u8]) -> Result<()>,
+    mut on_fallback: impl FnMut(usize, &[f32], PrefillFallbackReason) -> Result<()>,
+) -> Result<Vec<BuiltResidentTilePacket>> {
+    dispatch_resident_tile_packets(
+        abi,
+        profile,
+        plan,
+        packet_buffer,
+        primary,
+        arena_start,
+        extra_arenas,
+        weight,
+        activations,
+        |event| match event {
+            ResidentTileDispatch::Packet(record, buffer) => on_packet(record, buffer),
+            ResidentTileDispatch::Fallback {
+                token,
+                activation,
+                reason,
+            } => on_fallback(token, activation, reason),
+        },
+    )
 }
 
 #[cfg(test)]

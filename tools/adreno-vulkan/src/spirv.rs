@@ -10075,6 +10075,267 @@ pub fn ptq1_q8_0_gate_up_swiglu_gemv_coalesced(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Applies SwiGLU, optional ±1 sign flip, and 1024-point in-LDS FWHT for fused decode FFN epilogues."
+)]
+fn emit_fused_swiglu_h1024_epilogue(
+    b: &mut ShaderBuilder,
+    smem: u32,
+    sign_buf: u32,
+    lid: u32,
+    blk1024: u32,
+    elem_base: u32,
+    has_signs: u32,
+    g_vals: [u32; 4],
+    u_vals: [u32; 4],
+    pinned: bool,
+) {
+    let out_elems = [0_usize, 1, 2, 3].map(|i| emit_silu_mul(b, g_vals[i], u_vals[i], pinned));
+    let swiglu_vec = b.composite_construct(b.vec4f32_t, &out_elems);
+    let val_vec_var = b.local_vec4_var();
+    b.store_var(val_vec_var, swiglu_vec);
+
+    let c0 = b.const_u32(0);
+    let c8 = b.const_u32(8);
+    let signs_active = b.u_ne(has_signs, c0);
+    let blk_vec_off = b.ushl(blk1024, c8);
+    let dst_vec_base = b.uadd(blk_vec_off, lid);
+    b.emit_if(signs_active, |b| {
+        let sign_vec = b.load_sb_vec4(sign_buf, dst_vec_base);
+        let cur_vec = b.load_var_vec4(val_vec_var);
+        let scaled_vec = b.fmul_vec4_nc(cur_vec, sign_vec);
+        b.store_var(val_vec_var, scaled_vec);
+    });
+    let final_vec = b.load_var_vec4(val_vec_var);
+    let chunk_vals = [0_u32, 1, 2, 3].map(|lane| b.composite_extract(b.f32_t, final_vec, lane));
+    emit_hadamard1024_from_contiguous_chunk_vals(b, smem, None, lid, elem_base, chunk_vals);
+}
+
+/// Emits single-pass fused `PQ2_0` × 4-plane `Q8_K` `gate + up + SwiGLU + MulSign + Hadamard(1024) + QuantQ8K_4plane`
+/// GPU decode SPIR-V 1.6 words.
+///
+/// Each workgroup (`local_size_x = 256`, 4 contiguous rows per thread) computes 1,024 `gate` and
+/// `up` projections, applies `SwiGLU`, stores the 1,024 intermediate values into `4 KiB` LDS
+/// (`[u32; 1024]`), multiplies by optional `±1` signs, runs the 10-stage in-LDS `WHT-1024`, and
+/// quantizes directly into 8 `Q8_K_4plane` (128-element) blocks ready for `ffn_down`.
+///
+/// Bindings: `0` read-only coalesced `gate_weights` (`136` `uvec4`/tile), `1` read-only coalesced
+/// `up_weights` (`136` `uvec4`/tile), `2` read-only 4-plane `Q8_K` input (`9` `uvec4`/block),
+/// `3` read-only `sign_f32` (`vec4`), `4` writable 4-plane `Q8_K` output (`u32`, `36` words/block).
+/// Push constants (`4 × u32`): `[feed_forward, blocks_per_row, norm_bits, has_signs]`.
+/// Dispatch: `(feed_forward / 1024, 1, 1)`.
+#[must_use]
+pub fn pq2_q8k_gate_up_swiglu_h1024_q8k_decode(
+    use_sdot: bool,
+    pinned: bool,
+    use_subgroup_shuffle: bool,
+) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(use_sdot, use_subgroup_shuffle, 4);
+    let push_var = push_var.unwrap_or(0);
+    let gate_buf = b.storage_buffer(0, ElemType::Uvec4, AccessMode::ReadOnly);
+    let up_buf = b.storage_buffer(1, ElemType::Uvec4, AccessMode::ReadOnly);
+    let act_in_buf = b.storage_buffer(2, ElemType::Uvec4, AccessMode::ReadOnly);
+    let sign_buf = b.storage_buffer(3, ElemType::Vec4, AccessMode::ReadOnly);
+    let act_out_buf = b.storage_buffer(4, ElemType::U32, AccessMode::ReadWrite);
+    let smem = b.workgroup_u32_array(1024);
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lid = b.load_input_component(lid_vec, 0);
+    let blk1024 = b.load_input_component(wid_vec, 0);
+
+    let feed_forward = b.load_push(push_var, 0);
+    let blocks_per_row = b.load_push(push_var, 1);
+    let norm_bits = b.load_push(push_var, 2);
+    let has_signs = b.load_push(push_var, 3);
+    let norm = b.bitcast(b.f32_t, norm_bits);
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c6 = b.const_u32(6);
+    let c63 = b.const_u32(63);
+    let c136 = b.const_u32(136);
+    let c1024 = b.const_u32(1024);
+    let f_zero = b.const_f32(0.0);
+
+    let elem_base = b.ushl(lid, c2);
+    let blk1024_base = b.umul(blk1024, c1024);
+    let row_base = b.uadd(blk1024_base, elem_base);
+    // All 4 contiguous rows (elem_base + 0..4) share one 64-row coalesced tile.
+    let rg = b.ushr(row_base, c6);
+    let lane_base = b.uand(row_base, c63);
+    let rg_tiles = b.umul(rg, blocks_per_row);
+    let rg_vec_base = b.umul(rg_tiles, c136);
+
+    let coords = std::array::from_fn::<_, 4, _>(|r| {
+        let lane_r = if r == 0 {
+            lane_base
+        } else {
+            let off_c = b.const_u32(u32::try_from(r).unwrap_or(0));
+            b.uadd(lane_base, off_c)
+        };
+        coalesced_544_lane_coords(&mut b, lane_r)
+    });
+
+    let gate_accs: [u32; 4] = std::array::from_fn(|_| b.local_f32_var());
+    let up_accs: [u32; 4] = std::array::from_fn(|_| b.local_f32_var());
+    for i in 0_usize..4 {
+        b.store_var(gate_accs[i], f_zero);
+        b.store_var(up_accs[i], f_zero);
+    }
+
+    b.emit_for_range(c0, blocks_per_row, c1, |b, blk| {
+        // Process 2 rows per call (N = 4: gate/up pair) to cap VGPR pressure while reusing act loads.
+        for pair in 0_usize..2 {
+            let i0 = pair * 2;
+            let i1 = i0 + 1;
+            let w0 = load_pq2_dual_weight_block(b, gate_buf, up_buf, rg_vec_base, &coords[i0], blk);
+            let w1 = load_pq2_dual_weight_block(b, gate_buf, up_buf, rg_vec_base, &coords[i1], blk);
+            eval_pq2_q8k_uvec4_blocks(
+                b,
+                act_in_buf,
+                c0,
+                blk,
+                [w0.gate, w0.up, w1.gate, w1.up],
+                [gate_accs[i0], up_accs[i0], gate_accs[i1], up_accs[i1]],
+                use_sdot,
+                pinned,
+            );
+        }
+    });
+
+    let g_vals = gate_accs.map(|v| b.load_var_f32(v));
+    let u_vals = up_accs.map(|v| b.load_var_f32(v));
+    emit_fused_swiglu_h1024_epilogue(
+        &mut b, smem, sign_buf, lid, blk1024, elem_base, has_signs, g_vals, u_vals, pinned,
+    );
+    emit_fused_q8k_quant_phase(
+        &mut b,
+        smem,
+        None,
+        act_out_buf,
+        lid,
+        blk1024,
+        c0,
+        feed_forward,
+        norm,
+        pinned,
+        None,
+    );
+
+    b.finish_with_local_size([HADAMARD_1024_WG_X, 1, 1])
+}
+
+/// Emits single-pass fused `PTQ1_0` × `Q8_0` `gate + up + SwiGLU + MulSign + Hadamard(1024) + QuantQ8_0`
+/// GPU decode SPIR-V 1.6 words.
+///
+/// Each workgroup (`local_size_x = 256`, 4 contiguous rows per thread) computes 1,024 `gate` and
+/// `up` projections, applies `SwiGLU`, stores the 1,024 intermediate values into `4 KiB` LDS
+/// (`[u32; 1024]`), multiplies by optional `±1` signs, runs the 10-stage in-LDS `WHT-1024`, and
+/// quantizes directly into 32 `Q8_0` (32-element) blocks ready for `ffn_down`.
+///
+/// Bindings: `0` read-only coalesced `gate_weights` (`448` `u32`/tile), `1` read-only coalesced
+/// `up_weights` (`448` `u32`/tile), `2` read-only `Q8_0` input (`3` `uvec4`/32-elem block),
+/// `3` read-only `sign_f32` (`vec4`), `4` writable `Q8_0` output (`u32`, `12` words/32-elem block).
+/// Push constants (`4 × u32`): `[feed_forward, blocks_per_row, norm_bits, has_signs]`.
+/// Dispatch: `(feed_forward / 1024, 1, 1)`.
+#[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Matches existing PTQ1_0 shader generator flags (use_sdot, pinned, native_scale, use_subgroup_shuffle)."
+)]
+pub fn ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode(
+    use_sdot: bool,
+    pinned: bool,
+    native_scale: bool,
+    use_subgroup_shuffle: bool,
+) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(use_sdot, use_subgroup_shuffle, 4);
+    let push_var = push_var.unwrap_or(0);
+    let gate_buf = b.storage_buffer(0, ElemType::U32, AccessMode::ReadOnly);
+    let up_buf = b.storage_buffer(1, ElemType::U32, AccessMode::ReadOnly);
+    let act_in_buf = b.storage_buffer(2, ElemType::Uvec4, AccessMode::ReadOnly);
+    let sign_buf = b.storage_buffer(3, ElemType::Vec4, AccessMode::ReadOnly);
+    let act_out_buf = b.storage_buffer(4, ElemType::U32, AccessMode::ReadWrite);
+    let smem = b.workgroup_u32_array(1024);
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lid = b.load_input_component(lid_vec, 0);
+    let blk1024 = b.load_input_component(wid_vec, 0);
+
+    let feed_forward = b.load_push(push_var, 0);
+    let blocks_per_row = b.load_push(push_var, 1);
+    let norm_bits = b.load_push(push_var, 2);
+    let has_signs = b.load_push(push_var, 3);
+    let norm = b.bitcast(b.f32_t, norm_bits);
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c6 = b.const_u32(6);
+    let c63 = b.const_u32(63);
+    let c448 = b.const_u32(448);
+    let c1024 = b.const_u32(1024);
+
+    let elem_base = b.ushl(lid, c2);
+    let blk1024_base = b.umul(blk1024, c1024);
+    let row_base = b.uadd(blk1024_base, elem_base);
+    let rg = b.ushr(row_base, c6);
+    let lane_base = b.uand(row_base, c63);
+    let rg_tiles = b.umul(rg, blocks_per_row);
+    let rg_base = b.umul(rg_tiles, c448);
+
+    let gate_vars: [[u32; 4]; 4] = std::array::from_fn(|_| init_ptq1_lane_vars(&mut b, pinned));
+    let up_vars: [[u32; 4]; 4] = std::array::from_fn(|_| init_ptq1_lane_vars(&mut b, pinned));
+
+    b.emit_for_range(c0, blocks_per_row, c1, |b, blk| {
+        for r in 0_usize..4 {
+            let lane_r = if r == 0 {
+                lane_base
+            } else {
+                let off_c = b.const_u32(u32::try_from(r).unwrap_or(0));
+                b.uadd(lane_base, off_c)
+            };
+            let w = load_ptq1_dual_weight_block(b, gate_buf, up_buf, rg_base, lane_r, blk);
+            eval_ptq1_q8_0_dual_uvec4_gemv_block(
+                b,
+                act_in_buf,
+                c0,
+                &w,
+                use_sdot,
+                pinned,
+                &gate_vars[r],
+                &up_vars[r],
+            );
+        }
+    });
+
+    let g_vals = gate_vars.map(|vars| finalize_ptq1_lane_vars(&mut b, &vars, pinned));
+    let u_vals = up_vars.map(|vars| finalize_ptq1_lane_vars(&mut b, &vars, pinned));
+    emit_fused_swiglu_h1024_epilogue(
+        &mut b, smem, sign_buf, lid, blk1024, elem_base, has_signs, g_vals, u_vals, pinned,
+    );
+    emit_fused_q8_0_quant_phase(
+        &mut b,
+        smem,
+        None,
+        act_out_buf,
+        lid,
+        blk1024,
+        c0,
+        feed_forward,
+        norm,
+        pinned,
+        native_scale,
+        None,
+    );
+
+    b.finish_with_local_size([HADAMARD_1024_WG_X, 1, 1])
+}
+
 /// Emits intra-workgroup 4-way Split-K fused coalesced `PTQ1_0` × `Q8_0` `gate + up + SwiGLU` GEMV (`(64, 4, 1)`).
 ///
 /// Uses `smem_acc[2 * 64 * 4]` (`2 KiB`) to reduce `gate` and `up` partial sums across `wy`, executing
@@ -23040,5 +23301,83 @@ mod tests {
         let mut invalid_mod = pq2_q8k_gemv(false, false);
         invalid_mod.extend_from_slice(&err_out);
         assert!(validate_spirv_module(&invalid_mod, None).is_err());
+    }
+
+    fn total_workgroup_bytes(words: &[u32]) -> usize {
+        use std::collections::HashMap;
+        let mut type_bytes: HashMap<u32, usize> = HashMap::new();
+        let mut const_u32: HashMap<u32, u32> = HashMap::new();
+        let mut wg_ptr_pointee: HashMap<u32, u32> = HashMap::new();
+        let mut total = 0_usize;
+        let wg_sc = spirv::StorageClass::Workgroup.word();
+        let mut offset = 5_usize;
+        while offset < words.len() {
+            let header = words[offset];
+            let wc = usize::try_from(header >> 16).unwrap_or(1).max(1);
+            if offset + wc > words.len() {
+                break;
+            }
+            let op = spirv::Op::from_u32(header & 0xFFFF);
+            let ops = &words[offset + 1..offset + wc];
+            match op {
+                Some(spirv::Op::TypeInt | spirv::Op::TypeFloat) if ops.len() >= 2 => {
+                    let bytes = usize::try_from(ops[1] / 8).unwrap_or(0);
+                    type_bytes.insert(ops[0], bytes);
+                }
+                Some(spirv::Op::TypeVector) if ops.len() >= 3 => {
+                    if let Some(&elem_b) = type_bytes.get(&ops[1]) {
+                        let count = usize::try_from(ops[2]).unwrap_or(0);
+                        type_bytes.insert(ops[0], elem_b.saturating_mul(count));
+                    }
+                }
+                Some(spirv::Op::Constant) if ops.len() >= 3 => {
+                    const_u32.insert(ops[1], ops[2]);
+                }
+                Some(spirv::Op::TypeArray) if ops.len() >= 3 => {
+                    if let (Some(&elem_b), Some(&len)) =
+                        (type_bytes.get(&ops[1]), const_u32.get(&ops[2]))
+                    {
+                        let len_us = usize::try_from(len).unwrap_or(0);
+                        type_bytes.insert(ops[0], elem_b.saturating_mul(len_us));
+                    }
+                }
+                Some(spirv::Op::TypePointer) if ops.len() >= 3 && ops[1] == wg_sc => {
+                    wg_ptr_pointee.insert(ops[0], ops[2]);
+                }
+                Some(spirv::Op::Variable) if ops.len() >= 3 && ops[2] == wg_sc => {
+                    if let Some(&pointee) = wg_ptr_pointee.get(&ops[0])
+                        && let Some(&bytes) = type_bytes.get(&pointee)
+                    {
+                        total = total.saturating_add(bytes);
+                    }
+                }
+                _ => {}
+            }
+            offset += wc;
+        }
+        total
+    }
+
+    #[test]
+    fn fused_gate_up_swiglu_h1024_decode_shaders_validate_and_fit_lds() -> Result<(), Error> {
+        for use_sdot in [false, true] {
+            for pinned in [false, true] {
+                for wave64 in [false, true] {
+                    let pq2 = pq2_q8k_gate_up_swiglu_h1024_q8k_decode(use_sdot, pinned, wave64);
+                    assert_valid_spirv_structure(&pq2, Some(use_sdot));
+                    assert_eq!(extract_local_size(&pq2)?, [256, 1, 1]);
+                    assert_eq!(total_workgroup_bytes(&pq2), 4_096);
+                    assert!(total_workgroup_bytes(&pq2) <= 32_768);
+
+                    let ptq1 =
+                        ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode(use_sdot, pinned, pinned, wave64);
+                    assert_valid_spirv_structure(&ptq1, Some(use_sdot));
+                    assert_eq!(extract_local_size(&ptq1)?, [256, 1, 1]);
+                    assert_eq!(total_workgroup_bytes(&ptq1), 4_096);
+                    assert!(total_workgroup_bytes(&ptq1) <= 32_768);
+                }
+            }
+        }
+        Ok(())
     }
 }

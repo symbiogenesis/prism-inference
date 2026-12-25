@@ -450,6 +450,10 @@ pub struct VulkanLayerPipelines {
     ptq1_q8_0_gate_up_swiglu_splitk_pinned: PipelineId,
     ptq1_q8_0_gate_up_swiglu_4tok_source: PipelineId,
     ptq1_q8_0_gate_up_swiglu_4tok_pinned: PipelineId,
+    pq2_q8k_gate_up_swiglu_h1024_q8k_decode_unpinned: PipelineId,
+    pq2_q8k_gate_up_swiglu_h1024_q8k_decode_pinned: PipelineId,
+    ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode_source: PipelineId,
+    ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode_pinned: PipelineId,
     fused_hadamard1024_q8_0_source: PipelineId,
     fused_hadamard1024_q8_0_pinned: PipelineId,
     fused_hadamard1024_q8_0_pinned_native: PipelineId,
@@ -512,7 +516,7 @@ struct PreparedLayerShaders {
     use_sdot: bool,
     use_wave64: bool,
     proj: PreparedProjectionShaders,
-    modules: [PreparedShaderSpec; 141],
+    modules: [PreparedShaderSpec; 145],
     conv1d_gdn_gates: Option<PreparedShaderSpec>,
     vocab_top_k_tiles: Option<PreparedShaderSpec>,
     shader_digests_sha256: String,
@@ -583,7 +587,7 @@ impl VulkanLayerPipelines {
         hash_bytes(&mut hasher, b"proj_bundle:")?;
         hash_bytes(&mut hasher, proj.digest_sha256.as_bytes())?;
 
-        let descriptors: [ShaderModuleDescriptor; 141] = [
+        let descriptors: [ShaderModuleDescriptor; 145] = [
             (b"attn_qk_scores", 3, 8, |_, _| spirv::attn_qk_scores()),
             (b"attn_qk_scores_f16kv", 3, 8, |_, _| {
                 spirv::attn_qk_scores_f16kv()
@@ -834,6 +838,34 @@ impl VulkanLayerPipelines {
             (b"ptq1_q8_0_gate_up_swiglu_4tok_pinned", 4, 4, |sdot, _| {
                 spirv::ptq1_q8_0_gate_up_swiglu_4tok_coalesced(sdot, true, true)
             }),
+            (
+                b"pq2_q8k_gate_up_swiglu_h1024_q8k_decode_unpinned",
+                5,
+                4,
+                |sdot, wave64| spirv::pq2_q8k_gate_up_swiglu_h1024_q8k_decode(sdot, false, wave64),
+            ),
+            (
+                b"pq2_q8k_gate_up_swiglu_h1024_q8k_decode_pinned",
+                5,
+                4,
+                |sdot, wave64| spirv::pq2_q8k_gate_up_swiglu_h1024_q8k_decode(sdot, true, wave64),
+            ),
+            (
+                b"ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode_source",
+                5,
+                4,
+                |sdot, wave64| {
+                    spirv::ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode(sdot, false, false, wave64)
+                },
+            ),
+            (
+                b"ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode_pinned",
+                5,
+                4,
+                |sdot, wave64| {
+                    spirv::ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode(sdot, true, true, wave64)
+                },
+            ),
             (b"fused_hadamard1024_q8_0_source", 3, 7, |_, wave64| {
                 spirv::fused_basis_hadamard1024_q8_0_with_subgroup(false, false, wave64)
             }),
@@ -1309,6 +1341,10 @@ impl VulkanLayerPipelines {
             ptq1_q8_0_gate_up_swiglu_splitk_pinned,
             ptq1_q8_0_gate_up_swiglu_4tok_source,
             ptq1_q8_0_gate_up_swiglu_4tok_pinned,
+            pq2_q8k_gate_up_swiglu_h1024_q8k_decode_unpinned,
+            pq2_q8k_gate_up_swiglu_h1024_q8k_decode_pinned,
+            ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode_source,
+            ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode_pinned,
             fused_hadamard1024_q8_0_source,
             fused_hadamard1024_q8_0_pinned,
             fused_hadamard1024_q8_0_pinned_native,
@@ -1371,7 +1407,7 @@ impl VulkanLayerPipelines {
             unpin_mcr0,
             unpin_mcr1,
             unpin_mcr2,
-        ]: [PipelineId; 141] = ids
+        ]: [PipelineId; 145] = ids
             .try_into()
             .map_err(|_| Error::InvalidInput("layer pipeline count mismatch".to_owned()))?;
 
@@ -1515,6 +1551,10 @@ impl VulkanLayerPipelines {
             ptq1_q8_0_gate_up_swiglu_splitk_pinned,
             ptq1_q8_0_gate_up_swiglu_4tok_source,
             ptq1_q8_0_gate_up_swiglu_4tok_pinned,
+            pq2_q8k_gate_up_swiglu_h1024_q8k_decode_unpinned,
+            pq2_q8k_gate_up_swiglu_h1024_q8k_decode_pinned,
+            ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode_source,
+            ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode_pinned,
             fused_hadamard1024_q8_0_source,
             fused_hadamard1024_q8_0_pinned,
             fused_hadamard1024_q8_0_pinned_native,
@@ -7336,6 +7376,150 @@ impl VulkanBatchedGraphExecutor {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Validates eligibility and records fused single-pass decode gate+up+SwiGLU+H1024+quant and ffn_down."
+    )]
+    fn try_record_fused_ffn_gate_up_swiglu_h1024_decode(
+        &mut self,
+        src_buf: BufferId,
+        ffn_gate: GpuMatrixWeight,
+        ffn_up: GpuMatrixWeight,
+        ffn_down: GpuMatrixWeight,
+        act_out_buf: BufferId,
+        prequantized: Option<PreQuantizedBasis>,
+    ) -> Result<bool, Error> {
+        let lora_active = self.multi_rank_scale.is_some_and(|scale| scale != 0.0)
+            && (ffn_gate.multi_rank.is_some()
+                || ffn_up.multi_rank.is_some()
+                || ffn_down.multi_rank.is_some());
+        let cols = self.geometry.feed_forward;
+        if lora_active
+            || self.transforms.block != 1024
+            || !cols.is_multiple_of(1024)
+            || !ffn_down.rotated
+            || ffn_down.grouped_ssm
+            || ffn_gate.encoding != ffn_up.encoding
+            || ffn_gate.encoding != ffn_down.encoding
+            || !matches!(
+                ffn_gate.encoding,
+                WeightEncoding::Pq2Q8k | WeightEncoding::Ptq1Q8_0
+            )
+            || ffn_gate.basis() != ffn_up.basis()
+            || ffn_gate.rows != ffn_up.rows
+            || ffn_gate.cols != ffn_up.cols
+            || ffn_gate.rows != cols
+            || ffn_down.cols != cols
+            || ffn_gate.cols == 0
+            || !ffn_gate.cols.is_multiple_of(128)
+        {
+            return Ok(false);
+        }
+        let cols_u32 = u32::try_from(cols)
+            .map_err(|_| Error::ResourceLimit("feed_forward exceeds u32".to_owned()))?;
+        let blocks_per_row = ffn_gate.cols / 128;
+        let blocks_u32 = u32::try_from(blocks_per_row)
+            .map_err(|_| Error::ResourceLimit("blocks_per_row exceed u32".to_owned()))?;
+        let blocks1024 = u32::try_from(cols / 1024)
+            .map_err(|_| Error::ResourceLimit("Hadamard1024 grid exceeds u32".to_owned()))?;
+        let (sign_buf, has_signs) = if let Some(&sb) = self.transforms.sign_buffers.get(&cols) {
+            (sb, 1_u32)
+        } else {
+            (self.scratch.dummy_state, 0_u32)
+        };
+        let act_in_buf =
+            self.prepare_fused_ffn_activation(src_buf, ffn_gate, act_out_buf, 1, prequantized)?;
+        // act_out_buf (proj_c) is strictly disjoint from act_in_buf (act_q8k/act_q8_0) and sized
+        // >= feed_forward * 4 bytes, which exceeds both Q8_K_4plane and Q8_0 activation footprints.
+        let fused_pipe = match (ffn_gate.encoding, self.resolved_pinned_arithmetic) {
+            (WeightEncoding::Pq2Q8k, true) => {
+                self.pipelines
+                    .pq2_q8k_gate_up_swiglu_h1024_q8k_decode_pinned
+            }
+            (WeightEncoding::Pq2Q8k, false) => {
+                self.pipelines
+                    .pq2_q8k_gate_up_swiglu_h1024_q8k_decode_unpinned
+            }
+            (WeightEncoding::Ptq1Q8_0, true) => {
+                self.pipelines
+                    .ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode_pinned
+            }
+            (WeightEncoding::Ptq1Q8_0, false) => {
+                self.pipelines
+                    .ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode_source
+            }
+            _ => return Ok(false),
+        };
+        self.batch_recorder.push_barrier(
+            fused_pipe,
+            &[
+                ffn_gate.span,
+                ffn_up.span,
+                BufferSpan::whole(act_in_buf),
+                BufferSpan::whole(sign_buf),
+                BufferSpan::whole(act_out_buf),
+            ],
+            &[cols_u32, blocks_u32, hadamard_norm_bits(1024), has_signs],
+            checked_grid(&self.device, [blocks1024, 1, 1])?,
+        );
+        let down_rows_u32 = u32::try_from(ffn_down.rows)
+            .map_err(|_| Error::ResourceLimit("ffn_down rows exceed u32".to_owned()))?;
+        let down_blocks = cols / 128;
+        let down_blocks_u32 = u32::try_from(down_blocks)
+            .map_err(|_| Error::ResourceLimit("ffn_down blocks exceed u32".to_owned()))?;
+        let splitk = supports_splitk_gemv(&self.device)
+            && ((down_rows_u32 <= 4096 && down_blocks >= 8)
+                || (down_rows_u32 <= 12_288 && down_blocks >= 32));
+        let (down_pipe, down_act_words) = match ffn_down.encoding {
+            WeightEncoding::Pq2Q8k => (
+                if splitk {
+                    self.pipelines
+                        .proj
+                        .select_pq2_q8k_decode_splitk(self.resolved_pinned_arithmetic, false)
+                } else {
+                    self.pipelines.proj.select_pq2_q8k(
+                        self.resolved_pinned_arithmetic,
+                        BatchTokenPath::Single,
+                        false,
+                        false,
+                    )
+                },
+                u32::try_from(down_blocks * Q8K_4PLANE_WORDS_PER_HALF).map_err(|_| {
+                    Error::ResourceLimit("ffn_down act_words exceed u32".to_owned())
+                })?,
+            ),
+            WeightEncoding::Ptq1Q8_0 => (
+                if splitk {
+                    self.pipelines
+                        .proj
+                        .select_ptq1_q8_0_decode_splitk(self.resolved_pinned_arithmetic)
+                } else {
+                    self.pipelines.proj.select_ptq1_q8_0(
+                        self.resolved_pinned_arithmetic,
+                        BatchTokenPath::Single,
+                        false,
+                    )
+                },
+                u32::try_from((cols / 32) * Q8_0_WORDS_PER_BLOCK).map_err(|_| {
+                    Error::ResourceLimit("ffn_down act_words exceed u32".to_owned())
+                })?,
+            ),
+            _ => return Ok(false),
+        };
+        let down_grid = BatchTokenPath::Single.gemm_grid_for_rows(down_rows_u32, 1, false);
+        self.batch_recorder.push_barrier(
+            down_pipe,
+            &[
+                ffn_down.span,
+                BufferSpan::whole(act_out_buf),
+                BufferSpan::whole(self.scratch.delta),
+            ],
+            &[down_rows_u32, down_blocks_u32, 1, down_act_words],
+            checked_grid(&self.device, down_grid)?,
+        );
+        Ok(true)
+    }
+
     fn record_ffn_tokens_inner(
         &mut self,
         layer_idx: usize,
@@ -7349,6 +7533,19 @@ impl VulkanBatchedGraphExecutor {
         let gate_out_buf = self.scratch.proj_a;
         let up_out_buf = self.scratch.proj_b;
         let mid_buf = self.scratch.proj_c;
+
+        if tokens == 1
+            && self.try_record_fused_ffn_gate_up_swiglu_h1024_decode(
+                self.scratch.norm,
+                ffn_gate,
+                ffn_up,
+                ffn_down,
+                mid_buf,
+                prequantized,
+            )?
+        {
+            return Ok(());
+        }
 
         if self.try_record_fused_ffn_gate_up_swiglu(
             self.scratch.norm,
@@ -13827,15 +14024,15 @@ mod tests {
         let (all_layer, _) = filter_prepared_specs(&p_base.modules, PipelineCompileProfile::all());
         let (pq2_layer, _) = filter_prepared_specs(&p_base.modules, pq2_f16);
         let (ptq1_layer, _) = filter_prepared_specs(&p_base.modules, ptq1_f16);
-        assert_eq!(all_layer.len(), 141);
+        assert_eq!(all_layer.len(), 145);
         assert!(
-            pq2_layer.len() < 105,
-            "expected lazy PQ2 layer compile < 105, got {}",
+            pq2_layer.len() < 106,
+            "expected lazy PQ2 layer compile < 106, got {}",
             pq2_layer.len()
         );
         assert!(
-            ptq1_layer.len() < 95,
-            "expected lazy PTQ1 layer compile < 95, got {}",
+            ptq1_layer.len() < 96,
+            "expected lazy PTQ1 layer compile < 96, got {}",
             ptq1_layer.len()
         );
         assert!(pq2_layer.iter().all(|&i| {
@@ -13917,8 +14114,8 @@ mod tests {
         let p_wave = VulkanLayerPipelines::prepare(false, true, baseline)?;
         let p_both = VulkanLayerPipelines::prepare(true, true, baseline)?;
 
-        assert_eq!(p_base.modules.len(), 141);
-        assert_eq!(p_both.modules.len(), 141);
+        assert_eq!(p_base.modules.len(), 145);
+        assert_eq!(p_both.modules.len(), 145);
         assert_eq!(
             p_both.shader_digests_sha256,
             VulkanLayerPipelines::prepare(true, true, baseline)?.shader_digests_sha256
@@ -13967,6 +14164,10 @@ mod tests {
             b"ptq1_q8_0_gate_up_swiglu_splitk_pinned".as_slice(),
             b"ptq1_q8_0_gate_up_swiglu_4tok_source".as_slice(),
             b"ptq1_q8_0_gate_up_swiglu_4tok_pinned".as_slice(),
+            b"pq2_q8k_gate_up_swiglu_h1024_q8k_decode_unpinned".as_slice(),
+            b"pq2_q8k_gate_up_swiglu_h1024_q8k_decode_pinned".as_slice(),
+            b"ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode_source".as_slice(),
+            b"ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode_pinned".as_slice(),
             b"add_rms_norm_hadamard1024_q8k_pinned".as_slice(),
             b"add_rms_norm_hadamard1024_q8k_unpinned".as_slice(),
             b"add_rms_norm_hadamard1024_q8_0_source".as_slice(),

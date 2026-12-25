@@ -2263,6 +2263,8 @@ impl TileOutputTarget<'_> {
     }
 }
 
+const MAX_DECODE_CB_CACHE_TOKENS: usize = 9;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 struct DecodeCbCacheKey {
     has_active_lora: bool,
@@ -2270,11 +2272,12 @@ struct DecodeCbCacheKey {
     attention: DecodeAttention,
     output_mode: LogitOutputMode,
     staged_bank: Option<usize>,
+    tile_tokens: u8,
 }
 
 #[expect(
     clippy::fn_params_excessive_bools,
-    reason = "Computes the decode command-buffer cache key from tile upload, adapter, and taper state."
+    reason = "Computes the decode command-buffer cache key from tile upload, adapter, token count, and taper state."
 )]
 const fn resolve_decode_cb_cache_key(
     attention: Option<DecodeAttention>,
@@ -2284,6 +2287,7 @@ const fn resolve_decode_cb_cache_key(
     has_active_lora: bool,
     has_active_residual: bool,
     output_mode: LogitOutputMode,
+    tile_tokens: usize,
 ) -> Option<DecodeCbCacheKey> {
     if !drain_at_tile_end || in_withdrawal_taper {
         return None;
@@ -2291,12 +2295,25 @@ const fn resolve_decode_cb_cache_key(
     let Some(attention) = attention else {
         return None;
     };
+    let tile_tokens = match tile_tokens {
+        1 => 1_u8,
+        2 => 2_u8,
+        3 => 3_u8,
+        4 => 4_u8,
+        5 => 5_u8,
+        6 => 6_u8,
+        7 => 7_u8,
+        8 => 8_u8,
+        9 => 9_u8,
+        _ => return None,
+    };
     Some(DecodeCbCacheKey {
         has_active_lora,
         has_active_residual,
         attention,
         output_mode,
         staged_bank,
+        tile_tokens,
     })
 }
 
@@ -4198,7 +4215,12 @@ impl VulkanBatchedGraphExecutor {
         self.current_tile_uses_decode_params = tokens_len == 1;
         if !self.current_tile_uses_decode_params {
             self.current_decode_params = self.scratch.decode_params;
-            return Ok(None);
+            // Pure recurrent models carry no position-dependent push constants, so multi-token
+            // speculative/MTP verification tiles (t_len = 2..=9) can safely replay cached CBs.
+            // Full-attention verify kernels bake past_len/total_seq into push constants and stay uncached.
+            return Ok((self.rope_frequency_plan.is_none()
+                && (1..=MAX_DECODE_CB_CACHE_TOKENS).contains(&tokens_len))
+            .then_some(DecodeAttention::None));
         }
         let can_flash = self.can_use_flash_gqa6();
         let params = decode_parameters(
@@ -4234,16 +4256,25 @@ impl VulkanBatchedGraphExecutor {
         prepared: &PreparedTileUpload,
         drain_at_tile_end: bool,
         output_mode: LogitOutputMode,
+        tile_tokens: usize,
     ) -> Option<DecodeCbCacheKey> {
         let step = self.active_decode_step();
+        let in_taper = step.map_or_else(
+            || self.is_in_withdrawal_taper_window(None),
+            |base| {
+                (0..tile_tokens)
+                    .any(|dt| self.is_in_withdrawal_taper_window(Some(base.saturating_add(dt))))
+            },
+        );
         resolve_decode_cb_cache_key(
             prepared.attention,
             drain_at_tile_end,
             prepared.staged_bank,
-            self.is_in_withdrawal_taper_window(step),
+            in_taper,
             self.multi_rank_scale.is_some_and(|s| s != 0.0),
             self.is_residual_steering_active_for_step(step),
             output_mode,
+            tile_tokens,
         )
     }
 
@@ -4392,7 +4423,9 @@ impl VulkanBatchedGraphExecutor {
                 Ok(())
             };
 
-            if t_len == 1 && self.is_in_withdrawal_taper_window(self.active_decode_step()) {
+            if t_len <= MAX_DECODE_CB_CACHE_TOKENS
+                && self.is_in_withdrawal_taper_window(self.active_decode_step())
+            {
                 self.invalidate_decode_cb_cache();
             }
             if chunk_count == 0 {
@@ -4416,7 +4449,7 @@ impl VulkanBatchedGraphExecutor {
                     }
                 }
             } else if let Some(cache_key) =
-                self.decode_cb_cache_key(&prepared, drain_at_tile_end, output_mode)
+                self.decode_cb_cache_key(&prepared, drain_at_tile_end, output_mode, t_len)
             {
                 let current_gen = self.device.buffer_free_generation();
                 let mut cache_hit = false;
@@ -15063,6 +15096,7 @@ mod tests {
             attention: DecodeAttention::Direct,
             output_mode: LogitOutputMode::Logits,
             staged_bank: None,
+            tile_tokens: 1,
         };
         let program = |generation| CachedDecodeProgram {
             generation,
@@ -15182,6 +15216,7 @@ mod tests {
             attention: DecodeAttention::Direct,
             output_mode: LogitOutputMode::Logits,
             staged_bank: None,
+            tile_tokens: 1,
         };
         let k_split2 = DecodeCbCacheKey {
             has_active_lora: false,
@@ -15189,6 +15224,7 @@ mod tests {
             attention: DecodeAttention::SplitK,
             output_mode: LogitOutputMode::Logits,
             staged_bank: None,
+            tile_tokens: 1,
         };
         let k_lora = DecodeCbCacheKey {
             has_active_lora: true,
@@ -15196,6 +15232,7 @@ mod tests {
             attention: DecodeAttention::Direct,
             output_mode: LogitOutputMode::Logits,
             staged_bank: None,
+            tile_tokens: 1,
         };
         assert_ne!(k_direct, k_split2);
         assert_ne!(k_direct, k_lora);
@@ -15673,6 +15710,7 @@ mod tests {
                 lora,
                 false,
                 LogitOutputMode::Logits,
+                1,
             )
         };
         assert!(key_for(false, Some(DecodeAttention::Direct), Some(0), false, false).is_none());
@@ -15715,6 +15753,121 @@ mod tests {
         cache.insert(topk_bank0, prog(4));
         assert!(take_superseded_compact_program(&mut cache, topk_bank1).is_some());
         assert!(cache.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn decode_cb_cache_key_supports_multi_token_verify_and_all_logits() -> Result<(), Error> {
+        assert!(
+            resolve_decode_cb_cache_key(
+                Some(DecodeAttention::None),
+                true,
+                None,
+                false,
+                false,
+                false,
+                LogitOutputMode::AllLogits,
+                0,
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_decode_cb_cache_key(
+                Some(DecodeAttention::None),
+                true,
+                None,
+                false,
+                false,
+                false,
+                LogitOutputMode::AllLogits,
+                10,
+            )
+            .is_none()
+        );
+
+        let mut seen = Vec::with_capacity(9);
+        for t_len in 1_usize..=MAX_DECODE_CB_CACHE_TOKENS {
+            let key = resolve_decode_cb_cache_key(
+                Some(DecodeAttention::None),
+                true,
+                None,
+                false,
+                false,
+                false,
+                LogitOutputMode::AllLogits,
+                t_len,
+            )
+            .ok_or_else(|| Error::InvalidInput(format!("missing key for t_len={t_len}")))?;
+            assert_eq!(usize::from(key.tile_tokens), t_len);
+            assert_eq!(key.output_mode, LogitOutputMode::AllLogits);
+            let single_key = resolve_decode_cb_cache_key(
+                Some(DecodeAttention::None),
+                true,
+                None,
+                false,
+                false,
+                false,
+                LogitOutputMode::Logits,
+                t_len,
+            )
+            .ok_or_else(|| Error::InvalidInput(format!("missing logits key for t_len={t_len}")))?;
+            assert_ne!(key, single_key);
+            assert!(!seen.contains(&key));
+            seen.push(key);
+        }
+
+        // Taper window, active LoRA/residual differences, and undrained tiles invalidate/separate cleanly.
+        let base = seen[3];
+        assert!(
+            resolve_decode_cb_cache_key(
+                Some(DecodeAttention::None),
+                true,
+                None,
+                true,
+                false,
+                false,
+                LogitOutputMode::AllLogits,
+                4,
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_decode_cb_cache_key(
+                Some(DecodeAttention::None),
+                false,
+                None,
+                false,
+                false,
+                false,
+                LogitOutputMode::AllLogits,
+                4,
+            )
+            .is_none()
+        );
+        let with_lora = resolve_decode_cb_cache_key(
+            Some(DecodeAttention::None),
+            true,
+            None,
+            false,
+            true,
+            false,
+            LogitOutputMode::AllLogits,
+            4,
+        )
+        .ok_or_else(|| Error::InvalidInput("missing lora verify key".to_owned()))?;
+        let with_residual = resolve_decode_cb_cache_key(
+            Some(DecodeAttention::None),
+            true,
+            None,
+            false,
+            false,
+            true,
+            LogitOutputMode::AllLogits,
+            4,
+        )
+        .ok_or_else(|| Error::InvalidInput("missing residual verify key".to_owned()))?;
+        assert_ne!(base, with_lora);
+        assert_ne!(base, with_residual);
         Ok(())
     }
 }

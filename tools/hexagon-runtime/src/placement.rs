@@ -482,6 +482,14 @@ impl<E: Pq2ProjectionExecutor + ?Sized> Pq2ProjectionExecutor for PlacedProjecti
             && self.executor.supports_f32_ffn_chain(tensors)
     }
 
+    fn ffn_up_hadamard_signs_for(&self, tensors: [&Tensor; 3]) -> Option<&[f32]> {
+        if !self.faulted && tensors.iter().all(|&tensor| self.supports_f32(tensor)) {
+            self.executor.ffn_up_hadamard_signs_for(tensors)
+        } else {
+            None
+        }
+    }
+
     fn supports_tile_tokens(&self) -> bool {
         self.executor.supports_tile_tokens()
     }
@@ -550,6 +558,51 @@ impl<E: Pq2ProjectionExecutor + ?Sized> Pq2ProjectionExecutor for PlacedProjecti
         );
         if result.is_err() {
             self.faulted = true;
+            output.clear();
+        }
+        result
+    }
+
+    fn supports_f32_ffn_chain_multi_lora(&self, tensors: [&Tensor; 3], max_rank: usize) -> bool {
+        self.f32_groups
+            && !self.faulted
+            && tensors.iter().all(|&tensor| self.supports_f32(tensor))
+            && self
+                .executor
+                .supports_f32_ffn_chain_multi_lora(tensors, max_rank)
+    }
+
+    fn project_f32_ffn_chain_multi_lora(
+        &mut self,
+        tensors: [&Tensor; 3],
+        activation: &[f32],
+        residual: Option<&[f32]>,
+        hadamard_block_size: Option<u32>,
+        lora_a_rows: &[&[f32]],
+        pinned: bool,
+        lora_dots: &mut Vec<f32>,
+        output: &mut Vec<f32>,
+    ) -> Result<()> {
+        if !self.supports_f32_ffn_chain_multi_lora(tensors, lora_a_rows.len()) {
+            lora_dots.clear();
+            output.clear();
+            return Err(invalid(
+                "unavailable explicit F32 FFN chain multi-rank LoRA projection placement",
+            ));
+        }
+        let result = self.executor.project_f32_ffn_chain_multi_lora(
+            tensors,
+            activation,
+            residual,
+            hadamard_block_size,
+            lora_a_rows,
+            pinned,
+            lora_dots,
+            output,
+        );
+        if result.is_err() {
+            self.faulted = true;
+            lora_dots.clear();
             output.clear();
         }
         result

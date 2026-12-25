@@ -373,6 +373,43 @@ pub trait Pq2ProjectionExecutor {
         ))
     }
 
+    /// Opt in to a full intra-layer FFN chain with an inline `ffn_down`
+    /// multi-rank `LoRA` A dot side-branch
+    /// (`lora_a_rows[r] · SwiGLU(gate(x), up(x))`) for `1..=max_rank` in a
+    /// single executor submission.
+    fn supports_f32_ffn_chain_multi_lora(&self, _tensors: [&Tensor; 3], _max_rank: usize) -> bool {
+        false
+    }
+
+    /// Execute a full intra-layer FFN chain with an inline `ffn_down`
+    /// multi-rank `LoRA` A dot side-branch
+    /// (`lora_a_rows[r] · SwiGLU(gate(x), up(x))`) in a single executor
+    /// submission, writing all finite dot products into `lora_dots` alongside
+    /// `output`.
+    ///
+    /// # Errors
+    /// Rejects unsupported chains, unsupported ranks, mismatched/nonfinite
+    /// `lora_a_rows`, submission failures and invalid outputs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep full FFN chain inputs, multi-rank LoRA A rows, precision policy, dot outputs and chain output together"
+    )]
+    fn project_f32_ffn_chain_multi_lora(
+        &mut self,
+        _tensors: [&Tensor; 3],
+        _activation: &[f32],
+        _residual: Option<&[f32]>,
+        _hadamard_block_size: Option<u32>,
+        _lora_a_rows: &[&[f32]],
+        _pinned: bool,
+        _lora_dots: &mut Vec<f32>,
+        _output: &mut Vec<f32>,
+    ) -> Result<()> {
+        Err(invalid(
+            "projection executor does not support fused F32 FFN chain multi-rank LoRA",
+        ))
+    }
+
     /// Execute a full intra-layer FFN chain across a tile of `F32` token activations.
     ///
     /// # Errors
@@ -624,6 +661,37 @@ macro_rules! forward_pq2_projection_executor {
                 )
             }
 
+            fn supports_f32_ffn_chain_multi_lora(
+                &self,
+                tensors: [&Tensor; 3],
+                max_rank: usize,
+            ) -> bool {
+                (**self).supports_f32_ffn_chain_multi_lora(tensors, max_rank)
+            }
+
+            fn project_f32_ffn_chain_multi_lora(
+                &mut self,
+                tensors: [&Tensor; 3],
+                activation: &[f32],
+                residual: Option<&[f32]>,
+                hadamard_block_size: Option<u32>,
+                lora_a_rows: &[&[f32]],
+                pinned: bool,
+                lora_dots: &mut Vec<f32>,
+                output: &mut Vec<f32>,
+            ) -> Result<()> {
+                (**self).project_f32_ffn_chain_multi_lora(
+                    tensors,
+                    activation,
+                    residual,
+                    hadamard_block_size,
+                    lora_a_rows,
+                    pinned,
+                    lora_dots,
+                    output,
+                )
+            }
+
             fn project_f32_ffn_chain_tokens(
                 &mut self,
                 tensors: [&Tensor; 3],
@@ -825,6 +893,67 @@ impl PreparedMatvec<'_> {
         }
         result
     }
+
+    /// Execute a full intra-layer FFN chain with an inline `ffn_down`
+    /// multi-rank `LoRA` A dot side-branch in a single executor call when
+    /// supported by `executor`, writing all finite dot products into
+    /// `lora_dots` alongside `output`.
+    ///
+    /// # Errors
+    /// Rejects incompatible preparation, empty/mismatched/nonfinite
+    /// `lora_a_rows`, executor failures, or incomplete/nonfinite outputs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep prepared FFN chain inputs, multi-rank LoRA A rows, dot outputs, chain output and executor together"
+    )]
+    pub fn matvec_ffn_chain_multi_lora_with_executor(
+        &mut self,
+        tensors: [&Tensor; 3],
+        residual: Option<&[f32]>,
+        hadamard_block_size: Option<u32>,
+        lora_a_rows: &[&[f32]],
+        lora_dots: &mut Vec<f32>,
+        output: &mut Vec<f32>,
+        executor: &mut (impl Pq2ProjectionExecutor + ?Sized),
+    ) -> Result<()> {
+        let result = (|| {
+            let (down_cols, down_rows) =
+                self.validate_f32_ffn_chain(tensors, residual, executor)?;
+            let rank = lora_a_rows.len();
+            if rank == 0
+                || lora_a_rows
+                    .iter()
+                    .any(|row| row.len() != down_cols || !is_finite_slice(row))
+                || !executor.supports_f32_ffn_chain_multi_lora(tensors, rank)
+            {
+                return Err(invalid(
+                    "incompatible prepared projection executor activation",
+                ));
+            }
+            executor.project_f32_ffn_chain_multi_lora(
+                tensors,
+                self.input,
+                residual,
+                hadamard_block_size,
+                lora_a_rows,
+                self.scratch.pinned_accumulation,
+                lora_dots,
+                output,
+            )?;
+            if lora_dots.len() != rank || output.len() != down_rows {
+                return Err(invalid("projection executor returned incomplete output"));
+            }
+            if !is_finite_slice(lora_dots) || !is_finite_slice(output) {
+                return Err(invalid("non-finite value in runtime path"));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            lora_dots.clear();
+            output.clear();
+        }
+        result
+    }
     /// Execute a fused `ffn_gate` + `ffn_up` + `SwiGLU` chain in a single
     /// executor call when supported by `executor`.
     ///
@@ -1008,3 +1137,208 @@ impl PreparedMatvec<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod multi_lora_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct DefaultExecutor;
+
+    impl Pq2ProjectionExecutor for DefaultExecutor {
+        fn identity(&self) -> &'static str {
+            "default-no-multi-lora"
+        }
+
+        fn supports(&self, _tensor: &Tensor) -> bool {
+            false
+        }
+
+        fn project(
+            &mut self,
+            _tensor: &Tensor,
+            _activation: &[Q8KBlock],
+            _fused: bool,
+            output: &mut Vec<f32>,
+        ) -> Result<()> {
+            output.clear();
+            Ok(())
+        }
+    }
+
+    struct MultiLoraMockExecutor {
+        max_rank: usize,
+        poison_dot: bool,
+    }
+
+    impl Pq2ProjectionExecutor for MultiLoraMockExecutor {
+        fn identity(&self) -> &'static str {
+            "mock-multi-lora"
+        }
+
+        fn supports(&self, _tensor: &Tensor) -> bool {
+            false
+        }
+
+        fn supports_f32(&self, tensor: &Tensor) -> bool {
+            matches!(tensor.kind, PQ2 | PTQ1)
+        }
+
+        fn supports_f32_ffn_chain(&self, _tensors: [&Tensor; 3]) -> bool {
+            true
+        }
+
+        fn supports_f32_ffn_chain_multi_lora(
+            &self,
+            _tensors: [&Tensor; 3],
+            max_rank: usize,
+        ) -> bool {
+            (1..=self.max_rank).contains(&max_rank)
+        }
+
+        fn project(
+            &mut self,
+            _tensor: &Tensor,
+            _activation: &[Q8KBlock],
+            _fused: bool,
+            output: &mut Vec<f32>,
+        ) -> Result<()> {
+            output.clear();
+            Ok(())
+        }
+
+        fn project_f32_ffn_chain_multi_lora(
+            &mut self,
+            tensors: [&Tensor; 3],
+            _activation: &[f32],
+            _residual: Option<&[f32]>,
+            _hadamard_block_size: Option<u32>,
+            lora_a_rows: &[&[f32]],
+            _pinned: bool,
+            lora_dots: &mut Vec<f32>,
+            output: &mut Vec<f32>,
+        ) -> Result<()> {
+            lora_dots.clear();
+            for (idx, row) in lora_a_rows.iter().enumerate() {
+                let value = if self.poison_dot && idx == 0 {
+                    f32::NAN
+                } else {
+                    row.iter().sum()
+                };
+                lora_dots.push(value);
+            }
+            output.clear();
+            output.resize(tensors[2].dimensions[1], 2.5);
+            Ok(())
+        }
+    }
+
+    fn pq2_stub(name: &str, cols: usize, rows: usize) -> Tensor {
+        let mut block = [0x55_u8; 34];
+        block[..2].copy_from_slice(&0x3c00_u16.to_le_bytes());
+        Tensor {
+            name: name.to_owned(),
+            dimensions: vec![cols, rows],
+            kind: PQ2,
+            data: Arc::<[u8]>::from(block.repeat((cols / 128) * rows)).into(),
+        }
+    }
+
+    #[test]
+    fn pq2_projection_executor_multi_lora_defaults_to_unsupported() {
+        let gate = pq2_stub("blk.0.ffn_gate.weight", 128, 128);
+        let up = pq2_stub("blk.0.ffn_up.weight", 128, 128);
+        let down = pq2_stub("blk.0.ffn_down.weight", 128, 128);
+        let mut exec = DefaultExecutor;
+        assert!(!exec.supports_f32_ffn_chain_multi_lora([&gate, &up, &down], 4));
+        let mut dots = Vec::new();
+        let mut out = Vec::new();
+        let row = [1.0_f32; 128];
+        assert!(
+            exec.project_f32_ffn_chain_multi_lora(
+                [&gate, &up, &down],
+                &[0.0; 128],
+                None,
+                None,
+                &[&row],
+                true,
+                &mut dots,
+                &mut out,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn prepared_matvec_multi_lora_forwards_and_clears_on_invalid_dot() -> Result<()> {
+        let gate = pq2_stub("blk.0.ffn_gate.weight", 128, 128);
+        let up = pq2_stub("blk.0.ffn_up.weight", 128, 128);
+        let down = pq2_stub("blk.0.ffn_down.weight", 128, 128);
+        let tensors = [&gate, &up, &down];
+        let input = [0.25_f32; 128];
+        let row0 = [0.5_f32; 128];
+        let row1 = [-0.25_f32; 128];
+        let mut scratch = MatvecScratch::default();
+        let mut dots = Vec::new();
+        let mut out = Vec::new();
+
+        let mut ok_exec = MultiLoraMockExecutor {
+            max_rank: 4,
+            poison_dot: false,
+        };
+        let mut prepared = scratch.prepare_f32_executor_with(&gate, &input, &ok_exec)?;
+        prepared.matvec_ffn_chain_multi_lora_with_executor(
+            tensors,
+            None,
+            None,
+            &[&row0, &row1],
+            &mut dots,
+            &mut out,
+            &mut ok_exec,
+        )?;
+        assert_eq!(dots.len(), 2);
+        assert!((dots[0] - 64.0).abs() < 1e-6);
+        assert!((dots[1] + 32.0).abs() < 1e-6);
+        assert_eq!(out, vec![2.5_f32; 128]);
+
+        // Exceeding max_rank fails and clears both outputs.
+        assert!(
+            prepared
+                .matvec_ffn_chain_multi_lora_with_executor(
+                    tensors,
+                    None,
+                    None,
+                    &[&row0, &row1, &row0, &row1, &row0],
+                    &mut dots,
+                    &mut out,
+                    &mut ok_exec,
+                )
+                .is_err()
+        );
+        assert!(dots.is_empty());
+        assert!(out.is_empty());
+
+        // Nonfinite dot from executor fails and clears both outputs.
+        let mut bad_exec = MultiLoraMockExecutor {
+            max_rank: 4,
+            poison_dot: true,
+        };
+        let mut prepared_bad = scratch.prepare_f32_executor_with(&gate, &input, &bad_exec)?;
+        assert!(
+            prepared_bad
+                .matvec_ffn_chain_multi_lora_with_executor(
+                    tensors,
+                    None,
+                    None,
+                    &[&row0, &row1],
+                    &mut dots,
+                    &mut out,
+                    &mut bad_exec,
+                )
+                .is_err()
+        );
+        assert!(dots.is_empty());
+        assert!(out.is_empty());
+        Ok(())
+    }
+}

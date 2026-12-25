@@ -3410,6 +3410,33 @@ impl<S: NativeQ2Submitter> Pq2ProjectionExecutor for NativeQ2Executor<S> {
             output,
         )
     }
+
+    fn supports_f32_ffn_chain_multi_lora(&self, tensors: [&Tensor; 3], max_rank: usize) -> bool {
+        Self::supports_f32_ffn_chain_multi_lora(self, tensors, max_rank)
+    }
+
+    fn project_f32_ffn_chain_multi_lora(
+        &mut self,
+        tensors: [&Tensor; 3],
+        activation: &[f32],
+        residual: Option<&[f32]>,
+        hadamard_block_size: Option<u32>,
+        lora_a_rows: &[&[f32]],
+        _pinned: bool,
+        lora_dots: &mut Vec<f32>,
+        output: &mut Vec<f32>,
+    ) -> Result<()> {
+        Self::project_f32_ffn_chain_multi_lora(
+            self,
+            tensors,
+            activation,
+            residual,
+            hadamard_block_size,
+            lora_a_rows,
+            lora_dots,
+            output,
+        )
+    }
     fn project_f32_ffn_chain_tokens(
         &mut self,
         tensors: [&Tensor; 3],

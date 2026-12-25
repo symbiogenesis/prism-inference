@@ -1157,6 +1157,67 @@ impl<N: Pq2ProjectionExecutor, G: Pq2ProjectionExecutor> Pq2ProjectionExecutor
         self.core.finish_dispatch(target, 3, result)
     }
 
+    fn supports_f32_ffn_chain_multi_lora(&self, tensors: [&Tensor; 3], max_rank: usize) -> bool {
+        match self.core.group_target(&tensors) {
+            Some(RouteTarget::Npu) => self.npu.supports_f32_ffn_chain_multi_lora(tensors, max_rank),
+            Some(RouteTarget::Gpu) => self.gpu.supports_f32_ffn_chain_multi_lora(tensors, max_rank),
+            None => false,
+        }
+    }
+
+    fn project_f32_ffn_chain_multi_lora(
+        &mut self,
+        tensors: [&Tensor; 3],
+        activation: &[f32],
+        residual: Option<&[f32]>,
+        hadamard_block_size: Option<u32>,
+        lora_a_rows: &[&[f32]],
+        pinned: bool,
+        lora_dots: &mut Vec<f32>,
+        output: &mut Vec<f32>,
+    ) -> Result<()> {
+        lora_dots.clear();
+        output.clear();
+        let rank = lora_a_rows.len();
+        let target = self
+            .core
+            .group_target(&tensors)
+            .filter(|&target| match target {
+                RouteTarget::Npu => self.npu.supports_f32_ffn_chain_multi_lora(tensors, rank),
+                RouteTarget::Gpu => self.gpu.supports_f32_ffn_chain_multi_lora(tensors, rank),
+            })
+            .ok_or_else(|| {
+                invalid("unavailable composite F32 FFN chain multi-rank LoRA placement")
+            })?;
+        let result = match target {
+            RouteTarget::Npu => self.npu.project_f32_ffn_chain_multi_lora(
+                tensors,
+                activation,
+                residual,
+                hadamard_block_size,
+                lora_a_rows,
+                pinned,
+                lora_dots,
+                output,
+            ),
+            RouteTarget::Gpu => self.gpu.project_f32_ffn_chain_multi_lora(
+                tensors,
+                activation,
+                residual,
+                hadamard_block_size,
+                lora_a_rows,
+                pinned,
+                lora_dots,
+                output,
+            ),
+        };
+        if result.is_err() {
+            lora_dots.clear();
+            output.clear();
+        }
+        self.core.finish_dispatch(target, 3, result)
+    }
+
     fn project_f32_ffn_chain_tokens(
         &mut self,
         tensors: [&Tensor; 3],
@@ -3681,6 +3742,24 @@ mod tests {
         assert_eq!(output, vec![64.0_f32; 128]);
         assert_eq!(owned.telemetry().npu_projections, 3);
         assert!(!owned.telemetry().faulted);
+
+        // Verify trait-object dispatch through Pq2ProjectionExecutor reaches NativeQ2Executor.
+        let as_trait: &mut dyn Pq2ProjectionExecutor = &mut owned;
+        assert!(as_trait.supports_f32_ffn_chain_multi_lora([&npu_gate, &npu_up, &npu_down], 8));
+        assert!(!as_trait.supports_f32_ffn_chain_multi_lora([&gpu_gate, &gpu_up, &gpu_down], 8));
+        as_trait.project_f32_ffn_chain_multi_lora(
+            [&npu_gate, &npu_up, &npu_down],
+            &activation,
+            None,
+            Some(64),
+            &row_refs,
+            true,
+            &mut lora_dots,
+            &mut output,
+        )?;
+        assert_eq!(lora_dots.len(), 8);
+        assert_eq!(output, vec![64.0_f32; 128]);
+        assert_eq!(owned.telemetry().npu_projections, 6);
 
         let mut bad_rows = rows.clone();
         bad_rows[7][3] = f32::NAN;

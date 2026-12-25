@@ -4856,6 +4856,15 @@ impl Qwen35 {
         self.mtp_draft.as_mut()
     }
 
+    /// Returns the normalized pre-head hidden row captured for position `index`
+    /// during the most recent tiled verification block, if available.
+    #[must_use]
+    pub(crate) fn last_batch_pre_head_row(&self, index: usize) -> Option<&[f32]> {
+        self.tiled_prefill
+            .as_ref()
+            .and_then(|tile| tile.verification_pre_head_row(index))
+    }
+
     /// Execute one single-layer MTP draft step reusing the trunk's shared embedding and head.
     ///
     /// # Errors

@@ -393,6 +393,7 @@ impl Runtime<Qwen35> {
                         &block_tokens,
                         &draft_tokens,
                         &mut batch_rows,
+                        &mut pre_head,
                         options,
                         check,
                         sampler,
@@ -485,10 +486,22 @@ impl Runtime<Qwen35> {
         }
     }
 
+    fn capture_batch_pre_head(&self, index: usize, pre_head: &mut Vec<f32>) -> Result<bool> {
+        let Some(row) = self.decoder.last_batch_pre_head_row(index) else {
+            return Ok(false);
+        };
+        pre_head.clear();
+        if row.len() > pre_head.capacity() {
+            pre_head.try_reserve(row.len())?;
+        }
+        pre_head.extend_from_slice(row);
+        Ok(true)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "Folded verification updates carried replay tape, batch rows, stats, and emission."
+        reason = "Folded verification updates carried replay tape, batch rows, pre-head state, stats, and emission."
     )]
     fn verify_mtp_folded(
         &mut self,
@@ -496,6 +509,7 @@ impl Runtime<Qwen35> {
         block_tokens: &[u32],
         draft_tokens: &[u32],
         batch_rows: &mut Vec<Vec<f32>>,
+        pre_head: &mut Vec<f32>,
         options: &Generation,
         check: &(impl Fn() -> Result<()> + ?Sized),
         sampler: &mut (impl Sampler + ?Sized),
@@ -534,6 +548,7 @@ impl Runtime<Qwen35> {
             if stopped || target != candidate {
                 let kept = 1 + index;
                 self.decoder.commit_folded_verification(kept)?;
+                let captured = self.capture_batch_pre_head(kept - 1, pre_head)?;
                 carried_tokens.clear();
                 carried_tokens.extend_from_slice(&block_tokens[..kept]);
                 if kept > 0 {
@@ -568,7 +583,7 @@ impl Runtime<Qwen35> {
                     accepted,
                     emitted_in_verify,
                     next_anchor,
-                    has_pre_head: false,
+                    has_pre_head: stopped && captured,
                     verify_elapsed: verify_start.elapsed(),
                 });
             }
@@ -582,6 +597,7 @@ impl Runtime<Qwen35> {
         }
 
         self.decoder.commit_full_folded_verification(block_len)?;
+        let has_pre_head = self.capture_batch_pre_head(block_len - 1, pre_head)?;
         carried_tokens.clear();
         if self.decoder.has_pending_folded_verification() {
             carried_tokens.extend_from_slice(block_tokens);
@@ -603,7 +619,7 @@ impl Runtime<Qwen35> {
             accepted,
             emitted_in_verify: accepted,
             next_anchor: None,
-            has_pre_head: false,
+            has_pre_head,
             verify_elapsed: verify_start.elapsed(),
         })
     }
@@ -712,6 +728,7 @@ impl Runtime<Qwen35> {
             check()?;
         }
 
+        let has_pre_head = self.capture_batch_pre_head(block_len - 1, pre_head)?;
         self.recycle_checkpoint(round_cp);
         self.recycle_logits(round_logits);
         self.recycle_mtp_batch_rows(batch_rows);
@@ -731,7 +748,7 @@ impl Runtime<Qwen35> {
             accepted,
             emitted_in_verify: accepted,
             next_anchor: None,
-            has_pre_head: false,
+            has_pre_head,
             verify_elapsed: verify_start.elapsed(),
         })
     }
@@ -1309,7 +1326,50 @@ mod tests {
                 stats.draft_tokens_accepted, stats.draft_tokens_proposed,
                 "expected 100% acceptance for tiled={tiled}"
             );
+            if tiled {
+                assert_eq!(
+                    stats.fallback_tokens, 0,
+                    "full-acceptance folded MTP rounds must not trigger serial fallback"
+                );
+                assert_eq!(
+                    stats.draft_rounds, 3,
+                    "expected 3 back-to-back draft rounds for 10 tokens with draft_max=3"
+                );
+                assert_eq!(
+                    stats.target_evaluations, 10,
+                    "target evaluations must equal verification block lengths (4+4+2)"
+                );
+            }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mtp_batch_pre_head_row_matches_serial_and_clears_on_reset() -> Result<()> {
+        use crate::Decoder;
+
+        let mut serial_dec = Qwen35::new(always_accept_mtp_model(4), 32)?;
+        let mut serial_pre_head = Vec::new();
+        for tok in [1_u32, 2, 3] {
+            serial_dec.evaluate_with_pre_head_into(tok, &mut serial_pre_head, None)?;
+        }
+
+        let mut tiled_dec = Qwen35::new(always_accept_mtp_model(4), 32)?;
+        let prefill_scratch = tiled_dec.tiled_prefill_scratch_bytes(8)?;
+        tiled_dec = tiled_dec.with_tiled_prefill(8, prefill_scratch)?;
+        let verify_scratch = tiled_dec.tiled_verification_scratch_bytes()?;
+        tiled_dec = tiled_dec.with_tiled_verification(verify_scratch)?;
+        let mut rows = Vec::new();
+        let check = || Ok(());
+        tiled_dec.evaluate_batch_into(&[1_u32, 2, 3], &mut rows, &check)?;
+        let captured = tiled_dec
+            .last_batch_pre_head_row(2)
+            .ok_or_else(|| crate::invalid("missing captured batch pre-head row"))?;
+        assert_eq!(captured, serial_pre_head.as_slice());
+        assert!(tiled_dec.last_batch_pre_head_row(3).is_none());
+
+        tiled_dec.reset()?;
+        assert!(tiled_dec.last_batch_pre_head_row(0).is_none());
         Ok(())
     }
 

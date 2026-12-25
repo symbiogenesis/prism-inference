@@ -5,9 +5,9 @@ use std::fmt::Write as _;
 use super::{
     ActiveAdapters, Arithmetic, Attention, AttentionBufferMemory, AttentionScratchMemory,
     BlockHadamard, Evaluation, FullAttention, Geometry, KvCache, Layer, LayerDelta, LayerState,
-    Qwen35, RecurrentAttention, Transforms, add_finite, attention_gate, checked_product, finite,
-    l2_norm, recurrent_decay, resize_attention_scores, resize_into, rope_frequencies, sigmoid,
-    small_float,
+    Qwen35, RecurrentAttention, Transforms, add_finite, attention_gate, checked_product,
+    copy_into, finite, l2_norm, recurrent_decay, resize_attention_scores, resize_into,
+    rope_frequencies, sigmoid, small_float,
 };
 use crate::kernels::{
     MatvecBackend, PrefillTileEvent, RowParallelism,
@@ -105,6 +105,9 @@ pub(super) struct TiledPrefill {
     chunkwise_gdn: bool,
     verification: bool,
     folded: Option<FoldedVerificationState>,
+    capture_verification_pre_head: bool,
+    verification_pre_head_len: usize,
+    verification_pre_head: Vec<Vec<f32>>,
     projector: ProjectionTile,
     statistics: TiledPrefillStatistics,
 }
@@ -236,6 +239,9 @@ impl TiledPrefill {
             chunkwise_gdn: false,
             verification: false,
             folded: None,
+            capture_verification_pre_head: false,
+            verification_pre_head_len: 0,
+            verification_pre_head: Vec::new(),
             projector,
             statistics: TiledPrefillStatistics::default(),
         })
@@ -251,6 +257,23 @@ impl TiledPrefill {
             slot.resize(width, f32::NAN);
             slot.fill(f32::NAN);
         }
+    }
+
+    pub(super) fn clear_verification_pre_head(&mut self) {
+        self.verification_pre_head_len = 0;
+        for row in &mut self.verification_pre_head {
+            row.clear();
+        }
+    }
+
+    pub(super) fn verification_pre_head_row(&self, index: usize) -> Option<&[f32]> {
+        if index >= self.verification_pre_head_len {
+            return None;
+        }
+        self.verification_pre_head
+            .get(index)
+            .map(Vec::as_slice)
+            .filter(|row| !row.is_empty())
     }
 }
 
@@ -534,9 +557,20 @@ impl Qwen35 {
         let rows = tile
             .tokens
             .min(crate::speculative::MAX_SPECULATIVE_DRAFT_TOKENS);
-        checked_product(&[rows, self.vocabulary, size_of::<f32>()])?
+        let logits_bytes = checked_product(&[rows, self.vocabulary, size_of::<f32>()])?
             .checked_add(checked_product(&[rows, size_of::<Vec<f32>>()])?)
-            .ok_or_else(|| invalid("verification logits reservation overflow"))
+            .ok_or_else(|| invalid("verification logits reservation overflow"))?;
+        if self.mtp_draft.is_some() {
+            let pre_head_bytes =
+                checked_product(&[rows, self.geometry.embedding, size_of::<f32>()])?
+                    .checked_add(checked_product(&[rows, size_of::<Vec<f32>>()])?)
+                    .ok_or_else(|| invalid("verification pre-head reservation overflow"))?;
+            logits_bytes
+                .checked_add(pre_head_bytes)
+                .ok_or_else(|| invalid("verification scratch reservation overflow"))
+        } else {
+            Ok(logits_bytes)
+        }
     }
 
     fn has_released_host_weight(&self) -> bool {
@@ -606,6 +640,16 @@ impl Qwen35 {
         };
         let folded_state =
             FoldedVerificationState::new(verify_capacity, &self.layers, &self.geometry)?;
+        let capture_pre_head = self.mtp_draft.is_some();
+        let mut pre_head_rows = Vec::new();
+        if capture_pre_head {
+            pre_head_rows.try_reserve_exact(verify_capacity)?;
+            for _ in 0..verify_capacity {
+                let mut row = Vec::new();
+                row.try_reserve_exact(self.geometry.embedding)?;
+                pre_head_rows.push(row);
+            }
+        }
         let tile = self
             .tiled_prefill
             .as_mut()
@@ -620,6 +664,9 @@ impl Qwen35 {
         self.provenance = std::sync::Arc::new(());
         tile.scratch_bytes = total;
         tile.folded = Some(folded_state);
+        tile.capture_verification_pre_head = capture_pre_head;
+        tile.verification_pre_head_len = 0;
+        tile.verification_pre_head = pre_head_rows;
         tile.verification = true;
         Ok(self)
     }
@@ -663,10 +710,11 @@ impl Qwen35 {
     }
 
     pub(super) fn discard_folded_verification(&mut self) {
-        if let Some(tile) = self.tiled_prefill.as_mut()
-            && let Some(folded) = tile.folded.as_mut()
-        {
-            folded.clear_all();
+        if let Some(tile) = self.tiled_prefill.as_mut() {
+            tile.clear_verification_pre_head();
+            if let Some(folded) = tile.folded.as_mut() {
+                folded.clear_all();
+            }
         }
     }
 
@@ -741,6 +789,7 @@ impl Qwen35 {
             .tiled_prefill
             .take()
             .ok_or_else(|| invalid("missing verification tile"))?;
+        tile.clear_verification_pre_head();
         let mut executor = self.projection_executor.take();
         let result = (|| {
             check()?;
@@ -759,11 +808,12 @@ impl Qwen35 {
             )?;
             check()
         })();
-        self.projection_executor = executor;
-        self.tiled_prefill = Some(tile);
         if result.is_err() {
+            tile.clear_verification_pre_head();
             output.clear();
         }
+        self.projection_executor = executor;
+        self.tiled_prefill = Some(tile);
         result
     }
 
@@ -908,6 +958,7 @@ impl Qwen35 {
             .tiled_prefill
             .take()
             .ok_or_else(|| invalid("missing verification tile"))?;
+        tile.clear_verification_pre_head();
         let mut folded = tile
             .folded
             .take()
@@ -935,6 +986,7 @@ impl Qwen35 {
             Ok(())
         })();
         if result.is_err() {
+            tile.clear_verification_pre_head();
             output.clear();
             self.rollback_failed_folded_block(
                 &mut folded,
@@ -1144,6 +1196,7 @@ impl Qwen35 {
             .tiled_prefill
             .take()
             .ok_or_else(|| invalid("missing verification tile"))?;
+        tile.clear_verification_pre_head();
         let mut folded = tile
             .folded
             .take()
@@ -1970,6 +2023,7 @@ impl Qwen35 {
         start: usize,
         end: usize,
         logits: &mut [Vec<f32>],
+        capture_pre_head: bool,
         executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
@@ -2072,6 +2126,24 @@ impl Qwen35 {
             }
             finite(row, "tiled verification output logits")?;
             check()?;
+        }
+        if capture_pre_head && tile.capture_verification_pre_head {
+            let rows = end - start;
+            if rows > tile.verification_pre_head.len() {
+                tile.clear_verification_pre_head();
+                return Err(invalid(
+                    "tiled verification pre-head buffer capacity exceeded",
+                ));
+            }
+            for (idx, norm) in tile.normalized[start..end].iter().enumerate() {
+                if let Err(error) = finite(norm, "tiled verification pre-head hidden")
+                    .and_then(|()| copy_into(norm, &mut tile.verification_pre_head[idx]))
+                {
+                    tile.clear_verification_pre_head();
+                    return Err(error);
+                }
+            }
+            tile.verification_pre_head_len = rows;
         }
         Ok(())
     }
@@ -2666,6 +2738,7 @@ impl Qwen35 {
             last_tok,
             count,
             std::slice::from_mut(output),
+            false,
             executor.as_deref_mut(),
             check,
         )?;
@@ -2827,6 +2900,7 @@ impl Qwen35 {
                 0,
                 count,
                 logits,
+                true,
                 executor.as_deref_mut(),
                 check,
             )?;

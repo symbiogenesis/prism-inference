@@ -15,8 +15,9 @@ use crate::model::{Model, Tensor};
 use crate::{Result, invalid};
 
 use super::{
-    Arithmetic, EmbeddingSource, Geometry, KvCache, OutputHead, ProjectionScratch, Transforms,
-    add_finite, attention_gate, checked_sum, copy_into, finite, prepare, resize_attention_scores,
+    Arithmetic, BlockHadamard, EmbeddingSource, Geometry, KvCache, OutputHead, ProjectionScratch,
+    Transforms, add_finite, attention_gate, attention_six, checked_sum, copy_into,
+    decode_head_unit, finite, prepare, resize_attention_packed_probs, resize_attention_scores,
     resize_into, rope_frequencies_mrope, small_float, validate_tensor,
 };
 
@@ -70,6 +71,7 @@ struct MtpScratch {
     value: Vec<f32>,
     query: Vec<f32>,
     scores: Vec<f32>,
+    packed_probs: Vec<u16>,
     frequencies: Vec<(f32, f32)>,
     attended: Vec<f32>,
     attn_out: Vec<f32>,
@@ -95,6 +97,7 @@ impl MtpScratch {
             value: Vec::new(),
             query: Vec::new(),
             scores: Vec::new(),
+            packed_probs: Vec::new(),
             frequencies: Vec::new(),
             attended: Vec::new(),
             attn_out: Vec::new(),
@@ -420,7 +423,6 @@ impl MtpDraftBlock {
     /// append reservations succeed.
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "Keep borrowed trunk embedding/output/transforms separate from owned MTP state."
     )]
     pub(super) fn step_into(
@@ -432,281 +434,334 @@ impl MtpDraftBlock {
         pre_head_hidden: &[f32],
         rope_position: usize,
         out_hidden: &mut Vec<f32>,
-        mut out_logits: Option<&mut Vec<f32>>,
+        out_logits: Option<&mut Vec<f32>>,
     ) -> Result<()> {
-        out_hidden.clear();
-        if let Some(logits) = out_logits.as_deref_mut() {
-            logits.clear();
-        }
-        let result = (|| -> Result<()> {
-            if !self.state_consistent {
-                return Err(invalid(
-                    "MTP draft state is inconsistent and requires reset or restore",
-                ));
-            }
-            let token_idx = usize::try_from(token_id)?;
-            if token_idx >= self.vocabulary {
-                return Err(invalid("MTP draft token is outside the vocabulary"));
-            }
-            let g = &self.geometry;
-            if pre_head_hidden.len() != g.embedding {
-                return Err(invalid(
-                    "MTP pre-head hidden width does not match embedding dimension",
-                ));
-            }
-            finite(pre_head_hidden, "MTP pre-head hidden input")?;
-            if self.position >= self.context_limit {
-                return Err(invalid("MTP draft KV cache context is exhausted"));
-            }
-
-            let arithmetic = self.arithmetic;
-            let scratch = &mut self.scratch;
-
-            // 1. e = rms_norm(embed(token_id), nextn.enorm)
-            embedding.row_into(token_idx, &mut scratch.embedding, &mut scratch.trellis_tmp)?;
-            if transforms.inverse_embedding {
-                transforms.rotate_with_parallelism(
-                    &mut scratch.embedding,
-                    scratch.projection.matvec.row_parallelism(),
-                )?;
-                transforms.sign(&mut scratch.embedding);
-            }
-            arithmetic.normalize(
-                &scratch.embedding,
-                &self.enorm,
-                g.epsilon,
-                &mut scratch.enorm,
-            )?;
-
-            // 2. h = rms_norm(pre_head_hidden, nextn.hnorm)
-            arithmetic.normalize(pre_head_hidden, &self.hnorm, g.epsilon, &mut scratch.hnorm)?;
-
-            // 3. x = eh_proj(concat(e, h))
-            prepare(&mut scratch.concat, g.embedding * 2)?;
-            scratch.concat.extend_from_slice(&scratch.enorm);
-            scratch.concat.extend_from_slice(&scratch.hnorm);
+        let mut draft_logits = out_logits;
+        let result = self.step_layer_into(
+            embedding,
+            transforms,
+            token_id,
+            pre_head_hidden,
+            rope_position,
+            out_hidden,
+        );
+        let result = result.and_then(|()| {
             let mut no_executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)> =
                 None;
-            transforms.project_group_into_with_executor(
-                [&self.eh_proj],
-                &scratch.concat,
-                g,
-                [&mut scratch.hidden],
-                &mut scratch.projection,
-                &mut no_executor,
-            )?;
-            finite(&scratch.hidden, "MTP eh_proj output")?;
+            if let Some(logits) = draft_logits.as_deref_mut() {
+                project_shared_head(
+                    output,
+                    transforms,
+                    &self.geometry,
+                    out_hidden,
+                    logits,
+                    &mut self.scratch.projection,
+                    &mut no_executor,
+                )?;
+                finite(logits, "MTP draft logits")?;
+            }
+            self.commit_kv_append()
+        });
+        if result.is_err() {
+            out_hidden.clear();
+            if let Some(logits) = draft_logits {
+                logits.clear();
+            }
+        }
+        result
+    }
 
-            // 4. Full gated GQA attention layer
-            arithmetic.normalize(
-                &scratch.hidden,
-                &self.attn_norm,
+    /// Execute one single-layer MTP forward step and return the greedy argmax
+    /// draft token ID without exposing or retaining a vocabulary logits vector.
+    ///
+    /// Ties break toward the lowest token ID and any nonfinite weight or logit
+    /// fails atomically before the MTP KV cache advances.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep borrowed trunk embedding/output/transforms separate from owned MTP state."
+    )]
+    pub(super) fn step_greedy_into(
+        &mut self,
+        embedding: &EmbeddingSource,
+        output: &OutputHead,
+        transforms: &Transforms,
+        token_id: u32,
+        pre_head_hidden: &[f32],
+        rope_position: usize,
+        out_hidden: &mut Vec<f32>,
+    ) -> Result<u32> {
+        let result = self
+            .step_layer_into(
+                embedding,
+                transforms,
+                token_id,
+                pre_head_hidden,
+                rope_position,
+                out_hidden,
+            )
+            .and_then(|()| {
+                let mut logits = std::mem::take(&mut self.scratch.draft_logits);
+                let token_res = project_shared_head_argmax(
+                    output,
+                    transforms,
+                    &self.geometry,
+                    self.arithmetic,
+                    out_hidden,
+                    &mut logits,
+                    &mut self.scratch.projection,
+                );
+                self.scratch.draft_logits = logits;
+                let drafted = token_res?;
+                self.commit_kv_append()?;
+                Ok(drafted)
+            });
+        if result.is_err() {
+            out_hidden.clear();
+        }
+        result
+    }
+
+    fn commit_kv_append(&mut self) -> Result<()> {
+        // Atomically reserve and commit KV cache entries only after all math succeeded.
+        self.keys.reserve_append()?;
+        self.values.reserve_append()?;
+        self.keys.append(&self.scratch.key);
+        self.values.append(&self.scratch.value);
+        self.position += 1;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "Keep single-layer MTP forward math shared between step_into and step_greedy_into."
+    )]
+    fn step_layer_into(
+        &mut self,
+        embedding: &EmbeddingSource,
+        transforms: &Transforms,
+        token_id: u32,
+        pre_head_hidden: &[f32],
+        rope_position: usize,
+        out_hidden: &mut Vec<f32>,
+    ) -> Result<()> {
+        out_hidden.clear();
+        if !self.state_consistent {
+            return Err(invalid(
+                "MTP draft state is inconsistent and requires reset or restore",
+            ));
+        }
+        let token_idx = usize::try_from(token_id)?;
+        if token_idx >= self.vocabulary {
+            return Err(invalid("MTP draft token is outside the vocabulary"));
+        }
+        let g = &self.geometry;
+        if pre_head_hidden.len() != g.embedding {
+            return Err(invalid(
+                "MTP pre-head hidden width does not match embedding dimension",
+            ));
+        }
+        finite(pre_head_hidden, "MTP pre-head hidden input")?;
+        if self.position >= self.context_limit {
+            return Err(invalid("MTP draft KV cache context is exhausted"));
+        }
+
+        let arithmetic = self.arithmetic;
+        let scratch = &mut self.scratch;
+
+        // 1. e = rms_norm(embed(token_id), nextn.enorm)
+        embedding.row_into(token_idx, &mut scratch.embedding, &mut scratch.trellis_tmp)?;
+        if transforms.inverse_embedding {
+            transforms.rotate_with_parallelism(
+                &mut scratch.embedding,
+                scratch.projection.matvec.row_parallelism(),
+            )?;
+            transforms.sign(&mut scratch.embedding);
+        }
+        arithmetic.normalize(
+            &scratch.embedding,
+            &self.enorm,
+            g.epsilon,
+            &mut scratch.enorm,
+        )?;
+
+        // 2. h = rms_norm(pre_head_hidden, nextn.hnorm)
+        arithmetic.normalize(pre_head_hidden, &self.hnorm, g.epsilon, &mut scratch.hnorm)?;
+
+        // 3. x = eh_proj(concat(e, h))
+        prepare(&mut scratch.concat, g.embedding * 2)?;
+        scratch.concat.extend_from_slice(&scratch.enorm);
+        scratch.concat.extend_from_slice(&scratch.hnorm);
+        let mut no_executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)> = None;
+        transforms.project_group_into_with_executor(
+            [&self.eh_proj],
+            &scratch.concat,
+            g,
+            [&mut scratch.hidden],
+            &mut scratch.projection,
+            &mut no_executor,
+        )?;
+        finite(&scratch.hidden, "MTP eh_proj output")?;
+
+        // 4. Full gated GQA attention layer
+        arithmetic.normalize(
+            &scratch.hidden,
+            &self.attn_norm,
+            g.epsilon,
+            &mut scratch.normalized,
+        )?;
+        transforms.project_group_into_with_executor(
+            [&self.attn_q, &self.attn_k, &self.attn_v],
+            &scratch.normalized,
+            g,
+            [&mut scratch.projected, &mut scratch.key, &mut scratch.value],
+            &mut scratch.projection,
+            &mut no_executor,
+        )?;
+
+        rope_frequencies_mrope(
+            g,
+            [rope_position, rope_position, rope_position, 0],
+            &mut scratch.frequencies,
+        )?;
+        resize_into(g.head * g.heads, &mut scratch.query)?;
+        let query_norm = &self.attn_q_norm;
+        let key_norm = &self.attn_k_norm;
+        let frequencies = &scratch.frequencies;
+        let projected = &scratch.projected;
+        let parallelism = scratch.projection.matvec.row_parallelism();
+
+        parallelism.update_chunks(&mut scratch.query, g.head, |base_head, query_chunk| {
+            let heads = query_chunk.len() / g.head;
+            let src = &projected[base_head * 2 * g.head..(base_head + heads) * 2 * g.head];
+            let ok = arithmetic.normalize_rope_round_f16_heads_into(
+                src,
+                query_norm,
                 g.epsilon,
-                &mut scratch.normalized,
-            )?;
-            transforms.project_group_into_with_executor(
-                [&self.attn_q, &self.attn_k, &self.attn_v],
-                &scratch.normalized,
+                2 * g.head,
                 g,
-                [&mut scratch.projected, &mut scratch.key, &mut scratch.value],
-                &mut scratch.projection,
-                &mut no_executor,
+                frequencies,
+                query_chunk,
             )?;
-
-            rope_frequencies_mrope(
-                g,
-                [rope_position, rope_position, rope_position, 0],
-                &mut scratch.frequencies,
-            )?;
-            resize_into(g.head * g.heads, &mut scratch.query)?;
-            let query_norm = &self.attn_q_norm;
-            let key_norm = &self.attn_k_norm;
-            let frequencies = &scratch.frequencies;
-            let projected = &scratch.projected;
-            let parallelism = scratch.projection.matvec.row_parallelism();
-
-            parallelism.update_chunks(&mut scratch.query, g.head, |base_head, query_chunk| {
-                let heads = query_chunk.len() / g.head;
-                let src = &projected[base_head * 2 * g.head..(base_head + heads) * 2 * g.head];
-                let ok = arithmetic.normalize_rope_round_f16_heads_into(
-                    src,
-                    query_norm,
+            if !ok {
+                return Err(invalid("nonfinite values in MTP attention query"));
+            }
+            Ok(())
+        })?;
+        parallelism.update_paired_chunks(
+            &mut scratch.key,
+            g.head,
+            &mut scratch.value,
+            g.head,
+            |_, key_chunk, value_chunk| {
+                let key_ok = arithmetic.normalize_rope_round_f16_heads_in_place(
+                    key_chunk,
+                    key_norm,
                     g.epsilon,
-                    2 * g.head,
                     g,
                     frequencies,
-                    query_chunk,
                 )?;
-                if !ok {
-                    return Err(invalid("nonfinite values in MTP attention query"));
+                let mut value_ok = true;
+                for value_head in value_chunk.chunks_exact_mut(g.head) {
+                    value_ok &= round_f16_slice(value_head);
+                }
+                if !key_ok {
+                    return Err(invalid("nonfinite values in MTP binary16 key cache"));
+                }
+                if !value_ok {
+                    return Err(invalid("nonfinite values in MTP binary16 value cache"));
                 }
                 Ok(())
-            })?;
-            parallelism.update_paired_chunks(
-                &mut scratch.key,
-                g.head,
-                &mut scratch.value,
-                g.head,
-                |_, key_chunk, value_chunk| {
-                    let key_ok = arithmetic.normalize_rope_round_f16_heads_in_place(
-                        key_chunk,
-                        key_norm,
-                        g.epsilon,
-                        g,
-                        frequencies,
-                    )?;
-                    let mut value_ok = true;
-                    for value_head in value_chunk.chunks_exact_mut(g.head) {
-                        value_ok &= round_f16_slice(value_head);
-                    }
-                    if !key_ok {
-                        return Err(invalid("nonfinite values in MTP binary16 key cache"));
-                    }
-                    if !value_ok {
-                        return Err(invalid("nonfinite values in MTP binary16 value cache"));
-                    }
-                    Ok(())
-                },
-            )?;
+            },
+        )?;
 
-            let score_len = self.position + 1;
-            resize_into(g.head * g.heads, &mut scratch.attended)?;
-            resize_attention_scores(
-                g.heads,
-                score_len,
-                self.keys.maximum / self.keys.width,
-                &mut scratch.scores,
-            )?;
-            let scale = 1.0 / small_float(g.head)?.sqrt();
-            let heads_per_kv = g.heads / g.kv_heads;
-            let keys = &self.keys;
-            let values = &self.values;
-            let query_ref: &[f32] = &scratch.query;
-            let key_ref: &[f32] = &scratch.key;
-            let value_ref: &[f32] = &scratch.value;
-            parallelism.update_paired_chunks(
-                &mut scratch.attended,
-                g.head,
-                &mut scratch.scores,
-                score_len,
-                |base_head, attended_chunk, scores_chunk| {
-                    let chunk_heads = attended_chunk.len() / g.head;
-                    for local_head in 0..chunk_heads {
-                        let head = base_head + local_head;
-                        let kv_head = head / heads_per_kv;
-                        let offset = kv_head * g.head;
-                        let q = &query_ref[head * g.head..(head + 1) * g.head];
-                        let attended_head =
-                            &mut attended_chunk[local_head * g.head..(local_head + 1) * g.head];
-                        let scores =
-                            &mut scores_chunk[local_head * score_len..(local_head + 1) * score_len];
-                        for (pos, past) in keys.tokens().enumerate() {
-                            scores[pos] = arithmetic
-                                .attention_dot(q, &past[offset..offset + g.head])?
-                                * scale;
-                        }
-                        scores[score_len - 1] = arithmetic
-                            .attention_current_dot(q, &key_ref[offset..offset + g.head])?
-                            * scale;
-                        arithmetic.attention_softmax_round_f16(scores)?;
-                        let g_head = attention_gate(projected, head, g.head);
-                        for (tile, out) in attended_head
-                            .chunks_mut(crate::kernels::pinned_attention::VALUE_TILE)
-                            .enumerate()
-                        {
-                            let dimension = tile * crate::kernels::pinned_attention::VALUE_TILE;
-                            let len = out.len();
-                            arithmetic.attention_value_tile(
-                                values,
-                                &value_ref[offset + dimension..offset + dimension + len],
-                                offset + dimension,
-                                scores,
-                                out,
-                            )?;
-                            mul_sigmoid_in_place(out, &g_head[dimension..dimension + len]);
-                        }
-                    }
-                    Ok(())
-                },
-            )?;
+        attend_mtp_step(
+            g,
+            arithmetic,
+            self.position,
+            &self.keys,
+            &self.values,
+            &scratch.query,
+            &scratch.projected,
+            &scratch.key,
+            &scratch.value,
+            &mut scratch.attended,
+            &mut scratch.scores,
+            &mut scratch.packed_probs,
+            parallelism,
+        )?;
 
-            transforms.project_group_into_with_executor(
-                [&self.attn_output],
-                &scratch.attended,
-                g,
-                [&mut scratch.attn_out],
-                &mut scratch.projection,
-                &mut no_executor,
-            )?;
+        transforms.project_group_into_with_executor(
+            [&self.attn_output],
+            &scratch.attended,
+            g,
+            [&mut scratch.attn_out],
+            &mut scratch.projection,
+            &mut no_executor,
+        )?;
 
-            // 5. Residual + post_attention_norm + SwiGLU FFN + residual
-            arithmetic.add_normalize(
-                &mut scratch.hidden,
-                &scratch.attn_out,
-                &self.post_attention_norm,
-                g.epsilon,
-                &mut scratch.normalized,
-            )?;
-            transforms.project_group_into_with_executor(
-                [&self.ffn_gate, &self.ffn_up],
-                &scratch.normalized,
-                g,
-                [&mut scratch.ffn_gate, &mut scratch.ffn_up],
-                &mut scratch.projection,
-                &mut no_executor,
-            )?;
+        // 5. Residual + post_attention_norm + SwiGLU FFN + residual
+        arithmetic.add_normalize(
+            &mut scratch.hidden,
+            &scratch.attn_out,
+            &self.post_attention_norm,
+            g.epsilon,
+            &mut scratch.normalized,
+        )?;
+        transforms.project_group_into_with_executor(
+            [&self.ffn_up, &self.ffn_gate],
+            &scratch.normalized,
+            g,
+            [&mut scratch.ffn_up, &mut scratch.ffn_gate],
+            &mut scratch.projection,
+            &mut no_executor,
+        )?;
+        let mut fused_swiglu_hadamard = false;
+        if transforms.basis(&self.ffn_down) == (true, false)
+            && self.ffn_down.dimensions.first().copied() == Some(scratch.ffn_up.len())
+            && let BlockHadamard::Eligible(signs) =
+                transforms.block_hadamard_for(&self.ffn_down, scratch.ffn_up.len())
+            && arithmetic
+                .swiglu_hadamard_read_into_with_parallelism(
+                    &scratch.ffn_gate,
+                    &mut scratch.ffn_up,
+                    transforms.block,
+                    signs,
+                    scratch.projection.matvec.row_parallelism(),
+                    &mut scratch.projection.transformed,
+                )
+                .is_ok()
+        {
+            scratch.projection.pre_transformed_len = Some(scratch.ffn_up.len());
+            scratch.projection.pre_transformed_grouped = false;
+            fused_swiglu_hadamard = true;
+        }
+        if !fused_swiglu_hadamard {
             arithmetic.swiglu_in_place_with_parallelism(
                 &scratch.ffn_gate,
                 &mut scratch.ffn_up,
                 scratch.projection.matvec.row_parallelism(),
             )?;
-            transforms.project_group_into_with_executor(
-                [&self.ffn_down],
-                &scratch.ffn_up,
-                g,
-                [&mut scratch.ffn_out],
-                &mut scratch.projection,
-                &mut no_executor,
-            )?;
-            add_finite(&mut scratch.hidden, &scratch.ffn_out, "MTP layer output")?;
-
-            // 6. out_hidden = rms_norm(x, nextn.shared_head_norm) -> shared output head
-            arithmetic.normalize(
-                &scratch.hidden,
-                &self.shared_head_norm,
-                g.epsilon,
-                out_hidden,
-            )?;
-            finite(out_hidden, "MTP shared head hidden")?;
-
-            if let Some(logits) = out_logits.as_deref_mut() {
-                project_shared_head(
-                    output,
-                    transforms,
-                    g,
-                    out_hidden,
-                    logits,
-                    &mut scratch.projection,
-                    &mut no_executor,
-                )?;
-                finite(logits, "MTP draft logits")?;
-            }
-
-            // Atomically reserve and commit KV cache entries only after all math succeeded.
-            self.keys.reserve_append()?;
-            self.values.reserve_append()?;
-            self.keys.append(&scratch.key);
-            self.values.append(&scratch.value);
-            self.position += 1;
-            Ok(())
-        })();
-        if result.is_err() {
-            out_hidden.clear();
-            if let Some(logits) = out_logits {
-                logits.clear();
-            }
         }
-        result
+        transforms.project_group_into_with_executor(
+            [&self.ffn_down],
+            &scratch.ffn_up,
+            g,
+            [&mut scratch.ffn_out],
+            &mut scratch.projection,
+            &mut no_executor,
+        )?;
+        add_finite(&mut scratch.hidden, &scratch.ffn_out, "MTP layer output")?;
+
+        // 6. out_hidden = rms_norm(x, nextn.shared_head_norm)
+        arithmetic.normalize(
+            &scratch.hidden,
+            &self.shared_head_norm,
+            g.epsilon,
+            out_hidden,
+        )?;
+        finite(out_hidden, "MTP shared head hidden")?;
+        Ok(())
     }
 
     /// Draft up to `max_draft` greedy tokens by chaining the MTP block from
@@ -742,7 +797,6 @@ impl MtpDraftBlock {
         let mut cur_token = first_token_id;
         let mut cur_hidden = Vec::new();
         let mut next_hidden = Vec::new();
-        let mut logits = std::mem::take(&mut self.scratch.draft_logits);
 
         let result = (|| -> Result<()> {
             out_tokens.try_reserve(max_draft)?;
@@ -755,7 +809,7 @@ impl MtpDraftBlock {
                 let rope_pos = start_rope_position
                     .checked_add(step)
                     .ok_or_else(|| invalid("MTP RoPE position overflow"))?;
-                self.step_into(
+                let drafted = self.step_greedy_into(
                     embedding,
                     output,
                     transforms,
@@ -763,9 +817,7 @@ impl MtpDraftBlock {
                     hidden_in,
                     rope_pos,
                     &mut next_hidden,
-                    Some(&mut logits),
                 )?;
-                let drafted = argmax_lowest_id(&logits)?;
                 out_tokens.push(drafted);
                 std::mem::swap(&mut cur_hidden, &mut next_hidden);
                 cur_token = drafted;
@@ -776,7 +828,6 @@ impl MtpDraftBlock {
             copy_into(&cur_hidden, out_last_hidden)?;
             Ok(())
         })();
-        self.scratch.draft_logits = logits;
         if result.is_err() {
             out_tokens.clear();
             out_last_hidden.clear();
@@ -831,6 +882,365 @@ fn load_f32_norm(
     finite(&values, &name)?;
     consumed.insert(name);
     Ok(values)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep borrowed KV caches, projections, and reusable attention scratch disjoint."
+)]
+fn attend_mtp_step(
+    g: &Geometry,
+    arithmetic: Arithmetic,
+    position: usize,
+    keys: &KvCache,
+    values: &KvCache,
+    query: &[f32],
+    projected: &[f32],
+    key: &[f32],
+    value: &[f32],
+    attended: &mut Vec<f32>,
+    scores: &mut Vec<f32>,
+    packed_probs: &mut Vec<u16>,
+    parallelism: &RowParallelism,
+) -> Result<()> {
+    let score_len = position + 1;
+    resize_into(g.head * g.heads, attended)?;
+    resize_attention_scores(g.heads, score_len, keys.maximum / keys.width, scores)?;
+    let scale = 1.0 / small_float(g.head)?.sqrt();
+    let heads_per_kv = g.heads / g.kv_heads;
+    let use_six = matches!(arithmetic, Arithmetic::PinnedSwift) && g.heads == g.kv_heads * 6;
+    let head_unit = decode_head_unit(g.heads, heads_per_kv, parallelism.workers(), use_six);
+    if matches!(head_unit, 2 | 3 | 6) {
+        resize_attention_packed_probs(g.heads, score_len, keys.maximum / keys.width, packed_probs)?;
+        return parallelism.update_triple_chunks(
+            attended,
+            head_unit * g.head,
+            scores,
+            head_unit * score_len,
+            packed_probs,
+            head_unit * score_len,
+            |base_unit, attended_chunk, scores_chunk, packed_chunk| {
+                let base_head = base_unit * head_unit;
+                let chunk_heads = attended_chunk.len() / g.head;
+                let mut head_offset = 0;
+                while head_offset < chunk_heads {
+                    let head = base_head + head_offset;
+                    let att_slice = &mut attended_chunk
+                        [head_offset * g.head..(head_offset + head_unit) * g.head];
+                    let score_slice = &mut scores_chunk
+                        [head_offset * score_len..(head_offset + head_unit) * score_len];
+                    let packed_slice = &mut packed_chunk
+                        [head_offset * score_len..(head_offset + head_unit) * score_len];
+                    match head_unit {
+                        6 => attend_mtp_group::<6>(
+                            g,
+                            head,
+                            query,
+                            projected,
+                            keys,
+                            values,
+                            key,
+                            value,
+                            att_slice,
+                            score_slice,
+                            packed_slice,
+                            scale,
+                        )?,
+                        3 => attend_mtp_group::<3>(
+                            g,
+                            head,
+                            query,
+                            projected,
+                            keys,
+                            values,
+                            key,
+                            value,
+                            att_slice,
+                            score_slice,
+                            packed_slice,
+                            scale,
+                        )?,
+                        _ => attend_mtp_group::<2>(
+                            g,
+                            head,
+                            query,
+                            projected,
+                            keys,
+                            values,
+                            key,
+                            value,
+                            att_slice,
+                            score_slice,
+                            packed_slice,
+                            scale,
+                        )?,
+                    }
+                    head_offset += head_unit;
+                }
+                Ok(())
+            },
+        );
+    }
+    attend_mtp_scalar(
+        g,
+        arithmetic,
+        score_len,
+        scale,
+        heads_per_kv,
+        keys,
+        values,
+        query,
+        projected,
+        key,
+        value,
+        attended,
+        scores,
+        parallelism,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Dispatches const-HEADS packed probabilities to attention_six::attend_group."
+)]
+fn attend_mtp_group<const HEADS: usize>(
+    g: &Geometry,
+    head: usize,
+    query: &[f32],
+    projected: &[f32],
+    keys: &KvCache,
+    values: &KvCache,
+    key: &[f32],
+    value: &[f32],
+    att_slice: &mut [f32],
+    score_slice: &mut [f32],
+    packed_slice: &mut [u16],
+    scale: f32,
+) -> Result<()> {
+    let (packed_group, rem) = packed_slice.as_chunks_mut::<HEADS>();
+    if !rem.is_empty() {
+        return Err(invalid("unaligned MTP packed probability slice"));
+    }
+    attention_six::attend_group::<HEADS>(
+        g,
+        head,
+        query,
+        projected,
+        keys,
+        values,
+        key,
+        value,
+        att_slice,
+        score_slice,
+        packed_group,
+        scale,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fallback scalar per-head attention mirrors the exact trunk non-grouped geometry path."
+)]
+fn attend_mtp_scalar(
+    g: &Geometry,
+    arithmetic: Arithmetic,
+    score_len: usize,
+    scale: f32,
+    heads_per_kv: usize,
+    keys: &KvCache,
+    values: &KvCache,
+    query: &[f32],
+    projected: &[f32],
+    key: &[f32],
+    value: &[f32],
+    attended: &mut [f32],
+    scores: &mut [f32],
+    parallelism: &RowParallelism,
+) -> Result<()> {
+    parallelism.update_paired_chunks(
+        attended,
+        g.head,
+        scores,
+        score_len,
+        |base_head, attended_chunk, scores_chunk| {
+            let chunk_heads = attended_chunk.len() / g.head;
+            for local_head in 0..chunk_heads {
+                let head = base_head + local_head;
+                let kv_head = head / heads_per_kv;
+                let offset = kv_head * g.head;
+                let q = &query[head * g.head..(head + 1) * g.head];
+                let attended_head =
+                    &mut attended_chunk[local_head * g.head..(local_head + 1) * g.head];
+                let scores =
+                    &mut scores_chunk[local_head * score_len..(local_head + 1) * score_len];
+                for (pos, past) in keys.tokens().enumerate() {
+                    scores[pos] = arithmetic.attention_dot(q, &past[offset..offset + g.head])?
+                        * scale;
+                }
+                scores[score_len - 1] = arithmetic
+                    .attention_current_dot(q, &key[offset..offset + g.head])?
+                    * scale;
+                arithmetic.attention_softmax_round_f16(scores)?;
+                let g_head = attention_gate(projected, head, g.head);
+                for (tile, out) in attended_head
+                    .chunks_mut(crate::kernels::pinned_attention::VALUE_TILE)
+                    .enumerate()
+                {
+                    let dimension = tile * crate::kernels::pinned_attention::VALUE_TILE;
+                    let len = out.len();
+                    arithmetic.attention_value_tile(
+                        values,
+                        &value[offset + dimension..offset + dimension + len],
+                        offset + dimension,
+                        scores,
+                        out,
+                    )?;
+                    mul_sigmoid_in_place(out, &g_head[dimension..dimension + len]);
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+fn project_shared_head_argmax(
+    output: &OutputHead,
+    transforms: &Transforms,
+    geometry: &Geometry,
+    arithmetic: Arithmetic,
+    hidden: &[f32],
+    logits: &mut Vec<f32>,
+    projection: &mut ProjectionScratch,
+) -> Result<u32> {
+    // Plain unrotated F32 heads with non-pinned accumulation stream row chunks
+    // directly without materializing a full vocabulary logits buffer.
+    if let OutputHead::Plain(tensor) = output
+        && tensor.kind == F32
+        && !transforms.basis(tensor).0
+        && (!matches!(arithmetic, Arithmetic::PinnedSwift)
+            || tensor
+                .dimensions
+                .first()
+                .copied()
+                .is_some_and(|cols| cols < 16))
+    {
+        return argmax_f32_plain_chunked(tensor, hidden, projection.matvec.row_parallelism());
+    }
+    let mut no_executor: Option<&mut (dyn crate::kernels::Pq2ProjectionExecutor + '_)> = None;
+    project_shared_head(
+        output,
+        transforms,
+        geometry,
+        hidden,
+        logits,
+        projection,
+        &mut no_executor,
+    )?;
+    argmax_lowest_id_parallel(logits, projection.matvec.row_parallelism())
+}
+
+fn argmax_f32_plain_chunked(
+    tensor: &Tensor,
+    hidden: &[f32],
+    parallelism: &RowParallelism,
+) -> Result<u32> {
+    let (cols, rows, row_bytes) = crate::kernels::dimensions_geometry(tensor)?;
+    if rows == 0 {
+        return Err(invalid("MTP draft output head has zero rows"));
+    }
+    if cols != hidden.len() {
+        return Err(invalid("MTP draft output head column width mismatch"));
+    }
+    let expected = cols
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| invalid("MTP draft output head byte overflow"))?;
+    if row_bytes != expected {
+        return Err(invalid("MTP draft output head row stride mismatch"));
+    }
+    let total_bytes = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| invalid("MTP draft output head byte overflow"))?;
+    let data = &*tensor.data;
+    if data.len() < total_bytes {
+        return Err(invalid("MTP draft output head data truncated"));
+    }
+    let chunk_rows = if parallelism.workers() <= 1 || rows < 64 {
+        rows
+    } else {
+        rows.div_ceil(parallelism.workers()).max(1)
+    };
+    let chunk_count = rows.div_ceil(chunk_rows);
+    let mut winners: Vec<Option<(u32, f32)>> = vec![None; chunk_count];
+    parallelism.update_chunks(&mut winners, 1, |base_chunk, slot| {
+        let start_row = base_chunk * chunk_rows;
+        let end_row = start_row.saturating_add(chunk_rows).min(rows);
+        let mut row_buf = Vec::new();
+        row_buf.try_reserve_exact(cols)?;
+        let mut best: Option<(u32, f32)> = None;
+        for row_idx in start_row..end_row {
+            let off = row_idx * row_bytes;
+            let row_slice = &data[off..off + row_bytes];
+            row_buf.clear();
+            for chunk in row_slice.as_chunks::<4>().0 {
+                let weight = f32::from_le_bytes(*chunk);
+                if !weight.is_finite() {
+                    return Err(invalid("nonfinite MTP output head weight"));
+                }
+                row_buf.push(weight);
+            }
+            let logit = crate::kernels::float_dot(&row_buf, hidden);
+            if !logit.is_finite() {
+                return Err(invalid("nonfinite MTP draft logit"));
+            }
+            let id = u32::try_from(row_idx)?;
+            if best.is_none_or(|(_, best_val)| logit > best_val) {
+                best = Some((id, logit));
+            }
+        }
+        slot[0] = best;
+        Ok(())
+    })?;
+    reduce_argmax_winners(&winners)
+}
+
+fn argmax_lowest_id_parallel(logits: &[f32], parallelism: &RowParallelism) -> Result<u32> {
+    if logits.is_empty() {
+        return Err(invalid("MTP draft logits are empty"));
+    }
+    if logits.len() < 4096 || parallelism.workers() <= 1 {
+        return argmax_lowest_id(logits);
+    }
+    let chunk_len = logits.len().div_ceil(parallelism.workers()).max(1024);
+    let chunk_count = logits.len().div_ceil(chunk_len);
+    let mut winners: Vec<Option<(u32, f32)>> = vec![None; chunk_count];
+    parallelism.update_chunks(&mut winners, 1, |base_chunk, slot| {
+        let start = base_chunk * chunk_len;
+        let end = start.saturating_add(chunk_len).min(logits.len());
+        let mut best: Option<(u32, f32)> = None;
+        for (offset, &val) in logits[start..end].iter().enumerate() {
+            if !val.is_finite() {
+                return Err(invalid("nonfinite MTP draft logit"));
+            }
+            let id = u32::try_from(start + offset)?;
+            if best.is_none_or(|(_, best_val)| val > best_val) {
+                best = Some((id, val));
+            }
+        }
+        slot[0] = best;
+        Ok(())
+    })?;
+    reduce_argmax_winners(&winners)
+}
+
+fn reduce_argmax_winners(winners: &[Option<(u32, f32)>]) -> Result<u32> {
+    let mut best: Option<(u32, f32)> = None;
+    for &(id, val) in winners.iter().flatten() {
+        if best.is_none_or(|(_, best_val)| val > best_val) {
+            best = Some((id, val));
+        }
+    }
+    best.map(|(id, _)| id)
+        .ok_or_else(|| invalid("MTP draft logits are empty"))
 }
 
 fn project_shared_head(
@@ -1322,6 +1732,189 @@ mod tests {
             .ok_or_else(|| invalid("missing MTP draft"))?
             .reset();
         assert_eq!(q4_decoder.mtp_draft().map(MtpDraftBlock::position), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn step_greedy_into_matches_full_logit_argmax_and_rejects_nonfinite() -> Result<()> {
+        // Tied output rows (1, 3, and 5 share the exact maximum logit); lowest ID (1) must win.
+        let emb = 4_usize;
+        let vocab = 6_usize;
+        let mut tied_model = base_model_with_mtp(emb, 4, 2, 1, 4, vocab, true);
+        let mut tied_out = vec![0.0_f32; emb * vocab];
+        for r in [1_usize, 3, 5] {
+            for c in 0..emb {
+                tied_out[r * emb + c] = 2.0;
+            }
+        }
+        tied_model.tensors.insert(
+            "token_embd.weight".to_owned(),
+            f32_tensor("token_embd.weight", &[emb, vocab], &vec![1.0; emb * vocab]),
+        );
+        tied_model.tensors.insert(
+            "output.weight".to_owned(),
+            f32_tensor("output.weight", &[emb, vocab], &tied_out),
+        );
+        tied_model.tensors.insert(
+            "blk.1.nextn.eh_proj.weight".to_owned(),
+            f32_tensor(
+                "blk.1.nextn.eh_proj.weight",
+                &[2 * emb, emb],
+                &vec![0.5; 2 * emb * emb],
+            ),
+        );
+        let mut dec_full = Qwen35::new(tied_model.clone(), 16)?;
+        let mut dec_greedy = Qwen35::new(tied_model, 16)?;
+        let pre_head = vec![0.5_f32; emb];
+        let mut h_full = Vec::new();
+        let mut h_greedy = Vec::new();
+        let mut logits = Vec::new();
+        dec_full.step_mtp_draft_into(0, &pre_head, 0, &mut h_full, Some(&mut logits))?;
+        let expected_id = argmax_lowest_id(&logits)?;
+        assert_eq!(expected_id, 1);
+
+        let mtp = dec_greedy
+            .mtp_draft
+            .as_mut()
+            .ok_or_else(|| invalid("missing MTP draft"))?;
+        let greedy_id = mtp.step_greedy_into(
+            &dec_greedy.embedding,
+            &dec_greedy.output,
+            &dec_greedy.transforms,
+            0,
+            &pre_head,
+            0,
+            &mut h_greedy,
+        )?;
+        assert_eq!(greedy_id, expected_id);
+        assert_eq!(h_greedy, h_full);
+
+        // Nonfinite output weight must return Err atomically without advancing MTP KV position.
+        let mut bad_model = base_model_with_mtp(emb, 4, 2, 1, 4, vocab, true);
+        let mut bad_out = vec![0.25_f32; emb * vocab];
+        bad_out[2 * emb] = f32::NAN;
+        bad_model.tensors.insert(
+            "output.weight".to_owned(),
+            f32_tensor("output.weight", &[emb, vocab], &bad_out),
+        );
+        let mut dec_bad = Qwen35::new(bad_model, 16)?;
+        let mtp_bad = dec_bad
+            .mtp_draft
+            .as_mut()
+            .ok_or_else(|| invalid("missing MTP draft"))?;
+        let err = mtp_bad.step_greedy_into(
+            &dec_bad.embedding,
+            &dec_bad.output,
+            &dec_bad.transforms,
+            0,
+            &pre_head,
+            0,
+            &mut h_greedy,
+        );
+        assert!(err.is_err());
+        assert_eq!(mtp_bad.position(), 0);
+        assert!(h_greedy.is_empty());
+
+        // Infinity logit on large parallel-argmax path also fails and ties break on lowest ID.
+        let mut vec_logits = vec![1.0_f32; 5000];
+        vec_logits[123] = 9.0;
+        vec_logits[4000] = 9.0;
+        assert_eq!(
+            argmax_lowest_id_parallel(&vec_logits, &RowParallelism::default())?,
+            123
+        );
+        vec_logits[4999] = f32::INFINITY;
+        assert!(argmax_lowest_id_parallel(&vec_logits, &RowParallelism::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_six_head_mtp_attention_matches_scalar_reference_zero_ulp() -> Result<()> {
+        let heads = 6_usize;
+        let kv_heads = 1_usize;
+        let head = 64_usize;
+        let g = Geometry {
+            embedding: 64,
+            feed_forward: 64,
+            heads,
+            kv_heads,
+            head,
+            rope: head,
+            rope_sections: [head / 2, 0, 0, 0],
+            rope_base: 10_000.0,
+            epsilon: 1e-6,
+            ssm_head: 2,
+            ssm_keys: 1,
+            ssm_values: 1,
+            convolution: 2,
+        };
+        let mut keys = KvCache::new(kv_heads * head, 16)?;
+        let mut values = KvCache::new(kv_heads * head, 16)?;
+        for step in 0..4_usize {
+            keys.reserve_append()?;
+            values.reserve_append()?;
+            let mut k = pattern(kv_heads * head, 10 + step, 0.5);
+            let mut v = pattern(kv_heads * head, 20 + step, 0.5);
+            assert!(round_f16_slice(&mut k));
+            assert!(round_f16_slice(&mut v));
+            keys.append(&k);
+            values.append(&v);
+        }
+        let query = pattern(heads * head, 31, 0.5);
+        let projected = pattern(2 * heads * head, 41, 0.5);
+        let mut cur_k = pattern(kv_heads * head, 51, 0.5);
+        let mut cur_v = pattern(kv_heads * head, 61, 0.5);
+        assert!(round_f16_slice(&mut cur_k));
+        assert!(round_f16_slice(&mut cur_v));
+
+        let score_len = 5_usize;
+        let scale = 1.0 / small_float(head)?.sqrt();
+        let parallelism = RowParallelism::default();
+
+        let mut scalar_out = vec![0.0_f32; heads * head];
+        let mut scalar_scores = vec![0.0_f32; heads * score_len];
+        attend_mtp_scalar(
+            &g,
+            Arithmetic::PinnedSwift,
+            score_len,
+            scale,
+            heads / kv_heads,
+            &keys,
+            &values,
+            &query,
+            &projected,
+            &cur_k,
+            &cur_v,
+            &mut scalar_out,
+            &mut scalar_scores,
+            &parallelism,
+        )?;
+
+        let mut grouped_out = vec![0.0_f32; heads * head];
+        let mut grouped_scores = vec![0.0_f32; heads * score_len];
+        let mut packed = vec![[0_u16; 6]; score_len];
+        attention_six::attend_group::<6>(
+            &g,
+            0,
+            &query,
+            &projected,
+            &keys,
+            &values,
+            &cur_k,
+            &cur_v,
+            &mut grouped_out,
+            &mut grouped_scores,
+            &mut packed,
+            scale,
+        )?;
+
+        for (i, (&actual, &expected)) in grouped_out.iter().zip(&scalar_out).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "0-ULP mismatch at element {i}: grouped={actual} scalar={expected}"
+            );
+        }
         Ok(())
     }
 }

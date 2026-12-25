@@ -377,13 +377,13 @@ impl SwiftVisionEncoder {
         let n_pos = patch_cols * patch_rows;
         let n_tokens = nx * ny;
 
-        let mut tile = ProjectionTile::with_backend(self.backend);
-        tile.set_row_parallelism(self.row_parallelism.clone());
-        let mut projector = TiledProjector {
-            tile,
-            inputs: vec![Vec::new(); MAX_TILE_TOKENS],
-            outputs: vec![Vec::new(); MAX_TILE_TOKENS],
-        };
+        let max_tile_width = (self.config.patch_size * self.config.patch_size * 3)
+            .max(self.config.hidden_size * 3)
+            .max(self.config.intermediate_size)
+            .max(self.config.hidden_size * self.config.spatial_merge * self.config.spatial_merge)
+            .max(self.config.projection_dim);
+        let mut projector =
+            TiledProjector::new(self.backend, &self.row_parallelism, max_tile_width)?;
 
         let (mut hidden, patch_coords) = self.extract_and_embed_patches(
             &planar,
@@ -405,9 +405,27 @@ impl SwiftVisionEncoder {
         )?;
         let rope_cache = build_vit_rope_cache(&self.config, &patch_coords)?;
 
-        for block in &self.blocks {
+        if let Some(first_block) = self.blocks.first() {
+            layer_norm_rows(
+                &hidden,
+                n_pos,
+                self.config.hidden_size,
+                &first_block.ln1_w,
+                &first_block.ln1_b,
+                self.config.eps,
+                &mut norm_buf,
+                &self.row_parallelism,
+                self.backend,
+            )?;
+        }
+        for (block_idx, block) in self.blocks.iter().enumerate() {
+            let (next_ln_w, next_ln_b) = self.blocks.get(block_idx + 1).map_or(
+                (self.post_ln_w.as_slice(), self.post_ln_b.as_slice()),
+                |next| (next.ln1_w.as_slice(), next.ln1_b.as_slice()),
+            );
             self.run_vit_block(
                 block,
+                (next_ln_w, next_ln_b),
                 n_pos,
                 &rope_cache,
                 &mut hidden,
@@ -416,18 +434,19 @@ impl SwiftVisionEncoder {
                 &mut projector,
             )?;
         }
-
-        layer_norm_rows(
-            &hidden,
-            n_pos,
-            self.config.hidden_size,
-            &self.post_ln_w,
-            &self.post_ln_b,
-            self.config.eps,
-            &mut norm_buf,
-            &self.row_parallelism,
-            self.backend,
-        )?;
+        if self.blocks.is_empty() {
+            layer_norm_rows(
+                &hidden,
+                n_pos,
+                self.config.hidden_size,
+                &self.post_ln_w,
+                &self.post_ln_b,
+                self.config.eps,
+                &mut norm_buf,
+                &self.row_parallelism,
+                self.backend,
+            )?;
+        }
         let embeddings = self.run_merger(&norm_buf, n_tokens, &mut projector)?;
         Ok(EncodedImage {
             grid_width: nx,
@@ -439,11 +458,12 @@ impl SwiftVisionEncoder {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Reuse layer-level ViT scratch buffers across transformer blocks."
+        reason = "Reuse layer-level ViT scratch buffers across transformer blocks with fused LayerNorm."
     )]
     fn run_vit_block(
         &self,
         block: &VitBlock,
+        next_ln: (&[f32], &[f32]),
         n_pos: usize,
         rope_cache: &[(f32, f32)],
         hidden: &mut [f32],
@@ -451,17 +471,6 @@ impl SwiftVisionEncoder {
         attn: &mut AttentionScratch,
         projector: &mut TiledProjector,
     ) -> Result<()> {
-        layer_norm_rows(
-            hidden,
-            n_pos,
-            self.config.hidden_size,
-            &block.ln1_w,
-            &block.ln1_b,
-            self.config.eps,
-            norm_buf,
-            &self.row_parallelism,
-            self.backend,
-        )?;
         run_self_attention(
             block,
             &self.config,
@@ -474,35 +483,17 @@ impl SwiftVisionEncoder {
             &self.row_parallelism,
             self.backend,
         )?;
-        if !is_finite_slice(hidden) {
-            return Err(invalid("nonfinite values after ViT attention residual"));
-        }
-
-        layer_norm_rows(
-            hidden,
-            n_pos,
-            self.config.hidden_size,
-            &block.ln2_w,
-            &block.ln2_b,
-            self.config.eps,
-            norm_buf,
-            &self.row_parallelism,
-            self.backend,
-        )?;
         run_mlp_block(
             block,
             &self.config,
             n_pos,
             norm_buf,
             hidden,
+            next_ln,
             projector,
             &self.row_parallelism,
             self.backend,
-        )?;
-        if !is_finite_slice(hidden) {
-            return Err(invalid("nonfinite values after ViT MLP residual"));
-        }
-        Ok(())
+        )
     }
 
     #[expect(
@@ -572,7 +563,6 @@ impl SwiftVisionEncoder {
                 &mut hidden[base_idx * d..(base_idx + chunk) * d],
                 d,
                 |base_t, dst_chunk| {
-                    let mut pos_row = vec![0.0_f32; d];
                     for (offset, dst) in dst_chunk.chunks_exact_mut(d).enumerate() {
                         let t = base_t + offset;
                         let (py, px) = coord_chunk[t];
@@ -584,13 +574,12 @@ impl SwiftVisionEncoder {
                             patch_rows,
                             px,
                             py,
-                            &mut pos_row,
+                            dst,
                         )?;
-                        add_three_slices(
+                        add_in_place_two_slices(
                             dst,
                             &patch_outputs[t],
                             &self.patch_bias,
-                            &pos_row,
                             self.backend,
                         );
                     }
@@ -667,6 +656,36 @@ struct TiledProjector {
     outputs: Vec<Vec<f32>>,
 }
 
+impl TiledProjector {
+    fn new(
+        backend: MatvecBackend,
+        row_parallelism: &RowParallelism,
+        row_capacity: usize,
+    ) -> Result<Self> {
+        let mut tile = ProjectionTile::with_backend(backend);
+        tile.set_row_parallelism(row_parallelism.clone());
+        let mut inputs = Vec::new();
+        inputs.try_reserve_exact(MAX_TILE_TOKENS)?;
+        let mut outputs = Vec::new();
+        outputs.try_reserve_exact(MAX_TILE_TOKENS)?;
+        for _ in 0..MAX_TILE_TOKENS {
+            let mut in_row = Vec::new();
+            let mut out_row = Vec::new();
+            if row_capacity > 0 {
+                in_row.try_reserve_exact(row_capacity)?;
+                out_row.try_reserve_exact(row_capacity)?;
+            }
+            inputs.push(in_row);
+            outputs.push(out_row);
+        }
+        Ok(Self {
+            tile,
+            inputs,
+            outputs,
+        })
+    }
+}
+
 struct AttentionScratch {
     q_heads: Vec<f32>,
     k_heads: Vec<f32>,
@@ -679,7 +698,7 @@ impl AttentionScratch {
     fn new(len: usize, num_heads: usize, n_pos: usize, workers: usize) -> Result<Self> {
         let score_slots = num_heads.max(workers);
         let score_len = score_slots
-            .checked_mul(4)
+            .checked_mul(8)
             .and_then(|n| n.checked_mul(n_pos))
             .ok_or_else(|| invalid("vision attention score scratch overflow"))?;
         let mut head_scores = Vec::new();
@@ -704,8 +723,13 @@ fn copy_tile_rows(
 ) {
     for (t, dst) in inputs.iter_mut().take(chunk).enumerate() {
         let tok = tile_start + t;
-        dst.resize(width, 0.0);
-        dst.copy_from_slice(&src[tok * width..(tok + 1) * width]);
+        let src_row = &src[tok * width..(tok + 1) * width];
+        if dst.len() == width {
+            dst.copy_from_slice(src_row);
+        } else {
+            dst.clear();
+            dst.extend_from_slice(src_row);
+        }
     }
 }
 
@@ -1122,14 +1146,14 @@ fn add_bias_and_rope_head(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Reuse preallocated head-major scratch buffers across all 27 ViT layers without inner heap allocation."
+    reason = "Reuse preallocated head-major scratch buffers across all 27 ViT layers with fused residual LayerNorm."
 )]
 fn run_self_attention(
     block: &VitBlock,
     config: &VisionConfig,
     n_pos: usize,
     rope_cache: &[(f32, f32)],
-    normed: &[f32],
+    norm_buf: &mut [f32],
     attn: &mut AttentionScratch,
     hidden: &mut [f32],
     projector: &mut TiledProjector,
@@ -1143,7 +1167,7 @@ fn run_self_attention(
         config,
         n_pos,
         rope_cache,
-        normed,
+        norm_buf,
         attn,
         projector,
         row_parallelism,
@@ -1165,6 +1189,7 @@ fn run_self_attention(
         n_pos,
         &attn.head_out,
         hidden,
+        norm_buf,
         projector,
         row_parallelism,
         backend,
@@ -1195,13 +1220,13 @@ fn run_attn_work_unit(
     let mut out_cursor = &mut unit.out_chunk[..];
     for head in first_head..=last_head {
         let q_begin = if head == first_head {
-            (unit.tile_start % unit.head_tiles) * 4
+            (unit.tile_start % unit.head_tiles) * 8
         } else {
             0
         };
         let q_end = if head == last_head {
             let rem = unit.tile_end % unit.head_tiles;
-            if rem == 0 { unit.n_pos } else { rem * 4 }
+            if rem == 0 { unit.n_pos } else { rem * 8 }
         } else {
             unit.n_pos
         };
@@ -1239,8 +1264,8 @@ fn dispatch_self_attention_heads(
 ) -> Result<()> {
     let head_plane = n_pos * d_head;
     let kq_scale = 1.0_f32 / head_sqrt(d_head)?;
-    let score_stride = 4 * n_pos;
-    let head_tiles = n_pos.div_ceil(4);
+    let score_stride = 8 * n_pos;
+    let head_tiles = n_pos.div_ceil(8);
     let total_tiles = num_heads * head_tiles;
     let workers = row_parallelism.workers();
 
@@ -1258,7 +1283,7 @@ fn dispatch_self_attention_heads(
                 num_heads * head_plane
             } else {
                 let h = tile_end / head_tiles;
-                let q = (tile_end % head_tiles) * 4;
+                let q = (tile_end % head_tiles) * 8;
                 (h * n_pos + q) * d_head
             };
             let (out_chunk, next_out) = out_rem.split_at_mut(end_elem - prev_elem);
@@ -1292,8 +1317,8 @@ fn dispatch_self_attention_heads(
         let q_head = &attn.q_heads[head * head_plane..(head + 1) * head_plane];
         let k_head = &attn.k_heads[head * head_plane..(head + 1) * head_plane];
         let v_head = &attn.v_heads[head * head_plane..(head + 1) * head_plane];
-        attend_head_four_queries(
-            q_head, k_head, v_head, n_pos, d_head, kq_scale, scores_buf, out_head, backend,
+        attend_head_query_slice(
+            q_head, k_head, v_head, n_pos, n_pos, d_head, kq_scale, scores_buf, out_head, backend,
         )?;
     }
     Ok(())
@@ -1430,6 +1455,12 @@ fn attend_head_query_slice(
     if !matches!(backend, MatvecBackend::Scalar)
         && let Some(neon) = fearless_simd::Level::baseline().as_neon()
     {
+        if q_count >= 8 && scores_buf.len() >= 8 * n_pos {
+            return attend_head_eight_queries_neon(
+                neon, q_slice, k_head, v_head, n_pos, q_count, d_head, kq_scale, scores_buf,
+                out_slice,
+            );
+        }
         return attend_head_four_queries_neon(
             neon, q_slice, k_head, v_head, n_pos, q_count, d_head, kq_scale, scores_buf, out_slice,
         );
@@ -1495,6 +1526,20 @@ fn attend_head_query_slice(
         attend_single_query(q, k_head, v_head, d_head, kq_scale, s0, out_row)?;
     }
     Ok(())
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[inline]
+fn reduce2_f32x4(a0: f32x4<Neon>, a1: f32x4<Neon>) -> [f32; 2] {
+    let p01 = a0.unzip_low(a1) + a0.unzip_high(a1);
+    let sums = (p01.unzip_low(p01) + p01.unzip_high(p01)).to_array();
+    [sums[0], sums[1]]
 }
 
 #[cfg(all(
@@ -1657,6 +1702,261 @@ fn softmax_four_queries_neon(neon: Neon, scores: [&mut [f32]; 4]) -> Result<()> 
         }
     }
     Ok(())
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Vectorized 8-query tiled ViT attention on baseline NEON (2x K/V reuse vs 4-query)."
+)]
+fn attend_head_eight_queries_neon(
+    neon: Neon,
+    q_slice: &[f32],
+    k_head: &[f32],
+    v_head: &[f32],
+    n_pos: usize,
+    q_count: usize,
+    d_head: usize,
+    kq_scale: f32,
+    scores_buf: &mut [f32],
+    out_slice: &mut [f32],
+) -> Result<()> {
+    let oct_end = (q_count / 8) * 8;
+    if oct_end > 0 {
+        let (s0, rest) = scores_buf.split_at_mut(n_pos);
+        let (s1, rest) = rest.split_at_mut(n_pos);
+        let (s2, rest) = rest.split_at_mut(n_pos);
+        let (s3, rest) = rest.split_at_mut(n_pos);
+        let (s4, rest) = rest.split_at_mut(n_pos);
+        let (s5, rest) = rest.split_at_mut(n_pos);
+        let (s6, s7) = rest.split_at_mut(n_pos);
+        let s7 = &mut s7[..n_pos];
+
+        for q_base in (0..oct_end).step_by(8) {
+            let qs: [&[f32]; 8] = std::array::from_fn(|qi| {
+                &q_slice[(q_base + qi) * d_head..(q_base + qi + 1) * d_head]
+            });
+            qk_eight_queries_neon(
+                neon,
+                qs,
+                k_head,
+                n_pos,
+                d_head,
+                kq_scale,
+                &mut [s0, s1, s2, s3, s4, s5, s6, s7],
+            )?;
+            softmax_four_queries_neon(neon, [s0, s1, s2, s3])?;
+            softmax_four_queries_neon(neon, [s4, s5, s6, s7])?;
+            let (o0, rest) = out_slice[q_base * d_head..(q_base + 8) * d_head].split_at_mut(d_head);
+            let (o1, rest) = rest.split_at_mut(d_head);
+            let (o2, rest) = rest.split_at_mut(d_head);
+            let (o3, rest) = rest.split_at_mut(d_head);
+            let (o4, rest) = rest.split_at_mut(d_head);
+            let (o5, rest) = rest.split_at_mut(d_head);
+            let (o6, o7) = rest.split_at_mut(d_head);
+            pv_eight_queries_neon(
+                neon,
+                [s0, s1, s2, s3, s4, s5, s6, s7],
+                v_head,
+                n_pos,
+                d_head,
+                [o0, o1, o2, o3, o4, o5, o6, o7],
+            );
+        }
+    }
+
+    if oct_end < q_count {
+        attend_head_four_queries_neon(
+            neon,
+            &q_slice[oct_end * d_head..],
+            k_head,
+            v_head,
+            n_pos,
+            q_count - oct_end,
+            d_head,
+            kq_scale,
+            &mut scores_buf[..4 * n_pos],
+            &mut out_slice[oct_end * d_head..],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+fn qk_eight_queries_neon(
+    neon: Neon,
+    qs: [&[f32]; 8],
+    k_head: &[f32],
+    n_pos: usize,
+    d_head: usize,
+    kq_scale: f32,
+    scores: &mut [&mut [f32]; 8],
+) -> Result<()> {
+    let k_pair_end = (n_pos / 2) * 2;
+    let d_vec_end = (d_head / 4) * 4;
+    let mut all_finite = kq_scale.is_finite();
+
+    for k_base in (0..k_pair_end).step_by(2) {
+        let k0 = &k_head[k_base * d_head..(k_base + 1) * d_head];
+        let k1 = &k_head[(k_base + 1) * d_head..(k_base + 2) * d_head];
+        let mut acc = [[f32x4::splat(neon, 0.0); 2]; 8];
+        for d in (0..d_vec_end).step_by(4) {
+            let kv0 = f32x4::from_slice(neon, &k0[d..d + 4]);
+            let kv1 = f32x4::from_slice(neon, &k1[d..d + 4]);
+            for qi in 0..8 {
+                let qv = f32x4::from_slice(neon, &qs[qi][d..d + 4]);
+                acc[qi][0] = qv.mul_add_precise(kv0, acc[qi][0]);
+                acc[qi][1] = qv.mul_add_precise(kv1, acc[qi][1]);
+            }
+        }
+        for qi in 0..8 {
+            let [mut dot0, mut dot1] = reduce2_f32x4(acc[qi][0], acc[qi][1]);
+            for d in d_vec_end..d_head {
+                let qv = qs[qi][d];
+                dot0 = qv.mul_add(k0[d], dot0);
+                dot1 = qv.mul_add(k1[d], dot1);
+            }
+            let s0_val = dot0 * kq_scale;
+            let s1_val = dot1 * kq_scale;
+            all_finite &= s0_val.is_finite() & s1_val.is_finite();
+            scores[qi][k_base] = s0_val;
+            scores[qi][k_base + 1] = s1_val;
+        }
+    }
+
+    if k_pair_end < n_pos {
+        let k = &k_head[k_pair_end * d_head..(k_pair_end + 1) * d_head];
+        let mut acc = [f32x4::splat(neon, 0.0); 8];
+        for d in (0..d_vec_end).step_by(4) {
+            let kv = f32x4::from_slice(neon, &k[d..d + 4]);
+            for (qi, &q) in qs.iter().enumerate() {
+                acc[qi] = f32x4::from_slice(neon, &q[d..d + 4]).mul_add_precise(kv, acc[qi]);
+            }
+        }
+        let lo = reduce4_f32x4(acc[0], acc[1], acc[2], acc[3]).to_array();
+        let hi = reduce4_f32x4(acc[4], acc[5], acc[6], acc[7]).to_array();
+        let mut dots = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
+        for (qi, dst) in dots.iter_mut().enumerate() {
+            for d in d_vec_end..d_head {
+                *dst = qs[qi][d].mul_add(k[d], *dst);
+            }
+            *dst *= kq_scale;
+            all_finite &= dst.is_finite();
+            scores[qi][k_pair_end] = *dst;
+        }
+    }
+
+    if !all_finite {
+        return Err(invalid("nonfinite ViT attention dot product"));
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tile 8-query P*V over k-chunks resident in L1D across d_head sub-tiles."
+)]
+fn pv_tile_chunks_eight<const W: usize>(
+    neon: Neon,
+    scores: [&[f32]; 8],
+    v_head: &[f32],
+    k_start: usize,
+    k_end: usize,
+    d_head: usize,
+    d_off: usize,
+    out: &mut [&mut [f32]; 8],
+) {
+    let mut acc = if k_start == 0 {
+        [[f32x4::splat(neon, 0.0); W]; 8]
+    } else {
+        std::array::from_fn(|row| {
+            std::array::from_fn(|c| {
+                f32x4::from_slice(neon, &out[row][d_off + c * 4..d_off + (c + 1) * 4])
+            })
+        })
+    };
+    for v_tok in k_start..k_end {
+        let p: [f32x4<Neon>; 8] = std::array::from_fn(|row| f32x4::splat(neon, scores[row][v_tok]));
+        let v_base = v_tok * d_head + d_off;
+        for c in 0..W {
+            let vv = f32x4::from_slice(neon, &v_head[v_base + c * 4..v_base + (c + 1) * 4]);
+            for row in 0..8 {
+                acc[row][c] = p[row].mul_add_precise(vv, acc[row][c]);
+            }
+        }
+    }
+    for (dst, row_acc) in out.iter_mut().zip(acc) {
+        for (c, vec) in row_acc.into_iter().enumerate() {
+            vec.store_slice(&mut dst[d_off + c * 4..d_off + (c + 1) * 4]);
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+fn pv_eight_queries_neon(
+    neon: Neon,
+    scores: [&[f32]; 8],
+    v_head: &[f32],
+    n_pos: usize,
+    d_head: usize,
+    mut out: [&mut [f32]; 8],
+) {
+    let d_8 = (d_head / 8) * 8;
+    let d_4 = (d_head / 4) * 4;
+    let k_tile = (4096 / d_head.max(1)).clamp(16, 64);
+    if d_4 < d_head {
+        for row in &mut out {
+            row[d_4..d_head].fill(0.0);
+        }
+    }
+    for k_start in (0..n_pos).step_by(k_tile) {
+        let k_end = (k_start + k_tile).min(n_pos);
+        for d_off in (0..d_8).step_by(8) {
+            pv_tile_chunks_eight::<2>(
+                neon, scores, v_head, k_start, k_end, d_head, d_off, &mut out,
+            );
+        }
+        if d_4 > d_8 {
+            pv_tile_chunks_eight::<1>(neon, scores, v_head, k_start, k_end, d_head, d_8, &mut out);
+        }
+        if d_4 < d_head {
+            for v_tok in k_start..k_end {
+                let v = &v_head[v_tok * d_head..(v_tok + 1) * d_head];
+                let ps: [f32; 8] = std::array::from_fn(|row| scores[row][v_tok]);
+                for d in d_4..d_head {
+                    let vv = v[d];
+                    for row in 0..8 {
+                        out[row][d] = ps[row].mul_add(vv, out[row][d]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(all(
@@ -1956,7 +2256,7 @@ fn attend_single_query(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Pass explicit projection buffers and row-worker pool for attention output."
+    reason = "Pass explicit projection buffers and row-worker pool for attention output fused with ln2."
 )]
 fn project_attn_output(
     block: &VitBlock,
@@ -1964,6 +2264,7 @@ fn project_attn_output(
     n_pos: usize,
     head_out: &[f32],
     hidden: &mut [f32],
+    norm_buf: &mut [f32],
     projector: &mut TiledProjector,
     row_parallelism: &RowParallelism,
     backend: MatvecBackend,
@@ -1971,7 +2272,7 @@ fn project_attn_output(
     let d = config.hidden_size;
     let d_head = d / config.num_heads;
     let head_plane = n_pos * d_head;
-    if hidden.len() != n_pos * d {
+    if hidden.len() != n_pos * d || norm_buf.len() != n_pos * d {
         return Err(invalid("ViT attention residual buffer length mismatch"));
     }
     let pinned_out =
@@ -1980,7 +2281,9 @@ fn project_attn_output(
         let chunk = (n_pos - tile_start).min(MAX_TILE_TOKENS);
         for (t, dst) in projector.inputs.iter_mut().take(chunk).enumerate() {
             let tok = tile_start + t;
-            dst.resize(d, 0.0);
+            if dst.len() != d {
+                dst.resize(d, 0.0);
+            }
             for head in 0..config.num_heads {
                 let src_off = head * head_plane + tok * d_head;
                 dst[head * d_head..(head + 1) * d_head]
@@ -1995,10 +2298,15 @@ fn project_attn_output(
             pinned_out,
             &|| Ok(()),
         )?;
-        add_in_place_bias_rows(
-            &mut hidden[tile_start * d..(tile_start + chunk) * d],
+        let span = tile_start * d..(tile_start + chunk) * d;
+        fused_residual_add_layer_norm_rows(
+            &mut hidden[span.clone()],
             &projector.outputs[..chunk],
             &block.attn_out_b,
+            &block.ln2_w,
+            &block.ln2_b,
+            config.eps,
+            &mut norm_buf[span],
             row_parallelism,
             backend,
         )?;
@@ -2082,10 +2390,18 @@ fn apply_bias_gelu_rows(
         && let Some(neon) = fearless_simd::Level::baseline().as_neon()
     {
         return row_parallelism.update_chunks(rows, 1, |_, row_chunk| {
-            let (bias_chunks, bias_tail) = bias.as_chunks::<4>();
+            let (bias8, bias_rem8) = bias.as_chunks::<8>();
+            let (bias4, bias_tail) = bias_rem8.as_chunks::<4>();
             for proj_row in row_chunk {
-                let (dst_chunks, dst_tail) = proj_row.as_chunks_mut::<4>();
-                for (dst, b) in dst_chunks.iter_mut().zip(bias_chunks) {
+                let (dst8, dst_rem8) = proj_row.as_chunks_mut::<8>();
+                for (dst, b) in dst8.iter_mut().zip(bias8) {
+                    let x0 = f32x4::from_slice(neon, &dst[..4]) + f32x4::from_slice(neon, &b[..4]);
+                    let x1 = f32x4::from_slice(neon, &dst[4..]) + f32x4::from_slice(neon, &b[4..]);
+                    gelu_tanh_x4(neon, x0).store_slice(&mut dst[..4]);
+                    gelu_tanh_x4(neon, x1).store_slice(&mut dst[4..]);
+                }
+                let (dst4, dst_tail) = dst_rem8.as_chunks_mut::<4>();
+                for (dst, b) in dst4.iter_mut().zip(bias4) {
                     let x = f32x4::from_slice(neon, dst) + f32x4::from_slice(neon, b);
                     gelu_tanh_x4(neon, x).store_slice(dst);
                 }
@@ -2135,41 +2451,6 @@ fn add_two_slices(dst: &mut [f32], a: &[f32], b: &[f32], backend: MatvecBackend)
 
     for (dst_s, (&va, &vb)) in dst.iter_mut().zip(a.iter().zip(b)) {
         *dst_s = va + vb;
-    }
-}
-
-#[inline]
-fn add_three_slices(dst: &mut [f32], a: &[f32], b: &[f32], c: &[f32], backend: MatvecBackend) {
-    #[cfg(all(
-        feature = "experimental-neon",
-        target_arch = "aarch64",
-        target_os = "windows",
-        target_env = "msvc",
-        target_feature = "neon"
-    ))]
-    if !matches!(backend, MatvecBackend::Scalar)
-        && let Some(neon) = fearless_simd::Level::baseline().as_neon()
-    {
-        let (d4, d_tail) = dst.as_chunks_mut::<4>();
-        let (a4, a_tail) = a.as_chunks::<4>();
-        let (b4, b_tail) = b.as_chunks::<4>();
-        let (c4, c_tail) = c.as_chunks::<4>();
-        for (((dst_v, av), bv), cv) in d4.iter_mut().zip(a4).zip(b4).zip(c4) {
-            ((f32x4::from_slice(neon, av) + f32x4::from_slice(neon, bv))
-                + f32x4::from_slice(neon, cv))
-            .store_slice(dst_v);
-        }
-        for (dst_s, ((&va, &vb), &vc)) in
-            d_tail.iter_mut().zip(a_tail.iter().zip(b_tail).zip(c_tail))
-        {
-            *dst_s = va + vb + vc;
-        }
-        return;
-    }
-    let _ = backend;
-
-    for (dst_s, ((&va, &vb), &vc)) in dst.iter_mut().zip(a.iter().zip(b).zip(c)) {
-        *dst_s = va + vb + vc;
     }
 }
 
@@ -2224,6 +2505,7 @@ fn add_bias_rows(
     })
 }
 
+#[cfg(test)]
 fn add_in_place_bias_rows(
     dst: &mut [f32],
     rows: &[Vec<f32>],
@@ -2245,20 +2527,21 @@ fn add_in_place_bias_rows(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Explicit ViT MLP scratch, tile buffers and row-worker pool."
+    reason = "Explicit ViT MLP scratch, tile buffers, fused next LayerNorm, and row-worker pool."
 )]
 fn run_mlp_block(
     block: &VitBlock,
     config: &VisionConfig,
     n_pos: usize,
-    normed: &[f32],
+    norm_buf: &mut [f32],
     hidden: &mut [f32],
+    next_ln: (&[f32], &[f32]),
     projector: &mut TiledProjector,
     row_parallelism: &RowParallelism,
     backend: MatvecBackend,
 ) -> Result<()> {
     let d = config.hidden_size;
-    if hidden.len() != n_pos * d {
+    if hidden.len() != n_pos * d || norm_buf.len() != n_pos * d {
         return Err(invalid("ViT MLP residual buffer length mismatch"));
     }
     let pinned_up =
@@ -2267,7 +2550,7 @@ fn run_mlp_block(
         !matches!(backend, MatvecBackend::Scalar) && block.ffn_down_w.kind == crate::kernels::F16;
     for tile_start in (0..n_pos).step_by(MAX_TILE_TOKENS) {
         let chunk = (n_pos - tile_start).min(MAX_TILE_TOKENS);
-        copy_tile_rows(&mut projector.inputs, chunk, normed, tile_start, d);
+        copy_tile_rows(&mut projector.inputs, chunk, norm_buf, tile_start, d);
         projector.tile.project_with_previous(
             None,
             &block.ffn_up_w,
@@ -2291,10 +2574,15 @@ fn run_mlp_block(
             pinned_down,
             &|| Ok(()),
         )?;
-        add_in_place_bias_rows(
-            &mut hidden[tile_start * d..(tile_start + chunk) * d],
+        let span = tile_start * d..(tile_start + chunk) * d;
+        fused_residual_add_layer_norm_rows(
+            &mut hidden[span.clone()],
             &projector.outputs[..chunk],
             &block.ffn_down_b,
+            next_ln.0,
+            next_ln.1,
+            config.eps,
+            &mut norm_buf[span],
             row_parallelism,
             backend,
         )?;
@@ -2383,6 +2671,122 @@ fn layer_norm_row_neon(
         let normalized = (s - mean) * inv_std;
         *d = normalized.mul_add(w, b);
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fuses residual bias addition into L1-warm LayerNorm with explicit worker pool."
+)]
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "Standard LayerNorm mean/variance accumulation in binary64 rounded back to binary32."
+)]
+fn fused_residual_add_layer_norm_rows(
+    hidden: &mut [f32],
+    proj_rows: &[Vec<f32>],
+    proj_bias: &[f32],
+    ln_weight: &[f32],
+    ln_bias: &[f32],
+    eps: f32,
+    norm_out: &mut [f32],
+    row_parallelism: &RowParallelism,
+    backend: MatvecBackend,
+) -> Result<()> {
+    let cols = proj_bias.len();
+    if cols == 0
+        || hidden.len() != proj_rows.len() * cols
+        || norm_out.len() != hidden.len()
+        || ln_weight.len() != cols
+        || ln_bias.len() != cols
+        || proj_rows.iter().any(|row| row.len() != cols)
+    {
+        return Err(invalid("invalid fused residual LayerNorm dimensions"));
+    }
+
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    if !matches!(backend, MatvecBackend::Scalar)
+        && let Some(neon) = fearless_simd::Level::baseline().as_neon()
+    {
+        return row_parallelism.update_paired_chunks(
+            hidden,
+            cols,
+            norm_out,
+            cols,
+            |base_row, h_chunk, n_chunk| {
+                for (offset, (h_row, n_row)) in h_chunk
+                    .chunks_exact_mut(cols)
+                    .zip(n_chunk.chunks_exact_mut(cols))
+                    .enumerate()
+                {
+                    add_in_place_two_slices(
+                        h_row,
+                        &proj_rows[base_row + offset],
+                        proj_bias,
+                        backend,
+                    );
+                    if !is_finite_slice(h_row) {
+                        return Err(invalid("nonfinite values in ViT residual stream"));
+                    }
+                    layer_norm_row_neon(neon, h_row, n_row, ln_weight, ln_bias, eps);
+                    if !is_finite_slice(n_row) {
+                        return Err(invalid("nonfinite LayerNorm output"));
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
+
+    let inv_cols = 1.0_f64 / (cols as f64);
+    row_parallelism.update_paired_chunks(
+        hidden,
+        cols,
+        norm_out,
+        cols,
+        |base_row, h_chunk, n_chunk| {
+            for (offset, (h_row, n_row)) in h_chunk
+                .chunks_exact_mut(cols)
+                .zip(n_chunk.chunks_exact_mut(cols))
+                .enumerate()
+            {
+                add_in_place_two_slices(h_row, &proj_rows[base_row + offset], proj_bias, backend);
+                if !is_finite_slice(h_row) {
+                    return Err(invalid("nonfinite values in ViT residual stream"));
+                }
+                let mut sum = 0.0_f64;
+                for &v in &*h_row {
+                    sum += f64::from(v);
+                }
+                let mean = sum * inv_cols;
+                let mut var = 0.0_f64;
+                for &v in &*h_row {
+                    let diff = f64::from(v) - mean;
+                    var = diff.mul_add(diff, var);
+                }
+                let inv_std = 1.0_f64 / var.mul_add(inv_cols, f64::from(eps)).sqrt();
+                for ((d, &s), (&w, &b)) in n_row
+                    .iter_mut()
+                    .zip(&*h_row)
+                    .zip(ln_weight.iter().zip(ln_bias))
+                {
+                    let normalized = ((f64::from(s) - mean) * inv_std) as f32;
+                    *d = normalized.mul_add(w, b);
+                }
+                if !is_finite_slice(n_row) {
+                    return Err(invalid("nonfinite LayerNorm output"));
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 #[expect(
@@ -4042,13 +4446,7 @@ mod tests {
         let normed = varied_values(n_pos * d, 29, 0.15);
         let run_fill = |backend: MatvecBackend, workers: usize| -> Result<AttentionScratch> {
             let policy = RowParallelism::new(workers)?;
-            let mut tile = ProjectionTile::with_backend(backend);
-            tile.set_row_parallelism(policy.clone());
-            let mut projector = TiledProjector {
-                tile,
-                inputs: vec![Vec::new(); MAX_TILE_TOKENS],
-                outputs: vec![Vec::new(); MAX_TILE_TOKENS],
-            };
+            let mut projector = TiledProjector::new(backend, &policy, 3 * d)?;
             let mut attn = AttentionScratch::new(n_pos * d, cfg.num_heads, n_pos, workers)?;
             fill_qkv_heads(
                 &block,
@@ -4179,6 +4577,208 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "experimental-neon",
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc",
+        target_feature = "neon"
+    ))]
+    #[test]
+    fn eight_query_neon_attention_matches_four_query_and_scalar() -> Result<()> {
+        let Some(neon) = fearless_simd::Level::baseline().as_neon() else {
+            return Ok(());
+        };
+        for &d_head in &[12_usize, 16, 64, 72] {
+            let kq_scale = 1.0_f32 / head_sqrt(d_head)?;
+            for &n_pos in &[1_usize, 2, 3, 7, 17, 37] {
+                let k_head = varied_values(n_pos * d_head, 11 + d_head, 0.12);
+                let v_head = varied_values(n_pos * d_head, 19 + n_pos, 0.12);
+                let mut scores4 = vec![0.0_f32; 4 * n_pos];
+                let mut scores8 = vec![0.0_f32; 8 * n_pos];
+                for q_count in 1_usize..=15 {
+                    let q_slice = varied_values(q_count * d_head, 5 + q_count + n_pos, 0.12);
+                    let mut scalar_out = vec![0.0_f32; q_count * d_head];
+                    let mut four_out = vec![0.0_f32; q_count * d_head];
+                    let mut eight_out = vec![0.0_f32; q_count * d_head];
+                    attend_head_query_slice(
+                        &q_slice,
+                        &k_head,
+                        &v_head,
+                        n_pos,
+                        q_count,
+                        d_head,
+                        kq_scale,
+                        &mut scores4,
+                        &mut scalar_out,
+                        MatvecBackend::Scalar,
+                    )?;
+                    attend_head_four_queries_neon(
+                        neon,
+                        &q_slice,
+                        &k_head,
+                        &v_head,
+                        n_pos,
+                        q_count,
+                        d_head,
+                        kq_scale,
+                        &mut scores4,
+                        &mut four_out,
+                    )?;
+                    attend_head_eight_queries_neon(
+                        neon,
+                        &q_slice,
+                        &k_head,
+                        &v_head,
+                        n_pos,
+                        q_count,
+                        d_head,
+                        kq_scale,
+                        &mut scores8,
+                        &mut eight_out,
+                    )?;
+                    assert_bits_eq(&eight_out, &four_out);
+                    let max_diff = eight_out
+                        .iter()
+                        .zip(&scalar_out)
+                        .map(|(&a, &b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    assert!(
+                        max_diff <= 1e-5,
+                        "8-query parity failed for q={q_count}, n_pos={n_pos}, d_head={d_head}: diff={max_diff}"
+                    );
+                }
+
+                // Nonfinite rejection on Q and K across full 8-query path and odd tail.
+                for &q_count in &[8_usize, 11] {
+                    let q_slice = varied_values(q_count * d_head, 23, 0.1);
+                    let mut out = vec![0.0_f32; q_count * d_head];
+                    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                        let mut bad_q = q_slice.clone();
+                        bad_q[q_count * d_head - 1] = bad;
+                        assert!(
+                            attend_head_eight_queries_neon(
+                                neon,
+                                &bad_q,
+                                &k_head,
+                                &v_head,
+                                n_pos,
+                                q_count,
+                                d_head,
+                                kq_scale,
+                                &mut scores8,
+                                &mut out,
+                            )
+                            .is_err()
+                        );
+                        let mut bad_k = k_head.clone();
+                        bad_k[n_pos * d_head - 1] = bad;
+                        assert!(
+                            attend_head_eight_queries_neon(
+                                neon,
+                                &q_slice,
+                                &bad_k,
+                                &v_head,
+                                n_pos,
+                                q_count,
+                                d_head,
+                                kq_scale,
+                                &mut scores8,
+                                &mut out,
+                            )
+                            .is_err()
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_residual_add_layer_norm_rows_matches_unfused_and_rejects_nonfinite() -> Result<()> {
+        let serial = RowParallelism::new(1)?;
+        let multi = if cfg!(feature = "parallel-rows") {
+            4
+        } else {
+            1
+        };
+        let rows = 13_usize;
+        for &cols in &[35_usize, 72, 1152] {
+            let hidden_init = varied_values(rows * cols, 3, 0.25);
+            let proj_bias = varied_values(cols, 7, 0.05);
+            let ln_w = varied_values(cols, 13, 0.1)
+                .into_iter()
+                .map(|v| v + 1.0)
+                .collect::<Vec<_>>();
+            let ln_b = varied_values(cols, 17, 0.05);
+            let proj_rows: Vec<Vec<f32>> = (0..rows)
+                .map(|r| varied_values(cols, 23 + r * 5, 0.2))
+                .collect();
+
+            for backend in [MatvecBackend::Scalar, MatvecBackend::Auto] {
+                let mut unfused_hidden = hidden_init.clone();
+                let mut unfused_norm = vec![0.0_f32; rows * cols];
+                add_in_place_bias_rows(
+                    &mut unfused_hidden,
+                    &proj_rows,
+                    &proj_bias,
+                    &serial,
+                    backend,
+                )?;
+                layer_norm_rows(
+                    &unfused_hidden,
+                    rows,
+                    cols,
+                    &ln_w,
+                    &ln_b,
+                    1e-6,
+                    &mut unfused_norm,
+                    &serial,
+                    backend,
+                )?;
+                for workers in [1_usize, multi] {
+                    let policy = RowParallelism::new(workers)?;
+                    let mut fused_hidden = hidden_init.clone();
+                    let mut fused_norm = vec![0.0_f32; rows * cols];
+                    fused_residual_add_layer_norm_rows(
+                        &mut fused_hidden,
+                        &proj_rows,
+                        &proj_bias,
+                        &ln_w,
+                        &ln_b,
+                        1e-6,
+                        &mut fused_norm,
+                        &policy,
+                        backend,
+                    )?;
+                    assert_bits_eq(&fused_hidden, &unfused_hidden);
+                    assert_bits_eq(&fused_norm, &unfused_norm);
+                }
+            }
+        }
+
+        // Nonfinite residual rejected immediately.
+        let mut bad_hidden = vec![0.0_f32; 8];
+        bad_hidden[5] = f32::NAN;
+        let mut bad_norm = vec![0.0_f32; 8];
+        assert!(
+            fused_residual_add_layer_norm_rows(
+                &mut bad_hidden,
+                &[vec![0.0; 4], vec![0.0; 4]],
+                &[0.0; 4],
+                &[1.0; 4],
+                &[0.0; 4],
+                1e-6,
+                &mut bad_norm,
+                &serial,
+                MatvecBackend::Auto,
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

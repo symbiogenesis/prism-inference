@@ -129,7 +129,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let (mut reuse_checkpoints, mut reuse_checkpoint_bytes) = (None, None);
     let mut kv_cache = None;
     let mut placement = None;
-    let mut vulkan_compact_sampled_top_k = false;
+    let mut explicit_compact_top_k = false;
     let mut hexagon_arena_cache = None;
     let mut hexagon_poll_ms = None;
     let (mut prefill_tokens, mut prefill_scratch, mut prefill_gdn) = (None, None, None);
@@ -140,10 +140,10 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let (mut context_tokens, mut memory_limit_bytes) = (None, None);
     while let Some(argument) = arguments.next() {
         if argument == "--vulkan-compact-sampled-top-k" {
-            if vulkan_compact_sampled_top_k {
+            if explicit_compact_top_k {
                 return Err(invalid());
             }
-            vulkan_compact_sampled_top_k = true;
+            explicit_compact_top_k = true;
             continue;
         }
         if argument == "--native-engine-child" && !child {
@@ -427,7 +427,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     let cpu_prefill = parse_prefill(prefill_tokens, prefill_scratch, prefill_gdn)?;
     let config = Config {
         placement: resolved_placement,
-        vulkan_compact_sampled_top_k,
+        vulkan_compact_sampled_top_k: resolved_placement == Placement::Vulkan,
         model: model.ok_or_else(invalid)?,
         transport,
         verified_sections,
@@ -484,7 +484,7 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> io::Result<Config> {
     if !placement_supports_config(&config) {
         return Err(invalid());
     }
-    if config.vulkan_compact_sampled_top_k && config.placement != Placement::Vulkan {
+    if explicit_compact_top_k && config.placement != Placement::Vulkan {
         return Err(invalid());
     }
     let requires_reuse_capacity = config.prompt_reuse == PromptReuse::PromptEndAndLatest
@@ -3040,7 +3040,7 @@ mod tests {
         assert!(default_cfg.mmproj.is_none());
         assert!(default_cfg.cpu_prefill.is_none());
         assert!(default_cfg.cpu_speculation.is_none());
-        assert!(!default_cfg.vulkan_compact_sampled_top_k);
+        assert!(default_cfg.vulkan_compact_sampled_top_k);
 
         let mut explicit_f16 = base.clone();
         explicit_f16.extend(["--kv-cache".into(), "f16".into()]);

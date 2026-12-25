@@ -15,8 +15,8 @@ pub mod native_q2_prefill;
 pub use native_q2::{
     ArenaAssignment, DEFAULT_NATIVE_Q2_PROJECTIONS, DEFAULT_NATIVE_Q2_RESIDENT_METADATA_BYTES,
     DEFAULT_NATIVE_Q2_RESIDENT_WEIGHT_BYTES, NativeQ2ArenaCache, NativeQ2ArenaCacheEntry,
-    NativeQ2Executor, NativeQ2ResidencyStatistics, VtcmPlacementPlan,
-    plan_native_q2_layers_for_budget,
+    NativeQ2Executor, NativeQ2ResidencyPolicy, NativeQ2ResidencyStatistics, VtcmPlacementPlan,
+    plan_full_model_v81_resident_projections, plan_native_q2_layers_for_budget,
 };
 mod q8;
 pub use q8::HmxQ8Executor;

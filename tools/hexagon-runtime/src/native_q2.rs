@@ -3788,19 +3788,27 @@ pub struct NativeQ2ArenaCacheEntry {
 /// - contiguous packed `HTP_TYPE_Q2_0` tensor payloads
 pub struct NativeQ2ArenaCache;
 
+fn hash_cache_binding_tensor(
+    hasher: &mut bonsai_native_hash::Hasher,
+    tensor: &Tensor,
+) -> Result<()> {
+    hasher.update(&u64::try_from(tensor.name.len())?.to_le_bytes())?;
+    hasher.update(tensor.name.as_bytes())?;
+    hasher.update(&tensor.kind.to_le_bytes())?;
+    hasher.update(&u64::try_from(tensor.dimensions.len())?.to_le_bytes())?;
+    for &dimension in &tensor.dimensions {
+        hasher.update(&u64::try_from(dimension)?.to_le_bytes())?;
+    }
+    Ok(())
+}
+
 fn cache_binding_sha256(model_sha256: [u8; 32], tensors: &[Tensor]) -> Result<[u8; 32]> {
     let mut hasher = bonsai_native_hash::Hasher::new()?;
     hasher.update(b"SB2HQ2C1-binding-v2\0")?;
     hasher.update(&model_sha256)?;
     hasher.update(&u64::try_from(tensors.len())?.to_le_bytes())?;
     for tensor in tensors {
-        hasher.update(&u64::try_from(tensor.name.len())?.to_le_bytes())?;
-        hasher.update(tensor.name.as_bytes())?;
-        hasher.update(&tensor.kind.to_le_bytes())?;
-        hasher.update(&u64::try_from(tensor.dimensions.len())?.to_le_bytes())?;
-        for &dimension in &tensor.dimensions {
-            hasher.update(&u64::try_from(dimension)?.to_le_bytes())?;
-        }
+        hash_cache_binding_tensor(&mut hasher, tensor)?;
     }
     Ok(hasher.finish()?)
 }
@@ -4515,6 +4523,22 @@ impl NativeQ2ArenaCache {
     }
 }
 
+/// Explicit opt-in residency policy controlling how many `FastRPC` weight arenas
+/// are planned for Hexagon `native-q2` model residency.
+///
+/// [`Self::Default6Arena27Layer`] preserves the immutable 27-layer / 168-tensor
+/// baseline ([`DEFAULT_NATIVE_Q2_PROJECTIONS`]). [`Self::FullModel16Arena`] opts
+/// into packing all eligible `PQ2_0`/`PTQ1_0` projections across up to
+/// [`NATIVE_Q2_MAX_WEIGHT_ARENAS`] (`16`) arenas on X2 HTP `v81`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NativeQ2ResidencyPolicy {
+    /// Immutable default 27-layer (`168` projections across `6` arenas) placement.
+    #[default]
+    Default6Arena27Layer,
+    /// Opt-in full-model residency across up to `16` arenas on X2 HTP `v81`.
+    FullModel16Arena,
+}
+
 /// Single resident `FastRPC` weight arena assignment produced by
 /// [`plan_native_q2_layers_for_budget`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4556,6 +4580,51 @@ pub struct VtcmPlacementPlan {
     pub overflow_projections: Vec<String>,
     /// Non-empty per-arena breakdown covering every admitted NPU projection.
     pub arena_assignments: Vec<ArenaAssignment>,
+}
+
+impl VtcmPlacementPlan {
+    /// Classify whether this plan uses the default `<= 6`-arena prefix or an
+    /// expanded `> 6`-arena full-model placement.
+    #[must_use]
+    pub const fn residency_policy(&self) -> NativeQ2ResidencyPolicy {
+        if self.arena_assignments.len() > 6 {
+            NativeQ2ResidencyPolicy::FullModel16Arena
+        } else {
+            NativeQ2ResidencyPolicy::Default6Arena27Layer
+        }
+    }
+
+    /// Compute the exact `SB2HQ2C1` arena cache binding SHA-256 over this plan's
+    /// ordered `npu_projections` without cloning tensor bytes.
+    ///
+    /// Matches [`NativeQ2ArenaCache`]'s `"SB2HQ2C1-binding-v2\0"` domain digest
+    /// bit-for-bit, enabling full 64-layer cache sealing and verification alongside
+    /// host-weight release.
+    ///
+    /// # Errors
+    /// Rejects plans exceeding [`NATIVE_Q2_ARENA_CACHE_MAX_TENSORS`] or referencing
+    /// tensors absent from `model`.
+    pub fn cache_binding_sha256(&self, model: &Model, model_sha256: [u8; 32]) -> Result<[u8; 32]> {
+        if self.npu_projections.is_empty()
+            || self.npu_projections.len() > NATIVE_Q2_ARENA_CACHE_MAX_TENSORS
+        {
+            return Err(invalid(
+                "native Q2 placement projection count out of SB2HQ2C1 cache range",
+            ));
+        }
+        let mut hasher = bonsai_native_hash::Hasher::new()?;
+        hasher.update(b"SB2HQ2C1-binding-v2\0")?;
+        hasher.update(&model_sha256)?;
+        hasher.update(&u64::try_from(self.npu_projections.len())?.to_le_bytes())?;
+        for name in &self.npu_projections {
+            let tensor = model
+                .tensors
+                .get(name)
+                .ok_or_else(|| invalid("placement projection missing from model"))?;
+            hash_cache_binding_tensor(&mut hasher, tensor)?;
+        }
+        Ok(hasher.finish()?)
+    }
 }
 
 const GDN_LAYER_SUFFIXES: [&str; 6] = [
@@ -4918,6 +4987,28 @@ pub fn plan_native_q2_layers_for_budget(
         overflow_projections,
         arena_assignments,
     })
+}
+
+/// Plan full-model X2 HTP `v81` residency across up to `max_arenas`
+/// (capped at [`NATIVE_Q2_MAX_WEIGHT_ARENAS`] = `16`) `FastRPC` weight arenas,
+/// fitting all 64 layers of Bonsai 2.5 27B (`400` `PQ2_0`/`PTQ1_0` projections).
+///
+/// [`DEFAULT_NATIVE_Q2_PROJECTIONS`] (`168` projections across `6` arenas,
+/// `blk.0..=26`) remains untouched as the immutable default. Use
+/// [`VtcmPlacementPlan::cache_binding_sha256`] to bind the resulting ordered
+/// projection set into an `"SB2HQ2C1"` arena cache with full host-weight
+/// release compatibility.
+///
+/// # Errors
+/// Rejects `max_arenas == 0`, `max_arenas > NATIVE_Q2_MAX_WEIGHT_ARENAS`,
+/// `max_arena_bytes == 0`, `max_arena_bytes > NATIVE_Q2_MAX_ARENA_WEIGHT_BYTES`,
+/// malformed/non-contiguous `model` layers, or budgets that admit zero layers.
+pub fn plan_full_model_v81_resident_projections(
+    model: &Model,
+    max_arenas: usize,
+    max_arena_bytes: usize,
+) -> Result<VtcmPlacementPlan> {
+    plan_native_q2_layers_for_budget(model, 81, max_arena_bytes, max_arenas, 8 * 1024 * 1024)
 }
 
 #[cfg(test)]
@@ -10258,6 +10349,100 @@ mod tests {
         assert_eq!(exec.n_gt_1_packets_submitted(), 1);
         assert_eq!(exec.n_gt_1_tokens_processed(), 32);
         assert_eq!(exec.n_gt_1_fallback_tokens(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn full_model_v81_16_arena_planner_fits_64_layers_and_matches_sb2hq2c1_digest() -> Result<()> {
+        assert_eq!(
+            NativeQ2ResidencyPolicy::default(),
+            NativeQ2ResidencyPolicy::Default6Arena27Layer
+        );
+        let model = synthetic_swift_model(64, |layer_idx| {
+            if layer_idx.is_multiple_of(2) {
+                PQ2_KIND
+            } else {
+                PTQ1_KIND
+            }
+        });
+        // Default 6-arena 27-layer baseline remains untouched.
+        assert_eq!(DEFAULT_NATIVE_Q2_PROJECTIONS.len(), 168);
+        let default_plan =
+            plan_full_model_v81_resident_projections(&model, 6, NATIVE_Q2_MAX_ARENA_WEIGHT_BYTES)?;
+        assert_eq!(
+            default_plan.residency_policy(),
+            NativeQ2ResidencyPolicy::Default6Arena27Layer
+        );
+        assert_eq!(default_plan.admitted_layers, 27);
+        assert_eq!(default_plan.npu_projections.len(), 168);
+        assert_eq!(default_plan.resident_bytes, DEFAULT_NATIVE_Q2_RESIDENT_WEIGHT_BYTES);
+
+        // Opt-in 16-arena policy fits all 64 layers (400 PQ2_0/PTQ1_0 projections).
+        let full_plan = plan_full_model_v81_resident_projections(
+            &model,
+            NATIVE_Q2_MAX_WEIGHT_ARENAS,
+            NATIVE_Q2_MAX_ARENA_WEIGHT_BYTES,
+        )?;
+        assert_eq!(
+            full_plan.residency_policy(),
+            NativeQ2ResidencyPolicy::FullModel16Arena
+        );
+        assert_eq!(full_plan.architecture, 81);
+        assert_eq!(full_plan.total_layers, 64);
+        assert_eq!(full_plan.admitted_layers, 64);
+        assert_eq!(full_plan.npu_projections.len(), 400);
+        assert!(full_plan.overflow_projections.is_empty());
+        assert!(full_plan.arena_assignments.len() <= NATIVE_Q2_MAX_WEIGHT_ARENAS);
+        let arena_sum: usize = full_plan
+            .arena_assignments
+            .iter()
+            .map(|arena| arena.used_bytes)
+            .sum();
+        assert_eq!(arena_sum, full_plan.resident_bytes);
+        let packed_sum: usize = full_plan
+            .npu_projections
+            .iter()
+            .map(|name| {
+                let tensor = &model.tensors[name];
+                let cols = tensor.dimensions[0];
+                let rows = tensor.dimensions[1].next_multiple_of(32);
+                rows * 36 * (cols / 128)
+            })
+            .sum();
+        assert!(full_plan.resident_bytes >= packed_sum);
+        assert!(full_plan.npu_projections.len() <= NATIVE_Q2_ARENA_CACHE_MAX_TENSORS);
+        // Host-weight release metadata cache accommodates all 400 resident projections.
+        let metadata_cache = ResidentCache::new(DEFAULT_NATIVE_Q2_RESIDENT_METADATA_BYTES)?;
+        assert!(metadata_cache.has_metadata_capacity(full_plan.npu_projections.len()));
+
+        // Exact SB2HQ2C1 binding digest matches NativeQ2ArenaCache's helper bit-for-bit.
+        let model_sha = [0xA5_u8; 32];
+        let plan_digest = full_plan.cache_binding_sha256(&model, model_sha)?;
+        let ordered_tensors: Vec<Tensor> = full_plan
+            .npu_projections
+            .iter()
+            .map(|name| model.tensors[name].clone())
+            .collect();
+        let expected_digest = cache_binding_sha256(model_sha, &ordered_tensors)?;
+        assert_eq!(plan_digest, expected_digest);
+
+        // Reject out-of-range arena counts and budgets.
+        assert!(
+            plan_full_model_v81_resident_projections(&model, 0, NATIVE_Q2_MAX_ARENA_WEIGHT_BYTES)
+                .is_err()
+        );
+        assert!(
+            plan_full_model_v81_resident_projections(
+                &model,
+                NATIVE_Q2_MAX_WEIGHT_ARENAS + 1,
+                NATIVE_Q2_MAX_ARENA_WEIGHT_BYTES,
+            )
+            .is_err()
+        );
+        assert!(
+            plan_full_model_v81_resident_projections(&model, NATIVE_Q2_MAX_WEIGHT_ARENAS, 0)
+                .is_err()
+        );
         Ok(())
     }
 }

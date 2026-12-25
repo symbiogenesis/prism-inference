@@ -91,13 +91,16 @@ fn projection_plan_digest(
         for tensor in [&layer.up, &layer.gate, &layer.down] {
             hash_tensor_plan(&mut hasher, decoder, executor, tensor)?;
         }
-        let hadamard = decoder.transforms.ffn_chain_hadamard_block_for(&layer.down);
+        let chain_tensors = [&layer.gate, &layer.up, &layer.down];
+        let folded_up_signs = executor.ffn_up_hadamard_signs_for(chain_tensors);
+        let hadamard = decoder
+            .transforms
+            .ffn_chain_hadamard_block_for_executor(&layer.down, folded_up_signs);
         let (hadamard_tag, hadamard_block) = match hadamard {
             None => (0_u8, 0_u32),
             Some(None) => (1_u8, 0_u32),
             Some(Some(block)) => (2_u8, block),
         };
-        let chain_tensors = [&layer.gate, &layer.up, &layer.down];
         let adapters = decoder.adapters();
         let can_chain = !adapters.affects_any(&chain_tensors);
         let can_swiglu = !adapters.affects_any(&[&layer.gate, &layer.up]);
@@ -199,8 +202,10 @@ impl Work {
                 let adapters = decoder.adapters();
                 let can_chain = !adapters.affects_any(&chain_tensors);
                 let can_swiglu = !adapters.affects_any(&[&layer.gate, &layer.up]);
-                if let Some(hadamard_block) =
-                    decoder.transforms.ffn_chain_hadamard_block_for(&layer.down)
+                let folded_up_signs = executor.ffn_up_hadamard_signs_for(chain_tensors);
+                if let Some(hadamard_block) = decoder
+                    .transforms
+                    .ffn_chain_hadamard_block_for_executor(&layer.down, folded_up_signs)
                     && can_chain
                     && executor.supports_f32_ffn_chain(chain_tensors)
                 {
@@ -921,6 +926,88 @@ mod tests {
         assert_eq!(projected.decoder.decode_step(), Some(0));
         projected.reserve_request(3, 0);
         assert_eq!(projected.decoder.decode_step(), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn projection_plan_and_work_account_for_sign_folded_hadamard_ffn_chain() -> Result<()> {
+        struct SignFoldPlanExec {
+            signs: Option<Vec<f32>>,
+        }
+
+        impl Pq2ProjectionExecutor for SignFoldPlanExec {
+            fn identity(&self) -> &'static str {
+                "sign-fold-plan-exec"
+            }
+
+            fn operation_capacity(&self) -> Option<u64> {
+                Some(1_000)
+            }
+
+            fn operation_count(&self, _tensor: &Tensor) -> Option<u64> {
+                Some(1)
+            }
+
+            fn supports(&self, _tensor: &Tensor) -> bool {
+                true
+            }
+
+            fn supports_f32(&self, _tensor: &Tensor) -> bool {
+                true
+            }
+
+            fn supports_f32_ffn_swiglu(&self, _gate: &Tensor, _up: &Tensor) -> bool {
+                true
+            }
+
+            fn supports_f32_ffn_chain(&self, _tensors: [&Tensor; 3]) -> bool {
+                true
+            }
+
+            fn ffn_up_hadamard_signs(&self) -> Option<&[f32]> {
+                self.signs.as_deref()
+            }
+
+            fn project(
+                &mut self,
+                _tensor: &Tensor,
+                _activation: &[bonsai_ternary::Q8KBlock],
+                _fused: bool,
+                output: &mut Vec<f32>,
+            ) -> Result<()> {
+                output.clear();
+                Ok(())
+            }
+        }
+
+        let provenance = Arc::new(());
+        let mut decoder = tiny_decoder(provenance)?;
+        let mut signs_vec = vec![1.0_f32; 128];
+        signs_vec[1] = -1.0;
+        signs_vec[19] = -1.0;
+        let mut signs = std::collections::BTreeMap::new();
+        signs.insert(128_usize, signs_vec.clone());
+        let mut weights = std::collections::BTreeSet::new();
+        weights.insert("blk.0.ffn_down.weight".to_owned());
+        decoder.transforms = super::super::Transforms {
+            block: 32,
+            signs,
+            weights,
+            ..super::super::Transforms::default()
+        };
+
+        let no_fold = SignFoldPlanExec { signs: None };
+        let exact_fold = SignFoldPlanExec {
+            signs: Some(signs_vec),
+        };
+        let work_no_fold = Work::new(&decoder, &no_fold)?.unwrap_or_default();
+        let work_exact_fold = Work::new(&decoder, &exact_fold)?.unwrap_or_default();
+        // Without fold: only SwiGLU (+1). With exact fold: FFN chain + Hadamard (+3).
+        assert_eq!(work_exact_fold.hidden, work_no_fold.hidden + 2);
+        let digest_no_fold = projection_plan_digest(&decoder, &no_fold, Some(work_no_fold))?;
+        let digest_exact_fold =
+            projection_plan_digest(&decoder, &exact_fold, Some(work_exact_fold))?;
+        assert_ne!(digest_no_fold, digest_exact_fold);
         Ok(())
     }
 }

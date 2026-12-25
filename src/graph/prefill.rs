@@ -5207,7 +5207,13 @@ fn try_project_tile_ffn_chain(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<bool> {
     let [gate, up, down] = tensors;
-    let Some(hadamard_block) = transforms.ffn_chain_hadamard_block_for(down) else {
+    let Some(exec) = executor else {
+        return Ok(false);
+    };
+    let folded_up_signs = exec.ffn_up_hadamard_signs_for(tensors);
+    let Some(hadamard_block) =
+        transforms.ffn_chain_hadamard_block_for_executor(down, folded_up_signs)
+    else {
         return Ok(false);
     };
     if adapters.affects_any(&tensors)
@@ -5218,9 +5224,6 @@ fn try_project_tile_ffn_chain(
     {
         return Ok(false);
     }
-    let Some(exec) = executor else {
-        return Ok(false);
-    };
     if !exec.supports_f32_ffn_chain(tensors) {
         return Ok(false);
     }
@@ -6496,6 +6499,165 @@ mod ptq1_executor_tests {
         assert!(chained);
         assert_eq!(out_c[1][0], 8.5);
         assert_eq!((exec.swiglu_tokens_calls, exec.chain_tokens_calls), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn try_project_tile_ffn_chain_admits_pm_one_hadamard_only_with_exact_executor_fold()
+    -> Result<()> {
+        struct SignFoldedChainExec {
+            signs: Option<Vec<f32>>,
+            seen_hadamard_block: Option<Option<u32>>,
+            chain_calls: usize,
+        }
+
+        impl crate::kernels::Pq2ProjectionExecutor for SignFoldedChainExec {
+            fn identity(&self) -> &'static str {
+                "sign-folded-tile-chain-exec"
+            }
+
+            fn supports(&self, _tensor: &Tensor) -> bool {
+                false
+            }
+
+            fn supports_f32(&self, tensor: &Tensor) -> bool {
+                matches!(tensor.kind, 142 | 143)
+            }
+
+            fn supports_f32_ffn_chain(&self, _tensors: [&Tensor; 3]) -> bool {
+                true
+            }
+
+            fn ffn_up_hadamard_signs(&self) -> Option<&[f32]> {
+                self.signs.as_deref()
+            }
+
+            fn project(
+                &mut self,
+                _tensor: &Tensor,
+                _activation: &[bonsai_ternary::Q8KBlock],
+                _fused: bool,
+                output: &mut Vec<f32>,
+            ) -> Result<()> {
+                output.clear();
+                Ok(())
+            }
+
+            fn project_f32_ffn_chain_tokens(
+                &mut self,
+                tensors: [&Tensor; 3],
+                activations: &[Vec<f32>],
+                _residuals: Option<&[Vec<f32>]>,
+                hadamard_block_size: Option<u32>,
+                _pinned: bool,
+                outputs: &mut [Vec<f32>],
+            ) -> Result<()> {
+                self.seen_hadamard_block = Some(hadamard_block_size);
+                self.chain_calls += 1;
+                let rows = tensors[2].dimensions[1];
+                for (tok, out) in outputs.iter_mut().enumerate().take(activations.len()) {
+                    out.clear();
+                    out.resize(rows, f32::from(u16::try_from(tok).unwrap_or(0)) + 3.0);
+                }
+                Ok(())
+            }
+        }
+
+        let gate = pq2_tensor("blk.0.ffn_gate.weight", 256, 128);
+        let up = pq2_tensor("blk.0.ffn_up.weight", 256, 128);
+        let down = pq2_tensor("blk.0.ffn_down.weight", 128, 256);
+        let mut signs_vec = vec![1.0_f32; 128];
+        signs_vec[5] = -1.0;
+        signs_vec[63] = -1.0;
+        let mut signs = std::collections::BTreeMap::new();
+        signs.insert(128_usize, signs_vec.clone());
+        let mut weights = std::collections::BTreeSet::new();
+        weights.insert("blk.0.ffn_down.weight".to_owned());
+        let transforms = Transforms {
+            block: 32,
+            signs,
+            weights,
+            ..Transforms::default()
+        };
+        let geometry = test_geometry();
+        let inputs = vec![vec![0.25_f32; 256], vec![-0.5_f32; 256]];
+        let mut outputs = vec![Vec::new(); 2];
+        let mut transformed = vec![Vec::new(); 2];
+        let projector = ProjectionTile::with_backend(MatvecBackend::Scalar);
+
+        // Absent signs -> rejected.
+        let mut no_sign_exec = SignFoldedChainExec {
+            signs: None,
+            seen_hadamard_block: None,
+            chain_calls: 0,
+        };
+        assert!(!try_project_tile_ffn_chain(
+            &transforms,
+            &geometry,
+            Arithmetic::Source,
+            ActiveAdapters::default(),
+            TileReuse::default(),
+            [&gate, &up, &down],
+            &inputs,
+            None,
+            &mut outputs,
+            &mut transformed,
+            &projector,
+            Some(&mut no_sign_exec),
+            &|| Ok(()),
+        )?);
+        assert_eq!(no_sign_exec.chain_calls, 0);
+
+        // Mismatched sign vector -> rejected.
+        let mut mismatched = signs_vec.clone();
+        mismatched[5] = 1.0;
+        let mut bad_sign_exec = SignFoldedChainExec {
+            signs: Some(mismatched),
+            seen_hadamard_block: None,
+            chain_calls: 0,
+        };
+        assert!(!try_project_tile_ffn_chain(
+            &transforms,
+            &geometry,
+            Arithmetic::Source,
+            ActiveAdapters::default(),
+            TileReuse::default(),
+            [&gate, &up, &down],
+            &inputs,
+            None,
+            &mut outputs,
+            &mut transformed,
+            &projector,
+            Some(&mut bad_sign_exec),
+            &|| Ok(()),
+        )?);
+        assert_eq!(bad_sign_exec.chain_calls, 0);
+
+        // Exact folded sign vector -> admitted with Some(32).
+        let mut exact_exec = SignFoldedChainExec {
+            signs: Some(signs_vec),
+            seen_hadamard_block: None,
+            chain_calls: 0,
+        };
+        assert!(try_project_tile_ffn_chain(
+            &transforms,
+            &geometry,
+            Arithmetic::Source,
+            ActiveAdapters::default(),
+            TileReuse::default(),
+            [&gate, &up, &down],
+            &inputs,
+            None,
+            &mut outputs,
+            &mut transformed,
+            &projector,
+            Some(&mut exact_exec),
+            &|| Ok(()),
+        )?);
+        assert_eq!(exact_exec.chain_calls, 1);
+        assert_eq!(exact_exec.seen_hadamard_block, Some(Some(32)));
+        assert!((outputs[0][0] - 3.0).abs() < 1e-6);
+        assert!((outputs[1][0] - 4.0).abs() < 1e-6);
         Ok(())
     }
 

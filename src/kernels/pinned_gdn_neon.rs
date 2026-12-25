@@ -2578,6 +2578,129 @@ mod two_row_provisional_tests {
         }
         Ok(())
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Tests full 128-row head 0-ULP parity and three distinct overflow rollback boundaries."
+    )]
+    fn provisional_eight_row_prefetched_128_matches_pinned_swift_zero_ulp_and_rollback()
+    -> Result<()> {
+        const WIDTH: usize = 128;
+        let mut seed = 0x243f_6a88_u32;
+        let mut next_val = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let mag = f32::from_bits((seed & 0x007f_ffff) | 0x3c80_0000);
+            if seed & 1 == 0 { -mag } else { mag }
+        };
+        let mut previous: Vec<f32> = (0..WIDTH * WIDTH).map(|_| next_val()).collect();
+        previous[0] = -0.0;
+        previous[WIDTH - 1] = f32::from_bits(1);
+        previous[5 * WIDTH + 13] = -f32::MIN_POSITIVE;
+        let key: Vec<f32> = (0..WIDTH).map(|_| next_val()).collect();
+        let query: Vec<f32> = (0..WIDTH).map(|_| next_val()).collect();
+        let values: Vec<f32> = (0..WIDTH).map(|_| next_val()).collect();
+        let decay = 0.875_f32;
+        let beta = 0.625_f32;
+        let scale = 0.088_388_35_f32;
+        let prev_snapshot: Vec<u32> = previous.iter().map(|v| v.to_bits()).collect();
+
+        let mut expected_state = vec![0.0_f32; WIDTH * WIDTH];
+        let mut expected_out = vec![0.0_f32; WIDTH];
+        for group in 0..(WIDTH / 8) {
+            let base = group * 8;
+            let prev_refs: [&[f32]; 8] =
+                std::array::from_fn(|r| &previous[(base + r) * WIDTH..(base + r + 1) * WIDTH]);
+            let exp_refs: [&mut [f32]; 8] = expected_state[base * WIDTH..(base + 8) * WIDTH]
+                .chunks_exact_mut(WIDTH)
+                .collect::<Vec<_>>()
+                .try_into()
+                .map_err(|_| crate::invalid("bad expected state"))?;
+            let vals: [f32; 8] = std::array::from_fn(|r| values[base + r]);
+            let group_out = super::super::step_eight_rows_from(
+                prev_refs, exp_refs, &key, &query, decay, vals, beta,
+            )?;
+            for (r, out_val) in group_out.into_iter().enumerate() {
+                expected_out[base + r] = out_val * scale;
+            }
+        }
+
+        let mut actual_state = vec![f32::NAN; WIDTH * WIDTH];
+        let mut actual_out = vec![f32::NAN; WIDTH];
+        let input = ChunkTokenInput {
+            key: &key,
+            query: &query,
+            value: &values,
+            decay,
+            beta,
+        };
+        try_step_head_provisional(&previous, &mut actual_state, input, scale, &mut actual_out)
+            .ok_or_else(|| crate::invalid("expected provisional width-128 path"))??;
+        assert_eq!(
+            actual_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            actual_state.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected_state
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            previous.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            prev_snapshot
+        );
+
+        // Overflow cases in group 2 (rows 16..24): dot_k, rank-1 update, and query_dot.
+        for case in 0..3 {
+            let mut bad_prev = previous.clone();
+            let mut bad_key = key.clone();
+            let mut bad_query = query.clone();
+            let mut bad_values = values.clone();
+            match case {
+                0 => {
+                    bad_prev[19 * WIDTH + 4] = f32::MAX;
+                    bad_key[4] = 2.0;
+                }
+                1 => {
+                    bad_values[20] = f32::MAX;
+                    bad_key[12] = 2.0;
+                }
+                _ => {
+                    bad_prev[19 * WIDTH + 9] = 4.0;
+                    bad_key[9] = 0.0;
+                    bad_query[9] = f32::MAX;
+                }
+            }
+            let bad_prev_snap: Vec<u32> = bad_prev.iter().map(|v| v.to_bits()).collect();
+            let mut rollback_state = vec![f32::NAN; WIDTH * WIDTH];
+            let mut rollback_out = vec![f32::NAN; WIDTH];
+            let bad_input = ChunkTokenInput {
+                key: &bad_key,
+                query: &bad_query,
+                value: &bad_values,
+                decay,
+                beta: 1.0,
+            };
+            let res = try_step_head_provisional(
+                &bad_prev,
+                &mut rollback_state,
+                bad_input,
+                scale,
+                &mut rollback_out,
+            )
+            .ok_or_else(|| crate::invalid("expected provisional width-128 rollback path"))?;
+            assert!(res.is_err(), "overflow case {case} must fail");
+            assert_eq!(
+                bad_prev.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                bad_prev_snap,
+                "overflow case {case} must not mutate committed source"
+            );
+            assert!(rollback_out[16..].iter().all(|v| v.is_nan()));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

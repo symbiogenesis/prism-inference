@@ -20,7 +20,7 @@ impl SpillBlocks {
 macro_rules! pass1_reg_block {
     ($r0:literal, $r1:literal, $r2:literal, $r3:literal, $off:literal, $off32:literal) => {
         concat!(
-            "prfm pldl1strm, [{pf}, #",
+            "prfm pldl1keep, [{pf}, #",
             $off,
             "]\n",
             "ldp q",
@@ -89,7 +89,7 @@ macro_rules! pass1_spill_block {
         $boff32:literal
     ) => {
         concat!(
-            "prfm pldl1strm, [{pf}, #",
+            "prfm pldl1keep, [{pf}, #",
             $off,
             "]\n",
             "ldp q5, q6, [{p}, #",
@@ -292,7 +292,7 @@ macro_rules! gdn128_single_row_asm {
 macro_rules! temporal_prologue_reg_block {
     ($r0:literal, $r1:literal, $r2:literal, $r3:literal, $off:literal, $off32:literal) => {
         concat!(
-            "prfm pldl1strm, [{pf}, #",
+            "prfm pldl1keep, [{pf}, #",
             $off,
             "]\n",
             "ldp q",
@@ -316,7 +316,7 @@ macro_rules! temporal_prologue_reg_block {
 macro_rules! temporal_prologue_spill_block {
     ($off:literal, $off32:literal, $boff:literal, $boff32:literal) => {
         concat!(
-            "prfm pldl1strm, [{pf}, #",
+            "prfm pldl1keep, [{pf}, #",
             $off,
             "]\n",
             "ldp q5, q6, [{p}, #",
@@ -639,19 +639,19 @@ macro_rules! gdn128_temporal_row_asm {
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn prefetch_row_strm(row: &[f32; 128]) {
+fn prefetch_row_keep(row: &[f32; 128]) {
     let ptr = row.as_ptr();
-    // SAFETY: `row` covers 512 bytes (8 cache lines); `prfm` is architecturally non-faulting.
+    // SAFETY: `row` covers 512 bytes (8 cache lines); `prfm pldl1keep` is architecturally non-faulting.
     unsafe {
         core::arch::asm!(
-            "prfm pldl1strm, [{p}, #0]",
-            "prfm pldl1strm, [{p}, #64]",
-            "prfm pldl1strm, [{p}, #128]",
-            "prfm pldl1strm, [{p}, #192]",
-            "prfm pldl1strm, [{p}, #256]",
-            "prfm pldl1strm, [{p}, #320]",
-            "prfm pldl1strm, [{p}, #384]",
-            "prfm pldl1strm, [{p}, #448]",
+            "prfm pldl1keep, [{p}, #0]",
+            "prfm pldl1keep, [{p}, #64]",
+            "prfm pldl1keep, [{p}, #128]",
+            "prfm pldl1keep, [{p}, #192]",
+            "prfm pldl1keep, [{p}, #256]",
+            "prfm pldl1keep, [{p}, #320]",
+            "prfm pldl1keep, [{p}, #384]",
+            "prfm pldl1keep, [{p}, #448]",
             p = in(reg) ptr,
             options(nostack, readonly, preserves_flags),
         );
@@ -746,7 +746,9 @@ pub(super) fn step_group(
     beta: f32,
 ) -> Option<[f32; 8]> {
     let mut buf = SpillBlocks::uninit();
-    prefetch_row_strm(&previous[1]);
+    prefetch_row_keep(&previous[1]);
+    prefetch_row_keep(&previous[2]);
+    prefetch_row_keep(&previous[3]);
     let mut outputs = [0.0_f32; 8];
     for (row, (((prev_row, state_row), &value), out_slot)) in previous
         .iter()
@@ -755,7 +757,7 @@ pub(super) fn step_group(
         .zip(&mut outputs)
         .enumerate()
     {
-        let prefetch_prev = &previous[(row + 2).min(7)];
+        let prefetch_prev = &previous[(row + 3).min(7)];
         *out_slot = step_row(
             prev_row,
             state_row,
@@ -899,7 +901,13 @@ fn run_temporal_head_neon(
     let tokens = key_ptrs.len();
     let mut buf = SpillBlocks::uninit();
     if rows > 1 {
-        prefetch_row_strm(&previous[1]);
+        prefetch_row_keep(&previous[1]);
+    }
+    if rows > 2 {
+        prefetch_row_keep(&previous[2]);
+    }
+    if rows > 3 {
+        prefetch_row_keep(&previous[3]);
     }
     let mut completed = 0_usize;
     for (group_idx, state_group) in states.as_chunks_mut::<8>().0.iter_mut().enumerate() {
@@ -909,7 +917,7 @@ fn run_temporal_head_neon(
             for (val_dst, value_row) in row_vals.iter_mut().zip(values) {
                 *val_dst = value_row[row];
             }
-            let prefetch_prev = &previous[(row + 2).min(rows - 1)];
+            let prefetch_prev = &previous[(row + 3).min(rows - 1)];
             let row_dots = &mut group_dots[sub * tokens..(sub + 1) * tokens];
             step_temporal_row(
                 &previous[row],

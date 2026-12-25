@@ -560,7 +560,7 @@ pub struct AdaptiveGateConfig {
     pub min_burst_tokens: usize,
     /// Maximum exact serial burst length (in tokens) after repeated low-acceptance probes.
     pub max_burst_tokens: usize,
-    /// Enable dynamic draft-width scaling via [`AdaptiveWidthController`] (`false` keeps fixed max width).
+    /// Enable dynamic draft-width scaling via [`AdaptiveWidthController`] (defaults to `true`; `false` keeps fixed max width).
     pub adaptive_width: bool,
 }
 
@@ -574,7 +574,7 @@ impl Default for AdaptiveGateConfig {
             break_even_margin: 1.0,
             min_burst_tokens: 4,
             max_burst_tokens: 32,
-            adaptive_width: false,
+            adaptive_width: true,
         }
     }
 }
@@ -3441,7 +3441,7 @@ mod tests {
     fn adaptive_width_controller_ramps_down_on_low_acceptance_and_up_on_high() -> Result<()> {
         use super::{AdaptiveGateConfig, AdaptiveWidthController};
 
-        assert!(!AdaptiveGateConfig::default().adaptive_width);
+        assert!(AdaptiveGateConfig::default().adaptive_width);
         assert!(AdaptiveWidthController::new(true, 0, 0.25).is_err());
         assert!(
             AdaptiveWidthController::new(true, MAX_SPECULATIVE_DRAFT_TOKENS + 1, 0.25).is_err()

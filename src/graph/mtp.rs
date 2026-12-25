@@ -1791,7 +1791,7 @@ mod tests {
         assert_eq!(greedy_id, expected_id);
         assert_eq!(h_greedy, h_full);
 
-        // Nonfinite output weight must return Err atomically without advancing MTP KV position.
+        // Nonfinite output weight is rejected at model load before any MTP step executes.
         let mut bad_model = base_model_with_mtp(emb, 4, 2, 1, 4, vocab, true);
         let mut bad_out = vec![0.25_f32; emb * vocab];
         bad_out[2 * emb] = f32::NAN;
@@ -1799,7 +1799,11 @@ mod tests {
             "output.weight".to_owned(),
             f32_tensor("output.weight", &[emb, vocab], &bad_out),
         );
-        let mut dec_bad = Qwen35::new(bad_model, 16)?;
+        assert!(Qwen35::new(bad_model, 16).is_err());
+
+        // Nonfinite pre-head activation must return Err atomically without advancing MTP KV position.
+        let bad_pre_head = vec![f32::NAN; emb];
+        let mut dec_bad = Qwen35::new(build_tied(), 16)?;
         let mtp_bad = dec_bad
             .mtp_draft
             .as_mut()
@@ -1809,7 +1813,7 @@ mod tests {
             &dec_bad.output,
             &dec_bad.transforms,
             0,
-            &pre_head,
+            &bad_pre_head,
             0,
             &mut h_greedy,
         );

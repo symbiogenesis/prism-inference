@@ -10312,10 +10312,10 @@ mod tests {
         assert_eq!(arch_exec.n_gt_1_packets_submitted(), 0);
         assert_eq!(arch_exec.n_gt_1_fallback_tokens(), 4);
 
-        // Tight payload cap below packed weight size forces WorkingBufferExceeded fallback.
+        // Tight payload cap above N=1 admission (4608+256+256+1024=6144) but below N=2 packet working_bytes forces WorkingBufferExceeded fallback.
         let mut tight_exec =
-            NativeQ2Executor::new(TiledPrefillMockSubmitter::new(64 * 1024, 81)?, limits, 4096)
-                .with_resident_weights(4096)?
+            NativeQ2Executor::new(TiledPrefillMockSubmitter::new(64 * 1024, 81)?, limits, 6144)
+                .with_resident_weights(1024)?
                 .with_tiled_n_gt_1_prefill(true);
         let mut out_tight = vec![Vec::new(); 4];
         Pq2ProjectionExecutor::project_f32_tokens(

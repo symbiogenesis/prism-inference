@@ -1196,7 +1196,7 @@ fn finish_inplace_eight_quad(
     neon: Neon,
     dots: &[[f32; 8]; 4],
     scale: f32,
-    slots: [&mut [f32; 4]; 8],
+    mut slots: [&mut [f32; 4]; 8],
 ) -> bool {
     let scale4 = f32x4::splat(neon, scale);
     let updated: [f32x4<Neon>; 8] = std::array::from_fn(|t| {
@@ -1495,16 +1495,18 @@ fn lora_multi_b_inplace_eight_general<W: FastLoraWeight>(
     let (q7, t7) = out7.as_chunks_mut::<4>();
     let quad_weights_len = q0.len() * 4 * rank;
     let (b_quads, b_tail) = b_weights.split_at(quad_weights_len);
-    for (b_quad, (((((((s0, s1), s2), s3), s4), s5), s6), s7)) in b_quads.chunks_exact(4 * rank).zip(
-        q0.iter_mut()
-            .zip(q1.iter_mut())
-            .zip(q2.iter_mut())
-            .zip(q3.iter_mut())
-            .zip(q4.iter_mut())
-            .zip(q5.iter_mut())
-            .zip(q6.iter_mut())
-            .zip(q7.iter_mut()),
-    ) {
+    for (b_quad, (((((((s0, s1), s2), s3), s4), s5), s6), s7)) in
+        b_quads.chunks_exact(4 * rank).zip(
+            q0.iter_mut()
+                .zip(q1.iter_mut())
+                .zip(q2.iter_mut())
+                .zip(q3.iter_mut())
+                .zip(q4.iter_mut())
+                .zip(q5.iter_mut())
+                .zip(q6.iter_mut())
+                .zip(q7.iter_mut()),
+        )
+    {
         let (r0, rest) = b_quad.split_at(rank);
         let (r1, rest) = rest.split_at(rank);
         let (r2, r3) = rest.split_at(rank);
@@ -2000,14 +2002,10 @@ pub(super) fn apply_multi_rank_tokens_f16(
                 indices,
                 outputs,
             ),
-            None => lora_multi_b_tokens_in_place_generic(
-                b_weights,
-                ranks_scratch,
-                rank,
-                scale,
-                outputs,
-            )
-            .unwrap_or(false),
+            None => {
+                lora_multi_b_tokens_in_place_generic(b_weights, ranks_scratch, rank, scale, outputs)
+                    .unwrap_or(false)
+            }
         };
     }
     apply_multi_rank_tokens_scalar(
@@ -2074,14 +2072,10 @@ pub(super) fn apply_multi_rank_tokens_f32(
                 indices,
                 outputs,
             ),
-            None => lora_multi_b_tokens_in_place_generic(
-                b_weights,
-                ranks_scratch,
-                rank,
-                scale,
-                outputs,
-            )
-            .unwrap_or(false),
+            None => {
+                lora_multi_b_tokens_in_place_generic(b_weights, ranks_scratch, rank, scale, outputs)
+                    .unwrap_or(false)
+            }
         };
     }
     apply_multi_rank_tokens_scalar(

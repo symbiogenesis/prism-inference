@@ -532,7 +532,6 @@ impl MtpDraftBlock {
     }
 
     #[expect(
-        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "Keep single-layer MTP forward math shared between step_into and step_greedy_into."
     )]
@@ -716,15 +715,14 @@ impl MtpDraftBlock {
             &mut scratch.projection,
             &mut no_executor,
         )?;
-        let mut fused_swiglu_hadamard = false;
-        if transforms.basis(&self.ffn_down) == (true, false)
+        let fused_swiglu_hadamard = if transforms.basis(&self.ffn_down) == (true, false)
             && self.ffn_down.dimensions.first().copied() == Some(scratch.ffn_up.len())
             && let BlockHadamard::Eligible(signs) =
                 transforms.block_hadamard_for(&self.ffn_down, scratch.ffn_up.len())
             && arithmetic
                 .swiglu_hadamard_read_into_with_parallelism(
                     &scratch.ffn_gate,
-                    &mut scratch.ffn_up,
+                    &scratch.ffn_up,
                     transforms.block,
                     signs,
                     scratch.projection.matvec.row_parallelism(),
@@ -734,8 +732,10 @@ impl MtpDraftBlock {
         {
             scratch.projection.pre_transformed_len = Some(scratch.ffn_up.len());
             scratch.projection.pre_transformed_grouped = false;
-            fused_swiglu_hadamard = true;
-        }
+            true
+        } else {
+            false
+        };
         if !fused_swiglu_hadamard {
             arithmetic.swiglu_in_place_with_parallelism(
                 &scratch.ffn_gate,
@@ -1074,12 +1074,11 @@ fn attend_mtp_scalar(
                 let scores =
                     &mut scores_chunk[local_head * score_len..(local_head + 1) * score_len];
                 for (pos, past) in keys.tokens().enumerate() {
-                    scores[pos] = arithmetic.attention_dot(q, &past[offset..offset + g.head])?
-                        * scale;
+                    scores[pos] =
+                        arithmetic.attention_dot(q, &past[offset..offset + g.head])? * scale;
                 }
-                scores[score_len - 1] = arithmetic
-                    .attention_current_dot(q, &key[offset..offset + g.head])?
-                    * scale;
+                scores[score_len - 1] =
+                    arithmetic.attention_current_dot(q, &key[offset..offset + g.head])? * scale;
                 arithmetic.attention_softmax_round_f16(scores)?;
                 let g_head = attention_gate(projected, head, g.head);
                 for (tile, out) in attended_head
@@ -1740,31 +1739,34 @@ mod tests {
         // Tied output rows (1, 3, and 5 share the exact maximum logit); lowest ID (1) must win.
         let emb = 4_usize;
         let vocab = 6_usize;
-        let mut tied_model = base_model_with_mtp(emb, 4, 2, 1, 4, vocab, true);
         let mut tied_out = vec![0.0_f32; emb * vocab];
         for r in [1_usize, 3, 5] {
             for c in 0..emb {
                 tied_out[r * emb + c] = 2.0;
             }
         }
-        tied_model.tensors.insert(
-            "token_embd.weight".to_owned(),
-            f32_tensor("token_embd.weight", &[emb, vocab], &vec![1.0; emb * vocab]),
-        );
-        tied_model.tensors.insert(
-            "output.weight".to_owned(),
-            f32_tensor("output.weight", &[emb, vocab], &tied_out),
-        );
-        tied_model.tensors.insert(
-            "blk.1.nextn.eh_proj.weight".to_owned(),
-            f32_tensor(
-                "blk.1.nextn.eh_proj.weight",
-                &[2 * emb, emb],
-                &vec![0.5; 2 * emb * emb],
-            ),
-        );
-        let mut dec_full = Qwen35::new(tied_model.clone(), 16)?;
-        let mut dec_greedy = Qwen35::new(tied_model, 16)?;
+        let build_tied = || {
+            let mut m = base_model_with_mtp(emb, 4, 2, 1, 4, vocab, true);
+            m.tensors.insert(
+                "token_embd.weight".to_owned(),
+                f32_tensor("token_embd.weight", &[emb, vocab], &vec![1.0; emb * vocab]),
+            );
+            m.tensors.insert(
+                "output.weight".to_owned(),
+                f32_tensor("output.weight", &[emb, vocab], &tied_out),
+            );
+            m.tensors.insert(
+                "blk.1.nextn.eh_proj.weight".to_owned(),
+                f32_tensor(
+                    "blk.1.nextn.eh_proj.weight",
+                    &[2 * emb, emb],
+                    &vec![0.5; 2 * emb * emb],
+                ),
+            );
+            m
+        };
+        let mut dec_full = Qwen35::new(build_tied(), 16)?;
+        let mut dec_greedy = Qwen35::new(build_tied(), 16)?;
         let pre_head = vec![0.5_f32; emb];
         let mut h_full = Vec::new();
         let mut h_greedy = Vec::new();
@@ -1813,7 +1815,7 @@ mod tests {
         );
         assert!(err.is_err());
         assert_eq!(mtp_bad.position(), 0);
-        assert!(h_greedy.is_empty());
+        assert_eq!(h_greedy, Vec::<f32>::new());
 
         // Infinity logit on large parallel-argmax path also fails and ties break on lowest ID.
         let mut vec_logits = vec![1.0_f32; 5000];

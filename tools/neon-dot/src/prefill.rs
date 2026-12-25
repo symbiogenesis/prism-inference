@@ -245,7 +245,7 @@ impl<'a, A, P> Tile<'a, A, P> {
             let mut out_hi_2 = [[[0.0_f32; 8]; 8]; 2];
             let mut out_lo_8 = [[[0.0_f32; 8]; 8]; 8];
             let mut out_hi_8 = [[[0.0_f32; 8]; 8]; 8];
-            let (out_lo, out_hi): (&mut [[[f32; 8]; 8]], &mut [[[f32; 8]; 8]]) = if TOKENS <= 16 {
+            let (out_lo, out_hi) = if TOKENS <= 16 {
                 (&mut out_lo_2[..count], &mut out_hi_2[..count])
             } else {
                 (&mut out_lo_8[..count], &mut out_hi_8[..count])
@@ -481,12 +481,22 @@ impl Pq2Prefill<'_> {
                 rows,
                 |chunks, panels, out_lo, out_hi| {
                     super::aarch64::pq2_detected_dot_scaled_16x_chunks::<FUSED>(
-                        self.detected, rows, chunks, panels, out_lo, out_hi,
+                        self.detected,
+                        rows,
+                        chunks,
+                        panels,
+                        out_lo,
+                        out_hi,
                     )
                 },
                 |tokens, panels, out_lo, out_hi| {
                     super::aarch64::pq2_detected_dot_scaled_16x_tokens::<FUSED>(
-                        self.detected, rows, tokens, panels, out_lo, out_hi,
+                        self.detected,
+                        rows,
+                        tokens,
+                        panels,
+                        out_lo,
+                        out_hi,
                     )
                 },
             )
@@ -495,7 +505,9 @@ impl Pq2Prefill<'_> {
         {
             let lo = self.dot_rows::<TOKENS, FUSED>(std::array::from_fn(|r| rows[r]))?;
             let hi = self.dot_rows::<TOKENS, FUSED>(std::array::from_fn(|r| rows[8 + r]))?;
-            Some(std::array::from_fn(|r| if r < 8 { lo[r] } else { hi[r - 8] }))
+            Some(std::array::from_fn(
+                |r| if r < 8 { lo[r] } else { hi[r - 8] },
+            ))
         }
     }
 }
@@ -642,12 +654,22 @@ impl<A: Q8ActivationView> Ptq1Prefill<'_, A> {
                 rows,
                 |chunks, panels, out_lo, out_hi| {
                     super::aarch64::ptq1_detected_dot_scaled_16x_chunks::<PINNED, A>(
-                        self.detected, rows, chunks, panels, out_lo, out_hi,
+                        self.detected,
+                        rows,
+                        chunks,
+                        panels,
+                        out_lo,
+                        out_hi,
                     )
                 },
                 |tokens, panels, out_lo, out_hi| {
                     super::aarch64::ptq1_detected_dot_scaled_16x_tokens::<PINNED, A>(
-                        self.detected, rows, tokens, panels, out_lo, out_hi,
+                        self.detected,
+                        rows,
+                        tokens,
+                        panels,
+                        out_lo,
+                        out_hi,
                     )
                 },
             )
@@ -656,7 +678,9 @@ impl<A: Q8ActivationView> Ptq1Prefill<'_, A> {
         {
             let lo = self.dot_rows::<TOKENS, PINNED>(std::array::from_fn(|r| rows[r]))?;
             let hi = self.dot_rows::<TOKENS, PINNED>(std::array::from_fn(|r| rows[8 + r]))?;
-            Some(std::array::from_fn(|r| if r < 8 { lo[r] } else { hi[r - 8] }))
+            Some(std::array::from_fn(
+                |r| if r < 8 { lo[r] } else { hi[r - 8] },
+            ))
         }
     }
 }
@@ -1043,10 +1067,10 @@ mod pq2_tests {
                 (0..blocks)
                     .map(|blk| {
                         let values = std::array::from_fn(|lane| {
-                            i8::from_ne_bytes([
-                                u8::try_from((lane * 3 + tok * 19 + blk * 31) % 256)
-                                    .unwrap_or_default(),
-                            ])
+                            i8::from_ne_bytes([u8::try_from(
+                                (lane * 3 + tok * 19 + blk * 31) % 256,
+                            )
+                            .unwrap_or_default()])
                         });
                         Pq2Activation {
                             values,
@@ -1105,8 +1129,7 @@ mod pq2_tests {
             let owned_rows = make_pq2_rows_16(blocks);
             let rows: [&[u8]; 16] = std::array::from_fn(|r| owned_rows[r].as_slice());
             let owned_tokens = make_pq2_tokens_32(blocks);
-            let refs: Vec<&[Pq2Activation]> =
-                owned_tokens.iter().map(Vec::as_slice).collect();
+            let refs: Vec<&[Pq2Activation]> = owned_tokens.iter().map(Vec::as_slice).collect();
             let mut panels = Vec::new();
             for pair in refs.as_chunks::<2>().0 {
                 dot.append_i8mm_pair_blocks(pair[0], pair[1], &mut panels)
@@ -1164,21 +1187,17 @@ mod pq2_tests {
                             scale: if tok == 0 {
                                 -0.0
                             } else {
-                                [0.125_f32, -0.25, f32::from_bits(0x3f80_0001), 0.5]
-                                    [(tok + g) % 4]
+                                [0.125_f32, -0.25, f32::from_bits(0x3f80_0001), 0.5][(tok + g) % 4]
                             },
                             values: std::array::from_fn(|i| {
-                                i8::from_ne_bytes([
-                                    u8::try_from((i * 5 + tok * 13 + g * 23) % 256)
-                                        .unwrap_or_default(),
-                                ])
+                                i8::from_ne_bytes([u8::try_from((i * 5 + tok * 13 + g * 23) % 256)
+                                    .unwrap_or_default()])
                             }),
                         })
                         .collect()
                 })
                 .collect();
-            let refs: Vec<&[Q8ActivationBlock]> =
-                owned_tokens.iter().map(Vec::as_slice).collect();
+            let refs: Vec<&[Q8ActivationBlock]> = owned_tokens.iter().map(Vec::as_slice).collect();
             let mut panels = Vec::new();
             for pair in refs.as_chunks::<2>().0 {
                 dot.append_pinned_i8mm_pair_blocks(pair[0], pair[1], &mut panels)

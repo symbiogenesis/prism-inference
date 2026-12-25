@@ -174,11 +174,11 @@ pub fn quantize_pq2_block_1024<const PINNED: bool>(
     values: &[f32; 1024],
 ) -> Option<[Pq2Activation; 8]> {
     let quarters = values.as_chunks::<256>().0;
-    let p0 = quantize_pq2_activation_pair(&quarters[0], PINNED)?;
-    let p1 = quantize_pq2_activation_pair(&quarters[1], PINNED)?;
-    let p2 = quantize_pq2_activation_pair(&quarters[2], PINNED)?;
-    let p3 = quantize_pq2_activation_pair(&quarters[3], PINNED)?;
-    Some([p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1]])
+    let [a0, a1] = quantize_pq2_activation_pair(&quarters[0], PINNED)?;
+    let [a2, a3] = quantize_pq2_activation_pair(&quarters[1], PINNED)?;
+    let [a4, a5] = quantize_pq2_activation_pair(&quarters[2], PINNED)?;
+    let [a6, a7] = quantize_pq2_activation_pair(&quarters[3], PINNED)?;
+    Some([a0, a1, a2, a3, a4, a5, a6, a7])
 }
 
 /// Quantizes one `1024`-element block into 32 `(scale, sum, codes)` `Q8_0` blocks
@@ -217,8 +217,8 @@ pub fn quantize_q8_0_block_1024<const PINNED: bool, const NATIVE_SCALE: bool>(
             *slot = (scale, sum, [0_i8; 32]);
             continue;
         }
-        let (codes, sum_i32) = quantize_q8_codes::<PINNED>(chunk, inverse_scale)?;
-        let sum_f32 = f32::from(i16::try_from(sum_i32).ok()?);
+        let (codes, sum_raw) = quantize_q8_codes::<PINNED>(chunk, inverse_scale)?;
+        let sum_f32 = f32::from(i16::try_from(sum_raw).ok()?);
         let sum = crate::half_to_float(crate::float_to_half(sum_f32 * d));
         *slot = (scale, sum, codes);
     }
@@ -651,8 +651,8 @@ mod tests {
             }
             .ok_or("valid pq2 block 1024")?;
             for (q, quarter) in values.as_chunks::<256>().0.iter().enumerate() {
-                let expected = quantize_pq2_activation_pair(quarter, pinned)
-                    .ok_or("valid pq2 quarter")?;
+                let expected =
+                    quantize_pq2_activation_pair(quarter, pinned).ok_or("valid pq2 quarter")?;
                 for half in 0..2 {
                     assert_eq!(
                         got[q * 2 + half].scale.to_bits(),
@@ -702,10 +702,17 @@ mod tests {
 
         let zeros = [-0.0_f32; 1024];
         let pq2_zero = super::quantize_pq2_block_1024::<true>(&zeros).ok_or("zero pq2")?;
-        assert!(pq2_zero.iter().all(|b| b.scale.to_bits() == 0 && b.sum == 0));
-        let q8_zero =
-            super::quantize_q8_0_block_1024::<true, true>(&zeros).ok_or("zero q8_0")?;
-        assert!(q8_zero.iter().all(|b| b.0.to_bits() == 0 && b.1.to_bits() == 0));
+        assert!(
+            pq2_zero
+                .iter()
+                .all(|b| b.scale.to_bits() == 0 && b.sum == 0)
+        );
+        let q8_zero = super::quantize_q8_0_block_1024::<true, true>(&zeros).ok_or("zero q8_0")?;
+        assert!(
+            q8_zero
+                .iter()
+                .all(|b| b.0.to_bits() == 0 && b.1.to_bits() == 0)
+        );
 
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut bad_vals = values;

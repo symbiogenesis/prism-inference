@@ -5,9 +5,9 @@ use std::fmt::Write as _;
 use super::{
     ActiveAdapters, Arithmetic, Attention, AttentionBufferMemory, AttentionScratchMemory,
     BlockHadamard, Evaluation, FullAttention, Geometry, KvCache, Layer, LayerDelta, LayerState,
-    Qwen35, RecurrentAttention, Transforms, add_finite, attention_gate, checked_product,
-    copy_into, finite, l2_norm, recurrent_decay, resize_attention_scores, resize_into,
-    rope_frequencies, sigmoid, small_float,
+    Qwen35, RecurrentAttention, Transforms, add_finite, attention_gate, checked_product, copy_into,
+    finite, l2_norm, recurrent_decay, resize_attention_scores, resize_into, rope_frequencies,
+    sigmoid, small_float,
 };
 use crate::kernels::{
     MatvecBackend, PrefillTileEvent, RowParallelism,
@@ -6577,15 +6577,23 @@ mod ptq1_executor_tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies sign-folded +-1 Hadamard FFN chain admission and fallback across tile execution."
+    )]
     fn try_project_tile_ffn_chain_admits_pm_one_hadamard_only_with_exact_executor_fold()
     -> Result<()> {
         struct SignFoldedChainExec {
             signs: Option<Vec<f32>>,
+            #[expect(
+                clippy::option_option,
+                reason = "Outer Option records whether chain ran; inner Option<u32> carries the Hadamard block size."
+            )]
             seen_hadamard_block: Option<Option<u32>>,
             chain_calls: usize,
         }
 
-        impl crate::kernels::Pq2ProjectionExecutor for SignFoldedChainExec {
+        impl Pq2ProjectionExecutor for SignFoldedChainExec {
             fn identity(&self) -> &'static str {
                 "sign-folded-tile-chain-exec"
             }
@@ -6609,7 +6617,7 @@ mod ptq1_executor_tests {
             fn project(
                 &mut self,
                 _tensor: &Tensor,
-                _activation: &[bonsai_ternary::Q8KBlock],
+                _activation: &[Q8KBlock],
                 _fused: bool,
                 output: &mut Vec<f32>,
             ) -> Result<()> {

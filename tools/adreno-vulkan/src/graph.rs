@@ -251,6 +251,10 @@ pub struct VulkanBatchedAdapters<'a> {
 }
 
 /// Configuration for constructing [`VulkanBatchedGraphExecutor`].
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent opt-in Vulkan graph backend flags match explicit CLI configuration."
+)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VulkanBatchedConfig {
     /// Chunking policy keeping each GPU submit comfortably inside Windows WDDM TDR bounds.
@@ -288,7 +292,7 @@ pub struct VulkanBatchedConfig {
     /// Enable `VK_KHR_cooperative_matrix` FP16 prefill GEMM dispatch for eligible `PQ2_0`/`PTQ1_0`
     /// projection subgroups when the device exposes a supported cooperative matrix shape.
     pub use_coopmat_prefill: bool,
-    /// Enable opt-in chunkwise WY Gated DeltaNet prefill (`C = 16` tokens/chunk in LDS) for
+    /// Enable opt-in chunkwise WY Gated `DeltaNet` prefill (`C = 16` tokens/chunk in LDS) for
     /// `ssm_head == 128` recurrent layers when `tokens >= 2`. Defaults to `false`.
     pub use_chunkwise_gdn_prefill: bool,
     /// Optional disk file path for persisting driver `VkPipelineCache` binaries across runs.
@@ -2358,6 +2362,7 @@ struct DecodeCbCacheKey {
 
 #[expect(
     clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
     reason = "Computes the decode command-buffer cache key from tile upload, adapter, token count, and taper state."
 )]
 const fn resolve_decode_cb_cache_key(
@@ -7570,6 +7575,10 @@ impl VulkanBatchedGraphExecutor {
         Ok(true)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Selects between single-pass fused H1024 decode, fused gate/up+SwiGLU, split H1024, and generic FFN dispatch."
+    )]
     fn record_ffn_tokens_inner(
         &mut self,
         layer_idx: usize,
@@ -8355,8 +8364,10 @@ fn coopmat_prefill_dispatch_plan(
     let n_padded = tokens_u32.div_ceil(cm.n_tile) * cm.n_tile;
     let max_wg = caps.compute_limits.max_compute_work_group_count;
     let all_qualify = group.iter().all(|(w, _)| {
-        if !matches!(w.encoding, WeightEncoding::Pq2Q8k | WeightEncoding::Ptq1Q8_0)
-            || can_use_coopmat_prefill(caps, tokens, w.rows, w.cols).is_none()
+        if !matches!(
+            w.encoding,
+            WeightEncoding::Pq2Q8k | WeightEncoding::Ptq1Q8_0
+        ) || can_use_coopmat_prefill(caps, tokens, w.rows, w.cols).is_none()
         {
             return false;
         }
@@ -15678,6 +15689,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies PQ2, PTQ1, and mixed CoopMat prefill dispatch share pack_b and gate identity."
+    )]
     fn coopmat_prefill_dispatch_shares_pack_b_and_gates_identity() -> Result<(), Error> {
         let caps = test_coopmat_capabilities();
         let cm = test_coopmat_pipelines();
@@ -16118,6 +16133,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies multi-token verify CB cache keys across t_len=1..=9, AllLogits, and invalidation."
+    )]
     fn decode_cb_cache_key_supports_multi_token_verify_and_all_logits() -> Result<(), Error> {
         assert!(
             resolve_decode_cb_cache_key(

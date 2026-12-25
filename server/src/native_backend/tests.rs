@@ -1408,9 +1408,7 @@ fn private_mtp_speculation_advertises_mode_in_readiness_and_preserves_reserves()
         graph::KvCachePolicy,
         model::swift,
         runtime::PromptReuse,
-        swift_session::{
-            CpuPrefill, CpuSpeculation, STATE_MEMORY_BYTES, mtp_checkpoint_bytes,
-        },
+        swift_session::{CpuPrefill, CpuSpeculation, STATE_MEMORY_BYTES, mtp_checkpoint_bytes},
     };
     run(async {
         let prefill = CpuPrefill::new(8, 64 * 1024 * 1024)?;
@@ -1428,8 +1426,8 @@ fn private_mtp_speculation_advertises_mode_in_readiness_and_preserves_reserves()
             startup_graph_identity: Some(identity.clone()),
             ..Observation::default()
         };
-        let mut worker = Worker::new(FakeEngine(observed.clone()), 42)
-            .map_err(|error| format!("{error:?}"))?;
+        let mut worker =
+            Worker::new(FakeEngine(observed.clone()), 42).map_err(|error| format!("{error:?}"))?;
         let (result, reply) = perform(&mut worker, request("/v1/models", &[], true)).await?;
         assert_eq!(result, Ok(()));
         let end = reply

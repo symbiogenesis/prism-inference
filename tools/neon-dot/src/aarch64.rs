@@ -1742,8 +1742,8 @@ unsafe fn pq2_packed_8rows_sve<const FUSED: bool>(
     if block_count == 0 {
         return true;
     }
-    let mut sum0 = sums[0];
-    let mut sum1 = sums[1];
+    let mut acc0 = sums[0];
+    let mut acc1 = sums[1];
     let p0 = row_ptrs[0];
     let p1 = row_ptrs[1];
     let p2 = row_ptrs[2];
@@ -1799,8 +1799,8 @@ unsafe fn pq2_packed_8rows_sve<const FUSED: bool>(
                     act = inout(reg) act => _,
                     cnt = inout(reg) block_count => max_magnitude,
                     t0 = out(reg) _,
-                    inout("v0") sum0,
-                    inout("v1") sum1,
+                    inout("v0") acc0,
+                    inout("v1") acc1,
                     out("v2") _,
                     out("v3") _,
                     out("v4") _,
@@ -1845,8 +1845,8 @@ unsafe fn pq2_packed_8rows_sve<const FUSED: bool>(
     if max_magnitude >= PQ2_NONFINITE_MAGNITUDE {
         return false;
     }
-    sums[0] = sum0;
-    sums[1] = sum1;
+    sums[0] = acc0;
+    sums[1] = acc1;
     true
 }
 
@@ -1865,9 +1865,8 @@ unsafe fn pq2_scaled_8rows_sve<const FUSED: bool>(
     let mut sums = [vdupq_n_f32(0.0); 2];
     let ptrs: [*const u8; 8] = std::array::from_fn(|r| rows[r].as_ptr());
     // SAFETY: Caller verified `has_sve()` and `dotprod`; extents were checked above.
-    let ok = unsafe {
-        pq2_packed_8rows_sve::<FUSED>(ptrs, activation.as_ptr(), block_count, &mut sums)
-    };
+    let ok =
+        unsafe { pq2_packed_8rows_sve::<FUSED>(ptrs, activation.as_ptr(), block_count, &mut sums) };
     if !ok {
         return None;
     }
@@ -14923,8 +14922,7 @@ fn pq2_8x8_chunks_panels_tile_i8mm<const FUSED: bool>(
             row_chunks[rbase + 3],
         ];
         let mut tile_scales = [vdupq_n_f32(0.0); PREFILL_16_K_TILE];
-        let mut tile_weights =
-            [[([vdupq_n_s8(0); 2], [vdupq_n_s8(0); 2]); 8]; PREFILL_16_K_TILE];
+        let mut tile_weights = [[([vdupq_n_s8(0); 2], [vdupq_n_s8(0); 2]); 8]; PREFILL_16_K_TILE];
         unpack_pq2_4rows_tile_i8mm::<PREFILL_16_K_TILE>(
             half_chunks,
             k_start..k_end,
@@ -15061,8 +15059,7 @@ fn pq2_8x_tokens_panels_tile_i8mm<const FUSED: bool, const PAIRS: usize, const H
         for (pair, acc) in sums.into_iter().enumerate() {
             let mut tmp = [[0.0_f32; 8]; 8];
             store_pq2_panel::<false>(acc, &mut tmp, half, pair);
-            for (out_row, tmp_row) in out[rbase..rbase + 4].iter_mut().zip(&tmp[rbase..rbase + 4])
-            {
+            for (out_row, tmp_row) in out[rbase..rbase + 4].iter_mut().zip(&tmp[rbase..rbase + 4]) {
                 out_row[2 * pair] = tmp_row[2 * pair];
                 out_row[2 * pair + 1] = tmp_row[2 * pair + 1];
             }
@@ -15070,8 +15067,7 @@ fn pq2_8x_tokens_panels_tile_i8mm<const FUSED: bool, const PAIRS: usize, const H
         if HAS_ODD {
             let mut tmp = [[0.0_f32; 8]; 8];
             store_pq2_panel::<true>(odd_sums, &mut tmp, half, PAIRS);
-            for (out_row, tmp_row) in out[rbase..rbase + 4].iter_mut().zip(&tmp[rbase..rbase + 4])
-            {
+            for (out_row, tmp_row) in out[rbase..rbase + 4].iter_mut().zip(&tmp[rbase..rbase + 4]) {
                 out_row[2 * PAIRS] = tmp_row[2 * PAIRS];
             }
         }
@@ -15209,7 +15205,7 @@ fn pq2_8x_tokens_tile_dotprod<const FUSED: bool>(
         ];
         for (r, (&block, &rs)) in blocks.iter().zip(flat_scales.iter()).enumerate() {
             let (h0, h1) = load_pq2_block_halves(block);
-            let mut w_planes = [vdupq_n_s8(0); 8];
+            let mut w_planes = [core::arch::aarch64::vdupq_n_s8(0); 8];
             for plane in 0..4 {
                 w_planes[plane] = unpack_pq2_plane_s8(h0, plane, mask);
                 w_planes[4 + plane] = unpack_pq2_plane_s8(h1, plane, mask);
@@ -15226,7 +15222,12 @@ fn pq2_8x_tokens_tile_dotprod<const FUSED: bool>(
                 out[r][t] = if FUSED {
                     d.mul_add(dot_f32, out[r][t])
                 } else {
-                    out[r][t] + d * dot_f32
+                    #[expect(
+                        clippy::suboptimal_flops,
+                        reason = "Non-fused PQ2 preserves separate multiply and add rounding."
+                    )]
+                    let next = out[r][t] + d * dot_f32;
+                    next
                 };
             }
         }
@@ -15253,7 +15254,9 @@ fn pq2_8x_tokens_panels_tile_dispatch_i8mm<const FUSED: bool>(
     out: &mut [[f32; 8]; 8],
 ) -> Option<()> {
     match tokens.len() {
-        1 => pq2_8x_tokens_tile_dotprod::<FUSED>(rows, tokens, k_start, k_end, is_first, is_last, out),
+        1 => pq2_8x_tokens_tile_dotprod::<FUSED>(
+            rows, tokens, k_start, k_end, is_first, is_last, out,
+        ),
         2 => pq2_8x_tokens_panels_tile_i8mm::<FUSED, 1, false>(
             rows,
             panels.first_chunk()?,
@@ -15572,12 +15575,7 @@ fn ptq1_8x8_chunks_pinned_panels_tile_i8mm(
                 }
                 if is_last {
                     for dp in 0..2 {
-                        ptq1_pinned_reduce_pair_acc(
-                            &acc0[dp],
-                            r0,
-                            p_base + dp,
-                            &mut outputs[c],
-                        )?;
+                        ptq1_pinned_reduce_pair_acc(&acc0[dp], r0, p_base + dp, &mut outputs[c])?;
                         ptq1_pinned_reduce_pair_acc(
                             &acc1[dp],
                             r0 + 2,
@@ -15693,7 +15691,8 @@ fn ptq1_8x8_chunks_pinned_tile_dotprod<A: super::Q8ActivationView>(
 #[target_feature(enable = "neon,i8mm,dotprod")]
 #[expect(
     clippy::too_many_arguments,
-    reason = "K-tiled 8-row PTQ1 pinned I8MM remainder-token kernel preserves 4-lane FP32 accumulators across K tiles."
+    clippy::needless_range_loop,
+    reason = "K-tiled 8-row PTQ1 pinned I8MM kernel preserves 4-lane FP32 accumulators over lockstep K blocks."
 )]
 fn ptq1_8x_tokens_pinned_tile_i8mm<A: super::Q8ActivationView>(
     rows: [&[u8]; 8],
@@ -15806,7 +15805,8 @@ fn ptq1_8x_tokens_pinned_tile_i8mm<A: super::Q8ActivationView>(
 #[target_feature(enable = "neon,dotprod")]
 #[expect(
     clippy::too_many_arguments,
-    reason = "K-tiled 8-row PTQ1 pinned SDOT remainder-token kernel preserves 4-lane FP32 accumulators across K tiles."
+    clippy::needless_range_loop,
+    reason = "K-tiled 8-row PTQ1 pinned SDOT kernel preserves 4-lane FP32 accumulators over lockstep K blocks."
 )]
 fn ptq1_8x_tokens_pinned_tile_dotprod<A: super::Q8ActivationView>(
     rows: [&[u8]; 8],
@@ -15857,6 +15857,11 @@ fn ptq1_8x_tokens_pinned_tile_dotprod<A: super::Q8ActivationView>(
 }
 
 #[target_feature(enable = "neon,dotprod")]
+#[expect(
+    clippy::needless_range_loop,
+    clippy::suboptimal_flops,
+    reason = "Source PTQ1 kernel traverses lockstep K blocks with separate multiply and add rounding."
+)]
 fn ptq1_8x_tokens_source_tile_dotprod<A: super::Q8ActivationView>(
     rows: [&[u8]; 8],
     tokens: &[&[A]],
@@ -15882,7 +15887,8 @@ fn ptq1_8x_tokens_source_tile_dotprod<A: super::Q8ActivationView>(
                 for (group, &(w0, w1)) in weights.iter().enumerate() {
                     let act = &tok[act_base + group];
                     let ah = act.values().as_chunks::<16>().0;
-                    let sdot = vaddvq_s32(sdot32_vec(w0, w1, load_s8x16(&ah[0]), load_s8x16(&ah[1])));
+                    let sdot =
+                        vaddvq_s32(sdot32_vec(w0, w1, load_s8x16(&ah[0]), load_s8x16(&ah[1])));
                     let dot_f32 = f32::from(i16::try_from(sdot).unwrap_or(0));
                     dot_sum += dot_f32 * act.scale();
                 }
@@ -15899,10 +15905,6 @@ fn ptq1_8x_tokens_source_tile_dotprod<A: super::Q8ActivationView>(
 /// K-tiled 16-row `PTQ1_0` prefill across full 8-token chunks, reusing each L1-hot
 /// packed activation panel across both 8-row halves before advancing K.
 #[inline]
-#[expect(
-    clippy::too_many_lines,
-    reason = "K-tiled 16-row PTQ1 prefill dispatches pinned I8MM/SDOT and source paths over shared K tiles."
-)]
 pub(super) fn ptq1_detected_dot_scaled_16x_chunks<
     const PINNED: bool,
     A: super::Q8ActivationView,
@@ -15923,12 +15925,17 @@ pub(super) fn ptq1_detected_dot_scaled_16x_chunks<
         let mut lanes_hi_2 = [[[[0.0_f32; 4]; 8]; 8]; 2];
         let mut lanes_lo_8 = [[[[0.0_f32; 4]; 8]; 8]; 8];
         let mut lanes_hi_8 = [[[[0.0_f32; 4]; 8]; 8]; 8];
-        let (lanes_lo, lanes_hi): (&mut [[[[f32; 4]; 8]; 8]], &mut [[[[f32; 4]; 8]; 8]]) =
-            if chunk_count <= 2 {
-                (&mut lanes_lo_2[..chunk_count], &mut lanes_hi_2[..chunk_count])
-            } else {
-                (&mut lanes_lo_8[..chunk_count], &mut lanes_hi_8[..chunk_count])
-            };
+        let (lanes_lo, lanes_hi) = if chunk_count <= 2 {
+            (
+                &mut lanes_lo_2[..chunk_count],
+                &mut lanes_hi_2[..chunk_count],
+            )
+        } else {
+            (
+                &mut lanes_lo_8[..chunk_count],
+                &mut lanes_hi_8[..chunk_count],
+            )
+        };
         let use_i8mm = detected.i8mm && panels.is_some();
         for k_base in (0..block_count).step_by(PREFILL_16_K_TILE) {
             let k_end = (k_base + PREFILL_16_K_TILE).min(block_count);
@@ -16150,9 +16157,10 @@ mod pq2_sve_tests {
                 let values: [i8; 128] = std::array::from_fn(|i| match (b * 17 + i) % 31 {
                     0 => i8::MIN,
                     1 => i8::MAX,
-                    n => i8::from_ne_bytes([
-                        u8::try_from((n.wrapping_mul(13).wrapping_add(b * 7)) % 256).unwrap_or(0),
-                    ]),
+                    n => i8::from_ne_bytes([u8::try_from(
+                        (n.wrapping_mul(13).wrapping_add(b * 7)) % 256,
+                    )
+                    .unwrap_or(0)]),
                 });
                 Pq2Activation {
                     scale: scales[b % scales.len()],
@@ -16198,12 +16206,11 @@ mod pq2_sve_tests {
             let mut ok = true;
             for (slot, row) in out.iter_mut().zip(rows) {
                 // SAFETY: `has_dotprod()` was verified by the caller.
-                match unsafe { pq2_scaled_1row_asm::<FUSED>(row, &act) } {
-                    Some([v]) => *slot = v.to_bits(),
-                    None => {
-                        ok = false;
-                        break;
-                    }
+                if let Some([v]) = unsafe { pq2_scaled_1row_asm::<FUSED>(row, &act) } {
+                    *slot = v.to_bits();
+                } else {
+                    ok = false;
+                    break;
                 }
             }
             ok.then_some(out)
@@ -16256,22 +16263,22 @@ mod pq2_sve_tests {
                         .copy_from_slice(&bad_scale.to_le_bytes());
                     let rows16: [&[u8]; 16] = std::array::from_fn(|r| owned_rows[r].as_slice());
                     // SAFETY: `has_dotprod()` was verified; `use_sve = false`.
-                    let res16_f =
+                    let res16_fused =
                         unsafe { pq2_scaled_rows_with_sve::<16, true>(rows16, &act, false) };
-                    assert!(res16_f.is_none());
+                    assert!(res16_fused.is_none());
                     // SAFETY: `has_dotprod()` was verified; `use_sve = false`.
-                    let res16_nf =
+                    let res16_sep =
                         unsafe { pq2_scaled_rows_with_sve::<16, false>(rows16, &act, false) };
-                    assert!(res16_nf.is_none());
+                    assert!(res16_sep.is_none());
                     if has_sve() {
                         // SAFETY: `has_dotprod()` and `has_sve()` were verified.
-                        let res16_sve_f =
+                        let res16_sve_fused =
                             unsafe { pq2_scaled_rows_with_sve::<16, true>(rows16, &act, true) };
-                        assert!(res16_sve_f.is_none());
+                        assert!(res16_sve_fused.is_none());
                         // SAFETY: `has_dotprod()` and `has_sve()` were verified.
-                        let res16_sve_nf =
+                        let res16_sve_sep =
                             unsafe { pq2_scaled_rows_with_sve::<16, false>(rows16, &act, true) };
-                        assert!(res16_sve_nf.is_none());
+                        assert!(res16_sve_sep.is_none());
                     }
                     if bad_row < 8 {
                         let rows8: [&[u8]; 8] = std::array::from_fn(|r| owned_rows[r].as_slice());

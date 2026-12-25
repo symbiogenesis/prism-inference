@@ -3501,29 +3501,31 @@ mod tests {
                     &mut d16,
                 )
                 .ok_or_else(|| crate::invalid("missing neon prefill pq2 16-row kernel"))??;
-                let lo = super::dot_pq2_eight_rows::<32>(
-                    pq2_lo,
-                    &preps[..count],
-                    pinned,
-                    &mut d8,
-                )
-                .ok_or_else(|| crate::invalid("missing neon prefill pq2 lo kernel"))??;
-                let hi = super::dot_pq2_eight_rows::<32>(
-                    pq2_hi,
-                    &preps[..count],
-                    pinned,
-                    &mut d8,
-                )
-                .ok_or_else(|| crate::invalid("missing neon prefill pq2 hi kernel"))??;
+                let lo = super::dot_pq2_eight_rows::<32>(pq2_lo, &preps[..count], pinned, &mut d8)
+                    .ok_or_else(|| crate::invalid("missing neon prefill pq2 lo kernel"))??;
+                let hi = super::dot_pq2_eight_rows::<32>(pq2_hi, &preps[..count], pinned, &mut d8)
+                    .ok_or_else(|| crate::invalid("missing neon prefill pq2 hi kernel"))??;
                 assert_eq!(d16, d8);
                 for r in 0..8 {
                     assert_eq!(
-                        got[r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        lo[r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        got[r][..count]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        lo[r][..count]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
                     );
                     assert_eq!(
-                        got[8 + r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        hi[r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        got[8 + r][..count]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        hi[r][..count]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
                     );
                 }
             }
@@ -3561,31 +3563,33 @@ mod tests {
                     &mut d16,
                 )
                 .ok_or_else(|| crate::invalid("missing neon prefill ptq1 16-row kernel"))??;
-                let lo = super::dot_q8_eight_rows::<32>(
-                    ptq1_lo,
-                    &preps[..count],
-                    true,
-                    pinned,
-                    &mut d8,
-                )
-                .ok_or_else(|| crate::invalid("missing neon prefill ptq1 lo kernel"))??;
-                let hi = super::dot_q8_eight_rows::<32>(
-                    ptq1_hi,
-                    &preps[..count],
-                    true,
-                    pinned,
-                    &mut d8,
-                )
-                .ok_or_else(|| crate::invalid("missing neon prefill ptq1 hi kernel"))??;
+                let lo =
+                    super::dot_q8_eight_rows::<32>(ptq1_lo, &preps[..count], true, pinned, &mut d8)
+                        .ok_or_else(|| crate::invalid("missing neon prefill ptq1 lo kernel"))??;
+                let hi =
+                    super::dot_q8_eight_rows::<32>(ptq1_hi, &preps[..count], true, pinned, &mut d8)
+                        .ok_or_else(|| crate::invalid("missing neon prefill ptq1 hi kernel"))??;
                 assert_eq!(d16, d8);
                 for r in 0..8 {
                     assert_eq!(
-                        got[r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        lo[r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        got[r][..count]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        lo[r][..count]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
                     );
                     assert_eq!(
-                        got[8 + r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        hi[r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        got[8 + r][..count]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        hi[r][..count]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
                     );
                 }
             }

@@ -1141,6 +1141,7 @@ mod tests;
 #[cfg(test)]
 mod multi_lora_tests {
     use super::*;
+    use crate::kernels::MatvecScratch;
     use std::sync::Arc;
 
     struct DefaultExecutor;
@@ -1315,8 +1316,8 @@ mod multi_lora_tests {
                 )
                 .is_err()
         );
-        assert!(dots.is_empty());
-        assert!(out.is_empty());
+        assert_eq!(dots, Vec::<f32>::new());
+        assert_eq!(out, Vec::<f32>::new());
 
         // Nonfinite dot from executor fails and clears both outputs.
         let mut bad_exec = MultiLoraMockExecutor {
@@ -1337,8 +1338,8 @@ mod multi_lora_tests {
                 )
                 .is_err()
         );
-        assert!(dots.is_empty());
-        assert!(out.is_empty());
+        assert_eq!(dots, Vec::<f32>::new());
+        assert_eq!(out, Vec::<f32>::new());
         Ok(())
     }
 }

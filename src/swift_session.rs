@@ -29,8 +29,8 @@ use crate::{
     },
     sampling::{ReasoningBudgetSequences, SwiftSampler, SwiftSamplerConfig, TokenConfidence},
     speculative::{
-        AdaptiveGateConfig, MAX_SPECULATIVE_DRAFT_TOKENS, MAX_SUFFIX_MATCH_TOKENS,
-        MtpDraftConfig, SpeculativeStats, SuffixDraftConfig,
+        AdaptiveGateConfig, MAX_SPECULATIVE_DRAFT_TOKENS, MAX_SUFFIX_MATCH_TOKENS, MtpDraftConfig,
+        SpeculativeStats, SuffixDraftConfig,
     },
     swift_chat::{
         ContentPart, ImageChunkPlan, MultimodalContent, MultimodalMessage, ReasoningEffort,

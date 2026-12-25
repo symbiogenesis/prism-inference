@@ -2945,6 +2945,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Covers 16-wide NEON top-k across ties, subnormals, tails, and nonfinite injection in every lane."
+    )]
     fn neon_top_k_16_wide_matches_scalar_ties_subnormals_and_rejects_every_lane()
     -> crate::Result<()> {
         let mut got_checked = Vec::new();

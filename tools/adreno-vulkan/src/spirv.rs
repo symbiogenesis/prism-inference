@@ -17433,7 +17433,7 @@ fn emit_lds_vec4_dot_d128(
     b.load_var_f32(acc)
 }
 
-/// Emits chunkwise WY `head_dim == 128` Gated DeltaNet prefill shader (`C = 16` tokens/chunk).
+/// Emits chunkwise WY `head_dim == 128` Gated `DeltaNet` prefill shader (`C = 16` tokens/chunk).
 ///
 /// Keeps the `128 × 128` state matrix `S` resident across 4 value rows per workgroup
 /// (`local_size = [32, 4, 1]`, 128 threads/WG), stages `K` and `Q` for up to `16` tokens in LDS,
@@ -17445,7 +17445,8 @@ fn emit_lds_vec4_dot_d128(
 /// LDS budget (`C = 16`, `D = 128`):
 /// `smem_k` (`8,192 B`) + `smem_q` (`8,192 B`) + `smem_t` (`1,024 B`) + `smem_a` (`1,024 B`)
 /// + `smem_p` (`1,024 B`) + `smem_gates` (`192 B`) + `smem_w` (`256 B`) + `smem_u` (`256 B`)
-/// = `20,160 B` (`20,672 B` with `512 B` `wg_reduce` fallback when `!use_subgroup_shuffle`),
+///
+/// Total: `20,160 B` (`20,672 B` with `512 B` `wg_reduce` fallback when `!use_subgroup_shuffle`),
 /// strictly under the `32 KiB` Adreno LDS limit.
 ///
 /// Bindings: `0` read-write `matrix_state` (`vec4`), `1` read-only `qkv` (`vec4`),
@@ -17681,7 +17682,8 @@ pub fn gdn_wy_chunk_d128_f32_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u3
                 let i = b.ushr(pair_idx, c4);
                 let j = b.uand(pair_idx, c15);
                 let i_ok = b.u_lt(i, chunk_len);
-                let j_le_i = b.u_lt(j, b.uadd(i, c1));
+                let i_plus_1 = b.uadd(i, c1);
+                let j_le_i = b.u_lt(j, i_plus_1);
                 let active = b.logical_and(i_ok, j_le_i);
                 b.emit_if(active, |b| {
                     let base_q = b.ushl(i, c5);
@@ -17710,14 +17712,8 @@ pub fn gdn_wy_chunk_d128_f32_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u3
                     b.store_var(dot_var, next);
                 }
                 let partial = b.load_var_f32(dot_var);
-                let sk_i = emit_gdn_2row_reduce_32(
-                    b,
-                    wg_reduce,
-                    tid,
-                    sub_lane,
-                    row_reduce_base,
-                    partial,
-                );
+                let sk_i =
+                    emit_gdn_2row_reduce_32(b, wg_reduce, tid, sub_lane, row_reduce_base, partial);
                 b.emit_if(is_sub0, |b| {
                     let g_tok = b.uadd(tok_base, i);
                     let tok_qkv_vec_base = b.umul(g_tok, channel_vecs);
@@ -17778,14 +17774,8 @@ pub fn gdn_wy_chunk_d128_f32_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u3
                     b.store_var(dot_var, next);
                 }
                 let partial = b.load_var_f32(dot_var);
-                let sq_i = emit_gdn_2row_reduce_32(
-                    b,
-                    wg_reduce,
-                    tid,
-                    sub_lane,
-                    row_reduce_base,
-                    partial,
-                );
+                let sq_i =
+                    emit_gdn_2row_reduce_32(b, wg_reduce, tid, sub_lane, row_reduce_base, partial);
                 b.emit_if(is_sub0, |b| {
                     let p_slot = b.uadd(i, c32);
                     let p_cum_i = b.load_wg_f32(smem_gates, p_slot);
@@ -21243,7 +21233,12 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
     clippy::too_many_lines,
     reason = "Cooperatively unpacks PTQ1_0 base-3 trits into LDS A/B f16 tiles and drives barrier-free CooperativeMatrix k-substeps."
 )]
-pub fn ptq1_q8_0_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: bool) -> Vec<u32> {
+pub fn ptq1_q8_0_gemm_coopmat_f16(
+    m_tile: u32,
+    n_tile: u32,
+    k_tile: u32,
+    acc_f32: bool,
+) -> Vec<u32> {
     let m_tile = m_tile.max(1);
     let n_tile = n_tile.max(1);
     let k_tile = k_tile.max(1);
@@ -24082,8 +24077,9 @@ mod tests {
                     assert_eq!(total_workgroup_bytes(&pq2), 4_096);
                     assert!(total_workgroup_bytes(&pq2) <= 32_768);
 
-                    let ptq1 =
-                        ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode(use_sdot, pinned, pinned, wave64);
+                    let ptq1 = ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode(
+                        use_sdot, pinned, pinned, wave64,
+                    );
                     assert_valid_spirv_structure(&ptq1, Some(use_sdot));
                     assert_eq!(extract_local_size(&ptq1)?, [256, 1, 1]);
                     assert_eq!(total_workgroup_bytes(&ptq1), 4_096);
@@ -24122,7 +24118,10 @@ mod tests {
                 cursor += width;
             }
             assert_eq!(udiv_count, 0, "expected zero OpUDiv for power-of-two tiles");
-            assert_eq!(barrier_count, 3, "expected 2 K-block barriers + 1 store barrier");
+            assert_eq!(
+                barrier_count, 3,
+                "expected 2 K-block barriers + 1 store barrier"
+            );
         }
         Ok(())
     }

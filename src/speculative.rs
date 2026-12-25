@@ -862,7 +862,7 @@ impl AdaptiveWidthController {
         }
         self.low_threshold = low_threshold;
         self.high_threshold = high_threshold;
-        Ok(())
+        Ok(self)
     }
 
     /// Whether dynamic width adaptation is active.

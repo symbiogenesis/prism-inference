@@ -2292,6 +2292,7 @@ impl Transforms {
             .and_then(Option::as_ref)
     }
 
+    #[cfg(test)]
     #[expect(
         clippy::option_option,
         reason = "Outer Option indicates whether the FFN chain is eligible; inner Option<u32> carries the optional down-projection Hadamard block size."

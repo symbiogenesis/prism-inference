@@ -2612,7 +2612,10 @@ mod two_row_provisional_tests {
             let prev_refs: [&[f32]; 8] =
                 std::array::from_fn(|r| &previous[(base + r) * WIDTH..(base + r + 1) * WIDTH]);
             let exp_refs: [&mut [f32]; 8] = expected_state[base * WIDTH..(base + 8) * WIDTH]
-                .chunks_exact_mut(WIDTH)
+                .as_chunks_mut::<WIDTH>()
+                .0
+                .iter_mut()
+                .map(<[f32; WIDTH]>::as_mut_slice)
                 .collect::<Vec<_>>()
                 .try_into()
                 .map_err(|_| crate::invalid("bad expected state"))?;

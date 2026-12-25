@@ -377,7 +377,7 @@ fn rms_norm_sign_wht_1024_neon<const PINNED: bool>(
             &w_block[48..64],
             scale_vec,
             s_block.map(|s| &s[48..64]),
-            n_block.as_deref_mut().map(|n| &mut n[48..64]),
+            n_block.map(|n| &mut n[48..64]),
         );
         norm_finite &= nf0 & nf1 & nf2 & nf3;
         had_finite &= f0 & f1 & f2 & f3;
@@ -664,10 +664,9 @@ mod tests {
     fn fused_block_1024_rmsnorm_sign_wht_quant_matches_unfused_zero_ulp() -> crate::Result<()> {
         let input: [f32; 1024] = std::array::from_fn(|i| {
             let v = [-1.25_f32, 0.5, 2.75, -0.125, 0.0, -0.0, 3.5, -2.0][i % 8];
-            v + f32::from(u8::try_from(i % 13).unwrap_or(0)) * 0.0625
+            f32::from(u8::try_from(i % 13).unwrap_or(0)).mul_add(0.0625, v)
         });
-        let weight: [f32; 1024] =
-            std::array::from_fn(|i| [1.0_f32, 0.75, -0.5, 1.25, 0.5][i % 5]);
+        let weight: [f32; 1024] = std::array::from_fn(|i| [1.0_f32, 0.75, -0.5, 1.25, 0.5][i % 5]);
         let signs: [f32; 1024] =
             std::array::from_fn(|i| if (i * 7 + 3) % 3 == 0 { -1.0 } else { 1.0 });
 
@@ -712,18 +711,17 @@ mod tests {
                     let exp = bonsai_neon_dot::quantize_pq2_activation_pair(quarter, true)
                         .ok_or_else(|| crate::invalid("expected finite pq2 quarter"))?;
                     for half in 0..2 {
-                        assert_eq!(got_pq2[q * 2 + half].scale.to_bits(), exp[half].scale.to_bits());
+                        assert_eq!(
+                            got_pq2[q * 2 + half].scale.to_bits(),
+                            exp[half].scale.to_bits()
+                        );
                         assert_eq!(got_pq2[q * 2 + half].values, exp[half].values);
                         assert_eq!(got_pq2[q * 2 + half].sum, exp[half].sum);
                     }
                 }
 
                 let got_q8 = super::rms_norm_sign_wht_1024_to_q8_0::<true, true>(
-                    &input,
-                    &weight,
-                    rms_scale,
-                    use_signs,
-                    None,
+                    &input, &weight, rms_scale, use_signs, None,
                 )?;
                 let exp_q8 = bonsai_neon_dot::quantize_q8_0_block_1024::<true, true>(&unfused_wht)
                     .ok_or_else(|| crate::invalid("expected finite q8_0"))?;
@@ -737,10 +735,8 @@ mod tests {
 
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(
-                super::rms_norm_sign_wht_1024_to_pq2::<true>(
-                    &input, &weight, bad, None, None,
-                )
-                .is_err()
+                super::rms_norm_sign_wht_1024_to_pq2::<true>(&input, &weight, bad, None, None,)
+                    .is_err()
             );
             assert!(
                 super::rms_norm_sign_wht_1024_to_q8_0::<true, true>(
@@ -751,10 +747,8 @@ mod tests {
             let mut bad_in = input;
             bad_in[1023] = bad;
             assert!(
-                super::rms_norm_sign_wht_1024_to_pq2::<false>(
-                    &bad_in, &weight, 0.25, None, None,
-                )
-                .is_err()
+                super::rms_norm_sign_wht_1024_to_pq2::<false>(&bad_in, &weight, 0.25, None, None,)
+                    .is_err()
             );
             assert!(
                 super::rms_norm_sign_wht_1024_to_q8_0::<false, false>(

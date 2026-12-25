@@ -1409,6 +1409,13 @@ fn fill_qkv_heads(
     Ok(())
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Retained as reference helper for NEON 8-query attention odd tails and parity tests."
+    )
+)]
 #[expect(
     clippy::too_many_arguments,
     reason = "Keep 4-query tiled ViT attention kernels self-contained with caller-owned scratch."
@@ -1894,6 +1901,10 @@ fn pv_tile_chunks_eight<const W: usize>(
             })
         })
     };
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "Broadcasts eight query probability rows at the same v_tok column together."
+    )]
     for v_tok in k_start..k_end {
         let p: [f32x4<Neon>; 8] = std::array::from_fn(|row| f32x4::splat(neon, scores[row][v_tok]));
         let v_base = v_tok * d_head + d_off;
@@ -4588,6 +4599,10 @@ mod tests {
         target_feature = "neon"
     ))]
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exercises eight-query NEON attention across head widths, lengths, and nonfinite tails."
+    )]
     fn eight_query_neon_attention_matches_four_query_and_scalar() -> Result<()> {
         let Some(neon) = fearless_simd::Level::baseline().as_neon() else {
             return Ok(());

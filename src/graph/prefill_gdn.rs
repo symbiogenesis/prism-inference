@@ -419,13 +419,8 @@ fn dot_two_rows_three_vectors_and_stage<const BLOCKS: usize>(
     let [left, right] = states.map(|row| row.as_chunks::<16>().0);
     let [a, b, c] = vectors.map(|row| row.as_chunks::<16>().0);
     let mut sums = [[[f32x4::splat(neon, 0.0); 4]; 3]; 2];
-    for (blk, ((((left_blk, right_blk), a_blk), b_blk), c_blk)) in left
-        .iter()
-        .zip(right)
-        .zip(a)
-        .zip(b)
-        .zip(c)
-        .enumerate()
+    for (blk, ((((left_blk, right_blk), a_blk), b_blk), c_blk)) in
+        left.iter().zip(right).zip(a).zip(b).zip(c).enumerate()
     {
         for lane in 0..4 {
             let start = lane * 4;
@@ -679,7 +674,6 @@ fn collect_eight_row_state_dots_and_stage<const BLOCKS: usize>(
     target_feature = "neon"
 ))]
 #[expect(
-    clippy::suboptimal_flops,
     clippy::too_many_arguments,
     reason = "Vectorized strictly-lower-triangular wy-f32 solve keeps exact separate FP32 mul/add rounding."
 )]
@@ -717,11 +711,16 @@ fn wy_solve_eight_rows_neon(
         let mut pred_hi = cum_vec * key_dots_hi;
         let mut val_lo = cum_vec * query_dots_lo;
         let mut val_hi = cum_vec * query_dots_hi;
-        let (ck_quads, ck_rem) = cross_key[token][..token].as_chunks::<4>();
-        let (cq_quads, cq_rem) = cross_query[token][..token].as_chunks::<4>();
-        let (dl_quads, dl_rem) = deltas_lo[..token].as_chunks::<4>();
-        let (dh_quads, dh_rem) = deltas_hi[..token].as_chunks::<4>();
-        for (((ck4, cq4), dl4), dh4) in ck_quads.iter().zip(cq_quads).zip(dl_quads).zip(dh_quads) {
+        let (key_quads, key_rem) = cross_key[token][..token].as_chunks::<4>();
+        let (query_quads, query_rem) = cross_query[token][..token].as_chunks::<4>();
+        let (lo_quads, lo_rem) = deltas_lo[..token].as_chunks::<4>();
+        let (hi_quads, hi_rem) = deltas_hi[..token].as_chunks::<4>();
+        for (((ck4, cq4), dl4), dh4) in key_quads
+            .iter()
+            .zip(query_quads)
+            .zip(lo_quads)
+            .zip(hi_quads)
+        {
             for i in 0..4 {
                 let ck = f32x4::splat(neon, ck4[i]);
                 let cq = f32x4::splat(neon, cq4[i]);
@@ -732,7 +731,7 @@ fn wy_solve_eight_rows_neon(
             }
         }
         for (((&ck_scalar, &cq_scalar), &d_lo), &d_hi) in
-            ck_rem.iter().zip(cq_rem).zip(dl_rem).zip(dh_rem)
+            key_rem.iter().zip(query_rem).zip(lo_rem).zip(hi_rem)
         {
             let ck = f32x4::splat(neon, ck_scalar);
             let cq = f32x4::splat(neon, cq_scalar);
@@ -770,8 +769,8 @@ fn wy_solve_eight_rows_neon(
     target_feature = "neon"
 ))]
 #[expect(
-    clippy::suboptimal_flops,
-    reason = "Preserve separate binary32 multiply and add roundings matching gdn_wy_update_eight_rows_token_major."
+    clippy::needless_range_loop,
+    reason = "Indexes staged[r][blk] across eight rows and sixteen-column blocks in lockstep."
 )]
 fn wy_update_eight_rows_from_staged_neon<const BLOCKS: usize>(
     neon: fearless_simd::Neon,
@@ -844,7 +843,7 @@ fn try_chunkwise_eight_rows_fused_neon_blocks<const BLOCKS: usize>(
     output: &mut [f32],
     matrix_rows: &mut [&mut [f32]; 8],
 ) -> Result<bool> {
-    use fearless_simd::f32x4;
+    use fearless_simd::{SimdBase, f32x4};
 
     let mut staged = [[[f32x4::splat(neon, 0.0); 4]; BLOCKS]; 8];
     let mut key_dots = [[0.0_f32; 8]; 32];
@@ -1147,6 +1146,19 @@ fn chunkwise_head_into(
         let (m2, m3) = m23.split_at_mut(width);
         let (m4, m5) = m45.split_at_mut(width);
         let (m6, m7) = m67.split_at_mut(width);
+        #[cfg_attr(
+            not(all(
+                feature = "experimental-neon",
+                target_arch = "aarch64",
+                target_os = "windows",
+                target_env = "msvc",
+                target_feature = "neon"
+            )),
+            expect(
+                unused_mut,
+                reason = "Scalar fallback consumes matrix_rows by value without invoking fused NEON."
+            )
+        )]
         let mut matrix_rows = [m0, m1, m2, m3, m4, m5, m6, m7];
         #[cfg(all(
             feature = "experimental-neon",
@@ -5076,7 +5088,9 @@ mod tests {
         for width in [16_usize, 32, 64, 128, 256] {
             let mut state_seed = 0x517c_c1b7_u32;
             let mut next_val = || {
-                state_seed = state_seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                state_seed = state_seed
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223);
                 let signed = (state_seed & 1) == 0;
                 let mag = f32::from_bits((state_seed & 0x007f_ffff) | 0x3c80_0000);
                 if signed { -mag } else { mag }

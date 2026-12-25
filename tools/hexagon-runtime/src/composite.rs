@@ -1159,8 +1159,12 @@ impl<N: Pq2ProjectionExecutor, G: Pq2ProjectionExecutor> Pq2ProjectionExecutor
 
     fn supports_f32_ffn_chain_multi_lora(&self, tensors: [&Tensor; 3], max_rank: usize) -> bool {
         match self.core.group_target(&tensors) {
-            Some(RouteTarget::Npu) => self.npu.supports_f32_ffn_chain_multi_lora(tensors, max_rank),
-            Some(RouteTarget::Gpu) => self.gpu.supports_f32_ffn_chain_multi_lora(tensors, max_rank),
+            Some(RouteTarget::Npu) => self
+                .npu
+                .supports_f32_ffn_chain_multi_lora(tensors, max_rank),
+            Some(RouteTarget::Gpu) => self
+                .gpu
+                .supports_f32_ffn_chain_multi_lora(tensors, max_rank),
             None => false,
         }
     }

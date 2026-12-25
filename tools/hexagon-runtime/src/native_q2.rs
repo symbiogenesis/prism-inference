@@ -1635,10 +1635,6 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep multi-token resident dispatch, counters and transient fallback together."
-    )]
     fn project_f32_tokens_inner(
         &mut self,
         tensor: &Tensor,
@@ -1936,13 +1932,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
                 for (slot, output) in slots.iter_mut().zip(out_chunk) {
                     *slot = output;
                 }
-                submit_token_packet(
-                    submitter,
-                    [handle],
-                    act_chunk,
-                    0,
-                    &mut slots[..chunk_len],
-                )?;
+                submit_token_packet(submitter, [handle], act_chunk, 0, &mut slots[..chunk_len])?;
                 statistics.operations_completed =
                     statistics.operations_completed.saturating_add(chunk_u64);
                 *queue_writes_completed = queue_writes_completed.saturating_add(1);
@@ -10323,13 +10313,10 @@ mod tests {
         assert_eq!(arch_exec.n_gt_1_fallback_tokens(), 4);
 
         // Tight payload cap below packed weight size forces WorkingBufferExceeded fallback.
-        let mut tight_exec = NativeQ2Executor::new(
-            TiledPrefillMockSubmitter::new(64 * 1024, 81)?,
-            limits,
-            4096,
-        )
-        .with_resident_weights(4096)?
-        .with_tiled_n_gt_1_prefill(true);
+        let mut tight_exec =
+            NativeQ2Executor::new(TiledPrefillMockSubmitter::new(64 * 1024, 81)?, limits, 4096)
+                .with_resident_weights(4096)?
+                .with_tiled_n_gt_1_prefill(true);
         let mut out_tight = vec![Vec::new(); 4];
         Pq2ProjectionExecutor::project_f32_tokens(
             &mut tight_exec,
@@ -10402,7 +10389,10 @@ mod tests {
         );
         assert_eq!(default_plan.admitted_layers, 27);
         assert_eq!(default_plan.npu_projections.len(), 168);
-        assert_eq!(default_plan.resident_bytes, DEFAULT_NATIVE_Q2_RESIDENT_WEIGHT_BYTES);
+        assert_eq!(
+            default_plan.resident_bytes,
+            DEFAULT_NATIVE_Q2_RESIDENT_WEIGHT_BYTES
+        );
 
         // Opt-in 16-arena policy fits all 64 layers (400 PQ2_0/PTQ1_0 projections).
         let full_plan = plan_full_model_v81_resident_projections(
@@ -10418,7 +10408,7 @@ mod tests {
         assert_eq!(full_plan.total_layers, 64);
         assert_eq!(full_plan.admitted_layers, 64);
         assert_eq!(full_plan.npu_projections.len(), 400);
-        assert!(full_plan.overflow_projections.is_empty());
+        assert_eq!(full_plan.overflow_projections, Vec::<String>::new());
         assert!(full_plan.arena_assignments.len() <= NATIVE_Q2_MAX_WEIGHT_ARENAS);
         let arena_sum: usize = full_plan
             .arena_assignments

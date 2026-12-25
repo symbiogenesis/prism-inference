@@ -1610,11 +1610,328 @@ fn pq2_scaled_16rows_asm<const FUSED: bool>(
     finish_sdot_rows(&[sum0, sum1, sum2, sum3])
 }
 
-/// The caller checked activation scales. Each selected kernel checks its row extents.
+macro_rules! pq2_masked_quad_sve_asm {
+    ($a:literal, $b:literal, $c:literal, $d:literal, $mask:literal, $act:literal) => {
+        concat!(
+            "and z2.d, ",
+            $a,
+            ".d, ",
+            $mask,
+            ".d\n",
+            "and z3.d, ",
+            $b,
+            ".d, ",
+            $mask,
+            ".d\n",
+            "and z31.d, ",
+            $c,
+            ".d, ",
+            $mask,
+            ".d\n",
+            "sdot v16.4s, v2.16b, ",
+            $act,
+            ".16b\n",
+            "sdot v17.4s, v3.16b, ",
+            $act,
+            ".16b\n",
+            "sdot v18.4s, v31.16b, ",
+            $act,
+            ".16b\n",
+            "and z2.d, ",
+            $d,
+            ".d, ",
+            $mask,
+            ".d\n",
+            "sdot v19.4s, v2.16b, ",
+            $act,
+            ".16b\n",
+        )
+    };
+}
+
+macro_rules! pq2_quad_sdot_sve_asm {
+    ($p0:literal, $p1:literal, $p2:literal, $p3:literal) => {
+        concat!(
+            "ldp q20, q21, [{",
+            $p0,
+            "}], #32\n",
+            "ldp q22, q23, [{",
+            $p1,
+            "}], #32\n",
+            "ldp q24, q25, [{",
+            $p2,
+            "}], #32\n",
+            "ldp q28, q29, [{",
+            $p3,
+            "}], #32\n",
+            "movi v16.2d, #0\n",
+            "movi v17.2d, #0\n",
+            "movi v18.2d, #0\n",
+            "movi v19.2d, #0\n",
+            pq2_masked_quad_sve_asm!("z20", "z22", "z24", "z28", "z27", "v10"),
+            pq2_masked_quad_sve_asm!("z21", "z23", "z25", "z29", "z27", "v14"),
+            "sshr v16.4s, v16.4s, #2\n",
+            "sshr v17.4s, v17.4s, #2\n",
+            "sshr v18.4s, v18.4s, #2\n",
+            "sshr v19.4s, v19.4s, #2\n",
+            pq2_masked_quad_sve_asm!("z20", "z22", "z24", "z28", "z26", "v9"),
+            pq2_masked_quad_sve_asm!("z21", "z23", "z25", "z29", "z26", "v13"),
+            "sshr v16.4s, v16.4s, #2\n",
+            "sshr v17.4s, v17.4s, #2\n",
+            "sshr v18.4s, v18.4s, #2\n",
+            "sshr v19.4s, v19.4s, #2\n",
+            pq2_masked_quad_sve_asm!("z20", "z22", "z24", "z28", "z5", "v8"),
+            pq2_masked_quad_sve_asm!("z21", "z23", "z25", "z29", "z5", "v12"),
+            "lsr z20.b, p0/m, z20.b, #6\n",
+            "lsr z22.b, p0/m, z22.b, #6\n",
+            "lsr z24.b, p0/m, z24.b, #6\n",
+            "lsr z28.b, p0/m, z28.b, #6\n",
+            "sdot v16.4s, v20.16b, v11.16b\n",
+            "sdot v17.4s, v22.16b, v11.16b\n",
+            "sdot v18.4s, v24.16b, v11.16b\n",
+            "sdot v19.4s, v28.16b, v11.16b\n",
+            "lsr z21.b, p0/m, z21.b, #6\n",
+            "lsr z23.b, p0/m, z23.b, #6\n",
+            "lsr z25.b, p0/m, z25.b, #6\n",
+            "lsr z29.b, p0/m, z29.b, #6\n",
+            "sdot v16.4s, v21.16b, v15.16b\n",
+            "sdot v17.4s, v23.16b, v15.16b\n",
+            "sdot v18.4s, v25.16b, v15.16b\n",
+            "sdot v19.4s, v29.16b, v15.16b\n",
+            "addp v16.4s, v16.4s, v17.4s\n",
+            "addp v18.4s, v18.4s, v19.4s\n",
+            "addp v16.4s, v16.4s, v18.4s\n",
+            "sub v16.4s, v16.4s, v7.4s\n",
+            "scvtf v16.4s, v16.4s\n",
+        )
+    };
+}
+
+macro_rules! pq2_8rows_block_sve_asm {
+    ($fused:ident) => {
+        concat!(
+            pq2_load_act_asm!(),
+            load_scale_octet_asm!("p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"),
+            "umax v4.8h, v4.8h, v31.8h\n",
+            pq2_quad_sdot_sve_asm!("p0", "p1", "p2", "p3"),
+            "fcvtl v31.4s, v30.4h\n",
+            "fmul v31.4s, v31.4s, v6.s[0]\n",
+            pq2_scale_accum_asm!("v0", "v31", "v16", $fused),
+            pq2_quad_sdot_sve_asm!("p4", "p5", "p6", "p7"),
+            "fcvtl2 v30.4s, v30.8h\n",
+            "fmul v30.4s, v30.4s, v6.s[0]\n",
+            pq2_scale_accum_asm!("v1", "v30", "v16", $fused),
+        )
+    };
+}
+
+/// Caller must guarantee `has_sve()` and `dotprod`, `block_count > 0`, every
+/// `row_ptrs[r]` covers `block_count * 34` readable bytes, and `act_ptr` covers
+/// `block_count` `Pq2Activation` elements.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Non-streaming SVE+NEON 8-row PQ2 asm kernel breaks the single-register mask bottleneck using z2/z3/z31."
+)]
 #[target_feature(enable = "neon,dotprod")]
-fn pq2_scaled_rows<const ROWS: usize, const FUSED: bool>(
+unsafe fn pq2_packed_8rows_sve<const FUSED: bool>(
+    row_ptrs: [*const u8; 8],
+    act_ptr: *const super::Pq2Activation,
+    block_count: usize,
+    sums: &mut [core::arch::aarch64::float32x4_t; 2],
+) -> bool {
+    if block_count == 0 {
+        return true;
+    }
+    let mut sum0 = sums[0];
+    let mut sum1 = sums[1];
+    let p0 = row_ptrs[0];
+    let p1 = row_ptrs[1];
+    let p2 = row_ptrs[2];
+    let p3 = row_ptrs[3];
+    let p4 = row_ptrs[4];
+    let p5 = row_ptrs[5];
+    let p6 = row_ptrs[6];
+    let p7 = row_ptrs[7];
+    let act = act_ptr;
+    let max_magnitude: usize;
+    macro_rules! run_8rows_sve {
+        ($fused:ident) => {
+            // SAFETY: Caller verified non-streaming SVE + dotprod, `block_count > 0`,
+            // every row covers `block_count * 34` bytes, and `act_ptr` covers `block_count`
+            // `Pq2Activation` elements. All clobbered registers including `v2`/`v3` and `p0`
+            // are declared in operands.
+            unsafe {
+                core::arch::asm!(
+                    ".arch_extension sve",
+                    "mov {t0}, #16",
+                    "whilelt p0.b, xzr, {t0}",
+                    "movi v4.2d, #0",
+                    "movi v5.16b, #3",
+                    "movi v26.16b, #12",
+                    "movi v27.16b, #48",
+                    "tbnz {cnt}, #0, 2f",
+                    "1:",
+                    "prfm pldl1keep, [{p0}, #136]",
+                    "prfm pldl1keep, [{p1}, #136]",
+                    "prfm pldl1keep, [{p2}, #136]",
+                    "prfm pldl1keep, [{p3}, #136]",
+                    "prfm pldl1keep, [{p4}, #136]",
+                    "prfm pldl1keep, [{p5}, #136]",
+                    "prfm pldl1keep, [{p6}, #136]",
+                    "prfm pldl1keep, [{p7}, #136]",
+                    "prfm pldl1keep, [{act}, #272]",
+                    "prfm pldl1keep, [{act}, #336]",
+                    pq2_8rows_block_sve_asm!($fused),
+                    "2:",
+                    pq2_8rows_block_sve_asm!($fused),
+                    "subs {cnt}, {cnt}, #2",
+                    "b.hi 1b",
+                    "umaxv h28, v4.8h",
+                    "fmov {cnt:w}, s28",
+                    p0 = inout(reg) p0 => _,
+                    p1 = inout(reg) p1 => _,
+                    p2 = inout(reg) p2 => _,
+                    p3 = inout(reg) p3 => _,
+                    p4 = inout(reg) p4 => _,
+                    p5 = inout(reg) p5 => _,
+                    p6 = inout(reg) p6 => _,
+                    p7 = inout(reg) p7 => _,
+                    act = inout(reg) act => _,
+                    cnt = inout(reg) block_count => max_magnitude,
+                    t0 = out(reg) _,
+                    inout("v0") sum0,
+                    inout("v1") sum1,
+                    out("v2") _,
+                    out("v3") _,
+                    out("v4") _,
+                    out("v5") _,
+                    out("v6") _,
+                    out("v7") _,
+                    out("v8") _,
+                    out("v9") _,
+                    out("v10") _,
+                    out("v11") _,
+                    out("v12") _,
+                    out("v13") _,
+                    out("v14") _,
+                    out("v15") _,
+                    out("v16") _,
+                    out("v17") _,
+                    out("v18") _,
+                    out("v19") _,
+                    out("v20") _,
+                    out("v21") _,
+                    out("v22") _,
+                    out("v23") _,
+                    out("v24") _,
+                    out("v25") _,
+                    out("v26") _,
+                    out("v27") _,
+                    out("v28") _,
+                    out("v29") _,
+                    out("v30") _,
+                    out("v31") _,
+                    out("p0") _,
+                    options(nostack, readonly),
+                );
+            }
+        };
+    }
+    if FUSED {
+        run_8rows_sve!(fused);
+    } else {
+        run_8rows_sve!(nonfused);
+    }
+    if max_magnitude >= PQ2_NONFINITE_MAGNITUDE {
+        return false;
+    }
+    sums[0] = sum0;
+    sums[1] = sum1;
+    true
+}
+
+/// Caller must guarantee `has_sve()` and `dotprod`.
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn pq2_scaled_8rows_sve<const FUSED: bool>(
+    rows: [&[u8]; 8],
+    activation: &[super::Pq2Activation],
+) -> Option<[f32; 8]> {
+    use core::arch::aarch64::vdupq_n_f32;
+    let block_count = activation.len();
+    let expected = block_count.checked_mul(34)?;
+    if block_count == 0 || rows.iter().any(|r| r.len() != expected) {
+        return None;
+    }
+    let mut sums = [vdupq_n_f32(0.0); 2];
+    let ptrs: [*const u8; 8] = std::array::from_fn(|r| rows[r].as_ptr());
+    // SAFETY: Caller verified `has_sve()` and `dotprod`; extents were checked above.
+    let ok = unsafe {
+        pq2_packed_8rows_sve::<FUSED>(ptrs, activation.as_ptr(), block_count, &mut sums)
+    };
+    if !ok {
+        return None;
+    }
+    finish_sdot_rows(&sums)
+}
+
+/// Caller must guarantee `has_sve()` and `dotprod`.
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn pq2_scaled_16rows_sve<const FUSED: bool>(
+    rows: [&[u8]; 16],
+    activation: &[super::Pq2Activation],
+) -> Option<[f32; 16]> {
+    use core::arch::aarch64::vdupq_n_f32;
+    const K_TILE: usize = 16;
+    let block_count = activation.len();
+    let expected = block_count.checked_mul(34)?;
+    if block_count == 0 || rows.iter().any(|r| r.len() != expected) {
+        return None;
+    }
+    let row_ptrs: [*const u8; 16] = std::array::from_fn(|r| rows[r].as_ptr());
+    let act_ptr = activation.as_ptr();
+    let mut sums_lo = [vdupq_n_f32(0.0); 2];
+    let mut sums_hi = [vdupq_n_f32(0.0); 2];
+    for k_base in (0..block_count).step_by(K_TILE) {
+        let tile_len = (block_count - k_base).min(K_TILE);
+        // SAFETY: `k_base < block_count` and `activation` covers `block_count` blocks.
+        let tile_act = unsafe { act_ptr.add(k_base) };
+        let row_byte_off = k_base * 34;
+        for half in 0..2 {
+            let rbase = half * 8;
+            if half == 0 {
+                for &next_row in &row_ptrs[8..] {
+                    // SAFETY: `row_byte_off < block_count * 34` and every row covers `block_count * 34` bytes.
+                    let next_ptr = unsafe { next_row.add(row_byte_off) };
+                    prefetch_l1(next_ptr);
+                }
+            }
+            let ptrs8: [*const u8; 8] = std::array::from_fn(|r| {
+                // SAFETY: `row_byte_off < block_count * 34` and every row covers `block_count * 34` bytes.
+                unsafe { row_ptrs[rbase + r].add(row_byte_off) }
+            });
+            let half_sums = if half == 0 {
+                &mut sums_lo
+            } else {
+                &mut sums_hi
+            };
+            // SAFETY: Caller verified `has_sve()` and `dotprod`; `ptrs8` and `tile_act`
+            // remain valid for `tile_len` blocks.
+            let ok = unsafe { pq2_packed_8rows_sve::<FUSED>(ptrs8, tile_act, tile_len, half_sums) };
+            if !ok {
+                return None;
+            }
+        }
+    }
+    finish_sdot_rows(&[sums_lo[0], sums_lo[1], sums_hi[0], sums_hi[1]])
+}
+
+/// The caller checked activation scales. Each selected kernel checks its row extents.
+/// Caller must ensure `use_sve` is true only when `has_sve()` holds.
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn pq2_scaled_rows_with_sve<const ROWS: usize, const FUSED: bool>(
     rows: [&[u8]; ROWS],
     activation: &[super::Pq2Activation],
+    use_sve: bool,
 ) -> Option<[f32; ROWS]> {
     match ROWS {
         1 => {
@@ -1629,12 +1946,22 @@ fn pq2_scaled_rows<const ROWS: usize, const FUSED: bool>(
         }
         8 => {
             let r8: [&[u8]; 8] = rows.as_slice().try_into().ok()?;
-            let res = pq2_scaled_8rows_asm::<FUSED>(r8, activation)?;
+            let res = if use_sve {
+                // SAFETY: Caller guarantees `use_sve` implies `has_sve()` alongside `dotprod`.
+                unsafe { pq2_scaled_8rows_sve::<FUSED>(r8, activation)? }
+            } else {
+                pq2_scaled_8rows_asm::<FUSED>(r8, activation)?
+            };
             res.as_slice().try_into().ok()
         }
         16 => {
             let r16: [&[u8]; 16] = rows.as_slice().try_into().ok()?;
-            let res = pq2_scaled_16rows_asm::<FUSED>(r16, activation)?;
+            let res = if use_sve {
+                // SAFETY: Caller guarantees `use_sve` implies `has_sve()` alongside `dotprod`.
+                unsafe { pq2_scaled_16rows_sve::<FUSED>(r16, activation)? }
+            } else {
+                pq2_scaled_16rows_asm::<FUSED>(r16, activation)?
+            };
             res.as_slice().try_into().ok()
         }
         _ => None,
@@ -1647,9 +1974,11 @@ pub(super) fn pq2_detected_scaled_rows<const ROWS: usize, const FUSED: bool>(
     rows: [&[u8]; ROWS],
     activation: &[super::Pq2Activation],
 ) -> Option<[f32; ROWS]> {
+    let use_sve = has_sve();
     // SAFETY: the unforgeable capability establishes CPU/OS `SDOT` eligibility;
-    // the selected kernel checks its full row extents before entering assembly.
-    unsafe { pq2_scaled_rows::<ROWS, FUSED>(rows, activation) }
+    // `use_sve` comes directly from `has_sve()`; the selected kernel checks its
+    // full row extents before entering assembly.
+    unsafe { pq2_scaled_rows_with_sve::<ROWS, FUSED>(rows, activation, use_sve) }
 }
 
 #[inline]
@@ -14563,5 +14892,175 @@ pub(super) fn sign_quant_detected_dot_scaled_8x_tokens_with_panels<A: super::Q8A
         unsafe { sign_quant_scaled_8x_tokens_i8mm::<A>(kind, rows, tokens, Some(panels), out) }
     } else {
         sign_quant_detected_dot_scaled_8x_tokens(detected, kind, rows, tokens, out)
+    }
+}
+
+#[cfg(test)]
+mod pq2_sve_tests {
+    use super::{has_dotprod, has_sve, pq2_scaled_1row_asm, pq2_scaled_rows_with_sve};
+    use crate::scaled::{Pq2Activation, portable};
+
+    fn make_activation(block_count: usize) -> Vec<Pq2Activation> {
+        let scales = [
+            0.125_f32,
+            f32::from_bits(0x3f80_0001),
+            -0.375,
+            0.0625,
+            -0.0,
+            1.25,
+            -0.5,
+            0.3125,
+        ];
+        (0..block_count)
+            .map(|b| {
+                let values: [i8; 128] = std::array::from_fn(|i| match (b * 17 + i) % 31 {
+                    0 => i8::MIN,
+                    1 => i8::MAX,
+                    n => i8::from_ne_bytes([
+                        u8::try_from((n.wrapping_mul(13).wrapping_add(b * 7)) % 256).unwrap_or(0),
+                    ]),
+                });
+                Pq2Activation {
+                    scale: scales[b % scales.len()],
+                    values,
+                    sum: values.into_iter().map(i32::from).sum(),
+                }
+            })
+            .collect()
+    }
+
+    fn make_rows<const ROWS: usize>(block_count: usize, include_code_two: bool) -> Vec<Vec<u8>> {
+        let scale_bits = [
+            0x3c00_u16, 0x3555, 0xbc00, 0x3801, 0x3e00, 0xb666, 0x3c01, 0x3400,
+        ];
+        (0..ROWS)
+            .map(|r| {
+                let mut row = vec![0_u8; block_count * 34];
+                for (b, block) in row.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+                    let sb = scale_bits[(r + b) % scale_bits.len()];
+                    block[..2].copy_from_slice(&sb.to_le_bytes());
+                    for (j, byte) in block[2..].iter_mut().enumerate() {
+                        *byte = if include_code_two && b == 0 && j < 4 {
+                            0xff
+                        } else if include_code_two && b == block_count - 1 && j >= 28 {
+                            0xaa
+                        } else {
+                            u8::try_from((r * 37 + b * 19 + j * 11) % 256).unwrap_or(0)
+                        };
+                    }
+                }
+                row
+            })
+            .collect()
+    }
+
+    fn check_pq2_rows<const ROWS: usize, const FUSED: bool>(block_count: usize) {
+        let act = make_activation(block_count);
+        let owned_rows = make_rows::<ROWS>(block_count, true);
+        let rows: [&[u8]; ROWS] = std::array::from_fn(|r| owned_rows[r].as_slice());
+        let expected_scalar = portable::<ROWS, FUSED>(rows, &act).map(|v| v.map(f32::to_bits));
+        let expected_1row: Option<[u32; ROWS]> = {
+            let mut out = [0_u32; ROWS];
+            let mut ok = true;
+            for (slot, row) in out.iter_mut().zip(rows) {
+                // SAFETY: `has_dotprod()` was verified by the caller.
+                match unsafe { pq2_scaled_1row_asm::<FUSED>(row, &act) } {
+                    Some([v]) => *slot = v.to_bits(),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            ok.then_some(out)
+        };
+        assert_eq!(expected_1row, expected_scalar);
+
+        // SAFETY: `has_dotprod()` was verified and `use_sve = false` selects the NEON/DOTPROD fallback.
+        let fallback = unsafe { pq2_scaled_rows_with_sve::<ROWS, FUSED>(rows, &act, false) }
+            .map(|v| v.map(f32::to_bits));
+        assert_eq!(
+            fallback, expected_scalar,
+            "fallback mismatch ROWS={ROWS} FUSED={FUSED} blocks={block_count}"
+        );
+
+        if has_sve() {
+            // SAFETY: `has_dotprod()` and `has_sve()` were verified by this test.
+            let sve = unsafe { pq2_scaled_rows_with_sve::<ROWS, FUSED>(rows, &act, true) }
+                .map(|v| v.map(f32::to_bits));
+            assert_eq!(
+                sve, expected_scalar,
+                "SVE mismatch ROWS={ROWS} FUSED={FUSED} blocks={block_count}"
+            );
+        }
+    }
+
+    #[test]
+    fn pq2_sve_8_and_16_rows_match_1row_and_scalar_zero_ulp() {
+        if !has_dotprod() {
+            return;
+        }
+        for block_count in [1, 2, 3, 4, 15, 16, 17, 32, 33] {
+            check_pq2_rows::<8, true>(block_count);
+            check_pq2_rows::<8, false>(block_count);
+            check_pq2_rows::<16, true>(block_count);
+            check_pq2_rows::<16, false>(block_count);
+        }
+    }
+
+    #[test]
+    fn pq2_sve_rejects_nonfinite_scales_and_bad_extents() {
+        if !has_dotprod() {
+            return;
+        }
+        let act = make_activation(17);
+        for bad_scale in [0x7c00_u16, 0xfc00, 0x7c01, 0x7e00, 0xffff] {
+            for bad_row in [0_usize, 7, 8, 15] {
+                for bad_block in [0_usize, 15, 16] {
+                    let mut owned_rows = make_rows::<16>(17, true);
+                    owned_rows[bad_row][bad_block * 34..bad_block * 34 + 2]
+                        .copy_from_slice(&bad_scale.to_le_bytes());
+                    let rows16: [&[u8]; 16] = std::array::from_fn(|r| owned_rows[r].as_slice());
+                    // SAFETY: `has_dotprod()` was verified; `use_sve = false`.
+                    let res16_f =
+                        unsafe { pq2_scaled_rows_with_sve::<16, true>(rows16, &act, false) };
+                    assert!(res16_f.is_none());
+                    // SAFETY: `has_dotprod()` was verified; `use_sve = false`.
+                    let res16_nf =
+                        unsafe { pq2_scaled_rows_with_sve::<16, false>(rows16, &act, false) };
+                    assert!(res16_nf.is_none());
+                    if has_sve() {
+                        // SAFETY: `has_dotprod()` and `has_sve()` were verified.
+                        let res16_sve_f =
+                            unsafe { pq2_scaled_rows_with_sve::<16, true>(rows16, &act, true) };
+                        assert!(res16_sve_f.is_none());
+                        // SAFETY: `has_dotprod()` and `has_sve()` were verified.
+                        let res16_sve_nf =
+                            unsafe { pq2_scaled_rows_with_sve::<16, false>(rows16, &act, true) };
+                        assert!(res16_sve_nf.is_none());
+                    }
+                    if bad_row < 8 {
+                        let rows8: [&[u8]; 8] = std::array::from_fn(|r| owned_rows[r].as_slice());
+                        // SAFETY: `has_dotprod()` was verified; `use_sve = false`.
+                        let res8_f =
+                            unsafe { pq2_scaled_rows_with_sve::<8, true>(rows8, &act, false) };
+                        assert!(res8_f.is_none());
+                        if has_sve() {
+                            // SAFETY: `has_dotprod()` and `has_sve()` were verified.
+                            let res8_sve_nf =
+                                unsafe { pq2_scaled_rows_with_sve::<8, false>(rows8, &act, true) };
+                            assert!(res8_sve_nf.is_none());
+                        }
+                    }
+                }
+            }
+        }
+        let empty: [&[u8]; 8] = [&[]; 8];
+        // SAFETY: `has_dotprod()` was verified; `use_sve = false`.
+        assert!(unsafe { pq2_scaled_rows_with_sve::<8, true>(empty, &[], false) }.is_none());
+        if has_sve() {
+            // SAFETY: `has_dotprod()` and `has_sve()` were verified.
+            assert!(unsafe { pq2_scaled_rows_with_sve::<8, true>(empty, &[], true) }.is_none());
+        }
     }
 }

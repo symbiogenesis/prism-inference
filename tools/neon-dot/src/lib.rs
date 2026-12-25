@@ -452,6 +452,22 @@ pub const fn has_dotprod() -> bool {
     false
 }
 
+/// Returns whether the current CPU supports ARM `SVE`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[must_use]
+pub fn has_sve() -> bool {
+    aarch64::has_sve()
+}
+
+/// Returns false because `SVE` is unavailable on non-ARM64 targets.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+#[must_use]
+pub const fn has_sve() -> bool {
+    false
+}
+
 /// Detected `SDOT` support and optional `I8MM` selection reusable across PQ2 blocks.
 ///
 /// Construction checks CPU/OS eligibility once. Private fields prevent safe

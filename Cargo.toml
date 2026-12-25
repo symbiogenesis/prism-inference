@@ -1,7 +1,7 @@
 [package]
 name = "prism-inference"
 default-run = "prism-inference"
-version = "0.1.61"
+version = "0.1.62"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -146,11 +146,11 @@ repository = "https://github.com/symbiogenesis/prism-inference"
 
 [workspace.dependencies]
 ash = { version = "=0.38.0", default-features = false }
-bonsai-gguf = { version = "=0.1.33", path = "tools/gguf", default-features = false }
+bonsai-gguf = { version = "=0.1.34", path = "tools/gguf", default-features = false }
 bonsai-native-hash = { version = "=0.1.30", path = "tools/native-hash" }
-bonsai-neon-dot = { version = "=0.1.31", path = "tools/neon-dot" }
-bonsai-prism = { version = "=0.1.24", path = "tools/prism" }
-bonsai-ternary = { version = "=0.1.21", path = "tools/ternary" }
+bonsai-neon-dot = { version = "=0.1.32", path = "tools/neon-dot" }
+bonsai-prism = { version = "=0.1.25", path = "tools/prism" }
+bonsai-ternary = { version = "=0.1.22", path = "tools/ternary" }
 bonsai-windows-credentials = { git = "https://github.com/symbiogenesis/SnapdragonBonsaiRunner", rev = "7d8075091262461bce8f66daff2f0b65359775b5" }
 bonsai-windows-process = { git = "https://github.com/symbiogenesis/SnapdragonBonsaiRunner", rev = "7d8075091262461bce8f66daff2f0b65359775b5" }
 const-hex = { version = "=1.20.0", default-features = false, features = ["alloc", "core-error"] }

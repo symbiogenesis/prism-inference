@@ -211,10 +211,7 @@ mod tests {
                     decode_chunks <= workers,
                     "rows={rows} workers={workers} decode_rows={decode_rows} chunks={decode_chunks}"
                 );
-                if workers > 1
-                    && rows >= workers * DECODE_ROW_ALIGN
-                    && rows.is_multiple_of(DECODE_ROW_ALIGN)
-                {
+                if workers > 1 && rows >= workers * DECODE_ROW_ALIGN {
                     assert_eq!(decode_rows % DECODE_ROW_ALIGN, 0);
                 } else if workers > 1 && rows >= workers * DECODE_ROW_ALIGN_FALLBACK {
                     assert_eq!(decode_rows % DECODE_ROW_ALIGN_FALLBACK, 0);
@@ -976,7 +973,7 @@ pub(super) const fn decode_chunk_rows(rows: usize, workers: usize) -> usize {
     if workers <= 1 || rows <= 1 {
         return if rows == 0 { 1 } else { rows };
     }
-    if rows >= workers * DECODE_ROW_ALIGN && rows.is_multiple_of(DECODE_ROW_ALIGN) {
+    if rows >= workers * DECODE_ROW_ALIGN {
         rows.div_ceil(workers).div_ceil(DECODE_ROW_ALIGN) * DECODE_ROW_ALIGN
     } else if rows >= workers * DECODE_ROW_ALIGN_FALLBACK {
         rows.div_ceil(workers).div_ceil(DECODE_ROW_ALIGN_FALLBACK) * DECODE_ROW_ALIGN_FALLBACK

@@ -285,15 +285,17 @@ pub struct VulkanBatchedConfig {
     /// independent exact single-token parity for the selected model and device.
     pub verification_tile_tokens: usize,
     /// Evaluate GDN gates in the Conv1D/SiLU/L2 epilogue for supported recurrent shapes.
-    /// Independent device parity is required before enabling this experimental path.
+    /// Defaults to `true` and activates automatically when `can_fuse_conv1d_silu_l2_norm_k4_d128` holds.
     pub fuse_gdn_gates: bool,
-    /// Enable resident top-k selection for sampling cutoffs 2 through 20.
+    /// Enable resident top-k selection for sampling cutoffs 2 through 20. Defaults to `true`.
     pub compact_sampled_top_k: bool,
     /// Enable `VK_KHR_cooperative_matrix` FP16 prefill GEMM dispatch for eligible `PQ2_0`/`PTQ1_0`
     /// projection subgroups when the device exposes a supported cooperative matrix shape.
+    /// Defaults to `true` and falls back automatically when cooperative matrix support is unavailable.
     pub use_coopmat_prefill: bool,
-    /// Enable opt-in chunkwise WY Gated `DeltaNet` prefill (`C = 16` tokens/chunk in LDS) for
-    /// `ssm_head == 128` recurrent layers when `tokens >= 2`. Defaults to `false`.
+    /// Enable chunkwise WY Gated `DeltaNet` prefill (`C = 16` tokens/chunk in LDS) for
+    /// `ssm_head == 128` recurrent layers when `tokens >= 2`. Defaults to `true` and falls back
+    /// automatically when shape or LDS limits (`<= 20.67 KiB`) do not apply.
     pub use_chunkwise_gdn_prefill: bool,
     /// Optional disk file path for persisting driver `VkPipelineCache` binaries across runs.
     ///
@@ -315,10 +317,10 @@ impl Default for VulkanBatchedConfig {
             pinned_arithmetic: None,
             prefill_tile_tokens: 64,
             verification_tile_tokens: 0,
-            fuse_gdn_gates: false,
-            compact_sampled_top_k: false,
-            use_coopmat_prefill: false,
-            use_chunkwise_gdn_prefill: false,
+            fuse_gdn_gates: true,
+            compact_sampled_top_k: true,
+            use_coopmat_prefill: true,
+            use_chunkwise_gdn_prefill: true,
             pipeline_cache_path: None,
         }
     }
@@ -14106,11 +14108,11 @@ mod tests {
                 ..baseline
             },
         )?;
-        assert!(!VulkanBatchedConfig::default().fuse_gdn_gates);
+        assert!(VulkanBatchedConfig::default().fuse_gdn_gates);
         assert!(p_base.conv1d_gdn_gates.is_none());
         assert!(p_fused_gdn.conv1d_gdn_gates.is_some());
-        assert!(!VulkanBatchedConfig::default().compact_sampled_top_k);
-        assert!(!VulkanBatchedConfig::default().use_chunkwise_gdn_prefill);
+        assert!(VulkanBatchedConfig::default().compact_sampled_top_k);
+        assert!(VulkanBatchedConfig::default().use_chunkwise_gdn_prefill);
         let p_wy_gdn = VulkanLayerPipelines::prepare(
             false,
             false,
@@ -15837,7 +15839,7 @@ mod tests {
     #[test]
     fn coopmat_prefill_config_provenance_and_scratch_sizing() -> Result<(), Error> {
         let default_cfg = VulkanBatchedConfig::default();
-        assert!(!default_cfg.use_coopmat_prefill);
+        assert!(default_cfg.use_coopmat_prefill);
 
         let digest_for = |cfg: &VulkanBatchedConfig| -> Result<String, Error> {
             let mut hasher = Hasher::new().map_err(|err| Error::InvalidInput(err.to_string()))?;
@@ -15847,15 +15849,15 @@ mod tests {
                 .map_err(|err| Error::InvalidInput(err.to_string()))?;
             Ok(const_hex::encode(digest))
         };
-        let coopmat_cfg = VulkanBatchedConfig {
-            use_coopmat_prefill: true,
+        let no_coopmat_cfg = VulkanBatchedConfig {
+            use_coopmat_prefill: false,
             ..VulkanBatchedConfig::default()
         };
         assert_eq!(
             digest_for(&default_cfg)?,
             digest_for(&VulkanBatchedConfig::default())?
         );
-        assert_ne!(digest_for(&default_cfg)?, digest_for(&coopmat_cfg)?);
+        assert_ne!(digest_for(&default_cfg)?, digest_for(&no_coopmat_cfg)?);
 
         let geometry = test_graph_geometry();
         let (_, no_b_f16) = plan_tile_scratch_with_coopmat(

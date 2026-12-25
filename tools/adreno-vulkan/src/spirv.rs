@@ -20766,6 +20766,260 @@ pub fn pq2_q8k_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: 
     b.finish()
 }
 
+/// Emits `VK_KHR_cooperative_matrix` `PTQ1_0` × `f16` GEMM SPIR-V 1.6 words (`SPV_KHR_cooperative_matrix`).
+///
+/// Cooperatively loads and unpacks base-3 `PTQ1_0` trits for all `m_tile × 128` weights directly
+/// into `Workgroup` `f16` `smem_a` (stride `128`), concurrently stages the matching `128 × n_tile`
+/// `f16` `B` sub-tile into `Workgroup` `smem_b` (stride `n_tile`), executes all `128 / k_tile`
+/// `OpCooperativeMatrixMulAddKHR` substeps with zero inner barriers (2 barriers total per
+/// 128-element K-block), stores `(m_tile × n_tile)` to `Workgroup` staging via
+/// `OpCooperativeMatrixStoreKHR`, and scatters in-bounds elements to `out[tokens, rows]` (`f32`).
+///
+/// Bindings: `0` read-only coalesced `PTQ1_0` weights (`448` `u32`/block-tile), `1` read-only
+/// packed `B` (`f16`), `2` writable `out` (`f32`).
+/// Push constants (`5 × u32`): `[rows, blocks_per_row, tokens, k_padded, n_padded]`.
+/// Dispatch: `(rows.div_ceil(m_tile), tokens.div_ceil(n_tile), 1)`.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Cooperatively unpacks PTQ1_0 base-3 trits into LDS A/B f16 tiles and drives barrier-free CooperativeMatrix k-substeps."
+)]
+pub fn ptq1_q8_0_gemm_coopmat_f16(m_tile: u32, n_tile: u32, k_tile: u32, acc_f32: bool) -> Vec<u32> {
+    let m_tile = m_tile.max(1);
+    let n_tile = n_tile.max(1);
+    let k_tile = k_tile.max(1);
+
+    let (mut b, push_var) = ShaderBuilder::new(false, 5);
+    b.enable_coopmat_khr();
+    let f16_t = b.f16_type();
+    let acc_elem_t = if acc_f32 { b.f32_t } else { f16_t };
+    let a_coop_t = b.type_coop_matrix(
+        f16_t,
+        spirv::Scope::Subgroup,
+        m_tile,
+        k_tile,
+        spirv::CooperativeMatrixUse::MatrixAKHR,
+    );
+    let b_coop_t = b.type_coop_matrix(
+        f16_t,
+        spirv::Scope::Subgroup,
+        k_tile,
+        n_tile,
+        spirv::CooperativeMatrixUse::MatrixBKHR,
+    );
+    let c_coop_t = b.type_coop_matrix(
+        acc_elem_t,
+        spirv::Scope::Subgroup,
+        m_tile,
+        n_tile,
+        spirv::CooperativeMatrixUse::MatrixAccumulatorKHR,
+    );
+
+    let push_var = push_var.unwrap_or(0);
+    let weights_buf = b.storage_buffer(0, ElemType::U32, AccessMode::ReadOnly);
+    let b_buf = b.storage_buffer(1, ElemType::F16, AccessMode::ReadOnly);
+    let out_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadWrite);
+
+    let smem_a = b.workgroup_f16_array(m_tile * 128);
+    let smem_b = b.workgroup_f16_array(128 * n_tile);
+    let smem_c_f32 = acc_f32.then(|| b.workgroup_f32_array(m_tile * n_tile));
+    let smem_c_f16 = (!acc_f32).then(|| b.workgroup_f16_array(m_tile * n_tile));
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let lid = b.load_input_component(lid_vec, 0);
+    let tile_m = b.load_input_component(wid_vec, 0);
+    let tile_n = b.load_input_component(wid_vec, 1);
+
+    let rows = b.load_push(push_var, 0);
+    let blocks_per_row = b.load_push(push_var, 1);
+    let tokens = b.load_push(push_var, 2);
+    let k_padded = b.load_push(push_var, 3);
+    let n_padded = b.load_push(push_var, 4);
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c3 = b.const_u32(3);
+    let c6 = b.const_u32(6);
+    let c7 = b.const_u32(7);
+    let c63 = b.const_u32(63);
+    let c64 = b.const_u32(WORKGROUP_X);
+    let c128 = b.const_u32(128);
+    let c448 = b.const_u32(448);
+    let m_tile_c = b.const_u32(m_tile);
+    let n_tile_c = b.const_u32(n_tile);
+    let k_tile_c = b.const_u32(k_tile);
+    let tile_kn_count = b.const_u32(128 * n_tile);
+    let out_tile_area = b.const_u32(m_tile * n_tile);
+    let n_pow2 = n_tile.is_power_of_two();
+    let n_shift_c = b.const_u32(n_tile.trailing_zeros());
+    let n_mask_c = b.const_u32(n_tile - 1);
+
+    let f16_zero = b.const_f16_zero();
+    let zero_scalar = if acc_f32 { b.const_f32(0.0) } else { f16_zero };
+    let acc_var = b.local_coop_matrix_var(c_coop_t);
+    let f_zero = b.const_f32(0.0);
+    let f_one = b.const_f32(1.0);
+    let f_neg_one = b.const_f32(-1.0);
+
+    let m_base = b.umul(tile_m, m_tile_c);
+    let n_base = b.umul(tile_n, n_tile_c);
+    let m_ok = b.u_lt(m_base, rows);
+    let n_ok = b.u_lt(n_base, tokens);
+    let in_bounds = b.logical_and(m_ok, n_ok);
+
+    b.emit_if(in_bounds, |b| {
+        let init_mat = b.composite_construct(c_coop_t, &[zero_scalar]);
+        b.store_var(acc_var, init_mat);
+        let ptr_wg_f16_t = b.ptr_wg_f16();
+        let ptr_wg_f32_t = b.ptr_wg_f32();
+
+        b.emit_for_range(c0, blocks_per_row, c1, |b, blk| {
+            // Phase 1a: Cooperatively unpack base-3 PTQ1_0 rows directly into `smem_a[m_tile * 128]`.
+            b.emit_for_range(lid, m_tile_c, c64, |b, m_rel| {
+                let m = b.uadd(m_base, m_rel);
+                let a_row_base = b.ushl(m_rel, c7);
+                let row_ok = b.u_lt(m, rows);
+                b.emit_if_else(
+                    row_ok,
+                    |b| {
+                        let rg = b.ushr(m, c6);
+                        let lane = b.uand(m, c63);
+                        let rg_tiles = b.umul(rg, blocks_per_row);
+                        let rg_base = b.umul(rg_tiles, c448);
+                        let blk_off = b.umul(blk, c448);
+                        let tile_base = b.uadd(rg_base, blk_off);
+                        let wbase = b.uadd(tile_base, lane);
+                        let w_words = load_ptq1_uvec4_weight_words(b, weights_buf, wbase);
+                        let _ = stream_ptq1_block_by_index(
+                            b,
+                            |_, j| w_words[j],
+                            |b, word_idx, packed_trits, w_scale| {
+                                for byte_i in 0_u32..4 {
+                                    let shift = byte_i * 8;
+                                    let shifted = if shift == 0 {
+                                        packed_trits
+                                    } else {
+                                        let shift_c = b.const_u32(shift);
+                                        b.ushr(packed_trits, shift_c)
+                                    };
+                                    let q2 = b.uand(shifted, c3);
+                                    let is_pos = b.u_eq(q2, c2);
+                                    let is_neg = b.u_eq(q2, c0);
+                                    let s0 = b.select(b.f32_t, is_pos, f_one, f_zero);
+                                    let trit = b.select(b.f32_t, is_neg, f_neg_one, s0);
+                                    let w_f32 = b.fmul_nc(trit, w_scale);
+                                    let w_f16 = b.f32_to_f16(w_f32);
+                                    let elem_off =
+                                        u32::try_from(word_idx * 4).unwrap_or(0) + byte_i;
+                                    let dst_idx = if elem_off == 0 {
+                                        a_row_base
+                                    } else {
+                                        let off_c = b.const_u32(elem_off);
+                                        b.uadd(a_row_base, off_c)
+                                    };
+                                    b.store_wg_f16(smem_a, dst_idx, w_f16);
+                                }
+                            },
+                        );
+                    },
+                    |b| {
+                        b.emit_for_range(c0, c128, c1, |b, sub_k| {
+                            let dst_idx = b.uadd(a_row_base, sub_k);
+                            b.store_wg_f16(smem_a, dst_idx, f16_zero);
+                        });
+                    },
+                );
+            });
+
+            // Phase 1b: Stage `B[blk*128 .. (blk+1)*128, n_base .. n_base+n_tile]` into `smem_b`.
+            let blk_k_base = b.umul(blk, c128);
+            b.emit_for_range(lid, tile_kn_count, c64, |b, kn_idx| {
+                let (k_in_blk, n_rel) = if n_pow2 {
+                    (b.ushr(kn_idx, n_shift_c), b.uand(kn_idx, n_mask_c))
+                } else {
+                    let row = b.udiv(kn_idx, n_tile_c);
+                    let row_off = b.umul(row, n_tile_c);
+                    (row, b.usub(kn_idx, row_off))
+                };
+                let k_global = b.uadd(blk_k_base, k_in_blk);
+                let n_global = b.uadd(n_base, n_rel);
+                let k_ok = b.u_lt(k_global, k_padded);
+                let n_in_tok = b.u_lt(n_global, tokens);
+                let load_ok = b.logical_and(k_ok, n_in_tok);
+                b.emit_if_else(
+                    load_ok,
+                    |b| {
+                        let b_row_off = b.umul(k_global, n_padded);
+                        let b_idx = b.uadd(b_row_off, n_global);
+                        let b_val = b.load_sb_f16(b_buf, b_idx);
+                        b.store_wg_f16(smem_b, kn_idx, b_val);
+                    },
+                    |b| {
+                        b.store_wg_f16(smem_b, kn_idx, f16_zero);
+                    },
+                );
+            });
+
+            b.workgroup_barrier();
+
+            // Phase 2: Barrier-free CooperativeMatrix MMA substeps over the 128-element K-block.
+            b.emit_for_range(c0, c128, k_tile_c, |b, k_sub| {
+                let ptr_a = b.wg_elem_ptr(ptr_wg_f16_t, smem_a, k_sub);
+                let mat_a = b.coop_matrix_load(a_coop_t, ptr_a, c128);
+                let b_smem_off = b.umul(k_sub, n_tile_c);
+                let ptr_b = b.wg_elem_ptr(ptr_wg_f16_t, smem_b, b_smem_off);
+                let mat_b = b.coop_matrix_load(b_coop_t, ptr_b, n_tile_c);
+                let cur_c = b.load_var(c_coop_t, acc_var);
+                let next_c = b.coop_matrix_mul_add(c_coop_t, mat_a, mat_b, cur_c);
+                b.store_var(acc_var, next_c);
+            });
+
+            b.workgroup_barrier();
+        });
+
+        let final_c = b.load_var(c_coop_t, acc_var);
+        if let Some(smem_c) = smem_c_f32 {
+            let ptr_c = b.wg_elem_ptr(ptr_wg_f32_t, smem_c, c0);
+            b.coop_matrix_store(ptr_c, final_c, n_tile_c);
+        } else if let Some(smem_c) = smem_c_f16 {
+            let ptr_c = b.wg_elem_ptr(ptr_wg_f16_t, smem_c, c0);
+            b.coop_matrix_store(ptr_c, final_c, n_tile_c);
+        }
+        b.workgroup_barrier();
+
+        b.emit_for_range(lid, out_tile_area, c64, |b, mn_idx| {
+            let (m_rel, n_rel) = if n_pow2 {
+                (b.ushr(mn_idx, n_shift_c), b.uand(mn_idx, n_mask_c))
+            } else {
+                let row = b.udiv(mn_idx, n_tile_c);
+                let row_off = b.umul(row, n_tile_c);
+                (row, b.usub(mn_idx, row_off))
+            };
+            let m = b.uadd(m_base, m_rel);
+            let n = b.uadd(n_base, n_rel);
+            let r_ok = b.u_lt(m, rows);
+            let t_ok = b.u_lt(n, tokens);
+            let write_ok = b.logical_and(r_ok, t_ok);
+            b.emit_if(write_ok, |b| {
+                let val_f32 = if let Some(smem_c) = smem_c_f32 {
+                    b.load_wg_f32(smem_c, mn_idx)
+                } else {
+                    let smem_c = smem_c_f16.unwrap_or(0);
+                    let val_f16 = b.load_wg_f16(smem_c, mn_idx);
+                    b.f16_to_f32(val_f16)
+                };
+                let tok_off = b.umul(n, rows);
+                let out_idx = b.uadd(tok_off, m);
+                b.store_sb_f32(out_buf, out_idx, val_f32);
+            });
+        });
+    });
+
+    b.finish()
+}
+
 fn decode_spirv_string(words: &[u32]) -> Result<String, Error> {
     let mut bytes = Vec::new();
     for &word in words {
@@ -23377,6 +23631,39 @@ mod tests {
                     assert!(total_workgroup_bytes(&ptq1) <= 32_768);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ptq1_coopmat_gemm_validates_and_fits_lds() -> Result<(), Error> {
+        for (m, n, k, acc_f32, expected_lds) in [
+            (16, 16, 16, false, 8_704),
+            (16, 16, 16, true, 9_216),
+            (16, 32, 16, true, 14_336),
+            (32, 32, 16, true, 20_480),
+        ] {
+            let cm = ptq1_q8_0_gemm_coopmat_f16(m, n, k, acc_f32);
+            assert_valid_spirv_structure(&cm, Some(false));
+            assert_eq!(extract_local_size(&cm)?, [64, 1, 1]);
+            let lds = total_workgroup_bytes(&cm);
+            assert_eq!(lds, expected_lds);
+            assert!(lds <= 32_768);
+            let mut cursor = 5_usize;
+            let mut udiv_count = 0_usize;
+            let mut barrier_count = 0_usize;
+            while cursor < cm.len() {
+                let header = cm[cursor];
+                let width = usize::try_from(header >> 16).unwrap_or(1).max(1);
+                match spirv::Op::from_u32(header & 0xffff) {
+                    Some(spirv::Op::UDiv) => udiv_count += 1,
+                    Some(spirv::Op::ControlBarrier) => barrier_count += 1,
+                    _ => {}
+                }
+                cursor += width;
+            }
+            assert_eq!(udiv_count, 0, "expected zero OpUDiv for power-of-two tiles");
+            assert_eq!(barrier_count, 3, "expected 2 K-block barriers + 1 store barrier");
         }
         Ok(())
     }

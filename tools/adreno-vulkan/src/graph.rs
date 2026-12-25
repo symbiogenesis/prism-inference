@@ -342,11 +342,12 @@ pub fn can_use_coopmat_prefill(
     caps.preferred_fp16_coopmat_shape()
 }
 
-/// Optional `VK_KHR_cooperative_matrix` pipeline pair compiled only on supported devices.
+/// Optional `VK_KHR_cooperative_matrix` pipeline bundle compiled only on supported devices.
 #[derive(Clone, Copy, Debug)]
 struct CoopMatPipelines {
     pack_b_f16: PipelineId,
     pq2_q8k_gemm: PipelineId,
+    ptq1_q8_0_gemm: PipelineId,
     m_tile: u32,
     n_tile: u32,
     k_tile: u32,
@@ -1420,22 +1421,32 @@ impl VulkanLayerPipelines {
         {
             if device.capabilities().shader_float16 {
                 let pack_words = spirv::pack_b_f16_coopmat();
-                let gemm_words = spirv::pq2_q8k_gemm_coopmat_f16(
+                let acc_f32 = shape.c_type == "f32";
+                let pq2_words = spirv::pq2_q8k_gemm_coopmat_f16(
                     shape.m_size,
                     shape.n_size,
                     shape.k_size,
-                    shape.c_type == "f32",
+                    acc_f32,
+                );
+                let ptq1_words = spirv::ptq1_q8_0_gemm_coopmat_f16(
+                    shape.m_size,
+                    shape.n_size,
+                    shape.k_size,
+                    acc_f32,
                 );
                 match device.create_compute_pipelines_batch(&[
                     (pack_words.as_slice(), 2, 4),
-                    (gemm_words.as_slice(), 3, 5),
+                    (pq2_words.as_slice(), 3, 5),
+                    (ptq1_words.as_slice(), 3, 5),
                 ]) {
                     Ok(cm_ids) => {
-                        if let Ok([pack_b_f16, pq2_q8k_gemm]) = <[PipelineId; 2]>::try_from(cm_ids)
+                        if let Ok([pack_b_f16, pq2_q8k_gemm, ptq1_q8_0_gemm]) =
+                            <[PipelineId; 3]>::try_from(cm_ids)
                         {
                             Some(CoopMatPipelines {
                                 pack_b_f16,
                                 pq2_q8k_gemm,
+                                ptq1_q8_0_gemm,
                                 m_tile: shape.m_size,
                                 n_tile: shape.n_size,
                                 k_tile: shape.k_size,
@@ -8209,12 +8220,13 @@ fn push_pack_b_f16_coopmat_to_batch(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Records one PQ2_0 x f16 CoopMat GEMM stage with explicit barrier and padded B dimensions."
+    reason = "Records one PQ2_0 or PTQ1_0 x f16 CoopMat GEMM stage with explicit barrier and padded B dimensions."
 )]
-fn push_pq2_coopmat_gemm_to_batch(
+fn push_coopmat_gemm_to_batch(
     batch: &mut CommandBatchRecorder,
     limits: &crate::VulkanComputeLimits,
     cm: CoopMatPipelines,
+    gemm_pipe: PipelineId,
     weight_span: BufferSpan,
     rows: usize,
     cols: usize,
@@ -8232,7 +8244,7 @@ fn push_pq2_coopmat_gemm_to_batch(
     let blocks_u32 = u32::try_from(cols / 128)
         .map_err(|_| Error::ResourceLimit("coopmat blocks exceed u32".to_owned()))?;
     batch.push(
-        cm.pq2_q8k_gemm,
+        gemm_pipe,
         &[
             weight_span,
             BufferSpan::whole(b_f16_scratch),
@@ -8252,6 +8264,41 @@ fn push_pq2_coopmat_gemm_to_batch(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Records one PQ2_0 x f16 CoopMat GEMM stage with explicit barrier and padded B dimensions."
+)]
+fn push_pq2_coopmat_gemm_to_batch(
+    batch: &mut CommandBatchRecorder,
+    limits: &crate::VulkanComputeLimits,
+    cm: CoopMatPipelines,
+    weight_span: BufferSpan,
+    rows: usize,
+    cols: usize,
+    b_f16_scratch: BufferId,
+    out_buf: BufferId,
+    tokens: usize,
+    k_padded: u32,
+    n_padded: u32,
+    barrier_before: bool,
+) -> Result<(), Error> {
+    push_coopmat_gemm_to_batch(
+        batch,
+        limits,
+        cm,
+        cm.pq2_q8k_gemm,
+        weight_span,
+        rows,
+        cols,
+        b_f16_scratch,
+        out_buf,
+        tokens,
+        k_padded,
+        n_padded,
+        barrier_before,
+    )
+}
+
 fn coopmat_prefill_dispatch_plan(
     caps: &VulkanDeviceCapabilities,
     use_coopmat_prefill: bool,
@@ -8269,7 +8316,7 @@ fn coopmat_prefill_dispatch_plan(
     let n_padded = tokens_u32.div_ceil(cm.n_tile) * cm.n_tile;
     let max_wg = caps.compute_limits.max_compute_work_group_count;
     let all_qualify = group.iter().all(|(w, _)| {
-        if w.encoding != WeightEncoding::Pq2Q8k
+        if !matches!(w.encoding, WeightEncoding::Pq2Q8k | WeightEncoding::Ptq1Q8_0)
             || can_use_coopmat_prefill(caps, tokens, w.rows, w.cols).is_none()
         {
             return false;
@@ -8293,7 +8340,7 @@ fn coopmat_prefill_dispatch_plan(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Shares one pack_b_f16 dispatch across all eligible PQ2_0 siblings with barrier_before=false on idx>0."
+    reason = "Shares one pack_b_f16 dispatch across all eligible PQ2_0/PTQ1_0 siblings with barrier_before=false on idx>0."
 )]
 fn record_coopmat_subgroup_into_batch(
     batch: &mut CommandBatchRecorder,
@@ -8321,10 +8368,20 @@ fn record_coopmat_subgroup_into_batch(
     sync.src_barrier_emitted = true;
     sync.used_b_f16 = true;
     for (idx, &(weight, out_buf)) in group.iter().enumerate() {
-        push_pq2_coopmat_gemm_to_batch(
+        let gemm_pipe = match weight.encoding {
+            WeightEncoding::Pq2Q8k => cm.pq2_q8k_gemm,
+            WeightEncoding::Ptq1Q8_0 => cm.ptq1_q8_0_gemm,
+            _ => {
+                return Err(Error::InvalidInput(
+                    "unsupported CoopMat weight encoding".to_owned(),
+                ));
+            }
+        };
+        push_coopmat_gemm_to_batch(
             batch,
             limits,
             cm,
+            gemm_pipe,
             weight.span,
             weight.rows,
             weight.cols,
@@ -10641,7 +10698,7 @@ fn infer_model_compile_profile(
         pinned_only: Some(pinned_arithmetic),
         needs_f16_kv: config.kv_precision == VulkanKvPrecision::Fp16,
         needs_f32_kv: config.kv_precision == VulkanKvPrecision::Fp32,
-        needs_coopmat: config.use_coopmat_prefill && needs_pq2,
+        needs_coopmat: config.use_coopmat_prefill && (needs_pq2 || needs_ptq1),
     }
 }
 
@@ -15535,6 +15592,7 @@ mod tests {
         CoopMatPipelines {
             pack_b_f16: PipelineId::from_test_index(90),
             pq2_q8k_gemm: PipelineId::from_test_index(91),
+            ptq1_q8_0_gemm: PipelineId::from_test_index(92),
             m_tile: 16,
             n_tile: 16,
             k_tile: 16,
@@ -15654,6 +15712,50 @@ mod tests {
         );
         assert_eq!(
             (stages[3].pipeline, stages[3].barrier_before),
+            (cm.pq2_q8k_gemm, false)
+        );
+
+        let ptq1_and_pq2 = [
+            (make_w(1, WeightEncoding::Ptq1Q8_0), BufferId(20)),
+            (make_w(2, WeightEncoding::Pq2Q8k), BufferId(21)),
+        ];
+        assert!(
+            coopmat_prefill_dispatch_plan(
+                &caps,
+                true,
+                Some(cm),
+                Some(BufferId(12)),
+                &ptq1_and_pq2,
+                32
+            )
+            .is_some()
+        );
+        let mut ptq1_batch = CommandBatchRecorder::new();
+        let mut ptq1_sync = ProjectionGroupSync::default();
+        record_coopmat_subgroup_into_batch(
+            &mut ptq1_batch,
+            &caps.compute_limits,
+            cm,
+            BufferId(12),
+            BufferId(11),
+            BufferId(10),
+            256,
+            &ptq1_and_pq2,
+            32,
+            &mut ptq1_sync,
+        )?;
+        let ptq1_stages = ptq1_batch.stages();
+        assert_eq!(ptq1_stages.len(), 3);
+        assert_eq!(
+            (ptq1_stages[0].pipeline, ptq1_stages[0].barrier_before),
+            (cm.pack_b_f16, true)
+        );
+        assert_eq!(
+            (ptq1_stages[1].pipeline, ptq1_stages[1].barrier_before),
+            (cm.ptq1_q8_0_gemm, true)
+        );
+        assert_eq!(
+            (ptq1_stages[2].pipeline, ptq1_stages[2].barrier_before),
             (cm.pq2_q8k_gemm, false)
         );
         Ok(())

@@ -1370,6 +1370,7 @@ fn private_cpu_speculation_readiness_binds_sampler_profile_and_all_reserves() ->
             let body: Value = serde_json::from_slice(&reply[end..])?;
             let profile = &body["data"][0];
             assert_eq!(profile["cpu_speculative_tokens"], tokens);
+            assert!(profile.get("cpu_speculative_mode").is_none());
             assert_eq!(
                 profile["cpu_verification_scratch_bytes"],
                 speculation.verification_scratch_bytes()
@@ -1397,6 +1398,56 @@ fn private_cpu_speculation_readiness_binds_sampler_profile_and_all_reserves() ->
             }
             assert_eq!(observed.executions.load(Ordering::Relaxed), 0);
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn private_mtp_speculation_advertises_mode_in_readiness_and_preserves_reserves() -> TestResult {
+    use bonsai_prism_runtime::{
+        graph::KvCachePolicy,
+        model::swift,
+        runtime::PromptReuse,
+        swift_session::{
+            CpuPrefill, CpuSpeculation, STATE_MEMORY_BYTES, mtp_checkpoint_bytes,
+        },
+    };
+    run(async {
+        let prefill = CpuPrefill::new(8, 64 * 1024 * 1024)?;
+        let mtp_cp = STATE_MEMORY_BYTES + mtp_checkpoint_bytes(swift::CONTEXT_TOKENS)?;
+        let speculation = CpuSpeculation::new_mtp(4, 16 * 1024 * 1024, mtp_cp)?;
+        let identity: Arc<str> = Arc::from(format!(
+            "{}:multi-rank-lora-v1:daisyrose:3fa66666:cpu-tiled-ffn-v1:8:cpu-tiled-verify-v1",
+            cpu_base_graph_identity(KvCachePolicy::F16),
+        ));
+        let observed = Observation {
+            kv_cache: Some(KvCachePolicy::F16),
+            cpu_prefill: Some(prefill),
+            cpu_speculation: Some(speculation),
+            prompt_reuse: PromptReuse::Latest,
+            startup_graph_identity: Some(identity.clone()),
+            ..Observation::default()
+        };
+        let mut worker = Worker::new(FakeEngine(observed.clone()), 42)
+            .map_err(|error| format!("{error:?}"))?;
+        let (result, reply) = perform(&mut worker, request("/v1/models", &[], true)).await?;
+        assert_eq!(result, Ok(()));
+        let end = reply
+            .array_windows()
+            .position(|part| part == b"\r\n\r\n")
+            .ok_or("missing readiness response head")?
+            + 4;
+        let body: Value = serde_json::from_slice(&reply[end..])?;
+        let profile = &body["data"][0];
+        assert_eq!(profile["cpu_speculative_mode"], "mtp");
+        assert_eq!(profile["cpu_speculative_tokens"], 4);
+        assert_eq!(
+            profile["cpu_verification_scratch_bytes"],
+            speculation.verification_scratch_bytes()
+        );
+        assert_eq!(profile["cpu_speculative_checkpoint_bytes"], mtp_cp);
+        assert_eq!(profile["startup_graph_identity"], identity.as_ref());
+        assert_eq!(observed.executions.load(Ordering::Relaxed), 0);
         Ok(())
     })
 }

@@ -1924,8 +1924,18 @@ impl Worker {
     }
 
     pub(super) fn readiness(&self) -> serde_json::Value {
-        self.profile
-            .readiness_with_prefill_row_workers(self.seed, self.prefill_row_workers)
+        let mut payload = self
+            .profile
+            .readiness_with_prefill_row_workers(self.seed, self.prefill_row_workers);
+        if self
+            .profile
+            .cpu_speculation
+            .is_some_and(bonsai_prism_runtime::swift_session::CpuSpeculation::is_mtp)
+            && let Some(model) = payload["data"].get_mut(0)
+        {
+            model["cpu_speculative_mode"] = serde_json::json!("mtp");
+        }
+        payload
     }
 
     pub(super) async fn settled(&mut self) {

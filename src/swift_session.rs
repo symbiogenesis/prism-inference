@@ -30,7 +30,7 @@ use crate::{
     sampling::{ReasoningBudgetSequences, SwiftSampler, SwiftSamplerConfig, TokenConfidence},
     speculative::{
         AdaptiveGateConfig, MAX_SPECULATIVE_DRAFT_TOKENS, MAX_SUFFIX_MATCH_TOKENS,
-        SpeculativeStats, SuffixDraftConfig,
+        MtpDraftConfig, SpeculativeStats, SuffixDraftConfig,
     },
     swift_chat::{
         ContentPart, ImageChunkPlan, MultimodalContent, MultimodalMessage, ReasoningEffort,
@@ -320,13 +320,59 @@ impl BranchCheckpoints {
     }
 }
 
-/// Explicit sampled CPU suffix proposals with independently admitted recovery storage.
+/// Per-token FP16 KV-cache and page-metadata allowance for one native MTP (`blk.64`) draft layer.
+pub const MTP_KV_TOKEN_MEMORY_BYTES: usize = 4_096 + 128;
+
+/// Conservative checkpoint allowance for the single-layer MTP KV cache at `context_tokens`.
 ///
-/// Deterministic history proposals use the existing Swift target sampler once
-/// per selected token. The graph retains its selected KV precision; this does
-/// not make rotated caches equivalent to FP16 or qualify model performance.
+/// # Errors
+/// Rejects arithmetic overflow.
+pub fn mtp_checkpoint_bytes(context_tokens: usize) -> Result<usize> {
+    context_tokens
+        .checked_mul(MTP_KV_TOKEN_MEMORY_BYTES)
+        .ok_or_else(|| invalid("Swift MTP checkpoint memory overflow"))
+}
+
+/// Exact pre-head hidden capture buffer bytes for `draft_max` verified MTP positions.
+///
+/// # Errors
+/// Rejects out-of-range draft bounds or arithmetic overflow.
+pub fn mtp_pre_head_scratch_bytes(draft_max: usize, embedding: usize) -> Result<usize> {
+    if !(1..=MAX_SPECULATIVE_DRAFT_TOKENS).contains(&draft_max) || embedding == 0 {
+        return Err(invalid("invalid MTP pre-head scratch bounds"));
+    }
+    let rows = draft_max
+        .checked_add(1)
+        .ok_or_else(|| invalid("MTP pre-head row count overflow"))?;
+    rows.checked_mul(embedding)
+        .and_then(|elems| elems.checked_mul(size_of::<f32>()))
+        .and_then(|data| {
+            rows.checked_mul(size_of::<Vec<f32>>())
+                .and_then(|hdr| data.checked_add(hdr))
+        })
+        .ok_or_else(|| invalid("MTP pre-head scratch byte overflow"))
+}
+
+/// Draft proposal strategy for explicitly admitted CPU speculative decoding.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CpuSpeculationMode {
+    /// Deterministic prompt/history suffix drafting.
+    #[default]
+    Suffix,
+    /// Native single-layer MTP (`blk.64` / `nextn`) drafting.
+    Mtp,
+}
+
+/// Explicit sampled CPU speculative proposals with independently admitted recovery storage.
+///
+/// Supports deterministic suffix history drafting (default when constructed via
+/// [`Self::new`]) or opt-in native single-layer MTP drafting via [`Self::new_mtp`].
+/// Both modes use the existing Swift target sampler once per selected token.
+/// The graph retains its selected KV precision; this does not make rotated
+/// caches equivalent to FP16 or qualify model performance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CpuSpeculation {
+    mode: CpuSpeculationMode,
     tokens: usize,
     verification_scratch_bytes: usize,
     checkpoint_bytes: usize,
@@ -346,6 +392,38 @@ impl CpuSpeculation {
         verification_scratch_bytes: usize,
         checkpoint_bytes: usize,
     ) -> Result<Self> {
+        Self::with_explicit_mode(
+            CpuSpeculationMode::Suffix,
+            tokens,
+            verification_scratch_bytes,
+            checkpoint_bytes,
+        )
+    }
+
+    /// Bind an opt-in native MTP (`blk.64` / `nextn`) draft bound to additional
+    /// verification/pre-head logits and checkpoint reserves.
+    ///
+    /// # Errors
+    /// Rejects bounds outside 1 through 8 or an empty/overflowing reserve.
+    pub fn new_mtp(
+        tokens: usize,
+        verification_scratch_bytes: usize,
+        checkpoint_bytes: usize,
+    ) -> Result<Self> {
+        Self::with_explicit_mode(
+            CpuSpeculationMode::Mtp,
+            tokens,
+            verification_scratch_bytes,
+            checkpoint_bytes,
+        )
+    }
+
+    fn with_explicit_mode(
+        mode: CpuSpeculationMode,
+        tokens: usize,
+        verification_scratch_bytes: usize,
+        checkpoint_bytes: usize,
+    ) -> Result<Self> {
         if !(1..=MAX_SPECULATIVE_DRAFT_TOKENS).contains(&tokens)
             || verification_scratch_bytes == 0
             || checkpoint_bytes == 0
@@ -356,13 +434,33 @@ impl CpuSpeculation {
             return Err(invalid("invalid CPU speculation selection or reserves"));
         }
         Ok(Self {
+            mode,
             tokens,
             verification_scratch_bytes,
             checkpoint_bytes,
         })
     }
 
-    /// Maximum deterministic suffix positions proposed in one target round.
+    /// Return a copy of this policy using `mode` (`Suffix` or `Mtp`).
+    #[must_use]
+    pub const fn with_mode(mut self, mode: CpuSpeculationMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Selected draft proposal strategy (`Suffix` or `Mtp`).
+    #[must_use]
+    pub const fn mode(self) -> CpuSpeculationMode {
+        self.mode
+    }
+
+    /// Returns `true` when native MTP (`blk.64` / `nextn`) drafting is selected.
+    #[must_use]
+    pub const fn is_mtp(self) -> bool {
+        matches!(self.mode, CpuSpeculationMode::Mtp)
+    }
+
+    /// Maximum speculative draft positions proposed in one target round.
     #[must_use]
     pub const fn tokens(self) -> usize {
         self.tokens
@@ -382,6 +480,10 @@ impl CpuSpeculation {
 
     fn suffix_config(self) -> Result<SuffixDraftConfig> {
         SuffixDraftConfig::new(2, MAX_SUFFIX_MATCH_TOKENS, self.tokens)
+    }
+
+    fn mtp_config(self) -> Result<MtpDraftConfig> {
+        MtpDraftConfig::new(self.tokens)
     }
 }
 
@@ -557,8 +659,14 @@ pub fn calibrated_cow_execution_memory_bytes(
     let prefill_scratch = u64::try_from(prefill.map_or(0, CpuPrefill::scratch_bytes))?;
     let verify_scratch =
         u64::try_from(speculation.map_or(0, CpuSpeculation::verification_scratch_bytes))?;
+    let mtp_extra_bytes = if speculation.is_some_and(CpuSpeculation::is_mtp) {
+        u64::try_from(mtp_checkpoint_bytes(context_tokens)?)?
+    } else {
+        0
+    };
     let scratch_bytes = prefill_scratch
         .checked_add(verify_scratch)
+        .and_then(|bytes| bytes.checked_add(mtp_extra_bytes))
         .ok_or_else(|| invalid("Swift CoW scratch overflow"))?;
 
     fixed_bytes
@@ -614,9 +722,15 @@ pub fn validate_execution_capacity_with_kv(
     kv_cache: KvCachePolicy,
 ) -> Result<()> {
     let additional = if let Some(speculation) = speculation {
-        if prefill.is_none()
-            || speculation.checkpoint_bytes < selected_state_budget(context_tokens, kv_cache)?
-        {
+        let mtp_extra = if speculation.is_mtp() {
+            mtp_checkpoint_bytes(context_tokens)?
+        } else {
+            0
+        };
+        let min_checkpoint = selected_state_budget(context_tokens, kv_cache)?
+            .checked_add(mtp_extra)
+            .ok_or_else(|| invalid("Swift MTP checkpoint reserve overflow"))?;
+        if prefill.is_none() || speculation.checkpoint_bytes < min_checkpoint {
             return Err(invalid(
                 "CPU speculation requires tiles and a complete prefix reserve",
             ));
@@ -724,6 +838,11 @@ impl SwiftExecutionMemoryLedger {
             .ok_or_else(|| invalid("Swift ledger live KV overflow"))?;
         let spec_checkpoint_bytes =
             u64::try_from(cpu_speculation.map_or(0, CpuSpeculation::checkpoint_bytes))?;
+        let mtp_kv_extra_bytes = if cpu_speculation.is_some_and(CpuSpeculation::is_mtp) {
+            u64::try_from(mtp_checkpoint_bytes(context_tokens)?)?
+        } else {
+            0
+        };
         let spec_recurrent_bytes = spec_checkpoint_bytes.min(live_recurrent_bytes);
         let spec_kv_bytes = spec_checkpoint_bytes.saturating_sub(spec_recurrent_bytes);
         let checkpoint_recurrent_bytes = slots_u64
@@ -733,6 +852,7 @@ impl SwiftExecutionMemoryLedger {
         let checkpoint_kv_bytes = slots_u64
             .checked_mul(live_kv_bytes)
             .and_then(|bytes| bytes.checked_add(spec_kv_bytes))
+            .and_then(|bytes| bytes.checked_add(mtp_kv_extra_bytes))
             .ok_or_else(|| invalid("Swift ledger checkpoint KV overflow"))?;
         let verification_logits_bytes = if let Some(speculation) = cpu_speculation {
             u64::try_from(speculation.verification_scratch_bytes())?
@@ -1577,9 +1697,15 @@ impl SwiftSession {
         let state_budget = selected_state_budget(context_tokens, kv_cache)?;
         let branch_budget =
             branch_checkpoint_charge(context_tokens, kv_cache, prompt_reuse, branch_checkpoints)?;
+        let mtp_reserve = if cpu_speculation.is_some_and(CpuSpeculation::is_mtp) {
+            mtp_checkpoint_bytes(context_tokens)?
+        } else {
+            0
+        };
         let checkpoint_budget = CHECKPOINT_MEMORY_BYTES
             .max(state_budget)
             .checked_add(cpu_speculation.map_or(0, CpuSpeculation::checkpoint_bytes))
+            .and_then(|bytes| bytes.checked_add(mtp_reserve))
             .and_then(|bytes| bytes.checked_add(branch_budget))
             .ok_or_else(|| invalid("Swift checkpoint reservation overflow"))?;
         let sampler = SwiftSampler::new(seed)?;
@@ -1745,6 +1871,7 @@ impl SwiftSession {
             }
         }
         if let Some(speculation) = cpu_speculation {
+            validate_mtp_speculation_supported(speculation, decoder.mtp_draft().is_some())?;
             decoder = decoder.with_tiled_verification(speculation.verification_scratch_bytes)?;
         }
         let runtime_checkpoints = if prompt_reuse == PromptReuse::Disabled {
@@ -1996,6 +2123,20 @@ impl SwiftSession {
     #[must_use]
     pub const fn supports_warm(&self) -> bool {
         self.runtime.limits().checkpoints > 0
+    }
+
+    /// Resolve the effective native MTP draft configuration for `prompt`, honoring
+    /// per-request `speculative.n_max` opt-out (`0`) or bounded draft cap (`1..=8`).
+    ///
+    /// # Errors
+    /// Rejects invalid speculative bounds above [`MAX_SPECULATIVE_DRAFT_TOKENS`].
+    pub fn effective_mtp_config(&self, prompt: &PreparedChat) -> Result<Option<MtpDraftConfig>> {
+        resolve_effective_mtp_config(
+            self.cpu_speculation,
+            prompt.speculative_max_draft,
+            prompt.sampler.top_logprobs.is_some(),
+            !prompt.media_chunks.is_empty(),
+        )
     }
 
     /// Resolve the effective suffix-drafting configuration for `prompt`, honoring
@@ -2759,7 +2900,33 @@ impl SwiftSession {
         let saved_sampler = self.sampler.clone();
         let outcome = (|| -> Result<(Completion, Option<SpeculativeStats>)> {
             self.configure_request_sampler(prompt)?;
-            if let Some(suffix_config) = suffix_config {
+            let mtp_config = self.effective_mtp_config(prompt)?;
+            if let Some(mtp_config) = mtp_config {
+                let consume = |token| {
+                    emit_decoded_token_rich(
+                        &self.vocabulary,
+                        display,
+                        output_bytes,
+                        token,
+                        None,
+                        emit,
+                    )
+                };
+                let (completion, stats) =
+                    run_runtime_turn(&mut self.runtime, prompt.tokens.len(), |rt| {
+                        rt.generate_mtp_speculative_until(
+                            &prompt.tokens,
+                            options,
+                            Prefill { block_tokens: 64 },
+                            mtp_config,
+                            cancellation,
+                            deadline,
+                            &mut self.sampler,
+                            consume,
+                        )
+                    })?;
+                Ok((completion, Some(stats)))
+            } else if let Some(suffix_config) = suffix_config {
                 let consume = |token| {
                     emit_decoded_token_rich(
                         &self.vocabulary,
@@ -2868,13 +3035,45 @@ fn validate_speculative_max_draft(max_draft: Option<usize>) -> Result<()> {
     Ok(())
 }
 
+fn validate_mtp_speculation_supported(
+    speculation: CpuSpeculation,
+    has_mtp_draft: bool,
+) -> Result<()> {
+    if speculation.is_mtp() && !has_mtp_draft {
+        return Err(invalid(
+            "MTP speculation requires blk.64 / nextn draft tensors in the model",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_effective_mtp_config(
+    cpu_speculation: Option<CpuSpeculation>,
+    speculative_max_draft: Option<usize>,
+    has_top_logprobs: bool,
+    has_media: bool,
+) -> Result<Option<MtpDraftConfig>> {
+    validate_speculative_max_draft(speculative_max_draft)?;
+    if has_top_logprobs || has_media {
+        return Ok(None);
+    }
+    match (cpu_speculation, speculative_max_draft) {
+        (Some(spec), Some(0)) if spec.is_mtp() => Ok(None),
+        (Some(spec), Some(n)) if spec.is_mtp() => {
+            Ok(Some(MtpDraftConfig::new(n.min(spec.tokens()))?))
+        }
+        (Some(spec), None) if spec.is_mtp() => Ok(Some(spec.mtp_config()?)),
+        _ => Ok(None),
+    }
+}
+
 fn resolve_effective_suffix_config(
     cpu_speculation: Option<CpuSpeculation>,
     speculative_max_draft: Option<usize>,
     has_top_logprobs: bool,
 ) -> Result<Option<SuffixDraftConfig>> {
     validate_speculative_max_draft(speculative_max_draft)?;
-    if has_top_logprobs {
+    if has_top_logprobs || cpu_speculation.is_some_and(CpuSpeculation::is_mtp) {
         return Ok(None);
     }
     match (cpu_speculation, speculative_max_draft) {
@@ -4399,6 +4598,86 @@ mod tests {
         assert!(
             super::resolve_effective_suffix_config(Some(session_spec), Some(9), false).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mtp_speculation_mode_charges_reserves_and_fails_closed_without_blk64() -> Result<()> {
+        let suffix = CpuSpeculation::new(4, 1024, 1024)?;
+        assert_eq!(suffix.mode(), super::CpuSpeculationMode::Suffix);
+        assert!(!suffix.is_mtp());
+
+        let mtp = CpuSpeculation::new_mtp(4, 1024, 1024)?;
+        assert_eq!(mtp.mode(), super::CpuSpeculationMode::Mtp);
+        assert!(mtp.is_mtp());
+
+        // Fail-closed rejection when blk.64 / nextn draft tensors are absent.
+        assert!(super::validate_mtp_speculation_supported(mtp, false).is_err());
+        super::validate_mtp_speculation_supported(mtp, true)?;
+        super::validate_mtp_speculation_supported(suffix, false)?;
+
+        // Mutual exclusion between MTP and suffix config resolution.
+        assert_eq!(
+            super::resolve_effective_suffix_config(Some(mtp), None, false)?,
+            None
+        );
+        assert_eq!(
+            super::resolve_effective_mtp_config(Some(suffix), None, false, false)?,
+            None
+        );
+        assert_eq!(
+            super::resolve_effective_mtp_config(Some(mtp), None, false, false)?
+                .map(|cfg| cfg.draft_max),
+            Some(4)
+        );
+        assert_eq!(
+            super::resolve_effective_mtp_config(Some(mtp), Some(2), false, false)?
+                .map(|cfg| cfg.draft_max),
+            Some(2)
+        );
+        assert_eq!(
+            super::resolve_effective_mtp_config(Some(mtp), Some(0), false, false)?,
+            None
+        );
+        assert_eq!(
+            super::resolve_effective_mtp_config(Some(mtp), Some(2), true, false)?,
+            None
+        );
+        assert_eq!(
+            super::resolve_effective_mtp_config(Some(mtp), Some(2), false, true)?,
+            None
+        );
+        assert!(super::resolve_effective_mtp_config(Some(mtp), Some(9), false, false).is_err());
+
+        // Memory admission charges exact MTP single-layer KV + pre-head scratch bytes.
+        let ctx = 4_352_usize;
+        let prefill = CpuPrefill::new(8, 1024)?;
+        let base_state = selected_state_budget(ctx, KvCachePolicy::F16)?;
+        let mtp_extra = super::mtp_checkpoint_bytes(ctx)?;
+        assert_eq!(mtp_extra, ctx * super::MTP_KV_TOKEN_MEMORY_BYTES);
+        assert_eq!(
+            super::mtp_pre_head_scratch_bytes(4, 5_120)?,
+            5 * 5_120 * size_of::<f32>() + 5 * size_of::<Vec<f32>>()
+        );
+        let under_spec = CpuSpeculation::new_mtp(4, 1_048_576, base_state)?;
+        assert!(
+            validate_execution_capacity_with_kv(
+                ctx,
+                u64::MAX,
+                Some(prefill),
+                Some(under_spec),
+                KvCachePolicy::F16,
+            )
+            .is_err()
+        );
+        let exact_spec = CpuSpeculation::new_mtp(4, 1_048_576, base_state + mtp_extra)?;
+        validate_execution_capacity_with_kv(
+            ctx,
+            u64::MAX,
+            Some(prefill),
+            Some(exact_spec),
+            KvCachePolicy::F16,
+        )?;
         Ok(())
     }
 

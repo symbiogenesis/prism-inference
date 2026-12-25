@@ -1444,6 +1444,155 @@ pub(in crate::kernels::prefill) fn dot_pq2_eight_rows<const TOKENS: usize>(
     Some(Ok(sums))
 }
 
+/// Evaluates 16 packed `PQ2` rows across `preparations` using K-tiled (`K_TILE = 16`)
+/// `I8MM`/`SDOT` prefill panels when available, falling back cleanly to 8-row helpers.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Ready for 16-row prefill dispatchers outside this module's owned files."
+    )
+)]
+pub(in crate::kernels::prefill) fn dot_pq2_sixteen_rows<const TOKENS: usize>(
+    rows: [&[u8]; 16],
+    preparations: &[crate::kernels::MatvecScratch],
+    pinned: bool,
+    decoded_blocks: &mut u64,
+) -> Option<crate::Result<[[f32; TOKENS]; 16]>> {
+    let block_count = rows[0].len() / 34;
+    let has_precomputed = block_count != 0
+        && rows.iter().all(|row| row.len() == block_count * 34)
+        && preparations
+            .iter()
+            .all(|scratch| scratch.pq2_consumption.len() >= block_count);
+    if has_precomputed
+        && !preparations.is_empty()
+        && preparations.len() <= TOKENS
+        && preparations.len() <= 64
+        && let Some(dotprod) = preparations.first()?.pq2_consumption.dotprod
+    {
+        let mut refs: [&[bonsai_neon_dot::Pq2Activation]; 64] = [&[]; 64];
+        for (slot, scratch) in refs.iter_mut().zip(preparations) {
+            *slot = &scratch.pq2_consumption[..block_count];
+        }
+        let mut panels = Vec::new();
+        let Some(prepared) =
+            dotprod.prepare_prefill_packing(&refs[..preparations.len()], &mut panels)
+        else {
+            return Some(Err(crate::invalid("nonfinite tensor or activation value")));
+        };
+        let result = if pinned {
+            prepared.dot_rows_16::<TOKENS, true>(rows)
+        } else {
+            prepared.dot_rows_16::<TOKENS, false>(rows)
+        };
+        let Some(values) = result else {
+            return Some(Err(crate::invalid("nonfinite tensor or activation value")));
+        };
+        let block_count_u64 = u64::try_from(block_count).ok()?;
+        *decoded_blocks = decoded_blocks.saturating_add(block_count_u64.saturating_mul(16));
+        return Some(Ok(values));
+    }
+    let lo = match dot_pq2_eight_rows::<TOKENS>(
+        std::array::from_fn(|r| rows[r]),
+        preparations,
+        pinned,
+        decoded_blocks,
+    )? {
+        Ok(values) => values,
+        Err(err) => return Some(Err(err)),
+    };
+    let hi = match dot_pq2_eight_rows::<TOKENS>(
+        std::array::from_fn(|r| rows[8 + r]),
+        preparations,
+        pinned,
+        decoded_blocks,
+    )? {
+        Ok(values) => values,
+        Err(err) => return Some(Err(err)),
+    };
+    Some(Ok(std::array::from_fn(|r| {
+        if r < 8 { lo[r] } else { hi[r - 8] }
+    })))
+}
+
+/// Evaluates 16 packed `PTQ1_0` rows across `preparations` using K-tiled (`K_TILE = 16`)
+/// `I8MM`/`SDOT` prefill panels when available, falling back cleanly to 8-row helpers.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Ready for 16-row prefill dispatchers outside this module's owned files."
+    )
+)]
+pub(in crate::kernels::prefill) fn dot_ptq1_sixteen_rows<const TOKENS: usize>(
+    rows: [&[u8]; 16],
+    preparations: &[crate::kernels::MatvecScratch],
+    pinned: bool,
+    decoded_blocks: &mut u64,
+) -> Option<crate::Result<[[f32; TOKENS]; 16]>> {
+    let block_count = rows[0].len() / 28;
+    let group_count = block_count.checked_mul(4)?;
+    if block_count != 0
+        && !preparations.is_empty()
+        && preparations.len() <= TOKENS
+        && preparations.len() <= 64
+        && rows.iter().all(|row| row.len() == block_count * 28)
+        && preparations
+            .iter()
+            .all(|scratch| scratch.q8.len() >= group_count)
+        && let Some(dotprod) = bonsai_neon_dot::Ptq1Dotprod::detect()
+    {
+        let mut refs: [&[crate::kernels::Q8Block]; 64] = [&[]; 64];
+        for (slot, scratch) in refs.iter_mut().zip(preparations) {
+            *slot = &scratch.q8[..group_count];
+        }
+        let mut panels = Vec::new();
+        let prepared = if pinned {
+            dotprod.prepare_prefill_packing(&refs[..preparations.len()], &mut panels)
+        } else {
+            dotprod.prepare_prefill(&refs[..preparations.len()], None)
+        };
+        let Some(prepared) = prepared else {
+            return Some(Err(crate::invalid("nonfinite tensor or activation value")));
+        };
+        let result = if pinned {
+            prepared.dot_rows_16::<TOKENS, true>(rows)
+        } else {
+            prepared.dot_rows_16::<TOKENS, false>(rows)
+        };
+        let Some(values) = result else {
+            return Some(Err(crate::invalid("nonfinite tensor or activation value")));
+        };
+        let block_count_u64 = u64::try_from(block_count).ok()?;
+        *decoded_blocks = decoded_blocks.saturating_add(block_count_u64.saturating_mul(16));
+        return Some(Ok(values));
+    }
+    let lo = match dot_q8_eight_rows::<TOKENS>(
+        std::array::from_fn(|r| rows[r]),
+        preparations,
+        true,
+        pinned,
+        decoded_blocks,
+    )? {
+        Ok(values) => values,
+        Err(err) => return Some(Err(err)),
+    };
+    let hi = match dot_q8_eight_rows::<TOKENS>(
+        std::array::from_fn(|r| rows[8 + r]),
+        preparations,
+        true,
+        pinned,
+        decoded_blocks,
+    )? {
+        Ok(values) => values,
+        Err(err) => return Some(Err(err)),
+    };
+    Some(Ok(std::array::from_fn(|r| {
+        if r < 8 { lo[r] } else { hi[r - 8] }
+    })))
+}
+
 #[expect(
     clippy::suboptimal_flops,
     clippy::too_many_lines,
@@ -3311,6 +3460,136 @@ mod tests {
             .ok_or_else(|| crate::invalid("missing neon prefill ptq1 8-row kernel"))?
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies 16-row PQ2 and PTQ1 prefill 0-ULP parity across 6 token shapes and both modes."
+    )]
+    fn prefill_pq2_and_ptq1_sixteen_rows_match_eight_row_tails_zero_ulp() -> Result<()> {
+        let pq2_cols = 512_usize;
+        let pq2_blocks = pq2_cols / 128;
+        let pq2_row_bytes = pq2_blocks * 34;
+        let (pq2_8, pq2_inputs) = build_pq2_test_fixture(pq2_cols, 32)?;
+        let mut pq2_16_data = pq2_8.data.to_vec();
+        pq2_16_data.extend_from_slice(&pq2_8.data);
+        let pq2_rows16: [&[u8]; 16] =
+            std::array::from_fn(|r| &pq2_16_data[r * pq2_row_bytes..(r + 1) * pq2_row_bytes]);
+        let pq2_lo: [&[u8]; 8] = std::array::from_fn(|r| pq2_rows16[r]);
+        let pq2_hi: [&[u8]; 8] = std::array::from_fn(|r| pq2_rows16[8 + r]);
+
+        for pinned in [false, true] {
+            let mut preps = Vec::with_capacity(32);
+            for input in &pq2_inputs {
+                let mut s = if pinned {
+                    MatvecScratch::with_pinned_backend(MatvecBackend::ExperimentalNeon)
+                } else {
+                    MatvecScratch::with_backend(MatvecBackend::ExperimentalNeon)
+                };
+                let _ = s.prepare(&pq2_8, input)?;
+                preps.push(s);
+            }
+            for count in [2_usize, 4, 8, 9, 16, 32] {
+                let mut d16 = 0_u64;
+                let mut d8 = 0_u64;
+                let got = super::dot_pq2_sixteen_rows::<32>(
+                    pq2_rows16,
+                    &preps[..count],
+                    pinned,
+                    &mut d16,
+                )
+                .ok_or_else(|| crate::invalid("missing neon prefill pq2 16-row kernel"))??;
+                let lo = super::dot_pq2_eight_rows::<32>(
+                    pq2_lo,
+                    &preps[..count],
+                    pinned,
+                    &mut d8,
+                )
+                .ok_or_else(|| crate::invalid("missing neon prefill pq2 lo kernel"))??;
+                let hi = super::dot_pq2_eight_rows::<32>(
+                    pq2_hi,
+                    &preps[..count],
+                    pinned,
+                    &mut d8,
+                )
+                .ok_or_else(|| crate::invalid("missing neon prefill pq2 hi kernel"))??;
+                assert_eq!(d16, d8);
+                for r in 0..8 {
+                    assert_eq!(
+                        got[r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        lo[r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    );
+                    assert_eq!(
+                        got[8 + r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        hi[r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    );
+                }
+            }
+        }
+
+        let ptq1_cols = 384_usize;
+        let ptq1_blocks = ptq1_cols / 128;
+        let ptq1_row_bytes = ptq1_blocks * 28;
+        let (ptq1_8, ptq1_inputs) = sample_ptq1_eight_row_tensor(ptq1_cols, 32)?;
+        let mut ptq1_16_data = ptq1_8.data.to_vec();
+        ptq1_16_data.extend_from_slice(&ptq1_8.data);
+        let ptq1_rows16: [&[u8]; 16] =
+            std::array::from_fn(|r| &ptq1_16_data[r * ptq1_row_bytes..(r + 1) * ptq1_row_bytes]);
+        let ptq1_lo: [&[u8]; 8] = std::array::from_fn(|r| ptq1_rows16[r]);
+        let ptq1_hi: [&[u8]; 8] = std::array::from_fn(|r| ptq1_rows16[8 + r]);
+
+        for pinned in [false, true] {
+            let mut preps = Vec::with_capacity(32);
+            for input in &ptq1_inputs {
+                let mut s = if pinned {
+                    MatvecScratch::with_pinned_backend(MatvecBackend::ExperimentalNeon)
+                } else {
+                    MatvecScratch::with_backend(MatvecBackend::ExperimentalNeon)
+                };
+                let _ = s.prepare(&ptq1_8, input)?;
+                preps.push(s);
+            }
+            for count in [2_usize, 4, 8, 9, 16, 32] {
+                let mut d16 = 0_u64;
+                let mut d8 = 0_u64;
+                let got = super::dot_ptq1_sixteen_rows::<32>(
+                    ptq1_rows16,
+                    &preps[..count],
+                    pinned,
+                    &mut d16,
+                )
+                .ok_or_else(|| crate::invalid("missing neon prefill ptq1 16-row kernel"))??;
+                let lo = super::dot_q8_eight_rows::<32>(
+                    ptq1_lo,
+                    &preps[..count],
+                    true,
+                    pinned,
+                    &mut d8,
+                )
+                .ok_or_else(|| crate::invalid("missing neon prefill ptq1 lo kernel"))??;
+                let hi = super::dot_q8_eight_rows::<32>(
+                    ptq1_hi,
+                    &preps[..count],
+                    true,
+                    pinned,
+                    &mut d8,
+                )
+                .ok_or_else(|| crate::invalid("missing neon prefill ptq1 hi kernel"))??;
+                assert_eq!(d16, d8);
+                for r in 0..8 {
+                    assert_eq!(
+                        got[r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        lo[r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    );
+                    assert_eq!(
+                        got[8 + r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        hi[r][..count].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }

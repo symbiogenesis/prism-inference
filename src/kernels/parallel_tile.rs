@@ -10,7 +10,7 @@ use super::{
 };
 
 #[cfg(feature = "parallel-rows")]
-const PREFILL_ROW_ALIGN: usize = 8;
+const PREFILL_ROW_ALIGN: usize = 16;
 
 #[cfg(feature = "parallel-rows")]
 const fn tile_chunk_rows<const BATCHED: bool>(rows: usize, workers: usize, tokens: usize) -> usize {
@@ -20,11 +20,13 @@ const fn tile_chunk_rows<const BATCHED: bool>(rows: usize, workers: usize, token
         DECODE_CHUNK_WORK_FACTOR
     };
     let chunk = aligned_chunk_rows_with_factor(rows, workers, PREFILL_ROW_ALIGN, work_factor);
-    // With fewer than eight rows per worker the general scheduler divides
-    // complete SIMD tiles into small tails. Keep the native eight-row route
-    // reachable and let the pool use only as many workers as there are tiles.
+    // With fewer than 16 rows per worker the general scheduler divides
+    // complete SIMD tiles into small tails. Keep the native 16-row (or 8-row)
+    // route reachable and let the pool use only as many workers as there are tiles.
     if BATCHED && rows >= PREFILL_ROW_ALIGN && chunk < PREFILL_ROW_ALIGN {
         PREFILL_ROW_ALIGN
+    } else if BATCHED && rows >= 8 && chunk < 8 {
+        8
     } else {
         chunk
     }
@@ -192,6 +194,85 @@ fn fill_tile_task<const TOKENS: usize>(
         } else {
             // Replay in row order to recover the first error and count only
             // completed single rows, including after a failed SIMD attempt.
+            task.decoded_blocks = before_blocks;
+            if !task.fill_single_rows(chunk, row_bytes, tokens, row, cancelled, dot) {
+                return;
+            }
+        }
+        row += 8;
+    }
+    let mut chunks4 = chunks8.remainder().chunks_exact(row_bytes * 4);
+    if let Some(chunk) = chunks4.next() {
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let rows4 = std::array::from_fn(|idx| &chunk[idx * row_bytes..(idx + 1) * row_bytes]);
+        let before_blocks = task.decoded_blocks;
+        if let Ok(out4) = dot_four(rows4, &mut task.decoded_blocks) {
+            task.store_rows(tokens, row, &out4);
+        } else {
+            task.decoded_blocks = before_blocks;
+            if !task.fill_single_rows(chunk, row_bytes, tokens, row, cancelled, dot) {
+                return;
+            }
+        }
+        row += 4;
+    }
+    if !chunks4.remainder().is_empty() {
+        task.fill_single_rows(chunks4.remainder(), row_bytes, tokens, row, cancelled, dot);
+    }
+}
+
+#[cfg(feature = "parallel-rows")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Share checked token and row extents across 16/8/4/1-row prefill tile kernels."
+)]
+fn fill_tile_task_16<const TOKENS: usize>(
+    task: &mut Task<'_, TOKENS>,
+    bytes: &[u8],
+    row_bytes: usize,
+    tokens: usize,
+    cancelled: &std::sync::atomic::AtomicBool,
+    dot_sixteen: &(impl Fn([&[u8]; 16], &mut u64) -> Result<[[f32; TOKENS]; 16]> + Sync + ?Sized),
+    dot_eight: &(impl Fn([&[u8]; 8], &mut u64) -> Result<[[f32; TOKENS]; 8]> + Sync + ?Sized),
+    dot_four: &(impl Fn([&[u8]; 4], &mut u64) -> Result<[[f32; TOKENS]; 4]> + Sync + ?Sized),
+    dot: &(impl Fn(&[u8], &mut u64) -> Result<[f32; TOKENS]> + Sync + ?Sized),
+) {
+    use std::sync::atomic::Ordering;
+
+    let mut row = 0;
+    let mut chunks16 = bytes.chunks_exact(row_bytes * 16);
+    for chunk in chunks16.by_ref() {
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let rows16 = std::array::from_fn(|idx| &chunk[idx * row_bytes..(idx + 1) * row_bytes]);
+        let before_blocks = task.decoded_blocks;
+        if let Ok(out16) = dot_sixteen(rows16, &mut task.decoded_blocks) {
+            task.store_rows(tokens, row, &out16);
+        } else {
+            task.decoded_blocks = before_blocks;
+            if !task.fill_single_rows(chunk, row_bytes, tokens, row, cancelled, dot) {
+                return;
+            }
+        }
+        row += 16;
+    }
+    let rest = chunks16.remainder();
+    if rest.is_empty() {
+        return;
+    }
+    let mut chunks8 = rest.chunks_exact(row_bytes * 8);
+    if let Some(chunk) = chunks8.next() {
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let rows8 = std::array::from_fn(|idx| &chunk[idx * row_bytes..(idx + 1) * row_bytes]);
+        let before_blocks = task.decoded_blocks;
+        if let Ok(out8) = dot_eight(rows8, &mut task.decoded_blocks) {
+            task.store_rows(tokens, row, &out8);
+        } else {
             task.decoded_blocks = before_blocks;
             if !task.fill_single_rows(chunk, row_bytes, tokens, row, cancelled, dot) {
                 return;
@@ -421,6 +502,179 @@ impl RowParallelism {
             } else {
                 *decoded_blocks = before_blocks;
                 for single in [r0, r1, r2, r3] {
+                    let values = dot(single, decoded_blocks)?;
+                    for (output, value) in outputs.iter_mut().zip(values) {
+                        output.push(value);
+                    }
+                }
+            }
+        }
+        for row in chunks4.remainder().chunks_exact(row_bytes) {
+            check()?;
+            let values = dot(row, decoded_blocks)?;
+            for (output, value) in outputs.iter_mut().zip(values) {
+                output.push(value);
+            }
+        }
+        check()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "Keep 16-row prefill tile batching, 8/4/1 tails, joined cancellation, and row-order replay together."
+    )]
+    #[cfg_attr(
+        not(all(test, feature = "parallel-rows")),
+        expect(
+            dead_code,
+            reason = "Ready for 16-row prefill dispatchers outside this module's owned files."
+        )
+    )]
+    pub(in crate::kernels) fn fill_tile_sixteen_rows<const TOKENS: usize>(
+        &self,
+        data: &[u8],
+        row_bytes: usize,
+        outputs: &mut [Vec<f32>],
+        decoded_blocks: &mut u64,
+        check: &(impl Fn() -> Result<()> + ?Sized),
+        dot_sixteen: impl Fn([&[u8]; 16], &mut u64) -> Result<[[f32; TOKENS]; 16]> + Sync,
+        dot_eight: impl Fn([&[u8]; 8], &mut u64) -> Result<[[f32; TOKENS]; 8]> + Sync,
+        dot_four: impl Fn([&[u8]; 4], &mut u64) -> Result<[[f32; TOKENS]; 4]> + Sync,
+        dot: impl Fn(&[u8], &mut u64) -> Result<[f32; TOKENS]> + Sync,
+    ) -> Result<()> {
+        let erased = || check();
+        let check: &dyn Fn() -> Result<()> = &erased;
+        if outputs.is_empty()
+            || outputs.len() > TOKENS
+            || row_bytes == 0
+            || !data.len().is_multiple_of(row_bytes)
+        {
+            return Err(invalid("invalid tile row geometry"));
+        }
+        let rows = data.len() / row_bytes;
+        #[cfg(not(feature = "parallel-rows"))]
+        if self.uses_pool(rows) {
+            return Err(invalid("multiple row workers require parallel-rows"));
+        }
+        #[cfg(feature = "parallel-rows")]
+        if let Some(pool) = &self.pool
+            && self.uses_pool(rows)
+        {
+            let tokens = outputs.len();
+            return dispatch_tile_chunks::<TOKENS, true>(
+                pool,
+                self.workers(),
+                rows,
+                row_bytes,
+                outputs,
+                decoded_blocks,
+                check,
+                |start, task, cancelled| {
+                    let bytes = &data[start..start + task.outputs[0].len() * row_bytes];
+                    fill_tile_task_16(
+                        task,
+                        bytes,
+                        row_bytes,
+                        tokens,
+                        cancelled,
+                        &dot_sixteen,
+                        &dot_eight,
+                        &dot_four,
+                        &dot,
+                    );
+                },
+            );
+        }
+        for output in outputs.iter_mut() {
+            output.clear();
+        }
+        let mut chunks16 = data.chunks_exact(row_bytes * 16);
+        for chunk in chunks16.by_ref() {
+            let rows16: [&[u8]; 16] =
+                std::array::from_fn(|idx| &chunk[idx * row_bytes..(idx + 1) * row_bytes]);
+            let before_blocks = *decoded_blocks;
+            for completed in 0..16 {
+                if let Err(error) = check() {
+                    for single in &rows16[..completed] {
+                        let values = dot(single, decoded_blocks)?;
+                        for (output, value) in outputs.iter_mut().zip(values) {
+                            output.push(value);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+            if let Ok(out16) = dot_sixteen(rows16, decoded_blocks) {
+                for (tok, output) in outputs.iter_mut().enumerate() {
+                    let group: [f32; 16] = std::array::from_fn(|r| out16[r][tok]);
+                    output.extend_from_slice(&group);
+                }
+            } else {
+                *decoded_blocks = before_blocks;
+                for single in rows16 {
+                    let values = dot(single, decoded_blocks)?;
+                    for (output, value) in outputs.iter_mut().zip(values) {
+                        output.push(value);
+                    }
+                }
+            }
+        }
+        let mut chunks8 = chunks16.remainder().chunks_exact(row_bytes * 8);
+        if let Some(chunk) = chunks8.next() {
+            let rows8: [&[u8]; 8] =
+                std::array::from_fn(|idx| &chunk[idx * row_bytes..(idx + 1) * row_bytes]);
+            let before_blocks = *decoded_blocks;
+            for completed in 0..8 {
+                if let Err(error) = check() {
+                    for single in &rows8[..completed] {
+                        let values = dot(single, decoded_blocks)?;
+                        for (output, value) in outputs.iter_mut().zip(values) {
+                            output.push(value);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+            if let Ok(out8) = dot_eight(rows8, decoded_blocks) {
+                for (tok, output) in outputs.iter_mut().enumerate() {
+                    let group: [f32; 8] = std::array::from_fn(|r| out8[r][tok]);
+                    output.extend_from_slice(&group);
+                }
+            } else {
+                *decoded_blocks = before_blocks;
+                for single in rows8 {
+                    let values = dot(single, decoded_blocks)?;
+                    for (output, value) in outputs.iter_mut().zip(values) {
+                        output.push(value);
+                    }
+                }
+            }
+        }
+        let mut chunks4 = chunks8.remainder().chunks_exact(row_bytes * 4);
+        if let Some(chunk) = chunks4.next() {
+            let rows4: [&[u8]; 4] =
+                std::array::from_fn(|idx| &chunk[idx * row_bytes..(idx + 1) * row_bytes]);
+            let before_blocks = *decoded_blocks;
+            for completed in 0..4 {
+                if let Err(error) = check() {
+                    for single in &rows4[..completed] {
+                        let values = dot(single, decoded_blocks)?;
+                        for (output, value) in outputs.iter_mut().zip(values) {
+                            output.push(value);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+            if let Ok(out4) = dot_four(rows4, decoded_blocks) {
+                for (tok, output) in outputs.iter_mut().enumerate() {
+                    let group: [f32; 4] = std::array::from_fn(|r| out4[r][tok]);
+                    output.extend_from_slice(&group);
+                }
+            } else {
+                *decoded_blocks = before_blocks;
+                for single in rows4 {
                     let values = dot(single, decoded_blocks)?;
                     for (output, value) in outputs.iter_mut().zip(values) {
                         output.push(value);
@@ -826,6 +1080,84 @@ mod tests {
                 )
                 .map_err(|e| e.to_string());
             assert_eq!(s_err, p_err);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_tiles_sixteen_rows_match_serial_and_tails_zero_ulp() -> Result<()> {
+        let serial = RowParallelism::default();
+        let parallel = RowParallelism::new(4)?;
+        for rows in [1_usize, 7, 15, 16, 19, 28, 31, 64, 143] {
+            let data: Vec<u8> = (0..rows)
+                .map(|r| u8::try_from((r * 11 + 5) % 251).unwrap_or(0))
+                .collect();
+            for tokens in [2_usize, 4, 8, 9, 16, 32] {
+                let mut serial_out: Vec<Vec<f32>> =
+                    (0..tokens).map(|_| Vec::with_capacity(rows)).collect();
+                let mut parallel_out: Vec<Vec<f32>> =
+                    (0..tokens).map(|_| Vec::with_capacity(rows)).collect();
+                let mut sb = 0;
+                let mut pb = 0;
+                let dot16 = |rows16: [&[u8]; 16], blocks: &mut u64| -> Result<[[f32; 32]; 16]> {
+                    *blocks += 16;
+                    Ok(std::array::from_fn(|r| {
+                        let base = f32::from(rows16[r][0]);
+                        std::array::from_fn(|t| base * f32::from(u8::try_from(t + 1).unwrap_or(1)))
+                    }))
+                };
+                let dot8 = |rows8: [&[u8]; 8], blocks: &mut u64| -> Result<[[f32; 32]; 8]> {
+                    *blocks += 8;
+                    Ok(std::array::from_fn(|r| {
+                        let base = f32::from(rows8[r][0]);
+                        std::array::from_fn(|t| base * f32::from(u8::try_from(t + 1).unwrap_or(1)))
+                    }))
+                };
+                let dot4 = |rows4: [&[u8]; 4], blocks: &mut u64| -> Result<[[f32; 32]; 4]> {
+                    *blocks += 4;
+                    Ok(std::array::from_fn(|r| {
+                        let base = f32::from(rows4[r][0]);
+                        std::array::from_fn(|t| base * f32::from(u8::try_from(t + 1).unwrap_or(1)))
+                    }))
+                };
+                let dot1 = |row: &[u8], blocks: &mut u64| -> Result<[f32; 32]> {
+                    *blocks += 1;
+                    let base = f32::from(row[0]);
+                    Ok(std::array::from_fn(|t| {
+                        base * f32::from(u8::try_from(t + 1).unwrap_or(1))
+                    }))
+                };
+                serial.fill_tile_sixteen_rows::<32>(
+                    &data,
+                    1,
+                    &mut serial_out,
+                    &mut sb,
+                    &|| Ok(()),
+                    dot16,
+                    dot8,
+                    dot4,
+                    dot1,
+                )?;
+                parallel.fill_tile_sixteen_rows::<32>(
+                    &data,
+                    1,
+                    &mut parallel_out,
+                    &mut pb,
+                    &|| Ok(()),
+                    dot16,
+                    dot8,
+                    dot4,
+                    dot1,
+                )?;
+                assert_eq!(sb, u64::try_from(rows)?);
+                assert_eq!(pb, sb);
+                for (s, p) in serial_out.iter().zip(&parallel_out) {
+                    assert_eq!(
+                        s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        p.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    );
+                }
+            }
         }
         Ok(())
     }

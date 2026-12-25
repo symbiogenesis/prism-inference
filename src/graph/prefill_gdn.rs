@@ -408,14 +408,286 @@ fn collect_eight_row_state_dots(
     target_env = "msvc",
     target_feature = "neon"
 ))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Matches the scalar 8-row triangular WY helper contract without altering buffer ownership."
-)]
-fn try_chunkwise_eight_rows_neon(
-    arithmetic: Arithmetic,
-    dot_states: Option<&[&[f32]; 8]>,
+fn dot_two_rows_three_vectors_and_stage<const BLOCKS: usize>(
+    neon: fearless_simd::Neon,
+    states: [&[f32]; 2],
+    staged: &mut [[[fearless_simd::f32x4<fearless_simd::Neon>; 4]; BLOCKS]; 2],
+    vectors: [&[f32]; 3],
+) -> [[f32; 3]; 2] {
+    use fearless_simd::{f32x4, prelude::*};
+
+    let [left, right] = states.map(|row| row.as_chunks::<16>().0);
+    let [a, b, c] = vectors.map(|row| row.as_chunks::<16>().0);
+    let mut sums = [[[f32x4::splat(neon, 0.0); 4]; 3]; 2];
+    for (blk, ((((left_blk, right_blk), a_blk), b_blk), c_blk)) in left
+        .iter()
+        .zip(right)
+        .zip(a)
+        .zip(b)
+        .zip(c)
+        .enumerate()
+    {
+        for lane in 0..4 {
+            let start = lane * 4;
+            let end = start + 4;
+            let l_vec = f32x4::from_slice(neon, &left_blk[start..end]);
+            let r_vec = f32x4::from_slice(neon, &right_blk[start..end]);
+            staged[0][blk][lane] = l_vec;
+            staged[1][blk][lane] = r_vec;
+            let va = f32x4::from_slice(neon, &a_blk[start..end]);
+            let vb = f32x4::from_slice(neon, &b_blk[start..end]);
+            let vc = f32x4::from_slice(neon, &c_blk[start..end]);
+            sums[0][0][lane] = l_vec.mul_add_precise(va, sums[0][0][lane]);
+            sums[1][0][lane] = r_vec.mul_add_precise(va, sums[1][0][lane]);
+            sums[0][1][lane] = l_vec.mul_add_precise(vb, sums[0][1][lane]);
+            sums[1][1][lane] = r_vec.mul_add_precise(vb, sums[1][1][lane]);
+            sums[0][2][lane] = l_vec.mul_add_precise(vc, sums[0][2][lane]);
+            sums[1][2][lane] = r_vec.mul_add_precise(vc, sums[1][2][lane]);
+        }
+    }
+    sums.map(|row| row.map(|[p, q, r, s]| ((p + r) + (q + s)).reduce_sum()))
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+fn dot_two_rows_three_vectors_from_staged<const BLOCKS: usize>(
+    neon: fearless_simd::Neon,
+    staged: &[[[fearless_simd::f32x4<fearless_simd::Neon>; 4]; BLOCKS]; 2],
+    vectors: [&[f32]; 3],
+    blocks: usize,
+) -> [[f32; 3]; 2] {
+    use fearless_simd::{f32x4, prelude::*};
+
+    let [a, b, c] = vectors.map(|row| row.as_chunks::<16>().0);
+    let mut sums = [[[f32x4::splat(neon, 0.0); 4]; 3]; 2];
+    for (blk, ((a_blk, b_blk), c_blk)) in a.iter().zip(b).zip(c).enumerate().take(blocks) {
+        let s0 = &staged[0][blk];
+        let s1 = &staged[1][blk];
+        for lane in 0..4 {
+            let start = lane * 4;
+            let end = start + 4;
+            let l_vec = s0[lane];
+            let r_vec = s1[lane];
+            let va = f32x4::from_slice(neon, &a_blk[start..end]);
+            let vb = f32x4::from_slice(neon, &b_blk[start..end]);
+            let vc = f32x4::from_slice(neon, &c_blk[start..end]);
+            sums[0][0][lane] = l_vec.mul_add_precise(va, sums[0][0][lane]);
+            sums[1][0][lane] = r_vec.mul_add_precise(va, sums[1][0][lane]);
+            sums[0][1][lane] = l_vec.mul_add_precise(vb, sums[0][1][lane]);
+            sums[1][1][lane] = r_vec.mul_add_precise(vb, sums[1][1][lane]);
+            sums[0][2][lane] = l_vec.mul_add_precise(vc, sums[0][2][lane]);
+            sums[1][2][lane] = r_vec.mul_add_precise(vc, sums[1][2][lane]);
+        }
+    }
+    sums.map(|row| row.map(|[p, q, r, s]| ((p + r) + (q + s)).reduce_sum()))
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+fn dot_pair_two_rows_and_stage<const BLOCKS: usize>(
+    neon: fearless_simd::Neon,
+    states: [&[f32]; 2],
+    staged: &mut [[[fearless_simd::f32x4<fearless_simd::Neon>; 4]; BLOCKS]; 2],
+    first: &[f32],
+    second: &[f32],
+) -> [(f32, f32); 2] {
+    use fearless_simd::{f32x4, prelude::*};
+
+    let [st0, st1] = states.map(|row| row.as_chunks::<16>().0);
+    let first_blks = first.as_chunks::<16>().0;
+    let second_blks = second.as_chunks::<16>().0;
+    let mut f = [[f32x4::splat(neon, 0.0); 4]; 2];
+    let mut s = [[f32x4::splat(neon, 0.0); 4]; 2];
+    for (blk, (((f_blk, s_blk), st0_blk), st1_blk)) in first_blks
+        .iter()
+        .zip(second_blks)
+        .zip(st0)
+        .zip(st1)
+        .enumerate()
+    {
+        for lane in 0..4 {
+            let start = lane * 4;
+            let end = start + 4;
+            let v0 = f32x4::from_slice(neon, &st0_blk[start..end]);
+            let v1 = f32x4::from_slice(neon, &st1_blk[start..end]);
+            staged[0][blk][lane] = v0;
+            staged[1][blk][lane] = v1;
+            let k = f32x4::from_slice(neon, &f_blk[start..end]);
+            let q = f32x4::from_slice(neon, &s_blk[start..end]);
+            f[0][lane] = v0.mul_add_precise(k, f[0][lane]);
+            s[0][lane] = v0.mul_add_precise(q, s[0][lane]);
+            f[1][lane] = v1.mul_add_precise(k, f[1][lane]);
+            s[1][lane] = v1.mul_add_precise(q, s[1][lane]);
+        }
+    }
+    std::array::from_fn(|r| {
+        (
+            ((f[r][0] + f[r][2]) + (f[r][1] + f[r][3])).reduce_sum(),
+            ((s[r][0] + s[r][2]) + (s[r][1] + s[r][3])).reduce_sum(),
+        )
+    })
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+fn dot_pair_two_rows_from_staged<const BLOCKS: usize>(
+    neon: fearless_simd::Neon,
+    staged: &[[[fearless_simd::f32x4<fearless_simd::Neon>; 4]; BLOCKS]; 2],
+    first: &[f32],
+    second: &[f32],
+    blocks: usize,
+) -> [(f32, f32); 2] {
+    use fearless_simd::{f32x4, prelude::*};
+
+    let first_blks = first.as_chunks::<16>().0;
+    let second_blks = second.as_chunks::<16>().0;
+    let mut f = [[f32x4::splat(neon, 0.0); 4]; 2];
+    let mut s = [[f32x4::splat(neon, 0.0); 4]; 2];
+    for (blk, (f_blk, s_blk)) in first_blks.iter().zip(second_blks).enumerate().take(blocks) {
+        let s0 = &staged[0][blk];
+        let s1 = &staged[1][blk];
+        for lane in 0..4 {
+            let start = lane * 4;
+            let end = start + 4;
+            let v0 = s0[lane];
+            let v1 = s1[lane];
+            let k = f32x4::from_slice(neon, &f_blk[start..end]);
+            let q = f32x4::from_slice(neon, &s_blk[start..end]);
+            f[0][lane] = v0.mul_add_precise(k, f[0][lane]);
+            s[0][lane] = v0.mul_add_precise(q, s[0][lane]);
+            f[1][lane] = v1.mul_add_precise(k, f[1][lane]);
+            s[1][lane] = v1.mul_add_precise(q, s[1][lane]);
+        }
+    }
+    std::array::from_fn(|r| {
+        (
+            ((f[r][0] + f[r][2]) + (f[r][1] + f[r][3])).reduce_sum(),
+            ((s[r][0] + s[r][2]) + (s[r][1] + s[r][3])).reduce_sum(),
+        )
+    })
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+fn collect_eight_row_state_dots_and_stage<const BLOCKS: usize>(
+    neon: fearless_simd::Neon,
+    states: [&[f32]; 8],
     inputs: &[ChunkTokenInput<'_>],
+    staged: &mut [[[fearless_simd::f32x4<fearless_simd::Neon>; 4]; BLOCKS]; 8],
+    key_dots: &mut [[f32; 8]; 32],
+    query_dots: &mut [[f32; 8]; 32],
+) -> Result<()> {
+    let blocks = states[0].len() / 16;
+    let count = inputs.len();
+    let (triples, remainder) = inputs.as_chunks::<3>();
+    for (pair, (&rows, pair_staged)) in states
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(staged.as_chunks_mut::<2>().0)
+        .enumerate()
+    {
+        let mut is_staged = false;
+        for (chunk_idx, triple) in triples.iter().enumerate() {
+            let base = chunk_idx * 3;
+            let [t0, t1, t2] = *triple;
+            let first = if is_staged {
+                dot_two_rows_three_vectors_from_staged(
+                    neon,
+                    pair_staged,
+                    [t0.key, t0.query, t1.key],
+                    blocks,
+                )
+            } else {
+                is_staged = true;
+                dot_two_rows_three_vectors_and_stage(
+                    neon,
+                    rows,
+                    pair_staged,
+                    [t0.key, t0.query, t1.key],
+                )
+            };
+            let second = dot_two_rows_three_vectors_from_staged(
+                neon,
+                pair_staged,
+                [t1.query, t2.key, t2.query],
+                blocks,
+            );
+            for (offset, ([key0, query0, key1], [query1, key2, query2])) in
+                first.into_iter().zip(second).enumerate()
+            {
+                let row = pair * 2 + offset;
+                key_dots[base][row] = key0;
+                query_dots[base][row] = query0;
+                key_dots[base + 1][row] = key1;
+                query_dots[base + 1][row] = query1;
+                key_dots[base + 2][row] = key2;
+                query_dots[base + 2][row] = query2;
+            }
+        }
+        let rem_base = triples.len() * 3;
+        for (offset, input) in remainder.iter().enumerate() {
+            let token = rem_base + offset;
+            let pairs = if is_staged {
+                dot_pair_two_rows_from_staged(neon, pair_staged, input.key, input.query, blocks)
+            } else {
+                is_staged = true;
+                dot_pair_two_rows_and_stage(neon, rows, pair_staged, input.key, input.query)
+            };
+            for (row_off, (k_val, q_val)) in pairs.into_iter().enumerate() {
+                let row = pair * 2 + row_off;
+                key_dots[token][row] = k_val;
+                query_dots[token][row] = q_val;
+            }
+        }
+    }
+    for (k_row, q_row) in key_dots[..count].iter().zip(&query_dots[..count]) {
+        for (&k_val, &q_val) in k_row.iter().zip(q_row) {
+            if !k_val.is_finite() || !q_val.is_finite() {
+                return Err(invalid("nonfinite value in pinned GDN dot"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[expect(
+    clippy::suboptimal_flops,
+    clippy::too_many_arguments,
+    reason = "Vectorized strictly-lower-triangular wy-f32 solve keeps exact separate FP32 mul/add rounding."
+)]
+fn wy_solve_eight_rows_neon(
+    neon: fearless_simd::Neon,
+    inputs: &[ChunkTokenInput<'_>],
+    key_dots: &[[f32; 8]; 32],
+    query_dots: &[[f32; 8]; 32],
     cumulative: &[f32; 32],
     cross_key: &[[f32; 32]; 32],
     cross_query: &[[f32; 32]; 32],
@@ -425,23 +697,14 @@ fn try_chunkwise_eight_rows_neon(
     scale: f32,
     output: &mut [f32],
     scaled_deltas: &mut [[f32; 8]; 32],
-) -> Result<bool> {
+) {
     use fearless_simd::{f32x4, prelude::*};
 
-    let Some(neon) = fearless_simd::Level::baseline().as_neon() else {
-        return Ok(false);
-    };
     let count = inputs.len();
     let zero = f32x4::splat(neon, 0.0);
     let mut deltas_lo = [zero; 32];
     let mut deltas_hi = [zero; 32];
     let scale_vec = f32x4::splat(neon, scale);
-    let mut key_dots = [[0.0_f32; 8]; 32];
-    let mut query_dots = [[0.0_f32; 8]; 32];
-    if let Some(states) = dot_states {
-        collect_eight_row_state_dots(arithmetic, *states, inputs, &mut key_dots, &mut query_dots)?;
-    }
-
     for token in 0..count {
         let cum_vec = f32x4::splat(neon, cumulative[token]);
         let beta_vec = f32x4::splat(neon, inputs[token].beta);
@@ -454,11 +717,22 @@ fn try_chunkwise_eight_rows_neon(
         let mut pred_hi = cum_vec * key_dots_hi;
         let mut val_lo = cum_vec * query_dots_lo;
         let mut val_hi = cum_vec * query_dots_hi;
-        for (((&ck_scalar, &cq_scalar), &d_lo), &d_hi) in cross_key[token][..token]
-            .iter()
-            .zip(&cross_query[token][..token])
-            .zip(&deltas_lo[..token])
-            .zip(&deltas_hi[..token])
+        let (ck_quads, ck_rem) = cross_key[token][..token].as_chunks::<4>();
+        let (cq_quads, cq_rem) = cross_query[token][..token].as_chunks::<4>();
+        let (dl_quads, dl_rem) = deltas_lo[..token].as_chunks::<4>();
+        let (dh_quads, dh_rem) = deltas_hi[..token].as_chunks::<4>();
+        for (((ck4, cq4), dl4), dh4) in ck_quads.iter().zip(cq_quads).zip(dl_quads).zip(dh_quads) {
+            for i in 0..4 {
+                let ck = f32x4::splat(neon, ck4[i]);
+                let cq = f32x4::splat(neon, cq4[i]);
+                pred_lo += ck * dl4[i];
+                pred_hi += ck * dh4[i];
+                val_lo += cq * dl4[i];
+                val_hi += cq * dh4[i];
+            }
+        }
+        for (((&ck_scalar, &cq_scalar), &d_lo), &d_hi) in
+            ck_rem.iter().zip(cq_rem).zip(dl_rem).zip(dh_rem)
         {
             let ck = f32x4::splat(neon, ck_scalar);
             let cq = f32x4::splat(neon, cq_scalar);
@@ -486,6 +760,244 @@ fn try_chunkwise_eight_rows_neon(
         out_lo.store_slice(&mut output[out_base..out_base + 4]);
         out_hi.store_slice(&mut output[out_base + 4..out_base + 8]);
     }
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "Preserve separate binary32 multiply and add roundings matching gdn_wy_update_eight_rows_token_major."
+)]
+fn wy_update_eight_rows_from_staged_neon<const BLOCKS: usize>(
+    neon: fearless_simd::Neon,
+    staged: &[[[fearless_simd::f32x4<fearless_simd::Neon>; 4]; BLOCKS]; 8],
+    last_cumulative: f32,
+    inputs: &[ChunkTokenInput<'_>],
+    scaled_deltas: &[[f32; 8]; 32],
+    matrix_rows: &mut [&mut [f32]; 8],
+) -> bool {
+    use fearless_simd::{f32x4, prelude::*};
+
+    let blocks = matrix_rows[0].len() / 16;
+    let scale_vec = f32x4::splat(neon, last_cumulative);
+    let mut finite_mask = f32x4::splat(neon, 0.0).is_finite();
+    for blk in 0..blocks {
+        for half in 0..2 {
+            let lane0 = half * 2;
+            let lane1 = lane0 + 1;
+            let col_off = blk * 16 + half * 8;
+            let mut acc: [[f32x4<fearless_simd::Neon>; 2]; 8] = std::array::from_fn(|r| {
+                [
+                    scale_vec * staged[r][blk][lane0],
+                    scale_vec * staged[r][blk][lane1],
+                ]
+            });
+            for (prior, input) in inputs.iter().enumerate() {
+                let kb = &input.key[col_off..col_off + 8];
+                let k0 = f32x4::from_slice(neon, &kb[0..4]);
+                let k1 = f32x4::from_slice(neon, &kb[4..8]);
+                for (row_acc, &sd_scalar) in acc.iter_mut().zip(&scaled_deltas[prior]) {
+                    let sd = f32x4::splat(neon, sd_scalar);
+                    row_acc[0] += sd * k0;
+                    row_acc[1] += sd * k1;
+                }
+            }
+            for (out_row, row_acc) in matrix_rows.iter_mut().zip(&acc) {
+                let out_block = &mut out_row[col_off..col_off + 8];
+                finite_mask &= row_acc[0].is_finite() & row_acc[1].is_finite();
+                row_acc[0].store_slice(&mut out_block[0..4]);
+                row_acc[1].store_slice(&mut out_block[4..8]);
+            }
+        }
+    }
+    finite_mask.all_true()
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Single-pass fused 8-row WY chunkwise prefill stages the 8 rows in L1 across dots and state update."
+)]
+fn try_chunkwise_eight_rows_fused_neon_blocks<const BLOCKS: usize>(
+    neon: fearless_simd::Neon,
+    states: [&[f32]; 8],
+    inputs: &[ChunkTokenInput<'_>],
+    cumulative: &[f32; 32],
+    cross_key: &[[f32; 32]; 32],
+    cross_query: &[[f32; 32]; 32],
+    last_products: &[f32; 32],
+    last_cumulative: f32,
+    base_row: usize,
+    width: usize,
+    scale: f32,
+    output: &mut [f32],
+    matrix_rows: &mut [&mut [f32]; 8],
+) -> Result<bool> {
+    use fearless_simd::f32x4;
+
+    let mut staged = [[[f32x4::splat(neon, 0.0); 4]; BLOCKS]; 8];
+    let mut key_dots = [[0.0_f32; 8]; 32];
+    let mut query_dots = [[0.0_f32; 8]; 32];
+    collect_eight_row_state_dots_and_stage(
+        neon,
+        states,
+        inputs,
+        &mut staged,
+        &mut key_dots,
+        &mut query_dots,
+    )?;
+    let mut scaled_deltas = [[0.0_f32; 8]; 32];
+    wy_solve_eight_rows_neon(
+        neon,
+        inputs,
+        &key_dots,
+        &query_dots,
+        cumulative,
+        cross_key,
+        cross_query,
+        last_products,
+        base_row,
+        width,
+        scale,
+        output,
+        &mut scaled_deltas,
+    );
+    Ok(wy_update_eight_rows_from_staged_neon(
+        neon,
+        &staged,
+        last_cumulative,
+        inputs,
+        &scaled_deltas,
+        matrix_rows,
+    ))
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the 8-row WY contract while eliminating the redundant second read of previous state."
+)]
+fn try_chunkwise_eight_rows_fused_neon(
+    states: [&[f32]; 8],
+    inputs: &[ChunkTokenInput<'_>],
+    cumulative: &[f32; 32],
+    cross_key: &[[f32; 32]; 32],
+    cross_query: &[[f32; 32]; 32],
+    last_products: &[f32; 32],
+    last_cumulative: f32,
+    base_row: usize,
+    width: usize,
+    scale: f32,
+    output: &mut [f32],
+    matrix_rows: &mut [&mut [f32]; 8],
+) -> Result<Option<bool>> {
+    let Some(neon) = fearless_simd::Level::baseline().as_neon() else {
+        return Ok(None);
+    };
+    if width == 0 || width > 256 || !width.is_multiple_of(16) {
+        return Ok(None);
+    }
+    let finite = if width <= 128 {
+        try_chunkwise_eight_rows_fused_neon_blocks::<8>(
+            neon,
+            states,
+            inputs,
+            cumulative,
+            cross_key,
+            cross_query,
+            last_products,
+            last_cumulative,
+            base_row,
+            width,
+            scale,
+            output,
+            matrix_rows,
+        )?
+    } else {
+        try_chunkwise_eight_rows_fused_neon_blocks::<16>(
+            neon,
+            states,
+            inputs,
+            cumulative,
+            cross_key,
+            cross_query,
+            last_products,
+            last_cumulative,
+            base_row,
+            width,
+            scale,
+            output,
+            matrix_rows,
+        )?
+    };
+    Ok(Some(finite))
+}
+
+#[cfg(all(
+    feature = "experimental-neon",
+    target_arch = "aarch64",
+    target_os = "windows",
+    target_env = "msvc",
+    target_feature = "neon"
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the scalar 8-row triangular WY helper contract without altering buffer ownership."
+)]
+fn try_chunkwise_eight_rows_neon(
+    arithmetic: Arithmetic,
+    dot_states: Option<&[&[f32]; 8]>,
+    inputs: &[ChunkTokenInput<'_>],
+    cumulative: &[f32; 32],
+    cross_key: &[[f32; 32]; 32],
+    cross_query: &[[f32; 32]; 32],
+    last_products: &[f32; 32],
+    base_row: usize,
+    width: usize,
+    scale: f32,
+    output: &mut [f32],
+    scaled_deltas: &mut [[f32; 8]; 32],
+) -> Result<bool> {
+    let Some(neon) = fearless_simd::Level::baseline().as_neon() else {
+        return Ok(false);
+    };
+    let mut key_dots = [[0.0_f32; 8]; 32];
+    let mut query_dots = [[0.0_f32; 8]; 32];
+    if let Some(states) = dot_states {
+        collect_eight_row_state_dots(arithmetic, *states, inputs, &mut key_dots, &mut query_dots)?;
+    }
+    wy_solve_eight_rows_neon(
+        neon,
+        inputs,
+        &key_dots,
+        &query_dots,
+        cumulative,
+        cross_key,
+        cross_query,
+        last_products,
+        base_row,
+        width,
+        scale,
+        output,
+        scaled_deltas,
+    );
     Ok(true)
 }
 
@@ -627,6 +1139,52 @@ fn chunkwise_head_into(
         let states: [&[f32]; 8] =
             std::array::from_fn(|r| &previous[(base_row + r) * width..(base_row + r + 1) * width]);
         let dot_states = (!zero_state_dots).then_some(&states);
+        let matrix_slice = &mut matrix[base_row * width..(base_row + 8) * width];
+        let (h0, h1) = matrix_slice.split_at_mut(4 * width);
+        let (m01, m23) = h0.split_at_mut(2 * width);
+        let (m45, m67) = h1.split_at_mut(2 * width);
+        let (m0, m1) = m01.split_at_mut(width);
+        let (m2, m3) = m23.split_at_mut(width);
+        let (m4, m5) = m45.split_at_mut(width);
+        let (m6, m7) = m67.split_at_mut(width);
+        let mut matrix_rows = [m0, m1, m2, m3, m4, m5, m6, m7];
+        #[cfg(all(
+            feature = "experimental-neon",
+            target_arch = "aarch64",
+            target_os = "windows",
+            target_env = "msvc",
+            target_feature = "neon"
+        ))]
+        let fused_result = if matches!(arithmetic, Arithmetic::PinnedSwift) && !zero_state_dots {
+            try_chunkwise_eight_rows_fused_neon(
+                states,
+                inputs,
+                &cumulative,
+                &cross_key,
+                &cross_query,
+                &products,
+                last_cumulative,
+                base_row,
+                width,
+                scale,
+                output,
+                &mut matrix_rows,
+            )?
+        } else {
+            None
+        };
+        #[cfg(not(all(
+            feature = "experimental-neon",
+            target_arch = "aarch64",
+            target_os = "windows",
+            target_env = "msvc",
+            target_feature = "neon"
+        )))]
+        let fused_result: Option<bool> = None;
+        if let Some(finite) = fused_result {
+            wy_state_finite &= finite;
+            continue;
+        }
         let mut scaled_deltas = [[0.0_f32; 8]; 32];
         #[cfg(all(
             feature = "experimental-neon",
@@ -673,14 +1231,6 @@ fn chunkwise_head_into(
                 &mut scaled_deltas,
             )?;
         }
-        let matrix_slice = &mut matrix[base_row * width..(base_row + 8) * width];
-        let (h0, h1) = matrix_slice.split_at_mut(4 * width);
-        let (m01, m23) = h0.split_at_mut(2 * width);
-        let (m45, m67) = h1.split_at_mut(2 * width);
-        let (m0, m1) = m01.split_at_mut(width);
-        let (m2, m3) = m23.split_at_mut(width);
-        let (m4, m5) = m45.split_at_mut(width);
-        let (m6, m7) = m67.split_at_mut(width);
         if matches!(arithmetic, Arithmetic::PinnedSwift) {
             let wy_states = if zero_state_dots
                 && last_cumulative.is_finite()
@@ -695,7 +1245,7 @@ fn chunkwise_head_into(
                 last_cumulative,
                 inputs,
                 &scaled_deltas,
-                [m0, m1, m2, m3, m4, m5, m6, m7],
+                matrix_rows,
             ) {
                 wy_state_finite &= finite;
             } else {
@@ -713,7 +1263,7 @@ fn chunkwise_head_into(
                 last_cumulative,
                 inputs,
                 &row_major_deltas,
-                [m0, m1, m2, m3, m4, m5, m6, m7],
+                matrix_rows,
             );
         }
     }
@@ -4515,5 +5065,165 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exhaustive 0-ULP parity test across widths 16..=256 and counts 1..=32 against independent scalar WY reference."
+    )]
+    fn chunkwise_gdn_fused_single_pass_wy_matches_scalar_zero_ulp() -> Result<()> {
+        for width in [16_usize, 32, 64, 128, 256] {
+            let mut state_seed = 0x517c_c1b7_u32;
+            let mut next_val = || {
+                state_seed = state_seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let signed = (state_seed & 1) == 0;
+                let mag = f32::from_bits((state_seed & 0x007f_ffff) | 0x3c80_0000);
+                if signed { -mag } else { mag }
+            };
+            let mut previous: Vec<f32> = (0..width * width).map(|_| next_val()).collect();
+            previous[0] = -0.0;
+            previous[width - 1] = f32::from_bits(1);
+            previous[width] = -f32::MIN_POSITIVE;
+            let keys_all: Vec<f32> = (0..32 * width).map(|_| next_val()).collect();
+            let queries_all: Vec<f32> = (0..32 * width).map(|_| next_val()).collect();
+            let values_all: Vec<f32> = (0..32 * width).map(|_| next_val()).collect();
+            for count in [1_usize, 2, 3, 4, 7, 8, 15, 16, 31, 32] {
+                let inputs: Vec<ChunkTokenInput<'_>> = (0..count)
+                    .map(|t| ChunkTokenInput {
+                        key: &keys_all[t * width..(t + 1) * width],
+                        query: &queries_all[t * width..(t + 1) * width],
+                        value: &values_all[t * width..(t + 1) * width],
+                        decay: [0.9375, 0.75, 0.5, 0.0, 1.0][t % 5],
+                        beta: [0.625, 0.375, 1.0, 0.0, 0.25][t % 5],
+                    })
+                    .collect();
+                let mut products = [0.0_f32; 32];
+                let mut cumulative = [0.0_f32; 32];
+                let mut cross_key = [[0.0_f32; 32]; 32];
+                let mut cross_query = [[0.0_f32; 32]; 32];
+                let mut decay = 1.0_f32;
+                for token in 0..count {
+                    decay *= inputs[token].decay;
+                    cumulative[token] = decay;
+                    products[token] = 1.0;
+                    for prior in (0..token).rev() {
+                        products[prior] = products[prior + 1] * inputs[prior + 1].decay;
+                    }
+                    for prior in 0..=token {
+                        let q_dot = Arithmetic::PinnedSwift
+                            .gdn_dot(inputs[prior].key, inputs[token].query)?;
+                        cross_query[token][prior] = products[prior] * q_dot;
+                        if prior < token {
+                            let k_dot = Arithmetic::PinnedSwift
+                                .gdn_dot(inputs[prior].key, inputs[token].key)?;
+                            cross_key[token][prior] = products[prior] * k_dot;
+                        }
+                    }
+                }
+                let scale = 1.0 / small_float(width)?.sqrt();
+                let last_cumulative = cumulative[count - 1];
+                let mut expected_out = vec![f32::NAN; count * width];
+                let mut expected_mat = vec![f32::NAN; width * width];
+                for block_idx in 0..(width / 8) {
+                    let base_row = block_idx * 8;
+                    let states: [&[f32]; 8] = std::array::from_fn(|r| {
+                        &previous[(base_row + r) * width..(base_row + r + 1) * width]
+                    });
+                    let mut scaled_deltas = [[0.0_f32; 8]; 32];
+                    chunkwise_eight_rows_scalar(
+                        Arithmetic::PinnedSwift,
+                        Some(&states),
+                        &inputs,
+                        &cumulative,
+                        &cross_key,
+                        &cross_query,
+                        &products,
+                        base_row,
+                        width,
+                        scale,
+                        &mut expected_out,
+                        &mut scaled_deltas,
+                    )?;
+                    let mut row_major_deltas = [[0.0_f32; 32]; 8];
+                    for (prior, sd_row) in scaled_deltas[..count].iter().enumerate() {
+                        for (row_deltas, &val) in row_major_deltas.iter_mut().zip(sd_row) {
+                            row_deltas[prior] = val;
+                        }
+                    }
+                    let slice = &mut expected_mat[base_row * width..(base_row + 8) * width];
+                    let (h0, h1) = slice.split_at_mut(4 * width);
+                    let (m01, m23) = h0.split_at_mut(2 * width);
+                    let (m45, m67) = h1.split_at_mut(2 * width);
+                    let (m0, m1) = m01.split_at_mut(width);
+                    let (m2, m3) = m23.split_at_mut(width);
+                    let (m4, m5) = m45.split_at_mut(width);
+                    let (m6, m7) = m67.split_at_mut(width);
+                    gdn_wy_update_eight_rows(
+                        states,
+                        last_cumulative,
+                        &inputs,
+                        &row_major_deltas,
+                        [m0, m1, m2, m3, m4, m5, m6, m7],
+                    );
+                }
+
+                let mut actual_out = vec![f32::NAN; count * width];
+                let mut actual_mat = vec![f32::NAN; width * width];
+                chunkwise_head_into(
+                    Arithmetic::PinnedSwift,
+                    &previous,
+                    &inputs,
+                    None,
+                    &mut actual_mat,
+                    &mut actual_out,
+                )?;
+                assert_eq!(
+                    actual_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "fused WY output mismatch width={width} count={count}"
+                );
+                assert_eq!(
+                    actual_mat.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected_mat.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "fused WY matrix mismatch width={width} count={count}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chunkwise_gdn_fused_single_pass_nonfinite_dot_leaves_matrix_untouched() {
+        let width = 128_usize;
+        let mut previous = vec![1.0_f32; width * width];
+        previous[15 * width + 7] = f32::MAX;
+        let key = vec![2.0_f32; width];
+        let query = vec![0.5_f32; width];
+        let value = vec![0.25_f32; width];
+        let inputs = [ChunkTokenInput {
+            key: &key,
+            query: &query,
+            value: &value,
+            decay: 0.5,
+            beta: 0.5,
+        }];
+        let mut matrix = vec![-3.0_f32; width * width];
+        let mut output = vec![-7.0_f32; width];
+        let res = chunkwise_head_into(
+            Arithmetic::PinnedSwift,
+            &previous,
+            &inputs,
+            None,
+            &mut matrix,
+            &mut output,
+        );
+        assert!(res.is_err());
+        assert!(
+            matrix[8 * width..16 * width]
+                .iter()
+                .all(|v| v.to_bits() == (-3.0_f32).to_bits()),
+            "failing 8-row block matrix must remain untouched when dot overflows"
+        );
     }
 }

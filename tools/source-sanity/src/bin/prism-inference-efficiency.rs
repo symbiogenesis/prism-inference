@@ -22,7 +22,7 @@ use controls::GROUPS;
 use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const TOOLCHAIN: &str = "+nightly-2026-11-09";
+const TOOLCHAIN: &str = "+nightly-2026-12-25";
 const USAGE: &str = "Usage: prism-inference-efficiency --manifest PATH --evidence PATH";
 
 #[expect(

@@ -240,7 +240,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
         id: rust
         with:
-          toolchain: nightly-2026-11-09-${{ matrix.target }}
+          toolchain: nightly-2026-12-25-${{ matrix.target }}
       - name: Select fresh external compiler and evidence storage
         shell: pwsh
         working-directory: ${{ runner.temp }}
@@ -281,17 +281,17 @@ jobs:
             $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
             switch -CaseSensitive ($env:PRISM_MODEL_FREE_LANE) {
               'checks' {
-                cargo +nightly-2026-11-09 fmt --manifest-path $manifest --all -- --check
+                cargo +nightly-2026-12-25 fmt --manifest-path $manifest --all -- --check
                 # Explicit packages also lint helper test targets and the non-ARM
                 # NEON stubs that dependency-only ARM64 checks cannot reach.
-                cargo +nightly-2026-11-09 clippy --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p bonsai-neon-dot -p bonsai-hexagon-native -p bonsai-hexagon-runtime -p prism-inference -p prism-inference-server --all-targets --features prism-inference/parallel-rows,prism-inference-server/parallel-rows -- -D warnings
-                cargo +nightly-2026-11-09 doc --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p prism-inference -p prism-inference-server --features prism-inference/parallel-rows,prism-inference-server/parallel-rows --no-deps
+                cargo +nightly-2026-12-25 clippy --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p bonsai-neon-dot -p bonsai-hexagon-native -p bonsai-hexagon-runtime -p prism-inference -p prism-inference-server --all-targets --features prism-inference/parallel-rows,prism-inference-server/parallel-rows -- -D warnings
+                cargo +nightly-2026-12-25 doc --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p prism-inference -p prism-inference-server --features prism-inference/parallel-rows,prism-inference-server/parallel-rows --no-deps
               }
               'service' {
-                cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p prism-inference-server --features prism-inference-server/parallel-rows
+                cargo +nightly-2026-12-25 test --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p prism-inference-server --features prism-inference-server/parallel-rows
               }
               'graph-and-worker' {
-                cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p bonsai-neon-dot -p bonsai-hexagon-native -p bonsai-hexagon-runtime -p prism-inference -p prism-inference-server --features prism-inference/parallel-rows,prism-inference-server/parallel-rows --test graph --test swift
+                cargo +nightly-2026-12-25 test --manifest-path $manifest --locked --release -p bonsai-native-hash -p bonsai-gguf -p bonsai-neon-dot -p bonsai-hexagon-native -p bonsai-hexagon-runtime -p prism-inference -p prism-inference-server --features prism-inference/parallel-rows,prism-inference-server/parallel-rows --test graph --test swift
               }
               default { throw "Unknown model-free parity lane: $env:PRISM_MODEL_FREE_LANE" }
             }
@@ -304,13 +304,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml'
-          cargo +nightly-2026-11-09 test --manifest-path $manifest --locked -p prism-source-sanity --features inference-efficiency --bin prism-inference-efficiency
-          cargo +nightly-2026-11-09 build --manifest-path $manifest --locked --offline -p prism-source-sanity --features inference-efficiency --bin prism-inference-efficiency
-          cargo +nightly-2026-11-09 fmt --manifest-path $manifest --all -- --check
-          cargo +nightly-2026-11-09 check --manifest-path $manifest --locked --release -p prism-inference --lib --no-default-features
+          cargo +nightly-2026-12-25 test --manifest-path $manifest --locked -p prism-source-sanity --features inference-efficiency --bin prism-inference-efficiency
+          cargo +nightly-2026-12-25 build --manifest-path $manifest --locked --offline -p prism-source-sanity --features inference-efficiency --bin prism-inference-efficiency
+          cargo +nightly-2026-12-25 fmt --manifest-path $manifest --all -- --check
+          cargo +nightly-2026-12-25 check --manifest-path $manifest --locked --release -p prism-inference --lib --no-default-features
           & (Join-Path $env:CARGO_TARGET_DIR "$env:CARGO_BUILD_TARGET/debug/prism-inference-efficiency.exe") --manifest $manifest --evidence $env:EFFICIENCY_EVIDENCE
-          cargo +nightly-2026-11-09 clippy --manifest-path $manifest --locked --release -p prism-inference -p prism-inference-server -p bonsai-hexagon-native -p bonsai-hexagon-runtime --all-targets --features prism-inference/parallel-rows,prism-inference-server/parallel-rows -- -D warnings
-          cargo +nightly-2026-11-09 build --manifest-path $manifest --locked --release -p prism-inference -p prism-inference-server -p bonsai-hexagon-native -p bonsai-hexagon-runtime --lib --bins --features prism-inference/parallel-rows,prism-inference-server/parallel-rows
+          cargo +nightly-2026-12-25 clippy --manifest-path $manifest --locked --release -p prism-inference -p prism-inference-server -p bonsai-hexagon-native -p bonsai-hexagon-runtime --all-targets --features prism-inference/parallel-rows,prism-inference-server/parallel-rows -- -D warnings
+          cargo +nightly-2026-12-25 build --manifest-path $manifest --locked --release -p prism-inference -p prism-inference-server -p bonsai-hexagon-native -p bonsai-hexagon-runtime --lib --bins --features prism-inference/parallel-rows,prism-inference-server/parallel-rows
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && env.SWIFT_PARITY_EVIDENCE != '' && matrix.lane != 'efficiency'
         with:
@@ -381,7 +381,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
         id: rust
         with:
-          toolchain: nightly-2026-11-09-aarch64-unknown-linux-gnu
+          toolchain: nightly-2026-12-25-aarch64-unknown-linux-gnu
       - name: Select external cross-check target storage
         id: cross-storage
         working-directory: ${{ runner.temp }}
@@ -407,23 +407,23 @@ jobs:
             prism-cross-check-v1-${{ steps.rust.outputs.image-identity }}-${{ steps.rust.outputs.compiler-identity }}-
       - name: Check the default workspace on Linux ARM64
         working-directory: ${{ runner.temp }}
-        run: cargo +nightly-2026-11-09 check --manifest-path (Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml') --workspace --all-targets --locked
+        run: cargo +nightly-2026-12-25 check --manifest-path (Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml') --workspace --all-targets --locked
       # Each arm reports its own failure after common setup succeeds.
       - name: Check the row-parallel workspace on Linux ARM64
         if: (success() || failure()) && steps.cross-storage.outcome == 'success'
         working-directory: ${{ runner.temp }}
-        run: cargo +nightly-2026-11-09 check --manifest-path (Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml') --locked --offline --workspace --features parallel-rows --all-targets
+        run: cargo +nightly-2026-12-25 check --manifest-path (Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml') --locked --offline --workspace --features parallel-rows --all-targets
       - name: Check the default workspace for Windows x64
         if: (success() || failure()) && steps.cross-storage.outcome == 'success'
         working-directory: ${{ runner.temp }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          rustup target add --toolchain nightly-2026-11-09-aarch64-unknown-linux-gnu x86_64-pc-windows-msvc
-          cargo +nightly-2026-11-09 check --manifest-path (Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml') --workspace --all-targets --locked --target x86_64-pc-windows-msvc
+          rustup target add --toolchain nightly-2026-12-25-aarch64-unknown-linux-gnu x86_64-pc-windows-msvc
+          cargo +nightly-2026-12-25 check --manifest-path (Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml') --workspace --all-targets --locked --target x86_64-pc-windows-msvc
       - name: Check Prism's scalar fallback on Linux ARM64
         if: (success() || failure()) && steps.cross-storage.outcome == 'success'
         working-directory: ${{ runner.temp }}
-        run: cargo +nightly-2026-11-09 check --manifest-path (Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml') -p prism-inference --lib --tests --no-default-features --locked
+        run: cargo +nightly-2026-12-25 check --manifest-path (Join-Path $env:GITHUB_WORKSPACE 'Cargo.toml') -p prism-inference --lib --tests --no-default-features --locked
   source-checks:
     if: always()
     needs: [changes, markdown, standards, probe, compatibility, model-free, dependency-audit, cross-check]

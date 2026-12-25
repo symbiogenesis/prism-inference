@@ -32,7 +32,7 @@ foreach ($name in @('LICENSE','NOTICE','PRISM-LICENSE.txt','CAMELID-LICENSE.txt'
 }
 [IO.File]::WriteAllText((Join-Path $fixture 'Cargo.toml'), "[package]`nname = `"prism-inference`"`nversion = `"0.1.2`"`n[workspace]`nmembers = [`"server`"]`n")
 [IO.File]::WriteAllText((Join-Path $fixture 'server/Cargo.toml'), "[package]`nname = `"prism-inference-server`"`nversion = `"0.1.2`"`n[dependencies]`nbonsai-prism-runtime = { package = `"prism-inference`", path = `"..`", version = `"=0.1.2`" }`n")
-[IO.File]::WriteAllText((Join-Path $fixture 'rust-toolchain.toml'), "[toolchain]`nchannel = `"nightly-2026-11-09`"`n")
+[IO.File]::WriteAllText((Join-Path $fixture 'rust-toolchain.toml'), "[toolchain]`nchannel = `"nightly-2026-12-25`"`n")
 [IO.File]::WriteAllText((Join-Path $fixture 'src/lib.rs'), '//! Synthetic runtime fixture.')
 [IO.File]::WriteAllText((Join-Path $fixture 'server/src/lib.rs'), '//! Synthetic server fixture.')
 foreach ($name in @('prism-inference.exe','bonsai-token-worker.exe','bonsai-swift-worker.exe','prism-inference-server.exe','bonsai-gguf.exe')) {
@@ -86,7 +86,7 @@ $parameters = @{
     Target = 'aarch64-pc-windows-msvc'
     SourceRevision = $revision
     Version = '0.1.2'
-    Toolchain = 'nightly-2026-11-09-aarch64-pc-windows-msvc'
+    Toolchain = 'nightly-2026-12-25-aarch64-pc-windows-msvc'
     ReleaseCheckPath = $ReleaseCheckPath
     RequireStaticRuntime = $true
 }
@@ -132,7 +132,7 @@ if ($Case -in @('Identity','All')) {
 if ($Case -in @('Target','All')) {
     $parameters.OutputDirectory = Join-Path $scratch 'wrong-target'
     $parameters.Target = 'x86_64-pc-windows-msvc'
-    $parameters.Toolchain = 'nightly-2026-11-09-x86_64-pc-windows-msvc'
+    $parameters.Toolchain = 'nightly-2026-12-25-x86_64-pc-windows-msvc'
     Assert-BundleRejected $parameters 'Executable target differs'
 }
 if ($Case -in @('Archive','All')) {

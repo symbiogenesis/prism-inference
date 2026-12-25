@@ -30,7 +30,7 @@ jobs:
     env:
       EXPECTED_REVISION: ${{ inputs.expected_revision }}
       PRISM_VERSION: ${{ inputs.version }}
-      RUSTUP_TOOLCHAIN: nightly-2026-11-09-aarch64-pc-windows-msvc
+      RUSTUP_TOOLCHAIN: nightly-2026-12-25-aarch64-pc-windows-msvc
     steps:
       - name: Bind the operation to the reviewed main commit
         run: |

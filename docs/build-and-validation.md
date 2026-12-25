@@ -17,7 +17,7 @@ coherence-only solver selections belong to the isolated
 Install the CLI and two JSONL workers from a checkout:
 
 ```powershell
-cargo +nightly-2026-11-09 install --path <absolute-repo> --config <absolute-repo>/.cargo/config.toml --locked
+cargo +nightly-2026-12-25 install --path <absolute-repo> --config <absolute-repo>/.cargo/config.toml --locked
 prism-inference --help
 ```
 
@@ -166,7 +166,7 @@ $previous = [Environment]::CurrentDirectory
 Push-Location $lane
 try {
     [Environment]::CurrentDirectory = $lane
-    cargo +nightly-2026-11-09-aarch64-pc-windows-msvc build --workspace --bins --locked --offline --release `
+    cargo +nightly-2026-12-25-aarch64-pc-windows-msvc build --workspace --bins --locked --offline --release `
         --target aarch64-pc-windows-msvc `
         --manifest-path (Join-Path $repo 'Cargo.toml') `
         --config (Join-Path $repo '.cargo/config.toml') `
@@ -190,7 +190,7 @@ Full suites and benchmarks run only in CI. Local checks should name the affected
 regression, for example:
 
 ```powershell
-cargo +nightly-2026-11-09-aarch64-pc-windows-msvc test --locked --offline `
+cargo +nightly-2026-12-25-aarch64-pc-windows-msvc test --locked --offline `
     --target aarch64-pc-windows-msvc `
     --config <repo>/.cargo/config.toml `
     --manifest-path <repo>/Cargo.toml --target-dir <temp>/build `
@@ -325,12 +325,12 @@ A dependency build does not lint a helper's tests. Select changed packages
 explicitly with `--all-targets`, covering native and fallback branches:
 
 ```powershell
-cargo +nightly-2026-11-09-aarch64-pc-windows-msvc clippy --locked --offline --release `
+cargo +nightly-2026-12-25-aarch64-pc-windows-msvc clippy --locked --offline --release `
     --config <repo>/.cargo/config.toml `
     --manifest-path <repo>/Cargo.toml --target-dir <temp>/build `
     --target aarch64-pc-windows-msvc -p bonsai-neon-dot -p bonsai-hexagon-native `
     -p bonsai-hexagon-runtime --all-targets -- -D warnings
-cargo +nightly-2026-11-09-aarch64-pc-windows-msvc clippy --locked --offline --release `
+cargo +nightly-2026-12-25-aarch64-pc-windows-msvc clippy --locked --offline --release `
     --config <repo>/.cargo/config.toml `
     --manifest-path <repo>/Cargo.toml --target-dir <temp>/build `
     --target x86_64-pc-windows-msvc -p bonsai-neon-dot -p bonsai-hexagon-native `

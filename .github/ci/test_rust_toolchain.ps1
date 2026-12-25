@@ -18,7 +18,7 @@ function Get-RustupFixture {
     [CmdletBinding()]
     [OutputType([hashtable])]
     param()
-    $toolchain = 'nightly-2026-11-09-aarch64-pc-windows-msvc'
+    $toolchain = 'nightly-2026-12-25-aarch64-pc-windows-msvc'
     $path = Join-Path ([IO.Path]::GetTempPath()) "fixture-rustup/toolchains/$toolchain"
     $state = @{
         Installs = 0; Uninstalls = 0; Calls = 0; Repaired = $false
@@ -122,7 +122,7 @@ $cases = [ordered]@{
             $fixture = Get-RustupFixture
             $fixture.State.Host = $target
             $fixture.Options.ExpectedHost = $target
-            $fixture.Options.Toolchain = "nightly-2026-11-09-$target"
+            $fixture.Options.Toolchain = "nightly-2026-12-25-$target"
             $fixture.State.Path = Join-Path (Split-Path $fixture.State.Path -Parent) $fixture.Options.Toolchain
             $fixture.Options.ToolchainPath = $fixture.State.Path
             $fixture.Options.TestLinkerFile = { throw 'Unexpected ARM64 Windows linker probe.' }
@@ -133,17 +133,17 @@ $cases = [ordered]@{
     external_native_linker_is_exact_and_required = {
         $saved = $env:RUSTUP_HOME
         $scratch = Join-Path ([IO.Path]::GetTempPath()) ('Prism-ToolchainFixture-' + [guid]::NewGuid().ToString('N'))
-        $linker = Join-Path $scratch 'toolchains/nightly-2026-11-09-aarch64-pc-windows-msvc/lib/rustlib/aarch64-pc-windows-msvc/bin/rust-lld.exe'
+        $linker = Join-Path $scratch 'toolchains/nightly-2026-12-25-aarch64-pc-windows-msvc/lib/rustlib/aarch64-pc-windows-msvc/bin/rust-lld.exe'
         try {
             $env:RUSTUP_HOME = $scratch
             [void][IO.Directory]::CreateDirectory((Split-Path $linker -Parent))
             # Existence-only fixture; never execute or retain this placeholder.
             [IO.File]::WriteAllBytes($linker, [byte[]]@())
-            Assert-Condition ((Get-BundledArm64RustLinker -Toolchain 'nightly-2026-11-09') -ceq $linker) 'Dated channel must resolve the native bundled linker.'
-            Assert-Condition ((Get-BundledArm64RustLinker -Toolchain 'nightly-2026-11-09-aarch64-pc-windows-msvc') -ceq $linker) 'Fully qualified pin must resolve the same linker.'
+            Assert-Condition ((Get-BundledArm64RustLinker -Toolchain 'nightly-2026-12-25') -ceq $linker) 'Dated channel must resolve the native bundled linker.'
+            Assert-Condition ((Get-BundledArm64RustLinker -Toolchain 'nightly-2026-12-25-aarch64-pc-windows-msvc') -ceq $linker) 'Fully qualified pin must resolve the same linker.'
             [IO.File]::Delete($linker)
             $failed = $false
-            try { Get-BundledArm64RustLinker -Toolchain 'nightly-2026-11-09' | Out-Null } catch { $failed = $true }
+            try { Get-BundledArm64RustLinker -Toolchain 'nightly-2026-12-25' | Out-Null } catch { $failed = $true }
             Assert-Condition $failed 'A missing bundled linker must be fatal.'
         } finally {
             $env:RUSTUP_HOME = $saved

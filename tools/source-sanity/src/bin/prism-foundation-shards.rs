@@ -21,7 +21,7 @@ type Inventory = (
     Vec<(String, String, String, &'static str)>,
 );
 
-const TOOLCHAIN: &str = "+nightly-2026-11-09";
+const TOOLCHAIN: &str = "+nightly-2026-12-25";
 const LIB_KINDS: &[&str] = &["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
 
 #[derive(Deserialize)]

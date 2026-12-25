@@ -138,7 +138,7 @@ $receipt = [ordered]@{
     Error = $null
 }
 $cargo = (Get-Command -Name cargo -CommandType Application -ErrorAction Stop).Source
-$arguments = @('+nightly-2026-11-09-aarch64-pc-windows-msvc', 'test', '--locked', '--offline', '--release', '--no-run', '--message-format=json',
+$arguments = @('+nightly-2026-12-25-aarch64-pc-windows-msvc', 'test', '--locked', '--offline', '--release', '--no-run', '--message-format=json',
     '--manifest-path', (Join-Path $crate 'Cargo.toml'), '--target-dir', (Join-Path $work 'target'),
     '--test', 'mutation_guards')
 $environment = @{ TEMP = $work; TMP = $work; CARGO_TERM_COLOR = 'never' }
@@ -187,9 +187,9 @@ function Invoke-MutationTest {
 }
 
 try {
-    $environment.CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER = Get-BundledArm64RustLinker -Toolchain 'nightly-2026-11-09-aarch64-pc-windows-msvc'
+    $environment.CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER = Get-BundledArm64RustLinker -Toolchain 'nightly-2026-12-25-aarch64-pc-windows-msvc'
     $lockLog = Join-Path $evidence 'lockfile.log'
-    $lockResult = Invoke-BonsaiNativeProcess -Executable $cargo -ArgumentList @('+nightly-2026-11-09-aarch64-pc-windows-msvc',
+    $lockResult = Invoke-BonsaiNativeProcess -Executable $cargo -ArgumentList @('+nightly-2026-12-25-aarch64-pc-windows-msvc',
         'generate-lockfile', '--offline', '--manifest-path', (Join-Path $crate 'Cargo.toml')) `
         -WorkingDirectory $work -TimeoutSeconds $BaselineCompileTimeoutSeconds -Environment $environment -LogPath $lockLog
     $checks.Add([pscustomobject]@{ Name = 'lockfile'; ExitCode = $lockResult.ExitCode; Log = $lockLog })

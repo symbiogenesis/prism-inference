@@ -113,7 +113,7 @@ Assert-ContainsText (Get-WorkflowStep $windows 'Check the row-parallel feature a
 )
 Assert-ContainsText $mutations @(
     "if: needs.changes.outputs.mutations == 'true'", 'needs: changes',
-    'runs-on: windows-11-arm', 'CARGO_BUILD_TARGET: aarch64-pc-windows-msvc', 'nightly-2026-11-09-aarch64-pc-windows-msvc'
+    'runs-on: windows-11-arm', 'CARGO_BUILD_TARGET: aarch64-pc-windows-msvc', 'nightly-2026-12-25-aarch64-pc-windows-msvc'
 )
 Assert-ContainsText (Get-WorkflowStep $mutations 'Verify immutable reference fixtures and kill the bounded mutation catalog') @(
     'provenance.fixtureSha256', 'tests/Test-Mutations.ps1', '-EvidenceDirectory $evidence'

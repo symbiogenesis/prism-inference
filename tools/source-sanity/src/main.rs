@@ -318,19 +318,19 @@ mod tests {
     #[test]
     fn requires_an_explicit_dated_outgoing_compiler() -> Result<()> {
         assert_eq!(
-            parse_pinned_arm64_toolchain("[toolchain]\nchannel = 'nightly-2026-11-09'\n")?,
-            "nightly-2026-11-09-aarch64-pc-windows-msvc"
+            parse_pinned_arm64_toolchain("[toolchain]\nchannel = 'nightly-2026-12-25'\n")?,
+            "nightly-2026-12-25-aarch64-pc-windows-msvc"
         );
         assert_eq!(
             parse_pinned_arm64_toolchain(
-                "\u{feff}# pin comment\n[other]\nchannel = 'nightly-2026-01-01'\n[toolchain]\nchannel = \"nightly-2026-11-09\" # inline comment\n"
+                "\u{feff}# pin comment\n[other]\nchannel = 'nightly-2026-01-01'\n[toolchain]\nchannel = \"nightly-2026-12-25\" # inline comment\n"
             )?,
-            "nightly-2026-11-09-aarch64-pc-windows-msvc"
+            "nightly-2026-12-25-aarch64-pc-windows-msvc"
         );
         for channel in [
             "nightly",
             "stable",
-            "nightly-2026-11-09-aarch64-pc-windows-msvc",
+            "nightly-2026-12-25-aarch64-pc-windows-msvc",
         ] {
             assert!(
                 parse_pinned_arm64_toolchain(&format!("[toolchain]\nchannel='{channel}'\n"))
@@ -338,13 +338,13 @@ mod tests {
             );
         }
         for invalid in [
-            "channel = 'nightly-2026-11-09'\n",
-            "[toolchain]\nchannel = 'nightly-2026-11-09'\nchannel = 'nightly-2026-11-09'\n",
-            "[toolchain]\nchannel = 'nightly-2026-11-09'\n[toolchain]\n",
-            "[toolchain\nchannel = 'nightly-2026-11-09'\n",
-            "[toolchain]\nchannel = 'nightly-2026-11-09' extra\n",
+            "channel = 'nightly-2026-12-25'\n",
+            "[toolchain]\nchannel = 'nightly-2026-12-25'\nchannel = 'nightly-2026-12-25'\n",
+            "[toolchain]\nchannel = 'nightly-2026-12-25'\n[toolchain]\n",
+            "[toolchain\nchannel = 'nightly-2026-12-25'\n",
+            "[toolchain]\nchannel = 'nightly-2026-12-25' extra\n",
             "[toolchain]\nchannel = \"nightly-2026\\u002d11-09\"\n",
-            "[other]\nchannel = 'nightly-2026-11-09'\n",
+            "[other]\nchannel = 'nightly-2026-12-25'\n",
         ] {
             assert!(parse_pinned_arm64_toolchain(invalid).is_err(), "{invalid}");
         }

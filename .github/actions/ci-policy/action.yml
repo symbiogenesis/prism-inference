@@ -11,7 +11,7 @@ runs:
     - uses: ./.github/actions/rust-toolchain
       id: rust
       with:
-        toolchain: nightly-2026-11-09-aarch64-unknown-linux-gnu
+        toolchain: nightly-2026-12-25-aarch64-unknown-linux-gnu
         components: ''
     - name: Reuse the policy compiler outputs and locked Cargo downloads
       id: policy-cache
@@ -38,9 +38,9 @@ runs:
         $ErrorActionPreference = 'Stop'
         $PSNativeCommandUseErrorActionPreference = $true
         $target = Join-Path $env:RUNNER_TEMP 'Prism-CiPolicy'
-        cargo +nightly-2026-11-09 build --target-dir $target --locked -p prism-source-sanity --features ci-policy --bin prism-ci-policy
+        cargo +nightly-2026-12-25 build --target-dir $target --locked -p prism-source-sanity --features ci-policy --bin prism-ci-policy
         if ($env:RUN_POLICY_CONTROLS -ceq 'true') {
-          cargo +nightly-2026-11-09 test --target-dir $target --locked --offline -p prism-source-sanity --features ci-policy --bin prism-ci-policy --bin prism-foundation-shards
+          cargo +nightly-2026-12-25 test --target-dir $target --locked --offline -p prism-source-sanity --features ci-policy --bin prism-ci-policy --bin prism-foundation-shards
         }
         "PRISM_CI_POLICY=$(Join-Path $target 'debug/prism-ci-policy')" >> $env:GITHUB_ENV
     - name: Save compiler outputs after running the policy controls

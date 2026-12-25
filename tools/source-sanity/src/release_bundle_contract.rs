@@ -30,12 +30,12 @@ const REQUIRED_WORKFLOW: &[&str] = &[
 const COUNTED_CONTROLS: &[&str] = &[
     concat!(
         "bundle-efficiency-receipt-controls --expect-rust-test-count 6 -- ",
-        "cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline ",
+        "cargo +nightly-2026-12-25 test --manifest-path $manifest --locked --offline ",
         "-p prism-source-sanity --features inference-efficiency --bin prism-inference-efficiency",
     ),
     concat!(
         "bundle-release-check-controls --expect-rust-test-count 8 -- ",
-        "cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline ",
+        "cargo +nightly-2026-12-25 test --manifest-path $manifest --locked --offline ",
         "-p prism-source-sanity --bin prism-release-check",
     ),
 ];
@@ -170,7 +170,7 @@ pub(super) fn verify(workflow: &str, manifest: &str) -> Result<(), String> {
         })
         .collect();
     let expected = NAMED_CONTROLS.map(|(package, target, test)| format!(
-        "{test} -- cargo +nightly-2026-11-09 test --manifest-path $manifest --locked --offline --release -p {package} --features parallel-rows {target} {test} -- --exact"
+        "{test} -- cargo +nightly-2026-12-25 test --manifest-path $manifest --locked --offline --release -p {package} --features parallel-rows {target} {test} -- --exact"
     ));
     if actual != expected {
         return Err("Workflow must retain the exact named runtime controls.".into());

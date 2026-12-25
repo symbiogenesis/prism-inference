@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const TOOLCHAIN: &str = "+nightly-2026-11-09";
+const TOOLCHAIN: &str = "+nightly-2026-12-25";
 const PACKAGES: [&str; 6] = [
     "bonsai-ternary",
     "bonsai-prism",

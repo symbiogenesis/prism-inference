@@ -34,7 +34,7 @@ $harnessPath = Join-Path $scratch 'harness.exe'
 [IO.File]::WriteAllBytes($harnessPath, $image)
 $digest = (Get-FileHash -LiteralPath $harnessPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $revision = 'a' * 40
-$toolchain = 'nightly-2026-11-09-aarch64-pc-windows-msvc'
+$toolchain = 'nightly-2026-12-25-aarch64-pc-windows-msvc'
 $receipt = [ordered]@{
     NativePlatform='ARM64'; ProjectRevision=$revision; SourceCommit=$lock.Commit
     SourceArchiveSha256=$lock.ArchiveSha256; SourceDirectory=$source; Toolchain=$toolchain

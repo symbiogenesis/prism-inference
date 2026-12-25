@@ -218,6 +218,74 @@ impl<'a, A, P> Tile<'a, A, P> {
         }
         Some(sums)
     }
+
+    fn dot_16<const TOKENS: usize>(
+        &self,
+        rows: [&[u8]; 16],
+        dot_chunks_16: impl FnOnce(
+            &[[&[A]; 8]],
+            Option<&[[&[P]; 4]]>,
+            &mut [[[f32; 8]; 8]],
+            &mut [[[f32; 8]; 8]],
+        ) -> Option<()>,
+        dot_tail_16: impl FnOnce(
+            &[&[A]],
+            Option<&[&[P]]>,
+            &mut [[f32; 8]; 8],
+            &mut [[f32; 8]; 8],
+        ) -> Option<()>,
+    ) -> Option<[[f32; TOKENS]; 16]> {
+        if self.tokens > TOKENS || !rows.iter().all(|row| row.len() == self.row_bytes) {
+            return None;
+        }
+        let mut sums = [[0.0_f32; TOKENS]; 16];
+        let count = self.tokens / 8;
+        if count != 0 {
+            let mut out_lo_2 = [[[0.0_f32; 8]; 8]; 2];
+            let mut out_hi_2 = [[[0.0_f32; 8]; 8]; 2];
+            let mut out_lo_8 = [[[0.0_f32; 8]; 8]; 8];
+            let mut out_hi_8 = [[[0.0_f32; 8]; 8]; 8];
+            let (out_lo, out_hi): (&mut [[[f32; 8]; 8]], &mut [[[f32; 8]; 8]]) = if TOKENS <= 16 {
+                (&mut out_lo_2[..count], &mut out_hi_2[..count])
+            } else {
+                (&mut out_lo_8[..count], &mut out_hi_8[..count])
+            };
+            dot_chunks_16(
+                &self.chunks[..count],
+                self.has_panels.then_some(&self.panel_chunks[..count]),
+                out_lo,
+                out_hi,
+            )?;
+            for (chunk, values) in out_lo.iter().enumerate() {
+                for (dest, source) in sums[..8].iter_mut().zip(values) {
+                    dest[chunk * 8..chunk * 8 + 8].copy_from_slice(source);
+                }
+            }
+            for (chunk, values) in out_hi.iter().enumerate() {
+                for (dest, source) in sums[8..].iter_mut().zip(values) {
+                    dest[chunk * 8..chunk * 8 + 8].copy_from_slice(source);
+                }
+            }
+        }
+        let tail = self.tokens % 8;
+        if tail != 0 {
+            let mut out_lo = [[0.0_f32; 8]; 8];
+            let mut out_hi = [[0.0_f32; 8]; 8];
+            dot_tail_16(
+                &self.tail[..tail],
+                self.has_panels.then_some(&self.tail_panels[..tail / 2]),
+                &mut out_lo,
+                &mut out_hi,
+            )?;
+            for (dest, source) in sums[..8].iter_mut().zip(out_lo) {
+                dest[count * 8..self.tokens].copy_from_slice(&source[..tail]);
+            }
+            for (dest, source) in sums[8..].iter_mut().zip(out_hi) {
+                dest[count * 8..self.tokens].copy_from_slice(&source[..tail]);
+            }
+        }
+        Some(sums)
+    }
 }
 
 /// Validated immutable PQ2 prefill tile, including optional I8MM panels.
@@ -397,6 +465,39 @@ impl Pq2Prefill<'_> {
             },
         )
     }
+
+    /// Computes one 16-row tile using L1-resident K-tiles (`K_TILE = 16` blocks),
+    /// running both eight-row halves against the same packed activation panel
+    /// before advancing K. Inactive columns are zero. Returns `None` for
+    /// mismatched rows or nonfinite weight scales/results.
+    #[must_use]
+    pub fn dot_rows_16<const TOKENS: usize, const FUSED: bool>(
+        &self,
+        rows: [&[u8]; 16],
+    ) -> Option<[[f32; TOKENS]; 16]> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.tile.dot_16(
+                rows,
+                |chunks, panels, out_lo, out_hi| {
+                    super::aarch64::pq2_detected_dot_scaled_16x_chunks::<FUSED>(
+                        self.detected, rows, chunks, panels, out_lo, out_hi,
+                    )
+                },
+                |tokens, panels, out_lo, out_hi| {
+                    super::aarch64::pq2_detected_dot_scaled_16x_tokens::<FUSED>(
+                        self.detected, rows, tokens, panels, out_lo, out_hi,
+                    )
+                },
+            )
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let lo = self.dot_rows::<TOKENS, FUSED>(std::array::from_fn(|r| rows[r]))?;
+            let hi = self.dot_rows::<TOKENS, FUSED>(std::array::from_fn(|r| rows[8 + r]))?;
+            Some(std::array::from_fn(|r| if r < 8 { lo[r] } else { hi[r - 8] }))
+        }
+    }
 }
 /// Validated, immutable Q8 activation tile for `PTQ1_0` prefill. Optional
 /// panels retain the original pinned lane ordering; no activation is copied.
@@ -523,6 +624,40 @@ impl<A: Q8ActivationView> Ptq1Prefill<'_, A> {
                 }
             },
         )
+    }
+
+    /// Computes one 16-row tile using L1-resident K-tiles (`K_TILE = 16` blocks),
+    /// running both eight-row halves against the same packed activation panel
+    /// before advancing K. Preserves exact four-lane pinned accumulation across
+    /// K-tiles. Inactive output columns are zero. Returns `None` for row
+    /// mismatch or nonfinite weights/results.
+    #[must_use]
+    pub fn dot_rows_16<const TOKENS: usize, const PINNED: bool>(
+        &self,
+        rows: [&[u8]; 16],
+    ) -> Option<[[f32; TOKENS]; 16]> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.tile.dot_16(
+                rows,
+                |chunks, panels, out_lo, out_hi| {
+                    super::aarch64::ptq1_detected_dot_scaled_16x_chunks::<PINNED, A>(
+                        self.detected, rows, chunks, panels, out_lo, out_hi,
+                    )
+                },
+                |tokens, panels, out_lo, out_hi| {
+                    super::aarch64::ptq1_detected_dot_scaled_16x_tokens::<PINNED, A>(
+                        self.detected, rows, tokens, panels, out_lo, out_hi,
+                    )
+                },
+            )
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let lo = self.dot_rows::<TOKENS, PINNED>(std::array::from_fn(|r| rows[r]))?;
+            let hi = self.dot_rows::<TOKENS, PINNED>(std::array::from_fn(|r| rows[8 + r]))?;
+            Some(std::array::from_fn(|r| if r < 8 { lo[r] } else { hi[r - 8] }))
+        }
     }
 }
 
@@ -882,6 +1017,211 @@ mod pq2_tests {
                 .is_none()
         );
         assert_eq!(panels.len(), saved_len);
+        Ok(())
+    }
+
+    fn make_pq2_rows_16(blocks: usize) -> Vec<Vec<u8>> {
+        (0..16)
+            .map(|row| {
+                let mut result = vec![0_u8; blocks * 34];
+                for (block, bytes) in result.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+                    let scale = [0x3c00_u16, 0x3555, 0xbc00, 0x3801][(row + block) % 4];
+                    bytes[..2].copy_from_slice(&scale.to_le_bytes());
+                    for (lane, byte) in bytes[2..].iter_mut().enumerate() {
+                        *byte = u8::try_from((row * 17 + block * 7 + lane * 13) % 256)
+                            .unwrap_or_default();
+                    }
+                }
+                result
+            })
+            .collect()
+    }
+
+    fn make_pq2_tokens_32(blocks: usize) -> Vec<Vec<Pq2Activation>> {
+        (0..32)
+            .map(|tok| {
+                (0..blocks)
+                    .map(|blk| {
+                        let values = std::array::from_fn(|lane| {
+                            i8::from_ne_bytes([
+                                u8::try_from((lane * 3 + tok * 19 + blk * 31) % 256)
+                                    .unwrap_or_default(),
+                            ])
+                        });
+                        Pq2Activation {
+                            values,
+                            sum: values.into_iter().map(i32::from).sum(),
+                            scale: if tok == 0 {
+                                -0.0
+                            } else {
+                                [0.125_f32, -0.375, f32::from_bits(0x3f80_0001), 0.0625]
+                                    [(tok + blk) % 4]
+                            },
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn check_pq2_16<const TOKENS: usize, const FUSED: bool>(
+        cap: Pq2Dotprod,
+        rows: [&[u8]; 16],
+        tokens: &[&[Pq2Activation]],
+        panels: Option<&[Pq2I8mmPairBlock]>,
+    ) -> Result<(), &'static str> {
+        let prepared = cap
+            .prepare_prefill(tokens, panels)
+            .ok_or("valid scoped PQ2 16-row tile")?;
+        let actual = prepared
+            .dot_rows_16::<TOKENS, FUSED>(rows)
+            .ok_or("valid scoped PQ2 16-row dot")?;
+        let lo = prepared
+            .dot_rows::<TOKENS, FUSED>(std::array::from_fn(|r| rows[r]))
+            .ok_or("valid lo half")?;
+        let hi = prepared
+            .dot_rows::<TOKENS, FUSED>(std::array::from_fn(|r| rows[8 + r]))
+            .ok_or("valid hi half")?;
+        for r in 0..8 {
+            assert_eq!(actual[r].map(f32::to_bits), lo[r].map(f32::to_bits));
+            assert_eq!(actual[8 + r].map(f32::to_bits), hi[r].map(f32::to_bits));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pq2_dot_rows_16_matches_8row_and_scalar_across_token_shapes() -> Result<(), &'static str> {
+        #[cfg(target_arch = "aarch64")]
+        let Some(dot) = Pq2Dotprod::detect() else {
+            return Ok(());
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let dot = Pq2Dotprod { _detected: () };
+        #[cfg(target_arch = "aarch64")]
+        let caps = [dot, Pq2Dotprod { i8mm: false, ..dot }];
+        #[cfg(not(target_arch = "aarch64"))]
+        let caps = [dot];
+        for blocks in [1_usize, 16, 17, 33] {
+            let owned_rows = make_pq2_rows_16(blocks);
+            let rows: [&[u8]; 16] = std::array::from_fn(|r| owned_rows[r].as_slice());
+            let owned_tokens = make_pq2_tokens_32(blocks);
+            let refs: Vec<&[Pq2Activation]> =
+                owned_tokens.iter().map(Vec::as_slice).collect();
+            let mut panels = Vec::new();
+            for pair in refs.as_chunks::<2>().0 {
+                dot.append_i8mm_pair_blocks(pair[0], pair[1], &mut panels)
+                    .ok_or("valid PQ2 pair panels")?;
+            }
+            for cap in caps {
+                for count in [2_usize, 4, 8, 9, 16, 32] {
+                    let active = &refs[..count];
+                    let panel_slice = Some(&panels[..count / 2 * blocks]);
+                    for use_panels in [None, panel_slice] {
+                        check_pq2_16::<32, true>(cap, rows, active, use_panels)?;
+                        check_pq2_16::<32, false>(cap, rows, active, use_panels)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ptq1_dot_rows_16_matches_8row_across_token_shapes() -> Result<(), &'static str> {
+        use crate::{Ptq1Dotprod, Q8ActivationBlock};
+
+        #[cfg(target_arch = "aarch64")]
+        let Some(dot) = Ptq1Dotprod::detect() else {
+            return Ok(());
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let dot = Ptq1Dotprod { _detected: () };
+        #[cfg(target_arch = "aarch64")]
+        let caps = [dot, Ptq1Dotprod { i8mm: false, ..dot }];
+        #[cfg(not(target_arch = "aarch64"))]
+        let caps = [dot];
+        for blocks in [1_usize, 16, 17, 33] {
+            let owned_rows: Vec<Vec<u8>> = (0..16)
+                .map(|row| {
+                    let mut out = vec![0_u8; blocks * 28];
+                    for (blk, bytes) in out.as_chunks_mut::<28>().0.iter_mut().enumerate() {
+                        for (j, byte) in bytes[..26].iter_mut().enumerate() {
+                            *byte = u8::try_from((row * 29 + blk * 17 + j * 11) % 243)
+                                .unwrap_or_default();
+                        }
+                        let sb = [0x3c00_u16, 0x3555, 0xbc00, 0x3801][(row + blk) % 4];
+                        bytes[26..28].copy_from_slice(&sb.to_le_bytes());
+                    }
+                    out
+                })
+                .collect();
+            let rows: [&[u8]; 16] = std::array::from_fn(|r| owned_rows[r].as_slice());
+            let groups = blocks * 4;
+            let owned_tokens: Vec<Vec<Q8ActivationBlock>> = (0..32)
+                .map(|tok| {
+                    (0..groups)
+                        .map(|g| Q8ActivationBlock {
+                            scale: if tok == 0 {
+                                -0.0
+                            } else {
+                                [0.125_f32, -0.25, f32::from_bits(0x3f80_0001), 0.5]
+                                    [(tok + g) % 4]
+                            },
+                            values: std::array::from_fn(|i| {
+                                i8::from_ne_bytes([
+                                    u8::try_from((i * 5 + tok * 13 + g * 23) % 256)
+                                        .unwrap_or_default(),
+                                ])
+                            }),
+                        })
+                        .collect()
+                })
+                .collect();
+            let refs: Vec<&[Q8ActivationBlock]> =
+                owned_tokens.iter().map(Vec::as_slice).collect();
+            let mut panels = Vec::new();
+            for pair in refs.as_chunks::<2>().0 {
+                dot.append_pinned_i8mm_pair_blocks(pair[0], pair[1], &mut panels)
+                    .ok_or("valid PTQ1 pair panels")?;
+            }
+            for cap in caps {
+                for count in [2_usize, 4, 8, 9, 16, 32] {
+                    let active = &refs[..count];
+                    let panel_slice = Some(&panels[..count / 2 * groups]);
+                    for use_panels in [None, panel_slice] {
+                        let prepared = cap
+                            .prepare_prefill(active, use_panels)
+                            .ok_or("valid PTQ1 16-row tile")?;
+                        let got_p = prepared
+                            .dot_rows_16::<32, true>(rows)
+                            .ok_or("valid PTQ1 16-row pinned")?;
+                        let lo_p = prepared
+                            .dot_rows::<32, true>(std::array::from_fn(|r| rows[r]))
+                            .ok_or("valid PTQ1 lo pinned")?;
+                        let hi_p = prepared
+                            .dot_rows::<32, true>(std::array::from_fn(|r| rows[8 + r]))
+                            .ok_or("valid PTQ1 hi pinned")?;
+                        for r in 0..8 {
+                            assert_eq!(got_p[r].map(f32::to_bits), lo_p[r].map(f32::to_bits));
+                            assert_eq!(got_p[8 + r].map(f32::to_bits), hi_p[r].map(f32::to_bits));
+                        }
+                        let got_s = prepared
+                            .dot_rows_16::<32, false>(rows)
+                            .ok_or("valid PTQ1 16-row source")?;
+                        let lo_s = prepared
+                            .dot_rows::<32, false>(std::array::from_fn(|r| rows[r]))
+                            .ok_or("valid PTQ1 lo source")?;
+                        let hi_s = prepared
+                            .dot_rows::<32, false>(std::array::from_fn(|r| rows[8 + r]))
+                            .ok_or("valid PTQ1 hi source")?;
+                        for r in 0..8 {
+                            assert_eq!(got_s[r].map(f32::to_bits), lo_s[r].map(f32::to_bits));
+                            assert_eq!(got_s[8 + r].map(f32::to_bits), hi_s[r].map(f32::to_bits));
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

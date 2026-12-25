@@ -14895,6 +14895,1240 @@ pub(super) fn sign_quant_detected_dot_scaled_8x_tokens_with_panels<A: super::Q8A
     }
 }
 
+const PREFILL_16_K_TILE: usize = 16;
+
+#[target_feature(enable = "neon,i8mm")]
+fn pq2_8x8_chunks_panels_tile_i8mm<const FUSED: bool>(
+    rows: [&[u8]; 8],
+    panels: &[[&[super::Pq2I8mmPairBlock]; 4]],
+    k_start: usize,
+    k_end: usize,
+    is_first: bool,
+    is_last: bool,
+    outputs: &mut [[[f32; 8]; 8]],
+) -> Option<()> {
+    use core::arch::aarch64::{vdup_n_u16, vdupq_n_f32, vdupq_n_s8, vmaxv_u16};
+    let tile_len = k_end - k_start;
+    let mask = vdupq_n_u8(3);
+    let mask_7fff = vdup_n_u16(0x7fff);
+    let mut umax_scales = vdup_n_u16(0);
+    let row_chunks = rows.map(|row| row.as_chunks::<34>().0);
+
+    for row_half in 0..2 {
+        let rbase = row_half * 4;
+        let half_chunks: [&[[u8; 34]]; 4] = [
+            row_chunks[rbase],
+            row_chunks[rbase + 1],
+            row_chunks[rbase + 2],
+            row_chunks[rbase + 3],
+        ];
+        let mut tile_scales = [vdupq_n_f32(0.0); PREFILL_16_K_TILE];
+        let mut tile_weights =
+            [[([vdupq_n_s8(0); 2], [vdupq_n_s8(0); 2]); 8]; PREFILL_16_K_TILE];
+        unpack_pq2_4rows_tile_i8mm::<PREFILL_16_K_TILE>(
+            half_chunks,
+            k_start..k_end,
+            mask,
+            mask_7fff,
+            &mut umax_scales,
+            &mut tile_weights,
+            &mut tile_scales,
+        );
+        if vmaxv_u16(umax_scales) >= 0x7c00 {
+            return None;
+        }
+        for (chunk_panels, out_chunk) in panels.iter().zip(outputs.iter_mut()) {
+            let out_halves = out_chunk.as_chunks_mut::<4>().0;
+            let mut f_acc = load_pq2_f_acc_4x8(&out_halves[row_half], is_first);
+            for k_off in 0..tile_len {
+                let block_idx = k_start + k_off;
+                if block_idx + 2 < k_end {
+                    for pair_slice in chunk_panels {
+                        let ptr = pair_slice[block_idx + 2].planes.as_ptr().cast::<u8>();
+                        prefetch_l1(ptr);
+                        prefetch_l1(ptr.wrapping_add(128));
+                        prefetch_l1(ptr.wrapping_add(256));
+                    }
+                }
+                pq2_4x_panel_8tok_i8mm_step::<FUSED>(
+                    &tile_weights[k_off],
+                    chunk_panels,
+                    block_idx,
+                    tile_scales[k_off],
+                    &mut f_acc,
+                );
+            }
+            if is_last && !projection_quads_finite(f_acc.as_flattened()) {
+                return None;
+            }
+            store_pq2_f_acc_4x8(&f_acc, &mut out_halves[row_half]);
+        }
+    }
+    Some(())
+}
+
+#[target_feature(enable = "neon,i8mm")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "K-tiled 8-row PQ2 I8MM remainder-token accumulator preserves partial sums across K tiles."
+)]
+fn pq2_8x_tokens_panels_tile_i8mm<const FUSED: bool, const PAIRS: usize, const HAS_ODD: bool>(
+    rows: [&[u8]; 8],
+    panels: &[&[super::Pq2I8mmPairBlock]; PAIRS],
+    tail: &[super::Pq2Activation],
+    k_start: usize,
+    k_end: usize,
+    is_first: bool,
+    is_last: bool,
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    use core::arch::aarch64::{
+        vand_u16, vcvt_f32_f16, vdup_n_u16, vdupq_n_f32, vmax_u16, vmaxv_u16, vreinterpret_f16_u16,
+        vzip1q_f32, vzip2q_f32,
+    };
+    let row_chunks = rows.map(|row| row.as_chunks::<34>().0);
+    let mut max_scale = vdup_n_u16(0);
+    for (half, group) in row_chunks.as_chunks::<4>().0.iter().enumerate() {
+        let rbase = half * 4;
+        let mut sums: [[core::arch::aarch64::float32x4_t; 2]; PAIRS] = if is_first {
+            [[vdupq_n_f32(0.0); 2]; PAIRS]
+        } else {
+            std::array::from_fn(|p| {
+                let c0 = 2 * p;
+                [
+                    load_f32x4_neon(&[
+                        out[rbase][c0],
+                        out[rbase][c0 + 1],
+                        out[rbase + 1][c0],
+                        out[rbase + 1][c0 + 1],
+                    ]),
+                    load_f32x4_neon(&[
+                        out[rbase + 2][c0],
+                        out[rbase + 2][c0 + 1],
+                        out[rbase + 3][c0],
+                        out[rbase + 3][c0 + 1],
+                    ]),
+                ]
+            })
+        };
+        let mut odd_sums: [core::arch::aarch64::float32x4_t; 2] = if HAS_ODD && !is_first {
+            let c0 = 2 * PAIRS;
+            [
+                load_f32x4_neon(&[out[rbase][c0], 0.0, out[rbase + 1][c0], 0.0]),
+                load_f32x4_neon(&[out[rbase + 2][c0], 0.0, out[rbase + 3][c0], 0.0]),
+            ]
+        } else {
+            [vdupq_n_f32(0.0); 2]
+        };
+        for k in k_start..k_end {
+            prefetch_row_blocks(group, k, k_end);
+            if k + 2 < k_end {
+                for panel in panels {
+                    let ptr = panel[k + 2].planes.as_ptr().cast::<u8>();
+                    prefetch_l1(ptr);
+                    prefetch_l1(ptr.wrapping_add(128));
+                    prefetch_l1(ptr.wrapping_add(256));
+                }
+                if HAS_ODD {
+                    let tail_ptr = tail[k + 2].values.as_ptr().cast::<u8>();
+                    prefetch_l1(tail_ptr);
+                    prefetch_l1(tail_ptr.wrapping_add(64));
+                }
+            }
+            let blocks = group.map(|row| &row[k]);
+            let bits = load_f16_scales_x4_pq2(blocks);
+            max_scale = vmax_u16(max_scale, vand_u16(bits, vdup_n_u16(0x7fff)));
+            let active = panels.map(|pair| &pair[k]);
+            let (dots, odd_dots) = pq2_stream_panel_dots::<PAIRS, HAS_ODD>(blocks, active, tail, k);
+            let scales = vcvt_f32_f16(vreinterpret_f16_u16(bits));
+            let paired = [vzip1q_f32(scales, scales), vzip2q_f32(scales, scales)];
+            for ((acc, dot), panel) in sums.iter_mut().zip(dots).zip(active) {
+                pq2_scale_panel::<FUSED>(acc, dot, paired, panel.scales);
+            }
+            if HAS_ODD {
+                pq2_scale_panel::<FUSED>(&mut odd_sums, odd_dots, paired, [tail[k].scale, 0.0]);
+            }
+        }
+        if vmaxv_u16(max_scale) >= 0x7c00 {
+            return None;
+        }
+        if is_last
+            && (!projection_quads_finite(sums.as_flattened())
+                || (HAS_ODD && !projection_quads_finite(&odd_sums)))
+        {
+            return None;
+        }
+        for (pair, acc) in sums.into_iter().enumerate() {
+            let mut tmp = [[0.0_f32; 8]; 8];
+            store_pq2_panel::<false>(acc, &mut tmp, half, pair);
+            for (out_row, tmp_row) in out[rbase..rbase + 4].iter_mut().zip(&tmp[rbase..rbase + 4])
+            {
+                out_row[2 * pair] = tmp_row[2 * pair];
+                out_row[2 * pair + 1] = tmp_row[2 * pair + 1];
+            }
+        }
+        if HAS_ODD {
+            let mut tmp = [[0.0_f32; 8]; 8];
+            store_pq2_panel::<true>(odd_sums, &mut tmp, half, PAIRS);
+            for (out_row, tmp_row) in out[rbase..rbase + 4].iter_mut().zip(&tmp[rbase..rbase + 4])
+            {
+                out_row[2 * PAIRS] = tmp_row[2 * PAIRS];
+            }
+        }
+    }
+    Some(())
+}
+
+#[target_feature(enable = "neon,dotprod")]
+fn pq2_8x8_chunks_tile_dotprod<const FUSED: bool>(
+    rows: [&[u8]; 8],
+    chunks: &[[&[super::Pq2Activation]; 8]],
+    k_start: usize,
+    k_end: usize,
+    is_first: bool,
+    is_last: bool,
+    outputs: &mut [[[f32; 8]; 8]],
+) -> Option<()> {
+    use core::arch::aarch64::vld1q_f32;
+    if is_first {
+        outputs.fill([[0.0_f32; 8]; 8]);
+    }
+    let mask = vdupq_n_u8(3);
+    let row_chunks = rows.map(|row| row.as_chunks::<34>().0);
+
+    for block_idx in k_start..k_end {
+        prefetch_row_blocks(&row_chunks, block_idx, k_end);
+        let blocks: [&[u8; 34]; 8] = std::array::from_fn(|r| &row_chunks[r][block_idx]);
+        let row_scales = widen_row_scales_f16(&blocks)?;
+        for (row_half, half_scales_arr) in row_scales.iter().enumerate() {
+            let rbase = row_half * 4;
+            let (r0_h0, r0_h1) = load_pq2_block_halves(blocks[rbase]);
+            let (r1_h0, r1_h1) = load_pq2_block_halves(blocks[rbase + 1]);
+            let (r2_h0, r2_h1) = load_pq2_block_halves(blocks[rbase + 2]);
+            let (r3_h0, r3_h1) = load_pq2_block_halves(blocks[rbase + 3]);
+            let raw_halves = [[r0_h0, r1_h0, r2_h0, r3_h0], [r0_h1, r1_h1, r2_h1, r3_h1]];
+            for (chunk, out_chunk) in chunks.iter().zip(outputs.iter_mut()) {
+                if row_half == 0 {
+                    prefetch_pq2_tokens_block(chunk, block_idx, k_end);
+                }
+                let a = [
+                    &chunk[0][block_idx],
+                    &chunk[1][block_idx],
+                    &chunk[2][block_idx],
+                    &chunk[3][block_idx],
+                    &chunk[4][block_idx],
+                    &chunk[5][block_idx],
+                    &chunk[6][block_idx],
+                    &chunk[7][block_idx],
+                ];
+                let quads = [
+                    (
+                        [&a[0].values, &a[1].values, &a[2].values, &a[3].values],
+                        load_s32x4(&[a[0].sum, a[1].sum, a[2].sum, a[3].sum]),
+                        [a[0].scale, a[1].scale, a[2].scale, a[3].scale],
+                    ),
+                    (
+                        [&a[4].values, &a[5].values, &a[6].values, &a[7].values],
+                        load_s32x4(&[a[4].sum, a[5].sum, a[6].sum, a[7].sum]),
+                        [a[4].scale, a[5].scale, a[6].scale, a[7].scale],
+                    ),
+                ];
+                let out_halves = out_chunk.as_chunks_mut::<4>().0;
+                for (tok_quad, (planes, sums_vec, scales_arr)) in quads.into_iter().enumerate() {
+                    let mut acc = [[vdupq_n_s32(0); 4]; 4];
+                    for (half, &raw_rows) in raw_halves.iter().enumerate() {
+                        let plane_base = half * 4;
+                        for plane in 0..4 {
+                            let chunk_idx = plane_base + plane;
+                            let a0 = plane_s8x16(planes[0], chunk_idx);
+                            let a1 = plane_s8x16(planes[1], chunk_idx);
+                            let a2 = plane_s8x16(planes[2], chunk_idx);
+                            let a3 = plane_s8x16(planes[3], chunk_idx);
+                            for r in 0..4 {
+                                let w = unpack_pq2_plane_s8(raw_rows[r], plane, mask);
+                                acc[r][0] = vdotq_s32(acc[r][0], w, a0);
+                                acc[r][1] = vdotq_s32(acc[r][1], w, a1);
+                                acc[r][2] = vdotq_s32(acc[r][2], w, a2);
+                                acc[r][3] = vdotq_s32(acc[r][3], w, a3);
+                            }
+                        }
+                    }
+                    // SAFETY: `scales_arr` is an initialized 4-element `f32` array.
+                    let act_scales = unsafe { vld1q_f32(scales_arr.as_ptr()) };
+                    for r in 0..4 {
+                        let reduced = vsubq_s32(
+                            reduce4_s32x4_addp(acc[r][0], acc[r][1], acc[r][2], acc[r][3]),
+                            sums_vec,
+                        );
+                        let row_quads = out_halves[row_half][r].as_chunks_mut::<4>().0;
+                        update_scaled_row4::<FUSED>(
+                            reduced,
+                            half_scales_arr[r],
+                            act_scales,
+                            &mut row_quads[tok_quad],
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if is_last && !outputs.iter().flatten().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(())
+}
+
+#[target_feature(enable = "neon,dotprod")]
+fn pq2_8x_tokens_tile_dotprod<const FUSED: bool>(
+    rows: [&[u8]; 8],
+    tokens: &[&[super::Pq2Activation]],
+    k_start: usize,
+    k_end: usize,
+    is_first: bool,
+    is_last: bool,
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    if is_first {
+        *out = [[0.0_f32; 8]; 8];
+    }
+    let mask = vdupq_n_u8(3);
+    let row_chunks = rows.map(|row| row.as_chunks::<34>().0);
+    for block_idx in k_start..k_end {
+        prefetch_row_blocks(&row_chunks, block_idx, k_end);
+        let blocks: [&[u8; 34]; 8] = std::array::from_fn(|r| &row_chunks[r][block_idx]);
+        let row_scales = widen_row_scales_f16(&blocks)?;
+        let flat_scales = [
+            row_scales[0][0],
+            row_scales[0][1],
+            row_scales[0][2],
+            row_scales[0][3],
+            row_scales[1][0],
+            row_scales[1][1],
+            row_scales[1][2],
+            row_scales[1][3],
+        ];
+        for (r, (&block, &rs)) in blocks.iter().zip(flat_scales.iter()).enumerate() {
+            let (h0, h1) = load_pq2_block_halves(block);
+            let mut w_planes = [vdupq_n_s8(0); 8];
+            for plane in 0..4 {
+                w_planes[plane] = unpack_pq2_plane_s8(h0, plane, mask);
+                w_planes[4 + plane] = unpack_pq2_plane_s8(h1, plane, mask);
+            }
+            for (t, tok) in tokens.iter().enumerate() {
+                let act = &tok[block_idx];
+                let mut acc = vdupq_n_s32(0);
+                for (plane, &w) in w_planes.iter().enumerate() {
+                    acc = vdotq_s32(acc, w, plane_s8x16(&act.values, plane));
+                }
+                let dot_int = vaddvq_s32(acc) - act.sum;
+                let dot_f32 = f32::from(i16::try_from(dot_int).unwrap_or(0));
+                let d = rs * act.scale;
+                out[r][t] = if FUSED {
+                    d.mul_add(dot_f32, out[r][t])
+                } else {
+                    out[r][t] + d * dot_f32
+                };
+            }
+        }
+    }
+    if is_last && !out.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(())
+}
+
+#[target_feature(enable = "neon,i8mm,dotprod")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Dispatches runtime remainder token counts 2..=8 to const-specialized I8MM tile helpers."
+)]
+fn pq2_8x_tokens_panels_tile_dispatch_i8mm<const FUSED: bool>(
+    rows: [&[u8]; 8],
+    tokens: &[&[super::Pq2Activation]],
+    panels: &[&[super::Pq2I8mmPairBlock]],
+    k_start: usize,
+    k_end: usize,
+    is_first: bool,
+    is_last: bool,
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    match tokens.len() {
+        1 => pq2_8x_tokens_tile_dotprod::<FUSED>(rows, tokens, k_start, k_end, is_first, is_last, out),
+        2 => pq2_8x_tokens_panels_tile_i8mm::<FUSED, 1, false>(
+            rows,
+            panels.first_chunk()?,
+            &[],
+            k_start,
+            k_end,
+            is_first,
+            is_last,
+            out,
+        ),
+        3 => pq2_8x_tokens_panels_tile_i8mm::<FUSED, 1, true>(
+            rows,
+            panels.first_chunk()?,
+            tokens[2],
+            k_start,
+            k_end,
+            is_first,
+            is_last,
+            out,
+        ),
+        4 => pq2_8x_tokens_panels_tile_i8mm::<FUSED, 2, false>(
+            rows,
+            panels.first_chunk()?,
+            &[],
+            k_start,
+            k_end,
+            is_first,
+            is_last,
+            out,
+        ),
+        5 => pq2_8x_tokens_panels_tile_i8mm::<FUSED, 2, true>(
+            rows,
+            panels.first_chunk()?,
+            tokens[4],
+            k_start,
+            k_end,
+            is_first,
+            is_last,
+            out,
+        ),
+        6 => pq2_8x_tokens_panels_tile_i8mm::<FUSED, 3, false>(
+            rows,
+            panels.first_chunk()?,
+            &[],
+            k_start,
+            k_end,
+            is_first,
+            is_last,
+            out,
+        ),
+        7 => pq2_8x_tokens_panels_tile_i8mm::<FUSED, 3, true>(
+            rows,
+            panels.first_chunk()?,
+            tokens[6],
+            k_start,
+            k_end,
+            is_first,
+            is_last,
+            out,
+        ),
+        8 => pq2_8x_tokens_panels_tile_i8mm::<FUSED, 4, false>(
+            rows,
+            panels.first_chunk()?,
+            &[],
+            k_start,
+            k_end,
+            is_first,
+            is_last,
+            out,
+        ),
+        _ => None,
+    }
+}
+
+/// K-tiled 16-row PQ2 prefill across full 8-token chunks, reusing each L1-hot
+/// packed activation panel across both 8-row halves before advancing K.
+#[inline]
+pub(super) fn pq2_detected_dot_scaled_16x_chunks<const FUSED: bool>(
+    detected: super::Pq2Dotprod,
+    rows: [&[u8]; 16],
+    chunks: &[[&[super::Pq2Activation]; 8]],
+    panels: Option<&[[&[super::Pq2I8mmPairBlock]; 4]]>,
+    outputs_lo: &mut [[[f32; 8]; 8]],
+    outputs_hi: &mut [[[f32; 8]; 8]],
+) -> Option<()> {
+    let block_count = chunks[0][0].len();
+    let rows_lo: [&[u8]; 8] = std::array::from_fn(|r| rows[r]);
+    let rows_hi: [&[u8]; 8] = std::array::from_fn(|r| rows[8 + r]);
+    let use_i8mm = detected.i8mm && panels.is_some();
+    for k_base in (0..block_count).step_by(PREFILL_16_K_TILE) {
+        let k_end = (k_base + PREFILL_16_K_TILE).min(block_count);
+        let is_first = k_base == 0;
+        let is_last = k_end == block_count;
+        let byte_off = k_base * 34;
+        for &row in &rows_hi {
+            // SAFETY: Safe caller validated every row covers `block_count * 34` bytes.
+            prefetch_l1(unsafe { row.as_ptr().add(byte_off) });
+        }
+        if use_i8mm && let Some(panel_chunks) = panels {
+            // SAFETY: `detected.i8mm` was established by CPU/OS `i8mm` detection.
+            unsafe {
+                pq2_8x8_chunks_panels_tile_i8mm::<FUSED>(
+                    rows_lo,
+                    panel_chunks,
+                    k_base,
+                    k_end,
+                    is_first,
+                    is_last,
+                    outputs_lo,
+                )?;
+            }
+            // SAFETY: `detected.i8mm` was established by CPU/OS `i8mm` detection.
+            unsafe {
+                pq2_8x8_chunks_panels_tile_i8mm::<FUSED>(
+                    rows_hi,
+                    panel_chunks,
+                    k_base,
+                    k_end,
+                    is_first,
+                    is_last,
+                    outputs_hi,
+                )?;
+            }
+        } else {
+            // SAFETY: Unforgeable `Pq2Dotprod` establishes CPU/OS `dotprod` detection.
+            unsafe {
+                pq2_8x8_chunks_tile_dotprod::<FUSED>(
+                    rows_lo, chunks, k_base, k_end, is_first, is_last, outputs_lo,
+                )?;
+            }
+            // SAFETY: Unforgeable `Pq2Dotprod` establishes CPU/OS `dotprod` detection.
+            unsafe {
+                pq2_8x8_chunks_tile_dotprod::<FUSED>(
+                    rows_hi, chunks, k_base, k_end, is_first, is_last, outputs_hi,
+                )?;
+            }
+        }
+    }
+    Some(())
+}
+
+/// K-tiled 16-row PQ2 prefill across `1..=8` remainder tokens, reusing each L1-hot
+/// packed activation panel across both 8-row halves before advancing K.
+#[inline]
+pub(super) fn pq2_detected_dot_scaled_16x_tokens<const FUSED: bool>(
+    detected: super::Pq2Dotprod,
+    rows: [&[u8]; 16],
+    tokens: &[&[super::Pq2Activation]],
+    panels: Option<&[&[super::Pq2I8mmPairBlock]]>,
+    out_lo: &mut [[f32; 8]; 8],
+    out_hi: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    let block_count = tokens[0].len();
+    let rows_lo: [&[u8]; 8] = std::array::from_fn(|r| rows[r]);
+    let rows_hi: [&[u8]; 8] = std::array::from_fn(|r| rows[8 + r]);
+    let use_i8mm = detected.i8mm && panels.is_some() && tokens.len() >= 2;
+    for k_base in (0..block_count).step_by(PREFILL_16_K_TILE) {
+        let k_end = (k_base + PREFILL_16_K_TILE).min(block_count);
+        let is_first = k_base == 0;
+        let is_last = k_end == block_count;
+        let byte_off = k_base * 34;
+        for &row in &rows_hi {
+            // SAFETY: Safe caller validated every row covers `block_count * 34` bytes.
+            prefetch_l1(unsafe { row.as_ptr().add(byte_off) });
+        }
+        if use_i8mm && let Some(panel_slice) = panels {
+            // SAFETY: `detected.i8mm` and `dotprod` were verified at capability construction.
+            unsafe {
+                pq2_8x_tokens_panels_tile_dispatch_i8mm::<FUSED>(
+                    rows_lo,
+                    tokens,
+                    panel_slice,
+                    k_base,
+                    k_end,
+                    is_first,
+                    is_last,
+                    out_lo,
+                )?;
+            }
+            // SAFETY: `detected.i8mm` and `dotprod` were verified at capability construction.
+            unsafe {
+                pq2_8x_tokens_panels_tile_dispatch_i8mm::<FUSED>(
+                    rows_hi,
+                    tokens,
+                    panel_slice,
+                    k_base,
+                    k_end,
+                    is_first,
+                    is_last,
+                    out_hi,
+                )?;
+            }
+        } else {
+            // SAFETY: Unforgeable `Pq2Dotprod` establishes CPU/OS `dotprod` detection.
+            unsafe {
+                pq2_8x_tokens_tile_dotprod::<FUSED>(
+                    rows_lo, tokens, k_base, k_end, is_first, is_last, out_lo,
+                )?;
+            }
+            // SAFETY: Unforgeable `Pq2Dotprod` establishes CPU/OS `dotprod` detection.
+            unsafe {
+                pq2_8x_tokens_tile_dotprod::<FUSED>(
+                    rows_hi, tokens, k_base, k_end, is_first, is_last, out_hi,
+                )?;
+            }
+        }
+    }
+    Some(())
+}
+
+#[target_feature(enable = "neon,i8mm")]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "K-tiled 8-row PTQ1 pinned I8MM chunk kernel keeps 4-lane FP32 accumulators live across K tiles."
+)]
+fn ptq1_8x8_chunks_pinned_panels_tile_i8mm(
+    rows: [&[u8]; 8],
+    panels: &[[&[super::Ptq1PinnedI8mmPairBlock]; 4]],
+    k_start: usize,
+    k_end: usize,
+    is_first: bool,
+    is_last: bool,
+    lanes: &mut [[[[f32; 4]; 8]; 8]],
+    outputs: &mut [[[f32; 8]; 8]],
+) -> Option<()> {
+    use core::arch::aarch64::{
+        vandq_u16, vcvt_f32_f16, vcvt_high_f32_f16, vdupq_n_f32, vdupq_n_s8, vdupq_n_u16,
+        vget_low_f16, vld1q_u16, vmaxq_u16, vmaxvq_u16, vreinterpretq_f16_u16, vzip1q_f32,
+        vzip2q_f32,
+    };
+    let tile_len = k_end - k_start;
+    let row_chunks = rows.map(|row| row.as_chunks::<28>().0);
+    let zero_s32 = vdupq_n_s32(0);
+    let mask_7fff = vdupq_n_u16(0x7fff);
+    let mut umax_scales = vdupq_n_u16(0);
+
+    let mut tile_rs = [[vdupq_n_f32(0.0); 4]; PREFILL_16_K_TILE];
+    for (k_off, rs_slot) in tile_rs.iter_mut().enumerate().take(tile_len) {
+        let block_idx = k_start + k_off;
+        prefetch_row_blocks(&row_chunks, block_idx, k_end);
+        let bits: [u16; 8] = std::array::from_fn(|r| ptq1_scale_u16(&row_chunks[r][block_idx]));
+        // SAFETY: `bits` is an initialized eight-element `u16` array.
+        let raw = unsafe { vld1q_u16(bits.as_ptr()) };
+        umax_scales = vmaxq_u16(umax_scales, vandq_u16(raw, mask_7fff));
+        let half = vreinterpretq_f16_u16(raw);
+        let f_lo = vcvt_f32_f16(vget_low_f16(half));
+        let f_hi = vcvt_high_f32_f16(half);
+        *rs_slot = [
+            vzip1q_f32(f_lo, f_lo),
+            vzip2q_f32(f_lo, f_lo),
+            vzip1q_f32(f_hi, f_hi),
+            vzip2q_f32(f_hi, f_hi),
+        ];
+    }
+    if vmaxvq_u16(umax_scales) >= 0x7c00 {
+        return None;
+    }
+
+    for row_half in 0..2 {
+        let rp_base = row_half * 2;
+        let r0 = row_half * 4;
+        let mut tile_w = [[[[vdupq_n_s8(0); 4]; 2]; 4]; PREFILL_16_K_TILE];
+        for (k_off, w_groups) in tile_w.iter_mut().enumerate().take(tile_len) {
+            let block_idx = k_start + k_off;
+            for rp_local in 0..2 {
+                let r = r0 + rp_local * 2;
+                let t_r0 = unpack_ptq1_vectors(&row_chunks[r][block_idx]);
+                let t_r1 = unpack_ptq1_vectors(&row_chunks[r + 1][block_idx]);
+                for (group, group_pair) in w_groups.iter_mut().enumerate() {
+                    group_pair[rp_local] = pack_pinned_lane_pair(
+                        t_r0[group * 2],
+                        t_r0[group * 2 + 1],
+                        t_r1[group * 2],
+                        t_r1[group * 2 + 1],
+                    );
+                }
+            }
+        }
+        for (c, chunk_panels) in panels.iter().enumerate() {
+            for p_half in 0..2 {
+                let p_base = p_half * 2;
+                let (mut acc0, mut acc1) = if is_first {
+                    ([[vdupq_n_f32(0.0); 4]; 2], [[vdupq_n_f32(0.0); 4]; 2])
+                } else {
+                    (
+                        load_ptq1_lanes_half_pair(&lanes[c], r0, p_base),
+                        load_ptq1_lanes_half_pair(&lanes[c], r0 + 2, p_base),
+                    )
+                };
+                for (k_off, (rs_quad, w_groups)) in
+                    tile_rs.iter().zip(tile_w.iter()).enumerate().take(tile_len)
+                {
+                    let act_base = (k_start + k_off) * 4;
+                    let rs_pair = [rs_quad[rp_base], rs_quad[rp_base + 1]];
+                    for (dp, pair_slice) in chunk_panels[p_base..p_base + 2].iter().enumerate() {
+                        if k_off + 1 < tile_len {
+                            let next_ptr = pair_slice[act_base + 4].planes.as_ptr().cast::<u8>();
+                            prefetch_l1(next_ptr);
+                            prefetch_l1(next_ptr.wrapping_add(64));
+                            prefetch_l1(next_ptr.wrapping_add(128));
+                            prefetch_l1(next_ptr.wrapping_add(192));
+                            prefetch_l1(next_ptr.wrapping_add(256));
+                        }
+                        for (group, w_pair) in w_groups.iter().enumerate() {
+                            ptq1_pinned_smmla_planes_dual(
+                                w_pair,
+                                &pair_slice[act_base + group],
+                                rs_pair,
+                                zero_s32,
+                                &mut acc0[dp],
+                                &mut acc1[dp],
+                            );
+                        }
+                    }
+                }
+                if is_last {
+                    for dp in 0..2 {
+                        ptq1_pinned_reduce_pair_acc(
+                            &acc0[dp],
+                            r0,
+                            p_base + dp,
+                            &mut outputs[c],
+                        )?;
+                        ptq1_pinned_reduce_pair_acc(
+                            &acc1[dp],
+                            r0 + 2,
+                            p_base + dp,
+                            &mut outputs[c],
+                        )?;
+                    }
+                } else {
+                    store_ptq1_lanes_half_pair(&acc0, &mut lanes[c], r0, p_base);
+                    store_ptq1_lanes_half_pair(&acc1, &mut lanes[c], r0 + 2, p_base);
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+#[target_feature(enable = "neon,dotprod")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "K-tiled 8-row PTQ1 pinned SDOT chunk kernel preserves 4-lane FP32 accumulators across K tiles."
+)]
+fn ptq1_8x8_chunks_pinned_tile_dotprod<A: super::Q8ActivationView>(
+    rows: [&[u8]; 8],
+    chunks: &[[&[A]; 8]],
+    k_start: usize,
+    k_end: usize,
+    is_first: bool,
+    is_last: bool,
+    lanes: &mut [[[[f32; 4]; 8]; 8]],
+    outputs: &mut [[[f32; 8]; 8]],
+) -> Option<()> {
+    use core::arch::aarch64::{vdupq_n_f32, vdupq_n_s8};
+    let tile_len = k_end - k_start;
+    let row_chunks = rows.map(|row| row.as_chunks::<28>().0);
+    let mut scales_lo = [[0.0_f32; 4]; PREFILL_16_K_TILE];
+    let mut scales_hi = [[0.0_f32; 4]; PREFILL_16_K_TILE];
+    for k_off in 0..tile_len {
+        let block_idx = k_start + k_off;
+        prefetch_row_blocks(&row_chunks, block_idx, k_end);
+        let blocks: [&[u8; 28]; 8] = std::array::from_fn(|r| &row_chunks[r][block_idx]);
+        let row_scales = ptq1_validate_row_scales(&blocks)?;
+        scales_lo[k_off] = [row_scales[0], row_scales[1], row_scales[2], row_scales[3]];
+        scales_hi[k_off] = [row_scales[4], row_scales[5], row_scales[6], row_scales[7]];
+    }
+    for row_half in 0..2 {
+        let rbase = row_half * 4;
+        let half_scales = if row_half == 0 {
+            &scales_lo[..tile_len]
+        } else {
+            &scales_hi[..tile_len]
+        };
+        let mut half_trits = [[[vdupq_n_s8(0); 8]; 4]; PREFILL_16_K_TILE];
+        for (k_off, dst_block) in half_trits.iter_mut().take(tile_len).enumerate() {
+            let block_idx = k_start + k_off;
+            for (r, dst_row) in dst_block.iter_mut().enumerate() {
+                *dst_row = unpack_ptq1_vectors(&row_chunks[rbase + r][block_idx]);
+            }
+        }
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            for tok_half in 0..2 {
+                let tbase = tok_half * 4;
+                let tok_quad = [
+                    chunk[tbase],
+                    chunk[tbase + 1],
+                    chunk[tbase + 2],
+                    chunk[tbase + 3],
+                ];
+                let acc_init = if is_first {
+                    [[vdupq_n_f32(0.0); 4]; 4]
+                } else {
+                    std::array::from_fn(|r| {
+                        std::array::from_fn(|t| {
+                            load_f32x4_neon(&lanes[chunk_idx][rbase + r][tbase + t])
+                        })
+                    })
+                };
+                let acc = ptq1_pinned_quad_k_tile(
+                    &half_trits[..tile_len],
+                    half_scales,
+                    tok_quad,
+                    k_start,
+                    acc_init,
+                );
+                if is_last {
+                    for r in 0..4 {
+                        for t in 0..4 {
+                            let mut l = [0.0_f32; 4];
+                            store_f32x4_neon(acc[r][t], &mut l);
+                            let val = (l[0] + l[1]) + (l[2] + l[3]);
+                            if !val.is_finite() {
+                                return None;
+                            }
+                            outputs[chunk_idx][rbase + r][tbase + t] = val;
+                        }
+                    }
+                } else {
+                    for r in 0..4 {
+                        for t in 0..4 {
+                            store_f32x4_neon(
+                                acc[r][t],
+                                &mut lanes[chunk_idx][rbase + r][tbase + t],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+#[target_feature(enable = "neon,i8mm,dotprod")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "K-tiled 8-row PTQ1 pinned I8MM remainder-token kernel preserves 4-lane FP32 accumulators across K tiles."
+)]
+fn ptq1_8x_tokens_pinned_tile_i8mm<A: super::Q8ActivationView>(
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    panels: Option<&[&[super::Ptq1PinnedI8mmPairBlock]]>,
+    k_start: usize,
+    k_end: usize,
+    is_first: bool,
+    is_last: bool,
+    lanes: &mut [[[f32; 4]; 8]; 8],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    use core::arch::aarch64::{vcvtq_f32_s32, vdupq_n_f32, vfmaq_f32};
+    let row_chunks = rows.map(|row| row.as_chunks::<28>().0);
+    let zero_s32 = vdupq_n_s32(0);
+    let pairs = tokens.len() / 2;
+    let has_odd = !tokens.len().is_multiple_of(2);
+    for block_idx in k_start..k_end {
+        let blocks: [&[u8; 28]; 8] = std::array::from_fn(|r| &row_chunks[r][block_idx]);
+        let row_scales = ptq1_validate_row_scales(&blocks)?;
+        let act_base = block_idx * 4;
+        if let Some(panel_slice) = panels
+            && pairs > 0
+        {
+            for rp in 0..4 {
+                let r0 = rp * 2;
+                let t_r0 = unpack_ptq1_vectors(blocks[r0]);
+                let t_r1 = unpack_ptq1_vectors(blocks[r0 + 1]);
+                let rs_vec = load_f32x4_neon(&[
+                    row_scales[r0],
+                    row_scales[r0],
+                    row_scales[r0 + 1],
+                    row_scales[r0 + 1],
+                ]);
+                for (p, pair_panel) in panel_slice.iter().enumerate().take(pairs) {
+                    let t0 = 2 * p;
+                    let mut acc = if is_first && block_idx == k_start {
+                        [vdupq_n_f32(0.0); 4]
+                    } else {
+                        [
+                            load_f32x4_neon(&lanes[r0][t0]),
+                            load_f32x4_neon(&lanes[r0][t0 + 1]),
+                            load_f32x4_neon(&lanes[r0 + 1][t0]),
+                            load_f32x4_neon(&lanes[r0 + 1][t0 + 1]),
+                        ]
+                    };
+                    for group in 0..4 {
+                        let w_pair = pack_pinned_lane_pair(
+                            t_r0[group * 2],
+                            t_r0[group * 2 + 1],
+                            t_r1[group * 2],
+                            t_r1[group * 2 + 1],
+                        );
+                        let panel = &pair_panel[act_base + group];
+                        let p_vecs = [
+                            load_s8x16(&panel.planes[0]),
+                            load_s8x16(&panel.planes[1]),
+                            load_s8x16(&panel.planes[2]),
+                            load_s8x16(&panel.planes[3]),
+                        ];
+                        let as_vec = load_f32x2_dup_neon(&panel.scales);
+                        ptq1_pinned_smmla_planes(
+                            w_pair, p_vecs, as_vec, rs_vec, zero_s32, &mut acc,
+                        );
+                    }
+                    store_f32x4_neon(acc[0], &mut lanes[r0][t0]);
+                    store_f32x4_neon(acc[1], &mut lanes[r0][t0 + 1]);
+                    store_f32x4_neon(acc[2], &mut lanes[r0 + 1][t0]);
+                    store_f32x4_neon(acc[3], &mut lanes[r0 + 1][t0 + 1]);
+                }
+            }
+        }
+        let odd_start = if panels.is_some() { pairs * 2 } else { 0 };
+        if has_odd || panels.is_none() {
+            for group in 0..4 {
+                for (r, (&block, &rs)) in blocks.iter().zip(row_scales.iter()).enumerate() {
+                    let (w0, w1) = unpack_ptq1_group(block, group);
+                    for (t, tok) in tokens.iter().enumerate().skip(odd_start) {
+                        let act = &tok[act_base + group];
+                        let ah = act.values().as_chunks::<16>().0;
+                        let sdot = sdot32_vec(w0, w1, load_s8x16(&ah[0]), load_s8x16(&ah[1]));
+                        let cur = if is_first && block_idx == k_start && group == 0 {
+                            vdupq_n_f32(0.0)
+                        } else {
+                            load_f32x4_neon(&lanes[r][t])
+                        };
+                        let next =
+                            vfmaq_f32(cur, vcvtq_f32_s32(sdot), vdupq_n_f32(rs * act.scale()));
+                        store_f32x4_neon(next, &mut lanes[r][t]);
+                    }
+                }
+            }
+        }
+    }
+    if is_last {
+        *out = [[0.0_f32; 8]; 8];
+        for (row_lanes, out_row) in lanes.iter().zip(out.iter_mut()) {
+            for (l, dst) in row_lanes.iter().zip(out_row.iter_mut()).take(tokens.len()) {
+                let val = (l[0] + l[1]) + (l[2] + l[3]);
+                if !val.is_finite() {
+                    return None;
+                }
+                *dst = val;
+            }
+        }
+    }
+    Some(())
+}
+
+#[target_feature(enable = "neon,dotprod")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "K-tiled 8-row PTQ1 pinned SDOT remainder-token kernel preserves 4-lane FP32 accumulators across K tiles."
+)]
+fn ptq1_8x_tokens_pinned_tile_dotprod<A: super::Q8ActivationView>(
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    k_start: usize,
+    k_end: usize,
+    is_first: bool,
+    is_last: bool,
+    lanes: &mut [[[f32; 4]; 8]; 8],
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    use core::arch::aarch64::{vcvtq_f32_s32, vdupq_n_f32, vfmaq_f32};
+    if is_first {
+        *lanes = [[[0.0_f32; 4]; 8]; 8];
+    }
+    let row_chunks = rows.map(|row| row.as_chunks::<28>().0);
+    for block_idx in k_start..k_end {
+        let blocks: [&[u8; 28]; 8] = std::array::from_fn(|r| &row_chunks[r][block_idx]);
+        let row_scales = ptq1_validate_row_scales(&blocks)?;
+        for group in 0..4 {
+            let act_idx = block_idx * 4 + group;
+            for (r, (&block, &rs)) in blocks.iter().zip(row_scales.iter()).enumerate() {
+                let (w0, w1) = unpack_ptq1_group(block, group);
+                for (t, tok) in tokens.iter().enumerate() {
+                    let act = &tok[act_idx];
+                    let ah = act.values().as_chunks::<16>().0;
+                    let sdot = sdot32_vec(w0, w1, load_s8x16(&ah[0]), load_s8x16(&ah[1]));
+                    let cur = load_f32x4_neon(&lanes[r][t]);
+                    let next = vfmaq_f32(cur, vcvtq_f32_s32(sdot), vdupq_n_f32(rs * act.scale()));
+                    store_f32x4_neon(next, &mut lanes[r][t]);
+                }
+            }
+        }
+    }
+    if is_last {
+        *out = [[0.0_f32; 8]; 8];
+        for (row_lanes, out_row) in lanes.iter().zip(out.iter_mut()) {
+            for (l, dst) in row_lanes.iter().zip(out_row.iter_mut()).take(tokens.len()) {
+                let val = (l[0] + l[1]) + (l[2] + l[3]);
+                if !val.is_finite() {
+                    return None;
+                }
+                *dst = val;
+            }
+        }
+    }
+    Some(())
+}
+
+#[target_feature(enable = "neon,dotprod")]
+fn ptq1_8x_tokens_source_tile_dotprod<A: super::Q8ActivationView>(
+    rows: [&[u8]; 8],
+    tokens: &[&[A]],
+    k_start: usize,
+    k_end: usize,
+    is_first: bool,
+    is_last: bool,
+    out: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    if is_first {
+        *out = [[0.0_f32; 8]; 8];
+    }
+    let row_chunks = rows.map(|row| row.as_chunks::<28>().0);
+    for block_idx in k_start..k_end {
+        let blocks: [&[u8; 28]; 8] = std::array::from_fn(|r| &row_chunks[r][block_idx]);
+        let row_scales = ptq1_validate_row_scales(&blocks)?;
+        let act_base = block_idx * 4;
+        for (r, (&block, &rs)) in blocks.iter().zip(row_scales.iter()).enumerate() {
+            let weights: [(int8x16_t, int8x16_t); 4] =
+                std::array::from_fn(|group| unpack_ptq1_group(block, group));
+            for (t, tok) in tokens.iter().enumerate() {
+                let mut dot_sum = 0.0_f32;
+                for (group, &(w0, w1)) in weights.iter().enumerate() {
+                    let act = &tok[act_base + group];
+                    let ah = act.values().as_chunks::<16>().0;
+                    let sdot = vaddvq_s32(sdot32_vec(w0, w1, load_s8x16(&ah[0]), load_s8x16(&ah[1])));
+                    let dot_f32 = f32::from(i16::try_from(sdot).unwrap_or(0));
+                    dot_sum += dot_f32 * act.scale();
+                }
+                out[r][t] += rs * dot_sum;
+            }
+        }
+    }
+    if is_last && !out.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(())
+}
+
+/// K-tiled 16-row `PTQ1_0` prefill across full 8-token chunks, reusing each L1-hot
+/// packed activation panel across both 8-row halves before advancing K.
+#[inline]
+#[expect(
+    clippy::too_many_lines,
+    reason = "K-tiled 16-row PTQ1 prefill dispatches pinned I8MM/SDOT and source paths over shared K tiles."
+)]
+pub(super) fn ptq1_detected_dot_scaled_16x_chunks<
+    const PINNED: bool,
+    A: super::Q8ActivationView,
+>(
+    detected: super::Ptq1Dotprod,
+    rows: [&[u8]; 16],
+    chunks: &[[&[A]; 8]],
+    panels: Option<&[[&[super::Ptq1PinnedI8mmPairBlock]; 4]]>,
+    outputs_lo: &mut [[[f32; 8]; 8]],
+    outputs_hi: &mut [[[f32; 8]; 8]],
+) -> Option<()> {
+    let block_count = rows[0].len() / 28;
+    let rows_lo: [&[u8]; 8] = std::array::from_fn(|r| rows[r]);
+    let rows_hi: [&[u8]; 8] = std::array::from_fn(|r| rows[8 + r]);
+    let chunk_count = chunks.len();
+    if PINNED {
+        let mut lanes_lo_2 = [[[[0.0_f32; 4]; 8]; 8]; 2];
+        let mut lanes_hi_2 = [[[[0.0_f32; 4]; 8]; 8]; 2];
+        let mut lanes_lo_8 = [[[[0.0_f32; 4]; 8]; 8]; 8];
+        let mut lanes_hi_8 = [[[[0.0_f32; 4]; 8]; 8]; 8];
+        let (lanes_lo, lanes_hi): (&mut [[[[f32; 4]; 8]; 8]], &mut [[[[f32; 4]; 8]; 8]]) =
+            if chunk_count <= 2 {
+                (&mut lanes_lo_2[..chunk_count], &mut lanes_hi_2[..chunk_count])
+            } else {
+                (&mut lanes_lo_8[..chunk_count], &mut lanes_hi_8[..chunk_count])
+            };
+        let use_i8mm = detected.i8mm && panels.is_some();
+        for k_base in (0..block_count).step_by(PREFILL_16_K_TILE) {
+            let k_end = (k_base + PREFILL_16_K_TILE).min(block_count);
+            let is_first = k_base == 0;
+            let is_last = k_end == block_count;
+            let byte_off = k_base * 28;
+            for &row in &rows_hi {
+                // SAFETY: Safe caller validated every row covers `block_count * 28` bytes.
+                prefetch_l1(unsafe { row.as_ptr().add(byte_off) });
+            }
+            if use_i8mm && let Some(panel_chunks) = panels {
+                // SAFETY: `detected.i8mm` was established by CPU/OS `i8mm` detection.
+                unsafe {
+                    ptq1_8x8_chunks_pinned_panels_tile_i8mm(
+                        rows_lo,
+                        panel_chunks,
+                        k_base,
+                        k_end,
+                        is_first,
+                        is_last,
+                        lanes_lo,
+                        outputs_lo,
+                    )?;
+                }
+                // SAFETY: `detected.i8mm` was established by CPU/OS `i8mm` detection.
+                unsafe {
+                    ptq1_8x8_chunks_pinned_panels_tile_i8mm(
+                        rows_hi,
+                        panel_chunks,
+                        k_base,
+                        k_end,
+                        is_first,
+                        is_last,
+                        lanes_hi,
+                        outputs_hi,
+                    )?;
+                }
+            } else {
+                // SAFETY: Constructing `Ptq1Dotprod` verified CPU/OS `dotprod` detection.
+                unsafe {
+                    ptq1_8x8_chunks_pinned_tile_dotprod(
+                        rows_lo, chunks, k_base, k_end, is_first, is_last, lanes_lo, outputs_lo,
+                    )?;
+                }
+                // SAFETY: Constructing `Ptq1Dotprod` verified CPU/OS `dotprod` detection.
+                unsafe {
+                    ptq1_8x8_chunks_pinned_tile_dotprod(
+                        rows_hi, chunks, k_base, k_end, is_first, is_last, lanes_hi, outputs_hi,
+                    )?;
+                }
+            }
+        }
+        return Some(());
+    }
+    for k_base in (0..block_count).step_by(PREFILL_16_K_TILE) {
+        let k_end = (k_base + PREFILL_16_K_TILE).min(block_count);
+        let is_first = k_base == 0;
+        let is_last = k_end == block_count;
+        let byte_off = k_base * 28;
+        for &row in &rows_hi {
+            // SAFETY: Safe caller validated every row covers `block_count * 28` bytes.
+            prefetch_l1(unsafe { row.as_ptr().add(byte_off) });
+        }
+        for ((chunk, out_lo), out_hi) in chunks
+            .iter()
+            .zip(outputs_lo.iter_mut())
+            .zip(outputs_hi.iter_mut())
+        {
+            // SAFETY: Constructing `Ptq1Dotprod` verified CPU/OS `dotprod` detection.
+            unsafe {
+                ptq1_8x_tokens_source_tile_dotprod(
+                    rows_lo, chunk, k_base, k_end, is_first, is_last, out_lo,
+                )?;
+            }
+            // SAFETY: Constructing `Ptq1Dotprod` verified CPU/OS `dotprod` detection.
+            unsafe {
+                ptq1_8x_tokens_source_tile_dotprod(
+                    rows_hi, chunk, k_base, k_end, is_first, is_last, out_hi,
+                )?;
+            }
+        }
+    }
+    Some(())
+}
+
+/// K-tiled 16-row `PTQ1_0` prefill across `1..=8` remainder tokens, reusing each L1-hot
+/// packed activation panel across both 8-row halves before advancing K.
+#[inline]
+pub(super) fn ptq1_detected_dot_scaled_16x_tokens<
+    const PINNED: bool,
+    A: super::Q8ActivationView,
+>(
+    detected: super::Ptq1Dotprod,
+    rows: [&[u8]; 16],
+    tokens: &[&[A]],
+    panels: Option<&[&[super::Ptq1PinnedI8mmPairBlock]]>,
+    out_lo: &mut [[f32; 8]; 8],
+    out_hi: &mut [[f32; 8]; 8],
+) -> Option<()> {
+    let block_count = rows[0].len() / 28;
+    let rows_lo: [&[u8]; 8] = std::array::from_fn(|r| rows[r]);
+    let rows_hi: [&[u8]; 8] = std::array::from_fn(|r| rows[8 + r]);
+    if PINNED {
+        let mut lanes_lo = [[[0.0_f32; 4]; 8]; 8];
+        let mut lanes_hi = [[[0.0_f32; 4]; 8]; 8];
+        let use_i8mm = detected.i8mm && panels.is_some() && tokens.len() >= 2;
+        for k_base in (0..block_count).step_by(PREFILL_16_K_TILE) {
+            let k_end = (k_base + PREFILL_16_K_TILE).min(block_count);
+            let is_first = k_base == 0;
+            let is_last = k_end == block_count;
+            let byte_off = k_base * 28;
+            for &row in &rows_hi {
+                // SAFETY: Safe caller validated every row covers `block_count * 28` bytes.
+                prefetch_l1(unsafe { row.as_ptr().add(byte_off) });
+            }
+            if use_i8mm {
+                // SAFETY: `detected.i8mm` and `dotprod` were verified at capability construction.
+                unsafe {
+                    ptq1_8x_tokens_pinned_tile_i8mm(
+                        rows_lo,
+                        tokens,
+                        panels,
+                        k_base,
+                        k_end,
+                        is_first,
+                        is_last,
+                        &mut lanes_lo,
+                        out_lo,
+                    )?;
+                }
+                // SAFETY: `detected.i8mm` and `dotprod` were verified at capability construction.
+                unsafe {
+                    ptq1_8x_tokens_pinned_tile_i8mm(
+                        rows_hi,
+                        tokens,
+                        panels,
+                        k_base,
+                        k_end,
+                        is_first,
+                        is_last,
+                        &mut lanes_hi,
+                        out_hi,
+                    )?;
+                }
+            } else {
+                // SAFETY: Constructing `Ptq1Dotprod` verified CPU/OS `dotprod` detection.
+                unsafe {
+                    ptq1_8x_tokens_pinned_tile_dotprod(
+                        rows_lo,
+                        tokens,
+                        k_base,
+                        k_end,
+                        is_first,
+                        is_last,
+                        &mut lanes_lo,
+                        out_lo,
+                    )?;
+                }
+                // SAFETY: Constructing `Ptq1Dotprod` verified CPU/OS `dotprod` detection.
+                unsafe {
+                    ptq1_8x_tokens_pinned_tile_dotprod(
+                        rows_hi,
+                        tokens,
+                        k_base,
+                        k_end,
+                        is_first,
+                        is_last,
+                        &mut lanes_hi,
+                        out_hi,
+                    )?;
+                }
+            }
+        }
+        return Some(());
+    }
+    for k_base in (0..block_count).step_by(PREFILL_16_K_TILE) {
+        let k_end = (k_base + PREFILL_16_K_TILE).min(block_count);
+        let is_first = k_base == 0;
+        let is_last = k_end == block_count;
+        let byte_off = k_base * 28;
+        for &row in &rows_hi {
+            // SAFETY: Safe caller validated every row covers `block_count * 28` bytes.
+            prefetch_l1(unsafe { row.as_ptr().add(byte_off) });
+        }
+        // SAFETY: Constructing `Ptq1Dotprod` verified CPU/OS `dotprod` detection.
+        unsafe {
+            ptq1_8x_tokens_source_tile_dotprod(
+                rows_lo, tokens, k_base, k_end, is_first, is_last, out_lo,
+            )?;
+        }
+        // SAFETY: Constructing `Ptq1Dotprod` verified CPU/OS `dotprod` detection.
+        unsafe {
+            ptq1_8x_tokens_source_tile_dotprod(
+                rows_hi, tokens, k_base, k_end, is_first, is_last, out_hi,
+            )?;
+        }
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod pq2_sve_tests {
     use super::{has_dotprod, has_sve, pq2_scaled_1row_asm, pq2_scaled_rows_with_sve};

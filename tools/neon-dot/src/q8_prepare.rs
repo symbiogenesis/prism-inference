@@ -162,6 +162,69 @@ fn portable_pq2_pair(
     Some(out)
 }
 
+/// Quantizes one `1024`-element block directly into eight `128`-element
+/// [`Pq2Activation`] blocks in consumption order without heap allocation.
+///
+/// Matches four consecutive calls to [`quantize_pq2_activation_pair`] bit for bit,
+/// keeping the caller's 4 KiB block hot in L1D. Rejects nonfinite inputs, scale
+/// overflow, and out-of-range codes.
+#[inline]
+#[must_use]
+pub fn quantize_pq2_block_1024<const PINNED: bool>(
+    values: &[f32; 1024],
+) -> Option<[Pq2Activation; 8]> {
+    let quarters = values.as_chunks::<256>().0;
+    let p0 = quantize_pq2_activation_pair(&quarters[0], PINNED)?;
+    let p1 = quantize_pq2_activation_pair(&quarters[1], PINNED)?;
+    let p2 = quantize_pq2_activation_pair(&quarters[2], PINNED)?;
+    let p3 = quantize_pq2_activation_pair(&quarters[3], PINNED)?;
+    Some([p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1]])
+}
+
+/// Quantizes one `1024`-element block into 32 `(scale, sum, codes)` `Q8_0` blocks
+/// without heap allocation, keeping the caller's 4 KiB block hot in L1D.
+///
+/// Uses ties-to-even rounding when `PINNED`, ties away from zero otherwise.
+/// Uses `max * 0x3c01_0204` / `127.0 / max` scale selection when `NATIVE_SCALE`,
+/// or `max / 127.0` / `1.0 / d` otherwise. Rejects nonfinite inputs/scales and
+/// out-of-range codes.
+#[inline]
+#[must_use]
+pub fn quantize_q8_0_block_1024<const PINNED: bool, const NATIVE_SCALE: bool>(
+    values: &[f32; 1024],
+) -> Option<[(f32, f32, [i8; 32]); 32]> {
+    let mut out = [(0.0_f32, 0.0_f32, [0_i8; 32]); 32];
+    for (chunk, slot) in values.as_chunks::<32>().0.iter().zip(out.iter_mut()) {
+        let maximum = q8_max_abs(chunk)?;
+        let d = if NATIVE_SCALE {
+            maximum * f32::from_bits(0x3c01_0204)
+        } else {
+            maximum / 127.0
+        };
+        let inverse_scale = if d == 0.0 {
+            0.0
+        } else if NATIVE_SCALE {
+            127.0 / maximum
+        } else {
+            1.0 / d
+        };
+        let scale = crate::half_to_float(crate::float_to_half(d));
+        if !scale.is_finite() {
+            return None;
+        }
+        if inverse_scale == 0.0 {
+            let sum = crate::half_to_float(crate::float_to_half(0.0 * d));
+            *slot = (scale, sum, [0_i8; 32]);
+            continue;
+        }
+        let (codes, sum_i32) = quantize_q8_codes::<PINNED>(chunk, inverse_scale)?;
+        let sum_f32 = f32::from(i16::try_from(sum_i32).ok()?);
+        let sum = crate::half_to_float(crate::float_to_half(sum_f32 * d));
+        *slot = (scale, sum, codes);
+    }
+    Some(out)
+}
+
 #[cfg(any(test, not(target_arch = "aarch64")))]
 #[expect(
     clippy::as_conversions,
@@ -570,6 +633,88 @@ mod tests {
         overflow[0] = f32::MIN_POSITIVE * 0.25;
         assert!(quantize_pq2_activation_pair(&overflow, true).is_none());
         assert!(quantize_pq2_activation_pair(&overflow, false).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn block_1024_quantizers_match_chunk_helpers_and_reject_edges() -> Result<(), &'static str> {
+        let pattern = [
+            0.0_f32, -0.0, 0.5, -0.5, 1.5, -1.5, 31.25, -63.75, 127.0, -127.0, 0.125, -0.375,
+        ];
+        let values: [f32; 1024] = std::array::from_fn(|i| pattern[i % pattern.len()]);
+
+        for pinned in [false, true] {
+            let got = if pinned {
+                super::quantize_pq2_block_1024::<true>(&values)
+            } else {
+                super::quantize_pq2_block_1024::<false>(&values)
+            }
+            .ok_or("valid pq2 block 1024")?;
+            for (q, quarter) in values.as_chunks::<256>().0.iter().enumerate() {
+                let expected = quantize_pq2_activation_pair(quarter, pinned)
+                    .ok_or("valid pq2 quarter")?;
+                for half in 0..2 {
+                    assert_eq!(
+                        got[q * 2 + half].scale.to_bits(),
+                        expected[half].scale.to_bits()
+                    );
+                    assert_eq!(got[q * 2 + half].values, expected[half].values);
+                    assert_eq!(got[q * 2 + half].sum, expected[half].sum);
+                }
+            }
+        }
+
+        for (pinned, native_scale) in [(false, false), (false, true), (true, false), (true, true)] {
+            let got = match (pinned, native_scale) {
+                (false, false) => super::quantize_q8_0_block_1024::<false, false>(&values),
+                (false, true) => super::quantize_q8_0_block_1024::<false, true>(&values),
+                (true, false) => super::quantize_q8_0_block_1024::<true, false>(&values),
+                (true, true) => super::quantize_q8_0_block_1024::<true, true>(&values),
+            }
+            .ok_or("valid q8_0 block 1024")?;
+            for (idx, chunk) in values.as_chunks::<32>().0.iter().enumerate() {
+                let maximum = q8_max_abs(chunk).ok_or("valid max")?;
+                let d = if native_scale {
+                    maximum * f32::from_bits(0x3c01_0204)
+                } else {
+                    maximum / 127.0
+                };
+                let inv = if native_scale {
+                    127.0 / maximum
+                } else {
+                    1.0 / d
+                };
+                let (exp_codes, exp_sum_i32) = if pinned {
+                    quantize_q8_codes::<true>(chunk, inv)
+                } else {
+                    quantize_q8_codes::<false>(chunk, inv)
+                }
+                .ok_or("valid codes")?;
+                let exp_scale = crate::half_to_float(crate::float_to_half(d));
+                let exp_sum = crate::half_to_float(crate::float_to_half(
+                    f32::from(i16::try_from(exp_sum_i32).map_err(|_| "sum range")?) * d,
+                ));
+                assert_eq!(got[idx].0.to_bits(), exp_scale.to_bits());
+                assert_eq!(got[idx].1.to_bits(), exp_sum.to_bits());
+                assert_eq!(got[idx].2, exp_codes);
+            }
+        }
+
+        let zeros = [-0.0_f32; 1024];
+        let pq2_zero = super::quantize_pq2_block_1024::<true>(&zeros).ok_or("zero pq2")?;
+        assert!(pq2_zero.iter().all(|b| b.scale.to_bits() == 0 && b.sum == 0));
+        let q8_zero =
+            super::quantize_q8_0_block_1024::<true, true>(&zeros).ok_or("zero q8_0")?;
+        assert!(q8_zero.iter().all(|b| b.0.to_bits() == 0 && b.1.to_bits() == 0));
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_vals = values;
+            bad_vals[1023] = bad;
+            assert!(super::quantize_pq2_block_1024::<true>(&bad_vals).is_none());
+            assert!(super::quantize_pq2_block_1024::<false>(&bad_vals).is_none());
+            assert!(super::quantize_q8_0_block_1024::<true, true>(&bad_vals).is_none());
+            assert!(super::quantize_q8_0_block_1024::<false, false>(&bad_vals).is_none());
+        }
         Ok(())
     }
 }

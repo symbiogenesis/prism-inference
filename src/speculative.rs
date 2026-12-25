@@ -175,6 +175,16 @@ pub struct SpeculativeStats {
     pub adaptive_gate_skips: u64,
     /// Exact serial decode tokens generated inside adaptive break-even cooldown bursts.
     pub serial_burst_tokens: u64,
+    /// Speculative rounds executed with [`AdaptiveWidthController`] active.
+    pub adaptive_width_rounds: u64,
+    /// Sum of active draft widths selected across rounds with [`AdaptiveWidthController`] enabled.
+    pub adaptive_width_sum: u64,
+    /// Number of times [`AdaptiveWidthController`] shrank the active draft width.
+    pub adaptive_width_shrinks: u64,
+    /// Number of times [`AdaptiveWidthController`] expanded the active draft width.
+    pub adaptive_width_expands: u64,
+    /// Final active draft width reported by [`AdaptiveWidthController`] (`0` when disabled).
+    pub final_adaptive_draft_width: usize,
     /// Attribution for the sampled suffix path, excluding prompt preparation and request checkpoints.
     pub sampled_suffix_costs: SampledSuffixCosts,
 }
@@ -269,6 +279,35 @@ impl SpeculativeStats {
             self.adaptive_gate_skips = self.adaptive_gate_skips.saturating_add(1);
         }
         self.serial_burst_tokens = self.serial_burst_tokens.saturating_add(1);
+    }
+
+    /// Record the draft width used for one speculative round and any transition from [`AdaptiveWidthController`].
+    pub fn record_adaptive_width_step(&mut self, used_width: usize, next_width: usize) {
+        self.adaptive_width_rounds = self.adaptive_width_rounds.saturating_add(1);
+        self.adaptive_width_sum = self
+            .adaptive_width_sum
+            .saturating_add(u64::try_from(used_width).unwrap_or(u64::MAX));
+        self.final_adaptive_draft_width = next_width;
+        if next_width < used_width {
+            self.adaptive_width_shrinks = self.adaptive_width_shrinks.saturating_add(1);
+        } else if next_width > used_width {
+            self.adaptive_width_expands = self.adaptive_width_expands.saturating_add(1);
+        }
+    }
+
+    /// Mean active draft width across rounds with [`AdaptiveWidthController`] enabled (`0.0` when none).
+    #[must_use]
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        reason = "Diagnostic mean adaptive draft width converts bounded u64 counters to f64."
+    )]
+    pub const fn mean_adaptive_draft_width(&self) -> f64 {
+        if self.adaptive_width_rounds == 0 {
+            0.0
+        } else {
+            (self.adaptive_width_sum as f64) / (self.adaptive_width_rounds as f64)
+        }
     }
 }
 
@@ -521,6 +560,8 @@ pub struct AdaptiveGateConfig {
     pub min_burst_tokens: usize,
     /// Maximum exact serial burst length (in tokens) after repeated low-acceptance probes.
     pub max_burst_tokens: usize,
+    /// Enable dynamic draft-width scaling via [`AdaptiveWidthController`] (`false` keeps fixed max width).
+    pub adaptive_width: bool,
 }
 
 impl Default for AdaptiveGateConfig {
@@ -533,6 +574,7 @@ impl Default for AdaptiveGateConfig {
             break_even_margin: 1.0,
             min_burst_tokens: 4,
             max_burst_tokens: 32,
+            adaptive_width: false,
         }
     }
 }
@@ -746,6 +788,154 @@ impl AdaptiveSpeculationGate {
 fn duration_to_ns_f64(duration: std::time::Duration) -> f64 {
     let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
     u64_to_f64(nanos)
+}
+
+/// Dynamic speculative draft-width controller driven by an EWMA of per-round acceptance rate.
+///
+/// Smoothly shrinks `active_width` toward `1` when rolling acceptance falls below
+/// `low_threshold` (avoiding wasted verifier compute on low-acceptance creative prose)
+/// and expands back toward `max_draft` when rolling acceptance meets or exceeds
+/// `high_threshold` (maximizing batch reuse on code, copying, and structured text).
+#[derive(Clone, Debug)]
+pub struct AdaptiveWidthController {
+    enabled: bool,
+    max_draft: usize,
+    active_width: usize,
+    smoothing: f64,
+    ewma_acceptance: f64,
+    low_threshold: f64,
+    high_threshold: f64,
+    observed_rounds: usize,
+    shrinks: u64,
+    expands: u64,
+}
+
+impl AdaptiveWidthController {
+    /// Default lower acceptance-rate EWMA threshold below which active draft width shrinks.
+    pub const DEFAULT_LOW_THRESHOLD: f64 = 0.35;
+    /// Default upper acceptance-rate EWMA threshold at or above which active draft width expands.
+    pub const DEFAULT_HIGH_THRESHOLD: f64 = 0.70;
+
+    /// Create a controller bounded to `1..=max_draft` with validated EWMA smoothing factor.
+    ///
+    /// # Errors
+    /// Rejects `max_draft` outside `1..=MAX_SPECULATIVE_DRAFT_TOKENS` or `smoothing` outside `(0.0, 1.0]`.
+    pub fn new(enabled: bool, max_draft: usize, smoothing: f64) -> Result<Self> {
+        if max_draft == 0 || max_draft > MAX_SPECULATIVE_DRAFT_TOKENS {
+            return Err(invalid(
+                "adaptive width controller max_draft must lie in 1..=MAX_SPECULATIVE_DRAFT_TOKENS",
+            ));
+        }
+        if !smoothing.is_finite() || smoothing <= 0.0 || smoothing > 1.0 {
+            return Err(invalid(
+                "adaptive width controller smoothing must lie in (0, 1]",
+            ));
+        }
+        Ok(Self {
+            enabled,
+            max_draft,
+            active_width: max_draft,
+            smoothing,
+            ewma_acceptance: 0.5,
+            low_threshold: Self::DEFAULT_LOW_THRESHOLD,
+            high_threshold: Self::DEFAULT_HIGH_THRESHOLD,
+            observed_rounds: 0,
+            shrinks: 0,
+            expands: 0,
+        })
+    }
+
+    /// Override the hysteresis acceptance-rate thresholds (`0.0 <= low < high <= 1.0`).
+    ///
+    /// # Errors
+    /// Rejects nonfinite, out-of-range, or inverted threshold bounds.
+    pub fn with_thresholds(mut self, low_threshold: f64, high_threshold: f64) -> Result<Self> {
+        if !low_threshold.is_finite()
+            || !high_threshold.is_finite()
+            || low_threshold < 0.0
+            || high_threshold > 1.0
+            || low_threshold >= high_threshold
+        {
+            return Err(invalid(
+                "adaptive width thresholds must satisfy 0.0 <= low < high <= 1.0",
+            ));
+        }
+        self.low_threshold = low_threshold;
+        self.high_threshold = high_threshold;
+        Ok(())
+    }
+
+    /// Whether dynamic width adaptation is active.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Upper draft width bound (`1..=MAX_SPECULATIVE_DRAFT_TOKENS`).
+    #[must_use]
+    pub const fn max_draft(&self) -> usize {
+        self.max_draft
+    }
+
+    /// Current active draft width in `1..=max_draft`.
+    #[must_use]
+    pub const fn active_width(&self) -> usize {
+        self.active_width
+    }
+
+    /// Current EWMA of per-round acceptance rate in `[0.0, 1.0]`.
+    #[must_use]
+    pub const fn ewma_acceptance(&self) -> f64 {
+        self.ewma_acceptance
+    }
+
+    /// Total width shrink transitions performed since creation or last reset.
+    #[must_use]
+    pub const fn shrinks(&self) -> u64 {
+        self.shrinks
+    }
+
+    /// Total width expand transitions performed since creation or last reset.
+    #[must_use]
+    pub const fn expands(&self) -> u64 {
+        self.expands
+    }
+
+    /// Update the EWMA acceptance estimate from one speculative round and return the new active width.
+    pub fn observe_round(&mut self, proposed: usize, accepted: usize) -> usize {
+        if !self.enabled || proposed == 0 {
+            return self.active_width;
+        }
+        let proposed_u64 = u64::try_from(proposed).unwrap_or(u64::MAX);
+        let accepted_u64 = u64::try_from(accepted.min(proposed)).unwrap_or(u64::MAX);
+        let rate = (u64_to_f64(accepted_u64) / u64_to_f64(proposed_u64)).clamp(0.0, 1.0);
+        if self.observed_rounds == 0 {
+            self.ewma_acceptance = rate;
+        } else {
+            self.ewma_acceptance = self
+                .smoothing
+                .mul_add(rate, (1.0 - self.smoothing) * self.ewma_acceptance);
+        }
+        self.observed_rounds = self.observed_rounds.saturating_add(1);
+        if self.ewma_acceptance < self.low_threshold && self.active_width > 1 {
+            self.active_width -= 1;
+            self.shrinks = self.shrinks.saturating_add(1);
+        } else if self.ewma_acceptance >= self.high_threshold && self.active_width < self.max_draft
+        {
+            self.active_width += 1;
+            self.expands = self.expands.saturating_add(1);
+        }
+        self.active_width
+    }
+
+    /// Reset active width back to `max_draft` and clear rolling acceptance statistics.
+    pub const fn reset(&mut self) {
+        self.active_width = self.max_draft;
+        self.ewma_acceptance = 0.5;
+        self.observed_rounds = 0;
+        self.shrinks = 0;
+        self.expands = 0;
+    }
 }
 
 fn u64_to_f64(value: u64) -> f64 {
@@ -3083,6 +3273,7 @@ mod tests {
             break_even_margin: 1.0,
             min_burst_tokens: 4,
             max_burst_tokens: 16,
+            adaptive_width: false,
         })?;
         // Calibrate serial ~1 ms, verify ~3 ms -> break-even = 3.0 emitted tokens.
         for _ in 0..3 {
@@ -3243,6 +3434,87 @@ mod tests {
             rebuilt.find_edge(0, history[0]),
             linear_find_root_edge(&rebuilt, history[0])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_width_controller_ramps_down_on_low_acceptance_and_up_on_high() -> Result<()> {
+        use super::{AdaptiveGateConfig, AdaptiveWidthController};
+
+        assert!(!AdaptiveGateConfig::default().adaptive_width);
+        assert!(AdaptiveWidthController::new(true, 0, 0.25).is_err());
+        assert!(
+            AdaptiveWidthController::new(true, MAX_SPECULATIVE_DRAFT_TOKENS + 1, 0.25).is_err()
+        );
+        assert!(AdaptiveWidthController::new(true, 4, 0.0).is_err());
+        assert!(AdaptiveWidthController::new(true, 4, f64::NAN).is_err());
+        assert!(
+            AdaptiveWidthController::new(true, 4, 0.25)?
+                .with_thresholds(0.7, 0.7)
+                .is_err()
+        );
+
+        let mut ctrl = AdaptiveWidthController::new(true, 6, 0.5)?;
+        assert_eq!(ctrl.active_width(), 6);
+        assert_eq!(ctrl.max_draft(), 6);
+
+        // Zero-proposal rounds are no-ops.
+        assert_eq!(ctrl.observe_round(0, 0), 6);
+        assert_eq!(ctrl.shrinks(), 0);
+        assert_eq!(ctrl.expands(), 0);
+
+        // Sustained low acceptance shrinks smoothly down to 1 and never below 1.
+        let mut expected_w = 6_usize;
+        for _ in 0..8 {
+            let w = ctrl.observe_round(expected_w, 0);
+            expected_w = expected_w.saturating_sub(1).max(1);
+            assert_eq!(w, expected_w);
+            assert!((1..=6).contains(&w));
+        }
+        assert_eq!(ctrl.active_width(), 1);
+        assert_eq!(ctrl.shrinks(), 5);
+
+        // Sustained high acceptance ramps smoothly back up to max_draft and never above.
+        for _ in 0..10 {
+            let w = ctrl.observe_round(ctrl.active_width(), ctrl.active_width());
+            assert!((1..=6).contains(&w));
+        }
+        assert_eq!(ctrl.active_width(), 6);
+        assert_eq!(ctrl.expands(), 5);
+
+        // Disabled controller keeps max_draft fixed.
+        let mut disabled = AdaptiveWidthController::new(false, 4, 0.5)?;
+        assert!(!disabled.is_enabled());
+        for _ in 0..5 {
+            assert_eq!(disabled.observe_round(4, 0), 4);
+        }
+        assert_eq!(disabled.shrinks(), 0);
+        assert_eq!(disabled.expands(), 0);
+
+        // max_draft = 1 stays strictly at 1.
+        let mut unit = AdaptiveWidthController::new(true, 1, 0.5)?;
+        assert_eq!(unit.observe_round(1, 0), 1);
+        assert_eq!(unit.observe_round(1, 1), 1);
+        assert_eq!(unit.shrinks(), 0);
+        assert_eq!(unit.expands(), 0);
+
+        // Reset restores initial state.
+        ctrl.reset();
+        assert_eq!(ctrl.active_width(), 6);
+        assert_eq!(ctrl.shrinks(), 0);
+        assert_eq!(ctrl.expands(), 0);
+
+        // Telemetry accounting matches transitions.
+        let mut stats = SpeculativeStats::default();
+        stats.record_adaptive_width_step(4, 3);
+        stats.record_adaptive_width_step(3, 2);
+        stats.record_adaptive_width_step(2, 3);
+        assert_eq!(stats.adaptive_width_rounds, 3);
+        assert_eq!(stats.adaptive_width_sum, 9);
+        assert_eq!(stats.adaptive_width_shrinks, 2);
+        assert_eq!(stats.adaptive_width_expands, 1);
+        assert_eq!(stats.final_adaptive_draft_width, 3);
+        assert!((stats.mean_adaptive_draft_width() - 3.0).abs() < 1e-12);
         Ok(())
     }
 }

@@ -7,7 +7,8 @@ use super::{
     check_deadline, invalid, measure,
 };
 use crate::speculative::{
-    AdaptiveGateConfig, AdaptiveGateDecision, AdaptiveSpeculationGate, MovingSourceCursor,
+    AdaptiveGateConfig, AdaptiveGateDecision, AdaptiveSpeculationGate, AdaptiveWidthController,
+    MovingSourceCursor,
 };
 use std::time::Duration;
 
@@ -487,6 +488,11 @@ impl<D: Decoder> Runtime<D> {
         let mut storage = [0; MAX_SPECULATIVE_DRAFT_TOKENS];
         let mut cursor = MovingSourceCursor::new();
         let mut gate = AdaptiveSpeculationGate::new(gate_config)?;
+        let mut width_ctrl = AdaptiveWidthController::new(
+            gate_config.adaptive_width,
+            capacity.max(1),
+            gate_config.smoothing,
+        )?;
         let folded_enabled = self.decoder.supports_folded_verification() && capacity >= 2;
         let mut pending_anchor: Option<u32> = None;
         let mut carried_tokens = CarriedTokens::new();
@@ -531,10 +537,15 @@ impl<D: Decoder> Runtime<D> {
             // A rejected tile restores at most to its already indexed round start.
             self.sync_suffix_tree_text_tokens(&mut suffix_tree_synced)?;
             let anchor_len = usize::from(pending_anchor.is_some());
-            let draft_limit = if folded_enabled {
-                remaining.min(capacity.saturating_sub(anchor_len))
+            let active_cap = if gate_config.adaptive_width {
+                capacity.min(width_ctrl.active_width())
             } else {
-                remaining.min(capacity.max(1))
+                capacity
+            };
+            let draft_limit = if folded_enabled {
+                remaining.min(active_cap.saturating_sub(anchor_len))
+            } else {
+                remaining.min(active_cap.max(1))
             };
             let cursor_draft = if draft_limit > 0 {
                 cursor.propose_with_tree(
@@ -578,6 +589,11 @@ impl<D: Decoder> Runtime<D> {
                     verify_start.elapsed(),
                     round.eager_replay,
                 );
+                if gate_config.adaptive_width {
+                    let used_width = width_ctrl.active_width();
+                    let next_width = width_ctrl.observe_round(cursor_draft.len, accepted_draft);
+                    stats.record_adaptive_width_step(used_width, next_width);
+                }
                 self.sync_suffix_tree_text_tokens(&mut suffix_tree_synced)?;
                 cursor.observe_round(
                     self.suffix_tree.history(),
@@ -664,6 +680,11 @@ impl<D: Decoder> Runtime<D> {
                 verify,
                 round.eager_replay,
             );
+            if gate_config.adaptive_width {
+                let used_width = width_ctrl.active_width();
+                let next_width = width_ctrl.observe_round(cursor_draft.len, accepted_draft);
+                stats.record_adaptive_width_step(used_width, next_width);
+            }
             self.sync_suffix_tree_text_tokens(&mut suffix_tree_synced)?;
             cursor.observe_round(
                 self.suffix_tree.history(),
@@ -679,6 +700,9 @@ impl<D: Decoder> Runtime<D> {
             // The last accepted row is already the next target distribution.
             // Let the next suffix absorb that next draw into another shared
             // tile instead of forcing an ordinary one-token weight pass.
+        }
+        if gate_config.adaptive_width {
+            stats.final_adaptive_draft_width = width_ctrl.active_width();
         }
         self.flush_folded_and_anchor(
             &mut pending_anchor,
@@ -2512,6 +2536,7 @@ mod tests {
             break_even_margin: 1.0,
             min_burst_tokens: 4,
             max_burst_tokens: 8,
+            adaptive_width: false,
         };
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut expected = Vec::new();
@@ -2830,6 +2855,7 @@ mod tests {
             break_even_margin: 1.0,
             min_burst_tokens: 2,
             max_burst_tokens: 4,
+            adaptive_width: false,
         };
         let options = Generation {
             max_tokens: 8,
@@ -3237,6 +3263,80 @@ mod tests {
             warmup.same_size_reallocations
         );
         assert!(steady.reused_preparations > warmup.reused_preparations);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_width_preserves_target_distribution_and_tracks_transitions() -> Result<()> {
+        // Phase 1: low acceptance (all mismatches) shrinks draft width toward 1.
+        // Phase 2: high acceptance (exact MATCHED cycle) expands draft width back up.
+        let mut script = vec![3_u32; 8];
+        script.extend((0..16).map(|i| MATCHED[i % 4]));
+        let options = Generation {
+            max_tokens: script.len(),
+            stop_tokens: Vec::new(),
+        };
+        let gate_cfg = AdaptiveGateConfig {
+            enabled: false,
+            smoothing: 0.5,
+            adaptive_width: true,
+            ..AdaptiveGateConfig::default()
+        };
+        for capacity in [0_usize, 8] {
+            let mut ordinary = runtime(capacity)?;
+            let mut adaptive = runtime(capacity)?;
+            let mut ord_sampler = ScriptSampler {
+                script: script.clone(),
+                ..ScriptSampler::default()
+            };
+            let mut adapt_sampler = ord_sampler.clone();
+            let mut ord_out = Vec::new();
+            let mut adapt_out = Vec::new();
+
+            let ord_comp = ordinary.generate_sampled_until(
+                &PROMPT,
+                &options,
+                Prefill::default(),
+                &Cancellation::default(),
+                None,
+                &mut ord_sampler,
+                |t| {
+                    ord_out.push(t);
+                    Ok(())
+                },
+            )?;
+            let (adapt_comp, stats) = adaptive.generate_sampled_speculative_with_gate_until(
+                &PROMPT,
+                &options,
+                Prefill::default(),
+                suffix()?,
+                gate_cfg,
+                &Cancellation::default(),
+                None,
+                &mut adapt_sampler,
+                |t| {
+                    adapt_out.push(t);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(adapt_comp, ord_comp);
+            assert_eq!(adapt_out, ord_out);
+            assert_eq!(adapt_sampler.draws, ord_sampler.draws);
+            assert_eq!(adapt_sampler.observed, ord_sampler.observed);
+            assert_eq!(adaptive.tokens(), ordinary.tokens());
+            assert_eq!(adaptive.decoder.state, ordinary.decoder.state);
+            assert!(stats.adaptive_width_rounds > 0);
+            if capacity >= 2 {
+                assert!(stats.adaptive_width_shrinks > 0);
+                assert!(stats.adaptive_width_expands > 0);
+                assert!((1..=4).contains(&stats.final_adaptive_draft_width));
+            } else {
+                assert_eq!(stats.adaptive_width_shrinks, 0);
+                assert_eq!(stats.adaptive_width_expands, 0);
+                assert_eq!(stats.final_adaptive_draft_width, 1);
+            }
+            assert_width_accounting(&stats, adapt_out.len());
+        }
         Ok(())
     }
 }

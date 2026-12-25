@@ -6028,4 +6028,55 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn shader_tag_needed_filters_fused_h1024_decode_variants() {
+        let pq2_pinned = PipelineCompileProfile {
+            needs_pq2: true,
+            needs_ptq1: false,
+            needs_q8_0: false,
+            pinned_only: Some(true),
+            needs_f16_kv: true,
+            needs_f32_kv: false,
+            needs_coopmat: false,
+        };
+        let pq2_unpinned = PipelineCompileProfile {
+            pinned_only: Some(false),
+            ..pq2_pinned
+        };
+        let ptq1_pinned = PipelineCompileProfile {
+            needs_pq2: false,
+            needs_ptq1: true,
+            needs_q8_0: false,
+            pinned_only: Some(true),
+            needs_f16_kv: true,
+            needs_f32_kv: false,
+            needs_coopmat: false,
+        };
+        let ptq1_source = PipelineCompileProfile {
+            pinned_only: Some(false),
+            ..ptq1_pinned
+        };
+
+        let pq2_pin_tag = b"pq2_q8k_gate_up_swiglu_h1024_q8k_decode_pinned";
+        let pq2_unpin_tag = b"pq2_q8k_gate_up_swiglu_h1024_q8k_decode_unpinned";
+        let ptq1_pin_tag = b"ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode_pinned";
+        let ptq1_src_tag = b"ptq1_q8_0_gate_up_swiglu_h1024_q8_0_decode_source";
+
+        assert!(shader_tag_needed(pq2_pin_tag, pq2_pinned));
+        assert!(!shader_tag_needed(pq2_unpin_tag, pq2_pinned));
+        assert!(!shader_tag_needed(ptq1_pin_tag, pq2_pinned));
+        assert!(!shader_tag_needed(ptq1_src_tag, pq2_pinned));
+
+        assert!(shader_tag_needed(pq2_unpin_tag, pq2_unpinned));
+        assert!(!shader_tag_needed(pq2_pin_tag, pq2_unpinned));
+
+        assert!(shader_tag_needed(ptq1_pin_tag, ptq1_pinned));
+        assert!(!shader_tag_needed(ptq1_src_tag, ptq1_pinned));
+        assert!(!shader_tag_needed(pq2_pin_tag, ptq1_pinned));
+        assert!(!shader_tag_needed(pq2_unpin_tag, ptq1_pinned));
+
+        assert!(shader_tag_needed(ptq1_src_tag, ptq1_source));
+        assert!(!shader_tag_needed(ptq1_pin_tag, ptq1_source));
+    }
 }

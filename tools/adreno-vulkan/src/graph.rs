@@ -285,9 +285,12 @@ pub struct VulkanBatchedConfig {
     pub fuse_gdn_gates: bool,
     /// Enable resident top-k selection for sampling cutoffs 2 through 20.
     pub compact_sampled_top_k: bool,
-    /// Enable `VK_KHR_cooperative_matrix` FP16 prefill GEMM dispatch for eligible `PQ2_0`
+    /// Enable `VK_KHR_cooperative_matrix` FP16 prefill GEMM dispatch for eligible `PQ2_0`/`PTQ1_0`
     /// projection subgroups when the device exposes a supported cooperative matrix shape.
     pub use_coopmat_prefill: bool,
+    /// Enable opt-in chunkwise WY Gated DeltaNet prefill (`C = 16` tokens/chunk in LDS) for
+    /// `ssm_head == 128` recurrent layers when `tokens >= 2`. Defaults to `false`.
+    pub use_chunkwise_gdn_prefill: bool,
     /// Optional disk file path for persisting driver `VkPipelineCache` binaries across runs.
     ///
     /// When `Some`, [`VulkanBatchedGraphExecutor::open_with_adapters`] attempts to seed the
@@ -311,6 +314,7 @@ impl Default for VulkanBatchedConfig {
             fuse_gdn_gates: false,
             compact_sampled_top_k: false,
             use_coopmat_prefill: false,
+            use_chunkwise_gdn_prefill: false,
             pipeline_cache_path: None,
         }
     }
@@ -378,6 +382,7 @@ pub struct VulkanLayerPipelines {
     attn_flash_gqa6_verify_splitk_f16kv: PipelineId,
     attn_flash_verify_combine: PipelineId,
     gdn_scan_batched_4row_d128_vec4_replay: PipelineId,
+    gdn_wy_chunk_d128: Option<PipelineId>,
     soft_max_short_f32: PipelineId,
     sum_rows_short_f32: PipelineId,
     pq2_q8k_verify_mcr_gemv_4tok_pinned: [PipelineId; 3],
@@ -520,6 +525,7 @@ struct PreparedLayerShaders {
     modules: [PreparedShaderSpec; 145],
     conv1d_gdn_gates: Option<PreparedShaderSpec>,
     vocab_top_k_tiles: Option<PreparedShaderSpec>,
+    gdn_wy_chunk_d128: Option<PreparedShaderSpec>,
     shader_digests_sha256: String,
 }
 
@@ -527,6 +533,7 @@ struct PreparedLayerShaders {
 struct ShaderExperiments {
     fuse_gdn_gates: bool,
     compact_sampled_top_k: bool,
+    use_chunkwise_gdn_prefill: bool,
 }
 
 impl ShaderExperiments {
@@ -534,6 +541,7 @@ impl ShaderExperiments {
         Self {
             fuse_gdn_gates: config.fuse_gdn_gates,
             compact_sampled_top_k: config.compact_sampled_top_k,
+            use_chunkwise_gdn_prefill: config.use_chunkwise_gdn_prefill,
         }
     }
 }
@@ -1187,6 +1195,19 @@ impl VulkanLayerPipelines {
         } else {
             None
         };
+        let gdn_wy_chunk_d128 = if experiments.use_chunkwise_gdn_prefill {
+            let [candidate] = prepare_shader_specs_parallel(
+                &[(b"gdn_wy_chunk_d128_f32", 5, 5, |_, wave64| {
+                    spirv::gdn_wy_chunk_d128_f32_with_subgroup(wave64)
+                })],
+                use_sdot,
+                use_wave64_shuffle,
+                &mut hasher,
+            )?;
+            Some(candidate)
+        } else {
+            None
+        };
         let digest_bytes = hasher
             .finish()
             .map_err(|err| Error::InvalidInput(err.to_string()))?;
@@ -1199,6 +1220,7 @@ impl VulkanLayerPipelines {
             modules,
             conv1d_gdn_gates,
             vocab_top_k_tiles,
+            gdn_wy_chunk_d128,
             shader_digests_sha256,
         })
     }
@@ -1245,6 +1267,13 @@ impl VulkanLayerPipelines {
             .transpose()?;
         let vocab_top_k_tiles = prepared
             .vocab_top_k_tiles
+            .as_ref()
+            .map(|spec| {
+                device.create_compute_pipeline(&spec.words, spec.num_buffers, spec.push_u32s)
+            })
+            .transpose()?;
+        let gdn_wy_chunk_d128 = prepared
+            .gdn_wy_chunk_d128
             .as_ref()
             .map(|spec| {
                 device.create_compute_pipeline(&spec.words, spec.num_buffers, spec.push_u32s)
@@ -1489,6 +1518,7 @@ impl VulkanLayerPipelines {
             attn_flash_gqa6_verify_splitk_f16kv,
             attn_flash_verify_combine,
             gdn_scan_batched_4row_d128_vec4_replay,
+            gdn_wy_chunk_d128,
             soft_max_short_f32,
             sum_rows_short_f32,
             pq2_q8k_verify_mcr_gemv_4tok_pinned: [pin_mcr4_0, pin_mcr4_1, pin_mcr4_2],
@@ -2710,7 +2740,8 @@ impl VulkanBatchedGraphExecutor {
                 if prepared.use_sdot == use_sdot
                     && prepared.use_wave64 == use_wave64
                     && prepared.conv1d_gdn_gates.is_some() == config.fuse_gdn_gates
-                    && prepared.vocab_top_k_tiles.is_some() == config.compact_sampled_top_k =>
+                    && prepared.vocab_top_k_tiles.is_some() == config.compact_sampled_top_k
+                    && prepared.gdn_wy_chunk_d128.is_some() == config.use_chunkwise_gdn_prefill =>
             {
                 VulkanLayerPipelines::compile_prepared_filtered(
                     &mut device,
@@ -5541,8 +5572,16 @@ impl VulkanBatchedGraphExecutor {
                         gdn_grid,
                     );
                 } else {
+                    let scan_pipe = if self.config.use_chunkwise_gdn_prefill
+                        && self.geometry.ssm_head == 128
+                        && let Some(wy_pipe) = self.pipelines.gdn_wy_chunk_d128
+                    {
+                        wy_pipe
+                    } else {
+                        gdn_scan_pipe
+                    };
                     self.batch_recorder.push_barrier(
-                        gdn_scan_pipe,
+                        scan_pipe,
                         &[
                             BufferSpan::whole(matrix_state),
                             BufferSpan::whole(proj_qkv_buf),
@@ -11588,6 +11627,9 @@ fn hash_config_opt_in_provenance(
     if config.use_coopmat_prefill {
         hash_str(hasher, b"coopmat-prefill:", "v1")?;
     }
+    if config.use_chunkwise_gdn_prefill {
+        hash_str(hasher, b"chunkwise-gdn-prefill:", "v1")?;
+    }
     Ok(())
 }
 
@@ -14057,6 +14099,22 @@ mod tests {
         assert!(p_base.conv1d_gdn_gates.is_none());
         assert!(p_fused_gdn.conv1d_gdn_gates.is_some());
         assert!(!VulkanBatchedConfig::default().compact_sampled_top_k);
+        assert!(!VulkanBatchedConfig::default().use_chunkwise_gdn_prefill);
+        let p_wy_gdn = VulkanLayerPipelines::prepare(
+            false,
+            false,
+            ShaderExperiments {
+                use_chunkwise_gdn_prefill: true,
+                ..baseline
+            },
+        )?;
+        assert!(p_base.gdn_wy_chunk_d128.is_none());
+        let wy_spec = p_wy_gdn
+            .gdn_wy_chunk_d128
+            .as_ref()
+            .ok_or_else(|| Error::InvalidInput("missing gdn_wy_chunk_d128 spec".to_owned()))?;
+        assert_eq!((wy_spec.num_buffers, wy_spec.push_u32s), (5, 5));
+        assert_ne!(p_wy_gdn.shader_digests_sha256, p_base.shader_digests_sha256);
         assert!(p_base.vocab_top_k_tiles.is_none());
         assert!(p_compact.vocab_top_k_tiles.is_some());
 

@@ -17396,6 +17396,465 @@ pub fn gdn_scan_batched_4row_d128_vec4_replay_f32_with_subgroup(
     emit_gdn_scan_batched_4row_d128_vec4_impl(use_subgroup_shuffle, true)
 }
 
+/// Chunk length (`C = 16`) for [`gdn_wy_chunk_d128_f32_with_subgroup`].
+pub const GDN_WY_CHUNK_TOKENS: u32 = 16;
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Accumulates a 128-element dot product between two LDS vec4 vectors."
+)]
+fn emit_lds_vec4_dot_d128(
+    b: &mut ShaderBuilder,
+    smem_a: u32,
+    base_a: u32,
+    smem_b: u32,
+    base_b: u32,
+    c0: u32,
+    c1: u32,
+    c32: u32,
+) -> u32 {
+    let f_zero = b.const_f32(0.0);
+    let acc = b.local_f32_var();
+    b.store_var(acc, f_zero);
+    b.emit_for_range(c0, c32, c1, |b, d_vec| {
+        let idx_a = b.uadd(base_a, d_vec);
+        let idx_b = b.uadd(base_b, d_vec);
+        let va = b.load_wg_vec4(smem_a, idx_a);
+        let vb = b.load_wg_vec4(smem_b, idx_b);
+        for c in 0_u32..4 {
+            let ca = b.composite_extract(b.f32_t, va, c);
+            let cb = b.composite_extract(b.f32_t, vb, c);
+            let prod = b.fmul_nc(ca, cb);
+            let prev = b.load_var_f32(acc);
+            let next = b.fadd_nc(prev, prod);
+            b.store_var(acc, next);
+        }
+    });
+    b.load_var_f32(acc)
+}
+
+/// Emits chunkwise WY `head_dim == 128` Gated DeltaNet prefill shader (`C = 16` tokens/chunk).
+///
+/// Keeps the `128 × 128` state matrix `S` resident across 4 value rows per workgroup
+/// (`local_size = [32, 4, 1]`, 128 threads/WG), stages `K` and `Q` for up to `16` tokens in LDS,
+/// builds the division-free lower-triangular cumulative decay `P[i, j]` and strict lower-triangular
+/// `A[i, j] = beta[i] * P[i, j] * (k_j · k_i)`, inverts `T = (I + A)^(-1)` in parallel across
+/// columns, solves `U = T @ (beta * (V - p_cum * S @ K^T))`, emits all chunk outputs using
+/// `G_kq[i, j] = P[i, j] * (k_j · q_i)`, and applies one coalesced state update per chunk.
+///
+/// LDS budget (`C = 16`, `D = 128`):
+/// `smem_k` (`8,192 B`) + `smem_q` (`8,192 B`) + `smem_t` (`1,024 B`) + `smem_a` (`1,024 B`)
+/// + `smem_p` (`1,024 B`) + `smem_gates` (`192 B`) + `smem_w` (`256 B`) + `smem_u` (`256 B`)
+/// = `20,160 B` (`20,672 B` with `512 B` `wg_reduce` fallback when `!use_subgroup_shuffle`),
+/// strictly under the `32 KiB` Adreno LDS limit.
+///
+/// Bindings: `0` read-write `matrix_state` (`vec4`), `1` read-only `qkv` (`vec4`),
+/// `2` read-only `alpha` (`f32`), `3` read-only `beta` (`f32`), `4` read-write `out` (`f32`).
+/// Push constants (`5 × u32`): `[v_heads, k_heads, ssm_head, gdn_scale_bits, tokens]`.
+/// Dispatch: `(ssm_head / 4, v_heads, 1)`.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Self-contained chunkwise WY GDN prefill kernel staging K/Q/P/T/A/W/U in <= 20.2 KiB LDS with uniform barriers."
+)]
+pub fn gdn_wy_chunk_d128_f32_with_subgroup(use_subgroup_shuffle: bool) -> Vec<u32> {
+    let (mut b, push_var) = ShaderBuilder::new_with_subgroup(false, use_subgroup_shuffle, 5);
+    let push_var = push_var.unwrap_or(0);
+    let state_buf = b.storage_buffer(0, ElemType::Vec4, AccessMode::ReadWrite);
+    let qkv_buf = b.storage_buffer(1, ElemType::Vec4, AccessMode::ReadOnly);
+    let alpha_buf = b.storage_buffer(2, ElemType::F32, AccessMode::ReadOnly);
+    let beta_buf = b.storage_buffer(3, ElemType::F32, AccessMode::ReadOnly);
+    let out_buf = b.storage_buffer(4, ElemType::F32, AccessMode::ReadWrite);
+
+    let wg_reduce = (!use_subgroup_shuffle).then(|| b.workgroup_f32_array(128));
+    let smem_k = b.workgroup_vec4_array(512);
+    let smem_q = b.workgroup_vec4_array(512);
+    let smem_t = b.workgroup_f32_array(256);
+    let smem_a = b.workgroup_f32_array(256);
+    let smem_p = b.workgroup_f32_array(256);
+    // [0..16]: alpha, [16..32]: beta, [32..48]: cumulative decay p_cum.
+    let smem_gates = b.workgroup_f32_array(48);
+    let smem_w = b.workgroup_f32_array(64);
+    let smem_u = b.workgroup_f32_array(64);
+
+    let lid_vec = b.local_invocation_id();
+    let wid_vec = b.workgroup_id();
+    let sub_lane = b.load_input_component(lid_vec, 0);
+    let wy = b.load_input_component(lid_vec, 1);
+    let row_tile = b.load_input_component(wid_vec, 0);
+    let vh = b.load_input_component(wid_vec, 1);
+
+    let v_heads = b.load_push(push_var, 0);
+    let k_heads = b.load_push(push_var, 1);
+    let head_dim = b.load_push(push_var, 2);
+    let scale_bits = b.load_push(push_var, 3);
+    let tokens = b.load_push(push_var, 4);
+    let scale = b.bitcast(b.f32_t, scale_bits);
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c3 = b.const_u32(3);
+    let c4 = b.const_u32(4);
+    let c5 = b.const_u32(5);
+    let c15 = b.const_u32(15);
+    let c16 = b.const_u32(GDN_WY_CHUNK_TOKENS);
+    let c31 = b.const_u32(31);
+    let c32 = b.const_u32(32);
+    let c128 = b.const_u32(128);
+    let c256 = b.const_u32(256);
+    let c512 = b.const_u32(512);
+
+    let row_base = b.umul(row_tile, c4);
+    let wg_row_ok = b.u_lt(row_base, head_dim);
+    let vh_ok = b.u_lt(vh, v_heads);
+    let k_ok = b.u_ne(k_heads, c0);
+    let dim_ok = b.u_eq(head_dim, c128);
+    let wg0 = b.logical_and(wg_row_ok, vh_ok);
+    let wg1 = b.logical_and(k_ok, dim_ok);
+    let wg_ok = b.logical_and(wg0, wg1);
+
+    b.emit_if(wg_ok, |b| {
+        let f_zero = b.const_f32(0.0);
+        let f_one = b.const_f32(1.0);
+        let row_reduce_base = b.umul(wy, c32);
+        let tid = b.uadd(row_reduce_base, sub_lane);
+        let row = b.uadd(row_base, wy);
+        let row_u_base = b.ushl(wy, c4);
+        let is_sub0 = b.u_eq(sub_lane, c0);
+
+        let q_div = b.udiv(vh, k_heads);
+        let q_mul = b.umul(q_div, k_heads);
+        let kh = b.usub(vh, q_mul);
+
+        let key_vec_width = b.umul(k_heads, c32);
+        let two_key_vec_width = b.umul(c2, key_vec_width);
+        let val_vec_width = b.umul(v_heads, c32);
+        let channel_vecs = b.uadd(two_key_vec_width, val_vec_width);
+        let kh_vec = b.umul(kh, c32);
+        let v_head_vec_base = b.umul(vh, c32);
+        let val_width = b.umul(v_heads, head_dim);
+        let v_head_base = b.umul(vh, head_dim);
+        let v_rel = b.uadd(v_head_base, row);
+        let v_vec_off = b.ushr(row, c2);
+        let v_comp = b.uand(row, c3);
+
+        let head_state_vecs = b.umul(head_dim, c32);
+        let state_head_vecs = b.umul(vh, head_state_vecs);
+        let state_row_vecs = b.umul(row, c32);
+        let state_row_vec_base = b.uadd(state_head_vecs, state_row_vecs);
+        let s_vidx_init = b.uadd(state_row_vec_base, sub_lane);
+
+        let s_vars: [u32; 4] = std::array::from_fn(|_| b.local_f32_var());
+        let state_v_init = b.load_sb_vec4(state_buf, s_vidx_init);
+        for c in 0_u32..4 {
+            let ci = usize::try_from(c).unwrap_or(0);
+            let sv = b.composite_extract(b.f32_t, state_v_init, c);
+            b.store_var(s_vars[ci], sv);
+        }
+
+        let dot_var = b.local_f32_var();
+        let prod_var = b.local_f32_var();
+        let sub_acc_var = b.local_f32_var();
+
+        b.emit_for_range(c0, tokens, c16, |b, tok_base| {
+            let rem = b.usub(tokens, tok_base);
+            let lt16 = b.u_lt(rem, c16);
+            let chunk_len = b.select(b.u32_t, lt16, rem, c16);
+
+            // Step A1: Cooperatively load K[0..L, 0..128] and Q[0..L, 0..128] into LDS.
+            b.emit_for_range(tid, c512, c128, |b, qk_idx| {
+                let c_tok = b.ushr(qk_idx, c5);
+                let d_vec = b.uand(qk_idx, c31);
+                let tok_ok = b.u_lt(c_tok, chunk_len);
+                b.emit_if(tok_ok, |b| {
+                    let g_tok = b.uadd(tok_base, c_tok);
+                    let tok_qkv_vec_base = b.umul(g_tok, channel_vecs);
+                    let q_vec_base = b.uadd(tok_qkv_vec_base, kh_vec);
+                    let k_vec_base = b.uadd(q_vec_base, key_vec_width);
+                    let q_vidx = b.uadd(q_vec_base, d_vec);
+                    let k_vidx = b.uadd(k_vec_base, d_vec);
+                    let qv = b.load_sb_vec4(qkv_buf, q_vidx);
+                    let kv = b.load_sb_vec4(qkv_buf, k_vidx);
+                    b.store_wg_vec4(smem_q, qk_idx, qv);
+                    b.store_wg_vec4(smem_k, qk_idx, kv);
+                });
+            });
+
+            // Load alpha[0..L] and beta[0..L] into smem_gates[0..16] / [16..32].
+            let gate_lane_ok = b.u_lt(tid, chunk_len);
+            b.emit_if(gate_lane_ok, |b| {
+                let g_tok = b.uadd(tok_base, tid);
+                let head_tok_base = b.umul(g_tok, v_heads);
+                let gate_idx = b.uadd(head_tok_base, vh);
+                let a_val = b.load_sb_f32(alpha_buf, gate_idx);
+                let b_val = b.load_sb_f32(beta_buf, gate_idx);
+                let beta_slot = b.uadd(tid, c16);
+                b.store_wg_f32(smem_gates, tid, a_val);
+                b.store_wg_f32(smem_gates, beta_slot, b_val);
+            });
+            b.workgroup_barrier();
+
+            // Step A2: Build cumulative decay p_cum[i] and lower-triangular P[i, j] (division-free).
+            let is_t0 = b.u_eq(tid, c0);
+            b.emit_if(is_t0, |b| {
+                b.store_var(prod_var, f_one);
+                b.emit_for_range(c0, chunk_len, c1, |b, i| {
+                    let ai = b.load_wg_f32(smem_gates, i);
+                    let prev = b.load_var_f32(prod_var);
+                    let next = b.fmul_nc(prev, ai);
+                    b.store_var(prod_var, next);
+                    let p_slot = b.uadd(i, c32);
+                    b.store_wg_f32(smem_gates, p_slot, next);
+                });
+            });
+            b.emit_if(gate_lane_ok, |b| {
+                let j = tid;
+                let diag_row = b.ushl(j, c4);
+                let diag_idx = b.uadd(diag_row, j);
+                b.store_wg_f32(smem_p, diag_idx, f_one);
+                b.store_var(prod_var, f_one);
+                let j_next = b.uadd(j, c1);
+                b.emit_for_range(j_next, chunk_len, c1, |b, i| {
+                    let ai = b.load_wg_f32(smem_gates, i);
+                    let prev = b.load_var_f32(prod_var);
+                    let next = b.fmul_nc(prev, ai);
+                    b.store_var(prod_var, next);
+                    let p_row = b.ushl(i, c4);
+                    let p_idx = b.uadd(p_row, j);
+                    b.store_wg_f32(smem_p, p_idx, next);
+                });
+            });
+            b.workgroup_barrier();
+
+            // Step A3: Build strictly lower-triangular A[i, j] = beta[i] * P[i, j] * (k_j · k_i).
+            b.emit_for_range(tid, c256, c128, |b, pair_idx| {
+                let i = b.ushr(pair_idx, c4);
+                let j = b.uand(pair_idx, c15);
+                let i_ok = b.u_lt(i, chunk_len);
+                let j_lt_i = b.u_lt(j, i);
+                let active = b.logical_and(i_ok, j_lt_i);
+                b.emit_if(active, |b| {
+                    let base_i = b.ushl(i, c5);
+                    let base_j = b.ushl(j, c5);
+                    let kk = emit_lds_vec4_dot_d128(b, smem_k, base_i, smem_k, base_j, c0, c1, c32);
+                    let beta_slot = b.uadd(i, c16);
+                    let beta_i = b.load_wg_f32(smem_gates, beta_slot);
+                    let p_ij = b.load_wg_f32(smem_p, pair_idx);
+                    let bp = b.fmul_nc(beta_i, p_ij);
+                    let a_ij = b.fmul_nc(bp, kk);
+                    b.store_wg_f32(smem_a, pair_idx, a_ij);
+                });
+            });
+            b.workgroup_barrier();
+
+            // Step A4: Invert unit lower-triangular T = (I + A)^(-1) column-by-column in parallel.
+            b.emit_if(gate_lane_ok, |b| {
+                let j = tid;
+                let diag_row = b.ushl(j, c4);
+                let diag_idx = b.uadd(diag_row, j);
+                b.store_wg_f32(smem_t, diag_idx, f_one);
+                let j_next = b.uadd(j, c1);
+                b.emit_for_range(j_next, chunk_len, c1, |b, i| {
+                    let i_row = b.ushl(i, c4);
+                    b.store_var(sub_acc_var, f_zero);
+                    b.emit_for_range(j, i, c1, |b, m| {
+                        let a_idx = b.uadd(i_row, m);
+                        let m_row = b.ushl(m, c4);
+                        let t_idx = b.uadd(m_row, j);
+                        let a_im = b.load_wg_f32(smem_a, a_idx);
+                        let t_mj = b.load_wg_f32(smem_t, t_idx);
+                        let prev = b.load_var_f32(sub_acc_var);
+                        let next = b.fma(a_im, t_mj, prev);
+                        b.store_var(sub_acc_var, next);
+                    });
+                    let sum = b.load_var_f32(sub_acc_var);
+                    let neg_sum = b.fsub_nc(f_zero, sum);
+                    let out_idx = b.uadd(i_row, j);
+                    b.store_wg_f32(smem_t, out_idx, neg_sum);
+                });
+            });
+            b.workgroup_barrier();
+
+            // Step A5: Reuse smem_a for G_kq[i, j] = P[i, j] * (k_j · q_i) for 0 <= j <= i < L.
+            b.emit_for_range(tid, c256, c128, |b, pair_idx| {
+                let i = b.ushr(pair_idx, c4);
+                let j = b.uand(pair_idx, c15);
+                let i_ok = b.u_lt(i, chunk_len);
+                let j_le_i = b.u_lt(j, b.uadd(i, c1));
+                let active = b.logical_and(i_ok, j_le_i);
+                b.emit_if(active, |b| {
+                    let base_q = b.ushl(i, c5);
+                    let base_k = b.ushl(j, c5);
+                    let kq = emit_lds_vec4_dot_d128(b, smem_q, base_q, smem_k, base_k, c0, c1, c32);
+                    let p_ij = b.load_wg_f32(smem_p, pair_idx);
+                    let g_ij = b.fmul_nc(p_ij, kq);
+                    b.store_wg_f32(smem_a, pair_idx, g_ij);
+                });
+            });
+            b.workgroup_barrier();
+
+            // Step B1: Compute W[i] = beta[i] * (v[i, r] - p_cum[i] * (S_init · k[i])) per row.
+            b.emit_for_range(c0, chunk_len, c1, |b, i| {
+                let k_row_base = b.ushl(i, c5);
+                let k_smem_idx = b.uadd(k_row_base, sub_lane);
+                let key_v = b.load_wg_vec4(smem_k, k_smem_idx);
+                b.store_var(dot_var, f_zero);
+                for c in 0_u32..4 {
+                    let ci = usize::try_from(c).unwrap_or(0);
+                    let sv = b.load_var_f32(s_vars[ci]);
+                    let kc = b.composite_extract(b.f32_t, key_v, c);
+                    let prod = b.fmul_nc(sv, kc);
+                    let prev = b.load_var_f32(dot_var);
+                    let next = b.fadd_nc(prev, prod);
+                    b.store_var(dot_var, next);
+                }
+                let partial = b.load_var_f32(dot_var);
+                let sk_i = emit_gdn_2row_reduce_32(
+                    b,
+                    wg_reduce,
+                    tid,
+                    sub_lane,
+                    row_reduce_base,
+                    partial,
+                );
+                b.emit_if(is_sub0, |b| {
+                    let g_tok = b.uadd(tok_base, i);
+                    let tok_qkv_vec_base = b.umul(g_tok, channel_vecs);
+                    let v_tok_base = b.uadd(tok_qkv_vec_base, two_key_vec_width);
+                    let v_head_tok = b.uadd(v_tok_base, v_head_vec_base);
+                    let v_vec_idx = b.uadd(v_head_tok, v_vec_off);
+                    let v_vec = b.load_sb_vec4(qkv_buf, v_vec_idx);
+                    let v_comps = [0_u32, 1, 2, 3].map(|c| b.composite_extract(b.f32_t, v_vec, c));
+                    let v_val = select_four_f32(b, v_comp, v_comps);
+                    let p_slot = b.uadd(i, c32);
+                    let p_cum_i = b.load_wg_f32(smem_gates, p_slot);
+                    let beta_slot = b.uadd(i, c16);
+                    let beta_i = b.load_wg_f32(smem_gates, beta_slot);
+                    let pred = b.fmul_nc(p_cum_i, sk_i);
+                    let err = b.fsub_nc(v_val, pred);
+                    let w_i = b.fmul_nc(beta_i, err);
+                    let w_idx = b.uadd(row_u_base, i);
+                    b.store_wg_f32(smem_w, w_idx, w_i);
+                });
+            });
+            b.workgroup_barrier();
+
+            // Step B2: Solve U = T @ W in parallel across lanes 0..chunk_len for each row wy.
+            let sub_ok = b.u_lt(sub_lane, chunk_len);
+            b.emit_if(sub_ok, |b| {
+                let i = sub_lane;
+                let i_row = b.ushl(i, c4);
+                let i_end = b.uadd(i, c1);
+                b.store_var(sub_acc_var, f_zero);
+                b.emit_for_range(c0, i_end, c1, |b, j| {
+                    let t_idx = b.uadd(i_row, j);
+                    let w_idx = b.uadd(row_u_base, j);
+                    let t_ij = b.load_wg_f32(smem_t, t_idx);
+                    let w_j = b.load_wg_f32(smem_w, w_idx);
+                    let prev = b.load_var_f32(sub_acc_var);
+                    let next = b.fma(t_ij, w_j, prev);
+                    b.store_var(sub_acc_var, next);
+                });
+                let u_i = b.load_var_f32(sub_acc_var);
+                let u_idx = b.uadd(row_u_base, i);
+                b.store_wg_f32(smem_u, u_idx, u_i);
+            });
+            b.workgroup_barrier();
+
+            // Step C: o_i = scale * (p_cum[i] * (S_init · q_i) + sum G_kq[i, j] * U[j]).
+            b.emit_for_range(c0, chunk_len, c1, |b, i| {
+                let q_row_base = b.ushl(i, c5);
+                let q_smem_idx = b.uadd(q_row_base, sub_lane);
+                let q_vec = b.load_wg_vec4(smem_q, q_smem_idx);
+                b.store_var(dot_var, f_zero);
+                for c in 0_u32..4 {
+                    let ci = usize::try_from(c).unwrap_or(0);
+                    let sv = b.load_var_f32(s_vars[ci]);
+                    let qc = b.composite_extract(b.f32_t, q_vec, c);
+                    let prod = b.fmul_nc(sv, qc);
+                    let prev = b.load_var_f32(dot_var);
+                    let next = b.fadd_nc(prev, prod);
+                    b.store_var(dot_var, next);
+                }
+                let partial = b.load_var_f32(dot_var);
+                let sq_i = emit_gdn_2row_reduce_32(
+                    b,
+                    wg_reduce,
+                    tid,
+                    sub_lane,
+                    row_reduce_base,
+                    partial,
+                );
+                b.emit_if(is_sub0, |b| {
+                    let p_slot = b.uadd(i, c32);
+                    let p_cum_i = b.load_wg_f32(smem_gates, p_slot);
+                    let base_out = b.fmul_nc(p_cum_i, sq_i);
+                    b.store_var(sub_acc_var, base_out);
+                    let i_row = b.ushl(i, c4);
+                    let i_end = b.uadd(i, c1);
+                    b.emit_for_range(c0, i_end, c1, |b, j| {
+                        let g_idx = b.uadd(i_row, j);
+                        let u_idx = b.uadd(row_u_base, j);
+                        let g_ij = b.load_wg_f32(smem_a, g_idx);
+                        let u_j = b.load_wg_f32(smem_u, u_idx);
+                        let prev = b.load_var_f32(sub_acc_var);
+                        let next = b.fma(g_ij, u_j, prev);
+                        b.store_var(sub_acc_var, next);
+                    });
+                    let total = b.load_var_f32(sub_acc_var);
+                    let out_val = b.fmul_nc(total, scale);
+                    let g_tok = b.uadd(tok_base, i);
+                    let tok_val_base = b.umul(g_tok, val_width);
+                    let out_idx = b.uadd(tok_val_base, v_rel);
+                    b.store_sb_f32(out_buf, out_idx, out_val);
+                });
+            });
+
+            // Step D: Coalesced chunk update S = p_cum[L-1]*S + sum P[L-1,j]*U[j]*K[j].
+            let last_i = b.usub(chunk_len, c1);
+            let p_end_slot = b.uadd(last_i, c32);
+            let p_end = b.load_wg_f32(smem_gates, p_end_slot);
+            for &sv in &s_vars {
+                let s_old = b.load_var_f32(sv);
+                let s_dec = b.fmul_nc(s_old, p_end);
+                b.store_var(sv, s_dec);
+            }
+            let last_p_row = b.ushl(last_i, c4);
+            b.emit_for_range(c0, chunk_len, c1, |b, j| {
+                let p_idx = b.uadd(last_p_row, j);
+                let u_idx = b.uadd(row_u_base, j);
+                let p_last_j = b.load_wg_f32(smem_p, p_idx);
+                let u_j = b.load_wg_f32(smem_u, u_idx);
+                let coeff = b.fmul_nc(p_last_j, u_j);
+                let k_row_base = b.ushl(j, c5);
+                let k_smem_idx = b.uadd(k_row_base, sub_lane);
+                let key_v = b.load_wg_vec4(smem_k, k_smem_idx);
+                for c in 0_u32..4 {
+                    let ci = usize::try_from(c).unwrap_or(0);
+                    let kc = b.composite_extract(b.f32_t, key_v, c);
+                    let s_cur = b.load_var_f32(s_vars[ci]);
+                    let s_new = b.fma(coeff, kc, s_cur);
+                    b.store_var(s_vars[ci], s_new);
+                }
+            });
+
+            b.workgroup_barrier();
+        });
+
+        let vec_vals = [
+            b.load_var_f32(s_vars[0]),
+            b.load_var_f32(s_vars[1]),
+            b.load_var_f32(s_vars[2]),
+            b.load_var_f32(s_vars[3]),
+        ];
+        let s_vec = b.composite_construct(b.vec4f32_t, &vec_vals);
+        b.store_sb_vec4(state_buf, s_vidx_init, s_vec);
+    });
+
+    b.finish_with_local_size([32, 4, 1])
+}
+
 fn emit_gdn_gates_body(
     b: &mut ShaderBuilder,
     alpha_buf: u32,
@@ -23664,6 +24123,19 @@ mod tests {
             }
             assert_eq!(udiv_count, 0, "expected zero OpUDiv for power-of-two tiles");
             assert_eq!(barrier_count, 3, "expected 2 K-block barriers + 1 store barrier");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gdn_wy_chunk_d128_validates_and_fits_lds() -> Result<(), Error> {
+        for (wave64, expected_lds) in [(false, 20_672), (true, 20_160)] {
+            let words = gdn_wy_chunk_d128_f32_with_subgroup(wave64);
+            assert_valid_spirv_structure(&words, Some(false));
+            assert_eq!(extract_local_size(&words)?, [32, 4, 1]);
+            let lds = total_workgroup_bytes(&words);
+            assert_eq!(lds, expected_lds);
+            assert!(lds <= 32_768);
         }
         Ok(())
     }

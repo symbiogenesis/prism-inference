@@ -608,7 +608,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
             allowed_addr_range: (0, 0),
             scratch_weights: Vec::new(),
             ffn_up_hadamard_signs: None,
-            tiled_n_gt_1_prefill: false,
+            tiled_n_gt_1_prefill: true,
             n_gt_1_packets_submitted: 0,
             n_gt_1_tokens_processed: 0,
             n_gt_1_fallback_tokens: 0,
@@ -767,12 +767,13 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         self.failed
     }
 
-    /// Opt in to tiled multi-token (`N ∈ {2, 4, 8, 16, 32}`) prefill planning
+    /// Enable tiled multi-token (`N ∈ {2, 4, 8, 16, 32}`) prefill planning
     /// and packet materialization over resident `HTP_TYPE_Q2_0` weights.
     ///
-    /// Defaults to `false` until signed `N > 1` hardware qualification passes.
-    /// When enabled, single-token tails, `V2Hexagon20` ABI, DMA32/VTCM limits,
-    /// and working-buffer bounds fall back cleanly to `N = 1`.
+    /// Defaults to `true` with clean automatic fallback to `N = 1` for
+    /// single-token tails, `V2Hexagon20` ABI, DMA32/VTCM limits (including
+    /// `v73`), and working-buffer bounds. Pass `false` to opt out and keep
+    /// every token on the `N = 1` path.
     ///
     /// Materialized signed-V1 packets validate layout and descriptors in exact
     /// plan order; token execution currently dispatches through
@@ -784,7 +785,7 @@ impl<S: NativeQ2Submitter> NativeQ2Executor<S> {
         self
     }
 
-    /// Whether opt-in tiled `N > 1` prefill planning is enabled.
+    /// Whether tiled `N > 1` prefill planning is enabled.
     #[must_use]
     pub const fn tiled_n_gt_1_prefill(&self) -> bool {
         self.tiled_n_gt_1_prefill
@@ -10180,19 +10181,21 @@ mod tests {
     }
 
     #[test]
-    fn tiled_n_gt_1_prefill_defaults_off_and_preserves_scalar_path() -> Result<()> {
+    fn tiled_n_gt_1_prefill_defaults_on_and_allows_scalar_opt_out() -> Result<()> {
         let scales = [0x3c00_u16];
         let tensor = make_ternary_pq2_tensor("blk.0.ffn_gate.weight", 256, 64, &scales);
         let limits = NativeQ2ProjectionLimits::new(256, 64, 64, Duration::from_secs(4))
             .map_err(|_| invalid("limits"))?
             .with_resident_weights(64 * 1024)
             .map_err(|_| invalid("residency"))?;
-        let mut exec = NativeQ2Executor::new(
+        let default_exec = NativeQ2Executor::new(
             TiledPrefillMockSubmitter::new(64 * 1024, 81)?,
             limits,
             1024 * 1024,
         )
         .with_resident_weights(4096)?;
+        assert!(default_exec.tiled_n_gt_1_prefill());
+        let mut exec = default_exec.with_tiled_n_gt_1_prefill(false);
         assert!(!exec.tiled_n_gt_1_prefill());
         let activations: Vec<Vec<f32>> = (0..6_u16)
             .map(|tok| vec![f32::from(tok) + 1.0; 256])

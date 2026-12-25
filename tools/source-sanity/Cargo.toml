@@ -46,7 +46,7 @@ flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"]
 object.workspace = true
 serde = { workspace = true, optional = true, features = ["derive"] }
 serde_json.workspace = true
-tar = { version = "=0.4.46", default-features = false, optional = true }
+tar = { version = "=0.4.47", default-features = false, optional = true }
 toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde", "std"], optional = true }
 
 [target.'cfg(windows)'.dependencies]

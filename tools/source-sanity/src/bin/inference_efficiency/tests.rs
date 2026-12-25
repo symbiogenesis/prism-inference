@@ -89,7 +89,9 @@ fn source_identity_binds_the_analyzer_dependency_policy() -> Result<()> {
             .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
     );
     let policy = fs::read_to_string(root.join("clippy.toml"))?;
-    assert!(policy.contains("allowed-duplicate-crates = [\"windows-sys\", \"syn\"]"));
+    assert!(
+        policy.contains("allowed-duplicate-crates = [\"windows-sys\", \"windows-link\", \"syn\"]")
+    );
     Ok(())
 }
 

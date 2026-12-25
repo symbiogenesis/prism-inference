@@ -28,8 +28,8 @@ use zeroize::Zeroizing;
 const _: () = assert!(
     matches!(
         include_bytes!("../clippy.toml").as_slice(),
-        b"allowed-duplicate-crates = [\"windows-sys\", \"syn\", \"bonsai-native-hash\"]\n"
-            | b"allowed-duplicate-crates = [\"windows-sys\", \"syn\", \"bonsai-native-hash\"]\r\n"
+        b"allowed-duplicate-crates = [\"windows-sys\", \"windows-link\", \"syn\", \"bonsai-native-hash\"]\n"
+            | b"allowed-duplicate-crates = [\"windows-sys\", \"windows-link\", \"syn\", \"bonsai-native-hash\"]\r\n"
     ),
     "server/clippy.toml must match the source-bound dependency policy"
 );

@@ -1,11 +1,13 @@
-# The pinned bonsai-windows-process 0.1.2 containment boundary uses mxc-sdk 1.0.1,
-# whose winreg 0.55.0 requires windows-sys 0.59.0. Native hashing and other current
-# Windows consumers require 0.61.2. These incompatible requirements cannot be
-# unified without changing a reviewed dependency boundary.
+# The pinned bonsai-windows-process containment boundary uses mxc-sdk, whose
+# winreg requirement still pulls windows-sys 0.61.2 -> windows-link 0.2.1 (also
+# used by tokio's mio/socket2). Workspace Windows consumers and tokio 1.55.0
+# use windows-sys 0.101.0 -> windows-link 0.101.0. These incompatible
+# requirements cannot be unified without changing a reviewed dependency
+# boundary.
 #
-# serde_derive 1.0.230 requires syn 3, while the same pinned containment route's
-# windows-core 0.62.2 uses windows-implement 0.60.2 and windows-interface 0.59.3,
-# both requiring syn 2.0. Their incompatible major requirements cannot unify
-# without changing reviewed dependency pins. Permit only these two named
-# duplicates; retain every other multiple-crate-versions diagnostic.
-allowed-duplicate-crates = ["windows-sys", "syn"]
+# serde_derive 1.0.230 requires syn 3, while transitive proc-macros
+# (mem_dbg-derive / windows-implement / windows-interface) require syn 2.0.
+# Their incompatible major requirements cannot unify without changing reviewed
+# dependency pins. Permit only these three named duplicates; retain every
+# other multiple-crate-versions diagnostic.
+allowed-duplicate-crates = ["windows-sys", "windows-link", "syn"]

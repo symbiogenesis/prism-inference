@@ -9,7 +9,52 @@ use sentencepiece_rs::SentencePieceProcessor;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use tokenizers::{AddedToken, Tokenizer};
+use tokenizers::vocab::AddedToken;
+use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
+
+fn encode_options(add_special_tokens: bool) -> EncodeOptions {
+    EncodeOptions::default().with_add_special_tokens(add_special_tokens)
+}
+fn decode_options(skip_special_tokens: bool) -> DecodeOptions {
+    DecodeOptions::default().with_skip_special_tokens(skip_special_tokens)
+}
+fn build_tokenizer(json: &Value) -> Result<Tokenizer> {
+    tokenizers::from_bytes(serde_json::to_vec(json)?)
+}
+fn push_added_token(json: &mut Value, id: u32, token: &AddedToken) -> Result<()> {
+    let root = json
+        .as_object_mut()
+        .ok_or_else(|| invalid("HF tokenizer JSON is not an object"))?;
+    let entry = root
+        .entry("added_tokens".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if entry.is_null() {
+        *entry = Value::Array(Vec::new());
+    }
+    let added_tokens = entry
+        .as_array_mut()
+        .ok_or_else(|| invalid("HF added_tokens is not an array"))?;
+    added_tokens.push(serde_json::json!({
+        "id": id,
+        "content": token.content,
+        "single_word": token.single_word,
+        "lstrip": token.lstrip,
+        "rstrip": token.rstrip,
+        "normalized": token.normalized,
+        "special": token.special,
+        "control": token.control,
+    }));
+    Ok(())
+}
+fn encode_one_ids(tokenizer: &Tokenizer, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+    let encodings = tokenizer
+        .encode(text, &encode_options(add_special_tokens))
+        .wait()?;
+    let encoding = encodings
+        .first()
+        .ok_or_else(|| invalid("HF tokenizer returned no encoding"))?;
+    Ok(encoding.ids().to_vec())
+}
 
 const SPECIAL_KEYS: [&str; 7] = [
     "bos_token",
@@ -133,12 +178,12 @@ fn added_token(value: &Value, special: bool) -> Result<AddedToken> {
     Ok(token)
 }
 fn add_descriptions(
-    tokenizer: &mut Tokenizer,
+    json: &mut Value,
     descriptions: &BTreeMap<u32, Value>,
     specials: &[String],
-) -> Result<()> {
+) -> Result<Tokenizer> {
     if descriptions.is_empty() {
-        return Ok(());
+        return build_tokenizer(json);
     }
     let mut contents = BTreeSet::new();
     let tokens = descriptions
@@ -153,11 +198,13 @@ fn add_descriptions(
         })
         .collect::<Result<Vec<_>>>();
     if let Ok(tokens) = tokens {
-        // Each add_tokens call updates the existing descriptors and rebuilds
-        // token matchers, even when a publisher descriptor is unchanged.
-        // Unique contents have independent ID/flag overlays, so construct the
-        // identical ordered token tables and matching tries only once.
-        tokenizer.add_tokens(tokens.iter().cloned())?;
+        // Each add_tokens rebuild constructs matching tries, even when a
+        // publisher descriptor is unchanged. Unique contents have independent
+        // ID/flag overlays, so append them together and build once.
+        for ((id, _), token) in descriptions.iter().zip(&tokens) {
+            push_added_token(json, *id, token)?;
+        }
+        let tokenizer = build_tokenizer(json)?;
         for ((id, _), token) in descriptions.iter().zip(tokens) {
             if tokenizer.token_to_id(&token.content) != Some(*id) {
                 return Err(invalid(
@@ -165,24 +212,26 @@ fn add_descriptions(
                 ));
             }
         }
+        Ok(tokenizer)
     } else {
         // Duplicate/empty contents and malformed flags retain the original
         // sequential overlay behavior, including which validation fails first.
+        let mut tokenizer = None;
         for (id, value) in descriptions {
             let content =
                 token_content(value).ok_or_else(|| invalid("HF added-token content missing"))?;
-            tokenizer.add_tokens([added_token(
-                value,
-                specials.iter().any(|token| token == content),
-            )?])?;
-            if tokenizer.token_to_id(content) != Some(*id) {
+            let token = added_token(value, specials.iter().any(|token| token == content))?;
+            push_added_token(json, *id, &token)?;
+            let built = build_tokenizer(json)?;
+            if built.token_to_id(content) != Some(*id) {
                 return Err(invalid(
                     "HF added-token ID differs from publisher descriptor",
                 ));
             }
+            tokenizer = Some(built);
         }
+        tokenizer.map_or_else(|| build_tokenizer(json), Ok)
     }
-    Ok(())
 }
 impl Reference {
     #[expect(
@@ -277,9 +326,8 @@ impl Reference {
                     pre.insert("add_prefix_space".to_owned(), Value::Bool(prefix));
                 }
             }
-            let mut tokenizer = Tokenizer::from_bytes(serde_json::to_vec(&json)?)?;
-            tokenizer.with_padding(None);
-            tokenizer.with_truncation(None)?;
+            json["padding"] = Value::Null;
+            json["truncation"] = Value::Null;
             let mut descriptions = BTreeMap::new();
             if let Some(values) = config
                 .get("added_tokens_decoder")
@@ -304,11 +352,11 @@ impl Reference {
                         .or_insert_with(|| Value::from(content.clone()));
                 }
             }
-            add_descriptions(&mut tokenizer, &descriptions, &specials)?;
+            let mut tokenizer = add_descriptions(&mut json, &descriptions, &specials)?;
             let encoder = tokenizer
+                .get_added_vocabulary()
                 .get_added_tokens_decoder()
-                .into_values()
-                .map(|token| token.content)
+                .map(|(_, token)| token.content)
                 .collect::<BTreeSet<_>>();
             let missing = specials
                 .iter()
@@ -316,11 +364,15 @@ impl Reference {
                 .map(|token| AddedToken::from(token.as_str(), true))
                 .collect::<Vec<_>>();
             if !missing.is_empty() {
-                tokenizer.add_special_tokens(missing)?;
+                for token in &missing {
+                    push_added_token(&mut json, 0, token)?;
+                }
+                tokenizer = build_tokenizer(&json)?;
             }
             let mut ids = tokenizer
+                .get_added_vocabulary()
                 .get_added_tokens_decoder()
-                .into_keys()
+                .map(|(id, _)| id)
                 .collect::<Vec<_>>();
             ids.sort_unstable();
             (Backend::Fast(Box::new(tokenizer)), ids)
@@ -330,8 +382,13 @@ impl Reference {
             // spelling in get_vocab(true), while its original ID still decodes.
             Backend::Fast(tokenizer) => tokenizer
                 .get_vocab(false)
-                .into_values()
-                .chain(tokenizer.get_added_tokens_decoder().into_keys())
+                .map(|(_, id)| id)
+                .chain(
+                    tokenizer
+                        .get_added_vocabulary()
+                        .get_added_tokens_decoder()
+                        .map(|(id, _)| id),
+                )
                 .collect::<Vec<_>>(),
             Backend::BaiChuan(_) => Vec::new(),
         };
@@ -359,8 +416,8 @@ impl Reference {
             .collect();
         if let Backend::Fast(tokenizer) = &reference.backend {
             reference.special_ids = tokenizer
+                .get_added_vocabulary()
                 .get_added_tokens_decoder()
-                .into_iter()
                 .filter_map(|(id, token)| token.special.then_some(id))
                 .collect();
         }
@@ -382,10 +439,9 @@ impl Reference {
     }
     pub(super) fn encode(&self, text: &str, special: bool) -> Result<Vec<u32>> {
         let mut ids = match &self.backend {
-            Backend::Fast(tokenizer) => tokenizer
-                .encode_fast(text, special && !self.manual_boundaries)?
-                .get_ids()
-                .to_vec(),
+            Backend::Fast(tokenizer) => {
+                encode_one_ids(tokenizer, text, special && !self.manual_boundaries)?
+            }
             Backend::BaiChuan(processor) => {
                 let mut ids = Vec::new();
                 let mut rest = text;
@@ -437,15 +493,18 @@ impl Reference {
     }
     pub(super) fn encode_batch(&self, texts: &[String], special: bool) -> Vec<Result<Vec<u32>>> {
         if let Backend::Fast(tokenizer) = &self.backend
-            && let Ok(encodings) = tokenizer.encode_batch_fast(
-                texts.iter().map(String::as_str).collect(),
-                special && !self.manual_boundaries,
-            )
+            && let Ok(encodings) = tokenizer
+                .encode(
+                    texts.iter().map(String::as_str).collect::<Vec<_>>(),
+                    &encode_options(special && !self.manual_boundaries),
+                )
+                .wait()
+            && encodings.len() == texts.len()
         {
             return encodings
                 .into_iter()
                 .map(|encoding| {
-                    let mut ids = encoding.get_ids().to_vec();
+                    let mut ids = encoding.ids().to_vec();
                     self.add_boundaries(&mut ids, special)?;
                     Ok(ids)
                 })
@@ -469,7 +528,7 @@ impl Reference {
                 }) {
                     String::new()
                 } else {
-                    tokenizer.decode(ids, skip_special)?
+                    tokenizer.decode(ids, &decode_options(skip_special))?
                 }
             }
             Backend::BaiChuan(processor) => {
@@ -543,7 +602,7 @@ impl Reference {
                 .zip(&active)
                 .filter_map(|(ids, active)| active.then_some(*ids))
                 .collect::<Vec<_>>();
-            if let Ok(decoded) = tokenizer.decode_batch(&nonempty, skip_special) {
+            if let Ok(decoded) = tokenizer.decode_batch(&nonempty, &decode_options(skip_special)) {
                 let mut decoded = decoded.into_iter();
                 return active
                     .into_iter()
@@ -571,7 +630,10 @@ impl Reference {
             return Err(invalid("Original HF encode(a) length predicate failed"));
         }
         let mut ids = match &self.backend {
-            Backend::Fast(tokenizer) => tokenizer.get_vocab(true).into_values().collect::<Vec<_>>(),
+            Backend::Fast(tokenizer) => tokenizer
+                .get_vocab(true)
+                .map(|(_, id)| id)
+                .collect::<Vec<_>>(),
             Backend::BaiChuan(processor) => (0..processor.model().pieces().len())
                 .map(u32::try_from)
                 .collect::<std::result::Result<Vec<_>, _>>()?,
@@ -648,11 +710,51 @@ mod tests {
             assert_eq!(cleaned.as_ptr(), allocation);
         }
     }
+    fn assert_tokenizers_equivalent(batched: &Tokenizer, scalar: &Tokenizer) -> Result<()> {
+        assert_eq!(
+            batched.get_vocab(true).collect::<BTreeMap<_, _>>(),
+            scalar.get_vocab(true).collect::<BTreeMap<_, _>>()
+        );
+        assert_eq!(
+            batched
+                .get_added_vocabulary()
+                .get_added_tokens_decoder()
+                .collect::<BTreeMap<_, _>>(),
+            scalar
+                .get_added_vocabulary()
+                .get_added_tokens_decoder()
+                .collect::<BTreeMap<_, _>>()
+        );
+        let fragments = [
+            "", "a", "Aa", "x", "X", "XX", "NEW", "<s>", "<t>", ".", "é", "\0", "\t", "\n", " ",
+            "  ",
+        ];
+        for left in fragments {
+            for right in fragments {
+                let input = format!("{left}{right}");
+                for special in [false, true] {
+                    assert_eq!(
+                        encode_one_ids(batched, input.as_str(), special)?,
+                        encode_one_ids(scalar, input.as_str(), special)?,
+                        "{input:?}"
+                    );
+                }
+            }
+        }
+        for skip_special in [false, true] {
+            let options = decode_options(skip_special);
+            for id in 0..=9 {
+                assert_eq!(
+                    batched.decode(&[id], &options)?,
+                    scalar.decode(&[id], &options)?
+                );
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn focused_added_token_overlay_equivalence_guard() -> Result<()> {
-        let original = Tokenizer::from_bytes(serde_json::to_vec(
-            &json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":1,"content":"a","single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":false}],"normalizer":{"type":"Lowercase"},"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"<unk>":0,"a":1,"x":2,".":3,"":4},"unk_token":"<unk>"}}),
-        )?)?;
+        let original_json = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":1,"content":"a","single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":false}],"normalizer":{"type":"Lowercase"},"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"<unk>":0,"a":1,"x":2,".":3,"":4},"unk_token":"<unk>"}});
         let specials = vec!["<s>".to_owned(), "<t>".to_owned()];
         let unique = BTreeMap::from([
             (
@@ -690,64 +792,39 @@ mod tests {
             BTreeMap::from([(9, json!("X")), (10, json!("Y"))]),
             BTreeMap::from([(5, json!(null))]),
         ] {
-            let mut scalar = original.clone();
+            let mut scalar_json = original_json.clone();
             // Keep the previous implementation independent from the optimized
             // helper so IDs, descriptor flags and error precedence are checked.
-            let expected = (|| -> Result<()> {
+            let expected = (|| -> Result<Tokenizer> {
+                let mut tokenizer = None;
                 for (id, value) in &descriptions {
                     let content = token_content(value)
                         .ok_or_else(|| invalid("HF added-token content missing"))?;
-                    scalar.add_tokens([added_token(
-                        value,
-                        specials.iter().any(|token| token == content),
-                    )?])?;
-                    if scalar.token_to_id(content) != Some(*id) {
+                    let token = added_token(value, specials.iter().any(|token| token == content))?;
+                    push_added_token(&mut scalar_json, *id, &token)?;
+                    let built = build_tokenizer(&scalar_json)?;
+                    if built.token_to_id(content) != Some(*id) {
                         return Err(invalid(
                             "HF added-token ID differs from publisher descriptor",
                         ));
                     }
+                    tokenizer = Some(built);
                 }
-                Ok(())
+                tokenizer.map_or_else(|| build_tokenizer(&scalar_json), Ok)
             })();
-            let mut batched = original.clone();
-            let actual = add_descriptions(&mut batched, &descriptions, &specials);
-            let succeeded = expected.is_ok();
-            assert_eq!(
-                actual.map_err(|error| error.to_string()),
-                expected.map_err(|error| error.to_string())
-            );
-            if !succeeded {
-                continue;
-            }
-            assert_eq!(batched.get_vocab(true), scalar.get_vocab(true));
-            assert_eq!(
-                batched.get_added_tokens_decoder(),
-                scalar.get_added_tokens_decoder()
-            );
-            let fragments = [
-                "", "a", "Aa", "x", "X", "XX", "NEW", "<s>", "<t>", ".", "é", "\0", "\t", "\n",
-                " ", "  ",
-            ];
-            for left in fragments {
-                for right in fragments {
-                    let input = format!("{left}{right}");
-                    for special in [false, true] {
-                        assert_eq!(
-                            batched.encode(input.as_str(), special)?.get_ids(),
-                            scalar.encode(input.as_str(), special)?.get_ids(),
-                            "{input:?}"
-                        );
-                    }
-                }
-            }
-            for skip_special in [false, true] {
-                for id in 0..=9 {
+            let mut batched_json = original_json.clone();
+            let actual = add_descriptions(&mut batched_json, &descriptions, &specials);
+            let (batched, scalar) = match (actual, expected) {
+                (Ok(batched), Ok(scalar)) => (batched, scalar),
+                (actual, expected) => {
                     assert_eq!(
-                        batched.decode(&[id], skip_special)?,
-                        scalar.decode(&[id], skip_special)?
+                        actual.err().map(|error| error.to_string()),
+                        expected.err().map(|error| error.to_string())
                     );
+                    continue;
                 }
-            }
+            };
+            assert_tokenizers_equivalent(&batched, &scalar)?;
         }
         Ok(())
     }
@@ -792,10 +869,11 @@ mod tests {
                 for (input, actual) in inputs.iter().zip(batch) {
                     // The previous offset-producing API is the independent
                     // baseline for the IDs-only scalar and parallel paths.
-                    let mut expected = tokenizer
-                        .encode(input.as_str(), special && !reference.manual_boundaries)?
-                        .get_ids()
-                        .to_vec();
+                    let mut expected = encode_one_ids(
+                        tokenizer,
+                        input.as_str(),
+                        special && !reference.manual_boundaries,
+                    )?;
                     reference.add_boundaries(&mut expected, special)?;
                     assert_eq!(actual?, expected);
                     assert_eq!(reference.encode(input, special)?, expected);
@@ -881,11 +959,12 @@ mod tests {
             }
             let ids: [&[u32]; 5] = [&[0], &[1], &[7], &[8], &[1, 7, 8, u32::MAX]];
             for skip_special in [false, true] {
+                let options = decode_options(skip_special);
                 for (ids, actual) in ids.iter().zip(reference.decode_batch(&ids, skip_special)) {
-                    assert_eq!(actual?, tokenizer.decode(ids, skip_special)?);
+                    assert_eq!(actual?, tokenizer.decode(ids, &options)?);
                     assert_eq!(
                         reference.decode(ids, skip_special)?,
-                        tokenizer.decode(ids, skip_special)?
+                        tokenizer.decode(ids, &options)?
                     );
                 }
             }
